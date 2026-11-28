@@ -737,7 +737,12 @@ void main() {
         toNoOne: true,
       ),
       given('Cloudflare', NeedsYouSecretOutcome.NEEDS_YOU_SECRET_OUTCOME_ADMIN),
-    ], size: const Size(1200, 1400));
+      given(
+        'Mail',
+        NeedsYouSecretOutcome.NEEDS_YOU_SECRET_OUTCOME_ADMIN,
+        name: 'Resend mail',
+      )..secretGivenWhy = 'It sends the newsletter Omar described.',
+    ], size: const Size(1200, 1600));
     for (final words in [
       'Stopped at step 2 of 4',
       "Couldn't do step 2 of 4",
@@ -751,6 +756,9 @@ void main() {
       'Imported, given to no one',
       'Generated relay-key, given to no one',
       'Left to June',
+      // The admin agent gave one: which, and why in its words.
+      'June gave Resend mail',
+      'June: “It sends the newsletter Omar described.”',
     ]) {
       expect(
         find.textContaining(words, findRichText: true),
@@ -1233,6 +1241,89 @@ void main() {
 }
 
 void _historyKinds() {
+  testWidgets("a computer's request to join: Claktory's sentence, where it "
+      'asked from, what it called itself as its own words, how it was '
+      'answered, and it opens Settings → Account', (tester) async {
+    NeedsYouRecord join(
+      String title,
+      NeedsYouOutcome outcome,
+      ServerJoinRecord request, {
+      Duration ago = const Duration(hours: 1),
+    }) => NeedsYouRecord(
+      kind: NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_SERVER_JOIN,
+      outcome: outcome,
+      title: title,
+      serverJoin: request,
+      askedMs: Int64(_now.subtract(ago * 2).millisecondsSinceEpoch),
+      decidedMs: Int64(_now.subtract(ago).millisecondsSinceEpoch),
+    );
+    final workspace = _workspace()
+      ..account = ClaktoryAccount(
+        state: ClaktoryAccountState.CLAKTORY_ACCOUNT_STATE_SIGNED_IN,
+        email: 'matt@example.com',
+      );
+    await _openHistory(workspace: workspace, tester, [
+      join(
+        'A computer joined your account',
+        NeedsYouOutcome.NEEDS_YOU_OUTCOME_APPROVED,
+        ServerJoinRecord(
+          name: 'build-1',
+          platform: 'linux-x86_64',
+          ip: '203.0.113.7',
+          network: 'Hetzner',
+          place: 'Falkenstein, Germany',
+          ended: ServerJoinEnded.SERVER_JOIN_ENDED_APPROVED,
+          answeredBy: "Matt's iPhone",
+        ),
+      ),
+      join(
+        "A computer's request to join your account expired",
+        NeedsYouOutcome.NEEDS_YOU_OUTCOME_FAILED,
+        ServerJoinRecord(
+          name: 'spare',
+          ip: '198.51.100.2',
+          ended: ServerJoinEnded.SERVER_JOIN_ENDED_EXPIRED,
+        ),
+        ago: const Duration(hours: 2),
+      ),
+      join(
+        "A computer's request to join your account stopped waiting",
+        NeedsYouOutcome.NEEDS_YOU_OUTCOME_FAILED,
+        ServerJoinRecord(ended: ServerJoinEnded.SERVER_JOIN_ENDED_STOPPED),
+        ago: const Duration(hours: 3),
+      ),
+    ]);
+    expect(find.text('A computer joined your account'), findsOneWidget);
+    expect(
+      find.text('Hetzner · 203.0.113.7 · Falkenstein, Germany'),
+      findsOneWidget,
+    );
+    expect(find.text('It calls itself “build-1” · Linux'), findsOneWidget);
+    expect(
+      find.textContaining("Approved on Matt's iPhone", findRichText: true),
+      findsOneWidget,
+    );
+    // Ended unanswered: the title says how, and nothing calls it approved
+    // or decided by an agent.
+    expect(find.text('It calls itself “spare”'), findsOneWidget);
+    expect(find.textContaining("couldn't give it"), findsNothing);
+    expect(find.textContaining('An agent'), findsNothing);
+    expect(
+      find.textContaining(RegExp(r'^Claktory · \d'), findRichText: true),
+      findsNWidgets(3),
+    );
+    expect(
+      find.text("A computer's request to join your account stopped waiting"),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('A computer joined your account'));
+    await settle(tester);
+    expect(
+      find.byKey(const ValueKey('settings-section:account')),
+      findsOneWidget,
+    );
+  });
+
   testWidgets("using the account's new recovery key here: yours, its "
       'sentence, and it opens Settings → Secrets (#239)', (tester) async {
     await _openHistory(tester, [

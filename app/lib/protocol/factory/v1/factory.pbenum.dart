@@ -403,6 +403,17 @@ class ErrorCode extends $pb.ProtobufEnum {
   static const ErrorCode ERROR_CODE_PERSON_ONLY =
       ErrorCode._(18, _omitEnumNames ? '' : 'ERROR_CODE_PERSON_ONLY');
 
+  /// AccountAuthorize: none of the account's devices can approve this
+  /// Claktory yet (none signed in to the account by email). The message says
+  /// how to connect the first one.
+  static const ErrorCode ERROR_CODE_NO_APPROVER =
+      ErrorCode._(19, _omitEnumNames ? '' : 'ERROR_CODE_NO_APPROVER');
+
+  /// AccountAuthorize: another computer asked to join the account at the
+  /// same time, so neither was added.
+  static const ErrorCode ERROR_CODE_TWO_AT_ONCE =
+      ErrorCode._(20, _omitEnumNames ? '' : 'ERROR_CODE_TWO_AT_ONCE');
+
   static const $core.List<ErrorCode> values = <ErrorCode>[
     ERROR_CODE_UNSPECIFIED,
     ERROR_CODE_UNSUPPORTED_PROTOCOL_VERSION,
@@ -423,10 +434,12 @@ class ErrorCode extends $pb.ProtobufEnum {
     ERROR_CODE_MOVED,
     ERROR_CODE_OTHER_ACCOUNT,
     ERROR_CODE_PERSON_ONLY,
+    ERROR_CODE_NO_APPROVER,
+    ERROR_CODE_TWO_AT_ONCE,
   ];
 
   static final $core.List<ErrorCode?> _byValue =
-      $pb.ProtobufEnum.$_initByValueList(values, 18);
+      $pb.ProtobufEnum.$_initByValueList(values, 20);
   static ErrorCode? valueOf($core.int value) =>
       value < 0 || value >= _byValue.length ? null : _byValue[value];
 
@@ -1643,6 +1656,63 @@ class SecretRequestState extends $pb.ProtobufEnum {
       value < 0 || value >= _byValue.length ? null : _byValue[value];
 
   const SecretRequestState._(super.value, super.name);
+}
+
+/// Why a request to join the account stopped without signing in.
+class ClaktoryApprovalEnded extends $pb.ProtobufEnum {
+  static const ClaktoryApprovalEnded CLAKTORY_APPROVAL_ENDED_UNSPECIFIED =
+      ClaktoryApprovalEnded._(
+          0, _omitEnumNames ? '' : 'CLAKTORY_APPROVAL_ENDED_UNSPECIFIED');
+
+  /// Declined on one of the person's devices.
+  static const ClaktoryApprovalEnded CLAKTORY_APPROVAL_ENDED_DECLINED =
+      ClaktoryApprovalEnded._(
+          1, _omitEnumNames ? '' : 'CLAKTORY_APPROVAL_ENDED_DECLINED');
+
+  /// Not approved before it ran out.
+  static const ClaktoryApprovalEnded CLAKTORY_APPROVAL_ENDED_EXPIRED =
+      ClaktoryApprovalEnded._(
+          2, _omitEnumNames ? '' : 'CLAKTORY_APPROVAL_ENDED_EXPIRED');
+
+  /// Another computer asked at the same time, so neither was added.
+  static const ClaktoryApprovalEnded CLAKTORY_APPROVAL_ENDED_TWO_AT_ONCE =
+      ClaktoryApprovalEnded._(
+          3, _omitEnumNames ? '' : 'CLAKTORY_APPROVAL_ENDED_TWO_AT_ONCE');
+
+  /// The service no longer takes this Claktory's key: asking again uses a
+  /// new one.
+  static const ClaktoryApprovalEnded CLAKTORY_APPROVAL_ENDED_KEY_RETIRED =
+      ClaktoryApprovalEnded._(
+          4, _omitEnumNames ? '' : 'CLAKTORY_APPROVAL_ENDED_KEY_RETIRED');
+
+  /// This Claktory was signed in to another account before: asking again
+  /// joins as a new one.
+  static const ClaktoryApprovalEnded CLAKTORY_APPROVAL_ENDED_OTHER_ACCOUNT =
+      ClaktoryApprovalEnded._(
+          5, _omitEnumNames ? '' : 'CLAKTORY_APPROVAL_ENDED_OTHER_ACCOUNT');
+
+  /// Anything else (it couldn't be finished, say): problem says why.
+  static const ClaktoryApprovalEnded CLAKTORY_APPROVAL_ENDED_FAILED =
+      ClaktoryApprovalEnded._(
+          6, _omitEnumNames ? '' : 'CLAKTORY_APPROVAL_ENDED_FAILED');
+
+  static const $core.List<ClaktoryApprovalEnded> values =
+      <ClaktoryApprovalEnded>[
+    CLAKTORY_APPROVAL_ENDED_UNSPECIFIED,
+    CLAKTORY_APPROVAL_ENDED_DECLINED,
+    CLAKTORY_APPROVAL_ENDED_EXPIRED,
+    CLAKTORY_APPROVAL_ENDED_TWO_AT_ONCE,
+    CLAKTORY_APPROVAL_ENDED_KEY_RETIRED,
+    CLAKTORY_APPROVAL_ENDED_OTHER_ACCOUNT,
+    CLAKTORY_APPROVAL_ENDED_FAILED,
+  ];
+
+  static final $core.List<ClaktoryApprovalEnded?> _byValue =
+      $pb.ProtobufEnum.$_initByValueList(values, 6);
+  static ClaktoryApprovalEnded? valueOf($core.int value) =>
+      value < 0 || value >= _byValue.length ? null : _byValue[value];
+
+  const ClaktoryApprovalEnded._(super.value, super.name);
 }
 
 class ClaktoryAccountState extends $pb.ProtobufEnum {
@@ -2994,6 +3064,46 @@ class PushPlatform extends $pb.ProtobufEnum {
   const PushPlatform._(super.value, super.name);
 }
 
+class ServerJoinEnded extends $pb.ProtobufEnum {
+  static const ServerJoinEnded SERVER_JOIN_ENDED_UNSPECIFIED =
+      ServerJoinEnded._(
+          0, _omitEnumNames ? '' : 'SERVER_JOIN_ENDED_UNSPECIFIED');
+  static const ServerJoinEnded SERVER_JOIN_ENDED_APPROVED =
+      ServerJoinEnded._(1, _omitEnumNames ? '' : 'SERVER_JOIN_ENDED_APPROVED');
+  static const ServerJoinEnded SERVER_JOIN_ENDED_DECLINED =
+      ServerJoinEnded._(2, _omitEnumNames ? '' : 'SERVER_JOIN_ENDED_DECLINED');
+
+  /// Nobody answered before it ran out.
+  static const ServerJoinEnded SERVER_JOIN_ENDED_EXPIRED =
+      ServerJoinEnded._(3, _omitEnumNames ? '' : 'SERVER_JOIN_ENDED_EXPIRED');
+
+  /// Another computer asked at the same time, so neither was added.
+  static const ServerJoinEnded SERVER_JOIN_ENDED_TWO_AT_ONCE =
+      ServerJoinEnded._(
+          4, _omitEnumNames ? '' : 'SERVER_JOIN_ENDED_TWO_AT_ONCE');
+
+  /// It stopped waiting, and the account service didn't say how (one from
+  /// before it told Claktories).
+  static const ServerJoinEnded SERVER_JOIN_ENDED_STOPPED =
+      ServerJoinEnded._(5, _omitEnumNames ? '' : 'SERVER_JOIN_ENDED_STOPPED');
+
+  static const $core.List<ServerJoinEnded> values = <ServerJoinEnded>[
+    SERVER_JOIN_ENDED_UNSPECIFIED,
+    SERVER_JOIN_ENDED_APPROVED,
+    SERVER_JOIN_ENDED_DECLINED,
+    SERVER_JOIN_ENDED_EXPIRED,
+    SERVER_JOIN_ENDED_TWO_AT_ONCE,
+    SERVER_JOIN_ENDED_STOPPED,
+  ];
+
+  static final $core.List<ServerJoinEnded?> _byValue =
+      $pb.ProtobufEnum.$_initByValueList(values, 5);
+  static ServerJoinEnded? valueOf($core.int value) =>
+      value < 0 || value >= _byValue.length ? null : _byValue[value];
+
+  const ServerJoinEnded._(super.value, super.name);
+}
+
 class NeedsYouRecordKind extends $pb.ProtobufEnum {
   static const NeedsYouRecordKind NEEDS_YOU_RECORD_KIND_UNSPECIFIED =
       NeedsYouRecordKind._(
@@ -3224,6 +3334,18 @@ class NeedsYouRecordKind extends $pb.ProtobufEnum {
       NeedsYouRecordKind._(
           26, _omitEnumNames ? '' : 'NEEDS_YOU_RECORD_KIND_SEALED');
 
+  /// A computer asked to join the account, and stopped waiting: approved,
+  /// declined, expired or ended by another asking at once, as the account
+  /// service told this Claktory (on the person's devices, no card here).
+  /// server_join is what the card showed and how it ended; title is
+  /// Claktory's sentence ("A computer asked to join your account"), never
+  /// the computer's own words. outcome APPROVED for one approved, DENIED for
+  /// one declined, FAILED otherwise. asked_ms when it asked, decided_ms when
+  /// it stopped; no agent and no seq.
+  static const NeedsYouRecordKind NEEDS_YOU_RECORD_KIND_SERVER_JOIN =
+      NeedsYouRecordKind._(
+          27, _omitEnumNames ? '' : 'NEEDS_YOU_RECORD_KIND_SERVER_JOIN');
+
   static const $core.List<NeedsYouRecordKind> values = <NeedsYouRecordKind>[
     NEEDS_YOU_RECORD_KIND_UNSPECIFIED,
     NEEDS_YOU_RECORD_KIND_QUESTION,
@@ -3252,10 +3374,11 @@ class NeedsYouRecordKind extends $pb.ProtobufEnum {
     NEEDS_YOU_RECORD_KIND_RECOVERY_KEY_CHANGED,
     NEEDS_YOU_RECORD_KIND_BROWSER,
     NEEDS_YOU_RECORD_KIND_SEALED,
+    NEEDS_YOU_RECORD_KIND_SERVER_JOIN,
   ];
 
   static final $core.List<NeedsYouRecordKind?> _byValue =
-      $pb.ProtobufEnum.$_initByValueList(values, 26);
+      $pb.ProtobufEnum.$_initByValueList(values, 27);
   static NeedsYouRecordKind? valueOf($core.int value) =>
       value < 0 || value >= _byValue.length ? null : _byValue[value];
 
@@ -3960,8 +4083,9 @@ class ActivityPlaceKind extends $pb.ProtobufEnum {
           5, _omitEnumNames ? '' : 'ACTIVITY_PLACE_KIND_DEVICE');
 
   /// A section of Settings: id "secrets", "devices", "providers",
-  /// "account", "notifications", "apps", "general" or "activity" (Device
-  /// activity itself, which is recorded as opened like any other).
+  /// "account", "notifications", "apps", "general", "shortcuts" or
+  /// "activity" (Device activity itself, which is recorded as opened like
+  /// any other).
   static const ActivityPlaceKind ACTIVITY_PLACE_KIND_SETTINGS =
       ActivityPlaceKind._(
           6, _omitEnumNames ? '' : 'ACTIVITY_PLACE_KIND_SETTINGS');

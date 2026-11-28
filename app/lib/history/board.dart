@@ -40,6 +40,8 @@ class BoardStill {
     required this.padOpacity,
     required this.words,
     this.you = true,
+    this.moving,
+    this.wires = 1,
   });
 
   /// Each node's chip (an index into the scene's chips) where it is now,
@@ -52,6 +54,13 @@ class BoardStill {
 
   /// You show in it.
   final bool you;
+
+  /// What moves in it, when the video draws it: drawn as given, with no
+  /// counts; else what moves at the playhead.
+  final ({List<Pulse> pulses, List<Tick> ticks})? moving;
+
+  /// How strongly the lines show.
+  final double wires;
 }
 
 /// What a share calls things.
@@ -317,19 +326,29 @@ extension on _HistoryBoardState {
               ),
             ),
         Positioned.fill(
-          child: CustomPaint(
-            painter: _LinesPainter(
-              scene: scene,
-              frame: frame,
-              palette: palette,
-              focus: null,
-              clip: _projectRect(controller, still.boxRects),
+          child: Opacity(
+            opacity: still.wires,
+            child: CustomPaint(
+              painter: _LinesPainter(
+                scene: scene,
+                frame: frame,
+                palette: palette,
+                focus: null,
+                clip: _projectRect(controller, still.boxRects),
+              ),
             ),
           ),
         ),
         Positioned.fill(
           child: CustomPaint(
-            painter: _GlowPainter(controller, palette, reduced: false),
+            painter: _GlowPainter(
+              controller,
+              palette,
+              reduced: false,
+              opacity: {
+                for (final chip in still.chips) chip.chip: chip.opacity,
+              },
+            ),
           ),
         ),
         if (scene.layout.you case final you? when still.you)
@@ -384,7 +403,12 @@ extension on _HistoryBoardState {
             ),
         Positioned.fill(
           child: CustomPaint(
-            painter: _PulsePainter(controller, palette, budget: widget.budget),
+            painter: _PulsePainter(
+              controller,
+              palette,
+              budget: widget.budget,
+              given: still.moving,
+            ),
           ),
         ),
       ],
@@ -744,7 +768,12 @@ class _LinesPainter extends CustomPainter {
 /// Agents working, glowing in their color; an agent renamed lights up for
 /// a moment.
 class _GlowPainter extends CustomPainter {
-  _GlowPainter(this.controller, this.palette, {required this.reduced})
+  _GlowPainter(
+    this.controller,
+    this.palette, {
+    required this.reduced,
+    this.opacity,
+  })
     // The playhead, and the controller (another project shown while paused:
     // Abbacchio's row 1613).
     : super(repaint: Listenable.merge([controller, controller.time]));
@@ -753,10 +782,15 @@ class _GlowPainter extends CustomPainter {
   final Palette palette;
   final bool reduced;
 
+  /// A video's chips' opacities: each glow as faded as its chip.
+  final Map<int, double>? opacity;
+
   @override
   void paint(Canvas canvas, Size size) {
     final scene = controller.scene;
     final timeline = controller.timeline;
+    final opacity = this.opacity;
+    double faded(int chip) => opacity == null ? 1 : opacity[chip] ?? 0;
     if (scene == null || timeline == null) return;
     final t = controller.time.value;
     final now = controller.playAt(t);
@@ -773,7 +807,7 @@ class _GlowPainter extends CustomPainter {
         continue;
       }
       final color = agentColor(scene.chips[chip].chip.node.color);
-      _glow(canvas, scene.chips[chip].rect, color, 1);
+      _glow(canvas, scene.chips[chip].rect, color, faded(chip));
     }
     for (var node = 1; node <= timeline.nodes.length; node++) {
       final renamed = timeline.renamedAt(node, t);
@@ -791,7 +825,12 @@ class _GlowPainter extends CustomPainter {
           ? 1.0
           : 1 - Curves.easeInOut.transform((age - 0.6) / 0.8);
       final color = agentColor(scene.chips[chip].chip.node.color);
-      _glow(canvas, scene.chips[chip].rect, color, strength * 1.6);
+      _glow(
+        canvas,
+        scene.chips[chip].rect,
+        color,
+        strength * 1.6 * faded(chip),
+      );
     }
   }
 
@@ -815,12 +854,19 @@ class _GlowPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_GlowPainter old) =>
-      old.controller != controller || old.palette != palette;
+      old.controller != controller ||
+      old.palette != palette ||
+      old.opacity != opacity;
 }
 
 /// The pulses and ticks at the playhead.
 class _PulsePainter extends CustomPainter {
-  _PulsePainter(this.controller, this.palette, {required this.budget})
+  _PulsePainter(
+    this.controller,
+    this.palette, {
+    required this.budget,
+    this.given,
+  })
     // The playhead, and the controller (another project shown while paused:
     // Abbacchio's row 1613).
     : super(repaint: Listenable.merge([controller, controller.time]));
@@ -828,6 +874,9 @@ class _PulsePainter extends CustomPainter {
   final HistoryController controller;
   final Palette palette;
   final int budget;
+
+  /// A video's: drawn as they are, with no counts.
+  final ({List<Pulse> pulses, List<Tick> ticks})? given;
 
   /// Counts' words, by count and color: the same few, frame after frame.
   static final _counts = <(int, int), TextPainter>{};
@@ -837,16 +886,18 @@ class _PulsePainter extends CustomPainter {
     final scene = controller.scene;
     final routes = controller.routes;
     if (scene == null || routes == null) return;
-    final (:pulses, :ticks) = pulsesAt(
-      scene: scene,
-      log: controller.log,
-      routes: routes,
-      playAt: controller.playAt,
-      historyAt: controller.historyAt,
-      t: controller.time.value,
-      budget: budget,
-      project: controller.project,
-    );
+    final (:pulses, :ticks) =
+        given ??
+        pulsesAt(
+          scene: scene,
+          log: controller.log,
+          routes: routes,
+          playAt: controller.playAt,
+          historyAt: controller.historyAt,
+          t: controller.time.value,
+          budget: budget,
+          project: controller.project,
+        );
     for (final tick in ticks) {
       final rect = scene.chips[tick.chip].rect;
       final at = rect.topRight + const Offset(-mapCell, mapCell);
@@ -944,7 +995,7 @@ class _PulsePainter extends CustomPainter {
       }
       if (over(point)) continue;
       heads.add(point, math.min(radius, 8), color.withValues(alpha: strength));
-      if (pulse.count > 1) {
+      if (pulse.count > 1 && given == null) {
         final text = _counts.putIfAbsent(
           (pulse.count, color.toARGB32()),
           () => TextPainter(
@@ -974,7 +1025,8 @@ class _PulsePainter extends CustomPainter {
   bool shouldRepaint(_PulsePainter old) =>
       old.controller != controller ||
       old.palette != palette ||
-      old.budget != budget;
+      old.budget != budget ||
+      old.given != given;
 }
 
 /// Filled dots gathered by color and size (to a quarter pixel), each group

@@ -23,7 +23,9 @@
 		7884E8692EC3CC0700C63800 /* BackgroundGrace.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E86A2EC3CC0400C63800 /* BackgroundGrace.swift */; };
 		5B5E00000000000000000001 /* ShareBrowser.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B5E00000000000000000002 /* ShareBrowser.swift */; };
 		5D0F00000000000000000001 /* Drop.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5D0F00000000000000000002 /* Drop.swift */; };
+		5D0F00000000000000000011 /* DragOut.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5D0F00000000000000000012 /* DragOut.swift */; };
 		5D0F00000000000000000003 /* DropTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5D0F00000000000000000004 /* DropTests.swift */; };
+		5D0F00000000000000000013 /* DragOutTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5D0F00000000000000000014 /* DragOutTests.swift */; };
 		5B5E00000000000000000003 /* ShareBrowserTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B5E00000000000000000004 /* ShareBrowserTests.swift */; };
 		7884E8692EC3CC0700C63711 /* Capabilities.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E86A2EC3CC0400C63712 /* Capabilities.swift */; };
 		7884E8812EC3CC0700C63731 /* CommandMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E8822EC3CC0400C63732 /* CommandMenu.swift */; };
@@ -112,7 +114,9 @@
 		7884E86A2EC3CC0400C63800 /* BackgroundGrace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundGrace.swift; sourceTree = "<group>"; };
 		5B5E00000000000000000002 /* ShareBrowser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareBrowser.swift; sourceTree = "<group>"; };
 		5D0F00000000000000000002 /* Drop.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Drop.swift; sourceTree = "<group>"; };
+		5D0F00000000000000000012 /* DragOut.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DragOut.swift; sourceTree = "<group>"; };
 		5D0F00000000000000000004 /* DropTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DropTests.swift; sourceTree = "<group>"; };
+		5D0F00000000000000000014 /* DragOutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DragOutTests.swift; sourceTree = "<group>"; };
 		5B5E00000000000000000004 /* ShareBrowserTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareBrowserTests.swift; sourceTree = "<group>"; };
 		7884E86A2EC3CC0400C63712 /* Capabilities.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Capabilities.swift; sourceTree = "<group>"; };
 		7884E8822EC3CC0400C63732 /* CommandMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandMenu.swift; sourceTree = "<group>"; };
@@ -179,6 +183,7 @@
 				1A2B3C4D5E6F708200000020 /* InkTests.swift */,
 				D3B700000000000000000007 /* PushTests.swift */,
 				5D0F00000000000000000004 /* DropTests.swift */,
+				5D0F00000000000000000014 /* DragOutTests.swift */,
 				5B5E00000000000000000004 /* ShareBrowserTests.swift */,
 			);
 			path = RunnerTests;
@@ -234,6 +239,7 @@
 				7884E86A2EC3CC0400C63800 /* BackgroundGrace.swift */,
 				5B5E00000000000000000002 /* ShareBrowser.swift */,
 				5D0F00000000000000000002 /* Drop.swift */,
+				5D0F00000000000000000012 /* DragOut.swift */,
 				7884E86A2EC3CC0400C63712 /* Capabilities.swift */,
 				7884E8822EC3CC0400C63732 /* CommandMenu.swift */,
 				1A2B3C4D5E6F708200000000 /* InkChannel.swift */,
@@ -447,6 +453,7 @@
 				1A2B3C4D5E6F708100000020 /* InkTests.swift in Sources */,
 				D3B70000000000000000000C /* PushTests.swift in Sources */,
 				5D0F00000000000000000003 /* DropTests.swift in Sources */,
+				5D0F00000000000000000013 /* DragOutTests.swift in Sources */,
 				5B5E00000000000000000003 /* ShareBrowserTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -463,6 +470,7 @@
 				7884E8692EC3CC0700C63800 /* BackgroundGrace.swift in Sources */,
 				5B5E00000000000000000001 /* ShareBrowser.swift in Sources */,
 				5D0F00000000000000000001 /* Drop.swift in Sources */,
+				5D0F00000000000000000011 /* DragOut.swift in Sources */,
 				7884E8692EC3CC0700C63711 /* Capabilities.swift in Sources */,
 				7884E8812EC3CC0700C63731 /* CommandMenu.swift in Sources */,
 				1A2B3C4D5E6F708100000000 /* InkChannel.swift in Sources */,

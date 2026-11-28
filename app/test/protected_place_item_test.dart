@@ -5,6 +5,7 @@
 // are read again.
 import 'package:factory_app/controls.dart' show Button, hasLucideIcon;
 import 'package:factory_app/inbox.dart' show needsYouCount;
+import 'package:factory_app/protected_place_item.dart' show ProtectedPlaceCard;
 import 'package:factory_app/protected_places.dart' show openSystemSettings;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/scope.dart';
@@ -87,6 +88,15 @@ void main() {
     expect(
       tester.getTopLeft(_button('OK')).dx,
       lessThan(tester.getTopLeft(_button('Open System Settings')).dx),
+    );
+    // OK filled; Open System Settings last, at the trailing edge.
+    expect(tester.widget<Button>(_button('OK')).filled, isTrue);
+    expect(
+      tester.getTopRight(_button('Open System Settings')).dx,
+      moreOrLessEquals(
+        tester.getTopRight(find.byType(ProtectedPlaceCard)).dx,
+        epsilon: 1,
+      ),
     );
     await tester.tap(_button('Open System Settings'));
     await settle(tester);

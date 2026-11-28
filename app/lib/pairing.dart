@@ -98,7 +98,7 @@ class _AllowCommandState extends State<AllowCommand> {
       Expanded(
         child: isPhoneLayout(context)
             ? _WrappedCommand(widget.command)
-            : CodeBlock(widget.command),
+            : CodeBlock(widget.command, copy: false),
       ),
       const SizedBox(width: Space.s),
       Button(

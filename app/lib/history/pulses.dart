@@ -52,7 +52,11 @@ class Pulse {
   Offset get point => route.at(at);
 }
 
-/// A task, monitor or Claktory event on a chip: [age] 0 to 1.
+/// How long a chip a message reaches lights up, in a video.
+const arrivalSeconds = 0.25;
+
+/// A task, monitor or Claktory event on a chip, or a message reaching it:
+/// [age] 0 to 1.
 class Tick {
   const Tick(this.chip, this.age);
 
@@ -60,7 +64,9 @@ class Tick {
   final double age;
 }
 
-/// The pulses and ticks at history time [t].
+/// The pulses and ticks at history time [t]; and into [arrivals], when
+/// given, the chips a message reached in the last [arrivalSeconds] (not
+/// through a pipe).
 ({List<Pulse> pulses, List<Tick> ticks}) pulsesAt({
   required HistoryScene scene,
   required HistoryLog log,
@@ -70,9 +76,11 @@ class Tick {
   required double t,
   int budget = pulseBudget,
   String? project,
+  List<Tick>? arrivals,
 }) {
   final now = playAt(t);
-  final from = log.lowerBound(historyAt(now - _longest));
+  final reach = arrivals == null ? 0.0 : arrivalSeconds;
+  final from = log.lowerBound(historyAt(now - _longest - reach));
   final until = log.upperBound(t);
   final you = scene.layout.you;
   final ticks = <Tick>[];
@@ -201,7 +209,7 @@ class Tick {
     }
     // The longest way takes _longest seconds: one older than that is on
     // none (each route's own seconds decide the rest).
-    if (age >= _longest) continue;
+    if (age >= _longest + reach) continue;
     final sender = log.from(i);
     if (placeOf(sender) == null) continue;
     final style = switch (kind) {
@@ -221,7 +229,14 @@ class Tick {
           ? way.alongRoute
           : straight;
       final at = age / route.seconds;
-      if (at >= 1) continue;
+      if (at >= 1) {
+        final since = age - route.seconds;
+        if (arrivals != null && since < reach && style != PulseKind.pipe) {
+          final chip = placeOf(log.to(i, k))?.$3 ?? -1;
+          if (chip >= 0) arrivals.add(Tick(chip, since / reach));
+        }
+        continue;
+      }
       pulses.add(route, at, style, quiet, way.pad);
     }
   }

@@ -30,10 +30,12 @@ import '../review_answer.dart'
         sendReview;
 import '../scope.dart';
 import '../visible_codes.dart' show proseCodes;
+import 'changed_line.dart' show PhoneReviewChanges;
 import 'drawer.dart' show largeText;
 import 'haptics.dart';
 import 'input.dart';
 import 'metrics.dart' show TypeScale;
+import 'viewer_chrome.dart' show ChromeFollowers, ChromeShown;
 
 /// A file's viewer on a phone, and at its foot, while [agentId] waits for
 /// the person's review of it, the answer: who asks and what, then a field
@@ -41,8 +43,8 @@ import 'metrics.dart' show TypeScale;
 /// question that wants words) and Dismiss, quieter. Once a comment is
 /// typed, one Submit (Return too) sends it as a reply, never a yes or a
 /// no; a question that wants words keeps Send and Dismiss. Answered, the viewer closes ([finishReview]),
-/// back where the person was. While the question waits, nothing else is added
-/// to the file: on text, comments on lines go with the answer.
+/// back where the person was. Comments on the file, a passage, a spot on a
+/// picture or a moment of a video, go with the answer.
 class PhoneReviewBar extends StatefulWidget {
   const PhoneReviewBar({
     super.key,
@@ -59,7 +61,8 @@ class PhoneReviewBar extends StatefulWidget {
   /// or not, so a video or a PDF keeps where it was.
   final Widget child;
 
-  /// The viewer's kind ("text", "image"…): text says where its comments go.
+  /// The viewer's kind ("text", "image"…): those that take comments say
+  /// where they go.
   final String kind;
 
   @override
@@ -85,6 +88,13 @@ class _PhoneReviewBarState extends State<PhoneReviewBar> {
 
   final _focus = FocusNode();
 
+  /// Whether the file's chrome shows ([ChromeFollowers]): on a turned
+  /// phone the bar goes with it, back on a tap.
+  final _chromeShown = ChromeShown();
+
+  /// Something in the bar has the focus: its field, or a recording.
+  var _barFocused = false;
+
   /// Whether the bar moved on to its card by itself.
   final _moves = ReviewMoves();
   var _busy = false;
@@ -93,6 +103,7 @@ class _PhoneReviewBarState extends State<PhoneReviewBar> {
   @override
   void initState() {
     super.initState();
+    _chromeShown.addListener(_changed);
   }
 
   void _changed() {
@@ -133,6 +144,7 @@ class _PhoneReviewBarState extends State<PhoneReviewBar> {
       answer.removeListener(_changed);
     }
     _focus.dispose();
+    _chromeShown.dispose();
     super.dispose();
   }
 
@@ -142,11 +154,14 @@ class _PhoneReviewBarState extends State<PhoneReviewBar> {
   /// under the field.
   Future<void> _send(PendingReview ask, {bool dismiss = false}) async {
     final answer = _answerFor(ask);
+    if (_busy || _held(ask)) return;
+    // What was pressed: Approve stays a yes when words said meanwhile
+    // come into the field, and they go with it.
+    final reply =
+        !dismiss && !ask.ask.wantsText && answer.text.trim().isNotEmpty;
+    if (!await cardWordsIn(this, answer) || _busy || _held(ask)) return;
     final text = answer.text.trim();
-    if (_busy || _held(ask) || !dismiss && ask.ask.wantsText && text.isEmpty) {
-      return;
-    }
-    final reply = !dismiss && !ask.ask.wantsText && text.isNotEmpty;
+    if (!dismiss && ask.ask.wantsText && text.isEmpty) return;
     setState(() {
       _busy = true;
       _error = null;
@@ -214,6 +229,7 @@ class _PhoneReviewBarState extends State<PhoneReviewBar> {
     final agent = _watch?.backend.workspace.agent(widget.agentId);
     final asking = ask != null && agent != null;
     final media = MediaQuery.of(context);
+    final shown = asking && !_away(media, ask);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -222,20 +238,55 @@ class _PhoneReviewBarState extends State<PhoneReviewBar> {
           // the bar either way. The same tree with or without a question,
           // so the viewer keeps its place.
           child: MediaQuery(
-            data: asking
+            data: shown
                 ? media
                       .removeViewInsets(removeBottom: true)
                       .removePadding(removeBottom: true)
                 : media,
             // Meanwhile nothing else is added to the file: no comments
             // on media.
-            child: ReviewAnswering(answering: asking, child: widget.child),
+            child: ChromeFollowers(
+              shown: _chromeShown,
+              child: ReviewAnswering(
+                answering: asking,
+                // A file reworked since the person last answered on it
+                // says so first.
+                child: PhoneReviewChanges(
+                  review: ask,
+                  agentId: widget.agentId,
+                  kind: widget.kind,
+                  child: widget.child,
+                ),
+              ),
+            ),
           ),
         ),
-        if (asking) _bar(context, ask, agent),
+        if (asking)
+          Offstage(
+            offstage: !shown,
+            child: Focus(
+              canRequestFocus: false,
+              skipTraversal: true,
+              onFocusChange: (focused) => setState(() => _barFocused = focused),
+              child: _bar(context, ask, agent),
+            ),
+          ),
       ],
     );
   }
+
+  /// On a turned phone the bar goes with the file's chrome, so a video or
+  /// a page has the short screen, and comes back on a tap; never while
+  /// it's being used (words in it, a recording, an answer going) or with
+  /// a screen reader on.
+  bool _away(MediaQueryData media, PendingReview ask) =>
+      media.size.width > media.size.height &&
+      !_chromeShown.value &&
+      !_barFocused &&
+      !_busy &&
+      _error == null &&
+      !commentTyped(_answerFor(ask)) &&
+      !media.accessibleNavigation;
 
   Widget _bar(BuildContext context, PendingReview ask, Agent agent) {
     final palette = Palette.of(context);
@@ -430,10 +481,10 @@ class _PhoneReviewBarState extends State<PhoneReviewBar> {
                     child: field,
                   ),
                 if (!stacked) CardFileChips(card: files, busy: _busy),
-                if (widget.kind == 'text') ...[
+                if (const {'text', 'image', 'video'}.contains(widget.kind)) ...[
                   const SizedBox(height: Space.xs),
                   Text(
-                    'Your comments on lines go to $name with your answer.',
+                    'Your comments on the file go to $name with your answer.',
                     style: type.caption.copyWith(color: palette.textFaint),
                   ),
                 ],

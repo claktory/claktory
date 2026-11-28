@@ -1,17 +1,20 @@
 // An agent's question card: its words select and copy wherever it
 // shows, in a conversation and in Needs you, and a command in its body has
 // Copy beside it.
+import 'dart:async';
 import 'dart:io';
 
 import 'package:factory_app/ask_card.dart';
 import 'package:factory_app/backend.dart' show RequestFailure;
+import 'package:factory_app/command_card.dart' show CommandBlock;
 import 'package:factory_app/controls.dart' show Pressable;
 import 'package:factory_app/dictation.dart'
-    show dictationWaiting, transcribeRecording;
+    show addingWords, dictationWaiting, transcribeRecording;
 import 'package:factory_app/inbox.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/recorder.dart' show deviceRecorder;
 import 'package:factory_app/voice_keep.dart';
+import 'package:factory_app/voice_session.dart' show activeVoice;
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -111,7 +114,7 @@ void main() {
     expect(copied.last, isNotEmpty);
     expect('Restart the helper as root', contains(copied.last));
 
-    await tester.tap(find.text('Copy'));
+    await tester.tap(find.bySemanticsLabel('Copy code'));
     await tester.pump();
     expect(copied.last, _command);
     expect(find.text('Copied'), findsOneWidget);
@@ -131,7 +134,7 @@ void main() {
     // The conversation's own region, not one of the card's inside it.
     expect(_regions(tester, title), 1);
     expect(find.text(_command), findsOneWidget);
-    expect(find.text('Copy'), findsOneWidget);
+    expect(find.bySemanticsLabel('Copy code'), findsOneWidget);
   });
 
   testWidgets('what reorders text shows by its code; Copy copies the '
@@ -163,7 +166,7 @@ void main() {
       findsOneWidget,
     );
     expect(find.text(r'rm x\u{200B} y'), findsOneWidget);
-    await tester.tap(find.text('Copy'));
+    await tester.tap(find.bySemanticsLabel('Copy code'));
     await tester.pump();
     expect(copied.last, 'rm x\u200B y');
   });
@@ -182,10 +185,9 @@ void main() {
     expect(find.textContaining('\u202E', findRichText: true), findsNothing);
   });
 
-  testWidgets('an approval with a comment typed: one Submit, and Submit or '
-      'Return sends it as a reply, never a yes; replied, it says so (#370)', (
-    tester,
-  ) async {
+  testWidgets('an approval with a comment typed: Approve and Dismiss stay '
+      'and take the words; Reply or Return sends them as a reply, never a '
+      'yes; replied, it says so', (tester) async {
     final harness = Harness(_workspace());
     harness.backend.transcript.load(
       Transcript(
@@ -206,18 +208,20 @@ void main() {
       'No, staging first',
     );
     await settle(tester);
-    expect(find.text('Approve'), findsNothing);
-    expect(find.text('Dismiss'), findsNothing);
-    expect(find.text('Submit'), findsOneWidget);
+    expect(find.text('Approve'), findsOneWidget);
+    expect(find.text('Dismiss'), findsOneWidget);
+    expect(find.text('Submit'), findsNothing);
     expect(
-      find.text('Submit sends your words instead of approving.'),
+      find.text(
+        'Your words go with Approve or Dismiss. ↩ replies without deciding.',
+      ),
       findsOneWidget,
     );
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     await settle(tester);
     final answer = harness.last.answerAsk;
     expect((answer.text, answer.reply), ('No, staging first', true));
-    // A Claktory from before Submit takes it as a comment, never a yes.
+    // A Claktory from before Reply takes it as a comment, never a yes.
     expect(answer.dismiss, isTrue);
 
     harness.backend.transcript.load(
@@ -239,6 +243,53 @@ void main() {
     expect(find.textContaining('Replied'), findsOneWidget);
     expect(find.textContaining('Approved'), findsNothing);
     expect(find.text('No, staging first'), findsOneWidget);
+  });
+
+  testWidgets('Approve with words typed approves, the words its comment; '
+      'Reply beside the field sends them deciding nothing; after a talk, '
+      'Resolve leads the row', (tester) async {
+    final harness = Harness(_workspace());
+    void load(AskPerson ask) => harness.backend.transcript.load(
+      Transcript(
+        agentId: 'june',
+        entries: [
+          Entry(seq: Int64(7), timestampMs: Int64(1000), askPerson: ask),
+        ],
+      ),
+    );
+    load(_ask());
+    await harness.show(tester);
+    await settle(tester);
+    final field = find.descendant(
+      of: find.byType(AskPersonCard),
+      matching: find.byType(EditableText),
+    );
+    // No talk yet: nothing to resolve.
+    expect(find.text('Resolve'), findsNothing);
+    await tester.enterText(field, 'Ship it after lunch');
+    await settle(tester);
+    await tester.tap(find.text('Approve'));
+    await settle(tester);
+    var answer = harness.last.answerAsk;
+    expect(
+      (answer.text, answer.dismiss, answer.reply),
+      ('Ship it after lunch', false, false),
+    );
+
+    load(_ask()..thread.add(AskThreadMessage(text: 'Which one?')));
+    await settle(tester);
+    final resolve = find.text('Resolve');
+    expect(resolve, findsOneWidget);
+    expect(
+      tester.getTopLeft(resolve).dx,
+      lessThan(tester.getTopLeft(find.text('Dismiss')).dx),
+    );
+    await tester.enterText(field, 'The second one');
+    await settle(tester);
+    await tester.tap(find.text('Reply'));
+    await settle(tester);
+    answer = harness.last.answerAsk;
+    expect((answer.text, answer.reply), ('The second one', true));
   });
 
   testWidgets('answered or dismissed, a card no longer says it needs you '
@@ -321,9 +372,8 @@ void main() {
     expect(find.text('Do it after the release'), findsOneWidget);
   });
 
-  testWidgets('on a phone at the largest text, Copy goes under the command', (
-    tester,
-  ) async {
+  testWidgets("on a phone at the largest text, the command's copy button "
+      'is in its corner, clear of its lines', (tester) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
     tester.platformDispatcher.textScaleFactorTestValue = 3.1;
@@ -343,10 +393,13 @@ void main() {
     final code = find.text(_command);
     await tester.ensureVisible(code);
     await settle(tester);
-    expect(
-      tester.getTopLeft(find.text('Copy')).dy,
-      greaterThan(tester.getTopLeft(code).dy),
+    final block = tester.getRect(
+      find.ancestor(of: code, matching: find.byType(CommandBlock)),
     );
+    final copy = tester.getRect(find.bySemanticsLabel('Copy code'));
+    expect(copy.height, greaterThanOrEqualTo(44));
+    expect(copy.topRight, block.topRight);
+    expect(tester.getRect(code).right, lessThanOrEqualTo(copy.left));
     expect(tester.takeException(), isNull);
   });
 
@@ -453,7 +506,7 @@ void main() {
       expect(find.text('June needs you to do something'), findsOneWidget);
       expect(find.text('Step 2 of 4'), findsOneWidget);
       expect(find.text('scripts/sign.sh'), findsOneWidget);
-      expect(find.text('Copy'), findsOneWidget);
+      expect(find.bySemanticsLabel('Copy code'), findsOneWidget);
       // Neither the steps after it, nor the one done, until asked.
       expect(find.textContaining('Touch the key'), findsNothing);
       expect(find.textContaining('Plug in', findRichText: true), findsNothing);
@@ -790,6 +843,64 @@ void main() {
       await pumpFrames(tester);
     }
 
+    testWidgets('Approve pressed while recording stops it, and its words go '
+        "with the approval as the person's comment", (tester) async {
+      final heard = Completer<String>();
+      transcribeRecording = (backend, recording) => heard.future;
+      final harness = await show(tester, _ask());
+      await tester.tap(inCard(find.byKey(const ValueKey('dictate'))));
+      await io(tester);
+      expect(recorder.recordingInto, isNotNull);
+      await tester.tap(inCard(find.text('Approve')));
+      await io(tester);
+      expect(recorder.recordingInto, isNull, reason: 'stopped at once');
+      expect(inCard(find.text(addingWords)), findsOneWidget);
+      expect(harness.backend.sent.where((m) => m.hasAnswerAsk()), isEmpty);
+      // A second press while the words come sends nothing more.
+      await tester.tap(inCard(find.text('Approve')));
+      await io(tester);
+      heard.complete('After the release.');
+      await io(tester);
+      await settle(tester);
+      final sent = harness.backend.sent.where((m) => m.hasAnswerAsk());
+      expect(sent, hasLength(1));
+      expect(sent.single.answerAsk.text, 'After the release.');
+      expect(sent.single.answerAsk.dismiss, isFalse);
+      expect(sent.single.answerAsk.reply, isFalse);
+      expect(activeVoice.value, isNull);
+    });
+
+    testWidgets('leaving the conversation while recording into a card stops '
+        'it, sending nothing', (tester) async {
+      final heard = Completer<String>();
+      transcribeRecording = (backend, recording) => heard.future;
+      final harness = await show(tester, _ask());
+      await tester.tap(inCard(find.byKey(const ValueKey('dictate'))));
+      await io(tester);
+      expect(recorder.recordingInto, isNotNull);
+      await harness.apply(
+        tester,
+        harness.backend.workspace.workspace.deepCopy()
+          ..agents.add(
+            Agent(
+              id: 'kai',
+              name: 'Kai',
+              projectId: 'p1',
+              modelAvailable: true,
+            ),
+          )
+          ..selectedAgentId = 'kai',
+      );
+      await io(tester);
+      await settle(tester);
+      expect(find.byType(AskPersonCard), findsNothing);
+      expect(recorder.recordingInto, isNull);
+      expect(activeVoice.value, isNull);
+      heard.complete('Not yet.');
+      await io(tester);
+      expect(harness.backend.sent.where((m) => m.hasAnswerAsk()), isEmpty);
+    });
+
     group('kept until its words come (#401)', () {
       late Directory kept;
       final asked = <KeptVoice>[];
@@ -1114,10 +1225,10 @@ void main() {
           _ask(),
           'After the release',
         );
-        // Typed: Submit, the words a reply.
-        await center(tester, find.text('Submit'));
+        // Typed: Reply sends the words, deciding nothing.
+        await center(tester, find.text('Reply'));
         await tester.pump();
-        await tester.tap(find.text('Submit'));
+        await tester.tap(find.text('Reply'));
         await settle(tester);
         expect(harness.last.answerAsk.text, 'After the release');
         expect(harness.last.answerAsk.reply, isTrue);

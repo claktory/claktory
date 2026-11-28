@@ -1354,3 +1354,126 @@ async fn a_device_the_friend_added_and_removed_while_the_leaf_was_away_is_read_p
     let lines: Vec<&str> = read.lines().collect();
     assert!(lines[line - 1].contains("· from a device since removed"), "{read}");
 }
+
+/// What this Claktory told Matt's phone in their channel, read there:
+/// each friend's key it pins and the device list that key signed.
+async fn told(phone: &mut dm_device::Device, channel: &str) -> Vec<claktory_dm_crypto::validation::HeldPin> {
+    let mut told = Vec::new();
+    for (_, content) in phone.catch_up(channel).await {
+        if let Some(content) = content.filter(|content| content.kind == claktory_dm_crypto::content::kind::CLAKTORY_PINS) {
+            told.extend(serde_json::from_value::<Vec<_>>(content.extra["pins"].clone()).expect("held pins"));
+        }
+    }
+    told
+}
+
+/// Bo starts over on a new phone, which rejoins `group`, and Matt's phone
+/// pins his new key afresh from the service, as one that started over
+/// does: Bo's new phone and the key he had before.
+async fn bo_starts_over(people: &mut People, group: &str) -> (dm_device::Device, claktory_dm_crypto::identity::IdentityPublic) {
+    let (matt, old) = (people.matt.clone(), people.bo.identity.public());
+    let mut bo = dm_device::Device::start_over(&people.bo, 19, &[old]).await;
+    bo.friend_home = people.bo.friend_home.clone();
+    bo.pin(&people.phone);
+    bo.rejoin(group, GroupKind::Conversation { people: [matt.clone(), "bo".to_owned()] }).await;
+    let mut afresh = Pins::default();
+    afresh.first_contact(&matt, people.phone.identity.public()).expect("its own key");
+    afresh.accept_list(&matt, &people.phone.signed_list).expect("its own list");
+    afresh.first_contact("bo", bo.identity.public()).expect("Bo's new key");
+    afresh.accept_list("bo", &bo.signed_list).expect("Bo's new list");
+    people.phone.pins = afresh;
+    (bo, old)
+}
+
+/// Matt's phone shares its pins; this Claktory keeps Bo's key from before
+/// and tells the phone, which shows the change (sending waits). Matt sees
+/// it, and the phone's next pins move the Claktory to Bo's new key.
+async fn the_change_is_shown_and_seen(people: &mut People, channel: &str, old: claktory_dm_crypto::identity::IdentityPublic, new: [u8; 32]) {
+    let matt = people.matt.clone();
+    people.phone.share_pins(channel, 2).await;
+    let factory = people.factory.clone();
+    let mut held = Vec::new();
+    let deadline = std::time::Instant::now() + PATIENCE;
+    while held.is_empty() {
+        assert!(std::time::Instant::now() < deadline, "the Claktory never told the phone its key for Bo");
+        held = told(&mut people.phone, channel).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(held.iter().map(|pin| (pin.account.as_str(), pin.identity)).collect::<Vec<_>>(), [("bo", old)]);
+    assert_eq!(factoryd::user_apps::dms::pinned_identity(&factory, "bo"), Some(old.0), "a device's say-so alone moves nothing");
+    assert_eq!(people.phone.pins.claktory_pinned(&held[0], &matt).expect("taken"), claktory_dm_crypto::validation::Claktory::Flagged);
+    assert!(!people.phone.pins.can_send("bo"), "the change waits for Matt");
+    people.phone.pins.seen("bo");
+    people.phone.share_pins(channel, 3).await;
+    until("the Claktory never moved to Bo's new key", || factoryd::user_apps::dms::pinned_identity(&factory, "bo") == Some(new)).await;
+}
+
+/// Mike reads the conversation until it holds `text`.
+async fn mike_reads(people: &mut People, text: &str) {
+    let conversation = people.conversation.clone();
+    let People { client, view, .. } = people;
+    select(client, view, "mike").await;
+    view.follow(client, |view| idle(view, "mike")).await;
+    let deadline = std::time::Instant::now() + PATIENCE;
+    let read = loop {
+        let read = call(client, view, "mike", "dm_read", &json!({"conversation": conversation})).await;
+        if read.contains(text) || std::time::Instant::now() > deadline {
+            break read;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    };
+    assert!(read.contains(text), "{read}");
+}
+
+/// Bo starts over, and Matt's phone pins his new key afresh while this
+/// Claktory pins the key from before. Once the change is shown and seen,
+/// the Claktory moves, then reads Bo's rejoin and what he says after it;
+/// nothing differs, so nothing more is told.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_friends_key_the_claktory_pins_from_before_shows_on_a_device_that_pinned_them_afresh() {
+    let mut people = people().await;
+    let (offer, channel) = people.channel().await;
+    people.grant(&["dm.read"]).await;
+    let group = people.conversation_group().await;
+    people.add_leaf(&group, &offer).await;
+    people.bo.catch_up(&group).await;
+    let (bo, old) = bo_starts_over(&mut people, &group).await;
+    the_change_is_shown_and_seen(&mut people, &channel, old, bo.identity.public().0).await;
+    bo.post(&group, &people.conversation, people.generation, 1, "New phone, same Bo").await;
+    mike_reads(&mut people, "New phone, same Bo").await;
+    people.phone.share_pins(&channel, 4).await;
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert_eq!(told(&mut people.phone, &channel).await, Vec::new());
+}
+
+/// The same, with Matt giving Mike the conversation only after Bo started
+/// over: the Welcome for this Claktory, under Bo's new key, waits at the
+/// service rather than go, and the Claktory joins once it moved to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_welcome_under_a_friends_new_key_waits_until_the_claktory_has_it() {
+    let mut people = people().await;
+    let (offer, channel) = people.channel().await;
+    let group = people.conversation_group().await;
+    let (mut bo, old) = bo_starts_over(&mut people, &group).await;
+    let deadline = std::time::Instant::now() + PATIENCE;
+    while people.phone.epoch(&group) < bo.epoch(&group) {
+        assert!(std::time::Instant::now() < deadline, "Matt's phone never took Bo's rejoin");
+        people.phone.catch_up(&group).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    people.grant(&["dm.read"]).await;
+    let packages = people.phone.claim(&people.matt.clone(), &[&offer.leaf_id]).await;
+    people.phone.add(&group, packages).await;
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let factory = people.factory.clone();
+    let joined = (people.conversation.clone(), "bo".to_owned());
+    assert!(!factoryd::user_apps::dms::kept_groups(&factory).contains(&joined), "not under a key it doesn't have");
+
+    the_change_is_shown_and_seen(&mut people, &channel, old, bo.identity.public().0).await;
+    until("the leaf never joined Bo's conversation", || factoryd::user_apps::dms::kept_groups(&factory).contains(&joined)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    // Bo's phone takes Matt's add of the Claktory before it writes.
+    bo.catch_up(&group).await;
+    bo.post(&group, &people.conversation, people.generation, 1, "New phone, same Bo").await;
+    mike_reads(&mut people, "New phone, same Bo").await;
+}

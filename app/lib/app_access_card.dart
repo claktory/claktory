@@ -9,15 +9,10 @@ import 'backend.dart';
 import 'characters/character.dart';
 import 'controls.dart';
 import 'card_answer.dart'
-    show CardAnswer, PublishesAnswer, insteadLine, noComment;
+    show CardAnswer, PublishesAnswer, ReplyButton, noComment, wordsCantGoLine;
 import 'decision.dart'
-    show
-        CardAnswerBlock,
-        CardLine,
-        CardRow,
-        CommentTyped,
-        DecisionComment,
-        SubmitButton;
+    show CardAnswerBlock, CardLine, CardRow, CommentTyped, DecisionComment;
+import 'dictation.dart' show cardWordsIn;
 import 'extensions.dart' show logTime;
 import 'forms.dart' show rivetIn;
 import 'identity.dart';
@@ -93,8 +88,7 @@ class AppAccessCard extends StatefulWidget {
   State<AppAccessCard> createState() => _AppAccessCardState();
 }
 
-class _AppAccessCardState extends State<AppAccessCard>
-    with PublishesAnswer {
+class _AppAccessCardState extends State<AppAccessCard> with PublishesAnswer {
   final _comment = TextEditingController();
 
   /// Which decision is on its way.
@@ -120,6 +114,7 @@ class _AppAccessCardState extends State<AppAccessCard>
   }) async {
     if (_deciding != null) return;
     final backend = AppScope.of(context);
+    if (!await cardWordsIn(this, _comment, rethrowing: rethrowing)) return;
     setState(() {
       _deciding = approve;
       _error = null;
@@ -151,12 +146,20 @@ class _AppAccessCardState extends State<AppAccessCard>
       return null;
     }
     final busy = _deciding != null;
+    final docked = bareInDock;
     return CardAnswer(
       key: 'agent:${widget.agentId}/${widget.seq}',
-      docked: false,
+      // On focus mode's stage, its field and buttons are the stage's foot.
+      docked: docked,
+      field: docked ? _comment : null,
       yes: 'Approve',
       no: 'Decline',
       typed: _comment.text.trim().isNotEmpty,
+      // It allows exactly what it shows: words go only with Reply.
+      wordsTakeYes: false,
+      onReply: busy
+          ? null
+          : () => _decide(approve: false, reply: true, rethrowing: true),
       busy: busy,
       error: _error,
       onYes: busy ? null : () => _decide(approve: true, rethrowing: true),
@@ -353,9 +356,23 @@ class _AppAccessCardState extends State<AppAccessCard>
 
   List<Widget> _pending(Palette palette, TypeScale type, String rivetName) {
     final busy = _deciding != null;
+    const exactly = 'Approving allows exactly this, and nothing more.';
+    // On focus mode's stage the field and buttons are its foot's: what
+    // Approve does, and how the answer went, stay here.
+    if (bareInDock) {
+      return [
+        Text(
+          _error ?? exactly,
+          style: type.caption.copyWith(
+            color: _error == null ? palette.textMuted : palette.danger,
+          ),
+        ),
+      ];
+    }
     return [
-      // The field, open from the start, above the row. Once something's
-      // typed, one Submit: a reply, allowing nothing; Return too.
+      // The field, open from the start, above the row, with Reply beside
+      // it (Return too): the words as a reply, allowing nothing. Approve
+      // takes none, so it's off while there are some; Decline takes them.
       CardAnswerBlock(
         field: (focus) => DecisionComment(
           controller: _comment,
@@ -363,6 +380,10 @@ class _AppAccessCardState extends State<AppAccessCard>
           agent: rivetName,
           enabled: !busy,
           onSubmit: _submit,
+          attach: ReplyButton(
+            controller: _comment,
+            onReply: busy ? null : _submit,
+          ),
         ),
         row: CommentTyped(
           controller: _comment,
@@ -372,24 +393,21 @@ class _AppAccessCardState extends State<AppAccessCard>
                   (_deciding != null
                       ? 'Sending…'
                       : typed
-                      ? insteadLine('approving')
-                      : 'Approving allows exactly this, and nothing more.'),
+                      ? wordsCantGoLine('Approve')
+                      : exactly),
               color: _error == null ? null : palette.danger,
             ),
             quiet: [
-              if (!typed)
-                Button(
-                  label: 'Decline',
-                  onPressed: busy ? null : () => _decide(approve: false),
-                ),
+              Button(
+                label: 'Decline',
+                onPressed: busy ? null : () => _decide(approve: false),
+              ),
             ],
-            primary: typed
-                ? SubmitButton(onPressed: busy ? null : _submit)
-                : Button(
-                    label: 'Approve',
-                    primary: true,
-                    onPressed: busy ? null : () => _decide(approve: true),
-                  ),
+            primary: Button(
+              label: 'Approve',
+              primary: true,
+              onPressed: busy || typed ? null : () => _decide(approve: true),
+            ),
           ),
         ),
       ),

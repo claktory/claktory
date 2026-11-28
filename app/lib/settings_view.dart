@@ -21,6 +21,8 @@ import 'claktory_identity.dart'
         claktoryNameInText;
 import 'controls.dart';
 import 'device_kind.dart' show thisDeviceKindForHello;
+import 'device_activity.dart'
+    show DeviceActivitySettings, deviceActivityAvailable;
 import 'devices.dart';
 import 'diagnostics.dart' show DiagnosticsSettings;
 import 'find.dart' show FindScope;
@@ -39,6 +41,7 @@ import 'model_select.dart' show ModelSelect;
 import 'mobile/navigation.dart';
 import 'mobile/presentation.dart' show SheetAction, showActions;
 import 'move.dart' show BackendMove, MoveSettingRow;
+import 'focus_layout_settings.dart';
 import 'notification_settings.dart'
     show NotificationSettingsView, notificationsSummary;
 import 'pane_chrome.dart';
@@ -49,6 +52,8 @@ import 'remove_mac.dart';
 import 'report_types.dart' show ReportTypesSettings, reportTypesAvailable;
 import 'scope.dart';
 import 'secrets.dart';
+import 'shortcuts.dart' show knowsShortcuts;
+import 'shortcuts_settings.dart';
 import 'setup.dart' show SetupScope, thisComputer;
 import 'transcript.dart';
 import 'tell_rivet.dart';
@@ -110,7 +115,12 @@ int _claktoriesSaved(BuildContext context) =>
 
 /// The section each Claktory's Settings last showed in this session, which
 /// it opens on again: nothing kept once the app quits.
-final _settingsShown = Expando<String>('settings shown');
+final _settingsShown = Expando<ValueNotifier<String?>>('settings shown');
+
+/// The section [backend]'s Settings shows, or last showed; null before it
+/// showed any.
+ValueNotifier<String?> settingsShownOf(Backend backend) =>
+    _settingsShown[backend] ??= ValueNotifier(null);
 
 /// The device's own kind, as Settings names its row: "This Mac".
 String get thisDeviceTitle => 'This $thisDeviceKind';
@@ -146,6 +156,13 @@ class _SettingsFrameState extends State<_SettingsFrame> {
   void initState() {
     super.initState();
     _query.addListener(_queried);
+    _sectionSearch.addListener(_sectionSearchChanged);
+  }
+
+  /// ⌘F's field changed hands: the find scope's follows, so a ⌘F from
+  /// anywhere in Settings (its own list too) goes there.
+  void _sectionSearchChanged() {
+    if (mounted) setState(() {});
   }
 
   @override
@@ -156,7 +173,7 @@ class _SettingsFrameState extends State<_SettingsFrame> {
     if (place == _place) return;
     _place?.removeListener(_wanted);
     // Opens on the section last shown in this session, else Profile.
-    _selected = _settingsShown[backend] ?? 'profile';
+    _selected = settingsShownOf(backend).value ?? 'profile';
     _place = place..addListener(_wanted);
     _wanted();
   }
@@ -167,6 +184,7 @@ class _SettingsFrameState extends State<_SettingsFrame> {
     _query.dispose();
     _searchFocus.dispose();
     _indexFocus.dispose();
+    _sectionSearch.dispose();
     super.dispose();
   }
 
@@ -193,7 +211,7 @@ class _SettingsFrameState extends State<_SettingsFrame> {
 
   /// Shows [section], and [setting] in it glowing.
   void _open(String section, [String setting = '']) {
-    _settingsShown[AppScope.of(context)] = section;
+    settingsShownOf(AppScope.of(context)).value = section;
     setState(() {
       _selected = section;
       _paged = true;
@@ -225,12 +243,16 @@ class _SettingsFrameState extends State<_SettingsFrame> {
   }
 
   void _focusSearch() {
-    _searchFocus.requestFocus();
-    _query.selection = TextSelection(
+    // A section with a search of its own while it shows: there.
+    final (field, words) = _sectionSearch.own ?? (_searchFocus, _query);
+    field.requestFocus();
+    words.selection = TextSelection(
       baseOffset: 0,
-      extentOffset: _query.text.length,
+      extentOffset: words.text.length,
     );
   }
+
+  final _sectionSearch = SectionSearch();
 
   @override
   Widget build(BuildContext context) {
@@ -258,64 +280,70 @@ class _SettingsFrameState extends State<_SettingsFrame> {
                   },
                 ),
           },
-          child: WorkbenchSettings(
+          child: _SectionSearchScope(
+            search: _sectionSearch,
             // Find (⌘F, the iPad header's magnifier) goes to the search field,
             // what's in it selected.
-            child: FindScope.field(
-              field: _searchFocus,
-              words: _query,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  if (!widget.inPane)
-                    WindowDrag(
-                      child: Container(
-                        height: titleBarHeight,
-                        padding: const EdgeInsets.only(
-                          left: Space.xl,
-                          right: Space.m,
-                        ),
-                        decoration: BoxDecoration(
-                          border: Border(
-                            bottom: BorderSide(color: palette.hairline),
+            child: WorkbenchSettings(
+              child: FindScope.field(
+                field: _sectionSearch.own?.$1 ?? _searchFocus,
+                words: _sectionSearch.own?.$2 ?? _query,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (!widget.inPane)
+                      WindowDrag(
+                        child: Container(
+                          height: titleBarHeight,
+                          padding: const EdgeInsets.only(
+                            left: Space.xl,
+                            right: Space.m,
                           ),
-                        ),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                'Settings',
-                                style: TypeScale.of(context).label.copyWith(
-                                  color: palette.text,
-                                  fontWeight: FontWeight.w600,
+                          decoration: BoxDecoration(
+                            border: Border(
+                              bottom: BorderSide(color: palette.hairline),
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  'Settings',
+                                  style: TypeScale.of(context).label.copyWith(
+                                    color: palette.text,
+                                    fontWeight: FontWeight.w600,
+                                  ),
                                 ),
                               ),
-                            ),
-                            Button(label: 'Done', onPressed: _close),
-                          ],
+                              Button(label: 'Done', onPressed: _close),
+                            ],
+                          ),
                         ),
                       ),
+                    Expanded(
+                      child: ListenableBuilder(
+                        listenable: scope.backend.workspace,
+                        builder: (context, _) {
+                          final sections = settingsSectionsOf(
+                            context,
+                            scope.backend.workspace.workspace,
+                          );
+                          return LayoutBuilder(
+                            builder: (context, constraints) {
+                              _wide = settingsWide(
+                                context,
+                                constraints.maxWidth,
+                              );
+                              return _wide
+                                  ? _wideLayout(context, sections)
+                                  : _narrowLayout(context, sections);
+                            },
+                          );
+                        },
+                      ),
                     ),
-                  Expanded(
-                    child: ListenableBuilder(
-                      listenable: scope.backend.workspace,
-                      builder: (context, _) {
-                        final sections = settingsSectionsOf(
-                          context,
-                          scope.backend.workspace.workspace,
-                        );
-                        return LayoutBuilder(
-                          builder: (context, constraints) {
-                            _wide = settingsWide(context, constraints.maxWidth);
-                            return _wide
-                                ? _wideLayout(context, sections)
-                                : _narrowLayout(context, sections);
-                          },
-                        );
-                      },
-                    ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
@@ -644,6 +672,55 @@ class _SectionBodyState extends State<_SectionBody> {
   }
 }
 
+/// Where ⌘F goes in Settings while a section with a search of its own
+/// shows (Device activity's): its field, rather than Search Settings.
+class SectionSearch extends ChangeNotifier {
+  (FocusNode, TextEditingController)? own;
+
+  /// [field] and [words] are where ⌘F goes from now on.
+  void take({required FocusNode field, required TextEditingController words}) {
+    own = (field, words);
+    _changed();
+  }
+
+  /// [field]'s section is gone: Search Settings again, unless another took
+  /// it since.
+  void release(FocusNode field) {
+    if (own?.$1 != field) return;
+    own = null;
+    _changed();
+  }
+
+  var _disposed = false;
+
+  /// Told after the frame: a section takes and releases it while it's
+  /// built and taken down, when Settings can't be built again.
+  void _changed() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!_disposed) notifyListeners();
+    });
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
+
+  /// The one above [context], in Settings on a Mac or an iPad.
+  static SectionSearch? maybeOf(BuildContext context) =>
+      context.getInheritedWidgetOfExactType<_SectionSearchScope>()?.search;
+}
+
+class _SectionSearchScope extends InheritedWidget {
+  const _SectionSearchScope({required this.search, required super.child});
+
+  final SectionSearch search;
+
+  @override
+  bool updateShouldNotify(_SectionSearchScope old) => search != old.search;
+}
+
 /// A section of Settings: its title, its [id] (as show_screen and links
 /// name it: its title in lower case unless given), what's in it, its glyph,
 /// a word on what it's set to (on a narrow list's row), and what search
@@ -750,7 +827,13 @@ List<SettingsSection> settingsSectionsOf(
       SettingsSection(
         title: 'Account',
         glyph: lucide('globe'),
-        summary: workspace.account.email,
+        summary:
+            workspace.account.state ==
+                    ClaktoryAccountState
+                        .CLAKTORY_ACCOUNT_STATE_AWAITING_APPROVAL &&
+                workspace.account.switchingTo.isEmpty
+            ? 'Waiting for approval'
+            : workspace.account.email,
         words: const ['email', 'sign out', 'claktory.com'],
         entries: const [
           SettingEntry('Email'),
@@ -950,6 +1033,16 @@ List<SettingsSection> settingsSectionsOf(
       ],
       children: [DevicesSettings(workspace: workspace)],
     ),
+    // What each device did here, where the Claktory keeps it.
+    if (deviceActivityAvailable(workspace))
+      SettingsSection(
+        title: 'Device activity',
+        id: 'device-activity',
+        group: 2,
+        glyph: lucide('activity'),
+        words: const ['activity', 'log', 'history', 'who', 'audit'],
+        children: const [DeviceActivitySettings()],
+      ),
     // The kinds of report pipes forward, where Claktory has them as data
     // (Workspace.report_type_rules). Its id stays "pipes", as show_screen
     // names it.
@@ -984,6 +1077,13 @@ List<SettingsSection> settingsSectionsOf(
         title: "Claktory's browser",
         group: 2,
         glyph: lucide('monitor'),
+        words: const ['agents', 'look only'],
+        entries: const [
+          SettingEntry("Agents' browsers"),
+          SettingEntry('Browser hours', words: ['set hours']),
+          SettingEntry('Time zone and languages'),
+          SettingEntry('Browser log'),
+        ],
         children: [AgentBrowserSettings(workspace: workspace)],
       ),
     SettingsSection(
@@ -1003,9 +1103,16 @@ List<SettingsSection> settingsSectionsOf(
       title: 'Display',
       group: 3,
       glyph: lucide('monitor'),
-      entries: const [
-        SettingEntry('Panes agents can open', id: 'panes'),
-        SettingEntry('Highlights', id: 'highlights', words: ['glow']),
+      entries: [
+        const SettingEntry('Panes agents can open', id: 'panes'),
+        const SettingEntry('Highlights', id: 'highlights', words: ['glow']),
+        // Focus mode is Needs you's on a wider screen: a phone has none.
+        if (!isPhoneLayout(context))
+          const SettingEntry(
+            'Focus mode',
+            id: 'focus-layout',
+            words: ['list', 'conversation', 'reviews', 'requests'],
+          ),
       ],
       children: [
         SettingAnchor(
@@ -1016,8 +1123,26 @@ List<SettingsSection> settingsSectionsOf(
           id: 'highlights',
           child: _Highlights(workspace: workspace),
         ),
+        if (!isPhoneLayout(context))
+          SettingAnchor(
+            id: 'focus-layout',
+            child: FocusLayoutSettings(workspace: workspace),
+          ),
       ],
     ),
+    // Keys and mouse buttons, where there are any: never on a phone.
+    if (knowsShortcuts(workspace) && !isPhoneLayout(context))
+      SettingsSection(
+        title: 'Shortcuts',
+        group: 3,
+        glyph: lucide('keyboard'),
+        words: const ['keyboard', 'keys', 'mouse', 'buttons'],
+        entries: const [
+          SettingEntry('Back', id: 'shortcut-back'),
+          SettingEntry('Forward', id: 'shortcut-forward'),
+        ],
+        children: [ShortcutSettings(workspace: workspace)],
+      ),
     // Advanced diagnostics, from a backend that records them.
     if (workspace.hasDiagnostics())
       SettingsSection(
@@ -1041,6 +1166,11 @@ SettingsSection _deviceSection(BuildContext context, Workspace workspace) {
   // The Mac that runs the Claktory: its version is General's, since the
   // two update together.
   final ownMac = backend.localBackend && backend.target == null;
+  // This device's own sign-in: on one whose Claktory runs elsewhere, and on
+  // a Mac, which may have signed in through its own Claktory and needs its
+  // email to approve what joins the account.
+  final deviceAccount =
+      !backend.localBackend || defaultTargetPlatform == TargetPlatform.macOS;
   final textSize = !zoomsHere && defaultTargetPlatform == TargetPlatform.iOS;
   final files = keepsFiles(backend);
   final remove = canRemoveThisMac(context);
@@ -1061,9 +1191,7 @@ SettingsSection _deviceSection(BuildContext context, Workspace workspace) {
         : ExtensionGlyph(icon: icon, name: '', color: color),
     summary: ownMac ? '' : versionLabel(version),
     entries: [
-      // This device's own sign-in, first: on one
-      // whose Claktory runs elsewhere.
-      if (!backend.localBackend)
+      if (deviceAccount)
         const SettingEntry(
           'Claktory account',
           id: 'device-account',
@@ -1109,7 +1237,7 @@ SettingsSection _deviceSection(BuildContext context, Workspace workspace) {
         ),
     ],
     children: [
-      if (!backend.localBackend)
+      if (deviceAccount)
         const SettingAnchor(id: 'device-account', child: DeviceAccountRow()),
       if (!ownMac)
         SettingAnchor(id: 'app-version', child: _ThisAppVersion(version)),
@@ -1243,7 +1371,7 @@ class _PhoneSettingsState extends State<_PhoneSettings> {
   }
 
   void _open(String id, [String setting = '']) {
-    _settingsShown[AppScope.of(context)] = id;
+    settingsShownOf(AppScope.of(context)).value = id;
     PhoneRoutes.of(context)?.push<void>(
       PhoneRoute(
         id: 'settings:$id',

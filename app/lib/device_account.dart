@@ -105,8 +105,14 @@ typedef DeviceSignInStarted = ({
   String codeFrom,
 });
 
-/// Whose account this device is signed in to.
-typedef DeviceAccountIdentity = ({String accountId, String email, String name});
+/// Whose account this device is signed in to, and whether a Claktory
+/// vouched for it ([DeviceAccount.vouched]).
+typedef DeviceAccountIdentity = ({
+  String accountId,
+  String email,
+  String name,
+  bool vouched,
+});
 
 /// One of the account's Claktories, as the service last heard from it.
 class AccountClaktory {
@@ -254,8 +260,9 @@ class DeviceAccountService {
     );
   }
 
-  /// Finishes the sign-in [requestId] with the emailed [code].
-  Future<({String accountId, String email})> verify({
+  /// Finishes the sign-in [requestId] with the emailed [code] (or the one
+  /// this Mac's Claktory got when it vouched): [vouched] says which.
+  Future<({String accountId, String email, bool vouched})> verify({
     required String requestId,
     required String code,
   }) async {
@@ -266,6 +273,7 @@ class DeviceAccountService {
     return (
       accountId: answer['account_id'] as String? ?? '',
       email: answer['email'] as String? ?? '',
+      vouched: answer['vouched'] == true,
     );
   }
 
@@ -278,6 +286,7 @@ class DeviceAccountService {
         accountId: answer['account_id'] as String? ?? '',
         email: answer['email'] as String? ?? '',
         name: answer['name'] as String? ?? '',
+        vouched: answer['vouched'] == true,
       );
     } on AccountServiceError catch (error) {
       if (error.status == 401 && error.code == 'unauthorized') return null;
@@ -513,6 +522,17 @@ class DeviceAccount extends ChangeNotifier {
   String get email => _email;
   bool get signedIn => _email.isNotEmpty;
 
+  /// Whether it's signed in through this Mac's own Claktory rather than by
+  /// email, as the service last said ([check]): such a device can't
+  /// approve what joins the account until it signs in by email. Null when
+  /// it isn't known yet, or it isn't signed in. Never kept.
+  bool? get vouched => signedIn ? _vouched : null;
+  bool? _vouched;
+
+  /// Whether its key is in [AccountKeyVault]: only such a device can have
+  /// signed in through this Mac's own Claktory.
+  bool get keptInVault => _vaulted;
+
   /// The account service it signs in with.
   String get service => _service.isEmpty ? defaultAccountService : _service;
 
@@ -584,6 +604,7 @@ class DeviceAccount extends ChangeNotifier {
     );
     _awaiting = null;
     _email = signedIn.email.isNotEmpty ? signedIn.email : awaiting.email;
+    _vouched = signedIn.vouched;
     _removed = false;
     _autoVouch = true;
     _assertions.clear();
@@ -621,7 +642,7 @@ class DeviceAccount extends ChangeNotifier {
       key,
       normal.isEmpty ? defaultAccountService : normal,
     );
-    final ({String accountId, String email}) signedIn;
+    final ({String accountId, String email, bool vouched}) signedIn;
     try {
       signedIn = await api.verify(requestId: requestId, code: code.trim());
     } on AccountServiceError catch (error) {
@@ -638,6 +659,7 @@ class DeviceAccount extends ChangeNotifier {
     _vaulted = true;
     _awaiting = null;
     _email = signedIn.email.isNotEmpty ? signedIn.email : email;
+    _vouched = signedIn.vouched;
     _removed = false;
     _autoVouch = true;
     _assertions.clear();
@@ -719,10 +741,13 @@ class DeviceAccount extends ChangeNotifier {
     final me = await _whileSignedIn(() => _api.me());
     if (me == null) {
       _signedOut();
-    } else if (me.email.isNotEmpty && me.email != _email) {
-      _email = me.email;
-      _kept();
+      return;
     }
+    final changed =
+        (me.email.isNotEmpty && me.email != _email) || me.vouched != _vouched;
+    if (me.email.isNotEmpty) _email = me.email;
+    _vouched = me.vouched;
+    if (changed) _kept();
   }
 
   Future<T> _whileSignedIn<T>(Future<T> Function() call) async {
@@ -812,6 +837,7 @@ class DeviceAccount extends ChangeNotifier {
 
   void _signedOut() {
     _email = '';
+    _vouched = null;
     _awaiting = null;
     _assertions.clear();
     _kept();

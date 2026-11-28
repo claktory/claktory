@@ -5,12 +5,15 @@ import 'package:factory_app/app_grant_card.dart';
 import 'package:factory_app/ask_card.dart';
 import 'package:factory_app/backend.dart' show RequestFailure;
 import 'package:factory_app/card_answer.dart';
+import 'package:factory_app/controls.dart' show Button;
 import 'package:factory_app/decision.dart' show DecisionComment;
 import 'package:factory_app/keep_awake_card.dart';
 import 'package:factory_app/pairing_card.dart';
 import 'package:factory_app/pipe_start.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/secrets.dart';
+import 'package:fixnum/fixnum.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -290,10 +293,65 @@ void main() {
     expect(harness.last.approveDevice.number, '0427');
   });
 
-  testWidgets("a secret request's secrets are its choices, numbered in "
-      'place; choosing sends nothing, and yes gives the one chosen', (
+  testWidgets("on a phone's Needs you, a secret request's thumb row is "
+      'Dismiss and Ask Rivet; Add it yourself is a 50pt button in the page', (
     tester,
   ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final harness = Harness(
+      Workspace(
+        agents: [
+          Agent(id: 'june', name: 'June', modelAvailable: true),
+          Agent(id: 'rivet', name: 'Rivet', modelAvailable: true),
+        ],
+        vault: VaultState(exists: true, unlocked: true),
+      ),
+    );
+    final answer = ValueNotifier<CardAnswer?>(null);
+    addTearDown(answer.dispose);
+    await harness.show(
+      tester,
+      size: const Size(393, 852),
+      home: AnswerDock(
+        answer: answer,
+        bare: true,
+        child: SingleChildScrollView(
+          child: SecretRequestCard(
+            SecretRequest(
+              id: 'r3',
+              agentId: 'june',
+              adminAgentId: 'rivet',
+              adminCanChoose: true,
+              newSecret: NewSecret(
+                name: 'Break-glass key',
+                variables: [
+                  SecretVariable(name: 'CLAKTORY_BREAKGLASS_KEY', file: true),
+                ],
+              ),
+              state: SecretRequestState.SECRET_REQUEST_STATE_PENDING,
+            ),
+            shownIn: 'june',
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect((answer.value?.yes, answer.value?.no), ('Ask Rivet', 'Dismiss'));
+    // Nothing for the ⋯: the other way is in the page.
+    expect(answer.value?.leading, isNull);
+    final add = find.widgetWithText(Button, 'Add it yourself');
+    expect(tester.getSize(add).height, 50);
+    await tester.tap(add);
+    await tester.pump();
+    await tester.pump();
+    expect(answer.value?.yes, 'Add and give to June');
+    expect(tester.getSize(find.widgetWithText(Button, 'Ask Rivet')).height, 50);
+  });
+
+  testWidgets("a secret request's other way is Choose from your secrets…; "
+      'choosing sends nothing, and yes gives the one chosen', (tester) async {
     final harness = Harness(
       Workspace(
         agents: [Agent(id: 'june', name: 'June', modelAvailable: true)],
@@ -338,22 +396,21 @@ void main() {
       ),
     );
     expect(answer.value?.yes, 'Give CF_DNS to June');
+    // No list of every secret: with no admin agent to ask, the
+    // person's own, searched, beside the yes.
+    expect(answer.value!.choices, isEmpty);
+    expect(answer.value!.leading?.label, 'Choose from your secrets…');
+    answer.value!.leading!.run();
+    await pumpFrames(tester);
     // A website login is given only in Settings → Secrets: not here.
-    expect(
-      [for (final c in answer.value!.choices) (c.label, c.chosen)],
-      [('CF_DNS', true), ('GITHUB', false)],
-    );
-    // The list in place, numbered for 1 to 9; no Give another… sheet.
-    expect(find.text('Or give one of yours'), findsOneWidget);
-    expect(find.text('Give another…'), findsNothing);
-    answer.value!.choices[1].choose();
-    await tester.pump();
-    await tester.pump();
+    expect(find.text('Shop login'), findsNothing);
+    await tester.tap(find.text('GITHUB'));
+    await pumpFrames(tester);
     expect(
       harness.backend.sent.where((m) => m.hasDecideSecretRequest()),
       isEmpty,
     );
-    expect(answer.value!.choices[1].chosen, isTrue);
+    expect(answer.value?.yes, 'Give GITHUB to June');
     await answer.value!.onYes!();
     expect(harness.last.decideSecretRequest.secretId, 'gh');
   });
@@ -370,6 +427,43 @@ void main() {
       state: AskPersonState.ASK_PERSON_STATE_PENDING,
       revision: 1,
     );
+
+    testWidgets('standing alone at the largest text, its title grows as a '
+        "phone header's does, its body in full", (tester) async {
+      final h = harness();
+      tester.platformDispatcher.textScaleFactorTestValue = 3.1;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final answer = ValueNotifier<CardAnswer?>(null);
+      addTearDown(answer.dispose);
+      Future<double> scales(String text, {required bool bare}) async {
+        // A card of its own each time.
+        await tester.pumpWidget(const SizedBox());
+        await h.show(
+          tester,
+          size: const Size(320, 568),
+          home: AnswerDock(
+            answer: answer,
+            bare: bare,
+            child: SingleChildScrollView(
+              child: AskPersonCard(
+                approval()
+                  ..title = 'Questionnaire'
+                  ..body = 'Fill it in',
+                agentId: 'june',
+                seq: 7,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        return MediaQuery.textScalerOf(tester.element(find.text(text)))
+            .scale(1);
+      }
+
+      expect(await scales('Questionnaire', bare: true), 1.6);
+      expect(await scales('Fill it in', bare: true), 3.1);
+      expect(await scales('Questionnaire', bare: false), 3.1);
+    });
 
     testWidgets("in a dock, its field, yes and no are the dock's, and what's "
         "typed is the card's draft", (tester) async {
@@ -467,6 +561,102 @@ void main() {
       expect(answer.value?.yes, 'Run anyway');
       await answer.value!.onYes!();
       expect(h.last.answerAsk.confirmed, isTrue);
+    });
+  });
+
+  group("a question's talk, standing alone", () {
+    Harness harness() => Harness(
+      Workspace(
+        highlights: true,
+        agents: [
+          Agent(
+            id: 'june',
+            name: 'June',
+            color: 'violet',
+            modelAvailable: true,
+          ),
+        ],
+      ),
+    );
+    Future<void> show(
+      WidgetTester tester,
+      Harness h,
+      AskPerson ask, {
+      bool bare = true,
+      bool answerNew = false,
+    }) async {
+      final answer = ValueNotifier<CardAnswer?>(null);
+      addTearDown(answer.dispose);
+      await h.show(
+        tester,
+        home: AnswerDock(
+          answer: answer,
+          bare: bare,
+          answerNew: answerNew,
+          child: SingleChildScrollView(
+            child: AskPersonCard(ask, agentId: 'june', seq: 7),
+          ),
+        ),
+      );
+      await tester.pump();
+    }
+
+    AskPerson replied() => AskPerson(
+      id: 'q7',
+      title: 'Which branch?',
+      state: AskPersonState.ASK_PERSON_STATE_ANSWERED,
+      replied: true,
+      awaitsAgent: true,
+      answer: 'The one from Monday',
+      decidedMs: Int64(DateTime(2026, 11, 19, 13, 4).millisecondsSinceEpoch),
+    );
+
+    testWidgets("a reply waiting on its agent is the talk's newest turn, "
+        'Sent; in a conversation, how the card ended', (tester) async {
+      final h = harness();
+      await show(tester, h, replied());
+      expect(find.textContaining(RegExp(r'^You · .* · Sent$')), findsOneWidget);
+      expect(find.text('The one from Monday'), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox());
+      await show(tester, h, replied(), bare: false);
+      expect(find.textContaining('Sent'), findsNothing);
+      expect(find.text('The one from Monday'), findsOneWidget);
+    });
+
+    testWidgets("its agent's answer since the person's reply is New, and "
+        'glows once', (tester) async {
+      final h = harness();
+      final ask = AskPerson(
+        id: 'q7',
+        title: 'Which branch?',
+        state: AskPersonState.ASK_PERSON_STATE_PENDING,
+        thread: [
+          AskThreadMessage(text: 'The one from Monday'),
+          AskThreadMessage(text: 'Merged it.', fromAgent: true),
+        ],
+      );
+      final glows = <String>[];
+      h.backend.highlights.addListener(() {
+        for (final glow in h.backend.highlights.glows) {
+          if (!glows.contains(glow.key)) glows.add(glow.key);
+        }
+      });
+      await show(tester, h, ask, answerNew: true);
+      await tester.pump();
+      expect(find.textContaining(RegExp(r'^June · New$')), findsOneWidget);
+      expect(glows, ['talk:june/7/2']);
+      // Shown again, it's still New but doesn't glow again.
+      await tester.pump(const Duration(seconds: 2));
+      glows.clear();
+      await tester.pumpWidget(const SizedBox());
+      await show(tester, h, ask, answerNew: true);
+      await tester.pump();
+      expect(find.textContaining('New'), findsOneWidget);
+      expect(glows, isEmpty);
+      await tester.pumpWidget(const SizedBox());
+      await show(tester, h, ask);
+      expect(find.textContaining('New'), findsNothing);
     });
   });
 }

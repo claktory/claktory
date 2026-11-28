@@ -181,7 +181,7 @@ BackgroundTask _signing() {
     command: 'scripts/sign-release.sh ~/.factory/releases/v0.1.28',
     started: Int64(started.millisecondsSinceEpoch),
     running: true,
-    logPath: '/Users/matt/.factory/agents/pericolo/tasks/task-4.log',
+    logPath: '/Users/me/.factory/agents/pericolo/tasks/task-4.log',
     logTail:
         'Signing with the Developer ID…\n'
         "Sent to Apple's notary service.\n"
@@ -202,7 +202,7 @@ BackgroundTask _build() {
           .millisecondsSinceEpoch,
     ),
     status: 'exit 0',
-    logPath: '/Users/matt/.factory/agents/pericolo/tasks/task-3.log',
+    logPath: '/Users/me/.factory/agents/pericolo/tasks/task-3.log',
     logTail:
         'Building factoryd (release)…\n'
         'Building Claktory.app…\n'

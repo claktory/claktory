@@ -607,6 +607,30 @@ pub struct Pin {
 /// The most taken-off leaves a pin keeps (`Pin::taken_off`).
 pub const TAKEN_OFF_MOST: usize = 128;
 
+/// A friend's key as the person's Claktory pins it, told to their devices
+/// when one of them pins another (`Pins::differing`), with the device list
+/// that key signed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HeldPin {
+    pub account: String,
+    pub identity: IdentityPublic,
+    #[serde(default)]
+    pub device_list: Option<Vec<u8>>,
+}
+
+/// What a device did with its Claktory's pin of a friend
+/// (`Pins::claktory_pinned`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Claktory {
+    /// Nothing: the same key, or one known here as before.
+    Same,
+    /// Kept as a key before, without a notice: the person had verified the
+    /// key pinned here.
+    Recorded,
+    /// Kept as a key before, and the friend's key shows as changed from it.
+    Flagged,
+}
+
 /// A key an account had before, as it was when the person's devices moved
 /// off it (`Pin::previous`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -972,6 +996,64 @@ impl Pins {
         self.reparse()
     }
 
+    /// What a Claktory, having taken `theirs` from one of the person's
+    /// devices (`import`), still pins differently for a friend: a key that
+    /// device doesn't have and this one doesn't know as replaced by the
+    /// device's. Told back to the person's devices (`claktory_pinned`), so
+    /// a device that pinned a friend afresh, from what the service gave it
+    /// after the person started over, sees when that differs from what
+    /// their Claktory has held all along. Never the person's own account
+    /// (`own`), whose key changes only through their devices.
+    pub fn differing(&self, theirs: &Pins, own: &str) -> Vec<HeldPin> {
+        theirs
+            .pins
+            .iter()
+            .filter(|(account, _)| account.as_str() != own)
+            .filter_map(|(account, their)| {
+                let ours = self.pins.get(account)?;
+                (ours.identity != their.identity && !ours.replaced(&their.identity)).then(|| HeldPin {
+                    account: account.clone(),
+                    identity: ours.identity,
+                    device_list: ours.device_list.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// The person's Claktory pins `held` for a friend (`differing`): kept
+    /// here as one of their previous keys, with its list, which must be one
+    /// that key signed for that account. Unless the person verified the key
+    /// pinned here, it shows as a key change from the Claktory's (not yet
+    /// seen, so sending waits; `undo_change` goes back to it). The next pins
+    /// this device shares then move the Claktory (`import`: theirs names its
+    /// key as one before). Nothing for an account not pinned here, the
+    /// person's own (`own`), the key pinned here, or one known here as
+    /// replaced or refused.
+    pub fn claktory_pinned(&mut self, held: &HeldPin, own: &str) -> Result<Claktory, Error> {
+        let Some(pin) = self.pins.get_mut(&held.account) else { return Ok(Claktory::Same) };
+        if held.account == own || pin.identity == held.identity || pin.replaced(&held.identity) || pin.refused.contains(&held.identity) {
+            return Ok(Claktory::Same);
+        }
+        let bytes = held.device_list.as_deref().ok_or_else(|| refused("a Claktory's pin without its device list"))?;
+        let list = SignedDeviceList::from_bytes(bytes)?;
+        if list.identity != held.identity || list.list.account_id != held.account {
+            return Err(refused("a Claktory's pin whose device list isn't from that key"));
+        }
+        pin.previous.push(Previous {
+            identity: held.identity,
+            device_list: Some(bytes.to_vec()),
+            highest_version: list.list.version,
+            verified: false,
+            mismatched: false,
+        });
+        if pin.verified {
+            return Ok(Claktory::Recorded);
+        }
+        pin.changed_unseen = true;
+        pin.changed_from = Some(held.identity);
+        Ok(Claktory::Flagged)
+    }
+
     /// Parses the kept lists again (after reading the pins back).
     pub fn reparse(&mut self) -> Result<(), Error> {
         self.lists.clear();
@@ -1195,6 +1277,62 @@ mod tests {
         assert_eq!(lied.get("bo").unwrap().identity, lie.public());
         assert!(lied.get("bo").unwrap().retired.is_empty());
         lied.key_changed("bo", real.public()).unwrap();
+    }
+
+    /// After the person starts over, their device pins a friend afresh from
+    /// what the service gives it, while their Claktory still pins the key
+    /// from before. The Claktory tells the device, which shows the change
+    /// from that key (sending waits; "didn't match" goes back to it), or
+    /// with the key verified only keeps it as one before. The device's next
+    /// pins move the Claktory. A device behind the Claktory isn't told, nor
+    /// is the person's own key, and a list not from the key is refused.
+    #[test]
+    fn a_claktorys_earlier_pin_of_a_friend_shows_as_a_change_on_a_device_that_pinned_them_afresh() {
+        let (matt, matt_new, old, new) =
+            (IdentityKey::generate().unwrap(), IdentityKey::generate().unwrap(), IdentityKey::generate().unwrap(), IdentityKey::generate().unwrap());
+        let mut claktory = Pins::default();
+        claktory.first_contact("matt", matt.public()).unwrap();
+        claktory.first_contact("bo", old.public()).unwrap();
+        let old_list = list(&old, "bo", 3, &[(LeafKind::Device, "phone", [2; 32])]);
+        claktory.accept_list("bo", &old_list).unwrap();
+        let mut device = Pins::default();
+        device.first_contact("matt", matt_new.public()).unwrap();
+        device.first_contact("bo", new.public()).unwrap();
+        device.accept_list("bo", &list(&new, "bo", 1, &[(LeafKind::Device, "new-phone", [4; 32])])).unwrap();
+
+        claktory.import(&device).unwrap();
+        assert_eq!(claktory.get("bo").unwrap().identity, old.public(), "a device's say-so alone moves nothing");
+        let told = claktory.differing(&device, "matt");
+        assert_eq!(told, vec![HeldPin { account: "bo".to_owned(), identity: old.public(), device_list: Some(old_list.clone()) }]);
+
+        let mut verified = device.clone();
+        verified.verified("bo", &new.public()).unwrap();
+        let mut forged = told[0].clone();
+        forged.device_list = Some(list(&new, "bo", 7, &[]));
+        assert!(device.claktory_pinned(&forged, "matt").is_err(), "a list another key signed");
+        assert_eq!(device.get("bo").unwrap().previous, Vec::new());
+        assert_eq!(device.claktory_pinned(&told[0], "matt").unwrap(), Claktory::Flagged);
+        let pin = device.get("bo").unwrap();
+        assert_eq!((pin.identity, pin.changed_unseen, pin.changed_from), (new.public(), true, Some(old.public())));
+        assert!(!device.can_send("bo"), "sending waits for the notice");
+        assert_eq!(device.claktory_pinned(&told[0], "matt").unwrap(), Claktory::Same, "once");
+        assert_eq!(verified.claktory_pinned(&told[0], "matt").unwrap(), Claktory::Recorded);
+        let pin = verified.get("bo").unwrap();
+        assert!(pin.verified && !pin.changed_unseen && pin.replaced(&old.public()));
+
+        let mut undone = device.clone();
+        undone.undo_change("bo", &old.public()).unwrap();
+        assert_eq!((undone.get("bo").unwrap().identity, undone.get("bo").unwrap().highest_version), (old.public(), 3));
+
+        device.seen("bo");
+        claktory.import(&device).unwrap();
+        let moved = claktory.get("bo").unwrap();
+        assert_eq!((moved.identity, moved.changed_unseen, moved.changed_from), (new.public(), true, Some(old.public())));
+        assert!(moved.replaced(&old.public()) && claktory.differing(&device, "matt").is_empty());
+        let mut behind = Pins::default();
+        behind.first_contact("bo", old.public()).unwrap();
+        assert!(claktory.differing(&behind, "matt").is_empty(), "a device behind the Claktory isn't told");
+        assert_eq!(behind.claktory_pinned(&HeldPin { account: "matt".to_owned(), identity: matt.public(), device_list: None }, "matt").unwrap(), Claktory::Same);
     }
 
     /// The other side of E11-3: a key a commit this endpoint holds proves

@@ -12,7 +12,8 @@ import 'backend.dart' show RequestFailure;
 import 'card_answer.dart' show AnswerNotSent, CardAnswer, PublishesAnswer;
 import 'controls.dart';
 import 'identity.dart';
-import 'mobile/lines.dart' show ControlsLine;
+import 'decision.dart' show CardLine, CardRow;
+import 'mobile/needs_you_phone.dart' show phoneThumbRow;
 import 'protocol/factory/v1/factory.pb.dart';
 import 'scope.dart';
 import 'usage.dart';
@@ -105,7 +106,6 @@ class _ProviderWaitCardState extends State<ProviderWaitCard>
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
-    final caption = TextStyles.caption;
     final workspace = AppScope.of(context).workspace.workspace;
     final wait = widget.wait;
     final waiting = firstWaiter(wait);
@@ -125,44 +125,64 @@ class _ProviderWaitCardState extends State<ProviderWaitCard>
         for (final reset in resetsLeft(meter))
           if (reset.usable) (meter: meter, reset: reset),
     ];
+    Widget useReset(WaitReset use, {bool primary = false}) => Button(
+      label: 'Use ${inSentence(use.reset.label)}…',
+      primary: primary,
+      filled: true,
+      onPressed: () => unawaited(
+        useResetDialog(context, meter: use.meter, reset: use.reset),
+      ),
+    );
+    // The yes: carrying on elsewhere; with nowhere else to go, the reset.
+    final resetFirst = alternative == null ? resets.firstOrNull : null;
+    final Widget? primary = alternative != null
+        ? Button(
+            label: 'Continue on ${alternative.providerName}',
+            primary: true,
+            onPressed: _busy
+                ? null
+                : () => unawaited(_continue(waiting, options!)),
+          )
+        : resetFirst != null
+        ? useReset(resetFirst, primary: true)
+        : null;
+    final others = [
+      for (final use in resets)
+        if (!identical(use, resetFirst)) useReset(use),
+      if (options?.noOtherProvider == true)
+        Button(
+          label: 'Sign in…',
+          filled: true,
+          onPressed: () => AppScope.openProviders(context),
+        ),
+    ];
+    final tryNow = waiting.isEmpty
+        ? null
+        : TryNow(wait: '', waiting: waiting, filled: true);
+    // On a phone (an iPad's narrow window too) the thumb row holds Try now
+    // and the yes; the other ways forward are in the page, full width,
+    // where they're seen rather than hidden in a menu.
+    final phone = isPhoneLayout(context);
+    final line = _error != null
+        ? CardLine(_error!, color: palette.danger)
+        : detail != null
+        ? CardLine(detail, color: palette.textMuted)
+        : null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (detail != null) ...[
-          Text(detail, style: caption.copyWith(color: palette.textMuted)),
-          const SizedBox(height: Space.s),
-        ],
-        if (_error case final error?) ...[
-          Text(error, style: caption.copyWith(color: palette.danger)),
-          const SizedBox(height: Space.s),
-        ],
-        Align(
-          alignment: AlignmentDirectional.centerStart,
-          child: ControlsLine(
-            children: [
-              if (alternative != null)
-                Button(
-                  label: 'Continue on ${alternative.providerName}',
-                  primary: true,
-                  onPressed: _busy
-                      ? null
-                      : () => unawaited(_continue(waiting, options!)),
-                ),
-              for (final (:meter, :reset) in resets)
-                Button(
-                  label: 'Use ${inSentence(reset.label)}…',
-                  onPressed: () => unawaited(
-                    useResetDialog(context, meter: meter, reset: reset),
-                  ),
-                ),
-              if (waiting.isNotEmpty) TryNow(wait: '', waiting: waiting),
-              if (options?.noOtherProvider == true)
-                Button(
-                  label: 'Sign in…',
-                  onPressed: () => AppScope.openProviders(context),
-                ),
-            ],
-          ),
+        if (phone)
+          for (final other in others) ...[
+            ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: phoneThumbRow),
+              child: other,
+            ),
+            const SizedBox(height: Space.s),
+          ],
+        CardRow(
+          line: line,
+          quiet: [?tryNow, if (!phone) ...others],
+          primary: primary,
         ),
       ],
     );

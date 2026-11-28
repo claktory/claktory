@@ -186,6 +186,9 @@ pub struct Sandbox {
     /// It recognizes speech (`up --speech`): its factoryd runs the
     /// commit's claktory-speech, on the model copied into its home.
     pub speech: bool,
+    /// Claktory's browser is on for its agents (`up --browser`): a debug
+    /// factoryd has it off unless asked.
+    pub browser: bool,
     /// Its Claude is signed in, fake (`up --claude`): Anthropic's side of
     /// qa-model, through a QA build of factoryd, with its agents on Claude.
     pub claude: bool,
@@ -253,6 +256,7 @@ impl Sandbox {
             "commit": self.commit,
             "machine_name": self.machine_name,
             "speech": self.speech,
+            "browser": self.browser,
             "claims": (self.claim_email.is_some() || self.claim_claktory_id.is_some())
                 .then(|| json!({"email": self.claim_email, "claktory_id": self.claim_claktory_id})),
             "claude": self.claude.then(|| json!({
@@ -286,6 +290,7 @@ impl Sandbox {
             "commit": self.commit,
             "machine_name": self.machine_name,
             "speech": self.speech,
+            "browser": self.browser,
             "claude": self.claude,
             "claude_second": self.claude_second,
             "claim_email": self.claim_email,
@@ -318,6 +323,7 @@ impl Sandbox {
             bin: PathBuf::from(record.get("bin")?.as_str()?),
             commit: record.get("commit").and_then(Value::as_str).unwrap_or_default().to_owned(),
             speech: record.get("speech").and_then(Value::as_bool).unwrap_or(false),
+            browser: record.get("browser").and_then(Value::as_bool).unwrap_or(false),
             claude: record.get("claude").and_then(Value::as_bool).unwrap_or(false),
             claude_second: record.get("claude_second").and_then(Value::as_bool).unwrap_or(false),
             claim_email: record.get("claim_email").and_then(Value::as_str).map(str::to_owned),
@@ -389,6 +395,8 @@ pub struct Up {
     /// Speech recognition, on this model (a GGUF with its `.receipt`
     /// beside it, as a Claktory keeps it in models/speech).
     pub speech: Option<PathBuf>,
+    /// Claktory's browser on for its agents.
+    pub browser: bool,
     /// Claude signed in, fake, on qa-model (which this starts), with every
     /// agent on Claude: `limit` puts it at its usage limit.
     pub claude: bool,
@@ -469,6 +477,7 @@ pub fn up(request: Up) -> Result<Sandbox, Failure> {
         commit: std::env::var("CLAKTORY_QA_COMMIT").unwrap_or_default(),
         machine_name,
         speech: speech.is_some(),
+        browser: request.browser,
         claude: request.claude,
         claude_second: request.claude && request.claude_second,
         claim_email: request.claim_email.clone(),
@@ -616,6 +625,9 @@ fn launch(sandbox: &mut Sandbox) -> Result<(), Failure> {
     let old_pairing = sandbox.home().join("remote/local-pairing");
     let logged = std::fs::metadata(dir.join("factoryd.log")).map_or(0, |log| log.len());
     factoryd.stdin(Stdio::null()).stdout(log.try_clone().map_err(|error| Failure::failed(error.to_string()))?).stderr(log);
+    // Its record marks the home as a sandbox's before factoryd looks for
+    // that, as it opens, to make the QA person's token.
+    sandbox.save()?;
     let child = spawn_detached(&mut factoryd).map_err(|error| Failure::failed(format!("Can't start factoryd: {error}")))?;
     sandbox.pid = i32::try_from(child.id()).unwrap_or(0);
     drop(child);
@@ -795,9 +807,27 @@ fn running_program(pid: i32) -> Option<PathBuf> {
     Some(canonical(&path).unwrap_or(path))
 }
 
+/// On Linux, its `exe` link, or, for a process that made itself
+/// non-dumpable (factoryd does, as it starts), whose `exe` only a tracer may
+/// read: the program its command line names, as long as it's ours.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn running_program(pid: i32) -> Option<PathBuf> {
-    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+    use std::os::unix::ffi::OsStrExt as _;
+    if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+        return Some(exe);
+    }
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    // SAFETY: getuid only reads this process's id.
+    let ours = unsafe { libc::getuid() };
+    let uid = status.lines().find_map(|line| line.strip_prefix("Uid:"))?.split_whitespace().next()?.parse::<libc::uid_t>().ok()?;
+    if uid != ours {
+        return None;
+    }
+    // A zombie's command line is empty.
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let first = cmdline.split(|byte| *byte == 0).next().filter(|first| !first.is_empty())?;
+    let path = PathBuf::from(std::ffi::OsStr::from_bytes(first));
+    path.is_absolute().then(|| canonical(&path).unwrap_or(path))
 }
 
 /// As above, on Windows, where a process's file is its image, links
@@ -895,9 +925,9 @@ pub fn stop(sandbox: &Sandbox) {
 
 /// What factoryd's environment always holds, beyond what any program
 /// needs: its home and port, the machine name it shows (so no sandbox
-/// shows this computer's), and with qa-model, OpenRouter pointed at it
-/// with a key that opens nothing; with `--claude`, Anthropic too, for a QA
-/// build of factoryd.
+/// shows this computer's), Claktory's browser when asked for, and with
+/// qa-model, OpenRouter pointed at it with a key that opens nothing; with
+/// `--claude`, Anthropic too, for a QA build of factoryd.
 fn environment(sandbox: &Sandbox) -> Vec<(&'static str, String)> {
     let mut environment = vec![
         ("FACTORY_HOME", sandbox.home().display().to_string()),
@@ -910,6 +940,9 @@ fn environment(sandbox: &Sandbox) -> Vec<(&'static str, String)> {
     }
     if let Some(id) = &sandbox.claim_claktory_id {
         environment.push(("FACTORY_QA_CLAIM_CLAKTORY_ID", id.clone()));
+    }
+    if sandbox.browser {
+        environment.push(("FACTORY_AGENT_BROWSER", "1".to_owned()));
     }
     if sandbox.speech {
         environment.push(("FACTORY_SPEECH", sandbox.bin.join(program("claktory-speech")).display().to_string()));
@@ -1085,6 +1118,38 @@ mod tests {
         drop(child);
         assert!(!alive(pid, &sleep), "it ended");
         assert!(!alive(0, &sleep) && !alive(-1, &sleep));
+    }
+
+    /// factoryd makes itself non-dumpable as it starts, which on Linux hides
+    /// its `exe` from other processes of the same user: it's still known by
+    /// its command line.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_that_made_itself_non_dumpable_is_still_known() {
+        let this = canonical(&std::env::current_exe().expect("this test")).expect("the program");
+        // SAFETY: the child only calls prctl and pause, both async-signal-safe, then ends.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork");
+        if pid == 0 {
+            unsafe {
+                libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+                libc::pause();
+                libc::_exit(0);
+            }
+        }
+        let hidden = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            std::fs::read_link(format!("/proc/{pid}/exe")).is_err()
+        });
+        assert!(hidden, "its exe is hidden once it's non-dumpable");
+        assert!(alive(pid, &this), "it's still known by its command line");
+        assert!(!alive(pid, Path::new("/bin/sleep")), "as itself, not another program");
+        // SAFETY: `pid` is our own child.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        }
+        assert!(!alive(pid, &this), "it ended");
     }
 
     #[test]

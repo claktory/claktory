@@ -18,7 +18,13 @@ import '../rail.dart' show ClaktoriesScope, OffAccountMark, PhoneConnectionWord;
 import '../scope.dart';
 import '../selection.dart' show Unselectable;
 import '../sidebar.dart';
-import '../update.dart' show AndroidAppUpdateHost, AndroidUpdateNotice;
+import '../update.dart'
+    show
+        AndroidAppUpdateHost,
+        AndroidUpdateNotice,
+        UpdateFootBox,
+        UpdateOffer,
+        updateReadyText;
 import 'back.dart';
 import 'header.dart';
 import 'input.dart';
@@ -873,10 +879,27 @@ class _DrawerPanelState extends State<_DrawerPanel> {
                                           Space.xs,
                                         ),
                                       ),
+                                      // A new Claktory, ready to install. A
+                                      // phone has no banner over the
+                                      // conversation, and the list's foot is
+                                      // out of sight past every agent, so it
+                                      // goes here, under the name; at the
+                                      // largest sizes, a row under the top.
+                                      if (!large)
+                                        const UpdateFootBox(
+                                          padding:
+                                              EdgeInsetsDirectional.fromSTEB(
+                                                Space.s,
+                                                Space.xs,
+                                                Space.s,
+                                                Space.xs,
+                                              ),
+                                        ),
                                     ],
                                   ),
                                 ),
                               ),
+                              if (large) const _UpdateRow(),
                               // At the largest text sizes the top scrolls, and
                               // how it's connected went under its fold, cut
                               // short ("last seen 1 min"):
@@ -1006,6 +1029,67 @@ class _DrawerHeader extends StatelessWidget {
 
 /// At accessibility text sizes, in the rail's place: a row to the list of
 /// Claktories.
+/// At the largest text sizes, the update offered as one row, whole and
+/// in sight under the drawer's top: a tap goes to Settings → Version,
+/// where it's installed.
+class _UpdateRow extends StatelessWidget {
+  const _UpdateRow();
+
+  @override
+  Widget build(BuildContext context) => UpdateOffer(
+    builder: (context, offer) {
+      final palette = Palette.of(context);
+      final type = TypeScale.of(context);
+      final words = offer.appFirst ?? updateReadyText(offer.release);
+      void open() =>
+          AppScope.openSettingsAt(context, 'general', setting: 'version');
+      return Semantics(
+        button: true,
+        label: words,
+        onTap: open,
+        excludeSemantics: true,
+        child: Pressable(
+          onTap: open,
+          builder: (context, hovered) => Container(
+            constraints: const BoxConstraints(minHeight: Touch.target),
+            margin: const EdgeInsets.symmetric(horizontal: Space.s),
+            padding: const EdgeInsets.symmetric(horizontal: Space.s),
+            decoration: BoxDecoration(
+              color: hovered ? palette.hover : null,
+              borderRadius: BorderRadius.circular(Radii.control),
+            ),
+            child: MediaQuery.withClampedTextScaling(
+              maxScaleFactor: 2,
+              child: Row(
+                children: [
+                  offer.updating ? const LiveDot() : Dot(color: palette.signal),
+                  const SizedBox(width: Space.s),
+                  Expanded(
+                    child: Text(
+                      words,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: type.label.copyWith(color: palette.text),
+                    ),
+                  ),
+                  Transform.rotate(
+                    angle: math.pi,
+                    child: ExtensionGlyph(
+                      icon: 'chevron-left',
+                      name: '',
+                      color: palette.textMuted,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    },
+  );
+}
+
 class _ClaktoriesRow extends StatelessWidget {
   const _ClaktoriesRow({required this.onTap});
 

@@ -1,6 +1,9 @@
 // What's new shows while the window is reported unseen: nothing waits
 // on an animation that can't run while [TickerMode] is off, and the
-// pointer over the window counts as seen.
+// pointer over the window counts as seen. Reduce Motion reaches whatever
+// asks MediaQuery.disableAnimationsOf, however the platform tells it.
+import 'dart:ui' show AccessibilityFeatures;
+
 import 'package:factory_app/controls.dart';
 import 'package:factory_app/identity.dart' show Motion;
 import 'package:factory_app/sight.dart';
@@ -49,6 +52,16 @@ double _opacity(WidgetTester tester, String text) {
     opacity *= (element.widget as Opacity).opacity;
   }
   return opacity;
+}
+
+class _Features implements AccessibilityFeatures {
+  const _Features({this.reduceMotion = false});
+
+  @override
+  final bool reduceMotion;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => false;
 }
 
 void main() {
@@ -174,5 +187,28 @@ void main() {
       (_) {},
     );
     expect(Sight.shown.value, isFalse);
+  });
+
+  testWidgets("iOS's Reduce Motion, told only as reduceMotion, stops "
+      'animations as disableAnimations does', (tester) async {
+    tester.platformDispatcher.accessibilityFeaturesTestValue = const _Features(
+      reduceMotion: true,
+    );
+    addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
+    late bool still;
+    await tester.pumpWidget(
+      MediaQuery.fromView(
+        view: tester.view,
+        child: SightScope(
+          child: Builder(
+            builder: (context) {
+              still = MediaQuery.disableAnimationsOf(context);
+              return const SizedBox();
+            },
+          ),
+        ),
+      ),
+    );
+    expect(still, isTrue);
   });
 }

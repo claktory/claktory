@@ -88,7 +88,7 @@ impl Instance {
     }
 
     /// The service's clock moves on, so its once-a-minute share is given again.
-    fn advance(&self, seconds: i64) {
+    pub(crate) fn advance(&self, seconds: i64) {
         self.ahead.fetch_add(seconds, Ordering::SeqCst);
     }
 

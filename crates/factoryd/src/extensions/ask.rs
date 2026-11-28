@@ -44,10 +44,6 @@ pub(crate) const REPLY_TOOL: &str = "ask_reply";
 /// How many times an agent may change one card (#428), so it can't churn
 /// one the person is reading.
 pub(crate) const MAX_UPDATES: i64 = 10;
-/// An answer that names no version (from an app before #428) is refused
-/// this long after its card changed: the person may have pressed on what
-/// it said before.
-pub(crate) const UNSEEN_MS: i64 = 30_000;
 /// What the person is told when they answer a version of a card that
 /// isn't its latest.
 pub(crate) const CHANGED: &str = "This card changed. Look at it again.";
@@ -187,6 +183,14 @@ ALTER TABLE asks ADD COLUMN resolved INTEGER NOT NULL DEFAULT 0;
 /// approved.
 pub(crate) const ACTION_ERROR: &str = "
 ALTER TABLE asks ADD COLUMN action_error TEXT NOT NULL DEFAULT '';
+";
+
+/// The migration that kept whether a card the person replied to still
+/// awaits its agent (AskPerson.awaits_agent): 1 from the reply until its
+/// agent answers on it, either side closes it, or the agent's run that read
+/// the reply ends (`replies_settled`).
+pub(crate) const AWAITS: &str = "
+ALTER TABLE asks ADD COLUMN awaits INTEGER NOT NULL DEFAULT 0;
 ";
 
 /// One message of the talk on a card (#430), as kept.
@@ -366,6 +370,8 @@ impl Extension for Ask {
             tools.insert(2, super::tool(REPLY_TOOL, "Answer in a request", REPLY_ABOUT, reply_parameters, super::typed_handler(factory, agent, reply)));
             tools.push(crate::notify::tool::tool(factory, agent));
         }
+        // Asking for Claktory's browser, which only the person turns on.
+        tools.extend(crate::errands::turn_on::tool(factory, agent));
         tools
     }
 }
@@ -528,6 +534,11 @@ fn ask(factory: &Arc<Factory>, agent: &str, args: AskArgs) -> Result<ToolResult,
     }
     if !review.is_empty() {
         details["review"] = review.into();
+        // Whether it changed since the person last answered on it.
+        let card = id.parse::<i64>().ok().and_then(|id| factory.store.db().query_row(&format!("SELECT {COLUMNS} FROM asks WHERE id = ?1"), [id], row).ok());
+        if let Some(since) = card.and_then(|card| card.since) {
+            details["review_since"] = json!({"seen_ms": since.seen_ms, "seen_sha256": since.seen_sha256, "diffable": since.diffable});
+        }
     }
     if !steps.is_empty() {
         details["steps"] = steps.iter().map(|step| step.text.clone()).collect::<Vec<_>>().into();
@@ -636,7 +647,8 @@ pub(crate) fn asked(tool: &str, is_error: bool, details: &serde_json::Value) -> 
         tool,
         TOOL | CLEAR_TOOL | "extension_call" | crate::pipes::approval_card::TOOL | crate::pipes::trust_card::TOOL
     ) || crate::errands::handoff::TOOLS.contains(&tool)
-        || crate::card_actions::TOOLS.contains(&tool))
+        || crate::card_actions::TOOLS.contains(&tool)
+        || tool == crate::errands::turn_on::TOOL)
         || is_error
     {
         return None;
@@ -688,6 +700,12 @@ pub(crate) fn asked(tool: &str, is_error: bool, details: &serde_json::Value) -> 
         // An errand's handoff card (#435), and whether it's a code card (W8).
         handoff: crate::errands::handoff::in_details(details),
         code: details.get("code").and_then(serde_json::Value::as_bool).unwrap_or(false),
+        awaits_agent: false,
+        review_since: details.get("review_since").map(|since| v1::ReviewSince {
+            seen_ms: since.get("seen_ms").and_then(serde_json::Value::as_i64).unwrap_or_default(),
+            seen_sha256: since.get("seen_sha256").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned(),
+            diffable: since.get("diffable").and_then(serde_json::Value::as_bool).unwrap_or(false),
+        }),
     })
 }
 
@@ -748,11 +766,19 @@ struct Row {
     file_updates: i64,
     /// Claktory's words for its last change, when it was one; ''.
     update_note: String,
+    /// Replied, and its agent hasn't answered on it yet (`AWAITS`).
+    awaits: bool,
+    /// A review whose file reads otherwise than when the person last
+    /// answered on it (`crate::review_since`).
+    since: Option<v1::ReviewSince>,
 }
 
-const COLUMNS: &str = "id, title, body, wants_text, state, answer, decided, taint, review, created, answer_attachments, item, steps, replied, clears, clears_incarnation, reason, revision, updated, update_reason, action, action_description, action_reason, talk, resolved, action_error, file_updates, update_note";
+const COLUMNS: &str = "id, title, body, wants_text, state, answer, decided, taint, review, created, answer_attachments, item, steps, replied, clears, clears_incarnation, reason, revision, updated, update_reason, action, action_description, action_reason, talk, resolved, action_error, file_updates, update_note, awaits, \
+     (SELECT at FROM review_seen WHERE review_seen.path = asks.review AND asks.review_seen != '' AND review_seen.print != asks.review_seen), \
+     (SELECT print FROM review_seen WHERE review_seen.path = asks.review AND asks.review_seen != '' AND review_seen.print != asks.review_seen), \
+     (SELECT text IS NOT NULL FROM review_seen WHERE review_seen.path = asks.review AND asks.review_seen != '' AND review_seen.print != asks.review_seen)";
 /// The column after COLUMNS, for a query that reads one more.
-const AFTER_COLUMNS: usize = 28;
+const AFTER_COLUMNS: usize = 32;
 
 fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     Ok(Row {
@@ -785,6 +811,8 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         run: None,
         file_updates: row.get(26)?,
         update_note: row.get(27)?,
+        awaits: row.get(28)?,
+        since: crate::review_since::since(row.get(29)?, row.get(30)?, row.get(31)?),
     })
 }
 
@@ -914,7 +942,14 @@ impl Row {
             command: self.execute().map(|command| crate::command_cards::to_proto(&command, self.run.as_ref())),
             handoff: self.handoff().map(|handoff| handoff.wire()),
             code: self.handoff().is_some_and(|handoff| handoff.kind == v1::ErrandHandoffKind::Code as i32),
+            awaits_agent: self.awaits_agent(),
+            review_since: self.since.clone().filter(|_| self.state == "pending"),
         }
+    }
+
+    /// The person replied and its agent hasn't answered on it yet.
+    fn awaits_agent(&self) -> bool {
+        self.awaits && self.replied && self.state == "answered" && !self.resolved
     }
 
     /// What it runs, when it's an Execute card.
@@ -966,6 +1001,40 @@ pub(crate) fn show(factory: &Arc<Factory>, agent: &str, id: i64, only_entry: boo
     }
 }
 
+/// `agent`'s run ended with nothing more queued, so it read every reply it
+/// was given: the cards it didn't answer on no longer await it
+/// (AskPerson.awaits_agent). It answered in its conversation instead, or
+/// chose not to.
+pub(crate) fn replies_settled(factory: &Factory, agent: &str) {
+    let settled = {
+        let db = factory.store.db();
+        let awaiting = crate::store::query(&db, &format!("SELECT {COLUMNS} FROM asks WHERE agent = ?1 AND awaits = 1 ORDER BY id"), [agent], row);
+        let mut settled = Vec::new();
+        for mut ask in awaiting.unwrap_or_default() {
+            match db.execute("UPDATE asks SET awaits = 0 WHERE id = ?1 AND awaits = 1", [ask.id]) {
+                Ok(1) => {
+                    ask.awaits = false;
+                    settled.push(ask.with_run(&factory.command_runs, &db));
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%agent, card = ask.id, %error, "couldn't note that a reply was read"),
+            }
+        }
+        settled
+    };
+    if settled.is_empty() {
+        return;
+    }
+    let mut inner = factory.lock();
+    for ask in settled {
+        let entry = inner.agents.get_mut(agent).and_then(|runtime| runtime.transcript.as_mut()).and_then(|transcript| transcript.set_ask(ask.to_proto()));
+        if let Some(entry) = entry {
+            factory.send_change(&inner, agent, crate::transcript::Change::Entry(entry));
+        }
+    }
+    factory.broadcast_workspace(&inner);
+}
+
 /// What Execute card `id` runs.
 pub(crate) fn command_of(factory: &Factory, id: i64) -> Option<crate::command_cards::Command> {
     let db = factory.store.db();
@@ -978,7 +1047,7 @@ pub(crate) fn command_of(factory: &Factory, id: i64) -> Option<crate::command_ca
 pub(crate) fn restore(store: &Store, runs: &crate::command_cards::Runs, agent: &str, transcript: &mut Transcript) -> rusqlite::Result<()> {
     let db = store.db();
     let mut statement = db
-        .prepare(&format!("SELECT {COLUMNS} FROM asks WHERE agent = ?1 AND (state != 'pending' OR steps IS NOT NULL OR revision > 1) ORDER BY id"))?;
+        .prepare(&format!("SELECT {COLUMNS} FROM asks WHERE agent = ?1 AND (state != 'pending' OR steps IS NOT NULL OR revision > 1 OR review != '') ORDER BY id"))?;
     for decided in statement.query_map([agent], row)? {
         transcript.set_ask(decided?.with_run(runs, &db).to_proto());
     }
@@ -1034,10 +1103,66 @@ pub(crate) fn cleared_since(store: &Store, agent: &str, since: i64) -> rusqlite:
     )
 }
 
+/// The change approving the card shown at `seq` in `agent`'s conversation
+/// makes (`crate::card_actions`), as `answer` would find it: None for a
+/// card that makes none, and for anything that isn't a card, which
+/// `answer` refuses.
+pub(crate) async fn action_of(factory: &Arc<Factory>, agent: &str, seq: u64) -> Option<crate::card_actions::Action> {
+    factory.known_agent(agent).ok()?;
+    factory.ensure_loaded(agent).await.ok()?;
+    let id = {
+        let inner = factory.lock();
+        let entry = inner.agents.get(agent).and_then(|runtime| runtime.transcript.as_ref()).and_then(|transcript| transcript.entry(seq).cloned());
+        match entry.and_then(|entry| entry.kind) {
+            Some(v1::entry::Kind::AskPerson(ask)) => ask.id,
+            _ => return None,
+        }
+    };
+    let number: i64 = id.parse().ok()?;
+    let action: String =
+        factory.store.db().query_row("SELECT action FROM asks WHERE id = ?1 AND agent = ?2", params![number, agent], |row| row.get(0)).ok()?;
+    serde_json::from_str(&action).ok()
+}
+
 /// The person answers the ask shown at `seq` in `agent`'s conversation, or
 /// dismisses it. Its entry shows the decision, and the agent is told.
 /// `device`: the device they answered on, which an Execute card's run records.
 pub(crate) async fn answer(factory: &Arc<Factory>, request: &v1::AnswerAsk, device: &str) -> Result<(), RequestError> {
+    answer_card(factory, request, device).await?;
+    // Any answer on a review says the person looked at its file as it reads now.
+    if let Ok(card) = card_at(factory, &request.agent_id, request.seq).await
+        && !card.review_path.is_empty()
+    {
+        crate::review_since::looked(factory, card.review_path).await;
+    }
+    Ok(())
+}
+
+/// The card at `seq` in `agent`'s conversation, as it is now.
+pub(crate) async fn card_at(factory: &Arc<Factory>, agent: &str, seq: u64) -> Result<v1::AskPerson, RequestError> {
+    let number = number_at(factory, agent, seq).await?;
+    let db = factory.store.db();
+    let found = db.query_row(&format!("SELECT {COLUMNS} FROM asks WHERE id = ?1 AND agent = ?2"), params![number, agent], row).optional()?;
+    let Some(ask) = found else { return Err(RequestError::Ask("There's no such question.".to_owned())) };
+    Ok(ask.with_run(&factory.command_runs, &db).to_proto())
+}
+
+/// The number of the question at `seq` in `agent`'s conversation.
+async fn number_at(factory: &Arc<Factory>, agent: &str, seq: u64) -> Result<i64, RequestError> {
+    factory.known_agent(agent)?;
+    factory.ensure_loaded(agent).await?;
+    let id = {
+        let inner = factory.lock();
+        let entry = inner.agents.get(agent).and_then(|runtime| runtime.transcript.as_ref()).and_then(|transcript| transcript.entry(seq).cloned());
+        match entry.and_then(|entry| entry.kind) {
+            Some(v1::entry::Kind::AskPerson(ask)) => ask.id,
+            _ => return Err(RequestError::Ask("There's no such question in this agent's conversation.".to_owned())),
+        }
+    };
+    id.parse().map_err(|_| RequestError::Ask("There's no such question.".to_owned()))
+}
+
+async fn answer_card(factory: &Arc<Factory>, request: &v1::AnswerAsk, device: &str) -> Result<(), RequestError> {
     let agent = request.agent_id.as_str();
     factory.known_agent(agent)?;
     factory.ensure_loaded(agent).await?;
@@ -1069,7 +1194,7 @@ pub(crate) async fn answer(factory: &Arc<Factory>, request: &v1::AnswerAsk, devi
     if ask.state != "pending" {
         return Err(RequestError::Ask(format!("This question was already {}.", ask.state)));
     }
-    if let Err(changed) = seen(request.revision, ask.revision, ask.updated) {
+    if let Err(changed) = seen(request.revision, ask.revision) {
         // Every ask_reply makes a new version, so a reply they hadn't seen
         // is what changed it: say that (row 1268), not that it changed.
         if unseen_reply(&ask, request.talk_seen) {
@@ -1257,7 +1382,7 @@ pub(crate) async fn answer(factory: &Arc<Factory>, request: &v1::AnswerAsk, devi
     let decided = now_ms();
     // Kept only if nothing answered or changed it meanwhile.
     let claimed = factory.store.db().execute(
-        "UPDATE asks SET state = ?2, answer = ?3, decided = ?4, answer_attachments = ?5, replied = ?6 WHERE id = ?1 AND state = 'pending' AND revision = ?7",
+        "UPDATE asks SET state = ?2, answer = ?3, decided = ?4, answer_attachments = ?5, replied = ?6, awaits = ?6 WHERE id = ?1 AND state = 'pending' AND revision = ?7",
         params![number, state, answer, decided, stored, request.reply, ask.revision],
     )?;
     if claimed == 0 {
@@ -1267,8 +1392,8 @@ pub(crate) async fn answer(factory: &Arc<Factory>, request: &v1::AnswerAsk, devi
     if codes.is_some() {
         crate::errands::code::drop_codes(factory, number);
     }
-    (ask.state, ask.answer, ask.decided, ask.answer_attachments, ask.replied) =
-        (state.to_owned(), answer.to_owned(), Some(decided), attachments, request.reply);
+    (ask.state, ask.answer, ask.decided, ask.answer_attachments, ask.replied, ask.awaits) =
+        (state.to_owned(), answer.to_owned(), Some(decided), attachments, request.reply, request.reply);
     // Its entry shows the decision, and no longer waits for the person.
     let person = {
         let mut inner = factory.lock();
@@ -1324,6 +1449,14 @@ pub(crate) async fn answer(factory: &Arc<Factory>, request: &v1::AnswerAsk, devi
         let made = if acting { Some(crate::card_actions::apply(factory, &ask.action).await) } else { None };
         if let Some(Err(why)) = &made {
             not_made(factory, agent, &mut ask, why);
+        }
+        // An admin agent's card for another agent's browser: that agent
+        // hears it too.
+        if let Some(Ok(done)) = &made
+            && let Ok(action) = serde_json::from_str::<crate::card_actions::Action>(&ask.action)
+            && let Some(target) = crate::errands::turn_on::target(&action).filter(|target| *target != agent)
+        {
+            crate::errands::turn_on::told_target(factory, target, done, "Your browser is on");
         }
         // A trust card's comment goes to the pipe's lead, never word for
         // word to the agent that asked (#471 G7, Fugo 34521).
@@ -1506,6 +1639,8 @@ async fn review_moved(factory: &Arc<Factory>, agent: &str, ask: &Row) -> bool {
 /// before is refused, and its agent is told quietly. A card from before
 /// this (nothing kept of its file) only keeps what the file holds now.
 pub(crate) fn file_changed(factory: &Arc<Factory>, card: &WaitingReview, print: &str) {
+    // Named before the database is held: the workspace comes first.
+    let name = factory.agent_name(&card.agent);
     let db = factory.store.db();
     if card.seen.is_empty() {
         if let Err(error) =
@@ -1515,7 +1650,6 @@ pub(crate) fn file_changed(factory: &Arc<Factory>, card: &WaitingReview, print: 
         }
         return;
     }
-    let name = factory.agent_name(&card.agent);
     let note = format!("This file changed since {name} asked. Approving means it as it reads now.");
     let claimed = db.execute(
         "UPDATE asks SET revision = revision + 1, updated = ?3, update_reason = '', update_note = ?4, review_seen = ?5,
@@ -1952,16 +2086,17 @@ fn replied_since(factory: &Factory, agent: &str) -> String {
     format!("{name} replied in this request since you looked at it. Read the reply, then answer again.")
 }
 
-/// Whether an answer was given to the card as it is now (#428): the
-/// version it names (AnswerAsk.revision, DecideProposal.revision) must be
-/// the latest. One that names none, from an app before #428, is taken for
-/// the latest unless the card changed in the last `UNSEEN_MS`. Err: what
-/// the person is told.
-pub(crate) fn seen(named: Option<u32>, revision: i64, updated: Option<i64>) -> Result<(), String> {
+/// Whether an answer was given to the card as it is now: the version it
+/// names (AnswerAsk.revision, DecideProposal.revision) must be the latest.
+/// One that names none, from an app that doesn't know versions, can only
+/// have seen the first: once the card changed, it's refused, however long
+/// ago, since that app may still show the first version. Err: what the
+/// person is told.
+pub(crate) fn seen(named: Option<u32>, revision: i64) -> Result<(), String> {
     let fresh = match named {
-        // Before #428 a card was always version 1; 0 is how an older backend said so.
+        // 0 is how an older backend said version 1.
         Some(named) => i64::from(named.max(1)) == revision,
-        None => revision <= 1 || updated.is_none_or(|at| now_ms() - at >= UNSEEN_MS),
+        None => revision <= 1,
     };
     if fresh { Ok(()) } else { Err(CHANGED.to_owned()) }
 }
@@ -2168,6 +2303,9 @@ fn update(factory: &Arc<Factory>, agent: &str, args: UpdateArgs) -> Result<ToolR
     let moved_back = procedure && kept < ask.steps.iter().take_while(|step| step.state == "done").count();
     (ask.title, ask.body, ask.wants_text, ask.review, ask.steps) = (changed.title, changed.body, changed.wants_text, changed.review, changed.steps);
     (ask.revision, ask.updated, ask.update_reason, ask.update_note) = (ask.revision + 1, Some(now), reason, String::new());
+    if let Ok(now) = factory.store.db().query_row(&format!("SELECT {COLUMNS} FROM asks WHERE id = ?1"), [ask.id], row) {
+        ask.since = now.since;
+    }
     // Its card redraws in place; it still waits, at the same seq.
     {
         let mut inner = factory.lock();
@@ -2248,7 +2386,7 @@ fn resolve(factory: &Arc<Factory>, agent: &str, request: &v1::AnswerAsk, mut ask
     let stored = Some(&attachments).filter(|list| !list.is_empty()).and_then(|list| serde_json::to_string(list).ok());
     let decided = now_ms();
     let claimed = factory.store.db().execute(
-        "UPDATE asks SET state = 'answered', answer = ?2, decided = ?3, resolved = 1, replied = 0, answer_attachments = ?5
+        "UPDATE asks SET state = 'answered', answer = ?2, decided = ?3, resolved = 1, replied = 0, awaits = 0, answer_attachments = ?5
          WHERE id = ?1 AND state = 'pending' AND revision = ?4",
         params![ask.id, comment, decided, ask.revision, stored],
     )?;
@@ -2433,13 +2571,17 @@ fn reply(factory: &Arc<Factory>, agent: &str, args: ReplyArgs) -> Result<ToolRes
     let updated = if edited { Some(now) } else { ask.updated };
     let update_reason = if edited { String::new() } else { ask.update_reason.clone() };
     let update_note = if edited { String::new() } else { ask.update_note.clone() };
+    // A review opens again on its file as it reads now: what the agent
+    // changed before answering comes with its answer, not after it.
+    let seen = crate::review_watch::fingerprint(&ask.review);
     // Kept only if nothing else opened or changed it meanwhile.
     let claimed = factory
         .store
         .db()
         .execute(
             "UPDATE asks SET title = ?3, body = ?4, steps = ?5, talk = ?6, taint = ?7, state = 'pending', answer = '', decided = NULL,
-             answer_attachments = NULL, replied = 0, revision = revision + 1, updated = ?8, update_reason = ?9, update_note = ?12
+             answer_attachments = NULL, replied = 0, awaits = 0, revision = revision + 1, updated = ?8, update_reason = ?9, update_note = ?12,
+             review_seen = CASE WHEN review_seen != '' AND ?13 != '' THEN ?13 ELSE review_seen END
              WHERE id = ?1 AND agent = ?2 AND state = ?10 AND revision = ?11",
             params![
                 number,
@@ -2453,7 +2595,8 @@ fn reply(factory: &Arc<Factory>, agent: &str, args: ReplyArgs) -> Result<ToolRes
                 update_reason,
                 ask.state,
                 ask.revision,
-                update_note
+                update_note,
+                seen
             ],
         )
         .map_err(|error| format!("Couldn't answer on it: {error}"))?;
@@ -2463,6 +2606,10 @@ fn reply(factory: &Arc<Factory>, agent: &str, args: ReplyArgs) -> Result<ToolRes
     (ask.title, ask.body, ask.steps, ask.thread) = (changed.title, changed.body, changed.steps, thread);
     (ask.state, ask.answer, ask.decided, ask.replied, ask.revision) = ("pending".to_owned(), String::new(), None, false, ask.revision + 1);
     (ask.answer_attachments, ask.updated, ask.update_reason, ask.update_note) = (Vec::new(), updated, update_reason, update_note);
+    // Its file as the card now holds it, against what the person last saw.
+    if let Ok(now) = factory.store.db().query_row(&format!("SELECT {COLUMNS} FROM asks WHERE id = ?1"), [number], row) {
+        ask.since = now.since;
+    }
     // Its card waits again, at the same seq, and notifies as a new one does;
     // one that still waited notifies again.
     {
@@ -2563,17 +2710,17 @@ fn close(factory: &Arc<Factory>, agent: &str, (person, named): (&str, &str), mut
     let decided_already = !on_step && ask.state != "pending" && !ask.replied && !giving_up;
     let claimed = if giving_up {
         factory.store.db().execute(
-            "UPDATE asks SET talk = ?3, resolved = 1 WHERE id = ?1 AND agent = ?2 AND state = ?4 AND revision = ?5",
+            "UPDATE asks SET talk = ?3, resolved = 1, awaits = 0 WHERE id = ?1 AND agent = ?2 AND state = ?4 AND revision = ?5",
             params![number, agent, talk, ask.state, ask.revision],
         )
     } else if decided_already {
         factory.store.db().execute(
-            "UPDATE asks SET talk = ?3 WHERE id = ?1 AND agent = ?2 AND state = ?4 AND revision = ?5",
+            "UPDATE asks SET talk = ?3, awaits = 0 WHERE id = ?1 AND agent = ?2 AND state = ?4 AND revision = ?5",
             params![number, agent, talk, ask.state, ask.revision],
         )
     } else {
         factory.store.db().execute(
-            "UPDATE asks SET talk = ?3, state = 'answered', answer = '', decided = ?4, resolved = 1, replied = 0, answer_attachments = NULL, reason = ?5
+            "UPDATE asks SET talk = ?3, state = 'answered', answer = '', decided = ?4, resolved = 1, replied = 0, awaits = 0, answer_attachments = NULL, reason = ?5
              WHERE id = ?1 AND agent = ?2 AND state = ?6 AND revision = ?7",
             params![number, agent, talk, now, text, ask.state, ask.revision],
         )
@@ -2582,7 +2729,7 @@ fn close(factory: &Arc<Factory>, agent: &str, (person, named): (&str, &str), mut
     if claimed == 0 {
         return Err(format!("Question {number} changed meanwhile, so nothing was sent: look at it again."));
     }
-    ask.thread = thread;
+    (ask.thread, ask.awaits) = (thread, false);
     if giving_up {
         ask.resolved = true;
     } else if !decided_already {
@@ -3135,6 +3282,8 @@ mod tests {
             run: None,
             file_updates: 0,
             update_note: String::new(),
+            awaits: false,
+            since: None,
         }
     }
 
@@ -3157,15 +3306,13 @@ mod tests {
 
     #[test]
     fn an_answer_counts_only_for_the_version_it_names() {
-        let now = now_ms();
-        assert!(seen(Some(1), 1, None).is_ok());
-        assert!(seen(Some(0), 1, None).is_ok(), "an app reading an older backend's 0 means 1");
-        assert_eq!(seen(Some(1), 2, Some(now - 3_600_000)), Err(CHANGED.to_owned()));
-        assert!(seen(Some(2), 2, Some(now)).is_ok());
-        // An app before #428 names none: refused only just after a change.
-        assert!(seen(None, 1, None).is_ok());
-        assert!(seen(None, 3, Some(now - UNSEEN_MS)).is_ok());
-        assert_eq!(seen(None, 3, Some(now - 1_000)), Err(CHANGED.to_owned()));
+        assert!(seen(Some(1), 1).is_ok());
+        assert!(seen(Some(0), 1).is_ok(), "an app reading an older backend's 0 means 1");
+        assert_eq!(seen(Some(1), 2), Err(CHANGED.to_owned()));
+        assert!(seen(Some(2), 2).is_ok());
+        // An app that names no version is taken to have seen the first only.
+        assert!(seen(None, 1).is_ok());
+        assert_eq!(seen(None, 3), Err(CHANGED.to_owned()), "however long ago it changed");
     }
 
     #[test]

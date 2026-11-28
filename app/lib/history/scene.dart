@@ -600,8 +600,10 @@ class HistoryScene {
       var s = any;
       if (box.node > 0) {
         final own = state(timeline.nodeSpans[box.node - 1]);
-        if (box.box.kind == MapBoxKind.folder) {
-          // A folder shows with its project, while it's there.
+        final empty = box.box.kind == MapBoxKind.project && box.chips.isEmpty;
+        if (box.box.kind == MapBoxKind.folder || empty) {
+          // A folder shows with its project, and a project with no agents
+          // (as the Map shows it), while it's there.
           s = own;
         } else if (own == hidden) {
           s = hidden;

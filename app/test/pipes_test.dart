@@ -502,8 +502,8 @@ void main() {
     expect(find.byType(DecisionComment), findsNothing);
   });
 
-  testWidgets("an agent's held message with a comment typed: one Submit, "
-      'which sends it back unsent to its writer (#370)', (tester) async {
+  testWidgets("an agent's held message with a comment typed: Send is off, "
+      'and Reply sends it back unsent to its writer', (tester) async {
     final harness = await show(
       tester,
       _workspace([
@@ -531,13 +531,24 @@ void main() {
     );
     await tester.enterText(field, 'Fix the date first.');
     await tester.pump();
-    expect(find.text('Discard'), findsNothing);
-    expect(find.text('Send'), findsOneWidget, reason: "the composer's only");
+    final card = find.byType(PipeMessageView);
+    expect(find.descendant(of: card, matching: find.text('Discard')), findsOne);
     expect(
-      find.text('Submit sends your words instead of sending.'),
+      tester
+          .widget<Button>(
+            find.descendant(
+              of: card,
+              matching: find.widgetWithText(Button, 'Send'),
+            ),
+          )
+          .onPressed,
+      isNull,
+    );
+    expect(
+      find.text("Send can't take words here. Reply sends them."),
       findsOneWidget,
     );
-    await tester.tap(find.text('Submit'));
+    await tester.tap(find.descendant(of: card, matching: find.text('Reply')));
     await settle(tester);
     final decided = harness.last.decidePipeMessage;
     expect(decided.seq.toInt(), 1);

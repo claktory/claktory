@@ -7,6 +7,7 @@ import 'package:factory_app/backend.dart';
 import 'package:factory_app/background_grace.dart';
 import 'package:factory_app/connection.dart';
 import 'package:factory_app/connections.dart';
+import 'package:factory_app/errands/browser_session.dart' show deviceLanguages;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/scope.dart';
 import 'package:factory_app/settings_view.dart';
@@ -359,6 +360,9 @@ void main() {
     expect(message.hello.platform, 'android');
     // Its release version; an unstamped build says so.
     expect(message.hello.clientVersion, 'dev');
+    // Its languages, for Claktory's browser while it has none of its own.
+    expect(message.hello.deviceLanguages, isNotEmpty);
+    expect(message.hello.deviceLanguages, deviceLanguages());
     // At the tunnel's own path: only that is forwarded.
     expect(asked, [tunnels.tunnel.requestPath]);
     final (key, endpoint, relays) = tunnels.opened.single;

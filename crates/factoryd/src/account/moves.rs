@@ -120,7 +120,7 @@ pub(crate) async fn receive_start(
         .await;
     let started = asked.map_err(|failure| match failure {
         Failure::Refused(_, body) => match body.error.as_str() {
-            "no_device_to_approve" => "None of your devices can approve a move yet. On your phone or Mac, sign in to your Claktory account with your email and connect it to the Claktory you're moving, then try again.".to_owned(),
+            "no_device_to_approve" => "None of your devices can approve a move yet. On your phone or Mac, sign in to your Claktory account with your email and connect it to the Claktory you're moving, then try again. On the Mac that Claktory runs on, sign in with your email in Settings → This Mac.".to_owned(),
             "two_at_once" => TWO_AT_ONCE.to_owned(),
             _ if body.message.is_empty() => format!("{} refused it ({}).", service_name(&service), body.error),
             _ => body.message,

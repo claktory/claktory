@@ -1,7 +1,7 @@
 import 'dart:async';
 
 import 'package:factory_app/backend.dart' show RequestFailure;
-import 'package:factory_app/controls.dart' show Button, showModal;
+import 'package:factory_app/controls.dart' show Button, Select, showModal;
 import 'package:factory_app/errands/browser_agent.dart';
 import 'package:factory_app/errands/browser_session.dart';
 import 'package:factory_app/errands/browser_settings.dart';
@@ -79,6 +79,12 @@ final _yukakos = AgentBrowser(
   state: AgentBrowserState.AGENT_BROWSER_STATE_WARM,
   signedInSites: ['https://www.linkedin.com', 'https://x.com'],
 );
+
+/// A 24-hour clock, as the times read.
+void _h24(WidgetTester tester) {
+  tester.platformDispatcher.alwaysUse24HourFormatTestValue = true;
+  addTearDown(tester.platformDispatcher.clearAlwaysUse24HourTestValue);
+}
 
 /// A session whose requests are recorded.
 class _Session {
@@ -510,6 +516,276 @@ void main() {
       await tester.tap(find.text('Change…'));
       await settle(tester);
       expect(find.text('Time zone and languages'), findsWidgets);
+    });
+
+    testWidgets('browser hours: what acting means, off for any time, and '
+        'From and Until each sent at once', (tester) async {
+      _h24(tester);
+      final (_, s) = await _settings(
+        tester,
+        _workspace(
+          browser: AgentBrowser(
+            state: AgentBrowserState.AGENT_BROWSER_STATE_OFF,
+            timeZone: 'Europe/Rome',
+            hours: BrowserHours(fromMinute: 420, untilMinute: 1440),
+            lookOnly: true,
+            hoursChangeMs: Int64(
+              DateTime(2030, 1, 2, 7).millisecondsSinceEpoch,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('Can only look until 07:00'), findsOneWidget);
+      // In this device's own time zone, so not named.
+      expect(
+        find.text(
+          'Agents can act from 07:00 until midnight. Outside these hours '
+          "they can only look at what's open.",
+        ),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('midnight'));
+      await settle(tester);
+      // Until can't be when it starts.
+      expect(find.text('07:00'), findsOneWidget);
+      await tester.tap(find.text('23:00').last);
+      await settle(tester);
+      final until = s.sent.single.setBrowserHours;
+      expect(until.agentId, isEmpty);
+      expect(until.useDefault, isFalse);
+      expect((until.hours.fromMinute, until.hours.untilMinute), (420, 23 * 60));
+      s.sent.clear();
+      await tester.tap(find.text('Only at set hours'));
+      await settle(tester);
+      final any = s.sent.single.setBrowserHours;
+      expect(any.agentId, isEmpty);
+      expect(any.hasHours(), isFalse);
+    });
+
+    test("the look-only line: in the browser's time zone, named, when it "
+        "isn't this device's; else on this device's clock, midnight as the "
+        'pickers say it', () {
+      final browser = AgentBrowser(
+        hours: BrowserHours(fromMinute: 420, untilMinute: 1440),
+        lookOnly: true,
+        hoursChangeMs: Int64(DateTime(2030, 1, 2, 3).millisecondsSinceEpoch),
+      );
+      expect(
+        lookOnlyLine(
+          browser,
+          zone: 'America/New_York',
+          deviceZone: 'Asia/Tokyo',
+        ),
+        'Can only look until 07:00, in America/New York time',
+      );
+      expect(
+        lookOnlyLine(browser, zone: 'Asia/Tokyo', deviceZone: 'Asia/Tokyo'),
+        'Can only look until 03:00',
+      );
+      final atMidnight = browser.deepCopy()
+        ..hoursChangeMs = Int64(DateTime(2030, 1, 3).millisecondsSinceEpoch);
+      expect(
+        lookOnlyLine(atMidnight, h24: false),
+        'Can only look until midnight',
+      );
+      expect(lookOnlyLine(browser.deepCopy()..lookOnly = false), isNull);
+    });
+
+    testWidgets("an agent's look-only line names the browser's time zone "
+        "when it isn't this device's", (tester) async {
+      _h24(tester);
+      await _settings(
+        tester,
+        _workspace(
+          browser: AgentBrowser(
+            state: AgentBrowserState.AGENT_BROWSER_STATE_OFF,
+            timeZone: 'America/New_York',
+            hours: BrowserHours(fromMinute: 420, untilMinute: 1440),
+          ),
+          browsers: [
+            _yukakos.deepCopy()
+              ..lookOnly = true
+              ..hours = BrowserHours(fromMinute: 420, untilMinute: 1440)
+              ..hoursChangeMs = Int64(
+                DateTime(2030, 1, 2, 13).millisecondsSinceEpoch,
+              ),
+          ],
+        ),
+      );
+      await settle(tester);
+      expect(
+        find.text('Can only look until 07:00, in America/New York time'),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets("browser hours in another time zone name it", (tester) async {
+      _h24(tester);
+      await _settings(
+        tester,
+        _workspace(
+          browser: AgentBrowser(
+            state: AgentBrowserState.AGENT_BROWSER_STATE_OFF,
+            timeZone: 'America/New_York',
+            hours: BrowserHours(fromMinute: 22 * 60, untilMinute: 6 * 60),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(
+        find.text(
+          'Agents can act from 22:00 until 06:00, in America/New York time. '
+          "Outside these hours they can only look at what's open.",
+        ),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets('browser hours fit an iPhone SE, the hours form too', (
+      tester,
+    ) async {
+      _h24(tester);
+      final harness = Harness(
+        _workspace(
+          browser: AgentBrowser(
+            state: AgentBrowserState.AGENT_BROWSER_STATE_OFF,
+            timeZone: 'America/Argentina/ComodRivadavia',
+            hours: BrowserHours(fromMinute: 450, untilMinute: 1440),
+          ),
+          browsers: [
+            _yukakos.deepCopy()
+              ..lookOnly = true
+              ..ownHours = true
+              ..hours = BrowserHours(fromMinute: 450, untilMinute: 1410)
+              ..hoursChangeMs = Int64(
+                DateTime(2030, 1, 2, 7, 30).millisecondsSinceEpoch,
+              ),
+          ],
+        ),
+      );
+      _attach(harness);
+      await harness.show(
+        tester,
+        size: const Size(320, 1400),
+        home: SingleChildScrollView(
+          child: AgentBrowserSettings(
+            workspace: harness.backend.workspace.workspace,
+          ),
+        ),
+      );
+      await settle(tester);
+      expect(
+        find.text(
+          'Can only look until 07:30, in America/Argentina/ComodRivadavia '
+          'time',
+        ),
+        findsOneWidget,
+      );
+      // Until under From, its box where From's is.
+      final boxes = find.descendant(
+        of: find.byType(BrowserHoursTimes),
+        matching: find.byWidgetPredicate((widget) => widget is Select),
+      );
+      expect(boxes, findsNWidgets(2));
+      expect(
+        tester.getTopLeft(boxes.at(1)).dx,
+        tester.getTopLeft(boxes.at(0)).dx,
+      );
+      expect(
+        tester.getTopLeft(boxes.at(1)).dy,
+        greaterThan(tester.getBottomLeft(boxes.at(0)).dy),
+      );
+      // On a phone, ⋯'s actions and the form slide in.
+      await tester.tap(find.bySemanticsLabel("Yukako's browser"));
+      await pumpFrames(tester);
+      await tester.tap(find.text('Browser hours…'));
+      await pumpFrames(tester);
+      expect(find.text("Yukako's browser hours"), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('browser hours at any time say so, with no times', (
+      tester,
+    ) async {
+      await _settings(tester, _workspace());
+      await tester.pump();
+      expect(find.text('Agents can act at any time.'), findsOneWidget);
+      expect(find.text('From'), findsNothing);
+    });
+
+    testWidgets("an agent's row says it's looking only, until when, and its "
+        'own hours; ⋯ Browser hours… sets them', (tester) async {
+      _h24(tester);
+      final until = DateTime(2030, 1, 2, 7);
+      final (_, s) = await _settings(
+        tester,
+        _workspace(
+          browser: AgentBrowser(
+            state: AgentBrowserState.AGENT_BROWSER_STATE_OFF,
+            hours: BrowserHours(fromMinute: 420, untilMinute: 1440),
+          ),
+          browsers: [
+            _yukakos.deepCopy()
+              ..hours = BrowserHours(fromMinute: 540, untilMinute: 1020)
+              ..ownHours = true
+              ..lookOnly = true
+              ..hoursChangeMs = Int64(until.millisecondsSinceEpoch),
+            AgentBrowser(
+              agentId: 'koichi',
+              hours: BrowserHours(fromMinute: 420, untilMinute: 1440),
+            ),
+          ],
+        ),
+      );
+      expect(find.text('Can only look until 07:00'), findsOneWidget);
+      expect(find.text('Own hours: 09:00–17:00'), findsOneWidget);
+      // Koichi's are the default's, and it can act now: nothing to say.
+      expect(find.textContaining('Own hours'), findsOneWidget);
+
+      Future<void> hours(String agent) async {
+        await tester.tap(find.bySemanticsLabel("$agent's browser"));
+        await settle(tester);
+        await tester.tap(find.text('Browser hours…'));
+        await settle(tester);
+      }
+
+      await hours('Yukako');
+      expect(find.text("Yukako's browser hours"), findsOneWidget);
+      expect(find.text('At set hours'), findsOneWidget);
+      expect(find.text('09:00'), findsOneWidget);
+      await tester.tap(find.text('At set hours'));
+      await settle(tester);
+      await tester.tap(find.text('Default (07:00–midnight)').last);
+      await settle(tester);
+      // Its own times are gone; the default's, behind, stay.
+      expect(find.text('09:00'), findsNothing);
+      await tester.tap(find.widgetWithText(Button, 'Save'));
+      await settle(tester);
+      final usual = s.sent.single.setBrowserHours;
+      expect(
+        (usual.agentId, usual.useDefault, usual.hasHours()),
+        ('yukako', true, false),
+      );
+      s.sent.clear();
+
+      await hours('Koichi');
+      expect(find.text('Default (07:00–midnight)'), findsOneWidget);
+      await tester.tap(find.text('Default (07:00–midnight)'));
+      await settle(tester);
+      await tester.tap(find.text('At set hours').last);
+      await settle(tester);
+      // The form's From, over the default's.
+      await tester.tap(find.text('07:00').last);
+      await settle(tester);
+      await tester.tap(find.text('08:30').last);
+      await settle(tester);
+      await tester.tap(find.widgetWithText(Button, 'Save'));
+      await settle(tester);
+      final own = s.sent.single.setBrowserHours;
+      expect(own.agentId, 'koichi');
+      expect(own.useDefault, isFalse);
+      expect((own.hours.fromMinute, own.hours.untilMinute), (510, 1440));
     });
 
     testWidgets('other ones are just what sites see', (tester) async {

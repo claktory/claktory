@@ -822,6 +822,35 @@ dialog stood in for by a MediaStore Downloads document).
 Still owed: Google Drive and other providers as places to save, on a
 phone.
 
+### The owner's check before an approval
+
+`factory/device` `authenticateOwner {reason}` (`OwnerAuth.kt`), as the
+iPhone's and the Mac's: before the app approves a new Claktory joining
+the account, or a move, the phone's owner confirms it's them. It answers
+`ok`, `cancelled`, `failed` or `unavailable`, which
+`app/lib/device_approval.dart` turns into what the card says.
+
+- **How:** Android 11 and later, `BiometricPrompt` with
+  `BIOMETRIC_STRONG | DEVICE_CREDENTIAL` (a strong fingerprint or face,
+  or the screen lock's PIN, pattern or password); Android 10, the same
+  with the screen lock allowed; before 10, the screen lock's own
+  confirmation (`createConfirmDeviceCredentialIntent`). The reason is the
+  prompt's title. Each call is a prompt of its own.
+- **Answers:** a phone with no screen lock (`KeyguardManager.isDeviceSecure`
+  false) is `unavailable`, without a prompt; closing the prompt, the app's
+  screen going, or a second call while one is open is `cancelled`; an
+  empty reason, too many tries or a sensor that isn't working `failed`
+  (`OwnerAnswers`).
+- **Permission:** `USE_BIOMETRIC`, granted at install.
+
+Proof: `OwnerAnswersTest` (JVM), `OwnerAuthTest` (instrumentation: a PIN
+set and cleared through `locksettings`; the PIN answers ok, a wrong one
+doesn't, Back and the screen going cancel; the reason found in the
+prompt's window). The credential screen is a secure window, so
+screenshots show it black.
+
+Still owed: a fingerprint and a face on a phone, and Android 9 or older.
+
 ### Take photo (Bruno 46437)
 
 The attach menu's Take photo, first in the menu, as on the iPhone. The app
@@ -1135,6 +1164,7 @@ on a phone, still owed for every item.
 | Channel | Android | iPhone's |
 |---|---|---|
 | `factory/device` `pickAttachments` | `AttachmentPicker.kt`: the menu (Take photo when asked, Choose photos or videos, Choose files, Paste image), the photo picker or `ACTION_OPEN_DOCUMENT`, copies in the cache, ≤ 2 GB each; no storage permission | `Attach` |
+| `factory/device` `authenticateOwner` | `OwnerAuth.kt`: `BiometricPrompt` (strong biometrics or the screen lock), the screen lock's confirmation before Android 10 | `OwnerAuth` |
 | `factory/device` `saveText` | `TextSave.kt`: the system's save dialog (`ACTION_CREATE_DOCUMENT`), the text written as UTF-8 into the document made, only another app's provider | the iPhone's own save sheet |
 | `factory/device` `takePhoto` | `PhotoCapture.kt`: the phone's camera app through `ACTION_IMAGE_CAPTURE` into `CameraFiles` (write grant, one address), GPS tags removed, moved into the Attachments folder | `Attach` |
 | `factory/recorder` (+`/events`) | `VoiceRecorder.kt`: `MediaRecorder`, AAC in .m4a, 16 kHz mono, 32 kbps, ten minutes; audio focus; a call or leaving the screen interrupts, keeping the file | `Recorder.swift` |
@@ -1188,15 +1218,18 @@ on a phone, still owed for every item.
     refuses to build without it unless `--no-firebase` says so, and checks
     the APK carries Firebase's app id; the device tests use
     `src/androidTest/firebase-test-config.json`, a made-up project.
-  - **The token only while notifications are allowed.**
+  - **Nothing reaches Google before the person pairs.**
     `firebase_messaging_auto_init_enabled` and analytics are off in the
-    manifest; the token is asked for only while notifications are allowed
-    (at each start, and when the person allows them), and goes to Dart as
-    `token` {token, platform: "fcm"}. From Android 13 that's after the
-    person allows; before 13 notifications are on from install, so the
-    first start already asks Firebase. Once asked, Firebase's auto-init
-    stays on, and turning notifications off or forgetting a Claktory
-    doesn't delete the token.
+    manifest; the token is asked for only while the phone keeps a
+    Claktory and notifications are allowed, and goes to Dart as `token`
+    {token, platform: "fcm"}. factory/device tells `PushChannel` of the
+    connections each time it reads or writes them (`PushTokens.paired`:
+    one showing or one saved): the first kept asks (so does every start
+    that keeps one, since a token can change), as does allowing
+    notifications or coming back with them turned on in Settings. None
+    kept any more (the last one removed, Start over) deletes the token
+    and Firebase's installation and turns auto-init off again, only on a
+    phone that ever asked. Proof: `PushTokenTest`.
     `unavailable` also covers a phone without Google Play services.
   - **Asking** (`ask`, Android 13+): the permission rules above
     (`PermissionState`, `Refusals`), `refusedOnce` beside `permission`.

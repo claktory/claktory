@@ -6,6 +6,7 @@ import 'package:factory_app/inbox.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/scope.dart';
 import 'package:fixnum/fixnum.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -42,12 +43,18 @@ void main() {
   for (final (device, size) in [
     ('Mac', const Size(1200, 900)),
     ('iPad', const Size(1180, 820)),
-    ('iPhone', const Size(390, 844)),
+    ('A narrow window', const Size(390, 844)),
   ]) {
     testWidgets('$device: a new question, one answered elsewhere and the '
         'list reordering keep what is typed in a card, and the focus', (
       tester,
     ) async {
+      // A phone opens a request alone, over the list; a computer's window
+      // as narrow as one keeps it in the list.
+      if (size.width < 600) {
+        debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+        addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      }
       final harness = Harness(_workspace(june: [7], omar: [2]));
       harness.backend.entriesById['june/7'] = _ask(7, _region, time: 2000);
       harness.backend.entriesById['omar/2'] = _ask(

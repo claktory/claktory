@@ -1764,3 +1764,129 @@ async fn a_recovery_key_made_on_a_phone_covers_the_claktories_where_its_paired()
         .expect("count");
     assert_eq!(changes, 1, "a record in History");
 }
+
+/// `factoryd account authorize` says why a request to join didn't sign
+/// in as a code a script can tell apart, with what the person does next:
+/// no device that can approve, declined, two at once, expired, too many
+/// requests.
+/// Still waiting (exit 2) is never "ok".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn account_authorize_says_why_it_ended_with_its_own_code_and_what_to_do() {
+    let dir = temp_dir();
+    let instance = Instance::start(&dir).await;
+    let (_, studio, mut mac, _, _) = signed_in_at(&dir, &instance).await;
+    let phone_key = ed25519_dalek::SigningKey::from_bytes(&[11; 32]);
+    device_signs_in(&instance, &phone_key).await;
+    let server_dir = temp_dir();
+    let (server_addr, server) = open(&server_dir, &instance.url).await;
+    server.set_tunnel_online_wait(Duration::from_millis(100));
+    let authorize = |email: &str| {
+        let server_home = factoryd::home::Instance { home: home(&server_dir), addr: server_addr };
+        let line = format!("account authorize --email {email} --json");
+        tokio::spawn(async move {
+            let flags = factoryd::cli::Flags::parse(&line.split(' ').map(str::to_owned).collect::<Vec<_>>()).expect("a command");
+            factoryd::cli::run(&server_home, &flags, String::new).await
+        })
+    };
+    let waiting = async || {
+        for _ in 0..200 {
+            let (status, shown) = device_call(&instance, &phone_key, "GET", "/v1/devices/authorizations", None).await;
+            assert_eq!(status, 200, "{shown}");
+            if let Some(first) = shown["authorizations"].as_array().and_then(|all| all.iter().find(|one| one["state"] == "waiting")) {
+                return first.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        panic!("no request waits");
+    };
+    let said = |answer: &factoryd::cli::Answer| (answer.exit, answer.json["error"].as_str().unwrap_or_default().to_owned(), answer.text.clone());
+
+    // An account none of whose devices can approve.
+    let nobody = authorize("solo@example.com").await.expect("the command");
+    assert_eq!(said(&nobody).0, factoryd::cli::Exit::Refused);
+    assert_eq!(said(&nobody).1, "no_approver", "{}", nobody.json);
+    assert!(nobody.text.contains("run factoryd pair --show-code"), "{}", nobody.text);
+
+    // Declined on the phone.
+    let asking = authorize("matt@example.com");
+    let request = waiting().await;
+    let decline = serde_json::json!({"approve": false, "fingerprint": request["fingerprint"]});
+    let (status, decided) = device_call(&instance, &phone_key, "POST", &format!("/v1/devices/authorizations/{}", request["id"].as_str().expect("its id")), Some(decline)).await;
+    assert_eq!(status, 200, "{decided}");
+    let declined = asking.await.expect("the command");
+    assert_eq!(
+        said(&declined),
+        (
+            factoryd::cli::Exit::Refused,
+            "declined".to_owned(),
+            "This Claktory was declined on one of your devices. If that was a mistake, run this command again and approve the new request.".to_owned()
+        )
+    );
+
+    // Another computer asks while this one waits: neither is added, and
+    // both say so.
+    let asking = authorize("matt@example.com");
+    waiting().await;
+    let other_dir = temp_dir();
+    let (other_addr, other) = open(&other_dir, &instance.url).await;
+    other.set_tunnel_online_wait(Duration::from_millis(100));
+    let other_home = factoryd::home::Instance { home: home(&other_dir), addr: other_addr };
+    let flags = factoryd::cli::Flags::parse(&["account", "authorize", "--email", "matt@example.com", "--json"].map(str::to_owned)).expect("a command");
+    let second = factoryd::cli::run(&other_home, &flags, String::new).await;
+    let first = asking.await.expect("the command");
+    for answer in [&first, &second] {
+        assert_eq!((said(answer).0, said(answer).1), (factoryd::cli::Exit::Refused, "two_at_once".to_owned()), "{}", answer.json);
+    }
+
+    // Asked too often.
+    instance.sql("UPDATE limits SET count = 1000 WHERE key LIKE 'authorize-hour%'");
+    let limited = authorize("matt@example.com").await.expect("the command");
+    assert_eq!(said(&limited).1, "rate_limited", "{}", limited.json);
+    assert!(limited.text.starts_with("Too many requests to join your account. Run this command again in "), "{}", limited.text);
+    instance.sql("UPDATE limits SET count = 0 WHERE key LIKE 'authorize-hour%'");
+
+    // Run out before anyone approved it.
+    let asking = authorize("matt@example.com");
+    waiting().await;
+    instance.advance(3600);
+    let expired = asking.await.expect("the command");
+    assert_eq!((said(&expired).0, said(&expired).1), (factoryd::cli::Exit::Refused, "expired".to_owned()), "{}", expired.json);
+
+    // The person's own Claktory hears how each ended, for its History,
+    // in its own words, with the computer's apart.
+    factoryd::ring_account_bell_for_tests(&studio);
+    let mut joins = Vec::new();
+    for _ in 0..100 {
+        let Body::NeedsYouHistory(history) = mac.request(Request::ListNeedsYouHistory(v1::ListNeedsYouHistory::default())).await.body else {
+            panic!("History")
+        };
+        joins = history.records.into_iter().filter(|record| record.kind() == v1::NeedsYouRecordKind::ServerJoin).collect::<Vec<_>>();
+        if joins.len() == 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let shown: Vec<_> = joins
+        .iter()
+        .map(|record| {
+            let join = record.server_join.clone().expect("the request");
+            (record.title.as_str(), record.outcome(), join.ended(), join.answered_by)
+        })
+        .collect();
+    let two_at_once = "Two computers asked to join your account at once, so neither was added";
+    assert_eq!(
+        shown,
+        [
+            ("A computer's request to join your account expired", v1::NeedsYouOutcome::Failed, v1::ServerJoinEnded::Expired, String::new()),
+            (two_at_once, v1::NeedsYouOutcome::Failed, v1::ServerJoinEnded::TwoAtOnce, String::new()),
+            (two_at_once, v1::NeedsYouOutcome::Failed, v1::ServerJoinEnded::TwoAtOnce, String::new()),
+            (
+                "A computer's request to join your account was declined",
+                v1::NeedsYouOutcome::Denied,
+                v1::ServerJoinEnded::Declined,
+                "Matt's iPhone".to_owned()
+            ),
+        ]
+    );
+    assert!(joins.iter().all(|record| record.server_join.as_ref().is_some_and(|join| !join.name.is_empty())), "what it called itself: {joins:?}");
+}

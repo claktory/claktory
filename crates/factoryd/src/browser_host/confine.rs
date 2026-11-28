@@ -10,9 +10,16 @@
 //! Defence in depth, not a wall: an agent's command can still have
 //! something run outside it (launchd, another app, a shell rc file), which
 //! only D's containment closes. Nothing claims otherwise.
+//!
+//! macOS refuses a program its own sandbox inside one, so while commands
+//! run under the profile, Claktory's xcodebuild, xcrun and swift come first
+//! on their PATH (`xcode_shim_path`): the same programs with Swift
+//! packages' own sandbox off. The command stays under the profile.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+
+use crate::home::Home;
 
 /// The program that applies a Seatbelt profile to what it runs.
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
@@ -86,10 +93,56 @@ fn literal_regex(text: &str) -> String {
     escaped
 }
 
+/// Claktory's wrappers for programs that start a sandbox of their own, by
+/// name: the build scripts' (scripts/xcode-shim), so agents get what
+/// Claktory's own developers do.
+const XCODE_SHIM: [(&str, &str); 3] = [
+    ("xcodebuild", include_str!("../../../../scripts/xcode-shim/xcodebuild")),
+    ("xcrun", include_str!("../../../../scripts/xcode-shim/xcrun")),
+    ("swift", include_str!("../../../../scripts/xcode-shim/swift")),
+];
+
+/// Puts the wrappers in `<home>/bin/xcode-shim`, as this Claktory has them;
+/// the folder, or None if it couldn't (agents' commands then run without
+/// them, and a refusal still explains itself).
+pub(crate) fn xcode_shim_path(home: &Home) -> Option<PathBuf> {
+    let dir = home.root().join("bin").join("xcode-shim");
+    let made = (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(&dir)?;
+        for (name, script) in XCODE_SHIM {
+            let file = dir.join(name);
+            if std::fs::read_to_string(&file).ok().as_deref() != Some(script) {
+                let partial = dir.join(format!(".{name}.new"));
+                std::fs::write(&partial, script)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o755))?;
+                }
+                std::fs::rename(&partial, &file)?;
+            }
+        }
+        Ok(())
+    })();
+    match made {
+        Ok(()) => Some(dir),
+        Err(error) => {
+            tracing::warn!(%error, "could not put Claktory's Xcode wrappers in place for agents' commands");
+            None
+        }
+    }
+}
+
+/// What a wrapped command starts with after the profile: a shell that puts
+/// `shim` first on the PATH the command was given, then runs it.
+fn with_shim(shim: &Path) -> [OsString; 4] {
+    ["/bin/sh".into(), "-c".into(), "PATH=\"$0:$PATH\"; export PATH; exec \"$@\"".into(), shim.as_os_str().to_owned()]
+}
+
 /// What an agent command starting now runs under: the profile, once the
-/// browser is set up on this Mac; nothing before, or without sandbox-exec
-/// (said once).
-fn prefix(root: &Path) -> Option<Vec<OsString>> {
+/// browser is set up on this Mac, with `shim` first on its PATH; nothing
+/// before, or without sandbox-exec (said once).
+fn prefix(root: &Path, shim: Option<&Path>) -> Option<Vec<OsString>> {
     if !set_up(root) {
         return None;
     }
@@ -101,14 +154,17 @@ fn prefix(root: &Path) -> Option<Vec<OsString>> {
     // Seatbelt matches real paths: canonical now that the folder is there,
     // even when it wasn't yet at start.
     let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    Some(vec![SANDBOX_EXEC.into(), "-p".into(), profile(&root).into()])
+    let mut prefix = vec![SANDBOX_EXEC.into(), "-p".into(), profile(&root).into()];
+    prefix.extend(shim.into_iter().flat_map(with_shim));
+    Some(prefix)
 }
 
 /// From now on, agents' commands run under `prefix` (at start, where the
 /// browser is on, on a Mac).
-pub(crate) fn install() {
+pub(crate) fn install(home: &Home) {
     let Some(root) = data_root() else { return };
-    factory_agent::tools::confine::set(Some(std::sync::Arc::new(move || prefix(&root))));
+    let shim = xcode_shim_path(home);
+    factory_agent::tools::confine::set(Some(std::sync::Arc::new(move || prefix(&root, shim.as_deref()))));
 }
 
 /// The folders agents' file tools are denied: the container tool's, on a
@@ -151,13 +207,42 @@ mod tests {
         let root = std::env::temp_dir().join(format!("claktory-confine-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("volumes/someone-else")).unwrap();
-        assert!(prefix(&root).is_none(), "no browser here yet");
+        assert!(prefix(&root, None).is_none(), "no browser here yet");
         std::fs::create_dir_all(root.join("volumes/claktory-browser-0011223344556677")).unwrap();
         if Path::new(SANDBOX_EXEC).is_file() {
-            let prefix = prefix(&root).expect("under the profile");
+            let prefix = prefix(&root, None).expect("under the profile");
             assert_eq!(&prefix[..2], [OsString::from(SANDBOX_EXEC), OsString::from("-p")]);
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A wrapped command finds Claktory's xcodebuild, xcrun and swift first
+    /// on the PATH it was given, the rest after them; the wrappers are
+    /// written again when they differ from this Claktory's.
+    #[cfg(unix)]
+    #[test]
+    fn a_wrapped_command_finds_the_xcode_wrappers_first() {
+        let dir = std::env::temp_dir().join(format!("claktory-xcode-shim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = Home::new(dir.clone());
+        let shim = xcode_shim_path(&home).expect("written");
+        std::fs::write(shim.join("swift"), "stale").unwrap();
+        assert_eq!(xcode_shim_path(&home).as_deref(), Some(shim.as_path()));
+        assert!(std::fs::read_to_string(shim.join("swift")).unwrap().contains("--disable-sandbox"), "rewritten");
+        let [sh, flag, script, zero] = with_shim(&shim);
+        let found = std::process::Command::new(sh)
+            .args([flag, script, zero])
+            .args(["/bin/bash", "-c", "command -v xcodebuild xcrun swift; command -v ls; echo \"$PATH\""])
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .expect("ran");
+        let said = String::from_utf8_lossy(&found.stdout);
+        let lines: Vec<&str> = said.lines().collect();
+        let shim = shim.display();
+        assert_eq!(&lines[..3], [format!("{shim}/xcodebuild"), format!("{shim}/xcrun"), format!("{shim}/swift")], "{said}");
+        assert!(lines[3] == "/bin/ls" || lines[3] == "/usr/bin/ls", "{said}");
+        assert_eq!(lines[4], format!("{shim}:/usr/bin:/bin"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The profile does what it says on this Mac: the folder and the

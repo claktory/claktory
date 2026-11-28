@@ -68,42 +68,33 @@ fn listed(factory: &Factory, leaf: &str) -> Result<(), Box<Body>> {
 /// Whether `group_id`'s tree still holds a device leaf its account's
 /// current signed list doesn't name (a device locked out, not taken out
 /// yet), by the lists this Claktory's leaf keeps: a send into it waits.
-/// An account it keeps no list of isn't judged. Err when the
-/// tree or the lists can't be read: the send fails closed, to try
-/// again.
+/// A friend's leaf is judged only under the security key pinned here for
+/// them, so one under a key they made since (they started over, and the
+/// person's devices haven't told this Claktory) isn't refused by the list
+/// of the key it replaced. Err when the tree or the lists can't be read:
+/// the send fails closed, to try again.
 fn holds_removed_device(factory: &Factory, group_id: &[u8]) -> Result<bool, ()> {
     use claktory_dm_crypto::certificate::LeafKind;
     // No state of the group here: nothing to judge (the intake says so).
     let Some(leaves) = home::tree_leaves(factory, group_id).map_err(|_| ())? else { return Ok(false) };
-    let mut devices: Vec<_> = leaves.into_iter().filter(|leaf| leaf.kind == LeafKind::Device).collect();
+    let mut devices: Vec<_> = leaves.into_iter().filter(|certificate| certificate.leaf.kind == LeafKind::Device).collect();
     // The person's own, against the list the home keeps, which it reads with
     // the vault locked too: their own groups go on while it is.
     let config = factory.lock().config.account.clone();
     if let Some(owner) = crate::account::owner(factory, &config) {
-        for leaf in devices.iter().filter(|leaf| leaf.account_id == owner.account_id) {
-            match home::listed_device(factory, &leaf.leaf_id).map_err(|_| ())? {
+        for certificate in devices.iter().filter(|certificate| certificate.leaf.account_id == owner.account_id) {
+            match home::listed_device(factory, &certificate.leaf.leaf_id).map_err(|_| ())? {
                 Some(true) => {}
                 Some(false) => return Ok(true),
                 None => return Err(()),
             }
         }
-        devices.retain(|leaf| leaf.account_id != owner.account_id);
+        devices.retain(|certificate| certificate.leaf.account_id != owner.account_id);
     }
     if devices.is_empty() {
         return Ok(false);
     }
-    // A friend's, against their list as this Claktory's leaf pinned it.
-    let mut accounts: Vec<&str> = devices.iter().map(|leaf| leaf.account_id.as_str()).collect();
-    accounts.sort_unstable();
-    accounts.dedup();
-    let lists = dms::leaf::step(factory, |step| {
-        accounts.iter().map(|account| Ok((account.to_string(), step.list_of(account)?))).collect::<Result<HashMap<_, _>, _>>()
-    })
-    .map_err(|_| ())?;
-    Ok(devices.iter().any(|leaf| {
-        let Some(Some(list)) = lists.get(&leaf.account_id) else { return false };
-        !list.list.leaves.iter().any(|listed| listed.kind == LeafKind::Device && listed.leaf_id == leaf.leaf_id)
-    }))
+    dms::leaf::step(factory, |step| step.any_removed(&devices)).map_err(|_| ())
 }
 
 /// What the device side keeps while Factory runs.
@@ -260,7 +251,6 @@ fn refused(refusal: home::Refusal) -> (ErrorCode, String) {
     }
 }
 
-/// DmSend: answered with DmFeed's `sent`.
 /// Whether `leaf` may send one more now (DmSend, and what the person's
 /// home before hands on for it): counts it if so, else how long until it
 /// may.
@@ -281,7 +271,23 @@ pub(crate) fn refund_leaf_rate(factory: &Factory, leaf: &str) {
     }
 }
 
+/// DmSend: answered with DmFeed's `sent`. What the home refused is logged
+/// with why, never what the message carried.
 pub(crate) fn send(factory: &Factory, request: v1::DmSend) -> Body {
+    let (leaf, group, id) = (request.leaf_id.clone(), hex(&request.group_id), request.client_message_id.clone());
+    let answer = sent(factory, request);
+    match &answer {
+        Body::DmFeed(v1::DmFeed { sent: Some(receipt), .. }) => match receipt.result() {
+            v1::DmSendResult::Stored | v1::DmSendResult::Duplicate | v1::DmSendResult::Held => {}
+            result => tracing::info!(%leaf, %group, %id, ?result, "the home refused a device's message"),
+        },
+        Body::Error(error) => tracing::warn!(%leaf, %group, %id, why = %error.message, "the home couldn't take a device's message"),
+        _ => {}
+    }
+    answer
+}
+
+fn sent(factory: &Factory, request: v1::DmSend) -> Body {
     let v1::DmSend { group_id, envelope, client_message_id, leaf_id } = request;
     let mut receipt = v1::DmReceipt { group_id: group_id.clone(), client_message_id: client_message_id.clone(), ..Default::default() };
     let answer = |mut receipt: v1::DmReceipt, result: v1::DmSendResult| {
@@ -349,6 +355,15 @@ pub(crate) fn send(factory: &Factory, request: v1::DmSend) -> Body {
 
 /// DmFollow: answered with the leaf's groups; the entries follow as pushes.
 pub(crate) fn follow(factory: &Arc<Factory>, request: v1::DmFollow, port: &Port) -> Body {
+    let leaf = request.leaf_id.clone();
+    let answer = followed(factory, request, port);
+    if let Body::Error(error) = &answer {
+        tracing::info!(%leaf, why = %error.message, "the home refused a device's follow");
+    }
+    answer
+}
+
+fn followed(factory: &Arc<Factory>, request: v1::DmFollow, port: &Port) -> Body {
     if !dms::preview() {
         return error(ErrorCode::InvalidRequest, NOT_ON);
     }
@@ -602,6 +617,11 @@ fn entry(entry: home::Entry) -> v1::DmEntry {
 
 /// DmAck: the leaf kept these.
 pub(crate) fn ack(factory: &Factory, request: v1::DmAck) -> Result<(), RequestError> {
+    let leaf = request.leaf_id.clone();
+    acked(factory, request).inspect_err(|error| tracing::info!(%leaf, %error, "the home refused a device's ack"))
+}
+
+fn acked(factory: &Factory, request: v1::DmAck) -> Result<(), RequestError> {
     let fail = |code: ErrorCode, why: String| RequestError::Account(code, why);
     if !dms::preview() {
         return Err(fail(ErrorCode::InvalidRequest, NOT_ON.to_owned()));
@@ -624,6 +644,14 @@ pub(crate) fn ack(factory: &Factory, request: v1::DmAck) -> Result<(), RequestEr
 /// table and link; answered with how the home is doing. A route with no
 /// groups is a friend's home with no conversation routed to it yet.
 pub(crate) fn routes(factory: &Arc<Factory>, request: v1::DmRoutes) -> Body {
+    let answer = routed(factory, request);
+    if let Body::Error(error) = &answer {
+        tracing::info!(why = %error.message, "the home refused a device's routes");
+    }
+    answer
+}
+
+fn routed(factory: &Arc<Factory>, request: v1::DmRoutes) -> Body {
     if !dms::preview() {
         return error(ErrorCode::InvalidRequest, NOT_ON);
     }

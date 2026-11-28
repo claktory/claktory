@@ -5,6 +5,7 @@
 // field always open: Approve or Dismiss with nothing typed; a typed
 // comment is one Submit (Return too), sent as a reply that carries out
 // nothing; and the viewer closes, back where the person was.
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:factory_app/backend.dart' show RequestFailure;
@@ -121,7 +122,7 @@ void main() {
     expect(find.text('Your answer to Builder'), findsOneWidget);
     await shots?.call(tester, 'review-default');
     expect(
-      find.text('Your comments on lines go to Builder with your answer.'),
+      find.text('Your comments on the file go to Builder with your answer.'),
       findsOneWidget,
     );
     final approve = find.bySemanticsLabel('Approve').last;
@@ -717,8 +718,8 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('on a picture, the answer is the only input: no Comment '
-      'while the question waits, and no note about lines', (tester) async {
+  testWidgets('on a picture, Comment stays while the question waits, and '
+      'the bar says comments on the file go with the answer', (tester) async {
     const chart = '/w/chart.png';
     final harness = await phone(tester, layout: beside('image', chart));
     final data = await png(tester, 400, 200);
@@ -734,11 +735,19 @@ void main() {
     _routes(tester).showFile('a1', chart);
     await pumpFrames(tester);
     expect(find.text('Builder asks you to review this'), findsOneWidget);
+    // Decoding the picture is real work: until Comment can mark it.
+    for (var i = 0; i < 4; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 100)),
+      );
+      await tester.pump();
+    }
+    await pumpFrames(tester);
     await shots?.call(tester, 'review-picture');
-    expect(find.text('Comment'), findsNothing);
+    expect(find.text('Comment'), findsOneWidget);
     expect(
-      find.text('Your comments on lines go to Builder with your answer.'),
-      findsNothing,
+      find.text('Your comments on the file go to Builder with your answer.'),
+      findsOneWidget,
     );
     // The picture runs edge to edge; the bar keeps clear of the home
     // indicator, and a pull down doesn't leave the question.
@@ -754,6 +763,65 @@ void main() {
     await tester.tap(find.text('Approve'));
     await pumpFrames(tester);
     expect(harness.backend.sent.where((m) => m.hasAnswerAsk()), hasLength(1));
+  });
+
+  testWidgets('turned, the bar comes and goes with the file\'s chrome; '
+      'never while words are in it', (tester) async {
+    const chart = '/w/chart.png';
+    final harness = await phone(
+      tester,
+      layout: beside('image', chart),
+      size: const Size(852, 393),
+    );
+    tester.view.padding = const FakeViewPadding(left: 59, right: 59);
+    final data = await png(tester, 400, 200);
+    harness.backend
+      ..files[chart] = FileContent(
+        path: chart,
+        mime: 'image/png',
+        size: Int64(data.length),
+        data: data,
+        sha256: 'v1',
+      )
+      ..entriesById['a1/7'] = _ask(path: chart);
+    _routes(tester).showFile('a1', chart);
+    await pumpFrames(tester);
+    final bar = find.byKey(const ValueKey('phone-review-bar'));
+    expect(bar, findsOneWidget);
+
+    await tester.tapAt(const Offset(426, 120));
+    await pumpFrames(tester);
+    expect(bar, findsNothing);
+    await tester.tapAt(const Offset(426, 120));
+    await pumpFrames(tester);
+    expect(bar, findsOneWidget);
+
+    await tester.enterText(find.byType(EditableText).last, 'Bigger labels.');
+    FocusManager.instance.primaryFocus?.unfocus();
+    await pumpFrames(tester);
+    await tester.tapAt(const Offset(426, 120));
+    await pumpFrames(tester);
+    expect(bar, findsOneWidget);
+  });
+
+  testWidgets('upright, the bar stays when the chrome goes', (tester) async {
+    const chart = '/w/chart.png';
+    final harness = await phone(tester, layout: beside('image', chart));
+    final data = await png(tester, 400, 200);
+    harness.backend
+      ..files[chart] = FileContent(
+        path: chart,
+        mime: 'image/png',
+        size: Int64(data.length),
+        data: data,
+        sha256: 'v1',
+      )
+      ..entriesById['a1/7'] = _ask(path: chart);
+    _routes(tester).showFile('a1', chart);
+    await pumpFrames(tester);
+    await tester.tapAt(const Offset(196, 300));
+    await pumpFrames(tester);
+    expect(find.byKey(const ValueKey('phone-review-bar')), findsOneWidget);
   });
 
   testWidgets('no review waits on another file: no bar', (tester) async {
@@ -868,6 +936,44 @@ void main() {
         findsOneWidget,
       );
       expect(find.text('Typed'), findsOneWidget);
+    });
+
+    testWidgets('Approve tapped while what was said is still being '
+        'transcribed waits for its words, and they go with it', (tester) async {
+      final words = Completer<String>();
+      transcribeRecording = (backend, recording) => words.future;
+      final harness = await voicePhone(tester);
+      await tester.tap(find.bySemanticsLabel('Dictate').last);
+      await io(tester);
+      await tester.tap(find.text('Done'));
+      await io(tester);
+      await pumpFrames(tester);
+      await tester.tap(find.text('Approve'));
+      await pumpFrames(tester);
+      expect(find.text(addingWords), findsOneWidget);
+      expect(harness.backend.sent.where((m) => m.hasAnswerAsk()), isEmpty);
+      words.complete('Ship it Thursday instead.');
+      await io(tester);
+      await pumpFrames(tester);
+      final answer = harness.backend.sent.lastWhere((m) => m.hasAnswerAsk());
+      expect(answer.answerAsk.text, 'Ship it Thursday instead.');
+      expect(answer.answerAsk.dismiss, isFalse);
+      expect(answer.answerAsk.reply, isFalse);
+    });
+
+    testWidgets('Dismiss tapped while recording stops it, and the words go '
+        'with the dismissal', (tester) async {
+      transcribeRecording = (backend, recording) async => 'Not this week.';
+      final harness = await voicePhone(tester);
+      await tester.tap(find.bySemanticsLabel('Dictate').last);
+      await io(tester);
+      expect(recorder.recordingInto, isNotNull);
+      await tester.tap(find.text('Dismiss'));
+      await io(tester);
+      await pumpFrames(tester);
+      final answer = harness.backend.sent.lastWhere((m) => m.hasAnswerAsk());
+      expect(answer.answerAsk.dismiss, isTrue);
+      expect(answer.answerAsk.text, 'Not this week.');
     });
 
     testWidgets('a Claktory that knows no voice: no mic', (tester) async {

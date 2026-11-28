@@ -227,6 +227,31 @@ Size _size(_Device device) => switch (device) {
   _Device.ipad => const Size(1180, 820),
 };
 
+/// Yukako's call opening her browser for the person to watch: [inner],
+/// through extension_call as an agent whose context predates the Browser
+/// extension calls it.
+Entry _watchCall({
+  bool inner = false,
+  ToolCallState state = ToolCallState.TOOL_CALL_STATE_DONE,
+}) => Entry(
+  seq: Int64(6),
+  reply: Int64(6),
+  toolCall: ToolCall(
+    callId: 'c6',
+    name: inner ? 'extension_call' : 'browser_watch',
+    input: inner ? '{"tool":"browser_watch","args":{}}' : '{}',
+    output: state == ToolCallState.TOOL_CALL_STATE_FAILED
+        ? "Your browser isn't open."
+        : 'Showing your browser beside your conversation.',
+    details: state == ToolCallState.TOOL_CALL_STATE_FAILED
+        ? ''
+        : '{"agent":"yukako","pane":"browser-1"}',
+    state: state,
+  ),
+);
+
+Finder get _itsBrowser => find.text('the browser', findRichText: true);
+
 Iterable<AnswerAsk> _answers(Harness harness) => [
   for (final message in harness.backend.sent)
     if (message.hasAnswerAsk()) message.answerAsk,
@@ -251,6 +276,7 @@ void main() {
     bool pane = false,
     bool check = true,
     String name = 'Yukako',
+    List<Entry> more = const [],
   }) async {
     debugDefaultTargetPlatformOverride = device == _Device.mac
         ? TargetPlatform.macOS
@@ -274,6 +300,7 @@ void main() {
             ),
           ),
           if (check) _check(),
+          ...more,
         ],
       ),
     );
@@ -302,6 +329,103 @@ void main() {
       expect([
         for (final leaf in leaves(layout.setLayout.root)) leaf.leaf.kind,
       ], contains(browserKind));
+    } finally {
+      reset();
+    }
+  });
+
+  testWidgets("the agent's call that opened its browser brings the pane "
+      'forward on a click', (tester) async {
+    try {
+      final (harness, _) = await open(
+        tester,
+        _Device.mac,
+        check: false,
+        pane: true,
+        more: [_watchCall()],
+      );
+      expect(find.text('Showing you', findRichText: true), findsOneWidget);
+      expect(find.text('Live, watch only'), findsOneWidget);
+      expect(find.byType(BrowserWatch), findsOneWidget, reason: 'its pane');
+      final layouts = harness.backend.sent.where((m) => m.hasSetLayout());
+      final before = layouts.length;
+      await tester.tap(_itsBrowser);
+      await settle(tester);
+      expect(layouts.length, before, reason: 'the pane is there');
+      final pane = leaves(harness.backend.workspace.agent('yukako')!.layout)
+          .firstWhere((leaf) => leaf.leaf.kind == browserKind);
+      expect(harness.backend.highlights.pointedAt.value?.keys, [
+        'pane:yukako:${pane.id}',
+      ]);
+    } finally {
+      reset();
+    }
+  });
+
+  testWidgets('the browser pane says when it can only look, until when, '
+      'and stops once its hours start', (tester) async {
+    try {
+      tester.platformDispatcher.alwaysUse24HourFormatTestValue = true;
+      addTearDown(tester.platformDispatcher.clearAlwaysUse24HourTestValue);
+      final (harness, _) = await open(
+        tester,
+        _Device.mac,
+        check: false,
+        pane: true,
+      );
+      expect(find.byKey(const ValueKey('browser-look-only')), findsNothing);
+      final workspace = harness.backend.workspace.workspace.deepCopy();
+      final until = DateTime(2030, 1, 2, 7);
+      workspace.agentBrowsers.first
+        ..lookOnly = true
+        ..hoursChangeMs = Int64(until.millisecondsSinceEpoch);
+      harness.backend.workspace.apply(workspace);
+      await settle(tester);
+      expect(find.text('Can only look until 07:00'), findsOneWidget);
+      final acting = workspace.deepCopy();
+      acting.agentBrowsers.first.lookOnly = false;
+      harness.backend.workspace.apply(acting);
+      await settle(tester);
+      expect(find.byKey(const ValueKey('browser-look-only')), findsNothing);
+    } finally {
+      reset();
+    }
+  });
+
+  testWidgets("on a phone, the agent's call opens its browser as a page, "
+      'through extension_call too', (tester) async {
+    try {
+      final (_, claktory) = await open(
+        tester,
+        _Device.iphone,
+        check: false,
+        more: [_watchCall(inner: true)],
+      );
+      await tester.tap(_itsBrowser);
+      await pumpFrames(tester);
+      expect(find.byType(BrowserWatch), findsOneWidget);
+      expect(claktory.watches.single.requestSeq, Int64.ZERO);
+    } finally {
+      reset();
+    }
+  });
+
+  testWidgets('once its browser closed, the call says so and opens nothing', (
+    tester,
+  ) async {
+    try {
+      final (harness, _) = await open(
+        tester,
+        _Device.mac,
+        check: false,
+        state: AgentBrowserState.AGENT_BROWSER_STATE_OFF,
+        more: [_watchCall()],
+      );
+      expect(find.text('Closed'), findsOneWidget);
+      await tester.tap(_itsBrowser);
+      await settle(tester);
+      expect(find.byType(BrowserWatch), findsNothing);
+      expect(harness.backend.sent.where((m) => m.hasSetLayout()), isEmpty);
     } finally {
       reset();
     }

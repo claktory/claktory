@@ -242,6 +242,83 @@ void main() {
     expect(await world.said(world.matt), ['again']);
   });
 
+  test('a conflict: the home has it under that id already, so it counts as '
+      'sent and comes back from the home once, never sealed again', () async {
+    await world.setUp();
+    // Stored, but the answer never came back: it waits here.
+    world.home.loseAnswer = (_) => true;
+    await world.matt.e2ee.say(world.group, _text('m1', 'once'));
+    world.home
+      ..loseAnswer = null
+      ..answer = DmSendResult.DM_SEND_RESULT_CONFLICT;
+    await world.matt.e2ee.retry('m1');
+    await _settle();
+    expect(world.matt.e2ee.sending['m1']?.state, isNot(DmSendState.refused));
+    expect(await world.matt.e2ee.unsent(world.group), isEmpty);
+    expect(world.home.sends.map((s) => s.clientMessageId), ['m1', 'm1']);
+    expect(await world.said(world.matt), ['once']);
+  });
+
+  test('a removed device still in the chat: those bytes are never posted '
+      'again; refused, to be sent again once the chat is updated', () async {
+    await world.setUp();
+    world.home.answer = DmSendResult.DM_SEND_RESULT_REMOVED_DEVICE_IN_GROUP;
+    await world.matt.e2ee.say(world.group, _text('m1', 'held'));
+    expect(world.matt.e2ee.sending['m1']!.state, DmSendState.refused);
+    expect(world.matt.e2ee.sending['m1']!.problem, 'removedDevice');
+    expect(world.matt.e2ee.sending['m1']!.text, 'held');
+    expect(await world.matt.e2ee.unsent(world.group), isEmpty);
+    // What holds the chat is read again; with nothing found to take out
+    // here, nothing goes round again.
+    await world.matt.e2ee.sync();
+    await _settle();
+    expect(world.home.sends, hasLength(1));
+    expect(await world.said(world.matt), isEmpty);
+  });
+
+  group('a device the home doesn\'t list yet', () {
+    late Duration before;
+    setUp(() {
+      before = FakeEndpoint.retryAfter;
+      FakeEndpoint.retryAfter = const Duration(milliseconds: 20);
+    });
+    tearDown(() => FakeEndpoint.retryAfter = before);
+
+    test('waits, the same bytes posted again, and goes once the home '
+        'lists it', () async {
+      await world.setUp();
+      world.home.answer = DmSendResult.DM_SEND_RESULT_NOT_LISTED;
+      await world.matt.e2ee.say(world.group, _text('m1', 'new device'));
+      expect(world.matt.e2ee.sending['m1']!.state, DmSendState.waiting);
+      expect(world.matt.e2ee.sending['m1']!.problem, 'notListed');
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      await _settle();
+      expect(world.home.sends.map((s) => s.clientMessageId), ['m1', 'm1']);
+      expect(world.home.sends.last.envelope, world.home.sends.first.envelope);
+      expect(await world.said(world.matt), ['new device']);
+    });
+
+    test(
+      'still not listed after two minutes: refused, to send again',
+      () async {
+        await world.setUp();
+        world.home.answerFor = (_) => DmSendResult.DM_SEND_RESULT_NOT_LISTED;
+        await world.matt.e2ee.say(world.group, _text('m1', 'removed?'));
+        expect(world.matt.e2ee.sending['m1']!.state, DmSendState.waiting);
+        world.matt.now += E2ee.notListedFor.inMilliseconds;
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+        await _settle();
+        expect(world.matt.e2ee.sending['m1']!.state, DmSendState.refused);
+        expect(world.matt.e2ee.sending['m1']!.problem, 'notListed');
+        expect(await world.matt.e2ee.unsent(world.group), isEmpty);
+        final tries = world.home.sends.length;
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        await _settle();
+        expect(world.home.sends, hasLength(tries));
+      },
+    );
+  });
+
   test('a full home: waits, and tries again after the time it says', () async {
     await world.setUp();
     world.home

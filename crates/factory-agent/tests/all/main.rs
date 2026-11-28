@@ -31,6 +31,7 @@ mod errors;
 mod estimate;
 mod extra_dirs;
 mod forged_tags;
+mod gemini;
 mod glm_reasoning;
 mod grok;
 mod guard;

@@ -101,7 +101,7 @@ void main() {
       ),
       findsOneWidget,
     );
-    expect(_inNeedsYou(find.text('Open conversation')), findsNothing);
+    expect(_inNeedsYou(find.text('Go to conversation')), findsNothing);
 
     final allow = _inNeedsYou(find.widgetWithText(Button, 'Allow'));
     expect(tester.widget<Button>(allow).onPressed, isNull);

@@ -73,15 +73,13 @@ Future<Harness> _open(WidgetTester tester, TargetPlatform platform) async {
   return harness;
 }
 
-/// Mista's request opened from the list, then answered: on an iPhone alone
-/// and back, on Android in place. It stays in the list, saying so.
+/// Mista's request opened alone from the list and back, then answered. It
+/// stays in the list, saying so.
 Future<void> _answerMista(WidgetTester tester, Harness harness) async {
   await tester.tap(_row(_mista));
   await pumpFrames(tester);
-  if (defaultTargetPlatform == TargetPlatform.iOS) {
-    await tester.tap(find.bySemanticsLabel('Back').last);
-    await pumpFrames(tester);
-  }
+  await tester.tap(find.bySemanticsLabel('Back').last);
+  await pumpFrames(tester);
   harness.backend.entriesById['mista/7'] = _ask(7, _mista, answered: true);
   await harness.apply(tester, _workspace(mistaWaits: false));
   await pumpFrames(tester);

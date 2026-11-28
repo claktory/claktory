@@ -199,7 +199,7 @@ async fn a_website_login_is_never_given_for_commands_on_a_request() {
     apply_request(&mut client, &mut view, Request::UpdateAgent(rivet)).await;
     let to_admin = v1::DecideSecretRequest { approve_only: true, ..decide("yukako", &asked.id, Vec::new()) };
     apply_request(&mut client, &mut view, Request::DecideSecretRequest(to_admin)).await;
-    let answered = call(&mut client, &mut view, "rivet", "secrets_grant", &format!(r#"{{"secret":"X login","request":"{}"}}"#, asked.id)).await;
+    let answered = call(&mut client, &mut view, "rivet", "secrets_grant", &format!(r#"{{"secret":"X login","request":"{}","why":"It's your X login."}}"#, asked.id)).await;
     assert!(answered.contains("only the person gives one"), "{answered}");
     let granted = call(&mut client, &mut view, "rivet", "secrets_grant", r#"{"secret":"X login","agents":["bo"]}"#).await;
     assert!(granted.contains("only the person gives one"), "{granted}");

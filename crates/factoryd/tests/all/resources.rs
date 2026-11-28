@@ -123,12 +123,14 @@ async fn admin_agents_are_told_once_when_memory_or_disk_runs_low() {
         })
         .expect("told");
     assert!(event.contains("Don't stop, kill or delete anything yourself."), "{event}");
+    assert!(event.contains("Claktory's own processes"), "says whether Claktory causes it: {event}");
     // Once per crossing…
     tokio::time::sleep(Duration::from_millis(500)).await;
     view.follow(&mut client, |view| idle(view, "rivet")).await;
     assert_eq!(told(&view, low_memory), 1);
-    // …again after it recovered: once a sample has seen it recover, which
-    // the panel shows (under load a sample can take longer than any fixed wait).
+    // …until it recovers, which the panel shows (under load a sample can
+    // take longer than any fixed wait). A crossing soon after is the unit
+    // tests', since the real machine's memory can move meanwhile.
     let open = v1::OpenPanel { extension_id: "resources".into(), agent_id: "rivet".into() };
     apply_request(&mut client, &mut view, client_message::Body::OpenPanel(open)).await;
     let alerts = |view: &View| match view.extension_view.as_ref().and_then(|view| view.body.as_ref()) {
@@ -140,8 +142,6 @@ async fn admin_agents_are_told_once_when_memory_or_disk_runs_low() {
     view.follow(&mut client, |view| alerts(view) == 1).await;
     apply_request(&mut client, &mut view, settings(v1::UpdateSettings { ram_percent: Some(100), ..Default::default() })).await;
     view.follow(&mut client, |view| alerts(view) == 0).await;
-    apply_request(&mut client, &mut view, settings(v1::UpdateSettings { ram_percent: Some(1), ..Default::default() })).await;
-    view.follow(&mut client, |view| told(view, low_memory) == 2).await;
 
     // Disk: less free than all of it, or than 100,000 GB.
     let disk =
@@ -160,7 +160,8 @@ async fn admin_agents_are_told_once_when_memory_or_disk_runs_low() {
 
 /// The machine's health is Rivet's. An agent with Resources
 /// on that isn't an admin agent can look, but isn't told; with no admin
-/// agent to take it, Claktory notifies the person itself, once per crossing.
+/// agent to take an alert that touches Claktory (a disk it uses running
+/// short), Claktory notifies the person itself.
 #[tokio::test]
 async fn the_machine_is_rivets_and_without_rivet_claktory_tells_the_person() {
     let (_dir, _factory, mut client, mut view) = setup().await;
@@ -178,21 +179,23 @@ async fn the_machine_is_rivets_and_without_rivet_claktory_tells_the_person() {
     assert!(looked.starts_with("Machine: CPU "), "{looked}");
     assert_eq!(told(&view, low_memory), 0);
 
-    // With Resources off for Rivet, no admin agent can take it: once memory
-    // recovers and runs low again, Claktory tells the person itself.
+    // With Resources off for Rivet, no admin agent can take it: when a disk
+    // Claktory uses runs short, Claktory tells the person itself.
     apply_request(&mut client, &mut view, resources(false, "rivet")).await;
     let open = v1::OpenPanel { extension_id: "resources".into(), agent_id: "scout".into() };
     apply_request(&mut client, &mut view, client_message::Body::OpenPanel(open)).await;
     let alerts = |view: &View| match view.extension_view.as_ref().and_then(|view| view.body.as_ref()) {
-        Some(v1::extension_view::Body::Resources(resources)) => resources.alerts.len(),
+        Some(v1::extension_view::Body::Resources(resources)) => resources.alerts.iter().filter(|alert| alert.starts_with("The volume")).count(),
         _ => usize::MAX,
     };
-    apply_request(&mut client, &mut view, settings(v1::UpdateSettings { ram_percent: Some(100), ..Default::default() })).await;
-    view.follow(&mut client, |view| alerts(view) == 0).await;
-    apply_request(&mut client, &mut view, settings(v1::UpdateSettings { ram_percent: Some(1), ..Default::default() })).await;
+    let short = v1::UpdateSettings { disk_free_gb: Some(100_000), disk_free_percent: Some(100), ..Default::default() };
+    apply_request(&mut client, &mut view, settings(short)).await;
     let mut notified = Vec::new();
+    // Other messages keep coming, so each receive answers in time: the
+    // whole wait has its own end.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
     while notified.is_empty() {
-        let message = client.receive().await;
+        let message = tokio::time::timeout_at(deadline, client.receive()).await.expect("no notification within 90 s");
         let body = message.body.expect("body");
         if let Body::Notify(notify) = &body {
             notified.push(notify.clone());
@@ -201,21 +204,21 @@ async fn the_machine_is_rivets_and_without_rivet_claktory_tells_the_person() {
     }
     let notify = &notified[0];
     assert_eq!(notify.kind(), v1::NotifyKind::Alert);
-    assert!(notify.body.starts_with("This computer is running low on memory: "), "{notify:?}");
+    assert!(notify.body.contains(" is running out of space: "), "{notify:?}");
     assert!(notify.agent_id.is_empty());
-    // Once per crossing, and still no agent is told.
+    // Still no agent is told.
     tokio::time::sleep(Duration::from_millis(500)).await;
-    view.follow(&mut client, |view| alerts(view) == 1 && idle(view, "scout")).await;
-    assert_eq!(told(&view, low_memory), 0);
+    view.follow(&mut client, |view| alerts(view) >= 1 && idle(view, "scout")).await;
+    assert_eq!(told(&view, low_memory) + told(&view, "The volume"), 0);
     apply_request(&mut client, &mut view, select("rivet")).await;
-    assert_eq!(told(&view, low_memory), 1, "Rivet heard only the first");
+    assert_eq!((told(&view, low_memory), told(&view, "The volume")), (1, 0), "Rivet heard only the first");
 }
 
 /// A disk that's still short after a restart isn't told again: what
-/// was told is kept in factory.db until the disk recovers, and a later drop
-/// is told again.
+/// was told is kept in factory.db until the disk recovers, and when it was
+/// told, so a drop again soon after, no worse, isn't told either.
 #[tokio::test]
-async fn a_low_disk_is_told_once_across_restarts_and_again_after_it_recovers() {
+async fn a_low_disk_is_told_once_across_restarts_and_not_again_soon_after_it_recovers() {
     let (dir, factory, mut client, mut view) = setup().await;
     apply_request(&mut client, &mut view, select("rivet")).await;
     let low_disk = "The volume ";
@@ -246,7 +249,7 @@ async fn a_low_disk_is_told_once_across_restarts_and_again_after_it_recovers() {
     assert_eq!(told(&view, low_disk), volumes, "told again after a restart");
     assert_eq!(alerts(&view), volumes, "the alerts in effect are kept");
 
-    // Recovered, then short again: told again, once.
+    // Recovered, then short again soon after, no worse: not told again.
     apply_request(&mut client, &mut view, settings(v1::UpdateSettings { disk_free_gb: Some(0), ..Default::default() })).await;
     view.follow(&mut client, |view| alerts(view) == 0).await;
     // Kept just after the panel shows it, and a save that failed (the
@@ -269,11 +272,14 @@ async fn a_low_disk_is_told_once_across_restarts_and_again_after_it_recovers() {
         })
         .expect("factory.db");
     assert!(rows.is_empty(), "cleared once it recovered: {rows:?}, panel {:?}", panel(&view).alerts);
+    let remembered: i64 = rusqlite::Connection::open(dir.join("home/factory.db"))
+        .and_then(|db| db.query_row("SELECT count(*) FROM resource_told WHERE about LIKE 'disk:%'", [], |row| row.get(0)))
+        .expect("factory.db");
+    assert_eq!(usize::try_from(remembered).ok(), Some(volumes), "when each was told is kept");
     apply_request(&mut client, &mut view, settings(short)).await;
-    view.follow(&mut client, |view| told(view, low_disk) == 2 * volumes && idle(view, "rivet")).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    view.follow(&mut client, |view| panel(view).history.len() >= 2).await;
-    assert_eq!(told(&view, low_disk), 2 * volumes);
+    let since = panel(&view).sampled;
+    view.follow(&mut client, |view| panel(view).sampled >= since + 1_000 && idle(view, "rivet")).await;
+    assert_eq!(told(&view, low_disk), volumes);
 }
 
 /// Kills a process when the test ends, however it ends.

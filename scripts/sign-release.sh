@@ -78,6 +78,13 @@ if [[ -e "$APP/Contents/Library/LaunchDaemons" || -e "$APP/Contents/Helpers/clak
   exit 1
 fi
 
+# No release can act as the person on a test Claktory: a backend built with
+# the QA person (factoryd's qa-person feature, debug builds only) is refused.
+if grep -aq 'qa-person-token' "$DIR/factoryd"; then
+  echo "$DIR/factoryd was built for QA (it carries the QA person's token); no release ships one" >&2
+  exit 1
+fi
+
 KEY=false
 notary_key && KEY=true
 if $NOTARIZE_ONLY; then

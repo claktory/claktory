@@ -116,6 +116,113 @@ void main() {
     expect(harness.last.startLogin.addAccount, isTrue);
   });
 
+  testWidgets('Grok names what another account adds', (tester) async {
+    await showSettings(
+      tester,
+      Provider(
+        id: 'grok',
+        name: 'Grok',
+        signedInWith: 'Grok (SuperGrok or X Premium+)',
+        canSignOut: true,
+        methods: [LoginMethod(id: 'oauth', label: 'Grok')],
+        accounts: [
+          Account(
+            id: 'g1',
+            label: 'Grok …abcd',
+            plan: 'SuperGrok',
+            usage: weekly(3),
+            canSignOut: true,
+          ),
+        ],
+      ),
+    );
+    expect(find.text('Add another Grok subscription'), findsOneWidget);
+  });
+
+  group('Gemini', () {
+    final gemini = Provider(
+      id: 'gemini',
+      name: 'Gemini',
+      methods: [LoginMethod(id: 'api_key', label: 'Gemini API key')],
+    );
+    const keys = 'https://aistudio.google.com/app/api-keys';
+    const free =
+        "On Google's free tier, Google may use what your agents send to "
+        'improve its products, and people at Google may read it. On a paid '
+        "key, it doesn't.";
+
+    testWidgets('says where a key comes from while one is entered', (
+      tester,
+    ) async {
+      final harness = await showSettings(tester, gemini);
+      expect(find.textContaining('Google AI Studio'), findsNothing);
+      await tester.tap(find.text('Gemini API key'));
+      await settle(tester);
+      expect(harness.last.startLogin.providerId, 'gemini');
+      await harness.apply(
+        tester,
+        workspace(
+            login: LoginFlow(
+              providerId: 'gemini',
+              methodId: 'api_key',
+              prompt: LoginPrompt(
+                kind: LoginPromptKind.LOGIN_PROMPT_KIND_SECRET,
+                message: 'Enter Gemini API key',
+              ),
+            ),
+          )
+          ..providers.clear()
+          ..providers.add(gemini),
+      );
+      expect(find.text('Enter Gemini API key'), findsOneWidget);
+      expect(find.text(free), findsOneWidget);
+      await tester.tapOnText(find.textRange.ofSubstring('Google AI Studio'));
+      await settle(tester);
+      expect(harness.opened, [keys]);
+    });
+
+    testWidgets('signed in, adds another key and keeps its notes', (
+      tester,
+    ) async {
+      final harness = await showSettings(
+        tester,
+        gemini.deepCopy()
+          ..signedInWith = 'Gemini API key'
+          ..canSignOut = true
+          ..accounts.add(
+            Account(
+              id: 'k1',
+              label: '…a1b2',
+              plan: 'API key',
+              methodId: 'api_key',
+              canSignOut: true,
+            ),
+          ),
+      );
+      expect(find.text('…a1b2'), findsOneWidget);
+      expect(find.text(free), findsOneWidget);
+      expect(
+        find.textContaining(
+          'Get a key in Google AI Studio. Google AI Pro and Ultra include '
+          'monthly Google Cloud credits that pay for it.',
+          findRichText: true,
+        ),
+        findsOneWidget,
+      );
+      await tester.ensureVisible(find.text('Add an API key'));
+      await settle(tester);
+      await tester.tap(find.text('Add an API key'));
+      await settle(tester);
+      expect(harness.last.startLogin.methodId, 'api_key');
+      expect(harness.last.startLogin.addAccount, isTrue);
+    });
+
+    testWidgets('no other provider has its notes', (tester) async {
+      await showSettings(tester, claude());
+      expect(find.text(free), findsNothing);
+    });
+  });
+
   testWidgets('trying a failed addition again still adds', (tester) async {
     final harness = await showSettings(tester, claude());
     await tester.tap(find.text('Add another Claude subscription'));

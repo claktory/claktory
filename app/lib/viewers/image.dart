@@ -17,7 +17,6 @@ import '../mobile/viewer_chrome.dart';
 import '../pane_chrome.dart';
 import '../protocol/factory/v1/factory.pb.dart';
 import '../resources.dart' show formatBytes;
-import '../review_answer.dart' show ReviewAnswering;
 import '../paced.dart' show FilePreviews;
 import 'preview_badge.dart';
 import 'registry.dart';
@@ -645,10 +644,7 @@ class _ImageViewerState extends State<ImageViewer>
           formatBytes(file.isPreview ? file.originalSize : file.size),
       ].join(' · '),
     );
-    // Answering a review, nothing but the answer: no comments meanwhile.
-    final comments = _commentable && !ReviewAnswering.of(context)
-        ? this.comments
-        : null;
+    final comments = _commentable ? this.comments : null;
     final phone = isPhoneLayout(context);
     // On an iPad pane that can draw on it: Draw, on a whole image Claktory
     // read (a cut one has no version for its ink to belong to).

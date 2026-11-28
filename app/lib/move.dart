@@ -8,6 +8,7 @@ import 'backend.dart';
 import 'backend_service.dart' show BackendServiceRestore;
 import 'claktory_identity.dart' show claktoryName;
 import 'controls.dart';
+import 'decision.dart' show CardRow;
 import 'forms.dart' show FormFrame;
 import 'identity.dart';
 import 'mobile/input.dart' show InputKind;
@@ -1683,27 +1684,28 @@ class _MoveConfirmCardState extends State<MoveConfirmCard> {
             ],
             if (_error case final error?)
               Text(error, style: type.caption.copyWith(color: palette.danger)),
-            Wrap(
-              alignment: WrapAlignment.end,
-              spacing: Space.s,
-              runSpacing: Space.s,
-              children: [
-                // Confirm stays the quiet one: calling it off is the safe
+            CardRow(
+              quiet: [
+                // Confirm stays the secondary: calling it off is the safe
                 // choice for a move the person didn't ask for.
                 if (!confirmed)
                   Button(
                     label: 'Confirm',
+                    filled: true,
                     onPressed: _busy
                         ? null
                         : () => _run(widget.actions.confirm),
                   ),
-                if (move.canCancel)
-                  Button(
-                    label: 'Cancel move',
-                    primary: true,
-                    onPressed: _busy ? null : () => _run(widget.actions.cancel),
-                  ),
               ],
+              primary: move.canCancel
+                  ? Button(
+                      label: 'Cancel move',
+                      primary: true,
+                      onPressed: _busy
+                          ? null
+                          : () => _run(widget.actions.cancel),
+                    )
+                  : null,
             ),
           ],
         ),

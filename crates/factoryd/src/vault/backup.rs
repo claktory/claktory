@@ -96,7 +96,11 @@ pub struct Made {
     pub files: usize,
 }
 
-/// A recipient: `age1…`, or an SSH public key's line.
+/// Of SSH keys, backups take only ssh-ed25519 ones: an RSA key's decryption
+/// in age isn't constant-time.
+const SSH_KIND: &str = "That kind of SSH key can't be used for backups: use an ssh-ed25519 key.";
+
+/// A recipient: `age1…`, or an ssh-ed25519 public key's line.
 pub fn recipient(text: &str) -> Result<Box<dyn age::Recipient + Send>, String> {
     let text = text.trim();
     if text.starts_with("age1") {
@@ -104,26 +108,33 @@ pub fn recipient(text: &str) -> Result<Box<dyn age::Recipient + Send>, String> {
             .map(|recipient| Box::new(recipient) as _)
             .map_err(|error| format!("{text} isn't an age recipient: {error}."));
     }
+    if text.starts_with("ssh-ed25519 ") {
+        return match age::ssh::Recipient::from_str(text) {
+            Ok(recipient @ age::ssh::Recipient::SshEd25519(..)) => Ok(Box::new(recipient)),
+            Ok(_) => Err(SSH_KIND.to_owned()),
+            Err(error) => Err(format!("That SSH key can't be a recipient: {error:?}.")),
+        };
+    }
     if text.starts_with("ssh-") {
-        return age::ssh::Recipient::from_str(text)
-            .map(|recipient| Box::new(recipient) as _)
-            .map_err(|error| format!("That SSH key can't be a recipient: {error:?}."));
+        return Err(SSH_KIND.to_owned());
     }
     Err(format!("\"{text}\" isn't a recipient: give an age1… key or an SSH public key (ssh-ed25519 …)."))
 }
 
 /// The identities in `text`: an age identity file (AGE-SECRET-KEY-1…) or
-/// an unencrypted OpenSSH private key.
+/// an unencrypted ssh-ed25519 private key.
 pub fn identities(text: &str) -> Result<Vec<Box<dyn age::Identity>>, String> {
     if text.contains("-----BEGIN") {
         let identity =
             age::ssh::Identity::from_buffer(BufReader::new(text.as_bytes()), None).map_err(|_| "That SSH key can't be read.".to_owned())?;
+        let ed25519 = matches!(age::ssh::Recipient::try_from(identity.clone()), Ok(age::ssh::Recipient::SshEd25519(..)));
         return match identity {
+            _ if !ed25519 => Err(SSH_KIND.to_owned()),
             age::ssh::Identity::Unencrypted(_) => Ok(vec![Box::new(identity)]),
             age::ssh::Identity::Encrypted(_) => {
                 Err("That SSH key has a passphrase: remove it from a copy first (ssh-keygen -p), and wipe the copy after.".to_owned())
             }
-            age::ssh::Identity::Unsupported(_) => Err("age can't use that kind of SSH key: use an ssh-ed25519 key.".to_owned()),
+            age::ssh::Identity::Unsupported(_) => Err(SSH_KIND.to_owned()),
         };
     }
     let file =
@@ -436,7 +447,7 @@ pub fn restore(file: impl Read, identities: &[Box<dyn age::Identity>], home: &Pa
 
 fn usage() -> ExitCode {
     eprintln!(
-        "Usage:\n  factoryd [--dev] vault backup --recipient RECIPIENT [--recipient …] > FILE\n  factoryd vault restore FILE --identity IDENTITY_FILE --home DIR [--json]\n\nA recipient is an age X25519 key (age1…) or an SSH public key (ssh-ed25519 …); an identity file holds an age identity (AGE-SECRET-KEY-1…) or an unencrypted SSH private key."
+        "Usage:\n  factoryd [--dev] vault backup --recipient RECIPIENT [--recipient …] > FILE\n  factoryd vault restore FILE --identity IDENTITY_FILE --home DIR [--json]\n\nA recipient is an age X25519 key (age1…) or an SSH public key (ssh-ed25519 …); an identity file holds an age identity (AGE-SECRET-KEY-1…) or an unencrypted ssh-ed25519 private key."
     );
     ExitCode::from(2)
 }
@@ -673,6 +684,23 @@ mod tests {
         let fresh = temp();
         restore(file.as_slice(), &identities(&made.private).expect("an ssh identity"), &fresh).expect("restored");
         assert_eq!(revealed(&fresh), "s3cr3t-value-0123");
+    }
+
+    #[test]
+    fn an_rsa_key_is_refused_both_ways() {
+        let dir = temp();
+        let key = dir.join("rsa");
+        let made = std::process::Command::new("ssh-keygen")
+            .args(["-q", "-t", "rsa", "-b", "2048", "-N", "", "-C", "old", "-f"])
+            .arg(&key)
+            .status()
+            .expect("ssh-keygen");
+        assert!(made.success());
+        let public = std::fs::read_to_string(key.with_extension("pub")).expect("public");
+        assert!(public.starts_with("ssh-rsa "), "{public}");
+        assert_eq!(recipient(&public).err().as_deref(), Some(SSH_KIND));
+        let private = std::fs::read_to_string(&key).expect("private");
+        assert_eq!(identities(&private).err().as_deref(), Some(SSH_KIND));
     }
 
     #[test]

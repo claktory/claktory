@@ -2,10 +2,11 @@
 //! signs in, is driven through the protocol, refuses what would reach
 //! outside it, and goes without a trace.
 //!
-//! It runs the factoryd and claktory-account built beside claktory-qa, as
-//! `cargo test --workspace` builds them; alone (`cargo test -p claktory-qa`)
-//! build them first: `cargo build -p factoryd -p claktory-account`. Without
-//! them the tests fail, never pass unseen, unless CLAKTORY_QA_SKIP_E2E=1.
+//! It runs the factoryd and claktory-account built beside claktory-qa,
+//! factoryd with the QA person, as scripts/qa.sh builds it: build them
+//! first, `cargo build -p factoryd --features qa-person -p claktory-account`.
+//! Without them the tests fail, never pass unseen, unless
+//! CLAKTORY_QA_SKIP_E2E=1.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -48,15 +49,19 @@ impl Drop for Root {
 /// CLAKTORY_QA_SKIP_E2E=1 says to skip it.
 fn built() -> bool {
     let bin = Path::new(QA).parent().expect("bin");
-    if bin.join("factoryd").is_file() && bin.join("claktory-account").is_file() {
+    // A factoryd with the QA person names its token's file; one without has
+    // no person for a sandbox's driver.
+    let with_person = std::fs::read(bin.join("factoryd"))
+        .is_ok_and(|factoryd| factoryd.windows(b"qa-person-token".len()).any(|window| window == b"qa-person-token"));
+    if with_person && bin.join("claktory-account").is_file() {
         return true;
     }
     if std::env::var("CLAKTORY_QA_SKIP_E2E").is_ok_and(|skip| skip == "1") {
-        eprintln!("skipped (CLAKTORY_QA_SKIP_E2E=1): factoryd and claktory-account aren't built");
+        eprintln!("skipped (CLAKTORY_QA_SKIP_E2E=1): factoryd with the QA person and claktory-account aren't built");
         return false;
     }
     panic!(
-        "build factoryd and claktory-account first (cargo build -p factoryd -p claktory-account), or set CLAKTORY_QA_SKIP_E2E=1 to skip this test"
+        "build factoryd with the QA person and claktory-account first (cargo build -p factoryd --features qa-person -p claktory-account), or set CLAKTORY_QA_SKIP_E2E=1 to skip this test"
     );
 }
 
@@ -74,6 +79,11 @@ fn a_sandbox_comes_up_is_driven_and_goes() {
     assert!(up["account_service"].as_str().is_some_and(|url| url.starts_with("http://127.0.0.1:")), "{up}");
     assert!(refused(root, &["up", "one"]).contains("already a sandbox called one"));
     assert!(refused(root, &["up", "two", "--port", "7420"]).contains("real Claktory's"));
+    // With neither an account service nor qa-model, it's still the
+    // person's: its record marks it a sandbox from the start.
+    let bare = ok(root, &["up", "bare", "--no-account"]);
+    assert!(Path::new(bare["home"].as_str().expect("home")).join("qa-person-token").is_file(), "{bare}");
+    ok(root, &["down", "bare"]);
     // It never shows this computer's name: devices and the footer read qa-one.
     assert_eq!(up["machine_name"], "qa-one");
     assert_eq!(ok(root, &["workspace", "one", "remote.machine"])["value"], "qa-one");
@@ -122,6 +132,57 @@ fn a_sandbox_comes_up_is_driven_and_goes() {
     let (code, _) = qa(root, &["workspace", "one"]);
     assert_eq!(code, 3);
     assert!(std::net::TcpStream::connect(("127.0.0.1", u16::try_from(port).expect("port"))).is_err(), "it still answers");
+}
+
+/// Claktory's browser is on only in a sandbox started with `--browser`,
+/// and stays on across a restart.
+#[test]
+fn only_a_sandbox_asked_for_it_has_the_browser() {
+    if !built() {
+        return;
+    }
+    let root = Root(std::env::temp_dir().join(format!("claktory-qa-browser-{}", std::process::id())));
+    let root = root.0.as_path();
+    let has_browser = |name: &str| {
+        let (code, json) = qa(root, &["workspace", name, "agent_browser"]);
+        code == 0 && json["value"].is_object()
+    };
+    ok(root, &["up", "plain", "--no-account"]);
+    assert_eq!(ok(root, &["up", "web", "--no-account", "--browser"])["browser"], true);
+    assert!(!has_browser("plain"), "off unless asked");
+    assert!(has_browser("web"));
+    ok(root, &["restart", "web"]);
+    assert!(has_browser("web"), "kept across a restart");
+    ok(root, &["down", "plain", "web"]);
+}
+
+#[test]
+fn the_person_messages_an_agent_and_answers_its_card() {
+    if !built() {
+        return;
+    }
+    let root = Root(std::env::temp_dir().join(format!("claktory-qa-person-{}", std::process::id())));
+    let root = root.0.as_path();
+    ok(root, &["up", "three", "--no-account", "--model"]);
+    let made = ok(root, &["person", "three", "request", "CreateProject", r#"{"name": "Site"}"#]);
+    assert_eq!((&made["instance"], &made["as"]), (&Value::from("three"), &Value::from("person")), "{made}");
+    ok(root, &["person", "three", "request", "CreateAgent", r#"{"project_id": "site", "name": "Lea"}"#]);
+
+    let sent = ok(root, &["person", "three", "send", "--to", "Lea", "Hello", "--wait"]);
+    assert_eq!(sent["reply"], "OK: Hello", "{sent}");
+    let asked = r#"call ask_person {"title": "Ship it?", "body": "The build is green."}"#;
+    ok(root, &["person", "three", "send", "--to", "Lea", asked, "--wait"]);
+    let cards = ok(root, &["person", "three", "cards"])["cards"].clone();
+    let card = cards.as_array().and_then(|cards| cards.iter().find(|card| card["kind"] == "ask_person")).expect("Lea's card").clone();
+    assert_eq!((&card["agent"], &card["title"]), (&Value::from("Lea"), &Value::from("Ship it?")), "{cards}");
+    let card = card["card"].as_str().expect("card");
+    assert_eq!(qa(root, &["person", "three", "answer", card]).0, 2, "approve, dismiss or words");
+    let answered = ok(root, &["person", "three", "answer", card, "approve", "--comment", "Go ahead"]);
+    assert_eq!(answered["answer"], serde_json::json!({"ack": {}}), "{answered}");
+    let left = ok(root, &["person", "three", "cards"])["cards"].clone();
+    assert!(left.as_array().is_some_and(|cards| !cards.iter().any(|left| left["card"] == card)), "answered: {left}");
+    let (code, json) = qa(root, &["person", "three", "answer", card, "approve"]);
+    assert_eq!(code, 3, "not waiting any more: {json}");
 }
 
 #[test]

@@ -734,6 +734,14 @@ fn add_monitors(factory: &Arc<Factory>, asker: &str, wanted: Vec<AddOne>) -> Res
         }
     }
     let ids = add(&factory.store, asker, &new, now).map_err(db_error)?;
+    // They keep the device the run that made them was asked from.
+    if let Some(origin) = crate::activity::origin::of_run(factory, asker) {
+        let name = factory.lock().config.agent(asker).map_or_else(|| asker.to_owned(), |agent| agent.name.clone());
+        for (monitor, id) in new.iter().zip(&ids) {
+            let kept = if monitor.agent == asker { origin.clone() } else { origin.via(&name) };
+            crate::activity::origin::set_monitors(factory, &monitor.agent, &[*id], Some(&kept));
+        }
+    }
     let mut lines = Vec::new();
     let mut added = Vec::new();
     for (monitor, id) in new.iter().zip(&ids) {

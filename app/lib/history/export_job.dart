@@ -45,6 +45,7 @@ import '../share_files.dart'
         shareFile,
         showInFinder;
 import 'export.dart';
+import 'sound.dart';
 
 const _writer = MethodChannel('claktory/replay-writer');
 
@@ -115,6 +116,7 @@ class ReplayJob extends ChangeNotifier {
     required this.privacy,
     required this.person,
     required this.media,
+    this.sound = true,
     this.style = const TextStyle(),
     DateTime Function()? clock,
   }) : _clock = clock ?? DateTime.now;
@@ -124,6 +126,9 @@ class ReplayJob extends ChangeNotifier {
   final ReplayShape shape;
   final ReplayPrivacy privacy;
   final Person person;
+
+  /// With its soundtrack; without, it has no audio track at all.
+  final bool sound;
 
   /// The window's, as it was when it was asked for: the frames look as the
   /// preview did, whatever happens to the window after.
@@ -179,6 +184,9 @@ class ReplayJob extends ChangeNotifier {
     final stage = _Offscreen(shape.logical);
     String? path;
     try {
+      final soundtrack = sound
+          ? await ReplaySoundtrack.load(rootBundle, video)
+          : null;
       path = await _writer.invokeMethod<String>('start', {
         'width': shape.width,
         'height': shape.height,
@@ -192,6 +200,7 @@ class ReplayJob extends ChangeNotifier {
         await _foreground();
         if (_cancelled) throw const _Cancelled();
         video.step(i, words);
+        soundtrack?.frame(video);
         final boundary = stage.draw(
           MediaQuery(
             data: media,
@@ -222,7 +231,12 @@ class ReplayJob extends ChangeNotifier {
         }
       }
       if (_cancelled) throw const _Cancelled();
-      path = await _writer.invokeMethod<String>('finish');
+      path = await _writer.invokeMethod<String>(
+        'finish',
+        soundtrack == null
+            ? null
+            : {'sound': await soundtrack.arguments(rootBundle)},
+      );
       if (path == null) throw PlatformException(code: 'failed');
       if (!privacy.dates) await clearMp4Dates(File(path));
       state = ReplayJobState.saving;
@@ -378,7 +392,12 @@ class ReplayJob extends ChangeNotifier {
     File? sent;
     try {
       sent = copy ? await shareableCopy(made, 'Claktory History.mp4') : made;
-      final went = await shareFile(sent, mime: 'video/mp4', from: from);
+      final went = await shareFile(
+        sent,
+        mime: 'video/mp4',
+        from: from,
+        text: replayCaption(video, privacy),
+      );
       if (copy) {
         went ? await markShared(sent) : await _deleteFolder(sent.parent);
       }
@@ -513,13 +532,14 @@ class _Offscreen {
       container: _boundary,
       child: widget,
     ).attachToRenderTree(_build, _root);
-    _build
-      ..buildScope(_root!)
-      ..finalizeTree();
+    _build.buildScope(_root!);
     _pipeline
       ..flushLayout()
       ..flushCompositingBits()
       ..flushPaint();
+    // As a frame on screen does: what left the tree goes only after it's
+    // painted, so nothing gone is still waiting to be.
+    _build.finalizeTree();
     return _boundary;
   }
 

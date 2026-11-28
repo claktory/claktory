@@ -67,6 +67,10 @@ DeviceCapabilities get deviceCapabilities =>
 @visibleForTesting
 DeviceCapabilities? debugDeviceCapabilities;
 
+/// In tests, forgets what [loadDeviceCapabilities] read, to read it again.
+@visibleForTesting
+void debugForgetDeviceCapabilities() => _loaded = null;
+
 /// Whether a hardware keyboard is attached now: on an iPad with one,
 /// Return sends, as in Messages.
 final ValueNotifier<bool> hardwareKeyboard = ValueNotifier(false);
@@ -111,6 +115,10 @@ StreamSubscription<Object?>? _windowControls;
 /// it can't learn it works out ([fallbackCapabilities]).
 Future<void> loadDeviceCapabilities() async {
   if (_loaded != null) return;
+  if (defaultTargetPlatform == TargetPlatform.android) {
+    _loaded = await _androidCapabilities();
+    return;
+  }
   if (defaultTargetPlatform != TargetPlatform.iOS) {
     _loaded = fallbackCapabilities();
     return;
@@ -149,6 +157,27 @@ Future<void> loadDeviceCapabilities() async {
     }, onError: (Object _) {});
   } on Object {
     // No window controls from this native side (an app built before them).
+  }
+}
+
+/// An Android device as [fallbackCapabilities] makes it out, with the
+/// system's version from the native side (Android 13 and later confirm a
+/// copy themselves).
+Future<DeviceCapabilities> _androidCapabilities() async {
+  final fallback = fallbackCapabilities();
+  try {
+    final answer = await _channel
+        .invokeMapMethod<Object?, Object?>('capabilities')
+        .timeout(const Duration(seconds: 1));
+    final version = answer?['os_version'];
+    if (version is! String || version.isEmpty) return fallback;
+    return DeviceCapabilities(
+      idiom: fallback.idiom,
+      osVersion: version,
+      raw: fallback.raw,
+    );
+  } on Object {
+    return fallback;
   }
 }
 

@@ -21,10 +21,11 @@
 pub(crate) mod cdp;
 pub(crate) mod checks;
 pub(crate) mod code;
+pub(crate) mod dialogs;
 pub(crate) mod downloads;
 pub(crate) mod fence;
 #[doc(hidden)]
-pub use fence::{resolve_for_test, serve_for_test};
+pub use fence::{resolve_for_test, serve_file_for_test, serve_for_test};
 pub(crate) mod fill;
 pub(crate) mod handoff;
 pub(crate) mod keys;
@@ -32,6 +33,8 @@ pub(crate) mod log;
 pub(crate) mod pace;
 pub(crate) mod reader;
 pub(crate) mod screenshot;
+pub(crate) mod turn_on;
+pub(crate) mod uploads;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -132,8 +135,11 @@ pub(crate) fn read_outside(factory: &Factory, agent: &str, what: &str) {
         "INSERT OR IGNORE INTO errand_outside_read (agent, what, since) VALUES (?1, ?2, ?3)",
         params![agent, what, now_ms()],
     );
-    if let Err(error) = marked {
-        tracing::error!(%agent, %error, "could not record that an agent read outside content");
+    match marked {
+        // An admin agent that read it can't choose secrets for requests now.
+        Ok(1) => crate::vault::requests::refresh_fitting(factory),
+        Ok(_) => {}
+        Err(error) => tracing::error!(%agent, %error, "could not record that an agent read outside content"),
     }
 }
 
@@ -226,12 +232,26 @@ const TURNED_OFF: &str = "Its browser was turned off.";
 /// close and delete.
 pub(crate) fn config_changed(errands: &Errands, before: &crate::config::Config, after: &crate::config::Config) {
     let Some(send) = crate::locking::lock(&errands.turned_off).clone() else { return };
+    let on = |agent: &crate::config::AgentConfig| crate::extensions::enabled(agent, crate::extensions::browser::ID);
     for agent in &before.agents {
-        let on = |agent: &crate::config::AgentConfig| crate::extensions::enabled(agent, crate::extensions::browser::ID);
         if on(agent) && !after.agent(&agent.id).is_some_and(on) {
-            let _ = send.send(agent.id.clone());
+            let _ = send.send(Changed::TurnedOff(agent.id.clone()));
         }
     }
+    // A card asking for a browser may no longer hold: its agent went, or
+    // has the browser now.
+    let voids = before.agents.iter().any(|agent| after.agent(&agent.id).is_none_or(|now| on(now) && !on(agent)));
+    if voids {
+        let _ = send.send(Changed::Agents);
+    }
+}
+
+/// What `recover`'s task hears of the settings changing.
+enum Changed {
+    /// This agent's browser was turned off, or it was deleted.
+    TurnedOff(String),
+    /// An agent went, or got the browser.
+    Agents,
 }
 
 /// Why a session ends when its agent closes its browser.
@@ -260,7 +280,10 @@ pub(crate) struct Errands {
     unused_after: Mutex<UnusedAfter>,
     /// The agents whose browser was turned off (or who were deleted),
     /// for `recover`'s task to end their sessions (`config_changed`).
-    turned_off: Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>,
+    turned_off: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Changed>>>,
+    /// Tests: this computer needs nothing set up for the browser
+    /// (`turn_on`'s cards turn it on with no command).
+    set_up: std::sync::atomic::AtomicBool,
 }
 
 /// Where agents' browsers come from.
@@ -375,6 +398,20 @@ impl Default for UnusedAfter {
     }
 }
 
+/// Tests: Claktory's browser is part of this Claktory (for the whole test
+/// process, as `AVAILABLE` is) and can run on this computer with nothing
+/// left to set up.
+#[doc(hidden)]
+pub fn browser_ready_for_test(factory: &Factory) {
+    AVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
+    factory.errands.set_up.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a test said this computer needs nothing set up.
+pub(crate) fn set_up_for_test(factory: &Factory) -> bool {
+    factory.errands.set_up.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Tests: sessions end after `after` unused instead.
 #[doc(hidden)]
 pub fn unused_after_for_test(factory: &Factory, after: std::time::Duration) {
@@ -453,6 +490,8 @@ struct Live {
     /// Whether the agent asked for a file itself (browser_download): a PDF
     /// then comes as a file, not into Chrome's viewer.
     fetching: Arc<std::sync::atomic::AtomicBool>,
+    /// The page's dialogs Claktory answered, to tell the agent.
+    dialogs: Arc<dialogs::Dialogs>,
 }
 
 /// An errand's state, as kept.
@@ -780,7 +819,7 @@ impl Factory {
             return Err(why.to_owned());
         }
         let seat = self.seat(agent)?;
-        let id = format!("browse-{}", now_ms());
+        let id = session_id();
         seat.browser.begin(&id, None)?;
         *crate::locking::lock(&seat.begun) = Some(id.clone());
         drop(seat.using());
@@ -803,6 +842,11 @@ impl Factory {
         let Some(session) = self.errands.open_of(agent) else { return false };
         self.end_errand(&session.id, State::Done, CLOSED).await;
         log::write(&self.store, &log::Entry { errand: session.id, agent: agent.to_owned(), action: "Closed the browser".to_owned(), ..Default::default() });
+        // Its live view beside the conversation goes with it, though Chrome
+        // stays warm a while for the next page.
+        if let Err(error) = crate::extensions::viewer::close_kind(self, agent, crate::extensions::browser::WATCH_PANE) {
+            tracing::warn!(%agent, %error, "couldn't close a browser's live view");
+        }
         true
     }
 
@@ -913,12 +957,21 @@ impl Factory {
         };
         cdp.call("Browser.setDownloadBehavior", behavior, None).await.map_err(gone)?;
         let tracker = Arc::new(downloads::Tracker::default());
-        downloads::watch(cdp, tracker.clone(), transport.clone());
+        downloads::watch(cdp.clone(), tracker.clone(), transport.clone());
+        // A page's dialog holds the whole page still until it's answered:
+        // Claktory answers each at once.
+        let dialogs = Arc::new(dialogs::Dialogs::default());
+        dialogs::watch(cdp, dialogs.clone());
         page.set_two_step(code::two_step_origins(self, &errand.id));
         // Clears owed since the browser went away mid-handoff, before its
         // first page (row 1699).
         for origin in caches_owed(self) {
             clear_caches(self, &page, &origin).await;
+        }
+        // Its page has the keyboard before any site loads, under a lease of
+        // its own, as the agent's input always is.
+        if let Ok(_held) = transport.input_lease(FOCUSING) {
+            page.focus_if_blank().await;
         }
         // A driven start opens only a blank page: back to where the errand
         // was, through the fence and with downloads set, as a navigation of
@@ -928,7 +981,7 @@ impl Factory {
         {
             let _ = fence::go(&page, last).await;
         }
-        *live = Some(Live { errand: errand.id.clone(), page: page.clone(), blocked, downloads: tracker, hops, fetching });
+        *live = Some(Live { errand: errand.id.clone(), page: page.clone(), blocked, downloads: tracker, hops, fetching, dialogs });
         Ok(page)
     }
 
@@ -975,8 +1028,8 @@ impl Factory {
         let mut live = seat.live.lock().await;
         let page = self.page(&seat, &mut live, &errand).await.map_err(said)?;
         Self::close_popups(&page).await;
-        let Some((stops, tracker, hops, fetching)) =
-            live.as_ref().map(|live| (live.blocked.clone(), live.downloads.clone(), live.hops.clone(), live.fetching.clone()))
+        let Some((stops, tracker, hops, fetching, dialogs)) =
+            live.as_ref().map(|live| (live.blocked.clone(), live.downloads.clone(), live.hops.clone(), live.fetching.clone(), live.dialogs.clone()))
         else {
             return Err(said(("interrupted".to_owned(), "the browser's connection went".to_owned())));
         };
@@ -1050,6 +1103,12 @@ impl Factory {
                 Ok(Some(origin)) => Some(("off_site".to_owned(), format!("this tab is on {origin}, where Claktory's browser doesn't go: go to another page with browser_open"))),
                 Err(error) => Some(("interrupted".to_owned(), schema::one_line(&error.to_string(), 200))),
             },
+            Step::Download { from: FileFrom::Image { .. } } if page.flagged().await => Some(("error_page".to_owned(), FLAGGED.to_owned())),
+            Step::Download { from: FileFrom::Image { .. } } => match page.elsewhere().await {
+                Ok(None) => None,
+                Ok(Some(origin)) => Some(("off_site".to_owned(), format!("this tab is on {origin}, where Claktory's browser doesn't go: go to another page with browser_open"))),
+                Err(error) => Some(("interrupted".to_owned(), schema::one_line(&error.to_string(), 200))),
+            },
             Step::Navigate { .. } | Step::Download { .. } => None,
         };
         let outcome = match (&step, elsewhere.or(refused_click)) {
@@ -1080,8 +1139,18 @@ impl Factory {
                     Err(refused) => Err(refused),
                 },
             },
-            (Step::Navigate { address }, None) => fence::go(&page, address).await.map(Some),
-            (Step::Download { address }, None) => fence::fetch(&page, address).await.map(|()| None),
+            (Step::Navigate { address }, None) => {
+                let _going = dialogs.navigating(address);
+                fence::go(&page, address).await.map(Some)
+            }
+            (Step::Download { from: FileFrom::Address(address) }, None) => fence::fetch(&page, address).await.map(|()| None),
+            // An image of the web is fetched as its address is; one the page
+            // made (blob: or data:) the reader saves from the page itself.
+            (Step::Download { from: FileFrom::Image { document, target } }, None) => match page.save_image(document, target).await {
+                Ok(Some(address)) => fence::fetch(&page, &address).await.map(|()| None),
+                Ok(None) => Ok(None),
+                Err(refused) => Err(refused),
+            },
         };
         // What a read showed that's new takes a person's time to read
         // before the next change.
@@ -1139,6 +1208,9 @@ impl Factory {
                 false => Err(("outcome_unknown".to_owned(), why)),
             },
             Ok(None) if !began && fence_stopped => Err(("outcome_unknown".to_owned(), "no file came".to_owned())),
+            Ok(None) if !began && matches!(step, Step::Download { from: FileFrom::Image { .. } }) => {
+                Err(("outcome_unknown".to_owned(), "the image didn't come as a file: see it with browser_screenshot instead".to_owned()))
+            }
             Ok(None) if !began => Err(("not_a_file".to_owned(), "that address opened a page, not a file: read it with browser_read".to_owned())),
             outcome => outcome,
         };
@@ -1214,8 +1286,16 @@ impl Factory {
         let until = if began { Instant::now() + downloads::FINISHES } else { Instant::now() };
         let (finished, still) = tracker.settled(until).await;
         let landed = self.land_downloads(&errand, agent, &origin, finished, still).await;
-        let notice = blocked.map(|blocked| format!("{}\n", blocked.said())).unwrap_or_default();
+        let mut notice = blocked.map(|blocked| format!("{}\n", blocked.said())).unwrap_or_default();
+        let stayed = dialogs.stayed();
+        let answered = dialogs.said(&origin);
+        if !answered.is_empty() {
+            notice.push_str(&format!("{answered}\n"));
+        }
         let files = if landed.is_empty() { String::new() } else { format!("\n{}", fenced("downloads", &landed.join("\n"))) };
+        // Kept on a page with changes not saved, the navigation stopped as
+        // it should: the page staying says it all.
+        let outcome = if stayed { outcome.or(Ok(None)) } else { outcome };
         let answer = outcome.map_err(|failure| format!("{notice}{}{files}", said(failure)))?;
         let read_page = matches!(answer, Some(Answer::Page(_) | Answer::Filled(_) | Answer::Navigated(_) | Answer::Dismissed(_)));
         if !origin.is_empty() && (read_page || !landed.is_empty()) {
@@ -1241,7 +1321,7 @@ impl Factory {
         let seat = self.seat(agent)?;
         let _using = seat.using();
         self.settle_held(&seat, agent).await;
-        let _lane = seat.lane.lock().await;
+        let lane = seat.lane.lock().await;
         let mut live = seat.live.lock().await;
         let page = self.page(&seat, &mut live, &errand).await.map_err(said)?;
         drop(live);
@@ -1263,9 +1343,6 @@ impl Factory {
             .await
             .ok()
             .and_then(|answer| answer["result"]["objectId"].as_str().map(str::to_owned));
-        let Some(object) = object else {
-            return Err(said(("unsupported_target".to_owned(), "that element isn't a file field: name the page's file input".to_owned())));
-        };
         let name = file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         let bytes = std::fs::metadata(&file).map(|meta| meta.len()).unwrap_or_default();
         let origin = url::Url::parse(&frame.origin).map(|url| url.origin().ascii_serialization()).unwrap_or_default();
@@ -1287,14 +1364,90 @@ impl Factory {
                 return Err(format!("{name} wasn't attached: {why}"));
             }
         };
-        let set = page.call("DOM.setFileInputFiles", json!({"files": [inside], "objectId": object})).await;
+        let (set, through) = match object {
+            Some(object) => (page.call("DOM.setFileInputFiles", json!({"files": [inside], "objectId": object})).await, None),
+            // A button or link that opens a file chooser, as a person
+            // clicks it: the chooser it opens gets the file.
+            None => {
+                drop(lane);
+                match self.upload_through(agent, &page, document, target, &inside).await {
+                    Ok((set, site, clicked)) => (set, Some((site, clicked))),
+                    Err(why) => {
+                        log::write(&self.store, &entry(why.clone()));
+                        return Err(why);
+                    }
+                }
+            }
+        };
         if let Err(error) = set {
             let why = schema::one_line(&error.to_string(), 200);
             log::write(&self.store, &entry(why.clone()));
             return Err(said(("interrupted".to_owned(), why)));
         }
         log::write(&self.store, &entry(String::new()));
-        Ok(format!("Attached {name} ({}) to the file field. Read the page to see what it did.", downloads::size(bytes)))
+        let size = downloads::size(bytes);
+        Ok(match through {
+            // The click's own answer as it was, its fences whole.
+            Some((site, clicked)) => {
+                let clicked = if clicked.is_empty() { String::new() } else { format!("\n{clicked}") };
+                format!("Clicked it and gave the file chooser it opened on {site} {name} ({size}). Read the page to see what it did.{clicked}")
+            }
+            None => format!("Attached {name} ({size}) to the file field on {}. Read the page to see what it did.", crate::browser_host::tab_view::site_of(&frame.url)),
+        })
+    }
+
+
+    /// browser_upload on an element that isn't a file field: Claktory
+    /// catches the file chooser that clicking it opens, only while this
+    /// upload runs, and gives it `inside` (the copy the host staged), only
+    /// when it's of the site that was clicked. The setting of the files,
+    /// that site, and the click's answer; Err when no such chooser opened.
+    async fn upload_through(
+        self: &Arc<Self>,
+        agent: &str,
+        page: &Arc<Page>,
+        document: &str,
+        target: &str,
+        inside: &str,
+    ) -> Result<(Result<serde_json::Value, cdp::Error>, String, String), String> {
+        let click = Op::on_element(document, 0, target, None).map_err(|why| said(("invalid_arguments".to_owned(), why)))?;
+        let clicked_on = page.frame().await.map(|frame| crate::browser_host::tab_view::site_of(&frame.url)).unwrap_or_default();
+        let mut events = page.cdp().events();
+        let armed = uploads::Armed::arm(page.clone()).await.map_err(|error| said(("interrupted".to_owned(), schema::one_line(&error.to_string(), 200))))?;
+        let clicked = self.errand_step(agent, Step::Act(click)).await.map_err(|why| match why.starts_with("unsupported_target") {
+            true => said(("unsupported_target".to_owned(), "that element isn't a file field, or a button or link that opens one: name one of those".to_owned())),
+            false => why,
+        })?;
+        let session = page.session().to_owned();
+        let until = Instant::now() + uploads::CHOOSER;
+        let node = loop {
+            let Some(left) = until.checked_duration_since(Instant::now()) else { break None };
+            match tokio::time::timeout(left, events.recv()).await {
+                Ok(Ok(event)) if event.method == "Page.fileChooserOpened" && event.session.as_deref() == Some(&session) => {
+                    let frame = event.params["frameId"].as_str().unwrap_or_default().to_owned();
+                    break Some((frame, event.params["backendNodeId"].as_i64()));
+                }
+                Ok(Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => break None,
+            }
+        };
+        let Some((frame, node)) = node else {
+            drop(armed);
+            return Err(said((
+                "no_file_chooser".to_owned(),
+                "clicking it opened no file chooser, so nothing was attached: read the page to see what the click did, and name the button that opens one, or the page's file input".to_owned(),
+            )));
+        };
+        // Only a chooser of the site that was clicked gets the file: never
+        // one of a frame of another's, or of a page it went to meanwhile.
+        let site = frame_site(page, &frame).await;
+        let (Some(node), Some(site)) = (node, site.filter(|site| !clicked_on.is_empty() && *site == clicked_on)) else {
+            drop(armed);
+            return Err(said(("unsupported_target".to_owned(), "the file chooser that opened belongs to another site, so nothing was attached".to_owned())));
+        };
+        let set = page.call("DOM.setFileInputFiles", json!({"files": [inside], "backendNodeId": node})).await;
+        drop(armed);
+        Ok((set, site, clicked.0))
     }
 
     /// While a check request waits (`on`), no download starts in `agent`'s
@@ -1587,11 +1740,11 @@ impl Factory {
                         format!(" It's {}: kept without the right to run, and nothing opens it.", landed.flag)
                     };
                     lines.push(format!(
-                        "Saved {} ({}, sha256 {}) in downloads/{}/.{flag}",
+                        "Saved {} ({}, sha256 {}) at {}.{flag}",
                         landed.name,
                         downloads::size(landed.bytes),
                         landed.sha256,
-                        errand.id
+                        landed.path.display()
                     ));
                     let target = format!("{}, {} bytes, sha256 {}", landed.name, landed.bytes, landed.sha256);
                     log::write(&self.store, &entry("Downloaded a file".to_owned(), target, String::new()));
@@ -1610,6 +1763,9 @@ impl Factory {
         lines
     }
 }
+
+/// The longest giving a blank tab's page the keyboard takes.
+const FOCUSING: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The longest a sign-in step's input lease lasts: a long login typed at a
 /// person's pace, with its checks between keys.
@@ -1978,12 +2134,37 @@ pub(crate) fn log_request(factory: &Factory, request: &v1::ListErrandLog) -> Res
     Ok(log::list(&factory.store, &request.errand_id, &request.agent_id)?)
 }
 
+/// The site of frame `id` of `page`'s own frame tree, as its document's
+/// origin says; None when it isn't one of its frames.
+async fn frame_site(page: &Page, id: &str) -> Option<String> {
+    fn find(node: &serde_json::Value, id: &str) -> Option<String> {
+        let frame = &node["frame"];
+        if frame["id"].as_str() == Some(id) {
+            return frame["securityOrigin"].as_str().or_else(|| frame["url"].as_str()).map(str::to_owned);
+        }
+        node["childFrames"].as_array()?.iter().find_map(|child| find(child, id))
+    }
+    let tree = page.call("Page.getFrameTree", json!({})).await.ok()?;
+    let origin = find(&tree["frameTree"], id)?;
+    Some(crate::browser_host::tab_view::site_of(&origin)).filter(|site| !site.is_empty())
+}
+
+/// Tests' own Chrome, started inside agents' sandbox, where Chrome can't
+/// start its own: only the test starters below give it.
+const TESTS_UNSANDBOXED: &str = "--no-sandbox";
+
+/// The tests' Chrome's flags: no sandbox of its own, and no permission
+/// prompts, as the runner's Chrome has none.
+fn tests_flags() -> [String; 2] {
+    [TESTS_UNSANDBOXED.to_owned(), crate::browser_runner::NO_PROMPTS.to_owned()]
+}
+
 /// Tests: errands drive a headless Chrome on this computer, in `profile`;
 /// false where there's none.
 #[doc(hidden)]
 pub fn local_chrome_for_test(factory: &Factory, profile: &std::path::Path) -> bool {
     let Some(chrome) = cdp::find_chrome() else { return false };
-    match cdp::Local::start(&chrome, profile) {
+    match cdp::Local::start_with(&chrome, profile, &tests_flags()) {
         Ok(local) => {
             factory.errands.set_source(Arc::new(Shared(Arc::new(local))));
             true
@@ -2009,6 +2190,9 @@ struct Turns {
     /// Input leases held now: as the host does, Input.* reaches Chrome
     /// only while one is.
     leases: Arc<std::sync::atomic::AtomicUsize>,
+    /// The files it staged for uploads: as the runner does, only these
+    /// reach a page.
+    staged: Arc<Mutex<Vec<String>>>,
     factory: std::sync::Weak<Factory>,
     /// Why its driven start fails, while the test says so.
     unbooted: Mutex<Option<String>>,
@@ -2042,13 +2226,15 @@ impl Transport for Turns {
         let (send, mut outgoing) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
         let (incoming, receive) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
         let leases = self.leases.clone();
+        let staged = self.staged.clone();
         // Weak, so Chrome's end still ends what the errand receives.
         let refusals = incoming.downgrade();
         let to_chrome = chrome.send;
         tokio::spawn(async move {
             while let Some(message) = outgoing.recv().await {
                 let leased = leases.load(std::sync::atomic::Ordering::SeqCst) > 0;
-                match crate::browser_runner::lease::judge(&message, leased) {
+                let is_staged = |file: &str| crate::locking::lock(&staged).iter().any(|staged| staged == file);
+                match crate::browser_runner::lease::judge_with_uploads(&message, leased, &is_staged) {
                     crate::browser_runner::lease::Verdict::Forward => {
                         if to_chrome.send(message).await.is_err() {
                             return;
@@ -2145,7 +2331,7 @@ impl Browser for Turns {
             let bytes = std::fs::read(self.downloads.join(&download.guid)).map_err(|error| error.to_string())?;
             let name: String = download.suggested.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')).collect();
             let name = if name.is_empty() || name.starts_with('.') { "download".to_owned() } else { name };
-            let folder = self.root.join("errands").join(&download.agent).join("downloads").join(&download.errand);
+            let folder = downloads::folder(&self.root, &download.agent, &download.errand);
             std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
             let path = folder.join(&name);
             std::fs::write(&path, &bytes).map_err(|error| error.to_string())?;
@@ -2172,6 +2358,7 @@ impl Browser for Turns {
 
     fn upload(&self, file: &std::path::Path, _roots: &[std::path::PathBuf]) -> Uploading {
         self.call(format!("upload {}", file.display()), None);
+        crate::locking::lock(&self.staged).push(file.display().to_string());
         Box::pin(std::future::ready(Ok(file.display().to_string())))
     }
 
@@ -2196,7 +2383,7 @@ fn turns_of(factory: &Arc<Factory>) -> Option<Arc<Turns>> {
 #[doc(hidden)]
 pub fn local_chrome_with_turns_for_test(factory: &Arc<Factory>, profile: &std::path::Path) -> bool {
     let Some(chrome) = cdp::find_chrome() else { return false };
-    let Ok(local) = cdp::Local::start(&chrome, profile) else { return false };
+    let Ok(local) = cdp::Local::start_with(&chrome, profile, &tests_flags()) else { return false };
     let downloads = profile.with_extension("downloads");
     if std::fs::create_dir_all(&downloads).is_err() {
         return false;
@@ -2210,6 +2397,7 @@ pub fn local_chrome_with_turns_for_test(factory: &Arc<Factory>, profile: &std::p
         stored: Mutex::default(),
         signing_out: Mutex::default(),
         leases: Arc::default(),
+        staged: Arc::default(),
         factory: Arc::downgrade(factory),
         unbooted: Mutex::default(),
         lists_missing: std::sync::atomic::AtomicBool::new(false),
@@ -2217,6 +2405,17 @@ pub fn local_chrome_with_turns_for_test(factory: &Arc<Factory>, profile: &std::p
     crate::locking::lock(&TURNS).push((Arc::as_ptr(factory) as usize, turns.clone()));
     install(factory, Arc::new(Shared(turns)));
     true
+}
+
+/// A new browsing session's id: what names its downloads folder.
+fn session_id() -> String {
+    format!("browse-{}", now_ms())
+}
+
+/// Tests: a new browsing session's id, as Claktory makes it.
+#[doc(hidden)]
+pub fn session_id_for_test() -> String {
+    session_id()
 }
 
 /// Tests: the person approves that card (its action, as the asks table
@@ -2465,12 +2664,19 @@ pub(crate) async fn retire_browser_control(factory: &Arc<Factory>) {
 /// (`code::sweep_codes`).
 pub(crate) fn recover(factory: &Arc<Factory>) {
     code::sweep_codes(factory);
-    let (send, mut turned_off) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (send, mut turned_off) = tokio::sync::mpsc::unbounded_channel::<Changed>();
     *crate::locking::lock(&factory.errands.turned_off) = Some(send);
     let weak = Arc::downgrade(factory);
     tokio::spawn(async move {
-        while let Some(agent) = turned_off.recv().await {
+        while let Some(changed) = turned_off.recv().await {
             let Some(factory) = weak.upgrade() else { return };
+            let agent = match changed {
+                Changed::TurnedOff(agent) => agent,
+                Changed::Agents => {
+                    turn_on::settle(&factory);
+                    continue;
+                }
+            };
             if let Some(session) = factory.errands.open_of(&agent) {
                 factory.end_errand(&session.id, State::Stopped, TURNED_OFF).await;
             }
@@ -2547,6 +2753,14 @@ impl Drop for FileAsk {
     }
 }
 
+/// Where browser_download gets its file.
+pub(crate) enum FileFrom {
+    /// The file at an address.
+    Address(String),
+    /// The image an element read as `document`'s `target` shows.
+    Image { document: String, target: String },
+}
+
 /// One errand tool's step on the page.
 pub(crate) enum Step {
     Read { limit: usize },
@@ -2555,8 +2769,8 @@ pub(crate) enum Step {
     /// browser_act's dismiss: clear what covers the page read as `document`.
     Dismiss { document: String },
     Navigate { address: String },
-    /// browser_download: the file at `address`.
-    Download { address: String },
+    /// browser_download: a file, from where `from` says.
+    Download { from: FileFrom },
     /// browser_act's click_at: a point of the viewport, inside a check's
     /// frame, held `hold` seconds (0: a click).
     /// Given `to`, a drag there instead.
@@ -2586,10 +2800,11 @@ impl Step {
                 let to = url::Url::parse(address).map(|url| format!("{}{}", url.origin().ascii_serialization(), fence::path_of(&url)));
                 ("Went to a page".to_owned(), to.ok())
             }
-            Step::Download { address } => {
+            Step::Download { from: FileFrom::Address(address) } => {
                 let from = url::Url::parse(address).map(|url| format!("{}{}", url.origin().ascii_serialization(), fence::path_of(&url)));
                 ("Asked for a file".to_owned(), from.ok())
             }
+            Step::Download { from: FileFrom::Image { .. } } => ("Asked for an image on the page".to_owned(), None),
         }
     }
 }

@@ -56,7 +56,10 @@ const PLACE: &str = r#"function () {
 /// The hosts whose frames are checks that the visitor is a person, as
 /// Chrome says the frame's address is: Cloudflare's Turnstile, reCAPTCHA,
 /// hCaptcha, Arkose, DataDome and HUMAN. The only frames click_at presses
-/// into, and the only other sites' frames a screenshot shows.
+/// into, and the only other sites' frames a screenshot shows. hCaptcha's
+/// only under its widget's path, and Arkose's only from its API hosts
+/// under its enforcement and game paths: their own sites have sign-in,
+/// sign-up and support forms a page could frame beside a check.
 pub(crate) fn check_frame(address: &str) -> bool {
     let Ok(url) = url::Url::parse(address) else { return false };
     if url.scheme() != "https" {
@@ -68,15 +71,26 @@ pub(crate) fn check_frame(address: &str) -> bool {
         "challenges.cloudflare.com" => true,
         "www.google.com" | "www.recaptcha.net" | "recaptcha.net" => url.path().starts_with("/recaptcha/"),
         _ => {
-            under("hcaptcha.com")
-                || under("arkoselabs.com")
-                || under("funcaptcha.com")
+            (under("hcaptcha.com") && url.path().starts_with("/captcha/"))
+                || arkose_frame(&host, url.path())
                 || under("captcha-delivery.com")
                 || under("px-cloud.net")
                 || under("px-cdn.net")
                 || under("perimeterx.net")
         }
     }
+}
+
+/// Arkose's: its API host (one label, "api" or ending in "-api") under its
+/// enforcement or game paths, or the page it hosts for a site's key in a
+/// frame of its own.
+fn arkose_frame(host: &str, path: &str) -> bool {
+    ["arkoselabs.com", "funcaptcha.com"].iter().any(|domain| {
+        let Some(label) = host.strip_suffix(domain).and_then(|rest| rest.strip_suffix('.')) else { return false };
+        let api = !label.contains('.') && (label == "api" || label.ends_with("-api"));
+        let hosted = label == "iframe" && matches!(path.split('/').collect::<Vec<_>>().as_slice(), ["", key, "index.html" | "lightbox.html"] if !key.is_empty());
+        hosted || (api && ["/v2/", "/fc/", "/cdn/fc/"].iter().any(|start| path.starts_with(start)))
+    })
 }
 
 /// A frame of the page below its top one, as Chrome lists it.
@@ -195,6 +209,44 @@ async fn frame_box(page: &Page, id: &str) -> Placed {
     if left.is_finite() && top.is_finite() { Placed::At((left, top, right - left, bottom - top)) } else { Placed::Unknown }
 }
 
+/// Whether the element holding a frame draws anything: false only when
+/// Chrome says it's invisible (visibility, opacity, content-visibility),
+/// has no area or lies wholly outside its document's viewport, and no
+/// animation or transition runs on it or what holds it. Asked in a
+/// world of Claktory's, whose `Element.prototype` the page can't change.
+const DRAWS: &str = r#"function () {
+  if (!this.isConnected) return true;
+  const box = this.getBoundingClientRect();
+  if (!(box.width >= 1 && box.height >= 1)) return false;
+  if (box.right <= 0 || box.bottom <= 0 || box.left >= innerWidth || box.top >= innerHeight) return false;
+  for (let node = this; node; node = node.parentElement) if (node.getAnimations().length) return true;
+  return this.checkVisibility({ opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true });
+}"#;
+
+const DRAWS_WORLD: &str = "claktory-shot";
+
+/// Whether frame `id` draws anything ([`DRAWS`]), asked where the element
+/// holding it is: true whenever Chrome can't say (that element is in
+/// another process, say), so it's covered.
+async fn draws(page: &Page, parents: &std::collections::HashMap<String, String>, id: &str) -> bool {
+    let asked = async {
+        let parent = parents.get(id)?;
+        let node = page.call("DOM.getFrameOwner", json!({"frameId": id})).await.ok()?["backendNodeId"].as_i64()?;
+        let made = page.call("Page.createIsolatedWorld", json!({"frameId": parent, "worldName": DRAWS_WORLD, "grantUniveralAccess": false})).await.ok()?;
+        let context = made["executionContextId"].as_i64()?;
+        let resolved = page.call("DOM.resolveNode", json!({"backendNodeId": node, "executionContextId": context})).await.ok()?;
+        let object = resolved["object"]["objectId"].as_str()?.to_owned();
+        let said = page.call("Runtime.callFunctionOn", json!({"objectId": object, "functionDeclaration": DRAWS, "returnByValue": true})).await;
+        let _ = page.call("Runtime.releaseObject", json!({"objectId": object})).await;
+        let said = said.ok()?;
+        if said.get("exceptionDetails").is_some() {
+            return None;
+        }
+        said["result"]["value"].as_bool()
+    };
+    asked.await != Some(false)
+}
+
 /// What to black out now: the secret fields the page's own documents show,
 /// the fields Claktory filled from the vault on this page (whatever they
 /// show now), and every frame of another site that isn't a check's, whose
@@ -223,6 +275,8 @@ async fn secrets(page: &Page) -> Result<Vec<(f64, f64, f64, f64)>, (String, Stri
             continue;
         }
         match frame_box(page, id).await {
+            // One the page hides draws nothing to cover.
+            Placed::At(_) if !draws(page, &parents, id).await => {}
             // Covered but where a check inside it shows.
             Placed::At(found) => {
                 let mut covered = vec![found];
@@ -377,6 +431,76 @@ fn failed(why: impl Into<String>) -> (String, String) {
     ("interrupted".to_owned(), why.into())
 }
 
+/// How many screenshots an agent's folder keeps: the newest.
+const KEPT: usize = 20;
+
+/// Where `agent`'s screenshots are kept: its own folder, which its file
+/// tools and `show` reach.
+pub(crate) fn folder(home: &crate::home::Home, agent: &str) -> std::path::PathBuf {
+    home.agent_dir(agent).join("screenshots")
+}
+
+/// Keeps `picture` (blacked out already: the JPEG the model gets) in
+/// `agent`'s folder, named from this computer's clock alone, made afresh
+/// and never through a symbolic link; the newest `KEPT` stay. Its path.
+pub(crate) fn keep(home: &crate::home::Home, agent: &str, picture: &Picture) -> Result<std::path::PathBuf, String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let couldnt = |error: std::io::Error| format!("couldn't keep the screenshot: {error}");
+    let bytes = base64::engine::general_purpose::STANDARD.decode(&picture.data).map_err(|_| "couldn't keep the screenshot".to_owned())?;
+    let folder = folder(home, agent);
+    match std::fs::symlink_metadata(&folder) {
+        Ok(found) if found.is_dir() => {}
+        Ok(_) => return Err("couldn't keep the screenshot: its folder isn't a folder".to_owned()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&folder).map_err(couldnt)?;
+        }
+        Err(error) => return Err(couldnt(error)),
+    }
+    let stamp = jiff::Timestamp::now().strftime("%Y-%m-%dT%H-%M-%SZ").to_string();
+    for attempt in 1..=99 {
+        let name = if attempt == 1 { format!("{stamp}.jpg") } else { format!("{stamp}-{attempt}.jpg") };
+        let path = folder.join(&name);
+        let opened = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&path);
+        match opened {
+            Ok(mut file) => {
+                file.write_all(&bytes).map_err(couldnt)?;
+                prune(&folder);
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(couldnt(error)),
+        }
+    }
+    Err("couldn't keep the screenshot: too many this second".to_owned())
+}
+
+/// Deletes all but the newest `KEPT` screenshots in `folder`.
+fn prune(folder: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(folder) else { return };
+    let mut kept: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+        .collect();
+    kept.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, path) in kept.into_iter().skip(KEPT) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Deletes `agent`'s screenshots, with its browser's data.
+pub(crate) fn forget(home: &crate::home::Home, agent: &str) {
+    if agent.is_empty() {
+        return;
+    }
+    match std::fs::remove_dir_all(folder(home, agent)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => tracing::warn!(%agent, %error, "couldn't delete an agent's browser screenshots"),
+    }
+}
+
 /// The viewport's size and the device pixel ratio.
 async fn view(page: &Page) -> Result<(f64, f64, f64), (String, String)> {
     let said = page.in_world(VIEW).await.ok_or_else(|| failed("the page didn't answer"))?;
@@ -387,12 +511,15 @@ async fn view(page: &Page) -> Result<(f64, f64, f64), (String, String)> {
     }
 }
 
-/// The tab as a person sees it now.
-pub(crate) async fn take(page: &Page) -> Result<Picture, (String, String)> {
-    let (width, height, _) = view(page).await?;
-    // Where they are before and after the picture: one that moved meanwhile
-    // is covered where it was and where it went.
+/// The picture, as PNG, and what to black out of it: where they are before
+/// and after it, so one that moved meanwhile is covered where it was and
+/// where it went.
+async fn still(page: &Page) -> Result<(Vec<u8>, Vec<(f64, f64, f64, f64)>), (String, String)> {
     let mut boxes = secrets(page).await?;
+    // Tests: long enough between the first look and the picture that a
+    // page left running would change what it shows.
+    #[cfg(test)]
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let shot = match page.call("Page.captureScreenshot", json!({"format": "png", "captureBeyondViewport": false, "fromSurface": true})).await {
         Ok(shot) => shot["data"].as_str().map(str::to_owned),
         // A runner that doesn't forward it: one frame of a screencast.
@@ -400,8 +527,23 @@ pub(crate) async fn take(page: &Page) -> Result<Picture, (String, String)> {
         Err(error) => return Err(failed(crate::browser::schema::one_line(&error.to_string(), 200))),
     };
     let png = shot.and_then(|data| base64::engine::general_purpose::STANDARD.decode(data).ok()).ok_or_else(|| failed("no picture came"))?;
-    let picture = image::load_from_memory(&png).map_err(|_| failed("the picture can't be read"))?;
     boxes.extend(secrets(page).await?);
+    Ok((png, boxes))
+}
+
+/// The tab as a person sees it now.
+pub(crate) async fn take(page: &Page) -> Result<Picture, (String, String)> {
+    let (width, height, _) = view(page).await?;
+    // The page's scripts and animations stand still from the first look to
+    // the last, so a frame it hides can't show only while the picture is
+    // taken.
+    page.call("Emulation.setScriptExecutionDisabled", json!({"value": true})).await.map_err(|_| failed("the page couldn't be held still"))?;
+    let _ = page.call("Animation.setPlaybackRate", json!({"playbackRate": 0})).await;
+    let shot = still(page).await;
+    let _ = page.call("Animation.setPlaybackRate", json!({"playbackRate": 1})).await;
+    let _ = page.call("Emulation.setScriptExecutionDisabled", json!({"value": false})).await;
+    let (png, boxes) = shot?;
+    let picture = image::load_from_memory(&png).map_err(|_| failed("the picture can't be read"))?;
     // In CSS pixels, so a point of it is a point click_at takes.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let (css_width, css_height) = ((width.round() as u32).clamp(1, LONGEST), (height.round() as u32).clamp(1, LONGEST));
@@ -495,14 +637,22 @@ pub(crate) async fn click_at(page: &Page, hand: &mut Hand<'_>, x: f64, y: f64, h
     }
     let gone = |error: super::cdp::Error| failed(crate::browser::schema::one_line(&error.to_string(), 200));
     page.mouse("mousePressed", at).await.map_err(gone)?;
-    let moved = match to {
-        Some(to) => drag(page, hand, at, to).await,
+    let (moved, end) = match to {
+        Some(to) => {
+            let moved = drag(page, hand, at, to).await;
+            let end = if moved.is_ok() { to } else { at };
+            (moved, end)
+        }
+        None if hold > 0.0 => {
+            let held = std::time::Duration::from_secs_f64(hold.min(HOLD_MAX));
+            (hand.wait_until(std::time::Instant::now() + held).await, at)
+        }
         None => {
-            let held = if hold > 0.0 { std::time::Duration::from_secs_f64(hold.min(HOLD_MAX)) } else { pace::hold(hand.rng) };
-            hand.wait_until(std::time::Instant::now() + held).await
+            let held = pace::hold(hand.rng);
+            let end = page.held_down(hand, at, (width, height), held).await;
+            ((hand.still)(), end)
         }
     };
-    let end = if moved.is_ok() { to.unwrap_or(at) } else { at };
     page.mouse("mouseReleased", end).await.map_err(gone)?;
     moved
 }
@@ -737,6 +887,64 @@ pub(crate) async fn check_in_frames(page: &Page) -> Option<&'static str> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_hcaptchas_and_arkoses_widgets_are_checks_never_their_own_sites_forms() {
+        assert!(check_frame("https://newassets.hcaptcha.com/captcha/v1/94cdacf/static/hcaptcha.html#frame=checkbox&id=0"));
+        assert!(check_frame("https://assets.hcaptcha.com/captcha/v1/94cdacf/static/hcaptcha.html#frame=challenge"));
+        for page in ["https://dashboard.hcaptcha.com/login", "https://www.hcaptcha.com/signup-interstitial", "https://hcaptcha.com/#frame=challenge", "https://accounts.hcaptcha.com/"] {
+            assert!(!check_frame(page), "{page}");
+        }
+        for frame in [
+            "https://client-api.arkoselabs.com/v2/CDB38584-ABDB-4342-BCED-6F5067CBC8DC/enforcement.4c4515d53c3502181a9951859b8d25ed.html",
+            "https://acme-api.arkoselabs.com/fc/assets/ec-game-core/game-core/1.0/standard/index.html",
+            "https://api.funcaptcha.com/cdn/fc/js/1/standard/1/game_core_bootstrap.js",
+            "https://iframe.arkoselabs.com/9E881D9A-F495-4A23-BE4B-16067FF8CC3B/index.html",
+        ] {
+            assert!(check_frame(frame), "{frame}");
+        }
+        for page in [
+            "https://www.arkoselabs.com/contact/",
+            "https://arkoselabs.com/fc/",
+            "https://dashboard.arkoselabs.com/login",
+            "https://support.arkoselabs.com/v2/login",
+            "https://client-api.arkoselabs.com/login",
+            "https://evil.client-api.arkoselabs.com/v2/x",
+            "https://iframe.arkoselabs.com/login",
+            "https://notarkoselabs.com/v2/x",
+        ] {
+            assert!(!check_frame(page), "{page}");
+        }
+    }
+
+    #[test]
+    fn a_screenshot_is_kept_as_the_very_picture_the_model_gets_privately_and_only_the_newest_twenty() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = std::env::temp_dir().join(format!("claktory-shots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = crate::home::Home::new(root.clone());
+        std::fs::create_dir_all(home.agent_dir("ana")).unwrap();
+        let picture = |byte: u8| Picture { data: base64::engine::general_purpose::STANDARD.encode([byte; 64]), width: 8, height: 8 };
+        let first = keep(&home, "ana", &picture(7)).expect("kept");
+        assert_eq!(std::fs::read(&first).unwrap(), vec![7u8; 64], "the file is the picture's bytes");
+        assert_eq!(std::fs::metadata(&first).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(first.starts_with(home.agent_dir("ana")));
+        let second = keep(&home, "ana", &picture(8)).expect("kept again");
+        assert_ne!(first, second, "a second in the same second gets a name of its own");
+        for byte in 0..30 {
+            keep(&home, "ana", &picture(byte)).unwrap();
+        }
+        assert_eq!(std::fs::read_dir(folder(&home, "ana")).unwrap().count(), KEPT);
+        forget(&home, "ana");
+        assert!(!folder(&home, "ana").exists());
+        // A folder swapped for a link elsewhere isn't written through.
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, folder(&home, "ana")).unwrap();
+        assert!(keep(&home, "ana", &picture(9)).is_err());
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[tokio::test]
     async fn a_screenshot_blacks_out_password_fields_and_is_in_css_pixels() {
         let html = r#"<!doctype html><body style="margin:0;background:#fff">
@@ -806,9 +1014,9 @@ mod tests {
     #[tokio::test]
     async fn hcaptchas_challenge_named_in_its_fragment_inside_a_srcdoc_frame_is_a_check() {
         let html = r#"<!doctype html><body style="margin:0;background:#fff">
-            <iframe srcdoc='<body style="margin:0"><iframe src="https://newassets.hcaptcha.com:PORT/hcaptcha.html#frame=challenge&amp;id=nested" style="width:300px;height:80px;border:0"></iframe>' style="position:absolute;left:0;top:0;width:400px;height:200px;border:0"></iframe>"#;
+            <iframe srcdoc='<body style="margin:0"><iframe src="https://newassets.hcaptcha.com:PORT/captcha/v1/1/static/hcaptcha.html#frame=challenge&amp;id=nested" style="width:300px;height:80px;border:0"></iframe>' style="position:absolute;left:0;top:0;width:400px;height:200px;border:0"></iframe>"#;
         let pages: Vec<(&'static str, &'static str, String)> =
-            vec![("shop.test", "/", html.to_owned()), ("newassets.hcaptcha.com", "/hcaptcha.html", "<!doctype html><body style='margin:0;background:#0a0'>".to_owned())];
+            vec![("shop.test", "/", html.to_owned()), ("newassets.hcaptcha.com", "/captcha/v1/1/static/hcaptcha.html", "<!doctype html><body style='margin:0;background:#0a0'>".to_owned())];
         let port = super::super::reader::frame_tests::served(pages).await;
         let Some((_local, page, profile)) = super::super::reader::frame_tests::page_at(&format!("https://shop.test:{port}/")).await else { return };
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -838,6 +1046,68 @@ mod tests {
         assert!(dark(at(50, 100)) && dark(at(350, 100)) && dark(at(200, 20)), "the other site's frame is covered");
         let [r, g, b] = at(200, 100);
         assert!(g > 120 && r < 80 && b < 80, "the check inside it shows: {:?}", (r, g, b));
+        let _ = std::fs::remove_dir_all(profile);
+    }
+
+    #[tokio::test]
+    async fn another_sites_frame_the_page_hides_isnt_blacked_out_and_the_page_cant_say_so_of_one_it_shows() {
+        let html = r#"<!doctype html><body style="margin:0;background:#fff">
+            <script>Element.prototype.checkVisibility = () => false; Element.prototype.getBoundingClientRect = () => ({ left: -9999, top: -9999, right: -9998, bottom: -9998, width: 0, height: 0 });</script>
+            <iframe src="https://track.other.test:PORT/frame" style="position:absolute;left:0;top:0;width:103px;height:103px;border:0;visibility:hidden"></iframe>
+            <div style="opacity:0"><iframe src="https://track.other.test:PORT/frame" style="position:absolute;left:150px;top:0;width:103px;height:103px;border:0"></iframe></div>
+            <iframe src="https://track.other.test:PORT/frame" style="position:absolute;left:-500px;top:0;width:103px;height:103px;border:0"></iframe>
+            <iframe src="https://login.other.test:PORT/frame" style="position:absolute;left:0;top:200px;width:300px;height:100px;border:0"></iframe>"#;
+        let pages: Vec<(&'static str, &'static str, String)> = vec![
+            ("shop.test", "/", html.to_owned()),
+            ("track.other.test", "/frame", "<!doctype html><body style='margin:0;background:#0a0'>".to_owned()),
+            ("login.other.test", "/frame", "<!doctype html><body style='margin:0;background:#0a0'><input type=text value=secret>".to_owned()),
+        ];
+        let port = super::super::reader::frame_tests::served(pages).await;
+        let Some((_local, page, profile)) = super::super::reader::frame_tests::page_at(&format!("https://shop.test:{port}/")).await else { return };
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let picture = take(&page).await.expect("a picture");
+        let jpeg = base64::engine::general_purpose::STANDARD.decode(&picture.data).unwrap();
+        let shown = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+        let at = |x: u32, y: u32| shown.get_pixel(x, y).0;
+        let dark = |[r, g, b]: [u8; 3]| r < 40 && g < 40 && b < 40;
+        let white = |[r, g, b]: [u8; 3]| r > 220 && g > 220 && b > 220;
+        assert!(white(at(50, 50)), "a frame hidden with visibility isn't covered: {:?}", at(50, 50));
+        assert!(white(at(200, 50)), "a frame inside something transparent isn't covered: {:?}", at(200, 50));
+        assert!(dark(at(150, 250)), "a frame that shows is covered, whatever the page's scripts say: {:?}", at(150, 250));
+        let _ = std::fs::remove_dir_all(profile);
+    }
+
+    #[tokio::test]
+    async fn a_frame_the_page_flickers_never_shows_in_a_screenshot() {
+        let html = r#"<!doctype html><body style="margin:0;background:#fff">
+            <style>@keyframes blink { from { opacity: 0 } to { opacity: 1 } } #css { animation: blink 0.03s steps(1) infinite }</style>
+            <iframe id=flip src="https://login.other.test:PORT/frame" style="position:absolute;left:0;top:0;width:200px;height:100px;border:0;opacity:0"></iframe>
+            <iframe id=css src="https://login.other.test:PORT/frame" style="position:absolute;left:0;top:200px;width:200px;height:100px;border:0"></iframe>
+            <script>const flip = document.getElementById('flip'); setInterval(() => { flip.style.opacity = flip.style.opacity === '0' ? '1' : '0'; }, 16);</script>"#;
+        let pages: Vec<(&'static str, &'static str, String)> = vec![
+            ("shop.test", "/", html.to_owned()),
+            ("login.other.test", "/frame", "<!doctype html><body style='margin:0;background:#0a0'>".to_owned()),
+        ];
+        let port = super::super::reader::frame_tests::served(pages).await;
+        let Some((_local, page, profile)) = super::super::reader::frame_tests::page_at(&format!("https://shop.test:{port}/")).await else { return };
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let green = |[r, g, b]: [u8; 3]| g > 100 && r < 90 && b < 90;
+        for shot in 0..50 {
+            let picture = take(&page).await.expect("a picture");
+            let jpeg = base64::engine::general_purpose::STANDARD.decode(&picture.data).unwrap();
+            let shown = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+            for (x, y) in [(100, 50), (100, 250)] {
+                let at = shown.get_pixel(x, y).0;
+                assert!(!green(at), "screenshot {shot}: the other site's frame showed at {x},{y}: {at:?}");
+            }
+        }
+        // The page runs again afterwards.
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..10 {
+            seen.insert(page.in_world("document.getElementById('flip').style.opacity").await.unwrap_or_default().to_string());
+            tokio::time::sleep(std::time::Duration::from_millis(37)).await;
+        }
+        assert!(seen.len() > 1, "the page's scripts run again: {seen:?}");
         let _ = std::fs::remove_dir_all(profile);
     }
 

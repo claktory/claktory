@@ -143,10 +143,17 @@ void main() {
           Agent(id: 'a1', name: 'Mike', modelAvailable: true),
           Agent(id: 'a2', name: 'Lea', modelAvailable: true),
         ],
-        // Lea's, come to from Mike's.
-        selectedAgentId: 'a2',
+        selectedAgentId: 'a1',
       ),
     );
+    // Lea's, come to from Mike's, as the backend selects it.
+    harness.backend.onSend = (message) {
+      if (!message.hasSelectAgent()) return;
+      harness.backend.workspace.apply(
+        harness.backend.workspace.workspace.deepCopy()
+          ..selectedAgentId = message.selectAgent.agentId,
+      );
+    };
     await harness.show(tester, size: const Size(1376, 1032));
     await pumpFrames(tester);
     harness.history.follow('a1', 'a2');

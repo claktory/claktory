@@ -526,6 +526,20 @@ message ClientMessage {
     WatchAgentTab watch_agent_tab = 282;
     AgentTabFrameAck agent_tab_frame_ack = 283;
     AgentTabInput agent_tab_input = 284;
+    // Changes one shortcut's bindings, or puts its defaults back. Answered
+    // with Ack, or Error saying why in words to show.
+    SetShortcut set_shortcut = 285;
+    // The changes in a review card's file since the person last answered
+    // on it (AskPerson.review_since). Answered with ReviewFileDiff, or
+    // Error when the card has no review_since that's diffable.
+    DiffReviewFile diff_review_file = 286;
+    // This device's focus mode layout (Settings.focus_layouts). Answered
+    // with Ack.
+    SetFocusLayout set_focus_layout = 287;
+    // When agents may act in their browsers (BrowserHours): the default,
+    // or one agent's own. The person's only, from their devices. Answered
+    // with Ack, or Error saying why in words to show.
+    SetBrowserHours set_browser_hours = 288;
   }
 }
 
@@ -1005,6 +1019,8 @@ message ServerMessage {
     // To the connection with a check's view open: why some of its input
     // went nowhere, at most one a second.
     AgentTabNote agent_tab_note = 103;
+    // The answer to DiffReviewFile.
+    ReviewFileDiff review_file_diff = 104;
   }
   // Resuming the Workspace on reconnect (#378), only to an app whose Hello
   // has workspace_patches. On a message carrying a Workspace or a
@@ -1090,6 +1106,13 @@ message Hello {
   // they're empty (older apps).
   string transcript_agent_id = 11;
   string transcript_revision = 12;
+  // This device's IANA time zone, from the platform, and its preferred
+  // languages (BCP 47, in order), as on WatchAgentBrowser. Sent at every
+  // connect: while Claktory's browser's own time zone and languages
+  // (AgentBrowser.time_zone, .languages) aren't set, the first device's
+  // become them. Never overwrites a set one.
+  string device_time_zone = 13;
+  repeated string device_languages = 14;
 }
 
 enum DeviceKind {
@@ -1243,9 +1266,9 @@ message UnpairAccountKey {
 // (CLAKTORY_ACCOUNT_STATE_AWAITING_APPROVAL, approval_expires_ms) for up to
 // 10 minutes, then is signed in, and the device that approved gets in at
 // once. Answered with Ack once the request is made (or already waiting for
-// the same email); ERROR_CODE_INVALID_REQUEST when the account has no device
-// that may approve (sign in with the emailed code instead) or another
-// computer asked at the same time. The one request agents' commands may make
+// the same email); ERROR_CODE_NO_APPROVER when the account has no device
+// that may approve; ERROR_CODE_TWO_AT_ONCE when another computer asked at the
+// same time; ERROR_CODE_RATE_LIMITED when the email asked too often. The one request agents' commands may make
 // (`factoryd account authorize`), and only while this Claktory has never been
 // signed in and has no device: otherwise ERROR_CODE_PERSON_ONLY.
 message AccountAuthorize {
@@ -2119,6 +2142,45 @@ message SetAgentCollapsed {
 // Turns highlights (Workspace.highlights) on or off for this Factory.
 message SetHighlights {
   bool on = 1;
+}
+
+// A key, chord or mouse button that runs a shortcut's action.
+message ShortcutBinding {
+  // Modifiers, then one key, joined with "+": "Primary+[", "Alt+ArrowLeft",
+  // "Primary+Shift+f"; or a mouse button alone: "MouseBack", "MouseForward".
+  // Modifiers: Primary (⌘ on a Mac and an iPad, Ctrl on Windows and Linux),
+  // Control, Alt (Option), Shift, Meta (⌘, or the Windows key). The key: the
+  // character it types, letters lowercase ("[", "f"; "+" is Plus), or its
+  // KeyboardEvent.key name: ArrowLeft, ArrowRight, ArrowUp, ArrowDown, Home,
+  // End, PageUp, PageDown, Escape, Enter, Tab, Backspace, Delete, Insert,
+  // Space, F1 to F24, BrowserBack, BrowserForward.
+  string keys = 1;
+  // Only on these: "macos", "windows", "linux", "ipados". Empty: all.
+  repeated string platforms = 2;
+}
+
+// An action the app runs from its bindings (Workspace.shortcuts).
+message Shortcut {
+  // "back" or "forward". An app leaves out an action it doesn't know.
+  string action = 1;
+  // In effect now, in order: the person's, or the defaults.
+  repeated ShortcutBinding bindings = 2;
+  // What restoring the defaults puts back.
+  repeated ShortcutBinding defaults = 3;
+  // The bindings are the person's, not the defaults.
+  bool changed = 4;
+}
+
+// Sets one shortcut's bindings (Workspace.shortcuts), in the settings
+// file's "shortcuts". Refused, with why: an action or platform Claktory
+// doesn't know, keys it can't read, a character key without a modifier,
+// the same keys twice on a platform, or more than 8 bindings.
+message SetShortcut {
+  string action = 1;
+  // Replaces the action's bindings; empty turns them all off.
+  repeated ShortcutBinding bindings = 2;
+  // Puts the defaults back instead; bindings is ignored.
+  bool reset = 3;
 }
 
 // Turns crediting Claktory (Workspace.attribution) on or off for this
@@ -3094,6 +3156,13 @@ enum ErrorCode {
   // its allowlist names. The person does it on one of their devices, or in
   // this computer's Claktory app. The connection stays open.
   ERROR_CODE_PERSON_ONLY = 18;
+  // AccountAuthorize: none of the account's devices can approve this
+  // Claktory yet (none signed in to the account by email). The message says
+  // how to connect the first one.
+  ERROR_CODE_NO_APPROVER = 19;
+  // AccountAuthorize: another computer asked to join the account at the
+  // same time, so neither was added.
+  ERROR_CODE_TWO_AT_ONCE = 20;
 }
 
 // Everything the sidebar and headers need. Sent in full after `welcome` and
@@ -3294,6 +3363,10 @@ message Workspace {
   // ListDeviceActivity). False from one too old to: the app then shows no
   // entry for it.
   bool device_activity = 57;
+  // The app's shortcuts (Settings → Shortcuts), every action this backend
+  // knows, in the order Settings lists them. Empty from a backend without
+  // them: the app then keeps its own defaults.
+  repeated Shortcut shortcuts = 58;
 }
 
 // A place macOS protects (Workspace.protected_places). macOS has no way to
@@ -3459,12 +3532,19 @@ message BundledApp {
   bool uninstalled = 8;
 }
 
-// Checks for a newer release now, as Claktory does on its own every half
-// hour: the online channel, when this build was published with one
-// (downloading a newer release the usual way), and the releases on this
-// computer. Asking again while a check or its download runs joins it; within
-// 10 seconds of the last check, its answer stands.
-message CheckForUpdates {}
+// Checks for a newer release now, as Claktory does on its own every 15
+// minutes by the clock (so also within a minute of a Mac waking): the
+// online channel, when this build was published with one (downloading a
+// newer release the usual way), and the releases on this computer. Asking
+// again while a check or its download runs joins it; within 10 seconds of
+// the last check, its answer stands.
+message CheckForUpdates {
+  // Only if the last check, of any kind, started 15 minutes ago or more,
+  // and as Claktory's own check, not shown as "Checking…": for an app that
+  // comes back to the front after a while away. Older backends check as if
+  // asked.
+  bool if_stale = 1;
+}
 
 // Advanced diagnostics: while on, the person's devices record what
 // happens in areas Claktory knows trouble in (the first: "connection") and
@@ -3737,6 +3817,9 @@ message UpdateCheck {
   // update server.".
   string error = 3;
   // When it started (CHECKING, DOWNLOADING) or finished, in ms since 1970.
+  // Claktory's own checks set it too, each time one finds what's there
+  // ("Checked 4 min ago"); a failed one the person didn't ask about leaves
+  // it as it was.
   int64 checked_ms = 4;
 }
 
@@ -4604,6 +4687,33 @@ message Settings {
   // another project keeps its pin). The same on every device; set with
   // PinAgent and UnpinAgent, or by Rivet in config.json (pinned_agents).
   repeated string pinned_agents = 40;
+  // How focus mode is laid out on each device that changed it, by device
+  // id as Welcome.device_id gives it ("local" for this computer's app). A
+  // device not listed has the defaults: the list shown, the conversation
+  // shown beside requests and hidden beside reviews. Each device's own;
+  // set with SetFocusLayout. Kept in factory.db; a removed device leaves
+  // it.
+  repeated FocusLayout focus_layouts = 42;
+}
+
+// One device's focus mode layout (Settings.focus_layouts).
+message FocusLayout {
+  string device = 1;
+  // The list of requests beside the stage.
+  bool show_list = 2;
+  // The agent's conversation beside a request that isn't a review.
+  bool show_conversation = 3;
+  // The agent's conversation beside a review.
+  bool show_review_conversation = 4;
+}
+
+// Changes focus mode's layout for the device this connection is, never
+// another (Settings.focus_layouts): each field set changes that one, and
+// the others stay as they are.
+message SetFocusLayout {
+  optional bool show_list = 1;
+  optional bool show_conversation = 2;
+  optional bool show_review_conversation = 3;
 }
 
 // One agent that hears the Resources extension's alerts (Settings).
@@ -5151,6 +5261,12 @@ message Agent {
   // while no conversation is open still reaches Needs you. A seq missing
   // here (a Claktory from before) is unknown: keep the copy.
   map<uint64, uint64> waiting_versions = 55;
+  // The seqs of its questions the person replied to (AskPerson.replied)
+  // that it hasn't answered yet (AskPerson.awaits_agent), oldest reply
+  // first: Needs you's Replied. One leaves when the agent answers on it
+  // (it's pending again, in waiting_seqs), either side closes it, or the
+  // agent ends the run that read the reply without either.
+  repeated uint64 replied_seqs = 56;
   // The agent it reports to, its lead, which can read how it's set up (its
   // settings, extensions, secrets by name, monitors; never its tools):
   // another agent in its project, or an admin agent. Empty when it has none.
@@ -7090,6 +7206,19 @@ message SecretRequest {
   // x.com."). Display only; empty when none.
   string lookalike_secret_name = 36;
   string lookalike_site = 37;
+  // GRANTED by the admin agent the person handed it to (Ask Rivet): its
+  // own words, one line for the person, on why the secret it gave fits.
+  // The card shows it quoted under the secret it gave; empty when the
+  // person gave it, and while nothing is given.
+  string given_why = 38;
+  // Ask Rivet can be offered: the request is open (PENDING or APPROVED),
+  // isn't a login, generate or imports, has an admin_agent_id, and that
+  // admin hasn't read a web page or a pipe in its current conversation.
+  // An open plain request with admin_agent_id set and this false: the
+  // admin is marked, so it may give only the secret the request named,
+  // and the card offers the person's own choice instead ("Choose this one
+  // yourself"). Sent again whenever it changes.
+  bool admin_can_choose = 39;
 }
 
 enum SecretLoginOutcome {
@@ -7259,6 +7388,30 @@ message ClaktoryAccount {
   // cancels (AccountSignInCancel); a wrong or expired code changes neither.
   // Empty otherwise: AWAITING_CODE is only for a Claktory not signed in.
   string switching_to = 16;
+  // Why the last request to join the account (AWAITING_APPROVAL) stopped
+  // without signing in, beside problem's sentence: for what a command does
+  // next. UNSPECIFIED while one waits, after it signed in, or when none
+  // stopped.
+  ClaktoryApprovalEnded approval_ended = 17;
+}
+
+// Why a request to join the account stopped without signing in.
+enum ClaktoryApprovalEnded {
+  CLAKTORY_APPROVAL_ENDED_UNSPECIFIED = 0;
+  // Declined on one of the person's devices.
+  CLAKTORY_APPROVAL_ENDED_DECLINED = 1;
+  // Not approved before it ran out.
+  CLAKTORY_APPROVAL_ENDED_EXPIRED = 2;
+  // Another computer asked at the same time, so neither was added.
+  CLAKTORY_APPROVAL_ENDED_TWO_AT_ONCE = 3;
+  // The service no longer takes this Claktory's key: asking again uses a
+  // new one.
+  CLAKTORY_APPROVAL_ENDED_KEY_RETIRED = 4;
+  // This Claktory was signed in to another account before: asking again
+  // joins as a new one.
+  CLAKTORY_APPROVAL_ENDED_OTHER_ACCOUNT = 5;
+  // Anything else (it couldn't be finished, say): problem says why.
+  CLAKTORY_APPROVAL_ENDED_FAILED = 6;
 }
 
 enum ClaktoryAccountState {
@@ -8806,6 +8959,16 @@ message Pipe {
   // Unused, always empty: limiting an agent is never refused by #414's
   // boundary (Fugo 32063), and a liaison is only ever a new agent.
   repeated PipeAgentHeld cant_limit = 37;
+  // PAUSED by the loop breaker (PIPE_PAUSE_LOOP): the last three messages
+  // that passed through it (sent or received), oldest first, for the card to
+  // quote; Claktory's lines and held, refused or discarded messages are left
+  // out. Empty otherwise.
+  repeated PipeMessage loop_messages = 38;
+  // When it entered its current state (and, while PAUSED, its current
+  // pause), in ms since 1970: when the other side joined, for APPROVAL; when
+  // it paused, for PAUSED. 0 when not known (pipes kept before it, until
+  // their next change).
+  int64 state_since_ms = 39;
 }
 
 enum PipeState {
@@ -8864,6 +9027,10 @@ message PipePeer {
   PipeIdentityChange identity_change = 8;
   // The email it was verified as before the change, for its warning.
   string previous_email = 9;
+  // When Claktory saw `identity_change`, in ms since 1970: for LAPSED, when
+  // the statement stopped vouching. 0 with no change, or when not known
+  // (a change seen before this field).
+  int64 identity_change_ms = 10;
 }
 
 // How a pipe's other side changed from the identity pinned with the pipe.
@@ -9230,6 +9397,10 @@ message SecretApproval {
   bool replied = 11;
   // The person's reply, when `replied`.
   string comment = 12;
+  // When the card expires unanswered, in ms since 1970: 12 hours after the
+  // agent asked. Deciding it after that answers that it expired. 0 on cards
+  // made before this field: show no expiry.
+  int64 expires_ms = 13;
 }
 
 // What an agent has read that may hold someone else's instructions: since
@@ -9463,6 +9634,63 @@ message AskPerson {
   // made the last change, or none was made. An open review pane shows the
   // file as it reads now.
   string update_note = 29;
+  // The person replied (replied) and its agent hasn't answered on it yet:
+  // from the reply until the agent answers on the card (ask_reply: it's
+  // PENDING again), either side closes it (resolve, Resolve), or the agent
+  // ends the run that read the reply without either (it answered in its
+  // conversation, or chose not to). Show "Waiting for <agent>'s answer."
+  // while it's set. Kept across restarts.
+  bool awaits_agent = 30;
+  // A review card whose file reads differently now from when the person
+  // last answered on a review of it (any agent's card, any answer: a
+  // reply, a decision, Resolve, a step). Unset when they never answered on
+  // it, or it reads the same; on cards that aren't reviews. Sent again
+  // when it changes.
+  ReviewSince review_since = 31;
+}
+
+// What a review card's file was when the person last answered on it
+// (AskPerson.review_since).
+message ReviewSince {
+  // When they last answered on it, in ms since 1970.
+  int64 seen_ms = 1;
+  // The SHA-256 of the file then, lowercase hex.
+  string seen_sha256 = 2;
+  // Its text then is kept (text files up to 2 MB), so DiffReviewFile
+  // gives the changes; false: only that it changed (a PDF, a picture, a
+  // video, or a bigger file).
+  bool diffable = 3;
+}
+
+// The changes in review card `seq`'s file since the person last answered
+// on it (AskPerson.review_since).
+message DiffReviewFile {
+  string agent_id = 1;
+  uint64 seq = 2;
+}
+
+message ReviewFileDiff {
+  // The version compared: the file as it reads now (FileContent.sha256).
+  // A copy read with another one is stale: read it again.
+  string sha256 = 1;
+  // In the file's order.
+  repeated ReviewChange changes = 2;
+}
+
+// One change in a review's file (ReviewFileDiff).
+message ReviewChange {
+  // The first line new or changed, from 1, in the file as it reads now;
+  // where `lines` is 0, the line the removed ones stood before (one past
+  // the last line when they ended the file).
+  uint32 first_line = 1;
+  // How many lines are new or changed; 0 when lines were only removed.
+  uint32 lines = 2;
+  // How many of the old lines were removed or replaced there.
+  uint32 removed = 3;
+  // A Markdown file's change in its formatted view's plain text, as
+  // Thread.rendered places comments: unset when it doesn't show there or
+  // the file isn't Markdown; empty (start == end) at the gap for a removal.
+  TextAnchor rendered = 4;
 }
 
 // What an Execute card runs, where, and how it went.
@@ -10363,9 +10591,9 @@ message NeedsYouRecord {
   // dismissal or a reply (outcome and reply say those) and for every other
   // kind.
   NeedsYouSecretOutcome secret_outcome = 32;
-  // SECRET_REQUEST given (GAVE, ADDED, GENERATED, IMPORTED): the name of
-  // the secret it got, which may differ from `title`, the name the agent
-  // asked for. Empty otherwise.
+  // SECRET_REQUEST given (GAVE, ADDED, GENERATED, IMPORTED, or ADMIN once
+  // a secret was given): the name of the secret it got, which may differ
+  // from `title`, the name the agent asked for. Empty otherwise.
   string secret_given_name = 33;
   // SECRET_REQUEST, GENERATED or IMPORTED: the vault gave the secret to no
   // one (the agent asked so, or the person chose to only import it):
@@ -10397,6 +10625,42 @@ message NeedsYouRecord {
   string codes_kept_as = 40;
   // SEALED: the file, absolute, to open it. Empty for every other kind.
   string sealed_path = 41;
+  // SERVER_JOIN: the request. Unset for every other kind.
+  ServerJoinRecord server_join = 42;
+  // SECRET_REQUEST with secret_outcome ADMIN that the admin agent answered
+  // with a secret (secret_given_name): its words on why that secret fits
+  // (SecretRequest.given_why), to show under the outcome. Empty otherwise.
+  string secret_given_why = 43;
+}
+
+// A computer's request to join the account, as its card showed it, and how
+// it ended (NEEDS_YOU_RECORD_KIND_SERVER_JOIN).
+message ServerJoinRecord {
+  // What the computer calls itself, and its platform: its own words, cleaned
+  // by the account service; show them as what it said, never as a title.
+  string name = 1;
+  string platform = 2;
+  // Where the request came from, as the account service saw it.
+  string ip = 3;
+  string network = 4;
+  string place = 5;
+  ServerJoinEnded ended = 6;
+  // APPROVED and DECLINED: the device that answered, by its name; empty when
+  // the service didn't say.
+  string answered_by = 7;
+}
+
+enum ServerJoinEnded {
+  SERVER_JOIN_ENDED_UNSPECIFIED = 0;
+  SERVER_JOIN_ENDED_APPROVED = 1;
+  SERVER_JOIN_ENDED_DECLINED = 2;
+  // Nobody answered before it ran out.
+  SERVER_JOIN_ENDED_EXPIRED = 3;
+  // Another computer asked at the same time, so neither was added.
+  SERVER_JOIN_ENDED_TWO_AT_ONCE = 4;
+  // It stopped waiting, and the account service didn't say how (one from
+  // before it told Claktories).
+  SERVER_JOIN_ENDED_STOPPED = 5;
 }
 
 enum NeedsYouRecordKind {
@@ -10548,6 +10812,15 @@ enum NeedsYouRecordKind {
   // agent's words, sealed_path the file. seq is the seal call's entry in
   // its conversation.
   NEEDS_YOU_RECORD_KIND_SEALED = 26;
+  // A computer asked to join the account, and stopped waiting: approved,
+  // declined, expired or ended by another asking at once, as the account
+  // service told this Claktory (on the person's devices, no card here).
+  // server_join is what the card showed and how it ended; title is
+  // Claktory's sentence ("A computer asked to join your account"), never
+  // the computer's own words. outcome APPROVED for one approved, DENIED for
+  // one declined, FAILED otherwise. asked_ms when it asked, decided_ms when
+  // it stopped; no agent and no seq.
+  NEEDS_YOU_RECORD_KIND_SERVER_JOIN = 27;
 }
 
 enum NeedsYouOutcome {
@@ -11695,6 +11968,42 @@ message AgentBrowser {
   // browsing session, empty when none). Empty on the machine-wide
   // Workspace.agent_browser. TAKEN_OVER and BROWSING aren't used any more.
   string agent_id = 11;
+  // When agents may act in the browser (SetBrowserHours): on the
+  // machine-wide Workspace.agent_browser, the default; on each
+  // Workspace.agent_browsers entry, the hours in effect for that agent.
+  // Unset: any time. A Claktory starts with 7:00 until midnight.
+  BrowserHours hours = 12;
+  // On a Workspace.agent_browsers entry: its hours are its own, not the
+  // default's.
+  bool own_hours = 13;
+  // It's outside its hours now: agents can only look at what's open
+  // (read it, take a screenshot, show it, hand it to the person, close
+  // it); opening pages and acting on them are refused.
+  bool look_only = 14;
+  // When look_only next changes, in ms since 1970; 0 when any time. The
+  // Workspace is sent again then.
+  int64 hours_change_ms = 15;
+}
+
+// When agents may act in their browsers: from from_minute until
+// until_minute, in minutes after midnight in the browser's time zone
+// (AgentBrowser.time_zone, else the Claktory computer's); until_minute
+// 1440 is midnight. until_minute before from_minute runs past midnight
+// (22:00 until 6:00).
+message BrowserHours {
+  uint32 from_minute = 1;
+  uint32 until_minute = 2;
+}
+
+// Sets when agents may act in their browsers. agent_id empty: the
+// default, which agents without hours of their own follow; else that
+// agent's own. hours unset: any time. use_default, with an agent_id: that
+// agent follows the default again. from_minute equal to until_minute is
+// refused. The person's only: no agent can set it.
+message SetBrowserHours {
+  string agent_id = 1;
+  BrowserHours hours = 2;
+  bool use_default = 3;
 }
 
 // An identity provider Claktory's browser is signed in to (#435 W6), from
@@ -12379,8 +12688,9 @@ enum ActivityPlaceKind {
   // Settings → Devices, at this device: id ActivityDevice.id.
   ACTIVITY_PLACE_KIND_DEVICE = 5;
   // A section of Settings: id "secrets", "devices", "providers",
-  // "account", "notifications", "apps", "general" or "activity" (Device
-  // activity itself, which is recorded as opened like any other).
+  // "account", "notifications", "apps", "general", "shortcuts" or
+  // "activity" (Device activity itself, which is recorded as opened like
+  // any other).
   ACTIVITY_PLACE_KIND_SETTINGS = 6;
   // A pipe: id the pipe's.
   ACTIVITY_PLACE_KIND_PIPE = 7;

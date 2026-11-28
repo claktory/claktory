@@ -33,6 +33,16 @@ fn peer_of(view: &crate::common::View, pipe: &str) -> (bool, String, Change, Str
     (peer.verified, peer.verified_email.clone(), peer.identity_change(), peer.previous_email)
 }
 
+fn change_ms(view: &crate::common::View, pipe: &str) -> i64 {
+    shown(view, pipe).and_then(|pipe| pipe.peer).expect("its peer").identity_change_ms
+}
+
+/// The change shown was seen in the last minute.
+fn seen_lately(view: &crate::common::View, pipe: &str) -> bool {
+    let now = factoryd::transcript::now_ms();
+    (now - 60_000..=now).contains(&change_ms(view, pipe))
+}
+
 fn state_of(factory: &factoryd::factory::Factory, pipe: &str, text: &str) -> v1::PipeMessageState {
     pipes::messages_for_test(factory, pipe).into_iter().find(|message| message.text == text).expect("the message").state()
 }
@@ -66,14 +76,19 @@ async fn a_pipe_is_verified_by_what_this_side_checks_and_a_change_of_account_hol
     hear(&statement("a1", "ana@new.example", t + 1, t + 1 + week));
     view.follow(&mut client, |view| peer_of(view, &pipe).2 == Change::EmailChanged).await;
     assert_eq!(peer_of(&view, &pipe), (true, "ana@new.example".into(), Change::EmailChanged, "ana@example.com".into()));
+    // Since when: as it was heard, for the card's time.
+    assert!(seen_lately(&view, &pipe), "{}", change_ms(&view, &pipe));
     apply_request(&mut client, &mut view, accept(&pipe)).await;
     view.follow(&mut client, |view| peer_of(view, &pipe).2 == Change::None).await;
     assert_eq!(peer_of(&view, &pipe).1, "ana@new.example");
+    assert_eq!(change_ms(&view, &pipe), 0);
 
     // Signed out there: no longer verified, and the pin stays.
     hear("");
     view.follow(&mut client, |view| peer_of(view, &pipe).2 == Change::Lapsed).await;
     assert_eq!(peer_of(&view, &pipe), (false, String::new(), Change::Lapsed, "ana@new.example".into()));
+    // When it signed out, not when its statement would have run out.
+    assert!(seen_lately(&view, &pipe), "{}", change_ms(&view, &pipe));
     // Dismissing a lapse keeps the pin: another account after it is a change.
     apply_request(&mut client, &mut view, accept(&pipe)).await;
     view.follow(&mut client, |view| peer_of(view, &pipe).2 == Change::None).await;
@@ -81,6 +96,7 @@ async fn a_pipe_is_verified_by_what_this_side_checks_and_a_change_of_account_hol
     hear(&statement("b1", "bo@example.com", t + 2, t + 2 + week));
     view.follow(&mut client, |view| peer_of(view, &pipe).2 == Change::AccountChanged).await;
     assert_eq!(peer_of(&view, &pipe), (false, "bo@example.com".into(), Change::AccountChanged, "ana@new.example".into()));
+    assert!(seen_lately(&view, &pipe), "{}", change_ms(&view, &pipe));
 
     // A statement older than the one held is ignored: no flipping back.
     hear(&statement("a1", "ana@new.example", t + 1, t + 1 + week));
@@ -228,6 +244,8 @@ async fn a_statement_vouches_only_while_its_fresh() {
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     apply_request(&mut client, &mut view, crate::pipes::select("lea")).await;
     assert_eq!(peer_of(&view, &pipe), (false, String::new(), Change::Lapsed, "ana@example.com".into()));
+    // Since it stopped vouching: when it was no longer fresh.
+    assert_eq!(change_ms(&view, &pipe), (t + 2) * 1000);
 }
 
 /// Back to the account the person

@@ -377,6 +377,38 @@ class _FadeViewerChromeState extends State<FadeViewerChrome> {
 /// the page's bar (Back, the file's name over its details, comments,
 /// More); [overlay] what lies over a picture or video's foot (a video's
 /// controls); [toolbar] the bar under it (Comment).
+/// Whether a viewer's chrome shows now, for what sits on its page outside
+/// it (a review's answer bar under the file), to come and go with it.
+class ChromeFollowers extends InheritedWidget {
+  const ChromeFollowers({super.key, required this.shown, required super.child});
+
+  final ChromeShown shown;
+
+  static ChromeShown? of(BuildContext context) =>
+      context.getInheritedWidgetOfExactType<ChromeFollowers>()?.shown;
+
+  @override
+  bool updateShouldNotify(ChromeFollowers old) => old.shown != shown;
+}
+
+/// [ChromeFollowers.shown]: told after a frame, by when its follower may
+/// be gone.
+class ChromeShown extends ValueNotifier<bool> {
+  ChromeShown() : super(true);
+
+  var _gone = false;
+
+  void tell(bool shown) {
+    if (!_gone) value = shown;
+  }
+
+  @override
+  void dispose() {
+    _gone = true;
+    super.dispose();
+  }
+}
+
 class PhoneViewerScaffold extends StatefulWidget {
   const PhoneViewerScaffold({
     super.key,
@@ -448,6 +480,11 @@ class _PhoneViewerScaffoldState extends State<PhoneViewerScaffold> {
     _chrome.fading = _chrome.documentTaps && size.width > size.height;
     _chrome.hold(_reader, MediaQuery.accessibleNavigationOf(context));
     _chrome.keepStill(_review, ReviewAnswering.of(context));
+    final followers = ChromeFollowers.of(context);
+    if (!identical(followers, _followers)) {
+      _followers = followers;
+      _tellFollowers();
+    }
     final current = ModalRoute.isCurrentOf(context) ?? true;
     final came = current && (!_current || !_listening);
     // Another page in front: the bars it hid are that page's to say.
@@ -475,6 +512,20 @@ class _PhoneViewerScaffoldState extends State<PhoneViewerScaffold> {
     if (!mounted) return;
     setState(() {});
     _syncSystemBars();
+    _tellFollowers();
+  }
+
+  ChromeShown? _followers;
+
+  /// What follows the chrome hears whether it shows, after this frame
+  /// (they rebuild).
+  void _tellFollowers() {
+    final followers = _followers;
+    if (followers == null) return;
+    final shown = _chrome.shown;
+    WidgetsBinding.instance
+      ..addPostFrameCallback((_) => followers.tell(shown))
+      ..scheduleFrame();
   }
 
   /// With the chrome gone from a picture or video, the status bar (and
@@ -495,6 +546,9 @@ class _PhoneViewerScaffoldState extends State<PhoneViewerScaffold> {
   @override
   void dispose() {
     _chrome.removeListener(_changed);
+    if (_followers case final followers?) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => followers.tell(true));
+    }
     if (_listening && _current) {
       unawaited(SystemChrome.setSystemUIChangeCallback(null));
     }

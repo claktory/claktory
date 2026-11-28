@@ -1,3 +1,4 @@
+import 'back_to_needs_you.dart' show BackToNeedsYou;
 import 'dart:async';
 import 'dart:math' as math;
 
@@ -255,6 +256,7 @@ class _AgentViewState extends State<AgentView> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          BackToNeedsYou(agentId: agent.id),
           widget._phone
               ? PhoneAgentHeader(
                   agent: agent,
@@ -1081,10 +1083,10 @@ class _BackChip extends StatelessWidget {
             button: true,
             label: 'Back to ${target.name}',
             container: true,
-            onTap: () => history.goBack(current),
+            onTap: () => history.goBackToAgent(current),
             excludeSemantics: true,
             child: Pressable(
-              onTap: () => history.goBack(current),
+              onTap: () => history.goBackToAgent(current),
               builder: (context, hovered) => AnimatedContainer(
                 duration: Motion.fast,
                 // 28 tall, taller when large text needs it.

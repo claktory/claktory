@@ -654,7 +654,8 @@ await test('actions', async () => {
   check('a text area takes line breaks', notes.review && notes.review.action.text === 'one⏎two', notes);
   check('and it\'s typed as it was shown', (await decide(helper, notes, true)).took === true && await chrome.evaluate(page.session, () => document.getElementById('notes').value) === 'one\ntwo');
 
-  // Refused at once, with no review.
+  // Refused at once, with no review, though the page poses as an errand's.
+  check('the page poses as an errand\'s', await chrome.evaluate(page.session, () => window.errandOp === true && window.__claktoryErrand === true));
   for (const [what, cmd, error] of [
     ['a password field', {...target('Password'), op: 'fill', text: 'x'}, 'sensitive_action'],
     ['a line break in a one-line field', {...target('Name'), op: 'fill', text: 'a\nb'}, 'unsupported_target'],
@@ -668,6 +669,8 @@ await test('actions', async () => {
     ['Scan a QR code', target('Scan a QR code'), 'sensitive_action'],
     ['Paste from clipboard', target('Paste from clipboard'), 'sensitive_action'],
     ['Open help window', target('Open help window'), 'sensitive_action'],
+    ['Turn on alerts', target('Turn on alerts'), 'sensitive_action'],
+    ['a requestPermission handler', target('Remind me'), 'sensitive_action'],
     ['an unknown target', {...target('Save'), target: 'e000000000000000000000000'}, 'stale_target'],
     ['an earlier document', {...target('Save'), document: 'd000000000000000000000000'}, 'stale_document'],
   ]) {

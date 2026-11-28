@@ -27,6 +27,7 @@
 pub(crate) mod confine;
 pub(crate) mod downloads;
 mod image;
+mod kept;
 pub(crate) mod linux;
 pub(crate) mod locale;
 pub(crate) mod mac;
@@ -167,6 +168,13 @@ impl Default for Host {
             factory: std::sync::OnceLock::new(),
         }
     }
+}
+
+/// The sites every browser profile kept here was signed in to when last
+/// read, its browser open or not: `kept::UNKNOWN` among them when any
+/// profile's aren't known.
+pub(crate) fn kept_sites(home: &Path) -> Vec<String> {
+    kept::kept_sites(home)
 }
 
 /// One browser: an agent's, or the person's own (`agent` empty).
@@ -332,6 +340,8 @@ impl Default for Inner {
 struct Slot {
     device: String,
     sender: mpsc::Sender<Body>,
+    /// Who the connection is, for Device activity.
+    actor: crate::activity::Actor,
 }
 
 struct Viewer {
@@ -629,6 +639,7 @@ fn spawn(factory: &Arc<Factory>, one: &Arc<One>, inner: &mut Inner) -> Result<()
         mac::spawn(factory, &one.agent)
     }
     .map_err(refused)?;
+    kept::started(factory.home().root(), &one.agent);
     inner.refused = None;
     inner.generation += 1;
     inner.lease = None;
@@ -718,6 +729,12 @@ fn ended(factory: &Factory, one: &One, generation: u64, why: &str) {
         set_state(one, &mut inner, State::Off);
     }
     changed(factory);
+    // Its live view beside the conversation closes with it, on every device.
+    if !one.agent.is_empty()
+        && let Err(error) = crate::extensions::viewer::close_kind(factory, &one.agent, crate::extensions::browser::WATCH_PANE)
+    {
+        tracing::warn!(agent = %one.agent, %error, "couldn't close a browser's live view");
+    }
 }
 
 /// One payload from the runner: hostile until checked.
@@ -1138,6 +1155,17 @@ pub(crate) struct Port {
     receiver: tokio::sync::Mutex<mpsc::Receiver<Body>>,
 }
 
+/// Why `agent`'s browser can't be watched now, if it can't: it must be open
+/// and driven (not the person's turn in another way).
+pub(crate) fn watchable(factory: &Factory, agent: &str) -> Result<(), String> {
+    let name = factory.agent_name(agent);
+    let one = factory.agent_browser.get(agent).filter(|one| open_now(one)).ok_or_else(|| format!("{name}'s browser isn't open: open a page first."))?;
+    if one.inner().mode != Some(Mode::Driven) {
+        return Err(format!("{name}'s browser can't be shown now: it's waiting for the person in another way."));
+    }
+    Ok(())
+}
+
 /// Whether `one` is open: a runner up, and neither closing nor closed.
 fn open_now(one: &One) -> bool {
     let inner = one.inner();
@@ -1145,11 +1173,11 @@ fn open_now(one: &One) -> bool {
 }
 
 impl Port {
-    pub(crate) fn new(factory: &Arc<Factory>, device: &str) -> Port {
+    pub(crate) fn new(factory: &Arc<Factory>, device: &str, actor: crate::activity::Actor) -> Port {
         let host = &factory.agent_browser;
         let id = host.next_port.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = mpsc::channel(QUEUE);
-        host.ports().insert(id, Slot { device: device.to_owned(), sender });
+        host.ports().insert(id, Slot { device: device.to_owned(), sender, actor });
         Port { id, factory: Arc::downgrade(factory), receiver: tokio::sync::Mutex::new(receiver) }
     }
 
@@ -1424,6 +1452,7 @@ fn stop_now(factory: &Arc<Factory>, one: &Arc<One>) {
 /// Its sign-outs waiting go with it. Err when it can't be done now (its
 /// setup isn't finished), says why.
 fn delete(factory: &Arc<Factory>, one: &Arc<One>) -> Result<(), String> {
+    crate::errands::screenshot::forget(factory.home(), &one.agent);
     {
         let mut inner = one.inner();
         if inner.deleting {
@@ -1481,6 +1510,9 @@ fn forget(factory: &Arc<Factory>, one: &Arc<One>, confirmed: bool) {
         };
         let Some(factory) = weak.upgrade() else { return };
         one.inner().deleting = false;
+        if removed.is_ok() {
+            kept::deleted(&home, &one.agent);
+        }
         match removed {
             Ok(()) if !one.agent.is_empty() => {
                 if let Err(error) = profiles::remove(&home, &one.agent) {
@@ -2394,6 +2426,22 @@ pub fn agent_state_for_test(factory: &Arc<Factory>, agent: &str) -> i32 {
 #[doc(hidden)]
 pub fn standin_profile_for_test(factory: &Arc<Factory>, agent: &str) -> std::path::PathBuf {
     factory.home().root().join("browser-standins").join(agent_key(agent))
+}
+
+/// Tests: the person's own browser's data deleted (`kept::deleted`), so it's
+/// kept as signed in nowhere.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn persons_data_deleted_for_test(home: &Path) {
+    kept::deleted(home, "");
+}
+
+/// Tests: `agent`'s browser (the person's own for "") read as signed in to
+/// `sites` (`kept::read_now`).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn sites_read_for_test(home: &Path, agent: &str, sites: &[String]) {
+    kept::read_now(home, agent, Some(sites));
 }
 
 #[doc(hidden)]

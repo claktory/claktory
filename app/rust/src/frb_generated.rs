@@ -4649,6 +4649,15 @@ impl SseDecode for crate::api::dm::DmByAgent {
     }
 }
 
+impl SseDecode for crate::api::dm::DmClaktoryPin {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_account = <String>::sse_decode(deserializer);
+        let mut var_flagged = <bool>::sse_decode(deserializer);
+        return crate::api::dm::DmClaktoryPin { account: var_account, flagged: var_flagged };
+    }
+}
+
 impl SseDecode for crate::api::dm::DmCommit {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -4989,6 +4998,7 @@ impl SseDecode for crate::api::dm::DmProcessed {
         let mut var_replaced = <bool>::sse_decode(deserializer);
         let mut var_behind = <bool>::sse_decode(deserializer);
         let mut var_unlisted = <bool>::sse_decode(deserializer);
+        let mut var_claktoryPins = <Vec<crate::api::dm::DmClaktoryPin>>::sse_decode(deserializer);
         return crate::api::dm::DmProcessed {
             outcome: var_outcome,
             message: var_message,
@@ -4998,6 +5008,7 @@ impl SseDecode for crate::api::dm::DmProcessed {
             replaced: var_replaced,
             behind: var_behind,
             unlisted: var_unlisted,
+            claktory_pins: var_claktoryPins,
         };
     }
 }
@@ -5221,6 +5232,18 @@ impl SseDecode for Vec<String> {
         let mut ans_ = Vec::with_capacity(len_ as usize);
         for idx_ in 0..len_ {
             ans_.push(<String>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::api::dm::DmClaktoryPin> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::dm::DmClaktoryPin>::sse_decode(deserializer));
         }
         return ans_;
     }
@@ -5911,6 +5934,18 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::dm::DmByAgent> for crate::api
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::dm::DmClaktoryPin {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [self.account.into_into_dart().into_dart(), self.flagged.into_into_dart().into_dart()].into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::api::dm::DmClaktoryPin {}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::dm::DmClaktoryPin> for crate::api::dm::DmClaktoryPin {
+    fn into_into_dart(self) -> crate::api::dm::DmClaktoryPin {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::dm::DmCommit {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [self.commit.into_into_dart().into_dart(), self.welcome.into_into_dart().into_dart(), self.group_info.into_into_dart().into_dart()]
@@ -6303,6 +6338,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::dm::DmProcessed {
             self.replaced.into_into_dart().into_dart(),
             self.behind.into_into_dart().into_dart(),
             self.unlisted.into_into_dart().into_dart(),
+            self.claktory_pins.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -6831,6 +6867,14 @@ impl SseEncode for crate::api::dm::DmByAgent {
     }
 }
 
+impl SseEncode for crate::api::dm::DmClaktoryPin {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.account, serializer);
+        <bool>::sse_encode(self.flagged, serializer);
+    }
+}
+
 impl SseEncode for crate::api::dm::DmCommit {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -7111,6 +7155,7 @@ impl SseEncode for crate::api::dm::DmProcessed {
         <bool>::sse_encode(self.replaced, serializer);
         <bool>::sse_encode(self.behind, serializer);
         <bool>::sse_encode(self.unlisted, serializer);
+        <Vec<crate::api::dm::DmClaktoryPin>>::sse_encode(self.claktory_pins, serializer);
     }
 }
 
@@ -7310,6 +7355,16 @@ impl SseEncode for Vec<String> {
         <i32>::sse_encode(self.len() as _, serializer);
         for item in self {
             <String>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::api::dm::DmClaktoryPin> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::dm::DmClaktoryPin>::sse_encode(item, serializer);
         }
     }
 }

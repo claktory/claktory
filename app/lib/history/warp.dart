@@ -126,6 +126,19 @@ class TimeWarp {
     );
   }
 
+  /// A map through [knots], (history ms, seconds) in order: a video's own
+  /// pace.
+  factory TimeWarp.through(List<(double, double)> knots) {
+    final h = Float64List.fromList([for (final (at, _) in knots) at]);
+    final p = Float64List.fromList([for (final (_, at) in knots) at]);
+    final n = h.length;
+    // Past the end, at the last stretch's pace.
+    final rate = n < 2 || p[n - 1] <= p[n - 2] || h[n - 1] <= h[n - 2]
+        ? 1.0
+        : (h[n - 1] - h[n - 2]) / (p[n - 1] - p[n - 2]);
+    return TimeWarp._(h, p, const [], rate);
+  }
+
   /// The same history at Auto with its busy part in [seconds], whatever
   /// its length (a video's): only re-timed, its quiet stretches as they
   /// were found, so trying many lengths costs little (Polpo).

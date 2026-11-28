@@ -8,10 +8,17 @@ import 'package:url_launcher/url_launcher.dart';
 import 'avatar.dart';
 import 'backend.dart';
 import 'card_answer.dart'
-    show AnswerNotSent, CardAnswer, PublishesAnswer, insteadLine, noComment;
+    show
+        AnswerNotSent,
+        CardAnswer,
+        PublishesAnswer,
+        ReplyButton,
+        noComment,
+        wordsCantGoLine;
 import 'characters/character.dart';
 import 'controls.dart';
 import 'decision.dart';
+import 'dictation.dart' show cardWordsIn;
 import 'extensions.dart' show logTime;
 import 'forms.dart';
 import 'identity.dart';
@@ -919,18 +926,25 @@ class _ConnectProposalCardState extends State<ConnectProposalCard>
   /// card, Dismiss, and Submit once a comment's typed.
   @override
   CardAnswer? answerNow() {
-    if (proposal.state !=
-        ConnectProposalState.CONNECT_PROPOSAL_STATE_PENDING) {
+    if (proposal.state != ConnectProposalState.CONNECT_PROPOSAL_STATE_PENDING) {
       return null;
     }
     final run = _run;
     final connects = run != null && _fields != null && !run.shown;
+    final docked = bareInDock;
     return CardAnswer(
       key: 'agent:${proposal.agentId}/connect/${proposal.id}',
-      docked: false,
+      // On focus mode's stage, its field and buttons are the stage's foot.
+      docked: docked,
+      field: docked ? _comment : null,
       yes: 'Connect',
       no: 'Dismiss',
       typed: _typed,
+      // It starts exactly what it shows: words go only with Reply.
+      wordsTakeYes: false,
+      onReply: _dismissing
+          ? null
+          : () => _dismiss(reply: true, rethrowing: true),
       busy: _dismissing || (run?.busy ?? false),
       error: _error,
       onYes: !connects || _dismissing
@@ -1001,6 +1015,10 @@ class _ConnectProposalCardState extends State<ConnectProposalCard>
     bool rethrowing = false,
   }) async {
     if (_dismissing) return;
+    if (!await cardWordsIn(this, _comment, rethrowing: rethrowing) ||
+        !mounted) {
+      return;
+    }
     setState(() {
       _dismissing = true;
       _error = null;
@@ -1171,56 +1189,72 @@ class _ConnectProposalCardState extends State<ConnectProposalCard>
         line:
             'Connecting gives $agent nothing yet. You or Rivet then give '
             'it only the access it needs.',
-        primary: Button(
+        primary: (typed) => Button(
           label: phone ? 'Connect' : 'Connect $service',
           primary: true,
-          onPressed: _dismissing ? null : () => _connect(run),
+          onPressed: _dismissing || typed ? null : () => _connect(run),
         ),
+        yes: 'Connect',
       ),
     ];
   }
 
-  /// The field, open from the start, above the row:
-  /// Dismiss and the card's [primary], with [line]; once something is
-  /// typed, one Submit in their place (Return too), the words going as a
-  /// reply.
+  /// The field, open from the start, above the row, with Reply beside it
+  /// (Return too): the words as a reply, connecting nothing. Dismiss takes
+  /// them; the card's [primary] ([yes]) takes none, so it's off while
+  /// there are some. On focus mode's stage the field and buttons are its
+  /// foot's: only [line] stays.
   Widget _answer(
     String agent, {
     String? line,
-    Widget? primary,
-  }) => CardAnswerBlock(
-    field: (focus) => DecisionComment(
-      controller: _comment,
-      focusNode: focus,
-      agent: agent,
-      enabled: !_dismissing,
-      onSubmit: () => _dismiss(reply: true),
-    ),
-    row: CommentTyped(
-      controller: _comment,
-      builder: (context, typed) {
-        final palette = Palette.of(context);
-        final said = _error ?? (typed ? insteadLine('connecting') : line);
-        return CardRow(
-          line: said == null
-              ? null
-              : CardLine(said, color: _error == null ? null : palette.danger),
-          quiet: [
-            if (!typed)
+    Widget Function(bool typed)? primary,
+    String yes = '',
+  }) {
+    if (bareInDock) {
+      final said = _error ?? line;
+      if (said == null) return const SizedBox.shrink();
+      return Builder(
+        builder: (context) => CardLine(
+          said,
+          color: _error == null ? null : Palette.of(context).danger,
+        ),
+      );
+    }
+    return CardAnswerBlock(
+      field: (focus) => DecisionComment(
+        controller: _comment,
+        focusNode: focus,
+        agent: agent,
+        enabled: !_dismissing,
+        onSubmit: () => _dismiss(reply: true),
+        attach: ReplyButton(
+          controller: _comment,
+          onReply: _dismissing ? null : () => _dismiss(reply: true),
+        ),
+      ),
+      row: CommentTyped(
+        controller: _comment,
+        builder: (context, typed) {
+          final palette = Palette.of(context);
+          final said =
+              _error ??
+              (typed && primary != null ? wordsCantGoLine(yes) : line);
+          return CardRow(
+            line: said == null
+                ? null
+                : CardLine(said, color: _error == null ? null : palette.danger),
+            quiet: [
               Button(
                 label: 'Dismiss',
                 onPressed: _dismissing ? null : _dismiss,
               ),
-          ],
-          primary: typed
-              ? SubmitButton(
-                  onPressed: _dismissing ? null : () => _dismiss(reply: true),
-                )
-              : primary,
-        );
-      },
-    ),
-  );
+            ],
+            primary: primary?.call(typed),
+          );
+        },
+      ),
+    );
+  }
 
   List<Widget> _decided(Palette palette, Color color, String service) {
     final dismissed =

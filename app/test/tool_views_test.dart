@@ -349,10 +349,10 @@ void main() {
 
   testWidgets('a tool with no view keeps the generic row', (tester) async {
     await showing(tester, [
-      call('read_file', {'path': '/tmp/a.txt'}, output: 'hello'),
+      call('bash', {'command': 'ls /tmp'}, output: 'a.txt'),
     ]);
-    expect(find.text('read_file'), findsOneWidget);
-    expect(find.text('/tmp/a.txt'), findsOneWidget);
+    expect(find.text('bash'), findsOneWidget);
+    expect(find.text('ls /tmp'), findsOneWidget);
   });
 
   testWidgets('propose_to_rivet names Rivet', (tester) async {
@@ -988,6 +988,83 @@ void main() {
     });
   });
 
+  group('file tools', () {
+    List<String> paths(ViewNode node) => node.hasLeaf()
+        ? [node.leaf.path]
+        : [for (final child in node.split.children) ...paths(child)];
+
+    testWidgets('a file written in its folder is named, and a click opens it '
+        'where it is; expanded, what it wrote reads as text, not JSON', (
+      tester,
+    ) async {
+      const content = '# Mac backup guide\n\nOption 1: Time Machine.';
+      final harness = await showing(tester, [
+        call(
+          'write_file',
+          {'path': 'mac-backup-guide.md', 'content': content},
+          output: 'Created mac-backup-guide.md (2488 characters).',
+          details: {
+            'path': 'mac-backup-guide.md',
+            'existed': false,
+            'absolute': '/Users/me/factory/mac-backup-guide.md',
+          },
+        ),
+      ]);
+      expect(find.text('Created'), findsOneWidget);
+      expect(find.text('write_file'), findsNothing, reason: 'no generic row');
+      await tester.tap(inTranscript(find.text('mac-backup-guide.md')));
+      await tester.pump();
+      expect(harness.last.hasSetLayout(), isTrue);
+      expect(
+        paths(harness.last.setLayout.root),
+        contains('/Users/me/factory/mac-backup-guide.md'),
+      );
+
+      await tester.tap(inTranscript(find.text('Created')));
+      await settle(tester);
+      expect(find.textContaining('Option 1: Time Machine.'), findsOneWidget);
+      expect(find.textContaining('"content"'), findsNothing);
+    });
+
+    testWidgets('a file written over says so, and an edit and a read are '
+        'named the same way', (tester) async {
+      await showing(tester, [
+        call(
+          'write_file',
+          {'path': '/tmp/a.md', 'content': 'x'},
+          details: {'path': '/tmp/a.md', 'existed': true},
+        ),
+        call(
+          'edit_file',
+          {'path': '/tmp/b.md', 'edits': const []},
+          seq: 2,
+          details: {'path': '/tmp/b.md'},
+        ),
+        call('read_file', {'path': '/tmp/c.md'}, seq: 3, output: 'c'),
+      ]);
+      expect(find.text('Wrote'), findsOneWidget);
+      expect(find.text('Edited'), findsOneWidget);
+      expect(find.text('Read'), findsOneWidget);
+      for (final name in ['a.md', 'b.md', 'c.md']) {
+        expect(inTranscript(find.text(name)), findsOneWidget);
+      }
+    });
+
+    testWidgets('a path relative to the agent\'s folder, with no word of '
+        'where that is, is named but opens nothing', (tester) async {
+      final harness = await showing(tester, [
+        call(
+          'write_file',
+          {'path': 'notes.md', 'content': 'x'},
+          details: {'path': 'notes.md', 'existed': false},
+        ),
+      ]);
+      await tester.tap(inTranscript(find.text('notes.md')));
+      await tester.pump();
+      expect(harness.backend.sent.where((m) => m.hasSetLayout()), isEmpty);
+    });
+  });
+
   group('web', () {
     testWidgets('web_search lists result titles that open', (tester) async {
       final opened = <Uri>[];
@@ -1471,6 +1548,15 @@ void main() {
       'tasks_list': {},
       'tasks_stop': {'task': 'task-3'},
       'show': {'path': '/tmp/report.md'},
+      'read_file': {'path': '/tmp/report.md'},
+      'write_file': {'path': '/tmp/report.md', 'content': '# Report'},
+      'edit_file': {
+        'path': '/tmp/report.md',
+        'edits': [
+          {'oldText': 'a', 'newText': 'b'},
+        ],
+      },
+      'browser_watch': {},
       'image_generate': {'prompt': 'A cat'},
       'web_search': {
         'queries': ['flutter'],

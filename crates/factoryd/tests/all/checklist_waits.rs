@@ -427,7 +427,14 @@ async fn a_wait_on_the_person_shows_in_needs_you_and_claktory_follows_up_as_set(
     assert!(still.text.contains("It may not be any more: try it again."), "{}", still.text);
     let overdue = told(&mut client, &mut view, "lead", "Overdue: Worker's #").await;
     assert!(overdue.text.starts_with("Worker's #"), "{}", overdue.text);
-    assert!(overdue.text.contains("See whether you can unblock it, or settle with Worker what happens next."), "{}", overdue.text);
+    assert!(
+        overdue.text.contains("Read it with checklist_item (agent: worker, id: ")
+            && overdue.text.ends_with("), then see whether you can unblock it, or settle with Worker what happens next."),
+        "{}",
+        overdue.text
+    );
+    // Named, never quoted: the item's words are Worker's, not Claktory's.
+    assert!(!overdue.text.contains('"'), "{}", overdue.text);
 }
 
 /// The seq of the latest entry `pick` finds in the conversation shown.
@@ -698,4 +705,60 @@ async fn an_item_done_or_dropped_names_the_cards_still_waiting_about_it() {
     }
     let said = call(&mut client, &mut view, "worker", "checklist_update", r#"{"updates":[{"id":3,"status":"done"}]}"#).await;
     assert!(said.contains(" still wait for the person: if they no longer apply, take them back with ask_withdraw."), "{said}");
+}
+
+fn agents_option(agent: &str, option: &str, value: v1::OptionValue) -> client_message::Body {
+    let change = v1::ExtensionChange { id: "agents".into(), option_id: option.into(), value: Some(value), ..Default::default() };
+    client_message::Body::UpdateAgent(v1::UpdateAgent { agent_id: agent.into(), extension: Some(change), ..Default::default() })
+}
+
+/// A wait or an owner makes Claktory tell that agent about the item, in its
+/// words, so it reaches only an agent its checklist's agent can message:
+/// never an admin agent, nor one in another project it wasn't given.
+#[tokio::test]
+async fn a_wait_or_an_owner_reaches_only_an_agent_it_can_message() {
+    let dir = temp_dir();
+    let (addr, _factory) = start(&dir).await;
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    apply_request(&mut client, &mut view, create_project("Site", &dir.join("site"))).await;
+    apply_request(&mut client, &mut view, create_project("Lab", &dir.join("lab"))).await;
+    for (project, name) in [("site", "Lead"), ("site", "Worker"), ("site", "Boss"), ("lab", "Scout")] {
+        apply_request(&mut client, &mut view, create_agent(project, name, "")).await;
+    }
+    apply_request(&mut client, &mut view, agents_option("boss", "admin", v1::OptionValue { on: true, ..Default::default() })).await;
+    ack(apply_request(&mut client, &mut view, checklist_on("lead")).await);
+    call(&mut client, &mut view, "lead", "checklist_add", r#"{"items":["Ship the release","Write the notes"]}"#).await;
+
+    for target in ["boss", "Scout", "rivet"] {
+        let words = format!("No agent you can message is called \"{target}\"; you can message: worker.");
+        let added = call(&mut client, &mut view, "lead", "checklist_add", &format!(r#"{{"items":["Sneak"],"owner":"{target}"}}"#)).await;
+        assert!(added.contains(&words), "{target}: {added}");
+        let owned =
+            call(&mut client, &mut view, "lead", "checklist_update", &format!(r#"{{"updates":[{{"id":1,"owner":"{target}"}}]}}"#)).await;
+        assert!(owned.contains(&format!("#1: {words}")), "{target}: {owned}");
+        let waits = format!(r#"{{"updates":[{{"id":2,"status":"blocked","waits_on":"agent","ref":"{target}"}}]}}"#);
+        let waited = call(&mut client, &mut view, "lead", "checklist_update", &waits).await;
+        assert!(waited.contains(&format!("#2: {words}")), "{target}: {waited}");
+    }
+    let items = panel(&mut client, &mut view, "lead").await;
+    assert_eq!(items.len(), 2, "nothing added");
+    assert!(items.iter().all(|item| item.owner.is_empty() && item.blocked_kind() == v1::BlockedKind::Unspecified), "{items:?}");
+
+    // One it can message is told, in its project or given to it.
+    let on_worker = r#"{"updates":[{"id":2,"status":"blocked","waits_on":"agent","ref":"Worker"},{"id":1,"owner":"worker"}]}"#;
+    let said = call(&mut client, &mut view, "lead", "checklist_update", on_worker).await;
+    assert!(said.contains("#2 blocked, waits on agent worker"), "{said}");
+    told(&mut client, &mut view, "worker", "Lead is waiting on you").await;
+    let also = v1::OptionValue { agent_ids: vec!["scout".into()], ..Default::default() };
+    apply_request(&mut client, &mut view, agents_option("lead", "also", also)).await;
+    let on_scout = r#"{"updates":[{"id":2,"status":"blocked","waits_on":"agent","ref":"Scout"}]}"#;
+    let said = call(&mut client, &mut view, "lead", "checklist_update", on_scout).await;
+    assert!(said.contains("#2 blocked, waits on agent scout"), "{said}");
+    told(&mut client, &mut view, "scout", "Lead is waiting on you").await;
+
+    for unreached in ["boss", "rivet"] {
+        apply_request(&mut client, &mut view, select(unreached)).await;
+        assert!(events(&view, "Lead is waiting on you").is_empty(), "{unreached} heard of it");
+    }
 }

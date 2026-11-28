@@ -20,7 +20,7 @@ use crate::limits::{AccountUsage, ResetAnswer, UsageLimit, UsageReset};
 use crate::providers::anthropic::files::{Forgotten, ImageFiles, ImageFilesFor};
 use crate::providers::keys::KeyCheck;
 use crate::providers::{
-    Provider, anthropic, grok, merge_headers, model_headers, openai, openai_codex, openrouter, supported_thinking_levels,
+    Provider, anthropic, gemini, grok, merge_headers, model_headers, openai, openai_codex, openrouter, supported_thinking_levels,
 };
 use crate::stream::{EventStream, LlmContext, StreamFn, StreamOptions, ThinkingLevel, event_stream};
 use crate::types::{AssistantMessage, Model, StopReason, StreamEvent, Usage};
@@ -35,7 +35,7 @@ fn credential_result<T>(result: Result<T, Error>, operation: &str, id: &str) -> 
 
 /// `config.ts` registers the four providers in this order.
 pub fn default_providers() -> Vec<Provider> {
-    vec![anthropic::provider(), openai::provider(), openai_codex::provider(), openrouter::provider(), grok::provider()]
+    vec![anthropic::provider(), openai::provider(), openai_codex::provider(), openrouter::provider(), grok::provider(), gemini::provider()]
 }
 
 /// A model an agent can use, as a client lists it.
@@ -578,6 +578,7 @@ impl Registry {
             "openai" => provider.base_url == "https://api.openai.com/v1" && !elsewhere("OPENAI_BASE_URL"),
             "openai-codex" => provider.base_url == "https://chatgpt.com/backend-api",
             "grok" => provider.base_url == grok::BASE_URL,
+            "gemini" => provider.base_url == gemini::BASE_URL && !elsewhere(gemini::BASE_URL_VAR),
             _ => false,
         }
     }

@@ -7,15 +7,17 @@
 //! projects take on disk is measured in the background every 20 minutes
 //! (`disk`). When memory stays above `resources.ram_percent`, a volume Factory
 //! uses runs short of space, or (if set) the processors stay busier than
-//! `cpu_percent`, the admin agents with the extension on hear it once, as a
-//! Factory event; it's said again only after the machine recovered. What was
-//! said and still holds is kept in factory.db, so a restart doesn't say it again
-//! while the machine is still short. A process that uses a full core in every
-//! sample for an hour, owned by no agent's task, watch or running command (Part
-//! 2 #4: a leftover `cat /dev/zero` did for 37 hours), is told the same way,
-//! once while it lives. Other agents with it on can look, but aren't told (one
-//! owner for the machine's health). When no admin agent can take it, Claktory
-//! notifies the person itself.
+//! `cpu_percent`, the agents that hear the alerts are told once, as a Factory
+//! event; it's said again only after the machine is clearly back under the
+//! line, and not soon after unless clearly worse (`tell_again`). What was
+//! said and still holds, and when each thing was last said, are kept in
+//! factory.db, so a restart doesn't say it again. A process that uses a full
+//! core for an hour, owned by no agent's task, watch or running command (a
+//! leftover `cat /dev/zero`, say), is told the same way, once while it lives
+//! and once a week per program. Each alert says whether Claktory causes it
+//! or is affected (`Relevance`), and to tell the person only then. Other
+//! agents with it on can look, but aren't told. When no agent can take an
+//! alert that matters to Claktory, Claktory notifies the person itself.
 
 mod disk;
 mod sample;
@@ -48,6 +50,17 @@ pub(crate) const SCHEMA: &str = "
 CREATE TABLE resource_alerts (about TEXT PRIMARY KEY, text TEXT NOT NULL, told INTEGER NOT NULL);
 ";
 
+/// When each thing was last told (`Now::last`), so a restart doesn't make
+/// it new again.
+pub(crate) const TOLD: &str = "
+-- When each thing about this machine was last told (\"ram\", \"cpu\",
+-- \"disk:<mount>\" or \"program:<name>\") and how bad it was then (memory or
+-- processors in percent, a volume's free bytes): the same thing crossing
+-- its line again soon is told again only when clearly worse, and a
+-- program once a week.
+CREATE TABLE resource_told (about TEXT PRIMARY KEY, level REAL NOT NULL, told INTEGER NOT NULL);
+";
+
 static MANIFEST: Manifest = Manifest {
     id: ID,
     name: "Resources",
@@ -59,7 +72,7 @@ static MANIFEST: Manifest = Manifest {
 
 const PROMPT: &str = "## Resources
 
-The resources tool shows how this machine and Claktory use its processors, memory and disk: the whole machine, Claktory's own processes (its backend and app, agents' background tasks and monitors' watches), the other programs using the most memory, and what Claktory's data and projects take on disk. Claktory samples it every minute and tells you when memory or disk runs low, or when a process no agent's task owns has used a full processor core for over an hour. Then look into it with the tool and tell the person what you found and what they could do. Never stop, kill or delete anything yourself unless the person asks you to, and never change the system, its disks or virtual machines to make room or keep it running: tell the person what they could do.
+The resources tool shows how this machine and Claktory use its processors, memory and disk: the whole machine, Claktory's own processes (its backend and app, agents' background tasks and monitors' watches), the other programs using the most memory, and what Claktory's data and projects take on disk. Claktory samples it every minute and tells you when memory or disk runs low, or when a process no agent's task owns has used a full processor core for over an hour. Each alert says whether Claktory causes it or is affected by it. Only then look into it with the tool and tell the person what you found and what they could do, unless they told you they don't want to hear about it (check your preferences first); otherwise just note it. Never stop, kill or delete anything yourself unless the person asks you to, and never change the system, its disks or virtual machines to make room or keep it running: tell the person what they could do.
 ";
 
 /// Its prompt for an agent that isn't an admin agent: it isn't told.
@@ -171,6 +184,9 @@ struct Now {
     strays: HashMap<(u32, u64), Stray>,
     /// What the agents were told, while it still holds, by what it's about.
     alerts: Vec<(String, String)>,
+    /// When each thing was last told and how bad it was then (`tell_again`),
+    /// by "ram", "cpu", "disk:<mount>" or "program:<name>".
+    last: HashMap<String, (i64, f64)>,
     /// The last save of `alerts` to factory.db failed: the next sample
     /// saves them again.
     unkept: bool,
@@ -360,17 +376,123 @@ fn disk_name(mount: &str) -> String {
     }
 }
 
-/// An alert to tell: what it's about ("ram", "cpu", "disk:<mount>"), what
-/// an admin agent is told, and Claktory's own sentence for the person when
-/// no admin agent can take it.
+/// An alert to tell: what it's about ("ram", "cpu", "disk:<mount>",
+/// "process:<pid>:<start>"), what an agent is told, Claktory's own sentence
+/// for the person when no agent can take it, whether it matters to
+/// Claktory (`Relevance`), and what's remembered of it (`Now::last`).
 struct Said {
     about: String,
     text: String,
     person: String,
+    relevant: bool,
+    last: (String, f64),
+}
+
+/// Whether Claktory causes what an alert is about, and whether it touches
+/// Claktory: each a sentence saying so or not. It's told to the person only
+/// when one of them holds.
+struct Relevance {
+    causes: Result<String, String>,
+    touches: Result<String, String>,
+}
+
+impl Relevance {
+    fn holds(&self) -> bool {
+        self.causes.is_ok() || self.touches.is_ok()
+    }
+
+    /// The alert's end: why it matters or doesn't, and what to do.
+    fn advice(&self, person: &str) -> String {
+        let said = |sentence: &Result<String, String>| match sentence {
+            Ok(sentence) | Err(sentence) => sentence.clone(),
+        };
+        let why: Vec<String> = [said(&self.causes), said(&self.touches)].into_iter().filter(|sentence| !sentence.is_empty()).collect();
+        let what = if self.holds() {
+            format!(
+                "Look into it with the resources tool and tell {person} what you find and what they could do, unless they told you they don't want to hear about this (this program, this kind of alert or this line): check your preferences in your memory first."
+            )
+        } else {
+            format!(
+                "So don't tell {person} or notify them: note it, and mention it only if they ask about this computer or it starts to affect Claktory."
+            )
+        };
+        format!("{} {what} Don't stop, kill or delete anything yourself.", why.join(" "))
+    }
+}
+
+/// What makes an alert told again (`tell_again`), and what it says is
+/// Claktory's (`Relevance`): how far back from its line a crossing must
+/// come to count as recovered, memory 5 points under `ram_percent` and the
+/// processors 10 under `cpu_percent`, a volume a fifth more free than its
+/// line, so one hovering around the line isn't told again.
+const RAM_BACK: f64 = 5.0;
+const CPU_BACK: f64 = 10.0;
+/// A crossing within this long of the last told about the same thing is
+/// told again only when clearly worse: memory 4 points higher, the
+/// processors 10, a volume with half the free space it had.
+const QUIET: i64 = 6 * 3_600_000;
+const RAM_WORSE: f64 = 4.0;
+const CPU_WORSE: f64 = 10.0;
+/// A program that keeps a core busy is told once in this long, however
+/// many times it runs.
+const PROGRAM_QUIET: i64 = 7 * 24 * 3_600_000;
+/// Claktory causes memory or processor pressure when its own processes use
+/// at least this percent of what's in use.
+const CAUSE_SHARE: f64 = 25.0;
+/// Claktory's processes feel memory pressure when less than this percent
+/// of it is free, or `TIGHT_WORKING` while agents work or tasks run.
+const TIGHT: f64 = 5.0;
+const TIGHT_WORKING: f64 = 10.0;
+/// Processors this busy leave Claktory's work waiting for them.
+const SATURATED: f64 = 90.0;
+
+/// Whether something told before (`last`, by `key`) is told again now at
+/// `level`: past its quiet time, or clearly worse.
+fn tell_again(last: &HashMap<String, (i64, f64)>, key: &str, at: i64, level: f64) -> bool {
+    let Some(&(then, was)) = last.get(key) else { return true };
+    if key.starts_with("program:") {
+        return at.saturating_sub(then) >= PROGRAM_QUIET;
+    }
+    at.saturating_sub(then) >= QUIET
+        || match key {
+            "ram" => level >= was + RAM_WORSE,
+            "cpu" => level >= was + CPU_WORSE,
+            _ => level <= was / 2.0,
+        }
+}
+
+/// How many agents work and tasks run, as a phrase: "2 agents are
+/// working", or None.
+fn at_work(working: usize, tasks: usize) -> Option<String> {
+    let count = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
+    match (working, tasks) {
+        (0, 0) => None,
+        (0, _) => Some(format!("{} running", count(tasks, "background task is", "background tasks are"))),
+        (_, 0) => Some(format!("{} working", count(working, "agent is", "agents are"))),
+        _ => Some(format!(
+            "{} working and {} running",
+            count(working, "agent is", "agents are"),
+            count(tasks, "background task is", "background tasks are")
+        )),
+    }
+}
+
+/// Whether the processors leave Claktory's work room.
+fn processors(machine: &v1::Machine) -> Result<String, String> {
+    if machine.cpu_percent >= SATURATED {
+        Ok(format!(
+            "It affects Claktory: the processors are {:.0}% busy, so agents' commands and builds wait for them.",
+            machine.cpu_percent
+        ))
+    } else {
+        Err(format!("It doesn't affect Claktory now: the processors still have room ({:.0}% busy).", machine.cpu_percent))
+    }
 }
 
 /// Checks a new sample against the lines; returns what to tell. Each is
-/// said once per crossing.
+/// said once per crossing, a crossing ends only once it's clearly back
+/// (`RAM_BACK`…), and one soon after the last isn't said again unless
+/// clearly worse (`tell_again`). `working`: agents working now.
 fn check(
     now: &mut Now,
     lines: &ResourcesConfig,
@@ -378,17 +500,22 @@ fn check(
     hot: &[sample::Busy],
     alive: &HashSet<(u32, u64)>,
     (stray_ms, full_core): (i64, f32),
+    working: usize,
 ) -> Vec<Said> {
     let mut said = Vec::new();
-    let advice = format!(
-        "Look into it with the resources tool and tell {} what you find and what they could do. Don't stop, kill or delete anything yourself.",
-        config.person()
-    );
+    let person = config.person();
+    let at = now.sampled;
     let machine = now.machine.clone();
+    let tasks = now.factory.iter().filter(|process| process.kind == "task").count();
+    let work = at_work(working, tasks);
     let memory = percent(machine.memory_used, machine.memory_total);
-    let busy = |crossing: &mut Crossing, over: bool, samples: u32| {
-        if !over {
+    let busy = |crossing: &mut Crossing, over: bool, back: bool, samples: u32| {
+        if back {
             *crossing = Crossing::default();
+            return false;
+        }
+        if !over {
+            crossing.over = 0;
             return false;
         }
         crossing.over += 1;
@@ -396,7 +523,8 @@ fn check(
         crossing.told |= tell;
         tell
     };
-    if busy(&mut now.ram, memory > f64::from(lines.ram_percent), RAM_SAMPLES) {
+    let line = f64::from(lines.ram_percent);
+    if busy(&mut now.ram, memory > line, memory < line - RAM_BACK, RAM_SAMPLES) && tell_again(&now.last, "ram", at, memory) {
         let mut text = format!(
             "This machine is running low on memory: {} of {} used ({memory:.0}%, above {}%) for the last {RAM_SAMPLES} minutes",
             gb(machine.memory_used),
@@ -409,35 +537,71 @@ fn check(
         let factory_memory: u64 = now.factory.iter().map(|process| process.memory).sum();
         let _ = write!(
             text,
-            ". Claktory's processes use {} (most: {}); the other programs using the most: {}. {advice}",
+            ". Claktory's processes use {} (most: {}); the other programs using the most: {}.",
             size(factory_memory),
             few(config, &now.factory, 3),
             few(config, &now.others, 3)
         );
+        let share = percent(factory_memory, machine.memory_used);
+        let free = machine.memory_total.saturating_sub(machine.memory_used);
+        let free_percent = 100.0 - memory;
+        let relevance = Relevance {
+            causes: if share >= CAUSE_SHARE {
+                Ok(format!("Claktory's own processes cause it: they use {share:.0}% of the memory in use."))
+            } else {
+                Err(format!("Claktory's own processes don't cause it: they use {share:.0}% of the memory in use."))
+            },
+            touches: match &work {
+                _ if free_percent < TIGHT => Ok(format!(
+                    "It affects Claktory: only {} is free, so its processes and agents' commands may slow down or run out of memory.",
+                    gb(free)
+                )),
+                Some(work) if free_percent < TIGHT_WORKING => {
+                    Ok(format!("It's likely to affect Claktory's work: {work}, and only {} is free.", gb(free)))
+                }
+                _ => Err(format!("It doesn't affect Claktory now: {} is still free.", gb(free))),
+            },
+        };
+        let _ = write!(text, " {}", relevance.advice(person));
         let person = format!(
             "This computer is running low on memory: {} of {} used ({memory:.0}%).",
             gb(machine.memory_used),
             gb(machine.memory_total)
         );
-        said.push(Said { about: "ram".to_owned(), text, person });
+        said.push(Said { about: "ram".to_owned(), text, person, relevant: relevance.holds(), last: ("ram".to_owned(), memory) });
     }
     if lines.cpu_percent == 0 {
         // Off: nothing holds, kept or not.
         now.cpu = Crossing::default();
     }
-    if lines.cpu_percent > 0 && busy(&mut now.cpu, machine.cpu_percent > f64::from(lines.cpu_percent), CPU_SAMPLES) {
+    let line = f64::from(lines.cpu_percent);
+    if lines.cpu_percent > 0
+        && busy(&mut now.cpu, machine.cpu_percent > line, machine.cpu_percent < line - CPU_BACK, CPU_SAMPLES)
+        && tell_again(&now.last, "cpu", at, machine.cpu_percent)
+    {
         let mut busiest: Vec<&v1::ResourceProcess> = now.factory.iter().chain(&now.others).collect();
         busiest.sort_by(|a, b| b.cpu_percent.total_cmp(&a.cpu_percent));
         let busiest: Vec<String> =
             busiest.iter().take(3).map(|process| format!("{} {:.0}%", named(config, process), process.cpu_percent)).collect();
+        let ours: f64 = now.factory.iter().map(|process| process.cpu_percent).sum();
+        let share = if machine.cpu_percent > 0.0 { ours / (machine.cpu_percent * f64::from(machine.cores.max(1))) * 100.0 } else { 0.0 };
+        let relevance = Relevance {
+            causes: if share >= CAUSE_SHARE {
+                Ok(format!("Claktory's own processes cause it: they take {share:.0}% of the processor time in use."))
+            } else {
+                Err(format!("Claktory's own processes don't cause it: they take {share:.0}% of the processor time in use."))
+            },
+            touches: processors(&machine),
+        };
         said.push(Said {
             about: "cpu".to_owned(),
             text: format!(
-                "This machine's processors have been busy: {:.0}% of {} cores (above {}%) for the last {CPU_SAMPLES} minutes. Busiest: {}. {advice}",
+                "This machine's processors have been busy: {:.0}% of {} cores (above {}%) for the last {CPU_SAMPLES} minutes. Busiest: {}. {}",
                 machine.cpu_percent,
                 machine.cores,
                 lines.cpu_percent,
-                busiest.join(", ")
+                busiest.join(", "),
+                relevance.advice(person)
             ),
             person: format!(
                 "This computer's processors have been busy for {CPU_SAMPLES} minutes: {:.0}% of {} cores. Busiest: {}.",
@@ -445,12 +609,17 @@ fn check(
                 machine.cores,
                 busiest.join(", ")
             ),
+            relevant: relevance.holds(),
+            last: ("cpu".to_owned(), machine.cpu_percent),
         });
     }
     for volume in &machine.volumes {
         let limit = (volume.total / 100 * u64::from(lines.disk_free_percent)).min(u64::from(lines.disk_free_gb) * 1_000_000_000);
+        let about = format!("disk:{}", volume.mount);
+        #[allow(clippy::cast_precision_loss)] // compared by halves
+        let level = volume.available as f64;
         let crossing = now.disks.entry(volume.mount.clone()).or_default();
-        if !busy(crossing, volume.available < limit, 1) {
+        if !busy(crossing, volume.available < limit, volume.available >= limit + limit / 5, 1) || !tell_again(&now.last, &about, at, level) {
             continue;
         }
         let mut text = format!(
@@ -466,17 +635,20 @@ fn check(
                 now.disk.iter().filter(|row| row.kind != "home").take(3).map(|row| format!("{} {}", row.label, size(row.bytes))).collect();
             let _ = write!(text, " Of Claktory's, the most ({}): {}.", ago(now.measured), biggest.join(", "));
         }
-        let _ = write!(text, " {advice}");
+        let relevance = Relevance {
+            causes: Err(String::new()),
+            touches: Ok("It affects Claktory: it holds Claktory's data or its projects, which Claktory and its agents write to.".to_owned()),
+        };
+        let _ = write!(text, " {}", relevance.advice(person));
         let person = format!("{} is running out of space: {} free of {}.", disk_name(&volume.mount), gb(volume.available), gb(volume.total));
-        said.push(Said { about: format!("disk:{}", volume.mount), text, person });
+        said.push(Said { about: about.clone(), text, person, relevant: relevance.holds(), last: (about, level) });
     }
     // A process that used a full core's worth of processor time over the
-    // last hour, owned by no agent's task (Part 2 #4): told once while it
-    // lives, whatever it does after. Judged by its processor time, never
-    // sample by sample, so a loaded machine that starves it now and then
-    // doesn't hide it, and by the clock, so samples far
-    // apart (a machine asleep) don't make one.
-    let at = now.sampled;
+    // last hour, owned by no agent's task: told once while it lives, and
+    // once a program however often it runs (`PROGRAM_QUIET`). Judged by
+    // its processor time, never sample by sample, so a loaded machine that
+    // starves it now and then doesn't hide it, and by the clock, so samples
+    // far apart (a machine asleep) don't make one.
     now.strays.retain(|id, stray| alive.contains(id) && (stray.told || at.saturating_sub(stray.seen) <= stray_ms));
     for process in hot {
         let stray = now.strays.entry(process.id).or_default();
@@ -499,19 +671,43 @@ fn check(
         }
         stray.told = true;
         stray.points = VecDeque::new();
+        let program = format!("program:{}", process.name);
+        if !tell_again(&now.last, &program, at, 0.0) {
+            continue;
+        }
         let (pid, started) = process.id;
         let command = if process.command.is_empty() { String::new() } else { format!(", `{}`", short(&process.command)) };
         let since = i64::try_from(started).map_or_else(|_| String::new(), |started| {
             format!(", started {}", crate::transcript::local_time(started * 1000, "%b %-d %H:%M"))
         });
+        let relevance = Relevance {
+            causes: match &process.origin {
+                sample::Origin::Claktory(part) => Ok(format!("Claktory causes it: it's Claktory's own {part}.")),
+                sample::Origin::Agent(id) => Ok(match config.agent(id) {
+                    Some(agent) => format!("Claktory causes it: it was left over from a command {} ran.", agent.name),
+                    None => format!("Claktory causes it: it was left over from a command of an agent ({id}) that isn't here now."),
+                }),
+                sample::Origin::Elsewhere => {
+                    Err("Claktory didn't start it: it isn't one of Claktory's processes or left over from an agent's command.".to_owned())
+                }
+            },
+            touches: processors(&machine),
+        };
         said.push(Said {
             about: format!("process:{pid}:{started}"),
             text: format!(
-                "A process has used a full processor core for over an hour: {} (pid {pid}{command}{since}), {average:.0}% of a core on average over the last hour, {:.0}% now. No agent's task owns it. {advice}",
-                process.name, process.cpu_percent
+                "A process has used a full processor core for over an hour: {} (pid {pid}{command}{since}), {average:.0}% of a core on average over the last hour, {:.0}% now. No agent's task owns it. {}",
+                process.name,
+                process.cpu_percent,
+                relevance.advice(person)
             ),
             person: format!("A program has used a full processor core on this computer for over an hour: {} (pid {pid}).", process.name),
+            relevant: relevance.holds(),
+            last: (program, 0.0),
         });
+    }
+    for told in &said {
+        now.last.insert(told.last.0.clone(), (at, told.last.1));
     }
     // What's no longer over its line is over.
     let holding = |about: &str| match about {
@@ -538,9 +734,9 @@ fn stray(about: &str) -> Option<(u32, u64)> {
 /// tells the person itself.
 fn record(factory: &Arc<Factory>, sampled: sample::Sample) {
     let time = now_ms();
-    let (lines, config) = {
+    let (lines, config, working) = {
         let inner = factory.lock();
-        (inner.config.resources.clone(), inner.config.clone())
+        (inner.config.resources.clone(), inner.config.clone(), inner.agents.values().filter(|runtime| runtime.running).count())
     };
     let (said, kept) = {
         let mut now = factory.resources.now();
@@ -561,7 +757,7 @@ fn record(factory: &Arc<Factory>, sampled: sample::Sample) {
         now.factory = sampled.factory;
         now.others = sampled.others;
         let stray = (factory.resources.stray_ms(), f32::from_bits(factory.resources.full_core.load(Ordering::Relaxed)));
-        let said = check(&mut now, &lines, &config, &sampled.busy, &sampled.alive, stray);
+        let said = check(&mut now, &lines, &config, &sampled.busy, &sampled.alive, stray, working);
         let changed = now.alerts.len() != before.len() || now.alerts.iter().zip(&before).any(|((about, _), was)| about != was);
         let keep = changed || std::mem::take(&mut now.unkept);
         (said, keep.then(|| now.alerts.clone()))
@@ -574,10 +770,13 @@ fn record(factory: &Arc<Factory>, sampled: sample::Sample) {
     if said.is_empty() {
         return refresh_panel(factory);
     }
+    remember(factory, &said, time);
     let told = keepers(factory);
     for said in said {
         if told.is_empty() {
-            tell_person(factory, &config, said.person);
+            if said.relevant {
+                tell_person(factory, &config, said.person);
+            }
             continue;
         }
         for agent in &told {
@@ -617,9 +816,38 @@ fn keep(factory: &Factory, alerts: &[(String, String)], time: i64) -> bool {
     kept.is_ok()
 }
 
+/// Keeps when each of `said` was told and how bad it was (`Now::last`).
+fn remember(factory: &Factory, said: &[Said], time: i64) {
+    let db = factory.store.db();
+    for said in said {
+        let (about, level) = &said.last;
+        let kept = db.execute(
+            "INSERT INTO resource_told (about, level, told) VALUES (?1, ?2, ?3)
+             ON CONFLICT (about) DO UPDATE SET level = excluded.level, told = excluded.told",
+            rusqlite::params![about, level, time],
+        );
+        if let Err(error) = kept {
+            tracing::error!(%error, "could not keep when the machine's alert was told");
+        }
+    }
+}
+
 /// The alerts that held when Factory last stopped: told already, so not
-/// said again until the machine recovers.
+/// said again until the machine recovers; and when each thing was last
+/// told, a week back at most.
 fn kept(factory: &Factory) {
+    let last = {
+        let db = factory.store.db();
+        let since = now_ms() - PROGRAM_QUIET;
+        let _ = db.execute("DELETE FROM resource_told WHERE told < ?1", [since]);
+        db.prepare("SELECT about, told, level FROM resource_told").and_then(|mut statement| {
+            statement.query_map([], |row| Ok((row.get::<_, String>(0)?, (row.get::<_, i64>(1)?, row.get::<_, f64>(2)?))))?.collect::<Result<HashMap<_, _>, _>>()
+        })
+    };
+    match last {
+        Ok(last) => factory.resources.now().last = last,
+        Err(error) => tracing::error!(%error, "could not read when the machine's alerts were told"),
+    }
     let rows = {
         let db = factory.store.db();
         let rows = db.prepare("SELECT about, text FROM resource_alerts ORDER BY told").and_then(|mut statement| {
@@ -1000,7 +1228,7 @@ impl Extension for Resources {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, Now, ResourcesConfig, check, disk_name, sample};
+    use super::{Config, Now, ResourcesConfig, Said, check, disk_name, sample, v1};
     use std::collections::HashSet;
 
     const HOUR: (i64, f32) = (3_600_000, sample::FULL_CORE);
@@ -1011,10 +1239,17 @@ mod tests {
         let (config, lines) = (Config::default(), ResourcesConfig { ram_percent: 100, disk_free_gb: 0, cpu_percent: 0, ..ResourcesConfig::default() });
         now.sampled = minute * 60_000;
         let hot: Vec<sample::Busy> = cpu_ms
-            .map(|cpu_ms| sample::Busy { id: CAT, name: "cat".into(), command: "cat /dev/zero".into(), cpu_percent: 99.6, cpu_ms })
+            .map(|cpu_ms| sample::Busy {
+                id: CAT,
+                name: "cat".into(),
+                command: "cat /dev/zero".into(),
+                cpu_percent: 99.6,
+                cpu_ms,
+                origin: sample::Origin::Elsewhere,
+            })
             .into_iter()
             .collect();
-        check(now, &lines, &config, &hot, alive, HOUR).into_iter().map(|said| said.text).collect()
+        check(now, &lines, &config, &hot, alive, HOUR, 0).into_iter().map(|said| said.text).collect()
     }
 
     const CAT: (u32, u64) = (3063, 1_795_000_000);
@@ -1065,6 +1300,134 @@ mod tests {
         assert!(at_minute(&mut now, &alive, 0, Some(1_000)).is_empty());
         assert!(at_minute(&mut now, &alive, 90, Some(121_000)).is_empty(), "two busy minutes 90 apart");
         assert!(at_minute(&mut now, &alive, 91, Some(181_000)).is_empty());
+    }
+
+    const GB: u64 = 1_000_000_000;
+
+    /// A machine with 32 GB, `used` of it in use, Claktory's processes
+    /// using `ours`, the processors `cpu` percent busy.
+    fn machine(now: &mut Now, minute: i64, used: u64, ours: u64, cpu: f64) {
+        now.sampled = minute * 60_000;
+        now.machine = v1::Machine { memory_total: 32 * GB, memory_used: used, cores: 10, cpu_percent: cpu, ..Default::default() };
+        now.factory = vec![v1::ResourceProcess { label: "Claktory service".into(), kind: "backend".into(), memory: ours, ..Default::default() }];
+        now.others = vec![v1::ResourceProcess { label: "Xcode".into(), kind: "other".into(), memory: used - ours, ..Default::default() }];
+    }
+
+    fn sample_at(now: &mut Now, minute: i64, used: u64, ours: u64, hot: &[sample::Busy], working: usize) -> Vec<Said> {
+        let lines = ResourcesConfig { ram_percent: 90, disk_free_gb: 0, cpu_percent: 0, ..ResourcesConfig::default() };
+        machine(now, minute, used, ours, 20.0);
+        let alive: HashSet<(u32, u64)> = hot.iter().map(|busy| busy.id).collect();
+        check(now, &lines, &Config::default(), hot, &alive, HOUR, working)
+    }
+
+    /// Memory short because of another program, with room left, is noted
+    /// and not for the person; Claktory's own use, too little left, or
+    /// agents at work with little left, are. The event says which.
+    #[test]
+    fn a_memory_alert_says_whether_claktory_causes_it_or_feels_it() {
+        let told = |used: u64, ours: u64, working: usize| {
+            let mut now = Now::default();
+            let said: Vec<Said> = (0..3).flat_map(|minute| sample_at(&mut now, minute, used, ours, &[], working)).collect();
+            assert_eq!(said.len(), 1);
+            let said = said.into_iter().next().expect("told");
+            (said.relevant, said.text)
+        };
+        let (relevant, text) = told(29 * GB + GB / 2, GB, 0);
+        assert!(!relevant, "{text}");
+        assert!(text.contains("Claktory's own processes don't cause it: they use 3% of the memory in use."), "{text}");
+        assert!(text.contains("It doesn't affect Claktory now: 2.5 GB is still free."), "{text}");
+        assert!(text.contains("So don't tell the person or notify them"), "{text}");
+        assert!(!text.contains("check your preferences"), "{text}");
+        assert!(text.ends_with("Don't stop, kill or delete anything yourself."), "{text}");
+
+        let (relevant, text) = told(29 * GB + GB / 2, 12 * GB, 0);
+        assert!(relevant && text.contains("Claktory's own processes cause it: they use 41% of the memory in use."), "{text}");
+        assert!(text.contains("tell the person what you find") && text.contains("check your preferences in your memory first"), "{text}");
+
+        let (relevant, text) = told(31 * GB, GB, 0);
+        assert!(relevant && text.contains("It affects Claktory: only 1.0 GB is free"), "{text}");
+
+        let (relevant, text) = told(29 * GB + GB / 2, GB, 2);
+        assert!(relevant && text.contains("It's likely to affect Claktory's work: 2 agents are working, and only 2.5 GB is free."), "{text}");
+    }
+
+    /// Memory hovering around its line is told once: it's over only once
+    /// clearly back under it, and a new crossing soon after is told again
+    /// only when clearly worse, or once the quiet time is past.
+    #[test]
+    fn memory_flapping_around_its_line_is_told_once() {
+        let mut now = Now::default();
+        let mut told = Vec::new();
+        let mut minute = 0;
+        let mut at = |now: &mut Now, told: &mut Vec<(i64, String)>, used_percent: u64| {
+            minute += 1;
+            for said in sample_at(now, minute, 32 * GB / 100 * used_percent, GB, &[], 0) {
+                told.push((minute, said.about));
+            }
+        };
+        for _ in 0..3 {
+            at(&mut now, &mut told, 92);
+        }
+        // Across the line and back, but never clearly under it.
+        for used in [89, 91, 92, 88, 91, 91, 91] {
+            at(&mut now, &mut told, used);
+        }
+        // Clearly back, then over again: the same condition, soon after.
+        for used in [80, 91, 91, 91, 80, 92, 92, 92] {
+            at(&mut now, &mut told, used);
+        }
+        assert_eq!(told, [(3, "ram".to_owned())]);
+        // Clearly worse is told.
+        for used in [80, 96, 96, 96] {
+            at(&mut now, &mut told, used);
+        }
+        assert_eq!(told.len(), 2, "{told:?}");
+        // Past the quiet time, the same again is told.
+        let mut later = Now { last: now.last.clone(), ..Now::default() };
+        let quiet = super::QUIET / 60_000;
+        let said: Vec<Said> = (0..3).flat_map(|step| sample_at(&mut later, quiet + 30 + step, 32 * GB / 100 * 96, GB, &[], 0)).collect();
+        assert_eq!(said.len(), 1);
+    }
+
+    /// A program that keeps coming back is told once, not once per run; one
+    /// left over from an agent's command is Claktory's.
+    #[test]
+    fn a_runaway_program_is_told_once_a_week_and_one_an_agent_left_is_claktorys() {
+        let mut now = Now::default();
+        let busy = |pid: u32, minute: i64, origin: sample::Origin| sample::Busy {
+            id: (pid, 1_795_000_000),
+            name: "train".into(),
+            command: "python3 train.py".into(),
+            cpu_percent: 100.0,
+            cpu_ms: u64::try_from(minute).unwrap_or(0) * 60_000,
+            origin,
+        };
+        let mut told = Vec::new();
+        for (run, start) in [(100, 0), (200, 120), (300, 240)] {
+            for minute in start..=start + 61 {
+                let hot = [busy(run, minute - start, sample::Origin::Elsewhere)];
+                told.extend(sample_at(&mut now, minute, 8 * GB, GB, &hot, 0));
+            }
+        }
+        assert_eq!(told.len(), 1, "{:?}", told.iter().map(|said| &said.text).collect::<Vec<_>>());
+        let text = &told[0].text;
+        assert!(!told[0].relevant, "{text}");
+        assert!(text.contains("No agent's task owns it. Claktory didn't start it: it isn't one of Claktory's processes or left over from an agent's command."), "{text}");
+        assert!(text.contains("It doesn't affect Claktory now: the processors still have room (20% busy)."), "{text}");
+
+        let mut config = Config::default();
+        config.agents[0].name = "Lea".into();
+        let id = config.agents[0].id.clone();
+        let lines = ResourcesConfig { ram_percent: 100, disk_free_gb: 0, cpu_percent: 0, ..ResourcesConfig::default() };
+        let mut now = Now::default();
+        let mut told = Vec::new();
+        for minute in 0..=61 {
+            machine(&mut now, minute, 8 * GB, GB, 20.0);
+            let hot = [busy(400, minute, sample::Origin::Agent(id.clone()))];
+            told.extend(check(&mut now, &lines, &config, &hot, &HashSet::from([hot[0].id]), HOUR, 0));
+        }
+        assert_eq!(told.len(), 1);
+        assert!(told[0].relevant && told[0].text.contains("Claktory causes it: it was left over from a command Lea ran."), "{}", told[0].text);
     }
 
     #[test]

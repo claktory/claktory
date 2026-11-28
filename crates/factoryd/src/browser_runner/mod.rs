@@ -26,6 +26,7 @@ pub mod wire;
 
 mod capture;
 mod chrome;
+pub(crate) use chrome::NO_PROMPTS;
 mod clipboard;
 mod downloads;
 #[cfg(target_os = "linux")]

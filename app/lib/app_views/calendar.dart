@@ -499,8 +499,12 @@ class _AppCalendarState extends State<AppCalendar> {
   DateTime _weekOf(DateTime day) =>
       _addDays(day, -((day.weekday - _weekStart) % 7));
 
+  /// Moves to [anchor]'s day, named by its noon: the Calendar app keeps it
+  /// and hands it back, maybe after the device's time zone has changed, and
+  /// noon stays on the same day for any change under 12 hours, where
+  /// midnight would read as the day before.
   void _move(DateTime anchor, String view) =>
-      widget.onMove?.call(_day(anchor), view);
+      widget.onMove?.call(_day(anchor).add(const Duration(hours: 12)), view);
 
   /// A step back (-1) or on (1): a week, or a day in Day.
   void _step(String view, int by) =>

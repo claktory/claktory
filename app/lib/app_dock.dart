@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -113,7 +114,27 @@ ViewLeaf _appLeaf(AppInfo app, String view) {
 
 /// The app view filling each window now ([_expandApp]), by the window's
 /// overlay: its entry, and the app and view it shows.
-final _expanded = Expando<({OverlayEntry entry, String app, String view})>();
+final _expanded =
+    Expando<({OverlayEntry entry, Backend backend, String app, String view})>();
+
+/// Which app's view fills [backend]'s window now, for Back and Forward;
+/// null while none does.
+ValueListenable<({String app, String view})?> expandedAppOf(Backend backend) =>
+    _shownIn(backend);
+
+ValueNotifier<({String app, String view})?> _shownIn(Backend backend) =>
+    _viewShown[backend] ??= ValueNotifier(null);
+
+final _viewShown = Expando<ValueNotifier<({String app, String view})?>>();
+
+/// The overlay [backend]'s app view fills, while one does.
+final _shownOver = Expando<OverlayState>();
+
+/// Closes the app's view filling [backend]'s window, if one does.
+void closeExpandedAppOf(Backend backend) {
+  final overlay = _shownOver[backend];
+  if (overlay != null && overlay.mounted) _closeExpandedApp(overlay);
+}
 
 /// Shows [leaf], an app's view, filling the window, in the window's
 /// overlay, so dialogs and menus still float above it: the same band and
@@ -165,8 +186,15 @@ void _expandApp(BuildContext context, Agent agent, ViewLeaf leaf) {
       ),
     ),
   );
-  _expanded[overlay] = (entry: entry, app: leaf.appId, view: viewId);
+  _expanded[overlay] = (
+    entry: entry,
+    backend: backend,
+    app: leaf.appId,
+    view: viewId,
+  );
   overlay.insert(entry);
+  _shownOver[backend] = overlay;
+  _shownIn(backend).value = (app: leaf.appId, view: viewId);
 }
 
 /// Closes the app's view filling the window [context] is in ([openApp]),
@@ -189,6 +217,10 @@ void _closeExpandedApp(OverlayState overlay) {
   final shown = _expanded[overlay];
   _expanded[overlay] = null;
   if (shown == null) return;
+  if (identical(_shownOver[shown.backend], overlay)) {
+    _shownOver[shown.backend] = null;
+    _shownIn(shown.backend).value = null;
+  }
   shown.entry.remove();
   shown.entry.dispose();
 }

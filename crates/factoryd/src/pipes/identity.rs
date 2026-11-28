@@ -72,6 +72,13 @@ pub(crate) const CHANGE_IAT: &str = "
 ALTER TABLE pipe_identities ADD COLUMN change_iat INTEGER NOT NULL DEFAULT 0;
 ";
 
+/// When Claktory saw the change it holds, or the other side say it signed
+/// out (ms; 0 with none, and in rows kept before it), for when the
+/// person's card about it started waiting.
+pub(crate) const CHANGE_SEEN: &str = "
+ALTER TABLE pipe_identities ADD COLUMN change_seen INTEGER NOT NULL DEFAULT 0;
+";
+
 /// The most of a peer's `identity` looked at.
 const MOST_BYTES: usize = 4 * 1024;
 /// How long a statement lasts (the account service's week).
@@ -182,9 +189,11 @@ struct Row {
     lapse_seen: bool,
     /// `CHANGE_IAT`.
     change_iat: i64,
+    /// `CHANGE_SEEN`.
+    change_seen: i64,
 }
 
-const COLUMNS: &str = "pinned_account, pinned_email, account, email, iat, exp, withdrawn, change, lapse_seen, change_iat";
+const COLUMNS: &str = "pinned_account, pinned_email, account, email, iat, exp, withdrawn, change, lapse_seen, change_iat, change_seen";
 
 fn read(factory: &Factory, pipe: &str) -> Row {
     let db = factory.store.db();
@@ -200,6 +209,7 @@ fn read(factory: &Factory, pipe: &str) -> Row {
             change: row.get(7)?,
             lapse_seen: row.get(8)?,
             change_iat: row.get(9)?,
+            change_seen: row.get(10)?,
         })
     })
     .optional()
@@ -210,7 +220,7 @@ fn read(factory: &Factory, pipe: &str) -> Row {
 
 fn write(factory: &Factory, pipe: &str, row: &Row) {
     let written = factory.store.db().execute(
-        &format!("INSERT OR REPLACE INTO pipe_identities (pipe, {COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"),
+        &format!("INSERT OR REPLACE INTO pipe_identities (pipe, {COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"),
         params![
             pipe,
             row.pinned_account,
@@ -222,7 +232,8 @@ fn write(factory: &Factory, pipe: &str, row: &Row) {
             row.withdrawn,
             row.change,
             row.lapse_seen,
-            row.change_iat
+            row.change_iat,
+            row.change_seen
         ],
     );
     if let Err(error) = written {
@@ -232,6 +243,7 @@ fn write(factory: &Factory, pipe: &str, row: &Row) {
 
 const EMAIL_CHANGED: i32 = v1::PipeIdentityChange::EmailChanged as i32;
 const ACCOUNT_CHANGED: i32 = v1::PipeIdentityChange::AccountChanged as i32;
+const LAPSED: i32 = v1::PipeIdentityChange::Lapsed as i32;
 
 /// The other side presented `identity` (a statement, or "" for none).
 pub(crate) fn heard(factory: &Arc<Factory>, pipe: &str, endpoint: &str, identity: &str) {
@@ -277,6 +289,12 @@ pub(crate) fn heard(factory: &Arc<Factory>, pipe: &str, endpoint: &str, identity
             // statement made after the other account's.
             row.change = if row.email == row.pinned_email { 0 } else { EMAIL_CHANGED };
         }
+    }
+    if row.change != before.change {
+        row.change_seen = if row.change == 0 { 0 } else { now_ms() };
+    } else if row.change == 0 && row.withdrawn && !before.withdrawn {
+        // Signed out there: no longer verified from now.
+        row.change_seen = now_ms();
     }
     let back = before.change == ACCOUNT_CHANGED && row.change != ACCOUNT_CHANGED;
     if row != before {
@@ -337,7 +355,7 @@ fn peer_fields(row: &Row, can_check: bool, now: i64) -> (bool, String, i32, Stri
         if row.lapse_seen {
             return (false, String::new(), 0, String::new());
         }
-        return (false, String::new(), v1::PipeIdentityChange::Lapsed as i32, row.pinned_email.clone());
+        return (false, String::new(), LAPSED, row.pinned_email.clone());
     }
     if row.change == EMAIL_CHANGED {
         return (true, row.email.clone(), EMAIL_CHANGED, row.pinned_email.clone());
@@ -347,8 +365,15 @@ fn peer_fields(row: &Row, can_check: bool, now: i64) -> (bool, String, i32, Stri
 
 /// The pipe's PipePeer, with who it is filled in.
 pub(crate) fn peer(factory: &Factory, pipe: &str, can_check: bool, mut peer: v1::PipePeer) -> v1::PipePeer {
-    let (verified, verified_email, change, previous_email) = peer_fields(&read(factory, pipe), can_check, now_ms() / 1000);
+    let row = read(factory, pipe);
+    let (verified, verified_email, change, previous_email) = peer_fields(&row, can_check, now_ms() / 1000);
     (peer.verified, peer.verified_email, peer.identity_change, peer.previous_email) = (verified, verified_email, change, previous_email);
+    peer.identity_change_ms = match change {
+        0 => 0,
+        LAPSED if row.withdrawn && row.change_seen > 0 => row.change_seen,
+        LAPSED => row.exp.saturating_mul(1000),
+        _ => row.change_seen,
+    };
     peer
 }
 
@@ -428,6 +453,7 @@ pub(crate) fn accept(factory: &Arc<Factory>, pipe: &str) -> Result<(), RequestEr
         row.lapse_seen = true;
     }
     let was = std::mem::take(&mut row.change);
+    row.change_seen = 0;
     write(factory, pipe, &row);
     super::trust_card::settle(factory, pipe, "the change was accepted in the pipe");
     if was == ACCOUNT_CHANGED {
@@ -651,6 +677,7 @@ mod tests {
             change,
             lapse_seen: false,
             change_iat: 0,
+            change_seen: 0,
         }
     }
 

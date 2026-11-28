@@ -406,7 +406,9 @@ pub(crate) fn frame_model(frame: &Frame) -> String {
 /// What changed in the agent's own settings since `told` (a `settings_key`),
 /// said to the agent, and the extensions and instances turned on since; None
 /// if nothing changed. `folder` is where it works now; `can_land` says its
-/// tools have tree_land; `tools` are the frame's.
+/// tools have tree_land; `tools` are the frame's, `current` its extensions'
+/// as its settings are now.
+#[allow(clippy::too_many_arguments)]
 fn settings_note(
     told: &str,
     home: &Home,
@@ -415,6 +417,7 @@ fn settings_note(
     folder: &Path,
     can_land: bool,
     tools: &[ToolSpec],
+    current: &[ToolSpec],
 ) -> Option<(String, Vec<&'static str>)> {
     use crate::extensions::{OptionKind, agent_list, enabled, switch};
     let config = &inner.config;
@@ -487,6 +490,10 @@ fn settings_note(
     for unit in crate::extensions::units() {
         let (manifest, key) = (unit.extension.manifest(), unit.key());
         match (had(unit), enabled(agent, key)) {
+            (false, true) if !current.iter().any(|tool| unit.extension.owns_tool(&tool.name)) => {
+                turned_on.push(key);
+                said.push(format!("the {} extension is now on, but it gives you no tools as you're set up now", unit.name()));
+            }
             (false, true) if call_now => {
                 turned_on.push(key);
                 said.push(format!("the {} extension is now on, and yours to use now (below)", unit.name()));
@@ -750,6 +757,8 @@ impl Factory {
                 self.mark_unseen(&mut inner, id);
             }
             self.broadcast_workspace(&inner);
+            drop(inner);
+            crate::extensions::ask::replies_settled(self, id);
             return None;
         }
         // The frame stays as it is, unless the model changed (then the run
@@ -781,7 +790,7 @@ impl Factory {
             .filter(|frame| frame_model(frame) == agent.model)
             .cloned();
         let run = if idle { None } else { self.begin_run(id, runtime) };
-        runtime.taken.extend(prompts.iter().map(|queued| (queued.clone(), run)));
+        self.took(runtime, &prompts, run);
         let messages = runtime.transcript.as_ref().map(|transcript| transcript.messages().to_vec()).unwrap_or_default();
         let extensions = extensions_of(self, &agent);
         self.broadcast_workspace(&inner);
@@ -810,7 +819,7 @@ impl Factory {
         let pipes = crate::pipes::agents::granted(self, &inner.config, id);
         // tree_land in its tools, or reached through extension_call.
         let can_land = frame.tools.iter().any(|tool| tool.name == "tree_land" || tool.name == EXTENSION_CALL);
-        let (settings, turned_on) = match settings_note(frame.told(), &self.home, inner, &agent, &folder, can_land, &frame.tools) {
+        let (settings, turned_on) = match settings_note(frame.told(), &self.home, inner, &agent, &folder, can_land, &frame.tools, current) {
             Some((note, turned_on)) => (Some(note), turned_on),
             None => (None, Vec::new()),
         };
@@ -1309,6 +1318,24 @@ impl Factory {
 
     /// Records an agent event: updates the transcript, tells clients, saves.
     pub(crate) async fn apply(&self, id: &str, epoch: u64, event: AgentEvent) {
+        // What it changes through a tool, in a run asked from a device: a
+        // row on that device's log (`crate::activity::origin`).
+        match &event {
+            AgentEvent::ToolExecutionStart { tool_call_id, tool_name, args } if crate::activity::origin::traced_call(tool_name, args) => {
+                if let Some(runtime) = self.lock().agents.get_mut(id) {
+                    runtime.traced_calls.insert(tool_call_id.clone(), (tool_name.clone(), args.clone()));
+                }
+            }
+            AgentEvent::ToolExecutionEnd { tool_call_id, is_error, .. } => {
+                let call = self.lock().agents.get_mut(id).and_then(|runtime| runtime.traced_calls.remove(tool_call_id));
+                if let Some((tool, args)) = call
+                    && !is_error
+                {
+                    crate::activity::origin::tool_done(self, id, &tool, &args);
+                }
+            }
+            _ => {}
+        }
         // A file it wrote: apps showing it, and comments on it, follow at once.
         if let AgentEvent::ToolExecutionEnd { tool_name, result, is_error: false, .. } = &event
             && matches!(tool_name.as_str(), "write_file" | "edit_file")
@@ -1515,7 +1542,7 @@ impl Factory {
                     arrived.splice(0..0, note);
                     if !arrived.is_empty() {
                         let run = factory.begin_run(&agent, runtime);
-                        runtime.taken.extend(arrived.iter().map(|queued| (queued.clone(), run)));
+                        factory.took(runtime, &arrived, run);
                         factory.broadcast_workspace(&inner);
                     }
                     arrived.into_iter().map(|queued| user_message(queued, images)).collect()

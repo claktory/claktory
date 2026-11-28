@@ -3,9 +3,11 @@
 //! and OpenAI's `GET /v1/models` and Codex's `GET /codex/models`, with the
 //! signed-in account (OpenRouter's is `catalog::parse_openrouter`, U4).
 //!
-//! A listing never takes a model away: every model Claktory came with
-//! stays, since a provider's list leaves out aliases agents run on (Claude's
-//! "claude-sonnet-4-5"). What the provider says of a model (its efforts,
+//! A listing takes no model away, except Codex's: every model Claktory came
+//! with stays, since a provider's list leaves out aliases agents run on
+//! (Claude's "claude-sonnet-4-5"). Codex lists every model a subscription
+//! can run, exactly what the Codex CLI offers, so a bundled Codex model it
+//! leaves out is one it no longer offers, and goes. What the provider says of a model (its efforts,
 //! context size, longest answer and image input) is taken over the bundled
 //! values; what it doesn't say (prices, how its API is spoken) comes from
 //! the bundled list. A model the bundled list doesn't have is made from the
@@ -21,13 +23,46 @@ use crate::types::Model;
 /// The most a listing may be.
 pub const LIST_LIMIT: usize = 8 * 1024 * 1024;
 const NAME_LIMIT: usize = 200;
-/// The version Codex's model list is asked for as: models for newer
-/// clients than this are left out of its answer, so it's Codex's latest
-/// release.
+/// The oldest version Codex's model list is asked for as: models for newer
+/// clients than the one asked for are left out of its answer, so it's
+/// asked for as Codex's latest release, which Claktory's own releases
+/// publish (`set_codex_client_version`), and as this one until they do.
 pub const CODEX_CLIENT_VERSION: &str = "0.172.0";
+static CODEX_PUBLISHED: parking_lot::RwLock<Option<[u64; 3]>> = parking_lot::RwLock::new(None);
+
+/// A Codex version, `x.y.z` in digits.
+fn codex_version(text: &str) -> Option<[u64; 3]> {
+    let mut parts = text.split('.');
+    let mut number = || parts.next().filter(|part| (1..=9).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_digit()))?.parse().ok();
+    let version = [number()?, number()?, number()?];
+    parts.next().is_none().then_some(version)
+}
+
+/// The version Codex's model list is asked for as: the newest of
+/// `CODEX_CLIENT_VERSION` and the one taken with `set_codex_client_version`.
+pub fn codex_client_version() -> String {
+    let floor = codex_version(CODEX_CLIENT_VERSION).unwrap_or_default();
+    let published = *CODEX_PUBLISHED.read();
+    let [major, minor, patch] = published.map_or(floor, |published| published.max(floor));
+    format!("{major}.{minor}.{patch}")
+}
+
+/// Takes `version` as Codex's latest release, from now on, when it's a
+/// version (`x.y.z`) newer than any taken before and than
+/// `CODEX_CLIENT_VERSION`; whether it did.
+pub fn set_codex_client_version(version: &str) -> bool {
+    let Some(version) = codex_version(version.trim()) else { return false };
+    let mut published = CODEX_PUBLISHED.write();
+    let newest = published.unwrap_or_default().max(codex_version(CODEX_CLIENT_VERSION).unwrap_or_default());
+    if version <= newest {
+        return false;
+    }
+    *published = Some(version);
+    true
+}
 
 /// The providers whose list Claktory reads from them.
-pub const PROVIDERS: [&str; 5] = ["anthropic", "openai", "openai-codex", "openrouter", "grok"];
+pub const PROVIDERS: [&str; 6] = ["anthropic", "openai", "openai-codex", "openrouter", "grok", "gemini"];
 
 /// The provider's name in a sentence.
 pub fn name(provider: &str) -> &str {
@@ -37,6 +72,7 @@ pub fn name(provider: &str) -> &str {
         "openai-codex" => "OpenAI Codex",
         "openrouter" => "OpenRouter",
         "grok" => "Grok",
+        "gemini" => "Gemini",
         other => other,
     }
 }
@@ -62,11 +98,15 @@ pub async fn fetch(provider: &str, base_url: &str, auth: &RequestAuth) -> Result
     if provider == "grok" && !crate::providers::grok::allowed(base) {
         return Err(crate::providers::grok::not_allowed(base));
     }
+    if provider == "gemini" && !crate::providers::gemini::allowed(base) {
+        return Err(crate::providers::gemini::not_allowed(base));
+    }
     let url = match provider {
         "openrouter" => return catalog::fetch_openrouter().await.map_err(crate::Error::Other),
         "anthropic" => format!("{base}/v1/models?limit=1000"),
         "openai" | "grok" => format!("{base}/models"),
-        "openai-codex" => format!("{base}/codex/models?client_version={CODEX_CLIENT_VERSION}"),
+        "gemini" => format!("{base}/models?pageSize=1000"),
+        "openai-codex" => format!("{base}/codex/models?client_version={}", codex_client_version()),
         other => return Err(crate::Error::Other(format!("{other}'s models can't be read"))),
     };
     let (status, body) = get(provider, &url, auth).await.map_err(crate::Error::Other)?;
@@ -80,10 +120,10 @@ pub async fn fetch(provider: &str, base_url: &str, auth: &RequestAuth) -> Result
     Ok(body)
 }
 
-/// The provider's models from a listing `fetch` brought: the bundled ones,
-/// with what the listing says of them, then those it lists that the
-/// bundled list doesn't have. Fails, and nothing of it is used, unless it's
-/// the provider's list.
+/// The provider's models from a listing `fetch` brought: the bundled ones
+/// (Codex's only those it lists), with what the listing says of them, then
+/// those it lists that the bundled list doesn't have. Fails, and nothing of
+/// it is used, unless it's the provider's list.
 pub fn parse(provider: &str, body: &[u8]) -> Result<Vec<Model>, String> {
     if provider == "openrouter" {
         return catalog::parse_openrouter(body);
@@ -93,22 +133,17 @@ pub fn parse(provider: &str, body: &[u8]) -> Result<Vec<Model>, String> {
     }
     let listing: Value = serde_json::from_slice(body).map_err(|error| format!("the list isn't JSON: {error}"))?;
     let bundled = catalog::models(provider);
-    let entries: &[Value] = match provider {
-        "openai-codex" => listing.get("models"),
-        _ => listing.get("data"),
-    }
-    .and_then(Value::as_array)
-    .ok_or("the list has no models")?;
+    let entries = entries(provider, &listing).ok_or("the list has no models")?;
     let mut models = bundled.clone();
     let mut added = std::collections::BTreeMap::new();
-    let mut known = 0;
+    let mut known = hashbrown::HashSet::new();
     for entry in entries {
         let Some(id) = entry_id(provider, entry) else { continue };
         if !valid_id(provider, id) || !listed(provider, entry) {
             continue;
         }
         if let Some(model) = models.iter_mut().find(|model| model.id == id) {
-            known += 1;
+            known.insert(id.to_owned());
             apply(provider, model, entry);
         } else if let Some(model) = new_model(provider, id, entry, &bundled) {
             added.insert(id.to_owned(), model);
@@ -116,14 +151,18 @@ pub fn parse(provider: &str, body: &[u8]) -> Result<Vec<Model>, String> {
     }
     let theirs = match provider {
         // Every one of OpenAI's lists names some model Claktory knows.
-        "openai" => known > 0,
+        "openai" => !known.is_empty(),
         "anthropic" => {
-            known + added.len() > 0 && entries.iter().any(|entry| entry_id(provider, entry).is_some_and(|id| id.starts_with("claude-")))
+            known.len() + added.len() > 0
+                && entries.iter().any(|entry| entry_id(provider, entry).is_some_and(|id| id.starts_with("claude-")))
         }
-        _ => known + added.len() > 0,
+        _ => known.len() + added.len() > 0,
     };
     if !theirs {
         return Err(format!("it doesn't look like {}'s list", name(provider)));
+    }
+    if provider == "openai-codex" {
+        models.retain(|model| known.contains(&model.id));
     }
     models.extend(added.into_values());
     Ok(models)
@@ -181,11 +220,14 @@ pub async fn check(provider: &str, base_url: &str, auth: &RequestAuth, id: &str)
             let body = catalog::fetch_openrouter().await?;
             catalog::openrouter_model(&body, id)
         }
-        "grok" => {
+        "grok" | "gemini" => {
             let body = fetch(provider, base_url, auth).await.map_err(|error| error.to_string())?;
             let listing: Value = serde_json::from_slice(&body).map_err(|_| format!("{who}'s answer couldn't be read."))?;
-            let entries = listing.get("data").and_then(Value::as_array).ok_or_else(|| format!("{who}'s answer couldn't be read."))?;
+            let entries = entries(provider, &listing).ok_or_else(|| format!("{who}'s answer couldn't be read."))?;
             let entry = entries.iter().find(|entry| entry_id(provider, entry) == Some(id)).ok_or_else(none)?;
+            if provider == "gemini" && !listed(provider, entry) {
+                return Err(format!("Gemini's “{id}” isn't a model agents can run on: it doesn't write text with tools."));
+            }
             let bundled = catalog::models(provider);
             if let Some(mut model) = bundled.iter().find(|model| model.id == id).cloned() {
                 apply(provider, &mut model, entry);
@@ -223,6 +265,7 @@ async fn get(provider: &str, url: &str, auth: &RequestAuth) -> Result<(u16, Vec<
             let account = crate::providers::openai_codex::oauth::account_id(&key).ok_or("the sign-in has no ChatGPT account")?;
             request.bearer_auth(&key).header("chatgpt-account-id", account).header("originator", "pi")
         }
+        "gemini" if !key.is_empty() => request.header(crate::providers::gemini::KEY_HEADER, &key),
         _ if !key.is_empty() => request.bearer_auth(&key),
         _ => request,
     };
@@ -251,18 +294,37 @@ fn answered(provider: &str, status: u16, body: &[u8], auth: &RequestAuth) -> Str
     format!("{} answered {status}{said}.", name(provider))
 }
 
+/// A listing's models: Codex's and Gemini's `models`, the others' `data`.
+fn entries<'a>(provider: &str, listing: &'a Value) -> Option<&'a [Value]> {
+    match provider {
+        "openai-codex" | "gemini" => listing.get("models"),
+        _ => listing.get("data"),
+    }
+    .and_then(Value::as_array)
+    .map(Vec::as_slice)
+}
+
 fn entry_id<'a>(provider: &str, entry: &'a Value) -> Option<&'a str> {
     match provider {
         "openai-codex" => entry.get("slug").or_else(|| entry.get("id")),
+        // Gemini names a model "models/gemini-4-neon".
+        "gemini" => return entry.get("name").and_then(Value::as_str).and_then(|name| name.strip_prefix("models/")),
         _ => entry.get("id"),
     }
     .and_then(Value::as_str)
 }
 
 /// Whether a listed model belongs in the list: Anthropic's not retired,
-/// OpenAI's one that runs agents, Codex's not hidden.
+/// OpenAI's and Gemini's one that runs agents, Codex's not hidden.
 fn listed(provider: &str, entry: &Value) -> bool {
     match provider {
+        "gemini" => {
+            let generates = entry
+                .get("supportedGenerationMethods")
+                .and_then(Value::as_array)
+                .is_some_and(|methods| methods.iter().any(|method| method.as_str() == Some("generateContent")));
+            generates && entry_id(provider, entry).is_some_and(gemini_runs_agents)
+        }
         "anthropic" => entry.get("lifecycle").and_then(Value::as_str) != Some("retired"),
         "openai" => entry_id(provider, entry).is_some_and(|id| openai_runs_agents(id, true)),
         "openai-codex" => entry.get("visibility").and_then(Value::as_str) != Some("hide"),
@@ -308,12 +370,45 @@ fn openai_runs_agents(id: &str, new: bool) -> bool {
     words.iter().all(|word| !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_lowercase()) && !NOT.contains(word))
 }
 
+/// Whether a Gemini id names a model that writes text and takes tools, by
+/// its form: `gemini-<version>` then plain words ("flash", "lite",
+/// "preview"), none of which marks speech, images, live audio, embeddings
+/// and the like. A dated preview isn't one (its words aren't plain).
+fn gemini_runs_agents(id: &str) -> bool {
+    const NOT: [&str; 14] = [
+        "tts",
+        "image",
+        "live",
+        "audio",
+        "native",
+        "embedding",
+        "transcribe",
+        "translate",
+        "robotics",
+        "omni",
+        "banana",
+        "computer",
+        "exp",
+        "thinking",
+    ];
+    let mut parts = id.split('-');
+    if parts.next() != Some("gemini") {
+        return false;
+    }
+    let Some(version) = parts.next() else { return false };
+    if version.is_empty() || !version.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.') {
+        return false;
+    }
+    parts.all(|word| !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_lowercase()) && !NOT.contains(&word))
+}
+
 /// What the listing says of a model Claktory has, over its values.
 fn apply(provider: &str, model: &mut Model, entry: &Value) {
     match provider {
         "anthropic" => apply_anthropic(model, entry),
         "openai-codex" => apply_codex(model, entry),
         "grok" => apply_grok(model, entry),
+        "gemini" => apply_gemini(model, entry),
         _ => {}
     }
 }
@@ -354,6 +449,17 @@ fn apply_grok(model: &mut Model, entry: &Value) {
                 map.remove("xhigh");
             }
         }
+    }
+}
+
+/// Gemini's model entry: its context size and longest answer, the answer
+/// no more than one stream gives.
+fn apply_gemini(model: &mut Model, entry: &Value) {
+    if let Some(context) = positive(entry, "inputTokenLimit") {
+        model.context_window = context;
+    }
+    if let Some(most) = positive(entry, "outputTokenLimit") {
+        model.max_tokens = most.min(crate::providers::gemini::STREAM_OUTPUT_MOST);
     }
 }
 
@@ -454,6 +560,9 @@ fn efforts(map: Option<Map<String, Value>>, levels: &[&str], off: Option<bool>) 
 fn new_model(provider: &str, id: &str, entry: &Value, bundled: &[Model]) -> Option<Model> {
     let template = match provider {
         "anthropic" => anthropic_template(entry, bundled),
+        // Each Gemini model is a line of its own ("carbon", "neon"): a new
+        // one is priced as the dearest, never low.
+        "gemini" => template(id, bundled).or_else(|| bundled.iter().max_by(|a, b| a.cost.output.total_cmp(&b.cost.output))),
         _ => template(id, bundled),
     }?;
     let mut model = template.clone();
@@ -461,6 +570,7 @@ fn new_model(provider: &str, id: &str, entry: &Value, bundled: &[Model]) -> Opti
     model.name = entry
         .get("display_name")
         .or_else(|| entry.get("name").filter(|_| provider == "grok"))
+        .or_else(|| entry.get("displayName").filter(|_| provider == "gemini"))
         .and_then(Value::as_str)
         .map(|name| name.chars().filter(|c| !c.is_control()).take(NAME_LIMIT).collect::<String>().trim().to_owned())
         .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case(id))
@@ -535,6 +645,36 @@ fn version(id: &str) -> Vec<u64> {
 /// A dated snapshot, such as "claude-opus-4-5-20251101".
 fn dated(id: &str) -> bool {
     id.rsplit('-').next().is_some_and(|last| last.len() == 8 && last.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// Where an agent on a Codex model Codex no longer lists goes: the newest
+/// model Codex lists of the same tier, by Codex's own names for them. Its
+/// small models ("Fast and affordable model for easier tasks") are Luna,
+/// as a mini, a nano or Spark was; Terra ("Efficient", "balanced") and
+/// Astra ("Our most capable") are their own; every other model, a plain
+/// GPT-5.5 say, is Sol ("Fast, go-to model for coding and everyday work").
+/// None when Codex lists none of that tier.
+pub fn codex_replacement<'a>(dropped: &str, listed: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let words = line_and_version(dropped).0;
+    let has = |word: &str| words.iter().any(|known| known == word);
+    let tier = if has("mini") || has("nano") || has("spark") || has("luna") {
+        "luna"
+    } else if has("terra") {
+        "terra"
+    } else if has("astra") {
+        "astra"
+    } else {
+        "sol"
+    };
+    listed
+        .into_iter()
+        .filter(|id| !snapshot(id).1)
+        .filter_map(|id| {
+            let (line, version) = line_and_version(id);
+            (line == ["gpt", tier]).then_some((version, id))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, id)| id)
 }
 
 /// The newer version of the model `current` among `ids`, the same
@@ -620,6 +760,30 @@ fn pretty(id: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_model_codex_no_longer_lists_goes_to_the_newest_of_its_tier() {
+        let listed = ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-luna"];
+        assert_eq!(codex_replacement("gpt-5.5", listed), Some("gpt-6.2-sol"));
+        assert_eq!(codex_replacement("gpt-5.4", listed), Some("gpt-6.2-sol"));
+        assert_eq!(codex_replacement("gpt-5.4-mini", listed), Some("gpt-6-luna"));
+        assert_eq!(codex_replacement("gpt-5.3-codex-spark", listed), Some("gpt-6-luna"));
+        assert_eq!(codex_replacement("gpt-5.6-terra", listed), Some("gpt-6.1-terra"));
+        assert_eq!(codex_replacement("gpt-5.4-mini", ["gpt-6.2-sol"]), None, "never a bigger tier for a small one");
+    }
+
+    #[test]
+    fn codex_is_asked_for_as_the_newest_version_published_never_below_the_floor() {
+        assert_eq!(codex_client_version(), CODEX_CLIENT_VERSION);
+        for refused in ["0.99.9", "0.172.0", "0.2", "0.180.1.1", "v0.180.1", "0.180.x", "", "0.1800000000.0"] {
+            assert!(!set_codex_client_version(refused), "{refused}");
+        }
+        assert_eq!(codex_client_version(), CODEX_CLIENT_VERSION);
+        assert!(set_codex_client_version("0.180.1\n"));
+        assert_eq!(codex_client_version(), "0.180.1");
+        assert!(!set_codex_client_version("0.175.0"), "never back");
+        assert_eq!(codex_client_version(), "0.180.1");
+    }
 
     fn levels(model: &Model) -> Vec<&'static str> {
         crate::providers::supported_thinking_levels(model).into_iter().map(|level| level.as_str()).collect()

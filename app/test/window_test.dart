@@ -1,7 +1,9 @@
 import 'package:factory_app/controls.dart';
 import 'package:factory_app/identity.dart';
+import 'package:factory_app/sidebar.dart' show Sidebar;
 import 'package:factory_app/scope.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'focus_test.dart' show focusedOn;
@@ -52,21 +54,29 @@ void main() {
     }
   });
 
-  testWidgets('the update banner takes the top, the header follows', (
-    tester,
-  ) async {
+  testWidgets('an update waits in the sidebar\'s foot, beside the version, '
+      'and the header keeps the top', (tester) async {
     final harness = Harness(
       focusedOn('p1', version: '2026.11.18-1600', latest: '2026.11.18-1700'),
     );
     await harness.show(tester);
     await settle(tester);
-    final banner = tester.getTopLeft(
-      find.text('Claktory 2026.11.18-1700 is ready.'),
+    expect(find.text('Claktory 2026.11.18-1700 is ready.'), findsNothing);
+    final box = tester.getRect(find.byKey(const ValueKey('update-foot-box')));
+    final sidebar = tester.getRect(find.byType(Sidebar));
+    expect(box.left, greaterThanOrEqualTo(sidebar.left));
+    expect(box.right, lessThanOrEqualTo(sidebar.right));
+    expect(box.top, greaterThan(sidebar.center.dy));
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('update-foot-box')),
+        matching: find.textContaining('Claktory 2026.11.18-1700 is ready'),
+      ),
+      findsOneWidget,
     );
-    expect(banner.dy, lessThan(titleBarHeight));
     expect(
       tester.getTopLeft(find.text('Builder').last).dy,
-      greaterThan(titleBarHeight),
+      lessThan(titleBarHeight),
     );
   });
 
@@ -100,7 +110,7 @@ void main() {
     await settle(tester);
     expect(calls, ['zoom']);
 
-    // The update banner's Update, in the content's band.
+    // The update's Update, in the sidebar's foot.
     await harness.apply(
       tester,
       focusedOn('p1', version: '2026.11.18-1600', latest: '2026.11.18-1700'),

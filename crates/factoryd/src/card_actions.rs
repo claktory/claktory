@@ -102,6 +102,9 @@ pub(crate) enum Action {
     /// Kept so such a request still reads; it can only be dismissed now
     /// (`crate::errands::code::sign_out_gone`).
     BrowserSignOut { provider: String, secret: String, errand: String },
+    /// Turns on an agent's browser (`crate::errands::turn_on`): only the
+    /// person's Approve, from their own device.
+    Browser(crate::errands::turn_on::Whose),
 }
 
 /// Approving a pipe's card without its choices.
@@ -970,7 +973,13 @@ pub(crate) fn check(factory: &Factory, action: &str) -> Result<(), String> {
         }
         Action::ApprovePipe(_) => Err(APPROVE_ON_THE_CARD.to_owned()),
         Action::TrustPipe(_) => Err(ACCEPT_ON_THE_CARD.to_owned()),
-        Action::Execute(command) => crate::command_cards::check(&command),
+        Action::Execute(command) => {
+            crate::command_cards::check(&command)?;
+            match &command.browser {
+                Some(whose) => crate::errands::turn_on::check_setup(factory, whose, &command.command),
+                None => Ok(()),
+            }
+        }
         // A recovery-codes card closes whatever became of its errand: its
         // codes wait through restarts and the errand's end, and only the
         // person's choice lets them go (Abbacchio 45722).
@@ -988,6 +997,7 @@ pub(crate) fn check(factory: &Factory, action: &str) -> Result<(), String> {
             }
         },
         Action::BrowserSignOut { .. } => Err(crate::errands::code::sign_out_gone()),
+        Action::Browser(whose) => crate::errands::turn_on::check(factory, &whose),
     }
 }
 
@@ -1090,6 +1100,7 @@ pub(crate) async fn apply(factory: &Arc<Factory>, action: &str) -> Result<String
         Action::Execute(_) => Err("A command runs only from its request's Execute.".to_owned()),
         Action::Handoff { .. } => Err("A handoff is answered in its request.".to_owned()),
         Action::BrowserSignOut { .. } => Err(crate::errands::code::sign_out_gone()),
+        Action::Browser(whose) => crate::errands::turn_on::turn_on(factory, &whose).await,
     }
 }
 

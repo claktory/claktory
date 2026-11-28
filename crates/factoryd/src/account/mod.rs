@@ -24,6 +24,7 @@
 pub(crate) mod analytics;
 pub(crate) mod anchor;
 pub(crate) mod apps;
+pub(crate) mod joins;
 pub(crate) mod moves;
 pub(crate) mod recovery;
 pub(crate) mod relay_token;
@@ -259,6 +260,9 @@ struct Inner {
     pending: Option<Pending>,
     /// What went wrong with the last call, for the person; empty when fine.
     problem: String,
+    /// Why the last request to join the account stopped without signing
+    /// in, shown while none waits.
+    approval_ended: v1::ClaktoryApprovalEnded,
     /// The service's clock minus this one's, in seconds, from `clock_skew`.
     clock_offset: i64,
     next_unlock: Instant,
@@ -548,6 +552,7 @@ impl State {
             saved,
             pending: None,
             problem,
+            approval_ended: v1::ClaktoryApprovalEnded::Unspecified,
             clock_offset: 0,
             next_unlock: now,
             unlock_tries: 0,
@@ -1004,6 +1009,8 @@ impl State {
                 .filter(|pending| pending.approval.is_some())
                 .map_or(0, |pending| pending.expires_ms),
             authorizations_waiting: if saved.signed_in() && !saved.revoked { inner.waiting.clone() } else { Vec::new() },
+            approval_ended: if inner.pending.is_none() && !saved.signed_in() { inner.approval_ended } else { v1::ClaktoryApprovalEnded::Unspecified }
+                .into(),
         })
     }
 
@@ -1240,6 +1247,7 @@ async fn send_code(
         let mut inner = account.lock();
         inner.saved.last_sign_in_json = serde_json::to_string_pretty(&start).unwrap_or_default();
         inner.saved.last_sign_in_ms = now_ms();
+        inner.approval_ended = v1::ClaktoryApprovalEnded::Unspecified;
         inner.pending = Some(Pending {
             service: service.to_owned(),
             service_key: service_key.to_owned(),
@@ -1338,9 +1346,15 @@ pub(crate) async fn authorize(factory: &Arc<Factory>, email: &str) -> Result<(),
     let started = match asked {
         Ok(started) => started,
         Err(Failure::Refused(_, body)) if body.error == "no_device_to_approve" => {
-            return Err(refused(ErrorCode::InvalidRequest, NO_DEVICE_TO_APPROVE));
+            return Err(refused(ErrorCode::NoApprover, NO_DEVICE_TO_APPROVE));
         }
-        Err(Failure::Refused(_, body)) if body.error == "two_at_once" => return Err(refused(ErrorCode::InvalidRequest, TWO_AT_ONCE)),
+        Err(Failure::Refused(_, body)) if body.error == "two_at_once" => {
+            return Err(refused(ErrorCode::TwoAtOnce, TWO_AT_ONCE_ASKED));
+        }
+        Err(Failure::Refused(_, body)) if body.error == "rate_limited" => {
+            let when = try_again(body.retry_after.unwrap_or(60), &jiff::ZonedDateTime::now());
+            return Err(refused(ErrorCode::RateLimited, format!("Too many requests to join your account. Run this command again {when}.")));
+        }
         Err(failure) => return Err(sign_in_error(&service, failure)),
     };
     let signed = SignInStart {
@@ -1356,6 +1370,7 @@ pub(crate) async fn authorize(factory: &Arc<Factory>, email: &str) -> Result<(),
         inner.saved.last_sign_in_json = serde_json::to_string_pretty(&start).unwrap_or_default();
         inner.saved.last_sign_in_ms = now_ms();
         inner.problem.clear();
+        inner.approval_ended = v1::ClaktoryApprovalEnded::Unspecified;
         inner.pending = Some(Pending {
             service: service.clone(),
             service_key,
@@ -1374,7 +1389,11 @@ pub(crate) async fn authorize(factory: &Arc<Factory>, email: &str) -> Result<(),
     Ok(())
 }
 
-const NO_DEVICE_TO_APPROVE: &str = "None of your devices can approve this Claktory yet. On your phone or Mac, sign in to your Claktory account with your email, connect it to one of your Claktories, then ask again.";
+/// AccountAuthorize's refusals, which only `factoryd account authorize`
+/// asks for: said to whoever runs it, for the person.
+const NO_DEVICE_TO_APPROVE: &str = "None of your devices can approve this Claktory yet. Connect your first one: in a terminal of your own on this computer, run factoryd pair --show-code, and scan the code it shows with Claktory on your phone or iPad. Then, in Claktory there, open Settings → Account and sign in with your email.";
+const TWO_AT_ONCE_ASKED: &str =
+    "Two computers asked to join your account at the same time, so neither was added. Run this command again, on one computer at a time.";
 const TWO_AT_ONCE: &str = "Two computers asked to join your account at the same time, so neither was added. Ask again.";
 
 /// Asks the service whether the person approved this Claktory, if a request
@@ -1391,19 +1410,21 @@ async fn poll_approval(factory: &Arc<Factory>) {
     else {
         return;
     };
-    let stop = |problem: &str| {
+    let stop = |problem: &str, ended: v1::ClaktoryApprovalEnded| {
         let mut inner = account.lock();
         inner.pending = None;
         inner.problem = problem.to_owned();
+        inner.approval_ended = ended;
     };
+    use v1::ClaktoryApprovalEnded as Ended;
     if now_ms() >= pending.expires_ms {
-        stop(NOT_APPROVED_IN_TIME);
+        stop(NOT_APPROVED_IN_TIME, Ended::Expired);
         changed(factory);
         return;
     }
     let (Some(verifying), Ok((_, key))) = (api::verifying_key(&pending.service_key), account.identity()) else {
         tracing::warn!("couldn't read this Claktory's keys to finish signing in");
-        stop("Claktory couldn't finish signing in. Ask again.");
+        stop("Claktory couldn't finish signing in. Ask again.", Ended::Failed);
         changed(factory);
         return;
     };
@@ -1422,28 +1443,30 @@ async fn poll_approval(factory: &Arc<Factory>) {
             Ok(_) => tracing::info!(service = pending.service, "signed in to the account service, approved on a device"),
             Err(error) => {
                 tracing::warn!(%error, "an approved sign-in couldn't be finished");
-                stop(&error.to_string());
+                stop(&error.to_string(), Ended::Failed);
             }
         },
         Err(Failure::Refused(_, body)) if body.error == "authorization_pending" => again(account),
         Err(Failure::Refused(_, body)) if body.error == "rate_limited" => again(account),
         Err(Failure::Refused(_, body)) => {
             tracing::info!(error = body.error, "the request to join the account ended");
-            let problem = match body.error.as_str() {
-                "access_denied" => "This Claktory was declined on one of your devices. If that was a mistake, ask again.".to_owned(),
-                "two_at_once" => TWO_AT_ONCE.to_owned(),
-                "expired_token" => NOT_APPROVED_IN_TIME.to_owned(),
+            let (problem, ended) = match body.error.as_str() {
+                "access_denied" => {
+                    ("This Claktory was declined on one of your devices. If that was a mistake, ask again.".to_owned(), Ended::Declined)
+                }
+                "two_at_once" => (TWO_AT_ONCE.to_owned(), Ended::TwoAtOnce),
+                "expired_token" => (NOT_APPROVED_IN_TIME.to_owned(), Ended::Expired),
                 "claktory_taken" => {
                     account.new_identity();
-                    "This Claktory was signed in to another account before. Ask again to use this one.".to_owned()
+                    ("This Claktory was signed in to another account before. Ask again to use this one.".to_owned(), Ended::OtherAccount)
                 }
                 "backend_key_retired" => {
                     account.new_key();
-                    "That request no longer works. Ask again.".to_owned()
+                    ("That request no longer works. Ask again.".to_owned(), Ended::KeyRetired)
                 }
-                _ => sign_in_error(&pending.service, Failure::Refused(409, body)).to_string(),
+                _ => (sign_in_error(&pending.service, Failure::Refused(409, body)).to_string(), Ended::Failed),
             };
-            stop(&problem);
+            stop(&problem, ended);
         }
         // Not reached, or not the service: asked again until it runs out.
         Err(failure) => {
@@ -1484,8 +1507,30 @@ async fn ring_bell(factory: &Arc<Factory>) {
     match answer
         .and_then(|bytes| serde_json::from_slice::<ClaktoryAuthorizations>(&bytes).map_err(|error| Failure::Unreachable(error.to_string())))
     {
-        Ok(heard) => heard_waiting(factory, heard.waiting),
+        Ok(heard) => {
+            let before = factory.account.lock().waiting.clone();
+            heard_waiting(factory, heard.waiting.clone());
+            keep_ended(factory, &before, &heard);
+        }
         Err(failure) => tracing::debug!(%failure, "couldn't ask which computers wait for approval"),
+    }
+}
+
+/// Keeps the requests to join that stopped, for History: as the service
+/// says they ended, or, from one too old to say, those that left the
+/// waiting list as having stopped waiting.
+fn keep_ended(factory: &Factory, before: &[String], heard: &ClaktoryAuthorizations) {
+    let since = factory.account.lock().saved.signed_in_ms;
+    let db = factory.store.db();
+    let kept = match &heard.ended {
+        Some(ended) => joins::keep(&db, ended, since),
+        None => {
+            let gone: Vec<String> = before.iter().filter(|id| !heard.waiting.contains(id)).cloned().collect();
+            joins::stopped(&db, &gone, now_ms())
+        }
+    };
+    if let Err(error) = kept {
+        tracing::warn!(%error, "couldn't keep how a request to join ended");
     }
 }
 

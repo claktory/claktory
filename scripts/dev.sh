@@ -7,6 +7,9 @@
 #   scripts/dev.sh           backend, then app
 #   scripts/dev.sh backend   rebuild and restart only the backend
 #   scripts/dev.sh app       rebuild and relaunch only the app
+#
+# Settings the dev backend needs on this computer go in ~/.factory-dev/dev.env,
+# one VAR=value per line; every restart starts it with them.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -19,19 +22,64 @@ PORT=7421
 APP_ID="dev.factory.app.dev"
 APP="$ROOT/app/build/Factory Dev.app"
 
+# Whether process $1 is one dev.sh started: its output goes to the dev log.
+# Asked of lsof rather than ps, which an agent's sandbox may answer with
+# nothing.
+dev_process() {
+  [[ "$1" =~ ^[0-9]+$ ]] && kill -0 "$1" 2>/dev/null &&
+    lsof -a -p "$1" -d 1 -Fn 2>/dev/null | grep -qxF "n$(cd "$DEV_HOME" && pwd -P)/factoryd.log"
+}
+
+# Stops the dev supervisor, and so its backend: the one in the pidfile, and
+# the one whose backend holds the port (a pidfile lost or overwritten). The
+# port must then be free: a second supervisor beside the first would find it
+# held.
+stop_dev_backend() {
+  local pidfile="$1" pids=() pid holder
+  pid="$(cat "$pidfile" 2>/dev/null || true)"
+  dev_process "$pid" && pids+=("$pid")
+  # The backend's process group is its supervisor's.
+  for holder in $(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null || true); do
+    pid="$(lsof -a -p "$holder" -d 1 -Fg 2>/dev/null | sed -n 's/^g//p' | head -n 1)"
+    dev_process "$holder" && dev_process "$pid" && pids+=("$pid")
+  done
+  for pid in ${pids[@]+"${pids[@]}"}; do
+    kill "$pid" 2>/dev/null || true
+  done
+  for _ in $(seq 300); do
+    [[ ${#pids[@]} == 0 ]] && break
+    local running=0
+    for pid in ${pids[@]+"${pids[@]}"}; do
+      kill -0 "$pid" 2>/dev/null && running=1
+    done
+    [[ $running == 0 ]] && ! nc -z 127.0.0.1 "$PORT" 2>/dev/null && break
+    sleep 0.1
+  done
+  rm -f "$pidfile"
+  if nc -z 127.0.0.1 "$PORT" 2>/dev/null; then
+    echo "port $PORT is still in use, so the dev backend wasn't restarted:" >&2
+    lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >&2 || true
+    exit 1
+  fi
+}
+
 backend() {
-  cargo build --manifest-path "$ROOT/Cargo.toml" -p factoryd -p claktory-apps -p claktory-speech
+  # With the test person (factoryd's qa-person feature): agents act as the
+  # person here through scripts/qa.sh person dev, never on the real Claktory.
+  cargo build --manifest-path "$ROOT/Cargo.toml" -p factoryd -p claktory-apps -p claktory-speech --features factoryd/qa-person
   mkdir -p "$DEV_HOME/bin"
   local pidfile="$DEV_HOME/factoryd.pid"
-  if [[ -f "$pidfile" ]]; then
-    local pid
-    pid="$(cat "$pidfile")"
-    # Only stop the pid if it's still a dev backend.
-    if ps -p "$pid" -o command= 2>/dev/null | grep -q -- 'factoryd --dev'; then
-      kill "$pid"
-      while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
-    fi
-    rm -f "$pidfile"
+  stop_dev_backend "$pidfile"
+  # The build being replaced is the one the supervisor goes back to if this
+  # one keeps stopping, with the helpers it ran with, rather than whatever
+  # was there before it.
+  if [[ -f "$DEV_HOME/bin/factoryd" ]] && ! cmp -s "$ROOT/target/debug/factoryd" "$DEV_HOME/bin/factoryd"; then
+    local program
+    for program in factoryd claktory-apps claktory-speech claktory-video-preview; do
+      if [[ -f "$DEV_HOME/bin/$program" ]]; then
+        mv -f "$DEV_HOME/bin/$program" "$DEV_HOME/bin/$program.previous"
+      fi
+    done
   fi
   # The supervisor runs ~/.factory-dev/bin/factoryd, which updates replace.
   cp "$ROOT/target/debug/factoryd" "$DEV_HOME/bin/factoryd.new"
@@ -75,11 +123,25 @@ backend() {
     mv -f "$DEV_HOME/bin/claktory-video-preview.new" "$DEV_HOME/bin/claktory-video-preview"
   fi
   rm -f "$DEV_HOME/bin/trial.json"
-  # Own session: the backend outlives this script and whatever ran it.
-  perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' -- "$ROOT/target/debug/factoryd" --dev supervise \
-    </dev/null >>"$DEV_HOME/factoryd.log" 2>&1 &
+  # The supervisor runs from its own copy: a checkout's target/ can be
+  # cleared, or rebuilt from another commit, while it runs.
+  cp "$ROOT/target/debug/factoryd" "$DEV_HOME/bin/factoryd-supervisor-run.new"
+  mv -f "$DEV_HOME/bin/factoryd-supervisor-run.new" "$DEV_HOME/bin/factoryd-supervisor-run"
+  # Own session: the backend outlives this script and whatever ran it. With
+  # dev.env's settings (VAR=value lines, the agent browser's say), so a
+  # restart keeps them whoever runs it.
+  (
+    if [[ -f "$DEV_HOME/dev.env" ]]; then
+      set -a
+      source "$DEV_HOME/dev.env"
+      set +a
+    fi
+    exec perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' -- "$DEV_HOME/bin/factoryd-supervisor-run" --dev supervise \
+      </dev/null >>"$DEV_HOME/factoryd.log" 2>&1
+  ) &
   echo $! >"$pidfile"
-  for _ in $(seq 100); do
+  # A large home, or a busy computer, can take a while to open.
+  for _ in $(seq 600); do
     if nc -z 127.0.0.1 "$PORT" 2>/dev/null; then
       echo "dev backend running on port $PORT (log: $DEV_HOME/factoryd.log)"
       return

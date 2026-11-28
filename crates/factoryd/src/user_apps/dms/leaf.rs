@@ -30,7 +30,7 @@ use claktory_dm_crypto::envelope::Envelope;
 use claktory_dm_crypto::group::{Group, LeafKey, Me};
 use claktory_dm_crypto::provider::Provider;
 use claktory_dm_crypto::device_list::SignedDeviceList;
-use claktory_dm_crypto::validation::{GroupKind, Pins, Trust as _};
+use claktory_dm_crypto::validation::{GroupKind, HeldPin, Pins, Trust as _};
 use factory_protocol::v1;
 use rusqlite::{OptionalExtension, Transaction, params};
 
@@ -38,6 +38,16 @@ pub(crate) use super::process::catch_up_channel;
 use super::store::{self, OpenError, Store};
 use crate::factory::Factory;
 use crate::transcript::now_ms;
+
+/// What a pins share from one of the person's devices did here
+/// (`Step::import_pins`).
+#[derive(Debug, Default)]
+pub(crate) struct Imported {
+    /// The friends' keys this leaf still pins differently, to tell them.
+    pub(crate) tell: Vec<HeldPin>,
+    /// A friend's key here moved to the device's.
+    pub(crate) moved: bool,
+}
 
 /// The leaf's store, opened on first use while the vault is open.
 #[derive(Default)]
@@ -364,10 +374,20 @@ impl Step<'_> {
         self.keep_pins(&pins)
     }
 
-    /// `account`'s signed device list as this leaf took it (its pinned
-    /// identity's, never older than one seen before), if any yet.
-    pub(crate) fn list_of(&self, account: &str) -> Result<Option<SignedDeviceList>, StepError> {
-        Ok(self.kept_pins()?.and_then(|pins| pins.current(account).and_then(|(_, list)| list.cloned())))
+    /// Whether any of `leaves` is a device its account took off their
+    /// list, by the pins this leaf keeps: the devices' own rule
+    /// (`validation::removed`), so only a leaf under the identity pinned
+    /// here is judged by that identity's list, and nothing is judged with
+    /// no pins or no list yet.
+    pub(crate) fn any_removed(&self, leaves: &[LeafCertificate]) -> Result<bool, StepError> {
+        let Some(pins) = self.kept_pins()? else { return Ok(false) };
+        for certificate in leaves {
+            let credential = certificate.to_credential()?;
+            if claktory_dm_crypto::validation::removed(&pins, &credential, &certificate.leaf.signature_key).is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The person's own signed device list as this leaf took it (signed by
@@ -389,10 +409,44 @@ impl Step<'_> {
 
     /// Takes pins from the person's own device (in the channel), merged
     /// as at enrollment: what disagrees is refused and nothing changes.
-    pub(crate) fn import_pins(&mut self, given: &Pins) -> Result<(), StepError> {
+    /// What this leaf still pins differently for a friend, to tell the
+    /// person's devices (`tell_pins`), and whether a friend's key moved.
+    pub(crate) fn import_pins(&mut self, given: &Pins) -> Result<Imported, StepError> {
         let mut pins = self.kept_pins()?.unwrap_or_default();
+        let before: Vec<_> = given.accounts().map(|account| pins.get(account).map(|pin| pin.identity)).collect();
         pins.import(given)?;
-        self.keep_pins(&pins)
+        self.keep_pins(&pins)?;
+        let after = given.accounts().map(|account| pins.get(account).map(|pin| pin.identity));
+        let moved = before.iter().zip(after).any(|(before, after)| before.is_some() && *before != after);
+        Ok(Imported { tell: pins.differing(given, &self.registration.0), moved })
+    }
+
+    /// `held` sealed for the channel as `claktory_pins`, as many messages as
+    /// it takes to fit them.
+    pub(crate) fn tell_pins(&mut self, held: &[HeldPin]) -> Result<Vec<Envelope>, StepError> {
+        let content = |held: &[HeldPin]| Content {
+            v: claktory_dm_crypto::content::VERSION,
+            kind: claktory_dm_crypto::content::kind::CLAKTORY_PINS.to_owned(),
+            client_message_id: String::new(),
+            text: None,
+            by_agent: None,
+            extra: [("pins".to_owned(), serde_json::json!(held))].into_iter().collect(),
+        };
+        let mut batches: Vec<&[HeldPin]> = Vec::new();
+        let mut start = 0;
+        for end in 1..=held.len() {
+            let fits = content(&held[start..end]).encode().is_ok();
+            if !fits && end - start > 1 {
+                batches.push(&held[start..end - 1]);
+                start = end - 1;
+            } else if !fits {
+                return Err(StepError::Failed("a friend's pin too big to tell".to_owned()));
+            }
+        }
+        if start < held.len() {
+            batches.push(&held[start..]);
+        }
+        batches.into_iter().map(|batch| self.channel_send(&content(batch))).collect()
     }
 
     fn open_pins(&self, sealed: &[u8]) -> Result<Pins, StepError> {

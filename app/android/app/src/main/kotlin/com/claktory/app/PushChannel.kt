@@ -14,6 +14,7 @@ import android.util.Log
 import com.google.android.gms.common.ConnectionResult
 import com.google.android.gms.common.GoogleApiAvailabilityLight
 import com.google.firebase.FirebaseApp
+import com.google.firebase.installations.FirebaseInstallations
 import com.google.firebase.messaging.FirebaseMessaging
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
@@ -40,12 +41,11 @@ import java.util.UUID
  * - "openSettings": the app's notification settings in Android's Settings.
  *
  * Firebase isn't started on its own (firebase_messaging_auto_init_enabled
- * is false in the manifest): this phone asks it for a token only while
- * notifications are allowed. From Android 13 that's once the person allows
- * them; before 13 they're allowed from install, so the token is asked for
- * at the app's first start. Once asked, Firebase keeps auto-init on, and
- * neither turning notifications off nor forgetting a Claktory deletes
- * its token.
+ * is false in the manifest): this phone asks it for a token only once it
+ * keeps a Claktory ([connectionsKept]) and notifications are allowed, so
+ * nothing reaches Google before the person pairs, on any Android. When the
+ * last Claktory goes, the token and Firebase's installation are deleted
+ * and auto-init is turned off again.
  */
 class PushChannel(messenger: BinaryMessenger, private val activity: Activity) :
     MethodChannel.MethodCallHandler, HostLifecycle, AutoCloseable {
@@ -58,8 +58,16 @@ class PushChannel(messenger: BinaryMessenger, private val activity: Activity) :
     init {
         channel.setMethodCallHandler(this)
         current = this
-        // A token can change: asked for at every start once allowed.
-        if (available(context) && PushNotifications.allowed(context)) fetchToken()
+    }
+
+    /** Notifications turned on in Settings meanwhile (before Android 13, the only way). */
+    override fun onResume() {
+        if (token.isEmpty()) wantToken()
+    }
+
+    /** Firebase's token, when this phone keeps a Claktory and may show notifications. */
+    private fun wantToken() {
+        if (paired == true && available(context) && PushNotifications.allowed(context)) fetchToken()
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -140,7 +148,7 @@ class PushChannel(messenger: BinaryMessenger, private val activity: Activity) :
         when {
             !available(context) -> result.success("denied")
             PushNotifications.allowed(context) -> {
-                fetchToken()
+                wantToken()
                 result.success("allowed")
             }
             // Before Android 13 there's no question to ask: the app's switch is in Settings.
@@ -167,22 +175,27 @@ class PushChannel(messenger: BinaryMessenger, private val activity: Activity) :
             explains = activity.shouldShowRequestPermissionRationale(NOTIFICATIONS),
             at = SystemClock.elapsedRealtime(),
         )
-        if (allowed) fetchToken()
+        if (allowed) wantToken()
         asking?.success(if (allowed) "allowed" else "denied")
         asking = null
         return true
     }
 
-    /** Firebase's token for this phone, once the person allows notifications. */
+    private var fetching = false
+
     private fun fetchToken() {
+        if (fetching) return
+        fetching = true
         try {
             val messaging = FirebaseMessaging.getInstance()
             messaging.isAutoInitEnabled = true
             messaging.token.addOnCompleteListener { task ->
+                fetching = false
                 if (task.isSuccessful) task.result?.let(::tokenChanged)
                 else Log.i(TAG, "no push token (${task.exception?.javaClass?.simpleName})")
             }
         } catch (error: IllegalStateException) {
+            fetching = false
             Log.i(TAG, "no push token (${error.javaClass.simpleName})")
         }
     }
@@ -234,6 +247,49 @@ class PushChannel(messenger: BinaryMessenger, private val activity: Activity) :
         /** The one running, for a new token from the messaging service. */
         @Volatile
         var current: PushChannel? = null
+
+        /** Whether this phone keeps a Claktory, as its connections last read or written; null before. */
+        @Volatile
+        private var paired: Boolean? = null
+
+        /**
+         * The phone's connections, as factory/device just read or wrote
+         * them, on the main thread. The first Claktory kept asks Firebase
+         * for a token (as does every start that keeps one: a token can
+         * change); none kept any more deletes it.
+         */
+        fun connectionsKept(context: Context, connections: Map<*, *>) {
+            val now = PushTokens.paired(connections)
+            val before = paired
+            paired = now
+            if (now) {
+                if (before != true) current?.wantToken()
+            } else {
+                current?.token = ""
+                forgetToken(context)
+            }
+        }
+
+        /**
+         * Firebase's token and installation deleted, auto-init off: only on
+         * a phone that ever asked for one (auto-init is on from then), so a
+         * phone never paired doesn't reach Google to delete nothing.
+         */
+        private fun forgetToken(context: Context) {
+            if (!available(context)) return
+            try {
+                val messaging = FirebaseMessaging.getInstance()
+                if (!messaging.isAutoInitEnabled) return
+                messaging.isAutoInitEnabled = false
+                messaging.deleteToken().addOnCompleteListener {
+                    FirebaseInstallations.getInstance().delete().addOnCompleteListener { task ->
+                        if (!task.isSuccessful) Log.i(TAG, "Firebase's installation wasn't deleted (${task.exception?.javaClass?.simpleName})")
+                    }
+                }
+            } catch (error: IllegalStateException) {
+                Log.i(TAG, "no push token to delete (${error.javaClass.simpleName})")
+            }
+        }
 
         /** Whether pushes can reach this phone: this build has Firebase's config, and the phone Google Play services. */
         fun available(context: Context): Boolean = try {

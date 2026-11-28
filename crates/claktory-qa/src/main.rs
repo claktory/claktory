@@ -4,6 +4,7 @@
 
 mod driver;
 mod model;
+mod person;
 mod replay;
 mod sandbox;
 
@@ -12,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use driver::Connection;
+use driver::{Connection, Target};
 use sandbox::Sandbox;
 
 const USAGE: &str = "\
@@ -22,7 +23,7 @@ Exit 0 done, 1 failed, 2 usage, 3 refused (by the sandbox, or as unsafe), 4 the 
 
 Sandboxes
   up [NAME] [--no-account] [--port PORT] [--model] [--script FILE] [--machine-name NAME] [--speech MODEL] [--claude]
-     [--claude-accounts 2] [--claim-email EMAIL] [--claim-claktory-id ID]
+     [--claude-accounts 2] [--claim-email EMAIL] [--claim-claktory-id ID] [--browser]
                                            start one: a fresh Claktory on a free port (7500 up), with its
                                            own account service whose emails land in its mail folder; with
                                            --model (or --script), its agents run on qa-model, a scripted model;
@@ -31,6 +32,8 @@ Sandboxes
                                            MODEL (a .gguf with its .receipt beside it), copied in; with --claude,
                                            Claude is signed in, fake, on qa-model, and its agents run on Claude
                                            (--claude-accounts 2: a second fake account after the first);
+                                           with --browser, Claktory's browser is on for its agents (off unless
+                                           asked; it runs where this computer's browser setup lets it);
                                            with --claim-email or --claim-claktory-id, its factoryd lies that it's
                                            that account's (its Workspace email) or that Claktory (its leaf offer)
   down NAME… | --all | --all-agents [--keep]
@@ -63,6 +66,18 @@ Driving one
                                            on time as its own AgentBrowserInput through the live view; --png saves the
                                            frame shown about a second after the last event
 
+Acting as the person (README: The person on a test Claktory): INSTANCE is a sandbox's name, or dev for
+Claktory Dev, where it's let in as its test person; each answer says which, in its \"as\"
+  person INSTANCE send --to AGENT TEXT [--wait] [--secs N]
+                                           message AGENT; with --wait, wait (60 s) until its run is done: its
+                                           entries and last reply
+  person INSTANCE cards                    what waits for the person, each card as AGENT:SEQ
+  person INSTANCE answer CARD approve|dismiss|TEXT [--comment TEXT]
+                                           answer an ask or a proposal: approve, dismiss, or with TEXT; a
+                                           procedure's step takes approve (Done) or dismiss (Can't do this)
+  person INSTANCE request REQUEST [JSON]   any request, as send does
+  workspace, send, wait, watch, ask and transcript take dev in place of a sandbox's name too
+
 qa-model (README: the script's rules)
   script NAME FILE                         check a script and make it the sandbox's (read for every request)
   limit NAME [--account 2] --for SECS [--reads-full] | --off
@@ -75,7 +90,7 @@ qa-model (README: the script's rules)
 
 PATH: account.state, agents[0].name, agents[name=Rivet].status, pipes[name=Launch].state
 Root: CLAKTORY_QA_ROOT, or claktory-qa in the temporary folder. Never ~/.factory or ~/.factory-dev,
-never ports 7420 or 7421, never claktory.com: claktory-qa refuses them.";
+never port 7420, never claktory.com: claktory-qa refuses them. Port 7421 only as dev, as its test person.";
 
 /// Why a command didn't do what it was asked, and how it exits.
 #[derive(Debug)]
@@ -109,7 +124,7 @@ impl Failure {
     }
 }
 
-type Outcome = Result<Value, Failure>;
+pub(crate) type Outcome = Result<Value, Failure>;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -143,7 +158,7 @@ fn finish(outcome: Outcome) -> ExitCode {
 }
 
 /// `--name value` options taken out of `args`, the rest left in order.
-struct Args {
+pub(crate) struct Args {
     rest: Vec<String>,
     options: Vec<(String, Option<String>)>,
 }
@@ -186,6 +201,12 @@ impl Args {
         let name = self.rest.first().ok_or_else(|| Failure::usage(format!("Which sandbox?\n\n{USAGE}")))?;
         sandbox::find(name)
     }
+
+    /// The sandbox named first, or `dev`.
+    fn target(&self) -> Result<Target, Failure> {
+        let name = self.rest.first().ok_or_else(|| Failure::usage(format!("Which sandbox, or dev?\n\n{USAGE}")))?;
+        Target::find(name)
+    }
 }
 
 async fn run(args: &[String]) -> Outcome {
@@ -195,7 +216,7 @@ async fn run(args: &[String]) -> Outcome {
             let args = Args::parse(
                 args,
                 &["--port", "--script", "--machine-name", "--speech", "--claim-email", "--claim-claktory-id", "--claude-accounts"],
-                &["--no-account", "--model", "--claude"],
+                &["--no-account", "--model", "--claude", "--browser"],
             )?;
             let claude_second = match args.value("--claude-accounts") {
                 None | Some("1") => false,
@@ -218,6 +239,7 @@ async fn run(args: &[String]) -> Outcome {
                 model,
                 machine_name: args.value("--machine-name").map(str::to_owned),
                 speech: args.value("--speech").map(std::path::PathBuf::from),
+                browser: args.flag("--browser"),
                 claude: args.flag("--claude"),
                 claude_second,
                 claim_email: args.value("--claim-email").map(str::to_owned),
@@ -273,14 +295,14 @@ async fn run(args: &[String]) -> Outcome {
         }
         "workspace" => {
             let args = Args::parse(args, &[], &[])?;
-            let sandbox = args.name()?;
-            let connection = Connection::open(&sandbox).await?;
+            let target = args.target()?;
+            let connection = Connection::open(&target).await?;
             let workspace = driver::workspace_json(&connection.workspace);
             pick(&workspace, args.rest.get(1).map(String::as_str))
         }
         "send" => {
             let args = Args::parse(args, &["--then"], &[])?;
-            let sandbox = args.name()?;
+            let target = args.target()?;
             let request = args
                 .rest
                 .get(1)
@@ -289,7 +311,7 @@ async fn run(args: &[String]) -> Outcome {
                 Some(text) => serde_json::from_str(text).map_err(|error| Failure::usage(format!("That isn't JSON: {error}")))?,
                 None => json!({}),
             };
-            let mut connection = Connection::open(&sandbox).await?;
+            let mut connection = Connection::open(&target).await?;
             let answer = connection.request(request, &body).await?;
             let mut out = json!({ "answer": answer });
             if let Some(path) = args.value("--then") {
@@ -299,10 +321,10 @@ async fn run(args: &[String]) -> Outcome {
         }
         "wait" => {
             let args = Args::parse(args, &["--secs"], &[])?;
-            let sandbox = args.name()?;
+            let target = args.target()?;
             let path = args.rest.get(1).ok_or_else(|| Failure::usage("wait NAME PATH [VALUE]"))?;
             let wanted = args.rest.get(2);
-            let mut connection = Connection::open(&sandbox).await?;
+            let mut connection = Connection::open(&target).await?;
             let deadline = Instant::now() + args.secs(30)?;
             loop {
                 let workspace = driver::workspace_json(&connection.workspace);
@@ -324,8 +346,8 @@ async fn run(args: &[String]) -> Outcome {
         }
         "watch" => {
             let args = Args::parse(args, &["--secs", "--path"], &[])?;
-            let sandbox = args.name()?;
-            let mut connection = Connection::open(&sandbox).await?;
+            let target = args.target()?;
+            let mut connection = Connection::open(&target).await?;
             let path = args.value("--path");
             let mut last = path.and_then(|path| driver::select(&driver::workspace_json(&connection.workspace), path).cloned());
             if let Some(path) = path {
@@ -351,18 +373,18 @@ async fn run(args: &[String]) -> Outcome {
         }
         "ask" => {
             let args = Args::parse(args, &["--secs"], &[])?;
-            let sandbox = args.name()?;
+            let target = args.target()?;
             let (Some(agent), Some(text)) = (args.rest.get(1), args.rest.get(2)) else { return Err(Failure::usage("ask NAME AGENT TEXT")) };
-            ask(&sandbox, agent, text, args.secs(60)?).await
+            ask(&target, agent, text, args.secs(60)?).await
         }
         "transcript" => {
             let args = Args::parse(args, &["--last", "--from"], &[])?;
-            let sandbox = args.name()?;
+            let target = args.target()?;
             let agent = args.rest.get(1).ok_or_else(|| Failure::usage("transcript NAME AGENT"))?;
             let number = |name: &str| -> Result<Option<u64>, Failure> {
                 args.value(name).map(|value| value.parse().map_err(|_| Failure::usage(format!("{name} takes a number")))).transpose()
             };
-            transcript(&sandbox, agent, number("--last")?, number("--from")?).await
+            transcript(&target, agent, number("--last")?, number("--from")?).await
         }
         "code" => {
             let args = Args::parse(args, &[], &[])?;
@@ -379,7 +401,7 @@ async fn run(args: &[String]) -> Outcome {
             }
             let email = args.rest.get(1).map_or("qa@example.test", String::as_str);
             let before = sandbox::mail_count(&sandbox);
-            let mut connection = Connection::open(&sandbox).await?;
+            let mut connection = Connection::open(&Target::Sandbox(Box::new(sandbox.clone()))).await?;
             connection.request("AccountSignIn", &json!({ "email": email })).await?;
             let deadline = Instant::now() + Duration::from_secs(20);
             let code = loop {
@@ -499,6 +521,7 @@ async fn run(args: &[String]) -> Outcome {
             let png = replay::png_path(args.value("--png"))?;
             replay::run(&sandbox, &steps, toolbar, png.as_deref()).await
         }
+        "person" => person::run(args).await,
         "requests" => match args.first() {
             Some(name) => driver::fields(name),
             None => Ok(json!({ "requests": driver::requests() })),
@@ -514,11 +537,16 @@ async fn run(args: &[String]) -> Outcome {
 /// Sends `text` to `agent` as the person, waits until its run is over, and
 /// returns the entries it added (by seq, their last version) and its last
 /// reply.
-async fn ask(sandbox: &Sandbox, agent: &str, text: &str, wait: Duration) -> Outcome {
+async fn ask(target: &Target, agent: &str, text: &str, wait: Duration) -> Outcome {
+    let mut connection = Connection::open(target).await?;
+    ask_on(&mut connection, target, agent, text, wait).await
+}
+
+/// `ask` on a connection already open.
+pub(crate) async fn ask_on(connection: &mut Connection, target: &Target, agent: &str, text: &str, wait: Duration) -> Outcome {
     use factory_protocol::v1::{AgentStatus, server_message::Body};
     use prost::Message as _;
-    let mut connection = Connection::open(sandbox).await?;
-    let agent_id = agent_id(&connection, sandbox, agent)?;
+    let agent_id = agent_id(connection, target, agent)?;
     connection.request("SelectAgent", &json!({ "agent_id": agent_id })).await?;
     connection.request("SendMessage", &json!({ "agent_id": agent_id, "text": text })).await?;
     let busy = |connection: &Connection| {
@@ -530,9 +558,9 @@ async fn ask(sandbox: &Sandbox, agent: &str, text: &str, wait: Duration) -> Outc
             .is_some_and(|found| found.status() != AgentStatus::Idle || found.queued_messages > 0)
     };
     let mut entries = std::collections::BTreeMap::new();
-    let mut started = busy(&connection);
+    let mut started = busy(connection);
     let deadline = Instant::now() + wait;
-    while !started || busy(&connection) {
+    while !started || busy(connection) {
         let left = deadline.saturating_duration_since(Instant::now());
         let message = if left.is_zero() { None } else { connection.receive(left).await? };
         let Some(message) = message else {
@@ -556,7 +584,7 @@ async fn ask(sandbox: &Sandbox, agent: &str, text: &str, wait: Duration) -> Outc
                 _ => {}
             }
         }
-        started |= busy(&connection);
+        started |= busy(connection);
     }
     let reply = entries.values().rev().find_map(|entry| match &entry.kind {
         Some(factory_protocol::v1::entry::Kind::Assistant(assistant)) if !assistant.text.is_empty() => Some(assistant.text.clone()),
@@ -567,25 +595,25 @@ async fn ask(sandbox: &Sandbox, agent: &str, text: &str, wait: Duration) -> Outc
 }
 
 /// The id of the agent `agent` names, by id or name.
-fn agent_id(connection: &Connection, sandbox: &Sandbox, agent: &str) -> Result<String, Failure> {
+pub(crate) fn agent_id(connection: &Connection, target: &Target, agent: &str) -> Result<String, Failure> {
     connection
         .workspace
         .agents
         .iter()
         .find(|candidate| candidate.id == agent || candidate.name.eq_ignore_ascii_case(agent))
         .map(|found| found.id.clone())
-        .ok_or_else(|| Failure::refused(format!("There's no agent {agent} in {}.", sandbox.name)))
+        .ok_or_else(|| Failure::refused(format!("There's no agent {agent} in {}.", target.name())))
 }
 
 /// An agent's entries, oldest first: the Transcript the app gets when it
 /// opens the agent, or with `last` or `from`, a LoadEntries page ending
 /// where that Transcript ends (LoadEntries's `before_seq` is an exclusive
 /// end, so 0 is an empty page).
-async fn transcript(sandbox: &Sandbox, agent: &str, last: Option<u64>, from: Option<u64>) -> Outcome {
+async fn transcript(target: &Target, agent: &str, last: Option<u64>, from: Option<u64>) -> Outcome {
     use factory_protocol::v1::server_message::Body;
     use prost::Message as _;
-    let mut connection = Connection::open(sandbox).await?;
-    let agent_id = agent_id(&connection, sandbox, agent)?;
+    let mut connection = Connection::open(target).await?;
+    let agent_id = agent_id(&connection, target, agent)?;
     connection.request("SelectAgent", &json!({ "agent_id": agent_id })).await?;
     let deadline = Instant::now() + Duration::from_secs(30);
     let opened = loop {

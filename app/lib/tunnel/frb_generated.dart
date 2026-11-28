@@ -5323,6 +5323,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  DmClaktoryPin dco_decode_dm_claktory_pin(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 2)
+      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
+    return DmClaktoryPin(
+      account: dco_decode_String(arr[0]),
+      flagged: dco_decode_bool(arr[1]),
+    );
+  }
+
+  @protected
   DmCommit dco_decode_dm_commit(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
@@ -5603,8 +5615,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   DmProcessed dco_decode_dm_processed(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 8)
-      throw Exception('unexpected arr length: expect 8 but see ${arr.length}');
+    if (arr.length != 9)
+      throw Exception('unexpected arr length: expect 9 but see ${arr.length}');
     return DmProcessed(
       outcome: dco_decode_dm_outcome(arr[0]),
       message: dco_decode_opt_box_autoadd_dm_message(arr[1]),
@@ -5614,6 +5626,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       replaced: dco_decode_bool(arr[5]),
       behind: dco_decode_bool(arr[6]),
       unlisted: dco_decode_bool(arr[7]),
+      claktoryPins: dco_decode_list_dm_claktory_pin(arr[8]),
     );
   }
 
@@ -5827,6 +5840,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   List<String> dco_decode_list_String(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return (raw as List<dynamic>).map(dco_decode_String).toList();
+  }
+
+  @protected
+  List<DmClaktoryPin> dco_decode_list_dm_claktory_pin(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>).map(dco_decode_dm_claktory_pin).toList();
   }
 
   @protected
@@ -6426,6 +6445,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  DmClaktoryPin sse_decode_dm_claktory_pin(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_account = sse_decode_String(deserializer);
+    var var_flagged = sse_decode_bool(deserializer);
+    return DmClaktoryPin(account: var_account, flagged: var_flagged);
+  }
+
+  @protected
   DmCommit sse_decode_dm_commit(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_commit = sse_decode_String(deserializer);
@@ -6742,6 +6769,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_replaced = sse_decode_bool(deserializer);
     var var_behind = sse_decode_bool(deserializer);
     var var_unlisted = sse_decode_bool(deserializer);
+    var var_claktoryPins = sse_decode_list_dm_claktory_pin(deserializer);
     return DmProcessed(
       outcome: var_outcome,
       message: var_message,
@@ -6751,6 +6779,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       replaced: var_replaced,
       behind: var_behind,
       unlisted: var_unlisted,
+      claktoryPins: var_claktoryPins,
     );
   }
 
@@ -6971,6 +7000,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var ans_ = <String>[];
     for (var idx_ = 0; idx_ < len_; ++idx_) {
       ans_.add(sse_decode_String(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
+  List<DmClaktoryPin> sse_decode_list_dm_claktory_pin(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <DmClaktoryPin>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_dm_claktory_pin(deserializer));
     }
     return ans_;
   }
@@ -7795,6 +7838,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_dm_claktory_pin(
+    DmClaktoryPin self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.account, serializer);
+    sse_encode_bool(self.flagged, serializer);
+  }
+
+  @protected
   void sse_encode_dm_commit(DmCommit self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.commit, serializer);
@@ -8015,6 +8068,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self.replaced, serializer);
     sse_encode_bool(self.behind, serializer);
     sse_encode_bool(self.unlisted, serializer);
+    sse_encode_list_dm_claktory_pin(self.claktoryPins, serializer);
   }
 
   @protected
@@ -8176,6 +8230,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_i_32(self.length, serializer);
     for (final item in self) {
       sse_encode_String(item, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_list_dm_claktory_pin(
+    List<DmClaktoryPin> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_dm_claktory_pin(item, serializer);
     }
   }
 
@@ -9085,7 +9151,7 @@ class DmDeviceImpl extends RustOpaque implements DmDevice {
   /// person's own taken off their list goes too (E11-8), but only once
   /// this device's own list is at the worker's version, so one on an
   /// older list never takes out a device added since
-  /// ([DmGroupErrorKind::ListsStale], Fugo 43515).
+  /// ([DmGroupErrorKind::ListsStale]).
   Future<DmCommit?> removeDeadLeaves({
     required List<int> groupId,
     required List<DmListVersion> listVersions,

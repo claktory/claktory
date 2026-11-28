@@ -162,9 +162,9 @@ void main() {
         '/private/var/folders/y8/${'q' * 60}/T/claktory-qa/sandboxes/zx/'
         'home/workspace/quagga-missing.txt';
     final harness = _harness([
-      _call(1, 'read_file', {
-        'path': path,
-      }, output: "ENOENT: no such file or directory, open '$path'"),
+      _call(1, 'bash', {
+        'command': 'cat $path',
+      }, output: "cat: $path: No such file or directory"),
     ]);
     _answer(harness, [1]);
     await harness.show(tester);

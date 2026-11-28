@@ -1466,13 +1466,14 @@ pub(crate) fn check_waits(factory: &Arc<Factory>) -> rusqlite::Result<()> {
             (inner.config.lead(config).map(|lead| lead.id.clone()), config.name.clone())
         };
         let Some(lead) = lead else { continue };
-        let on = if item.on.is_empty() { String::new() } else { format!(", waiting on {}", item.on) };
+        // Claktory's words only: the item's own text, and what it waits on,
+        // are the agent's, which the lead reads from the item itself.
         let how_long = super::monitors::when::duration(now - item.since);
         let whose =
             if item.owning() == item.agent { String::new() } else { format!(" (on {}'s checklist)", name_of(factory, &item.agent)) };
         let said = format!(
-            "{name}'s #{}{whose} \"{}\" has been blocked for {how_long}{on}. See whether you can unblock it, or settle with {name} what happens next.",
-            item.id, item.text,
+            "{name}'s #{}{whose} has been blocked for {how_long}. Read it with checklist_item (agent: {}, id: {}), then see whether you can unblock it, or settle with {name} what happens next.",
+            item.id, item.agent, item.id,
         );
         factory.deliver_event(&lead, said, crate::factory::host_event(format!("Overdue: {name}'s #{}", item.id)));
     }
@@ -1915,6 +1916,42 @@ fn agent_id(factory: &Factory, me: &str, name: &str) -> Result<String, String> {
     }
 }
 
+/// The id of the agent `name` means among those `me` may hand an item to or
+/// have one wait on, since that agent hears of it from Claktory: `me`
+/// itself, or an agent it can message, never an admin agent. Refused in
+/// agents_send's words.
+fn reachable_id(factory: &Factory, me: &str, name: &str) -> Result<String, String> {
+    let inner = factory.lock();
+    let config = &inner.config;
+    let me = super::caller(config, me)?;
+    let name = name.trim();
+    let reachable: Vec<&AgentConfig> = config
+        .agents
+        .iter()
+        .filter(|to| to.id == me.id || (!super::switch(to, super::agents::ID, "admin") && super::agents::can_message(config, me, to)))
+        .collect();
+    if let Some(agent) = super::agents::find(config, me, &reachable, name)? {
+        return Ok(agent.id.clone());
+    }
+    let others: Vec<String> = reachable
+        .iter()
+        .filter(|to| to.id != me.id)
+        .map(|to| {
+            if to.project == me.project {
+                return to.id.clone();
+            }
+            let place =
+                to.project.as_deref().and_then(|project| config.project(project)).map_or("workspace", |project| project.name.as_str());
+            format!("{} ({place})", to.id)
+        })
+        .collect();
+    Err(if others.is_empty() {
+        format!("No agent you can message is called \"{name}\"; you can't message any agent.")
+    } else {
+        format!("No agent you can message is called \"{name}\"; you can message: {}.", others.join(", "))
+    })
+}
+
 /// Whose checklist to read: `asked` (an id or name), or the agent's own.
 fn whose(factory: &Factory, agent: &str, asked: Option<&str>) -> Result<String, String> {
     match asked.map(str::trim).filter(|asked| !asked.is_empty()) {
@@ -1939,7 +1976,7 @@ fn run_add(factory: &Factory, agent: &str, args: serde_json::Value) -> Result<To
         return Err("Nothing to add: every item was empty.".to_owned());
     }
     let owner = match args.owner.as_deref().map(str::trim).filter(|owner| !owner.is_empty()) {
-        Some(owner) => agent_id(factory, agent, owner)?,
+        Some(owner) => reachable_id(factory, agent, owner)?,
         None => String::new(),
     };
     let goal = args.goal.unwrap_or(0);
@@ -2041,7 +2078,7 @@ fn typed_wait(factory: &Factory, agent: &str, item: u32, arg: &UpdateArg) -> Res
             key
         }
         (Wait::Agent, None) => return Err(format!("#{item}: waits_on agent needs ref, the agent's id or name")),
-        (Wait::Agent, Some(reference)) => agent_id(factory, agent, reference).map_err(|problem| format!("#{item}: {problem}"))?,
+        (Wait::Agent, Some(reference)) => reachable_id(factory, agent, reference).map_err(|problem| format!("#{item}: {problem}"))?,
         (_, Some(_)) => return Err(format!("#{item}: ref goes with waits_on item or agent")),
         (_, None) => String::new(),
     };
@@ -2109,7 +2146,7 @@ fn run_update(factory: &Arc<Factory>, agent: &str, args: serde_json::Value) -> R
         };
         let owner = match arg.owner.as_deref().map(str::trim) {
             Some("") => Some(String::new()),
-            Some(owner) => Some(agent_id(factory, agent, owner).map_err(|problem| format!("#{}: {problem}", arg.id))?),
+            Some(owner) => Some(reachable_id(factory, agent, owner).map_err(|problem| format!("#{}: {problem}", arg.id))?),
             None => None,
         };
         let (wait, retry_at) = typed_wait(factory, agent, arg.id, &arg)?;

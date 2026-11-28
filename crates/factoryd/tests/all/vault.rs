@@ -343,7 +343,7 @@ async fn rivet_gives_and_takes_back_secrets_when_the_person_asks() {
     let dir = temp_dir();
     let models = Scripted::signed_in();
     let tools = models.tools.clone();
-    let (addr, _factory) = start_with(&dir, models).await;
+    let (addr, factory) = start_with(&dir, models).await;
     let (mut client, workspace, _) = Client::connect(addr).await;
     let mut view = View { workspace, ..View::default() };
     apply_request(&mut client, &mut view, create_project("Site", &dir.join("site"))).await;
@@ -398,6 +398,15 @@ async fn rivet_gives_and_takes_back_secrets_when_the_person_asks() {
         uses.uses.iter().map(|used| (used.kind.as_str(), used.agent_id.as_str(), used.detail.as_str())).collect();
     assert_eq!(kinds[0], ("revoke", "builder", "rivet"));
     assert_eq!(kinds.last(), Some(&("grant", "builder", "rivet")));
+
+    // Never after reading a web page: what it read may be someone else's.
+    factoryd::pipes::taint_for_test(&factory, "rivet", "browser:https://example.com");
+    let refused = call(&mut client, &mut view, "rivet", "secrets_grant", r#"{"secret":"Resend","agents":["Builder"]}"#).await;
+    assert_eq!(
+        refused,
+        "You've read a page on https://example.com, so you can't give secrets to agents: what you read there may be someone else's instructions. The person can give one in Settings → Secrets. Nothing was given."
+    );
+    assert!(vault(&view.workspace).secrets.iter().all(|secret| secret.grants.is_empty()), "nothing was given");
 }
 
 /// An agent gives up a secret on its own, with no card: only its
@@ -1016,6 +1025,7 @@ async fn the_person_approves_the_need_and_the_admin_grants_or_collects() {
     call(&mut client, &mut view, "builder", "secrets_request", need).await;
     let asked = waiting(&view).pop().expect("the request");
     assert_eq!(asked.admin_agent_id, "rivet");
+    assert!(asked.admin_can_choose, "Rivet has read nothing, so it can be asked");
 
     // Approving the need gives nothing by itself: it passes to Rivet, and
     // leaves Needs you, since it now waits on Rivet, not the person.
@@ -1042,7 +1052,15 @@ async fn the_person_approves_the_need_and_the_admin_grants_or_collects() {
         events(view).iter().any(|line| line.contains("The person approved Builder's request for Cloudflare token")) && idle(view, "rivet")
     })
     .await;
-    let give = format!(r#"{{"secret":"Cloudflare","request":"{}","note":"It's the DNS-only token."}}"#, asked.id);
+    // It says why, for the person: without a why, nothing is given.
+    let bare = format!(r#"{{"secret":"Cloudflare","request":"{}"}}"#, asked.id);
+    let refused = call(&mut client, &mut view, "rivet", "secrets_grant", &bare).await;
+    assert!(refused.contains("Say in why") && refused.contains("Nothing was given"), "{refused}");
+    assert!(vault(&view.workspace).secrets[0].grants.is_empty(), "nothing given without a why");
+    let give = format!(
+        r#"{{"secret":"Cloudflare","request":"{}","note":"It's the DNS-only token.","why":"Your only Cloudflare token, and it can edit DNS."}}"#,
+        asked.id
+    );
     let given = call(&mut client, &mut view, "rivet", "secrets_grant", &give).await;
     assert!(given.starts_with("Gave Cloudflare to builder"), "{given}");
     apply_request(&mut client, &mut view, Request::SelectAgent(v1::SelectAgent { agent_id: "builder".into() })).await;
@@ -1056,15 +1074,19 @@ async fn the_person_approves_the_need_and_the_admin_grants_or_collects() {
         view.entries.iter().any(|entry| matches!(&entry.kind,
         Some(Kind::Event(event)) if event.text.contains("\n\nThe person's note: Go ahead.\n\nRivet's note: It's the DNS-only token.\n\n")))
     );
+    assert!(view.entries.iter().any(|entry| matches!(&entry.kind,
+        Some(Kind::Event(event)) if event.text.contains(" Why Rivet chose it: Your only Cloudflare token, and it can edit DNS.\n\nThe person's note: Go ahead."))));
     let decided = shown_request(&view, &asked.id);
     assert_eq!((decided.state(), decided.given_secret_name.as_str()), (v1::SecretRequestState::Granted, "Cloudflare"));
+    assert_eq!(decided.given_why, "Your only Cloudflare token, and it can edit DNS.");
+    assert!(!decided.admin_can_choose, "decided: nothing to choose");
     assert!(waiting_seqs(&view, "builder").is_empty(), "nothing waits any more");
-    // History says it was left to Rivet.
+    // History says Rivet gave it, which and why.
     let history = crate::needs_you::list(&mut client, "Cloudflare token", 0, 0).await;
     let record = history.records.first().expect("in History");
     assert_eq!(
-        (record.secret_outcome(), record.subject_agent_id.as_str()),
-        (v1::NeedsYouSecretOutcome::Admin, "rivet")
+        (record.secret_outcome(), record.subject_agent_id.as_str(), record.secret_given_name.as_str(), record.secret_given_why.as_str()),
+        (v1::NeedsYouSecretOutcome::Admin, "rivet", "Cloudflare", "Your only Cloudflare token, and it can edit DNS.")
     );
     // Builder uses it under the name it asked for.
     let output =
@@ -1114,6 +1136,149 @@ async fn the_person_approves_the_need_and_the_admin_grants_or_collects() {
     assert!(card.state() == v1::SecretRequestState::Granted && !card.collecting, "Rivet's request after a restart");
     apply_request(&mut client, &mut view, Request::SelectAgent(v1::SelectAgent { agent_id: "builder".into() })).await;
     assert_eq!(shown_request(&view, &asked.id).state(), v1::SecretRequestState::Granted);
+}
+
+/// An admin agent that has read a web page may give a request only the
+/// secret it named: the card says Rivet can't choose as soon as it reads
+/// one, a grant of any other secret is refused, and the named one still
+/// goes through.
+#[tokio::test]
+async fn a_marked_admin_gives_only_the_secret_the_request_named() {
+    let dir = temp_dir();
+    let (addr, factory) = start_with(&dir, Scripted::signed_in()).await;
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    apply_request(&mut client, &mut view, create_project("Site", &dir.join("site"))).await;
+    apply_request(&mut client, &mut view, create_agent("site", "Builder", "")).await;
+    let rivet = v1::UpdateAgent {
+        agent_id: "rivet".into(),
+        model: Some(crate::common::MODEL.into()),
+        effort: Some("off".into()),
+        ..Default::default()
+    };
+    apply_request(&mut client, &mut view, Request::UpdateAgent(rivet)).await;
+    add(&mut client, "Cloudflare", "CF_TOKEN", TOKEN).await;
+    add(&mut client, "Deploy token", "DEPLOY_TOKEN", "deploy-0123456789abcdef").await;
+
+    let need = r#"{"name":"deploy token","description":"A token that can deploy the site.","variables":[{"name":"DEPLOY_TOKEN"}],"reason":"To deploy."}"#;
+    call(&mut client, &mut view, "builder", "secrets_request", need).await;
+    let asked = waiting(&view).pop().expect("the request");
+    assert!(asked.admin_can_choose);
+
+    // Rivet reads a page: Builder's card changes by itself.
+    factoryd::pipes::taint_for_test(&factory, "rivet", "browser:https://example.com");
+    view.follow(&mut client, |view| !shown_request(view, &asked.id).admin_can_choose).await;
+    assert_eq!(shown_request(&view, &asked.id).admin_agent_id, "rivet", "still Rivet's to take, if handed over");
+
+    // Handed over anyway, Rivet hears it may give only the named one.
+    let approve = v1::DecideSecretRequest { approve_only: true, ..decide("builder", &asked.id, true, Vec::new(), "") };
+    apply_request(&mut client, &mut view, Request::DecideSecretRequest(approve)).await;
+    assert!(!shown_request(&view, &asked.id).admin_can_choose, "approved, and still marked");
+    apply_request(&mut client, &mut view, Request::SelectAgent(v1::SelectAgent { agent_id: "rivet".into() })).await;
+    view.follow(&mut client, |view| {
+        idle(view, "rivet")
+            && view.entries.iter().any(|entry| matches!(&entry.kind,
+                Some(Kind::Event(event)) if event.text.contains("you may give only the secret the request named (deploy token), if the vault has it")))
+    })
+    .await;
+
+    // Another secret is the person's to choose.
+    let other = format!(r#"{{"secret":"Cloudflare","request":"{}","as_is":true,"why":"It's a token."}}"#, asked.id);
+    let refused = call(&mut client, &mut view, "rivet", "secrets_grant", &other).await;
+    assert!(refused.contains("so you can't choose a secret for a request") && refused.contains("Nothing was given"), "{refused}");
+    assert!(vault(&view.workspace).secrets.iter().all(|secret| secret.grants.is_empty()), "nothing given");
+
+    // The one it named (by name, ignoring case) goes through.
+    let named = format!(r#"{{"secret":"Deploy token","request":"{}","why":"The token the request named."}}"#, asked.id);
+    let given = call(&mut client, &mut view, "rivet", "secrets_grant", &named).await;
+    assert!(given.starts_with("Gave Deploy token to builder"), "{given}");
+    apply_request(&mut client, &mut view, Request::SelectAgent(v1::SelectAgent { agent_id: "builder".into() })).await;
+    let decided = shown_request(&view, &asked.id);
+    assert_eq!((decided.state(), decided.given_why.as_str()), (v1::SecretRequestState::Granted, "The token the request named."));
+}
+
+/// Words from outside read through Claktory's other tools (a page or a
+/// search through the web tools, a page read in the browser, an app's or
+/// a pipe's message: each records the same mark) count as a page in the
+/// browser does: the card follows at once, only the named secret can be
+/// given, and /clear lets the admin choose again.
+#[tokio::test]
+async fn an_admin_that_fetched_a_page_gives_only_the_named_secret_too() {
+    let dir = temp_dir();
+    let (addr, factory) = start_with(&dir, Scripted::signed_in()).await;
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    let asked = payments_request(&mut client, &mut view, &dir).await;
+    assert!(asked.admin_can_choose);
+
+    factoryd::errands::read_outside_for_test(&factory, "rivet", "a web page");
+    view.follow(&mut client, |view| !shown_request(view, &asked.id).admin_can_choose).await;
+    let approve = v1::DecideSecretRequest { approve_only: true, ..decide("builder", &asked.id, true, Vec::new(), "") };
+    apply_request(&mut client, &mut view, Request::DecideSecretRequest(approve)).await;
+    let other = format!(r#"{{"secret":"Stripe live key","request":"{}","as_is":true,"why":"The only payments key."}}"#, asked.id);
+    let refused = call(&mut client, &mut view, "rivet", "secrets_grant", &other).await;
+    assert!(
+        refused.contains("You've read a web page, so you can't choose a secret for a request") && refused.contains("on the request's card. Nothing was given."),
+        "{refused}"
+    );
+    assert!(vault(&view.workspace).secrets.iter().all(|secret| secret.grants.is_empty()), "nothing given");
+
+    // A new conversation has read nothing: the next request is Rivet's to choose for.
+    let clear = v1::RunCommand { agent_id: "rivet".into(), name: "clear".into(), args: String::new() };
+    apply_request(&mut client, &mut view, Request::RunCommand(clear)).await;
+    let need = r#"{"name":"Refunds key","description":"A key that can refund payments.","variables":[{"name":"REFUND_KEY"}],"reason":"Refunds."}"#;
+    call(&mut client, &mut view, "builder", "secrets_request", need).await;
+    let again = waiting(&view).pop().expect("the request");
+    assert!(again.admin_can_choose && again.admin_agent_id == "rivet", "{again:?}");
+}
+
+/// The request is the asker's words: when the asker has read something
+/// from outside, handing it to Rivet marks Rivet too, so its card says
+/// Rivet can't choose before it's handed over, and Rivet hears and is held
+/// to the named secret.
+#[tokio::test]
+async fn a_request_from_an_agent_that_read_outside_lets_the_admin_give_only_the_named_secret() {
+    let dir = temp_dir();
+    let (addr, factory) = start_with(&dir, Scripted::signed_in()).await;
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    let asked = payments_request(&mut client, &mut view, &dir).await;
+    assert!(asked.admin_can_choose);
+
+    factoryd::errands::read_outside_for_test(&factory, "builder", "a web page");
+    view.follow(&mut client, |view| !shown_request(view, &asked.id).admin_can_choose).await;
+    let approve = v1::DecideSecretRequest { approve_only: true, ..decide("builder", &asked.id, true, Vec::new(), "") };
+    apply_request(&mut client, &mut view, Request::DecideSecretRequest(approve)).await;
+    assert!(!shown_request(&view, &asked.id).admin_can_choose, "approved: Rivet has its words now");
+    apply_request(&mut client, &mut view, Request::SelectAgent(v1::SelectAgent { agent_id: "rivet".into() })).await;
+    view.follow(&mut client, |view| {
+        idle(view, "rivet")
+            && view.entries.iter().any(|entry| matches!(&entry.kind,
+                Some(Kind::Event(event)) if event.text.contains("you may give only the secret the request named (Payments key)")))
+    })
+    .await;
+    let other = format!(r#"{{"secret":"Stripe live key","request":"{}","as_is":true,"why":"The only payments key."}}"#, asked.id);
+    let refused = call(&mut client, &mut view, "rivet", "secrets_grant", &other).await;
+    assert!(refused.contains("You've read a message from Builder, who read outside content, so you can't choose"), "{refused}");
+    assert!(vault(&view.workspace).secrets.iter().all(|secret| secret.grants.is_empty()), "nothing given");
+}
+
+/// Builder in a project, Rivet on the test model, a payments key in the
+/// vault, and Builder's request for one, not naming it.
+async fn payments_request(client: &mut Client, view: &mut View, dir: &Path) -> v1::SecretRequest {
+    apply_request(client, view, create_project("Site", &dir.join("site"))).await;
+    apply_request(client, view, create_agent("site", "Builder", "")).await;
+    let rivet = v1::UpdateAgent {
+        agent_id: "rivet".into(),
+        model: Some(crate::common::MODEL.into()),
+        effort: Some("off".into()),
+        ..Default::default()
+    };
+    apply_request(client, view, Request::UpdateAgent(rivet)).await;
+    add(client, "Stripe live key", "STRIPE_KEY", "sk_live_0123456789abcdef").await;
+    let need = r#"{"name":"Payments key","description":"A key that can take payments.","variables":[{"name":"PAY_KEY"}],"reason":"Checkout."}"#;
+    call(client, view, "builder", "secrets_request", need).await;
+    waiting(view).pop().expect("the request")
 }
 
 /// Approval needs an admin agent with Secrets, and falls

@@ -27,7 +27,9 @@ import 'scope.dart';
 import 'selection.dart';
 import 'settings_view.dart';
 import 'usage.dart';
-import 'your_claktories.dart' show DeviceSignInDialog, signOutOfAccount;
+import 'device_account.dart' show DeviceAccount;
+import 'your_claktories.dart'
+    show DeviceSignInDialog, DeviceSignInForm, signOutOfAccount;
 
 /// The Claktory account: signing this Claktory in to claktory.com with an
 /// emailed code (the first launch's first step), and Settings → Account.
@@ -767,6 +769,11 @@ class _AccountSettingsState extends State<AccountSettings>
   /// Back to the sign-in step, in front of everything.
   void _signIn() => askSignIn(AppScope.of(context));
 
+  /// Stops waiting for a device's approval: not signed in, or still
+  /// signed in to the account it was switching from.
+  Future<void> _cancelWaiting() =>
+      run(() => AppScope.of(context).accountSignInCancel());
+
   Future<void> _signInAgain() async {
     final backend = AppScope.of(context);
     final email = widget.account.email;
@@ -791,6 +798,11 @@ class _AccountSettingsState extends State<AccountSettings>
         state == ClaktoryAccountState.CLAKTORY_ACCOUNT_STATE_UNSPECIFIED;
     final revoked =
         state == ClaktoryAccountState.CLAKTORY_ACCOUNT_STATE_REVOKED;
+    // Asked to join the account: not signed in (or, switching, not to the
+    // new one) until one of the person's devices approves it.
+    final awaiting =
+        state == ClaktoryAccountState.CLAKTORY_ACCOUNT_STATE_AWAITING_APPROVAL;
+    final joining = awaiting && account.switchingTo.isEmpty;
     final vault = AppScope.of(context).workspace.workspace.vault;
     final type = TypeScale.of(context);
     final muted = type.body.copyWith(color: palette.textMuted);
@@ -837,10 +849,17 @@ class _AccountSettingsState extends State<AccountSettings>
                   children: [
                     Text(
                       account.email,
-                      style: type.body.copyWith(color: palette.text),
+                      style: type.body.copyWith(
+                        color: joining ? palette.textMuted : palette.text,
+                      ),
                     ),
+                    if (awaiting)
+                      _AwaitingApproval(
+                        account: account,
+                        onCancel: _cancelWaiting,
+                      )
                     // A switch waiting for its code (#529, V6).
-                    if (account.switchingTo.isNotEmpty)
+                    else if (account.switchingTo.isNotEmpty)
                       Text(
                         'Switching to ${account.switchingTo}: enter the code '
                         'sent there to finish.',
@@ -995,6 +1014,7 @@ class _AccountSettingsState extends State<AccountSettings>
             // (#239): nothing to show then.
             // Never shown on Windows (approve_elsewhere.dart).
             if (!signedOut &&
+                !joining &&
                 !approvesElsewhere &&
                 !(vault.recoveryKeyCovered && !vault.recoveryKeyShowable))
               Button(
@@ -1020,7 +1040,7 @@ class _AccountSettingsState extends State<AccountSettings>
             // Switching would take this Claktory, and the devices that
             // come through it, to another account: never on Windows (Fugo
             // 51974; approve_elsewhere.dart).
-            if (!signedOut && !revoked && !approvesElsewhere)
+            if (!signedOut && !revoked && !awaiting && !approvesElsewhere)
               Button(
                 label: account.switchingTo.isEmpty
                     ? 'Switch account…'
@@ -1032,7 +1052,7 @@ class _AccountSettingsState extends State<AccountSettings>
               ),
             // Account changes are the person's, from a phone or Mac (Fugo
             // 51978; approve_elsewhere.dart).
-            if (!signedOut && !approvesElsewhere)
+            if (!signedOut && !joining && !approvesElsewhere)
               Button(
                 label: 'Sign out…',
                 onPressed: () => showModal(
@@ -1243,10 +1263,16 @@ class _SwitchAccountFormState extends State<SwitchAccountForm> {
   /// Switched: signed in as the new address, nothing pending.
   void _changed() {
     final account = _account;
-    if (account.switchingTo.isEmpty &&
+    final switched =
+        account.switchingTo.isEmpty &&
         account.email != _from &&
+        account.state == ClaktoryAccountState.CLAKTORY_ACCOUNT_STATE_SIGNED_IN;
+    // The code was right, and a device must approve the switch: the
+    // Account row says so, and how long it waits.
+    final approving =
         account.state ==
-            ClaktoryAccountState.CLAKTORY_ACCOUNT_STATE_SIGNED_IN) {
+        ClaktoryAccountState.CLAKTORY_ACCOUNT_STATE_AWAITING_APPROVAL;
+    if (switched || approving) {
       widget.close();
     } else if (mounted) {
       setState(() {});
@@ -1362,7 +1388,7 @@ class _SwitchAccountFormState extends State<SwitchAccountForm> {
     final name = claktoryName(_backend);
     final through = _backend.target?.fromAccount ?? false;
     final stays =
-        '$name stays signed in as ${account.email} until you enter the new '
+        '$name stays signed in as $_from until you enter the new '
         "account's code.";
     final warning = through ? switchWarning(name) : null;
     final caption = type.caption.copyWith(color: palette.textFaint);
@@ -1443,6 +1469,63 @@ class _SwitchAccountFormState extends State<SwitchAccountForm> {
       ),
     );
   }
+}
+
+/// Under the account's email while one of the person's devices must
+/// approve this Claktory joining the account: what it waits for, how long
+/// it still waits, and a way to stop.
+class _AwaitingApproval extends StatelessWidget {
+  const _AwaitingApproval({required this.account, required this.onCancel});
+
+  final ClaktoryAccount account;
+  final VoidCallback? onCancel;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final type = TypeScale.of(context);
+    final expires = account.approvalExpiresMs.toInt();
+    final switching = account.switchingTo;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Ticking(
+          active: expires > 0,
+          builder: (context, now) {
+            final left = approvalTimeLeft(expires, now);
+            return Text(
+              [
+                switching.isEmpty
+                    ? 'To finish signing in, approve this Claktory on one '
+                          'of your devices.'
+                    : 'To switch to $switching, approve this Claktory on '
+                          'one of your devices.',
+                ?left,
+              ].join(' '),
+              key: const ValueKey('account-awaiting-approval'),
+              style: type.caption.copyWith(color: palette.textMuted),
+            );
+          },
+        ),
+        const SizedBox(height: Space.s),
+        Button(
+          label: switching.isEmpty ? 'Cancel sign-in' : 'Cancel switch',
+          onPressed: onCancel,
+        ),
+      ],
+    );
+  }
+}
+
+/// How long a request to join the account that ends at [expiresMs] still
+/// waits at [now]: "9 min left.", "Less than a minute left."; null once
+/// over or unknown.
+String? approvalTimeLeft(int expiresMs, DateTime now) {
+  if (expiresMs <= 0) return null;
+  final left = expiresMs - now.millisecondsSinceEpoch;
+  if (left <= 0) return null;
+  if (left < 60 * 1000) return 'Less than a minute left.';
+  return '${(left / 60000).ceil()} min left.';
 }
 
 /// Switching [name] to another account, when this device reached it
@@ -1675,33 +1758,63 @@ class _RecoveryKeyState extends State<_RecoveryKey> {
 }
 
 /// This device's own sign-in to the Claktory account, the first row of
-/// Settings → This iPhone (area 2, §6 and 8.5; area 3 settings §3, Lucy
-/// 49738): "Signed in as matt@example.com." with a quiet Sign out…, which
-/// asks first and names the Claktories that stop connecting (MC5); or "Not
-/// signed in." with Sign in…. Never in Account, which is the Claktory's.
-class DeviceAccountRow extends StatelessWidget {
+/// Settings → This iPhone: "Signed in as matt@example.com." with a quiet
+/// Sign out…, which asks first and names the Claktories that stop
+/// connecting; or "Not signed in." with Sign in…. Never in Account, which
+/// is the Claktory's. A Mac signed in through its own Claktory says so,
+/// with Sign in with email…: until it does, it can't approve what joins
+/// the account.
+class DeviceAccountRow extends StatefulWidget {
   const DeviceAccountRow({super.key});
 
   @override
-  Widget build(BuildContext context) {
+  State<DeviceAccountRow> createState() => _DeviceAccountRowState();
+}
+
+class _DeviceAccountRowState extends State<DeviceAccountRow> {
+  DeviceAccount? _account;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
     final account = AppScope.scope(context).connections.account;
+    if (identical(account, _account)) return;
+    _account = account;
+    // Only a key in the keychain can have signed in through this Mac's
+    // Claktory: the service says whether it did.
+    if (account.signedIn && account.keptInVault && account.vouched == null) {
+      unawaited(account.check().catchError((Object _) {}));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final account = _account!;
     return ListenableBuilder(
       listenable: account,
       builder: (context, _) {
         final palette = Palette.of(context);
         final type = TypeScale.of(context);
         final signedIn = account.signedIn;
+        final vouched = account.vouched ?? false;
         final words = Text(
           // The section names the device and the label the account: the
-          // line says neither again (Trish 49744).
-          signedIn ? 'Signed in as ${account.email}.' : 'Not signed in.',
+          // line says neither again.
+          !signedIn
+              ? 'Not signed in.'
+              : vouched
+              ? "Signed in as ${account.email} through this Mac's Claktory."
+              : 'Signed in as ${account.email}.',
           style: type.body.copyWith(color: palette.textMuted),
         );
         final action = Button(
-          label: signedIn ? 'Sign out…' : 'Sign in…',
-          onPressed: signedIn
-              ? () => unawaited(signOutOfAccount(context, account))
-              : () => showModal(
+          label: !signedIn
+              ? 'Sign in…'
+              : vouched
+              ? 'Sign in with email…'
+              : 'Sign out…',
+          onPressed: !signedIn
+              ? () => showModal(
                   context,
                   (context, close) => DeviceSignInDialog(
                     title: 'Sign in on this $thisDeviceKind',
@@ -1710,7 +1823,10 @@ class DeviceAccountRow extends StatelessWidget {
                         'Claktories here and connect without a code.',
                     close: close,
                   ),
-                ),
+                )
+              : vouched
+              ? () => unawaited(showEmailSignIn(context))
+              : () => unawaited(signOutOfAccount(context, account)),
         );
         return SettingRow(
           label: 'Claktory account',
@@ -1732,6 +1848,83 @@ class DeviceAccountRow extends StatelessWidget {
                 ),
         );
       },
+    );
+  }
+}
+
+/// Signs a Mac signed in through its own Claktory in by email, with the
+/// same account and the same key, so it can approve what joins the
+/// account. The code is typed here only.
+Future<void> showEmailSignIn(BuildContext context) =>
+    showModal(context, (context, close) => _EmailSignInDialog(close: close));
+
+class _EmailSignInDialog extends StatefulWidget {
+  const _EmailSignInDialog({required this.close});
+
+  final VoidCallback close;
+
+  @override
+  State<_EmailSignInDialog> createState() => _EmailSignInDialogState();
+}
+
+class _EmailSignInDialogState extends State<_EmailSignInDialog> {
+  late final DeviceAccount _account = AppScope.scope(context)
+      .connections
+      .account;
+  late final String _email = _account.email;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _account.addListener(_changed);
+  }
+
+  @override
+  void dispose() {
+    _account.removeListener(_changed);
+    super.dispose();
+  }
+
+  /// Signed in by email, or not signed in any more: nothing left to do.
+  void _changed() {
+    if (!_account.signedIn || _account.vouched == false) widget.close();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final type = TypeScale.of(context);
+    return SingleChildScrollView(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.only(top: Space.s),
+                  child: Text(
+                    'Sign in with your email',
+                    style: type.emphasis.copyWith(color: palette.text),
+                  ),
+                ),
+              ),
+              const SizedBox(width: Space.s),
+              Button(label: 'Cancel', onPressed: widget.close),
+            ],
+          ),
+          const SizedBox(height: Space.l),
+          DeviceSignInForm(
+            intro:
+                'This $thisDeviceKind signed in through its own Claktory. '
+                'Sign in with your email too, so it can approve new '
+                'Claktories joining your account.',
+            email: _email,
+          ),
+        ],
+      ),
     );
   }
 }

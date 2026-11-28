@@ -258,6 +258,66 @@ void main() {
       expect(tester.getRect(email).bottom, lessThanOrEqualTo(568 - 336));
     });
 
+    testWidgets('open, it follows the lists: a request that comes, a friend '
+        'accepted, then removed, without opening it again', (tester) async {
+      await show(tester);
+      const none =
+          'No friends yet. Give someone your friend ID, or add theirs.';
+      expect(find.text(none), findsOneWidget);
+      service.requests = {
+        'incoming': [
+          {'id': 'r1', 'from': _ana, 'created_ms': _day},
+        ],
+        'outgoing': [],
+      };
+      await tester.pump(const Duration(seconds: 10));
+      await settle(tester);
+      expect(find.text('Accept'), findsOneWidget);
+      service
+        ..requests = {'incoming': [], 'outgoing': []}
+        ..contacts = {
+          'contacts': [
+            {..._ana, 'id': 'c1', 'conversation_id': 'v1', 'since_ms': _day},
+          ],
+        };
+      await tester.pump(const Duration(seconds: 10));
+      await settle(tester);
+      expect(find.text('Accept'), findsNothing);
+      expect(find.text(none), findsNothing);
+      expect(find.text('Ana · K7QF2M', findRichText: true), findsOneWidget);
+      service.contacts = {'contacts': []};
+      await tester.pump(const Duration(seconds: 10));
+      await settle(tester);
+      expect(find.text(none), findsOneWidget);
+      // A read of its own that fails says nothing, and leaves them.
+      service.failing = '/v1/apps/dms/contacts';
+      await tester.pump(const Duration(seconds: 10));
+      await settle(tester);
+      expect(find.textContaining("Can't reach"), findsNothing);
+      expect(find.text(none), findsOneWidget);
+    });
+
+    testWidgets('reading again by itself leaves what went wrong said', (
+      tester,
+    ) async {
+      service.requests = {
+        'incoming': [
+          {'id': 'r1', 'from': _ana, 'created_ms': _day},
+        ],
+        'outgoing': [],
+      };
+      service.act = (_, _) => throw const AccountServiceUnreachable('offline');
+      await show(tester);
+      await tester.tap(find.text('Accept'));
+      await settle(tester);
+      const offline =
+          "Can't reach claktory.com right now. Check your connection.";
+      expect(find.text(offline), findsOneWidget);
+      await tester.pump(const Duration(seconds: 10));
+      await settle(tester);
+      expect(find.text(offline), findsOneWidget);
+    });
+
     testWidgets('one list unreadable: why, not waiting', (tester) async {
       service.failing = '/v1/apps/dms/blocks';
       await show(tester);

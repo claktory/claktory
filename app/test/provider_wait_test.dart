@@ -3,6 +3,7 @@
 // forward the waiters have: Continue on another provider for all of them
 // (the count asked, expected_others sent), a usage reset, Try now, Sign
 // in… when there's no other provider. On a Mac and on a phone.
+import 'package:factory_app/controls.dart' show Button;
 import 'package:factory_app/inbox.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/provider_wait_card.dart';
@@ -188,6 +189,123 @@ void main() {
     await harness.apply(tester, done);
     await settle(tester);
     expect(find.byType(ProviderWaitCard), findsNothing);
+  });
+
+  Button button(WidgetTester tester, String label) => tester.widget<Button>(
+    find.ancestor(of: find.text(label), matching: find.byType(Button)).first,
+  );
+
+  testWidgets('on a Mac the yes is last, at the trailing edge, the other '
+      'ways before it, filled', (tester) async {
+    await _open(
+      tester,
+      _snapshot(
+        // Short names, so the three fit a line in the tests' wide font.
+        alternative: UsageWaitAlternative(
+          providerName: 'Zed',
+          model: 'zed/m',
+          modelName: 'M',
+          othersWaiting: 1,
+        ),
+        resets: [UsageReset(id: 'r5', label: '5h', left: 1, usable: true)],
+      ),
+    );
+    Rect box(String label) => tester.getRect(
+      find.ancestor(of: find.text(label), matching: find.byType(Button)).first,
+    );
+    final tryNow = box('Try now');
+    final reset = box('Use 5h…');
+    final yes = box('Continue on Zed');
+    // ignore: avoid_print
+    expect(tryNow.top, reset.top, reason: 'one row');
+    expect(reset.top, yes.top, reason: 'one row');
+    expect(tryNow.right, lessThan(reset.left));
+    expect(reset.right, lessThan(yes.left), reason: 'the yes last');
+    expect(button(tester, 'Continue on Zed').primary, isTrue);
+    for (final label in ['Try now', 'Use 5h…']) {
+      expect(button(tester, label).filled, isTrue, reason: label);
+      expect(button(tester, label).primary, isFalse, reason: label);
+    }
+    final card = tester.getRect(find.byType(ProviderWaitCard));
+    expect(yes.right, moreOrLessEquals(card.right, epsilon: 1));
+  });
+
+  testWidgets('with no other provider, the reset is the yes and Sign in… a '
+      'filled way before it', (tester) async {
+    await _open(
+      tester,
+      _snapshot(
+        noOtherProvider: true,
+        resets: [
+          UsageReset(id: 'rw', label: 'Weekly reset', left: 1, usable: true),
+        ],
+      ),
+    );
+    expect(button(tester, 'Use weekly reset…').primary, isTrue);
+    expect(button(tester, 'Sign in…').filled, isTrue);
+    expect(
+      tester.getRect(find.text('Sign in…')).left,
+      lessThan(tester.getRect(find.text('Use weekly reset…')).left),
+    );
+  });
+
+  testWidgets('on an iPhone the thumb row is Try now and the yes; the '
+      'reset is a full-width button in the page', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    await _open(
+      tester,
+      _snapshot(
+        alternative: _openRouter,
+        resets: [
+          UsageReset(id: 'r5', label: '5-hour reset', left: 1, usable: true),
+        ],
+      ),
+      size: const Size(390, 844),
+    );
+    Rect box(String label) => tester.getRect(
+      find.ancestor(of: find.text(label), matching: find.byType(Button)).first,
+    );
+    final reset = box('Use 5-hour reset…');
+    final tryNow = box('Try now');
+    final yes = box('Continue on OpenRouter');
+    final card = tester.getRect(find.byType(ProviderWaitCard));
+    expect(reset.width, moreOrLessEquals(card.width, epsilon: 1));
+    expect(reset.height, greaterThanOrEqualTo(50));
+    expect(reset.bottom, lessThanOrEqualTo(tryNow.top), reason: 'above');
+    expect(
+      yes.top > tryNow.top || yes.left > tryNow.right,
+      isTrue,
+      reason: 'the yes after Try now, nearest the thumb',
+    );
+  });
+
+  testWidgets('on an iPhone with no other provider, the thumb row is Try '
+      'now and the reset; Sign in… is in the page', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    await _open(
+      tester,
+      _snapshot(
+        noOtherProvider: true,
+        resets: [
+          UsageReset(id: 'rw', label: 'Weekly reset', left: 1, usable: true),
+        ],
+      ),
+      size: const Size(390, 844),
+    );
+    Rect box(String label) => tester.getRect(
+      find.ancestor(of: find.text(label), matching: find.byType(Button)).first,
+    );
+    expect(button(tester, 'Use weekly reset…').primary, isTrue);
+    final signIn = box('Sign in…');
+    final card = tester.getRect(find.byType(ProviderWaitCard));
+    expect(signIn.width, moreOrLessEquals(card.width, epsilon: 1));
+    expect(signIn.bottom, lessThanOrEqualTo(box('Try now').top));
+    expect(
+      box('Use weekly reset…').top,
+      greaterThanOrEqualTo(box('Try now').top),
+    );
   });
 
   testWidgets('on an iPhone SE at the largest text it fits, buttons under '

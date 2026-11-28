@@ -5,9 +5,10 @@
 //! none has (`factory_agent::providers::listing`). The last one fetched is
 //! kept in the home folder, so its models are there from the start, before
 //! the provider answers. Read every 12 hours while the provider is signed
-//! in, or now when the person asks (RefreshModels), and when they look at
-//! the models or accounts (ProvidersShown) if it's more than 15 minutes old
-//! .
+//! in, as soon as a new version of Claktory starts or Claktory's releases
+//! publish a newer Codex (either may ask for more), now when the person
+//! asks (RefreshModels), and when they look at the models or accounts
+//! (ProvidersShown) if it's more than 15 minutes old.
 //!
 //! After each read, and as Claktory starts, a newer version of a model
 //! agents run on is announced to Rivet once (`crate::upgrades`).
@@ -21,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
+use factory_agent::providers::listing;
 use factory_protocol::v1;
 
 use crate::factory::{Factory, write_atomic};
@@ -55,6 +57,47 @@ CREATE TABLE added_models (
 /// Where a provider's last list fetched is kept, as it came.
 fn path(home: &Home, provider: &str) -> PathBuf {
     home.root().join(format!("{provider}-models.json"))
+}
+
+/// Which version of Claktory read the provider's kept list.
+fn read_by_path(home: &Home, provider: &str) -> PathBuf {
+    home.root().join(format!("{provider}-models.read-by"))
+}
+
+/// What reads the provider's list: this version of Claktory, and for
+/// Codex also the Codex version it asks as.
+fn reader(provider: &str) -> String {
+    match provider {
+        "openai-codex" => format!("{} codex {}", crate::update::VERSION, listing::codex_client_version()),
+        _ => crate::update::VERSION.to_owned(),
+    }
+}
+
+/// Whether the provider's kept list was read as it would be now: one an
+/// earlier version read (before an update), or asked for as an older Codex,
+/// may lack models this one asks for, so it's read again at once rather
+/// than when it's next due.
+async fn read_by_this_version(home: &Home, provider: &str) -> bool {
+    tokio::fs::read_to_string(read_by_path(home, provider)).await.is_ok_and(|read_by| read_by == reader(provider))
+}
+
+/// Where Codex's latest version, as Claktory's releases last published it,
+/// is kept, so it's asked for as that one from the start.
+fn codex_version_path(home: &Home) -> PathBuf {
+    home.root().join("codex-client-version")
+}
+
+/// Asks Codex's list for as `version`, Codex's latest release as a
+/// Claktory release published it, from now on, when it's newer than the one
+/// asked for now; kept for the next start.
+pub(crate) async fn take_codex_version(home: &Home, version: &str) {
+    if !listing::set_codex_client_version(version) {
+        return;
+    }
+    tracing::info!(version, "Codex's model list is asked for as a newer Codex, as Claktory's releases published");
+    if let Err(error) = write_atomic(&codex_version_path(home), version.trim().as_bytes()).await {
+        tracing::warn!(%error, "could not keep Codex's latest version: it's asked for again at the next update check");
+    }
 }
 
 /// How a provider's list was last read.
@@ -99,7 +142,7 @@ impl Catalog {
 /// and the models added by their id: before anything reads the models.
 pub(crate) fn load(home: &Home, store: &crate::store::Store, models: &dyn Models) -> Catalog {
     let catalog = Catalog::default();
-    for provider in factory_agent::providers::listing::PROVIDERS {
+    for provider in listing::PROVIDERS {
         let path = path(home, provider);
         let Ok(body) = std::fs::read(&path) else { continue };
         match models.take_models(provider, &body) {
@@ -143,21 +186,104 @@ fn fetchable(factory: &Factory, provider: &str) -> bool {
 }
 
 /// Fetches each provider's list while it's signed in: when the kept one is
-/// older than `REFRESH`, or there's none.
+/// older than `REFRESH`, there's none, or another version of Claktory read
+/// it.
 pub(crate) async fn monitor(factory: Weak<Factory>) {
+    if let Some(strong) = factory.upgrade()
+        && let Ok(version) = tokio::fs::read_to_string(codex_version_path(&strong.home)).await
+    {
+        listing::set_codex_client_version(&version);
+    }
     loop {
         let Some(strong) = factory.upgrade() else { return };
         // Newer models among those kept, from the start.
         crate::upgrades::check(&strong);
+        off_dropped_codex_models(&strong).await;
         for provider in providers(&strong) {
             let retry_due =
                 strong.catalog.status().get(&provider).and_then(|status| status.failed_at).is_none_or(|at| at.elapsed() >= RETRY);
-            if fetchable(&strong, &provider) && retry_due && is_due(&path(&strong.home, &provider)).await {
+            let old = is_due(&path(&strong.home, &provider)).await;
+            let earlier_version = !old && !read_by_this_version(&strong.home, &provider).await;
+            if fetchable(&strong, &provider) && retry_due && (old || earlier_version) {
+                if earlier_version {
+                    tracing::info!(provider, "reading the model list again: another version of Claktory read the one kept");
+                }
                 let _ = fetch(&strong, &provider).await;
             }
         }
         drop(strong);
         tokio::time::sleep(CHECK).await;
+    }
+}
+
+/// Moves agents, and the models new agents and refused steps start on, off
+/// the models Claktory came with for OpenAI Codex that Codex's list no
+/// longer has, to the closest it does (`listing::codex_replacement`); each
+/// agent is told why with its "Your model is now …". Nothing while no list
+/// was read (the models Claktory came with are all there) or while Codex
+/// isn't signed in (none of its models are).
+async fn off_dropped_codex_models(factory: &Arc<Factory>) {
+    const CODEX: &str = "openai-codex/";
+    let bundled = factory_agent::providers::catalog::models("openai-codex");
+    let (moves, defaults) = {
+        let inner = factory.lock();
+        let listed: Vec<&str> = inner.models.iter().filter_map(|model| model.id.strip_prefix(CODEX)).collect();
+        let to = |model: &str| -> Option<(String, String, String)> {
+            let id = model.strip_prefix(CODEX)?;
+            let came_with = bundled.iter().find(|known| known.id == id)?;
+            if listed.contains(&id) {
+                return None;
+            }
+            let replacement = format!("{CODEX}{}", listing::codex_replacement(id, listed.iter().copied())?);
+            let name = inner.models.iter().find(|model| model.id == replacement).map_or_else(|| replacement.clone(), |model| model.name.clone());
+            Some((replacement, came_with.name.clone(), name))
+        };
+        let moves: Vec<(String, String, (String, String, String))> =
+            inner.config.agents.iter().filter_map(|agent| Some((agent.id.clone(), agent.effort.clone(), to(&agent.model)?))).collect();
+        let fallbacks: Vec<(String, String)> = inner
+            .config
+            .agents
+            .iter()
+            .filter_map(|agent| Some((agent.id.clone(), to(&agent.fallback_model)?.0)))
+            .collect();
+        let defaults = (to(&inner.config.default_model).map(|to| to.0), to(&inner.config.default_fallback_model).map(|to| to.0), fallbacks);
+        (moves, defaults)
+    };
+    for (agent, effort, (model, from_name, to_name)) in moves {
+        let effort = {
+            let inner = factory.lock();
+            let efforts = inner.models.iter().find(|known| known.id == model).map(|known| known.efforts.clone()).unwrap_or_default();
+            if efforts.contains(&effort) { effort } else { crate::factory::fitting_effort(&inner.models, &model).to_owned() }
+        };
+        let why = format!("OpenAI Codex no longer offers {from_name}, so Claktory moved you to {to_name}, the closest model it offers");
+        let change = crate::factory::AgentChange { model: Some(&model), effort: Some(&effort), why: Some(&why), ..Default::default() };
+        match factory.update_agent(&agent, change).await {
+            Ok(()) => tracing::info!(agent, model, "moved off a Codex model Codex no longer lists"),
+            Err(error) => tracing::warn!(agent, %error, "could not move an agent off a Codex model Codex no longer lists"),
+        }
+    }
+    let (default_model, default_fallback, fallbacks) = defaults;
+    if default_model.is_none() && default_fallback.is_none() && fallbacks.is_empty() {
+        return;
+    }
+    let moved = factory
+        .edit_config(|config| {
+            if let Some(model) = default_model {
+                config.default_model = model;
+            }
+            if let Some(model) = default_fallback {
+                config.default_fallback_model = model;
+            }
+            for (agent, model) in fallbacks {
+                if let Some(agent) = config.agent_mut(&agent) {
+                    agent.fallback_model = model;
+                }
+            }
+            Ok(())
+        })
+        .await;
+    if let Err(error) = moved {
+        tracing::warn!(%error, "could not move the default models off a Codex model Codex no longer lists");
     }
 }
 
@@ -189,13 +315,16 @@ async fn fetch(factory: &Arc<Factory>, provider: &str) -> Result<(), String> {
             error.to_string()
         })?;
         let Some(body) = fetched else {
-            return Err(format!("Sign in to {} first, in Settings → Providers.", factory_agent::providers::listing::name(provider)));
+            return Err(format!("Sign in to {} first, in Settings → Providers.", listing::name(provider)));
         };
         let changed = factory
             .models
             .take_models(provider, &body)
-            .map_err(|error| format!("{}'s answer wasn't its model list: {error}.", factory_agent::providers::listing::name(provider)))?;
+            .map_err(|error| format!("{}'s answer wasn't its model list: {error}.", listing::name(provider)))?;
         write_atomic(&path, &body).await.map_err(|error| format!("The model list couldn't be kept: {error}."))?;
+        if let Err(error) = write_atomic(&read_by_path(&factory.home, provider), reader(provider).as_bytes()).await {
+            tracing::warn!(provider, %error, "could not note which version read the model list: it's read again at the next check");
+        }
         Ok(changed)
     };
     let result = read.await;
@@ -204,6 +333,7 @@ async fn fetch(factory: &Arc<Factory>, provider: &str) -> Result<(), String> {
     }
     if result.is_ok() {
         crate::upgrades::check(factory);
+        off_dropped_codex_models(factory).await;
     }
     let now = factory_agent::clock::now_ms();
     match &result {

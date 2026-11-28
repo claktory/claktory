@@ -20,6 +20,10 @@
     <!-- Notifications (Android 13+), asked for in context: after the first
          pairing, or from Settings, never at launch (PushChannel.kt). -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- The owner's fingerprint or face before an approval (OwnerAuth.kt).
+         Granted at install, nothing to ask; a phone without either confirms
+         with its screen lock. -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
 
     <application
         android:name=".ClaktoryApplication"

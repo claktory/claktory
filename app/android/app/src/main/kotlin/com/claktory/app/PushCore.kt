@@ -314,3 +314,15 @@ object Base64Codec {
         return if (n == out.size) out else out.copyOf(n)
     }
 }
+
+/** When this phone wants a push token at all: pure, so it's tested on the JVM. */
+object PushTokens {
+    /**
+     * Whether [connections] (factory/device's `{current, saved, keys,
+     * account}`) keep a Claktory: one showing or one saved. A phone has no
+     * Claktory of its own, and an account key alone isn't one.
+     */
+    fun paired(connections: Map<*, *>): Boolean =
+        (connections["current"] as? String).orEmpty().isNotEmpty() ||
+            (connections["saved"] as? List<*>).orEmpty().any { it is String && it.isNotEmpty() }
+}

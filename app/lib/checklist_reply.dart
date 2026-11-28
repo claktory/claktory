@@ -84,6 +84,7 @@ class _ChecklistReplyState extends State<ChecklistReply> {
   String get _to => checklistReplyTo(widget.checklistAgentId, widget.owner);
 
   Future<void> _send() async {
+    if (_busy || !await cardWordsIn(this, _text) || !mounted) return;
     final text = _text.text.trim();
     if (_busy || text.isEmpty) return;
     final backend = AppScope.of(context);

@@ -3,9 +3,8 @@
 // foot (expanded or not) says who asks and what, with the answer's field:
 // Approve and Dismiss while it's empty; typed, one Submit, and Return is
 // Submit (the words go as the person's reply), or the written answer when
-// the ask wants one. Nothing else is added to the file meanwhile: on media
-// the field is the only input; on text, line comments stay and go with the
-// answer. Answered, the pane closes and the person is back where they
+// the ask wants one. Comments on the file (a passage, a spot on a picture,
+// a moment of a video) stay, and go with the answer. Answered, the pane closes and the person is back where they
 // pressed Review. The same model as the iPhone's (mobile/review_bar.dart)
 // and the iPad's PDFs (ipad/document_review.dart).
 // Nothing is kept: the ask is the agent's conversation's, fetched as it
@@ -14,6 +13,7 @@
 import 'dart:async';
 import 'dart:io' show FileSystemException;
 
+import 'package:fixnum/fixnum.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
@@ -31,13 +31,13 @@ import 'markdown.dart';
 import 'outbox.dart' show connectionLost, decisionWaiting;
 import 'mobile/metrics.dart';
 import 'protocol/factory/v1/factory.pb.dart';
+import 'review_changes.dart';
 import 'scope.dart';
 import 'state.dart' show TranscriptStore;
 import 'visible_codes.dart' show proseCodes;
 
-/// Whether a review ask waits on the file below: viewers then offer
-/// nothing that doesn't answer it (no Comment on media). Set by the bars
-/// that answer it, on every device.
+/// Whether a review ask waits on the file below. Set by the bars that
+/// answer it, on every device.
 class ReviewAnswering extends InheritedWidget {
   const ReviewAnswering({
     super.key,
@@ -728,6 +728,43 @@ class _ReviewFrameState extends State<ReviewFrame> {
   /// Whether the bar moved on to its card by itself.
   final _moves = ReviewMoves();
 
+  /// What changed in the file since the person last answered on it, for
+  /// the card waiting now.
+  ReviewChanges? _changes;
+
+  /// [_changes] for [review]: made again for another card, or another
+  /// last look.
+  ReviewChanges? _changesFor(Backend backend, PendingReview review) {
+    final ask = review.ask;
+    if (!ask.hasReviewSince()) {
+      _dropChanges();
+      return null;
+    }
+    final kept = _changes;
+    if (kept != null &&
+        kept.seq == review.seq &&
+        kept.since.seenSha256 == ask.reviewSince.seenSha256) {
+      return kept;
+    }
+    _dropChanges();
+    final agent = backend.workspace.agent(widget.agentId);
+    return _changes = ReviewChanges(
+      backend,
+      agentId: widget.agentId,
+      seq: Int64(review.seq),
+      since: ask.reviewSince,
+      color: agentColor(agent?.color ?? 'slate'),
+    );
+  }
+
+  void _dropChanges() {
+    final old = _changes;
+    _changes = null;
+    if (old != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => old.dispose());
+    }
+  }
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
@@ -752,6 +789,7 @@ class _ReviewFrameState extends State<ReviewFrame> {
   @override
   void dispose() {
     _watch?.dispose();
+    _changes?.dispose();
     super.dispose();
   }
 
@@ -761,11 +799,23 @@ class _ReviewFrameState extends State<ReviewFrame> {
     builder: (context, _) {
       final pending = _watch!.pending;
       final child = KeyedSubtree(key: _childKey, child: widget.child);
-      if (pending == null) return child;
+      if (pending == null) {
+        _dropChanges();
+        return child;
+      }
+      final changes = _changesFor(_watch!.backend, pending);
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Expanded(child: ReviewAnswering(answering: true, child: child)),
+          if (changes != null) ChangedSinceLine(changes: changes),
+          Expanded(
+            child: ReviewAnswering(
+              answering: true,
+              child: changes == null
+                  ? child
+                  : ReviewChangesScope(changes: changes, child: child),
+            ),
+          ),
           CardDropArea(
             child: ReviewBar(
               key: ValueKey(pending.seq),
@@ -784,15 +834,12 @@ class _ReviewFrameState extends State<ReviewFrame> {
   );
 }
 
-/// Whether [path] is a text file's, whose line comments go with the
-/// answer (rather than media, where the field is all there is).
-bool reviewHasLineComments(String path) {
+/// Whether [path]'s viewer takes comments, which go with the answer: text,
+/// pictures and videos do; a PDF here, or an SVG, doesn't.
+bool reviewTakesComments(String path) {
   final dot = path.lastIndexOf('.');
   final ext = dot < 0 ? '' : path.substring(dot + 1).toLowerCase();
-  return !const {
-    'png', 'jpg', 'jpeg', 'gif', 'webp', 'heic', 'bmp', 'tif', 'tiff', //
-    'svg', 'mp4', 'mov', 'm4v', 'webm', 'pdf',
-  }.contains(ext);
+  return !const {'pdf', 'svg'}.contains(ext);
 }
 
 /// At a viewer's foot while [review] waits: the agent and its question,
@@ -849,6 +896,7 @@ class _ReviewBarState extends State<ReviewBar> {
   /// [dismiss], or answer; with [reply], what's typed on an
   /// approval goes as the person's reply, neither a yes nor a no.
   Future<void> _answer({required bool dismiss, bool reply = false}) async {
+    if (_busy || !await cardWordsIn(this, _text) || !mounted) return;
     final text = _text.text.trim();
     if (_busy ||
         // Held: it waits on its agent (Return, say).
@@ -1084,10 +1132,10 @@ class _ReviewBarState extends State<ReviewBar> {
             ),
           ),
           CardFileChips(card: _files, busy: _busy),
-          if (note != null || reviewHasLineComments(widget.path)) ...[
+          if (note != null || reviewTakesComments(widget.path)) ...[
             const SizedBox(height: Space.xs),
             Text(
-              note ?? 'Your comments on lines go to $name with your answer.',
+              note ?? 'Your comments on the file go to $name with your answer.',
               style: type.caption.copyWith(
                 color: note == decisionWaiting || (held && _failed == null)
                     ? palette.textMuted

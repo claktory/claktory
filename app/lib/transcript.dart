@@ -27,6 +27,7 @@ import 'connectors.dart' show ConnectProposalCard;
 import 'controls.dart';
 import 'conversation_find.dart';
 import 'decision.dart';
+import 'dictation.dart' show cardWordsIn;
 import 'conversation_scrollbar.dart';
 import 'conversation_versions.dart' show canGoBackTo, goBackTo;
 import 'explorer.dart' show openFile;
@@ -3599,7 +3600,9 @@ class _ProposalCardState extends State<ProposalCard> {
     bool again = false,
     int? revision,
   }) async {
-    if (_deciding || (reply && !commentTyped(_comment))) return;
+    if (_deciding) return;
+    if (!again && (!await cardWordsIn(this, _comment) || !mounted)) return;
+    if (reply && !commentTyped(_comment)) return;
     final scope = AppScope.of(context);
     final seen = revision ?? widget.proposal.revision;
     void retry() => unawaited(
@@ -5800,14 +5803,32 @@ class _ToolCallBody extends StatelessWidget {
         links: call.name == 'bash',
       );
     }
+    // A file tool's line names the file: what it wrote shows as the text
+    // it is, not as JSON, and a read's or an edit's path isn't repeated.
+    final Widget? input;
+    switch (call.name) {
+      case 'write_file':
+        final content = ToolCallInfo(call).rawInput?['content'];
+        input = content is String
+            ? Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [label('Content'), CodeBlock(visibleCodes(content))],
+              )
+            : null;
+      case 'read_file' || 'edit_file' when !failed:
+        input = null;
+      case _:
+        input = call.input.isEmpty
+            ? null
+            : Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [label('Input'), CodeBlock(visibleCodes(call.input))],
+              );
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (call.input.isNotEmpty) ...[
-          label('Input'),
-          CodeBlock(visibleCodes(call.input)),
-          const SizedBox(height: Space.m),
-        ],
+        if (input != null) ...[input, const SizedBox(height: Space.m)],
         label('Output'),
         output,
       ],

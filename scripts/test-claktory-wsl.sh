@@ -11,7 +11,9 @@
 #   scripts/test-claktory-wsl.sh
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-W="$(mktemp -d "$HOME/.claktory-wsl-test.XXXXXX")" # podman sees $HOME, not /tmp
+# shellcheck source=lib.sh
+source "$HERE/lib.sh"
+W="$(podman_share_run)" # the only folder podman's VM sees
 trap 'rm -rf "$W"' EXIT
 cp "$HERE/claktory-wsl.sh" "$W/claktory-wsl"
 mkdir -p "$W/release"; cp "$HERE/install-linux.sh" "$HERE/claktory-wsl.sh" "$W/release/"; printf '#!/bin/sh\nexit 0\n' >"$W/release/factoryd"

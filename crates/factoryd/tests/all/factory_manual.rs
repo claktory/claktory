@@ -51,6 +51,12 @@ async fn rivet_reads_the_factory_manual_and_other_agents_get_the_core() {
     apply_request(&mut client, &mut view, client_message::Body::UpdateAgent(rivet)).await;
     apply_request(&mut client, &mut view, create_project("Site", &dir.join("site"))).await;
     apply_request(&mut client, &mut view, create_agent("site", "Helper", "")).await;
+    // Rivet has its own memory too by default; with it turned off, as a
+    // person may, the manual alone answers memory_read.
+    let own = |view: &View| view.agent("rivet").extensions.iter().any(|extension| extension.id == "memory" && extension.enabled);
+    assert!(own(&view), "an admin agent's own memory is on by default");
+    apply_request(&mut client, &mut view, turn("rivet", "memory", false)).await;
+    assert!(!own(&view));
 
     // Rivet, the admin agent, has it by default: the core manual, the notes'
     // index, and memory_read to open them (nothing to write: it's read only).
@@ -77,6 +83,20 @@ async fn rivet_reads_the_factory_manual_and_other_agents_get_the_core() {
     let searched = call(&mut client, &mut view, "rivet", "memory_read", r#"{"q": "costs nothing while all is well"}"#).await;
     let hit = searched.lines().find(|line| line.starts_with("ext-monitors:")).unwrap_or_else(|| panic!("{searched}"));
     assert!(hit.contains("costs nothing while all is well") && hit.contains(": …"), "the words around it: {hit}");
+    // Asked how to restrict messaging in any of the words a person would
+    // use, every word found anywhere in a note, it finds messaging-reach;
+    // the best-ranked note first where the words are about messaging.
+    for q in ["restrict messaging", "messaging permissions", "allowlist", "routing", "who can message"] {
+        let searched = call(&mut client, &mut view, "rivet", "memory_read", &serde_json::json!({"q": q}).to_string()).await;
+        assert!(searched.lines().any(|line| line.starts_with("messaging-reach")), "{q}: {searched}");
+        if q.contains("messag") {
+            assert!(searched.starts_with("messaging-reach"), "{q}: {searched}");
+        }
+    }
+    let none = call(&mut client, &mut view, "rivet", "memory_read", r#"{"q": "messaging zeppelin"}"#).await;
+    assert_eq!(none, "No note in the Claktory manual has all of \"messaging zeppelin\". Try fewer words, or one at a time.");
+    let none = call(&mut client, &mut view, "rivet", "memory_read", r#"{"q": "zeppelin"}"#).await;
+    assert!(none.starts_with("No note in the Claktory manual mentions \"zeppelin\". Try another word"), "{none}");
     let missing = call(&mut client, &mut view, "rivet", "memory_read", r#"{"note": "nope"}"#).await;
     assert!(missing.contains("The Claktory manual has no note \"nope\". Notes: app-claktories, app-sidebar, "), "{missing}");
 

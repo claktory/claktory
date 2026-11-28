@@ -4,6 +4,7 @@ import 'backend.dart';
 import 'card_answer.dart' show CardAnswer, PublishesAnswer;
 import 'claktory_identity.dart' show claktoryName;
 import 'controls.dart';
+import 'decision.dart' show CardRow;
 import 'identity.dart';
 import 'mobile/metrics.dart' show TypeScale;
 import 'protocol/factory/v1/factory.pb.dart';
@@ -89,6 +90,7 @@ class _KeepAwakeCardState extends State<KeepAwakeCard> with PublishesAnswer {
     error: _failure,
     onYes: _busy ? null : () => _answer(true, rethrowing: true),
     onNo: _busy ? null : (_) => _answer(false, rethrowing: true),
+    rowDocked: bareInDock,
   );
 
   @override
@@ -96,36 +98,47 @@ class _KeepAwakeCardState extends State<KeepAwakeCard> with PublishesAnswer {
     final palette = Palette.of(context);
     publishAnswer();
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // The rest, above the answers, with where it changes later as a
-        // link there.
-        SettingsLink(
-          before: 'You can change this in ',
-          label: 'Settings → General',
-          after: '.',
-          section: 'general',
-          setting: 'keep-awake',
-          style: TypeScale.of(context).caption
-              .copyWith(color: palette.textMuted),
-        ),
-        const SizedBox(height: Space.s),
-        Wrap(
-          spacing: Space.s,
-          runSpacing: Space.s,
-          // The no first, the primary filled at the end.
-          children: [
-            Button(
-              label: 'Let it sleep',
-              onPressed: _busy ? null : () => _answer(false),
+        // Where it changes later, a link in the line at the row's start;
+        // the no, filled, then the yes, last. In focus mode's dock the
+        // dock has the answers, so only the line.
+        if (bareInDock)
+          SettingsLink(
+            before: 'You can change this in ',
+            label: 'Settings → General',
+            after: '.',
+            section: 'general',
+            setting: 'keep-awake',
+            style: TypeScale.of(context).caption
+                .copyWith(color: palette.textMuted),
+            inCard: true,
+          )
+        else
+          CardRow(
+            line: SettingsLink(
+              before: 'You can change this in ',
+              label: 'Settings → General',
+              after: '.',
+              section: 'general',
+              setting: 'keep-awake',
+              style: TypeScale.of(context).caption
+                  .copyWith(color: palette.textMuted),
+              inCard: true,
             ),
-            Button(
+            quiet: [
+              Button(
+                label: 'Let it sleep',
+                filled: true,
+                onPressed: _busy ? null : () => _answer(false),
+              ),
+            ],
+            primary: Button(
               label: 'Keep it awake',
               primary: true,
               onPressed: _busy ? null : () => _answer(true),
             ),
-          ],
-        ),
+          ),
         if (_failure case final failure?) ...[
           const SizedBox(height: Space.s),
           ErrorLine(

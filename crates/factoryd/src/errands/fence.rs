@@ -192,7 +192,7 @@ pub(crate) async fn guard(
                 answered: params.get("responseStatusCode").is_some() || params.get("responseErrorReason").is_some(),
                 status: params["responseStatusCode"].as_u64().unwrap_or(0),
                 file: is_file(&params["responseHeaders"]),
-                pdf: is_pdf(&params["responseHeaders"]),
+                page: is_page(&params["responseHeaders"]),
                 redirect: params["redirectedRequestId"].as_str().is_some_and(|id| !id.is_empty()),
                 hopping: hops.load(Ordering::SeqCst),
                 fetching: fetching.load(Ordering::SeqCst),
@@ -208,10 +208,10 @@ pub(crate) async fn guard(
                     tracing::info!(%origin, %method, entries, allowed, "the fence weighed a form the page sent");
                 }
                 if allowed {
-                    if !paused.answered && served(&page, &request, &url).await {
+                    if !paused.answered && served(&page, &request, &url, paused).await {
                         return;
                     }
-                    let_through(&page, &request, &params, paused.saves_pdf()).await;
+                    let_through(&page, &request, &params, paused.saves_file()).await;
                 } else {
                     let parsed = url::Url::parse(&url);
                     let why = match held {
@@ -245,17 +245,18 @@ pub(crate) struct Paused {
     pub redirect: bool,
     /// The agent asked for a file just now.
     pub hopping: bool,
-    /// The response is a PDF.
-    pub pdf: bool,
+    /// The response is a page Chrome shows (HTML, or of no type said).
+    pub page: bool,
     /// The agent asked for this file itself (browser_download).
     pub fetching: bool,
 }
 
 impl Paused {
-    /// The page's own response is a PDF the agent asked to download: it
-    /// comes as a file, never into Chrome's viewer.
-    fn saves_pdf(self) -> bool {
-        self.top && self.answered && self.fetching && self.pdf && (200..300).contains(&self.status)
+    /// The page's own response to browser_download is anything but a page
+    /// (an image, a PDF, JSON, text): it comes as a file, never shown in
+    /// the tab.
+    fn saves_file(self) -> bool {
+        self.top && self.answered && self.fetching && !self.page && !self.file && (200..300).contains(&self.status)
     }
 }
 
@@ -292,7 +293,14 @@ fn attached(headers: &serde_json::Value) -> Vec<serde_json::Value> {
 
 /// Tests: what a page at an address shows instead of the network's (tests
 /// have none), and where a host resolves. Nothing else fills them.
-static SERVED: Mutex<Vec<(String, Option<String>)>> = Mutex::new(Vec::new());
+static SERVED: Mutex<Vec<(String, Option<Served>)>> = Mutex::new(Vec::new());
+
+/// What a test serves at an address: its type and its bytes.
+#[derive(Clone)]
+struct Served {
+    kind: String,
+    body: Vec<u8>,
+}
 static RESOLVES: Mutex<Vec<(String, IpAddr)>> = Mutex::new(Vec::new());
 
 /// Tests: the browser shows `html` at `address`, or Chrome's error page
@@ -305,7 +313,19 @@ pub fn serve_for_test(address: &str, html: Option<&str>) {
     resolve_for_test(&host, IpAddr::from([93, 184, 215, 14]));
     let mut served = crate::locking::lock(&SERVED);
     served.retain(|(served, _)| served != url.as_str());
-    served.push((url.to_string(), html.map(str::to_owned)));
+    served.push((url.to_string(), html.map(|html| Served { kind: "text/html; charset=utf-8".to_owned(), body: html.as_bytes().to_vec() })));
+}
+
+/// Tests: the browser gets `body`, of type `kind`, at `address`, as a
+/// server would send it.
+#[doc(hidden)]
+pub fn serve_file_for_test(address: &str, kind: &str, body: &[u8]) {
+    let url = url::Url::parse(address).expect("an address");
+    let host = url.host_str().expect("a host").to_owned();
+    resolve_for_test(&host, IpAddr::from([93, 184, 215, 14]));
+    let mut served = crate::locking::lock(&SERVED);
+    served.retain(|(served, _)| served != url.as_str());
+    served.push((url.to_string(), Some(Served { kind: kind.to_owned(), body: body.to_vec() })));
 }
 
 /// Tests: `host` resolves to `address`.
@@ -323,18 +343,21 @@ fn resolves_for_test(host: &str) -> Option<IpAddr> {
 }
 
 /// Answers a paused request a test serves (`serve_for_test`): whether it
-/// was one.
-async fn served(page: &Page, request: &str, url: &str) -> bool {
-    let served = crate::locking::lock(&SERVED).iter().find(|(served, _)| served == url).map(|(_, html)| html.clone());
+/// was one. What the fence does with a response it does here too, since
+/// an answered request never pauses again.
+async fn served(page: &Page, request: &str, url: &str, paused: Paused) -> bool {
+    let served = crate::locking::lock(&SERVED).iter().find(|(served, _)| served == url).map(|(_, served)| served.clone());
     match served {
         None => false,
         Some(None) => {
             let _ = page.call("Fetch.failRequest", json!({"requestId": request, "errorReason": "BlockedByClient"})).await;
             true
         }
-        Some(Some(html)) => {
-            let body = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, html.as_bytes());
-            let headers = [json!({"name": "Content-Type", "value": "text/html; charset=utf-8"})];
+        Some(Some(Served { kind, body })) => {
+            let body = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, body);
+            let headers = json!([{"name": "Content-Type", "value": kind}]);
+            let answered = Paused { answered: true, status: 200, file: is_file(&headers), page: is_page(&headers), ..paused };
+            let headers = if answered.saves_file() { json!(attached(&headers)) } else { headers };
             let fulfilled = json!({"requestId": request, "responseCode": 200, "responseHeaders": headers, "body": body});
             let _ = page.call("Fetch.fulfillRequest", fulfilled).await;
             true
@@ -350,7 +373,7 @@ pub(crate) async fn decide(url: &str, paused: Paused) -> bool {
         // A redirect goes on (its next address is checked), a page comes
         // from a site the fence lets the browser go to, and a file the
         // agent asked for comes as it does.
-        (300..400).contains(&paused.status) || check(url).is_ok() || ((paused.file || (paused.pdf && paused.fetching)) && paused.hopping)
+        (300..400).contains(&paused.status) || check(url).is_ok() || ((paused.file || (!paused.page && paused.fetching)) && paused.hopping)
     } else {
         allowed(url).await.is_ok()
     }
@@ -418,9 +441,10 @@ fn is_file(headers: &serde_json::Value) -> bool {
     kind_of(headers).strip_prefix("application/").is_some_and(|kind| !shown.contains(&kind))
 }
 
-/// Whether the response is a PDF, which Chrome shows in its viewer.
-fn is_pdf(headers: &serde_json::Value) -> bool {
-    matches!(kind_of(headers).as_str(), "application/pdf" | "application/x-pdf")
+/// Whether the response is a page Chrome shows: HTML, or of no type said
+/// (Chrome then judges it by its content).
+fn is_page(headers: &serde_json::Value) -> bool {
+    matches!(kind_of(headers).as_str(), "" | "text/html" | "application/xhtml+xml")
 }
 
 /// browser_download: Chrome fetches `address` as a download (R9);
@@ -594,8 +618,8 @@ mod tests {
     }
 
     /// The top frame's responses: a redirect goes on, a page comes from a
-    /// site the browser may go to, and a file or a PDF the agent asked for
-    /// comes as one.
+    /// site the browser may go to, and a file, or anything but a page the
+    /// agent asked for with browser_download, comes as one.
     #[tokio::test]
     async fn what_comes_back_to_the_top_frame() {
         let file = Paused { top: true, answered: true, status: 200, file: true, hopping: true, ..Paused::default() };
@@ -605,10 +629,13 @@ mod tests {
         assert!(!decide("http://cdn.example/f.html", Paused { file: false, ..file }).await, "never a page over http");
         assert!(decide("http://cdn.example/f.zip", file).await, "a file asked for, wherever it ends");
         assert!(!decide("http://cdn.example/f.zip", Paused { hopping: false, ..file }).await);
-        let pdf = Paused { file: false, pdf: true, ..file };
-        assert!(!decide("http://cdn.example/f.pdf", pdf).await);
-        assert!(decide("http://cdn.example/f.pdf", Paused { fetching: true, ..pdf }).await);
-        assert!(Paused { fetching: true, ..pdf }.saves_pdf() && !pdf.saves_pdf());
+        let image = Paused { file: false, page: false, ..file };
+        assert!(!decide("http://cdn.example/f.png", image).await);
+        assert!(decide("http://cdn.example/f.png", Paused { fetching: true, ..image }).await);
+        assert!(Paused { fetching: true, ..image }.saves_file() && !image.saves_file(), "a file only for browser_download");
+        let page = Paused { file: false, page: true, fetching: true, ..file };
+        assert!(!page.saves_file() && !decide("http://cdn.example/f.html", page).await, "a page is never a file");
+        assert!(!Paused { status: 404, fetching: true, ..image }.saves_file(), "an error page isn't the file");
         // Frames inside the page load as it asks.
         assert!(decide("http://drive.example/", Paused::default()).await);
     }

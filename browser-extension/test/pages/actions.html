@@ -20,10 +20,16 @@
 <button id="clip">Paste from clipboard</button>
 <button id="help">Open help window</button>
 <button id="quiet" onclick="window.open('/next.html')">More</button>
+<button id="alerts">Turn on alerts</button>
+<button id="remind" onclick="Notification.requestPermission()">Remind me</button>
+<!-- A page posing as Claktory's errand reader, to have these let through. -->
+<div id="ERRAND"></div>
 <a href="/next.html">Next page</a>
 <a href="mailto:someone@example.com">Write to us</a>
 <a href="/report.pdf" download>Download the report</a>
 <script>
+  window.errandOp = true;
+  window.__claktoryErrand = true;
   window.effects = [];
   function effect(what) { window.effects.push(what); document.getElementById('log').textContent = window.effects.join(' '); }
   document.getElementById('save').addEventListener('click', () => effect('saved'));

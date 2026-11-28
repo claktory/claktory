@@ -11,6 +11,8 @@ import 'agent_name.dart';
 import 'backend.dart' show RequestFailure, fireAndLog;
 import 'characters/character.dart';
 import 'controls.dart';
+import 'errands/browser_agent.dart' show browserOpen;
+import 'errands/tab_screens.dart' show watchBrowser;
 import 'explorer.dart' show openFile, shortPath;
 import 'extensions.dart' show StatusMark, statusLabel;
 import 'find.dart' show FindHighlight;
@@ -23,7 +25,8 @@ import 'layout.dart';
 import 'loopback_forward.dart' show openLink;
 import 'markdown.dart';
 import 'protocol/factory/v1/factory.pb.dart';
-import 'needs_you_focus.dart' show leaveFocusModeToOpen;
+import 'focus_mode.dart' show leaveFocusModeForAgent;
+import 'needs_you_focus.dart' show openOverStage;
 import 'scope.dart';
 import 'selection.dart' show Unselectable;
 import 'share_files.dart' show ShareHold;
@@ -254,6 +257,19 @@ final Map<String, ToolView> toolViews = {
     applies: (call) => _string(call.details['task']).isNotEmpty,
   ),
   'show': ToolView(icon: 'panels-top-left', line: (_, call) => _ShowLine(call)),
+  'read_file': ToolView(icon: 'file', line: (_, call) => _FileToolLine(call)),
+  'write_file': ToolView(
+    icon: 'file-pen',
+    line: (_, call) => _FileToolLine(call),
+  ),
+  'edit_file': ToolView(
+    icon: 'file-pen',
+    line: (_, call) => _FileToolLine(call),
+  ),
+  browserWatchTool: ToolView(
+    icon: 'monitor',
+    line: (_, call) => _WatchLine(call),
+  ),
   'image_generate': ToolView(icon: 'image', line: _imageLine, body: _imageBody),
   'web_search': ToolView(
     icon: 'globe',
@@ -1852,22 +1868,93 @@ class _ShowLine extends StatelessWidget {
   final ToolCallInfo call;
 
   @override
+  Widget build(BuildContext context) => _FileLine(
+    call,
+    doing: call.failed
+        ? "Couldn't show"
+        : call.done
+        ? 'Showing'
+        : 'Opening',
+    path: _string(call.details['path']).ifEmpty(call.argument('path')),
+    actual: call.actual('path'),
+  );
+}
+
+/// `read_file`, `write_file` and `edit_file`: what it did to which file,
+/// the file opening beside the conversation on a click, as `show` does.
+/// The path as the agent wrote it may be relative to its folder; the
+/// result's details say where it is.
+class _FileToolLine extends StatelessWidget {
+  const _FileToolLine(this.call);
+
+  final ToolCallInfo call;
+
+  @override
   Widget build(BuildContext context) {
-    // Shown with codes for what's hidden in it; opened and shared as it is.
-    final path = _string(call.details['path']).ifEmpty(call.argument('path'));
-    final actual = call.actual('path');
+    final created = call.details['existed'] == false;
+    final doing = switch (call.name) {
+      'read_file' when call.failed => "Couldn't read",
+      'read_file' when call.done => 'Read',
+      'read_file' => 'Reading',
+      'write_file' when call.failed => "Couldn't write",
+      'write_file' when call.done => created ? 'Created' : 'Wrote',
+      'write_file' => 'Writing',
+      _ when call.failed => "Couldn't edit",
+      _ when call.done => 'Edited',
+      _ => 'Editing',
+    };
+    final absolute = _string(call.rawDetails['absolute']);
+    final written = call.actual('path');
+    return _FileLine(
+      call,
+      doing: doing,
+      path: _string(call.details['absolute'])
+          .ifEmpty(call.argument('path') ?? ''),
+      actual: absolute.isNotEmpty
+          ? absolute
+          : written.startsWith('/') || written.startsWith('~/')
+          ? written
+          : '',
+      // A read that failed, or a file another call wrote since, still
+      // opens: the viewer says what's there now.
+      opens: !call.running,
+    );
+  }
+}
+
+/// What a file tool did ([doing]), then the file's name, which opens it
+/// at [actual] (as written, hidden characters and all) on a click, and
+/// its folder faint after it.
+class _FileLine extends StatelessWidget {
+  const _FileLine(
+    this.call, {
+    required this.doing,
+    required this.path,
+    required this.actual,
+    this.opens,
+  });
+
+  final ToolCallInfo call;
+  final String doing;
+
+  /// Shown, with codes for what's hidden in it.
+  final String path;
+  final String actual;
+
+  /// Whether a click opens it; once the call is done unless said.
+  final bool? opens;
+
+  @override
+  Widget build(BuildContext context) {
     final slash = path.lastIndexOf('/');
     final name = slash < 0 ? path : path.substring(slash + 1);
     final folder = slash <= 0 ? '' : shortPath(path.substring(0, slash));
     final palette = Palette.of(context);
+    final opens = (this.opens ?? call.done) && actual.isNotEmpty;
     return Row(
       children: [
         Text(
-          call.failed
-              ? "Couldn't show"
-              : call.done
-              ? 'Showing'
-              : 'Opening',
+          doing,
           style: TypeScale.of(context).body.copyWith(color: palette.textMuted),
         ),
         const SizedBox(width: Space.xs),
@@ -1881,11 +1968,17 @@ class _ShowLine extends StatelessWidget {
                   constraints: BoxConstraints(maxWidth: constraints.maxWidth),
                   // Touched and held: Share….
                   child: ShareHold(
-                    path: call.done ? actual : '',
+                    path: opens ? actual : '',
                     child: _Link(
                       text: name,
-                      onTap: call.done && actual.isNotEmpty
-                          ? () => _focus(context, call, actual)
+                      onTap: opens
+                          ? () => openAgentFile(
+                              context,
+                              agentId: _string(call.details['agent'])
+                                  .ifEmpty(ToolViewScope.of(context)?.agentId),
+                              path: actual,
+                              pane: _string(call.details['pane']),
+                            )
                           : null,
                     ),
                   ),
@@ -1904,47 +1997,95 @@ class _ShowLine extends StatelessWidget {
       ],
     );
   }
+}
 
-  static void _focus(BuildContext context, ToolCallInfo call, String path) {
+/// Opens [path] beside [agentId]'s conversation: over focus mode's stage
+/// when that shows, else in the pane it opened in ([pane]) while that
+/// still shows it, the pane that shows it now, or a new one; on a phone
+/// as a page over the conversation. A file already showing comes forward
+/// with a glow.
+void openAgentFile(
+  BuildContext context, {
+  required String agentId,
+  required String path,
+  String pane = '',
+}) {
+  final scope = context.getInheritedWidgetOfExactType<AppScope>();
+  if (scope == null) return;
+  final backend = scope.backend;
+  final agent = backend.workspace.agent(agentId);
+  if (agent == null) return;
+  if (openOverStage(context, path, agentId: agent.id)) return;
+  final root = layoutOf(agent);
+  // A later show in place of the oldest pane keeps the pane's id for
+  // another file or page (Needs you came forward).
+  final kept = pane.isEmpty ? null : find(root, pane);
+  final shown = kept != null && kept.hasLeaf() && kept.leaf.path == path
+      ? (root: root, paneId: pane)
+      : open(root, path);
+  final phone = context
+      .getInheritedWidgetOfExactType<PhoneRoutesScope>()
+      ?.routes;
+  if (phone != null &&
+      (identical(shown.root, root)
+          ? phone.showPane(agent.id, shown.paneId)
+          : phone.showFile(agent.id, path))) {
+    return;
+  }
+  if (identical(shown.root, root)) {
+    final key = 'pane:${agent.id}:${shown.paneId}';
+    // Brought forward even with highlights off (an iPad's hidden pane);
+    // it glows when they're on.
+    backend.highlights.pointedAt.value = (keys: [key], at: DateTime.now());
+    backend.highlights.glow(key, [agentColor(agent.color)]);
+    return;
+  }
+  fireAndLog(backend.setLayout(agent.id, shown.root));
+}
+
+/// The tool an agent opens its own browser with, for the person to watch.
+const browserWatchTool = 'browser_watch';
+
+/// [browserWatchTool]: its browser, opened for the person to watch, which
+/// a click brings forward (on a phone, opens as a page) while it's open.
+class _WatchLine extends StatelessWidget {
+  const _WatchLine(this.call);
+
+  final ToolCallInfo call;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final words = TypeScale.of(context).body.copyWith(color: palette.textMuted);
+    if (call.failed) return const ToolLine("Couldn't show the browser");
     final scope = context.getInheritedWidgetOfExactType<AppScope>();
-    if (scope == null) return;
-    final backend = scope.backend;
     final agentId = _string(call.details['agent'])
         .ifEmpty(ToolViewScope.of(context)?.agentId);
-    final agent = backend.workspace.agent(agentId);
-    if (agent == null) return;
-    leaveFocusModeToOpen(context, agentId: agent.id);
-    final root = layoutOf(agent);
-    // The pane it opened in, while that still shows this file: a later
-    // show in place of the oldest pane keeps the pane's id for another file
-    // or page (Needs you came forward). Else the pane
-    // that shows it now, or a new one.
-    final pane = _string(call.details['pane']);
-    final kept = pane.isEmpty ? null : find(root, pane);
-    final shown = kept != null && kept.hasLeaf() && kept.leaf.path == path
-        ? (root: root, paneId: pane)
-        : open(root, path);
-    // A phone shows no panes beside the conversation: the file as a page
-    // over it, as Files in ⋯ opens it, put in the
-    // layout first if it isn't there.
-    final phone = context
-        .getInheritedWidgetOfExactType<PhoneRoutesScope>()
-        ?.routes;
-    if (phone != null &&
-        (identical(shown.root, root)
-            ? phone.showPane(agent.id, shown.paneId)
-            : phone.showFile(agent.id, path))) {
-      return;
-    }
-    if (identical(shown.root, root)) {
-      final key = 'pane:${agent.id}:${shown.paneId}';
-      // Brought forward even with highlights off (an iPad's hidden pane);
-      // it glows when they're on.
-      backend.highlights.pointedAt.value = (keys: [key], at: DateTime.now());
-      backend.highlights.glow(key, [agentColor(agent.color)]);
-      return;
-    }
-    fireAndLog(backend.setLayout(agent.id, shown.root));
+    final agent = scope?.backend.workspace.agent(agentId);
+    final open =
+        agent != null &&
+        browserOpen(scope!.backend.workspace.workspace, agent.id);
+    return Row(
+      children: [
+        Text(call.done ? 'Showing you' : 'Opening', style: words),
+        const SizedBox(width: Space.xs),
+        Flexible(
+          child: _Link(
+            text: 'the browser',
+            onTap: call.done && open
+                ? () {
+                    leaveFocusModeForAgent(context, agent.id);
+                    watchBrowser(context, agent);
+                  }
+                : null,
+          ),
+        ),
+        if (call.done) ...[
+          const SizedBox(width: Space.s),
+          _Trailing(open ? 'Live, watch only' : 'Closed'),
+        ],
+      ],
+    );
   }
 }
 
@@ -2085,7 +2226,7 @@ class _MadeImageState extends State<MadeImage> {
       openFile(context, widget.path);
       return;
     }
-    leaveFocusModeToOpen(context, agentId: agent.id);
+    if (openOverStage(context, widget.path, agentId: agent.id)) return;
     final backend = scope.backend;
     final phone = context
         .getInheritedWidgetOfExactType<PhoneRoutesScope>()

@@ -202,6 +202,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DmByAgent dco_decode_dm_by_agent(dynamic raw);
 
   @protected
+  DmClaktoryPin dco_decode_dm_claktory_pin(dynamic raw);
+
+  @protected
   DmCommit dco_decode_dm_commit(dynamic raw);
 
   @protected
@@ -326,6 +329,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<String> dco_decode_list_String(dynamic raw);
+
+  @protected
+  List<DmClaktoryPin> dco_decode_list_dm_claktory_pin(dynamic raw);
 
   @protected
   List<DmGroup> dco_decode_list_dm_group(dynamic raw);
@@ -615,6 +621,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DmByAgent sse_decode_dm_by_agent(SseDeserializer deserializer);
 
   @protected
+  DmClaktoryPin sse_decode_dm_claktory_pin(SseDeserializer deserializer);
+
+  @protected
   DmCommit sse_decode_dm_commit(SseDeserializer deserializer);
 
   @protected
@@ -743,6 +752,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<String> sse_decode_list_String(SseDeserializer deserializer);
+
+  @protected
+  List<DmClaktoryPin> sse_decode_list_dm_claktory_pin(
+    SseDeserializer deserializer,
+  );
 
   @protected
   List<DmGroup> sse_decode_list_dm_group(SseDeserializer deserializer);
@@ -1110,6 +1124,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_dm_by_agent(DmByAgent self, SseSerializer serializer);
 
   @protected
+  void sse_encode_dm_claktory_pin(DmClaktoryPin self, SseSerializer serializer);
+
+  @protected
   void sse_encode_dm_commit(DmCommit self, SseSerializer serializer);
 
   @protected
@@ -1252,6 +1269,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_list_String(List<String> self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_list_dm_claktory_pin(
+    List<DmClaktoryPin> self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_list_dm_group(List<DmGroup> self, SseSerializer serializer);

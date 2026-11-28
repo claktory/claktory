@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -197,5 +198,24 @@ class PushCoreTest {
         assertEquals(PushNotifications.REPLIES, PushNotifications.channelFor("reply"))
         assertEquals(PushNotifications.TESTS, PushNotifications.channelFor("test"))
         assertEquals(PushNotifications.OTHER, PushNotifications.channelFor("anything else"))
+    }
+
+    @Test
+    fun aPhoneKeepsAClaktoryWhenOneShowsOrIsSaved() {
+        assertTrue(PushTokens.paired(mapOf("current" to "code-a", "saved" to listOf("code-a"))))
+        assertTrue(PushTokens.paired(mapOf("current" to "", "saved" to listOf("code-b"))))
+        assertTrue(PushTokens.paired(mapOf("current" to "code-a", "saved" to emptyList<String>())))
+    }
+
+    @Test
+    fun noClaktoryKeptAsksForNoToken() {
+        assertFalse(PushTokens.paired(emptyMap<String, Any>()))
+        assertFalse(PushTokens.paired(mapOf("current" to "", "saved" to emptyList<String>())))
+        assertFalse(PushTokens.paired(mapOf("current" to "", "saved" to listOf(""))))
+        assertFalse(
+            "an account key alone",
+            PushTokens.paired(mapOf("current" to "", "saved" to emptyList<String>(), "account" to mapOf("key" to "k"))),
+        )
+        assertFalse("not what the app sends", PushTokens.paired(mapOf("current" to 1, "saved" to "code-a")))
     }
 }

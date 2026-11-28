@@ -14,7 +14,7 @@ import 'identity.dart';
 import 'mobile/metrics.dart' show Touch;
 import 'mobile/platform_policy.dart';
 import 'setup.dart'
-    show LocalEngine, SetupScope, backgroundItemNote, localEngine;
+    show LocalEngine, SetupScope, SetupStage, backgroundItemNote, localEngine;
 import 'tunnel/api/tunnel.dart';
 import 'network.dart' show deviceNetwork;
 import 'tunnel_client.dart'
@@ -377,6 +377,8 @@ class ConnectionLine extends StatelessWidget {
       builder: (context, _) {
         final palette = Palette.of(context);
         final connection = Connection(backend, machine: machine);
+        final before = _beforeSetUp(context, connection);
+        if (before != null) return before;
         // Under a finger on Android (the sidebar's foot of a wide window),
         // a whole touch target, 48dp; a Mac and an iPad keep the line as it
         // is. A phone's drawer shows the connection as a word instead.
@@ -447,6 +449,47 @@ class ConnectionLine extends StatelessWidget {
       },
     );
   }
+}
+
+/// This Mac's own Claktory before it's set up: nothing to connect to
+/// yet, so no "Connecting…" behind the step that sets it up; while it's
+/// set up, that it is. Null once there's a Claktory to connect to.
+Widget? _beforeSetUp(BuildContext context, Connection connection) {
+  if (connection.backend.target != null || connection.link == Link.live) {
+    return null;
+  }
+  final (words, working) = switch (SetupScope.of(context)?.stage) {
+    SetupStage.choosing || SetupStage.missing => ('Not set up yet', false),
+    SetupStage.settingUp || SetupStage.starting => ('Setting up…', true),
+    _ => (null, false),
+  };
+  if (words == null) return null;
+  final palette = Palette.of(context);
+  return Semantics(
+    container: true,
+    label: words,
+    child: ExcludeSemantics(
+      child: Row(
+        children: [
+          SizedBox(
+            width: 10,
+            child: Center(
+              child: working ? const LiveDot() : Dot(color: palette.textFaint),
+            ),
+          ),
+          const SizedBox(width: Space.s - 2),
+          Flexible(
+            child: Text(
+              words,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyles.caption.copyWith(color: palette.textFaint),
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
 }
 
 /// Whether a tap on a connection's status ([ConnectionLine], a phone's

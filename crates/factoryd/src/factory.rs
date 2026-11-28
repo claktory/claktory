@@ -525,6 +525,10 @@ pub struct Factory {
     pub(crate) presentations: crate::presentation::Hub,
     /// The devices in Needs you's focus mode (#514).
     pub(crate) focus_mode: crate::focus_mode::FocusMode,
+    /// How focus mode is laid out on each device.
+    pub(crate) focus_layout: crate::focus_layout::FocusLayouts,
+    /// When agents may act in their browsers.
+    pub(crate) browser_hours: crate::browser_hours::BrowserHours,
     /// The conversations connections watch without selecting them (#514).
     pub(crate) watches: crate::watch::Hub,
     /// The backend's own diagnostic events, on their way to factory.db
@@ -543,6 +547,9 @@ pub struct Factory {
 pub(crate) struct Inner {
     pub(crate) config: Config,
     config_error: Option<String>,
+    /// `config` is the defaults Claktory started on, config.json not
+    /// having read then: not the file's, until it reads.
+    config_unread: bool,
     pub(crate) state: State,
     /// Models agents can run on now.
     pub(crate) models: Vec<v1::Model>,
@@ -604,6 +611,9 @@ pub(crate) struct Queued {
     /// for agents_quiet (`crate::extensions::agents::quiet`).
     #[serde(skip)]
     pub(crate) held: bool,
+    /// The device its work was asked from (`crate::activity::origin`).
+    #[serde(skip)]
+    pub(crate) origin: Option<crate::activity::origin::Origin>,
 }
 
 /// A lasting event from Claktory, with no sender id.
@@ -633,6 +643,7 @@ impl Queued {
             checklist_item: None,
             sent: None,
             held: false,
+            origin: None,
         }
     }
 
@@ -746,6 +757,10 @@ pub(crate) struct Runtime {
     /// Its context size when its conversation was unloaded, shown until
     /// it's read again.
     pub(crate) held_tokens: u64,
+    /// The device its run's work was asked from (`crate::activity::origin`).
+    pub(crate) origin: Option<crate::activity::origin::Origin>,
+    /// The traced tool calls under way, by call id: their tool and arguments.
+    pub(crate) traced_calls: HashMap<String, (String, serde_json::Value)>,
 }
 
 impl Runtime {
@@ -866,6 +881,9 @@ impl Factory {
             crate::browser_switches::record(&store, crate::browser_switches::By::Claktory, agent, false);
         }
         crate::runs::import_files(&home, &store).await?;
+        if let Err(error) = crate::activity::end_left_open(&store.db()) {
+            tracing::error!(%error, "Device activity couldn't end the sessions left open");
+        }
         let chats = crate::chats::Chats::load(&store);
         let usage_switches = crate::usage_switch::Switches::load(&store);
         // Only the real Claktory (~/.factory) keeps a closed lid from
@@ -891,6 +909,7 @@ impl Factory {
         let catalog = crate::catalog::load(&home, &store, models.as_ref());
         let inner = Inner {
             config,
+            config_unread: config_error.is_some(),
             config_error,
             state,
             models: models.list().await,
@@ -1000,6 +1019,8 @@ impl Factory {
             agent_browser: crate::browser_host::Host::default(),
             presentations: crate::presentation::Hub::default(),
             focus_mode: crate::focus_mode::FocusMode::default(),
+            focus_layout: crate::focus_layout::FocusLayouts::default(),
+            browser_hours: crate::browser_hours::BrowserHours::default(),
             watches: crate::watch::Hub::default(),
             diagnostics: crate::diagnostics::Recorder::default(),
             unarchived: tokio::sync::Notify::new(),
@@ -1046,7 +1067,7 @@ impl Factory {
             tokio::spawn(crate::browser_host::setup::watch(Arc::downgrade(&factory)));
             // Agents' commands kept from its VM on a Mac (#435 (d)).
             if cfg!(target_os = "macos") {
-                crate::browser_host::confine::install();
+                crate::browser_host::confine::install(&factory.home);
             }
         }
         tokio::spawn(watch(Arc::downgrade(&factory)));
@@ -1084,6 +1105,7 @@ impl Factory {
         tokio::spawn(crate::notify::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::disk::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::browser::monitor(Arc::downgrade(&factory)));
+        tokio::spawn(crate::browser_hours::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::pipes::spend::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::calls::monitor(Arc::downgrade(&factory)));
         // The agent the app opens on, read before an app asks for it.
@@ -1159,7 +1181,27 @@ impl Factory {
         self.activity.subscribe()
     }
 
+    /// Tests: a backend whose home holds `stall-once` takes it away and,
+    /// after answering for two seconds, holds the workspace for ever, as one
+    /// stuck on its own locks would.
+    #[cfg(feature = "test-hooks")]
+    pub fn stall_for_test(self: &Arc<Self>) {
+        if std::fs::remove_file(self.home.root().join("stall-once")).is_err() {
+            return;
+        }
+        tracing::warn!("stalling, for a test");
+        let factory = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let _held = factory.lock();
+            loop {
+                std::thread::park();
+            }
+        });
+    }
+
     pub(crate) fn lock(&self) -> MutexGuard<'_, Inner> {
+        crate::locking::order::taking_workspace();
         // A panic while holding the lock leaves data that's still consistent
         // enough to keep serving; recover instead of poisoning every client.
         self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1474,6 +1516,7 @@ impl Factory {
         crate::answered_on::forget(&self.store, id)?;
         self.watches.gone(&crate::watch::agent_key(id));
         self.usage_switches.forget(&self.store, id);
+        crate::browser_hours::forget(self, id)?;
         self.forget_presence(id)?;
         match tokio::fs::remove_dir_all(self.home.agent_dir(id)).await {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
@@ -1769,6 +1812,7 @@ impl Factory {
         write_atomic(&path, text.as_bytes()).await?;
         let mut inner = self.lock();
         inner.config_error = None;
+        inner.config_unread = false;
         self.broadcast_workspace(&inner);
         Ok(())
     }
@@ -1984,12 +2028,15 @@ impl Factory {
         client_id: &str,
         attached: &[v1::Attachment],
     ) -> Result<(), RequestError> {
-        self.send_message_about(id, text, sent_from, client_id, attached, None)
+        self.send_message_about(id, text, sent_from, client_id, attached, None, None)
     }
 
     /// `send_message`, as a reply on a checklist item when `item` names one
     /// (whose checklist, "" for the agent's own, and its id): the agent
     /// reads which, and the item's history keeps the reply.
+    // A person message and all it carries: its device, its files, the
+    // item it replies on and where its work was asked from.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn send_message_about(
         self: &Arc<Self>,
         id: &str,
@@ -1998,11 +2045,15 @@ impl Factory {
         client_id: &str,
         attached: &[v1::Attachment],
         item: Option<(&str, u32)>,
+        origin: Option<crate::activity::origin::Origin>,
     ) -> Result<(), RequestError> {
         // Sent again after a lost answer: delivered once (`crate::repeats`).
-        crate::repeats::once(self, id, client_id, || self.send_message_once(id, text, sent_from, client_id, attached, item))
+        crate::repeats::once(self, id, client_id, || self.send_message_once(id, text, sent_from, client_id, attached, item, origin))
     }
 
+    // A person message and all it carries: its device, its files, the
+    // item it replies on and where its work was asked from.
+    #[allow(clippy::too_many_arguments)]
     fn send_message_once(
         self: &Arc<Self>,
         id: &str,
@@ -2011,6 +2062,7 @@ impl Factory {
         client_id: &str,
         attached: &[v1::Attachment],
         item: Option<(&str, u32)>,
+        origin: Option<crate::activity::origin::Origin>,
     ) -> Result<(), RequestError> {
         let text = text.trim();
         if item.is_some() && text.is_empty() {
@@ -2032,6 +2084,7 @@ impl Factory {
             client_id: client_id.to_owned(),
             attachments,
             checklist_item: checklist_item.clone(),
+            origin,
             ..Queued::from_person(text, sent_from)
         };
         self.enqueue(&mut inner, id, queued)?;
@@ -2047,6 +2100,18 @@ impl Factory {
         self.deliver_queued(id, Queued::event(text, event));
     }
 
+    /// `deliver_event`, carrying the device the work it brings back was
+    /// asked from (a monitor's fire, a background task's end).
+    pub(crate) fn deliver_event_from(
+        self: &Arc<Self>,
+        id: &str,
+        text: String,
+        event: factory_agent::Event,
+        origin: Option<crate::activity::origin::Origin>,
+    ) {
+        self.deliver_queued(id, Queued { origin, ..Queued::event(text, event) });
+    }
+
     /// An agent's message (`crate::extensions::agents`), with what Claktory
     /// records of its send; whether it was recorded.
     pub(crate) fn deliver_sent(
@@ -2056,7 +2121,7 @@ impl Factory {
         event: factory_agent::Event,
         sent: crate::extensions::agents::provenance::Sent,
     ) -> bool {
-        self.deliver_queued(id, Queued { sent: Some(sent), ..Queued::event(text, event) })
+        self.deliver_queued(id, Queued { origin: sent.origin.clone(), sent: Some(sent), ..Queued::event(text, event) })
     }
 
     fn deliver_queued(self: &Arc<Self>, id: &str, queued: Queued) -> bool {
@@ -2320,18 +2385,31 @@ impl Factory {
         // An agent written in without a color gets one, and a shipped prompt
         // written in becomes this version's, saved.
         if let Ok((config, dropped)) = &mut parsed {
+            // A browser written on in the file stays off: compared with the
+            // settings in effect, unless those aren't the file's (it didn't
+            // read at start), when the file is taken as it is.
+            let (kept_off, zone_kept) = {
+                let inner = self.lock();
+                if inner.config_unread {
+                    (Vec::new(), false)
+                } else {
+                    (config.keep_browsers_off(&inner.config), config.keep_browser_zone(&inner.config))
+                }
+            };
+            dropped.extend(kept_off);
             let colorless = config.agents.iter().any(|agent| agent.color.is_empty());
             if colorless {
                 let before = self.lock().config.clone();
                 config.keep_colors(Some(&before));
             }
-            if config.follow_default_prompts() | config.prune_pins() | colorless | !dropped.is_empty() {
+            if config.follow_default_prompts() | config.prune_pins() | colorless | zone_kept | !dropped.is_empty() {
                 self.save_filled_in(&text, config).await;
             }
         }
         let mut inner = self.lock();
         match parsed {
             Ok((config, dropped)) => {
+                inner.config_unread = false;
                 let had_error = inner.config_error.take().is_some();
                 if config == inner.config && !had_error {
                     return;
@@ -2351,7 +2429,8 @@ impl Factory {
                     }
                 }
                 // Written in the file: an admin agent's change, or
-                // Claktory's for an agent that can't have the browser.
+                // Claktory's for an agent that can't have the browser, or
+                // one the file turned it on for.
                 let admin = crate::proposals::rivet(&config).map(|agent| agent.id.clone());
                 crate::browser_switches::record_changes(&self.store, &inner.config, &config, |agent| {
                     use crate::browser_switches::By;
@@ -3017,6 +3096,7 @@ impl Factory {
                 default_prompt: Config::default_prompt(agent).unwrap_or_default().to_owned(),
                 waiting_seqs: runtime.and_then(|runtime| runtime.transcript.as_ref()).map(Transcript::waiting_seqs).unwrap_or_default(),
                 waiting_versions: runtime.and_then(|runtime| runtime.transcript.as_ref()).map(Transcript::waiting_versions).unwrap_or_default(),
+                replied_seqs: runtime.and_then(|runtime| runtime.transcript.as_ref()).map(Transcript::replied_seqs).unwrap_or_default(),
                 lead_id: inner.config.lead(agent).map(|lead| lead.id.clone()).unwrap_or_default(),
                 usage_wait: runtime.and_then(|runtime| runtime.usage_wait.as_ref()).map(|wait| wait.text.clone()).unwrap_or_default(),
                 usage_wait_until_ms: runtime.and_then(|runtime| runtime.usage_wait.as_ref()).map_or(0, |wait| wait.until_ms),
@@ -3085,6 +3165,10 @@ impl Factory {
         let (chats, selected_chat_id) = crate::chats::view(self, inner, &switching);
         let provider_waits = crate::provider_waits::view(inner, &agents, &chats);
         let (alerts, alerts_unread) = self.notify.alerts.view(self);
+        // Claktory's browser: unset while it's off here.
+        let mut agent_browser = self.agent_browser.view(self, &config.browser);
+        let mut agent_browsers = self.agent_browser.agent_views(config);
+        crate::browser_hours::dress(self, config, agent_browser.as_mut(), &mut agent_browsers);
         v1::Workspace {
             provider_waits,
             alerts,
@@ -3125,9 +3209,8 @@ impl Factory {
             update_check: Some(inner.update_check.clone()),
             keep_awake: Some(self.keep_awake.view(&config.claktory_name())),
             backend_service: Some(self.service.view()),
-            // Claktory's browser (#435): unset while it's off here.
-            agent_browser: self.agent_browser.view(self, &config.browser),
-            agent_browsers: self.agent_browser.agent_views(config),
+            agent_browser,
+            agent_browsers,
             errands: self.errands.listed(inner),
             diagnostics: Some(crate::diagnostics::view(self)),
             report_schemas: crate::pipes::handoff::schemas(self),
@@ -3138,7 +3221,8 @@ impl Factory {
             open_panel: inner.state.selected_agent.as_deref().and_then(|agent| open_panel(inner, agent)).unwrap_or_default().to_owned(),
             highlights: config.highlights,
             attribution: config.attribution,
-            device_activity: false,
+            device_activity: true,
+            shortcuts: crate::shortcuts::workspace(&config.shortcuts),
             selected_agent_id: inner.state.selected_agent.clone().unwrap_or_default(),
             config_error: inner.config_error.clone().unwrap_or_default(),
             providers: inner
@@ -3200,6 +3284,7 @@ impl Factory {
                 zoom: config.display.zoom.iter().map(|(device, zoom)| (device.clone(), *zoom)).collect(),
                 file_cache: config.display.file_cache.clone(),
                 focus_mode: self.focus_mode.devices(self),
+                focus_layouts: self.focus_layout.settings(self),
                 pinned_agents: config.pinned_agents.clone(),
                 user_name: config.user.name.clone(),
                 vault_unlock_minutes: config.vault.unlock_minutes,

@@ -103,6 +103,7 @@ pub(crate) enum Verdict {
 /// one its code calls (browser_host, errands), nothing more. `Input.*`
 /// needs a lease besides; `Target.sendMessageToTarget` stays out.
 const ALLOWED: &[&str] = &[
+    "Animation.setPlaybackRate",
     "Browser.cancelDownload",
     "Browser.close",
     "Browser.getVersion",
@@ -112,8 +113,10 @@ const ALLOWED: &[&str] = &[
     "DOM.getBoxModel",
     "DOM.getFrameOwner",
     "DOM.getNodeForLocation",
+    "DOM.resolveNode",
     "DOM.setFileInputFiles",
     "Emulation.setDeviceMetricsOverride",
+    "Emulation.setScriptExecutionDisabled",
     "Fetch.continueRequest",
     "Fetch.continueResponse",
     "Fetch.enable",
@@ -129,6 +132,7 @@ const ALLOWED: &[&str] = &[
     "Page.enable",
     "Page.getFrameTree",
     "Page.getLayoutMetrics",
+    "Page.handleJavaScriptDialog",
     "Page.navigate",
     "Page.screencastFrameAck",
     "Page.setDocumentContent",
@@ -137,6 +141,7 @@ const ALLOWED: &[&str] = &[
     "Page.stopScreencast",
     "Runtime.callFunctionOn",
     "Runtime.evaluate",
+    "Runtime.releaseObject",
     "Storage.clearDataForOrigin",
     "Storage.getCookies",
     "Storage.setCookies",
@@ -252,7 +257,8 @@ mod tests {
         assert!(ALLOWED.windows(2).all(|pair| pair[0] < pair[1]), "sorted, for binary_search");
         for method in ["Network.getAllCookies", "Network.enable", "Storage.getStorageKeyForFrame", "Storage.getUsageAndQuota",
             "Page.captureSnapshot", "Page.printToPDF", "Debugger.enable", "IO.read", "DOMStorage.getDOMStorageItems",
-            "IndexedDB.requestData", "Runtime.Evaluate", "runtime.evaluate", ""]
+            "IndexedDB.requestData", "Runtime.Evaluate", "runtime.evaluate", "Browser.grantPermissions", "Browser.setPermission",
+            "Browser.resetPermissions", ""]
         {
             let message = json!({"id": 3, "sessionId": "S", "method": method}).to_string();
             let refused = reply(judge(message.as_bytes(), true));

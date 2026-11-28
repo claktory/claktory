@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
@@ -10,6 +11,7 @@ import 'identity.dart';
 import 'mentions.dart';
 import 'protocol/factory/v1/factory.pb.dart' show Agent;
 import 'controls.dart' show ScrolledSelection;
+import 'copy_button.dart';
 import 'selection.dart' show CopyShape, Unselectable;
 import 'mobile/metrics.dart';
 import 'mobile/navigation.dart';
@@ -45,7 +47,8 @@ abstract class MarkdownFiles {
 /// Renders agent markdown: paragraphs, headings, lists, quotes, tables,
 /// emphasis, inline code, fenced code and links (a click opens them, with
 /// [openLink]). Parsing happens in [build], so a streaming entry re-parses
-/// at most once per frame however many deltas arrive.
+/// at most once per frame however many deltas arrive, and only when its
+/// text changed.
 class Markdown extends StatefulWidget {
   const Markdown(
     this.text, {
@@ -75,12 +78,50 @@ class Markdown extends StatefulWidget {
   /// form, so never in conversations or viewers.
   final bool shortLinks;
 
+  /// How many times any Markdown has parsed its text, for tests that check
+  /// a build with the same text doesn't parse it again.
+  @visibleForTesting
+  static var parses = 0;
+
   @override
   State<Markdown> createState() => _MarkdownState();
 }
 
 class _MarkdownState extends State<Markdown> {
   late final _links = Links(setState);
+  late final _codes = _InlineCodes(this, setState);
+
+  /// The text as last parsed, whether mentions were parsed in it, and what
+  /// it parsed to. The renderer only reads the nodes, so a build with the
+  /// same text (a change elsewhere in the Workspace) uses them again
+  /// rather than parsing a long file once more.
+  ({String text, bool mentions, bool file, List<md.Node> nodes})? _parsed;
+
+  /// A Markdown file's HTML (comments, blocks, tags) shows nothing, as
+  /// Claktory reads the file when it places comments and changes on what
+  /// shows; elsewhere (an agent's words) it shows as written, since a
+  /// `<name>` there is usually meant to be read.
+  List<md.Node> _parse({required bool mentions}) {
+    final file = widget.files != null;
+    if (_parsed case final parsed?
+        when parsed.mentions == mentions &&
+            parsed.file == file &&
+            parsed.text == widget.text) {
+      return parsed.nodes;
+    }
+    Markdown.parses++;
+    final nodes = md.Document(
+      extensionSet: md.ExtensionSet.gitHubFlavored,
+      encodeHtml: false,
+      blockSyntaxes: [if (file) const _HiddenHtmlBlock()],
+      inlineSyntaxes: [
+        if (file) _HiddenInlineHtml(),
+        if (mentions) MentionSyntax(),
+      ],
+    ).parse(widget.text);
+    _parsed = (text: widget.text, mentions: mentions, file: file, nodes: nodes);
+    return nodes;
+  }
 
   /// The whole address of a shortened link, while the pointer's on it.
   final _tip = OverlayPortalController();
@@ -101,6 +142,7 @@ class _MarkdownState extends State<Markdown> {
   @override
   void dispose() {
     _links.dispose();
+    _codes.dispose();
     super.dispose();
   }
 
@@ -122,12 +164,9 @@ class _MarkdownState extends State<Markdown> {
         textBlock == null && tints != null && tints.agents.isNotEmpty
         ? _Mentions(tints.agents.values, tints.open, onFill ? color : null)
         : null;
-    final nodes = md.Document(
-      extensionSet: md.ExtensionSet.gitHubFlavored,
-      encodeHtml: false,
-      inlineSyntaxes: [if (mentions != null) MentionSyntax()],
-    ).parse(widget.text);
+    final nodes = _parse(mentions: mentions != null);
     _links.start();
+    _codes.start();
     final renderer = _Renderer(
       palette,
       color ?? palette.text,
@@ -156,15 +195,24 @@ class _MarkdownState extends State<Markdown> {
               if (open == null) return null;
               return _links.next(src, open, palette.link);
             },
+      _codes.next,
     );
     final blocks = renderer.blocks(nodes);
     _links.finish();
+    _codes.finish();
     // Copied, its blocks are paragraphs: a blank line between them.
-    final column = CopyShape(
-      separator: '\n\n',
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: blocks,
+    final column = OverlayPortal(
+      controller: _codes.layer,
+      overlayChildBuilder: _codes.buildLayer,
+      child: Listener(
+        onPointerDown: _codes.down,
+        child: CopyShape(
+          separator: '\n\n',
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: blocks,
+          ),
+        ),
       ),
     );
     if (!widget.shortLinks) return column;
@@ -189,34 +237,40 @@ class _MarkdownState extends State<Markdown> {
         !overlay.hasSize) {
       return const SizedBox.shrink();
     }
-    final palette = Palette.of(context);
-    return IgnorePointer(
-      child: CustomSingleChildLayout(
-        delegate: _TipLayout(overlay.globalToLocal(at)),
-        child: TweenAnimationBuilder<double>(
-          key: ValueKey(href),
-          tween: Tween(begin: 0, end: 1),
-          duration: const Duration(milliseconds: 300) + Motion.fast,
-          curve: const Interval(0.7, 1, curve: Curves.easeOut),
-          builder: (context, t, child) => Opacity(opacity: t, child: child),
-          child: Container(
-            constraints: const BoxConstraints(maxWidth: 320),
-            padding: const EdgeInsets.all(Space.m),
-            decoration: BoxDecoration(
-              color: palette.sidebar,
-              borderRadius: BorderRadius.circular(Radii.panel),
-              border: Border.all(color: palette.hairline),
-              boxShadow: floatingShadow,
-            ),
-            child: Text(
-              href,
-              style: TextStyles.body.copyWith(color: palette.text),
-            ),
+    return _tipCard(context, overlay.globalToLocal(at), href, href);
+  }
+}
+
+/// A tip at [at] (in the overlay's coordinates), as a [HoverCard]'s card
+/// looks: after a moment, so it doesn't flash as the pointer passes by.
+Widget _tipCard(BuildContext context, Offset at, Object key, String text) {
+  final palette = Palette.of(context);
+  return IgnorePointer(
+    child: CustomSingleChildLayout(
+      delegate: _TipLayout(at),
+      child: TweenAnimationBuilder<double>(
+        key: ValueKey(key),
+        tween: Tween(begin: 0, end: 1),
+        duration: const Duration(milliseconds: 300) + Motion.fast,
+        curve: const Interval(0.7, 1, curve: Curves.easeOut),
+        builder: (context, t, child) => Opacity(opacity: t, child: child),
+        child: Container(
+          constraints: const BoxConstraints(maxWidth: 320),
+          padding: const EdgeInsets.all(Space.m),
+          decoration: BoxDecoration(
+            color: palette.sidebar,
+            borderRadius: BorderRadius.circular(Radii.panel),
+            border: Border.all(color: palette.hairline),
+            boxShadow: floatingShadow,
+          ),
+          child: Text(
+            text,
+            style: TextStyles.body.copyWith(color: palette.text),
           ),
         ),
       ),
-    );
-  }
+    ),
+  );
 }
 
 /// A tip's place: just below [pointer], or above it where there's no room
@@ -386,6 +440,277 @@ class Links {
   }
 }
 
+/// The inline code in one piece of text, each copied by a single click or
+/// tap on it, once it can't be the start of a double (which selects, as a
+/// long press or a drag does). A tap while a selection is active only ends
+/// it. Under the pointer, the code's fill goes a step brighter, with a tip
+/// saying so; copied, it flashes that fill and "Copied" shows above it
+/// ([copiedFor]). Each keeps its recognizer and callbacks across builds, as
+/// [Links] does.
+class _InlineCodes {
+  _InlineCodes(this._state, this._rebuild);
+
+  final State<Markdown> _state;
+  final void Function(VoidCallback change) _rebuild;
+  var _disposed = false;
+
+  /// What shows over the text: the tip, then "Copied".
+  final layer = OverlayPortalController();
+
+  final _made = <_Code>[];
+  var _next = 0;
+  int? _hovered;
+  Offset? _hoveredAt;
+
+  /// The code copied last, while it flashes, and where it was tapped.
+  int? _flashed;
+  Offset? _copiedAt;
+
+  /// How far above where it was tapped the code's line starts.
+  var _lift = 0.0;
+  Timer? _copied;
+
+  /// A tap's copy, waiting to see whether a second tap makes it a double.
+  Timer? _waiting;
+
+  /// The latest press anywhere in the text: when, whether a selection was
+  /// active then, and whether it was a double's second (a copy waited).
+  DateTime? _downAt;
+  var _downSelecting = false;
+  var _downDouble = false;
+  Offset? _tappedAt;
+
+  void _setState(VoidCallback change) {
+    if (!_disposed && _state.mounted) _rebuild(change);
+  }
+
+  void start() => _next = 0;
+
+  void finish() {
+    while (_made.length > _next) {
+      _made.removeLast().recognizer.dispose();
+    }
+  }
+
+  void dispose() {
+    _disposed = true;
+    _next = 0;
+    finish();
+    _copied?.cancel();
+    _waiting?.cancel();
+  }
+
+  /// Whether words are selected in the selectable area around the text.
+  bool _selecting() {
+    if (!_state.mounted) return false;
+    final region = _state.context
+        .findAncestorStateOfType<SelectableRegionState>();
+    return region != null &&
+        region.contextMenuButtonItems.any(
+          (item) => item.type == ContextMenuButtonType.copy,
+        );
+  }
+
+  /// Every press in the text: one while a copy waits is a double's second,
+  /// which selects instead.
+  void down(PointerDownEvent event) {
+    _downAt = DateTime.now();
+    _downSelecting = _selecting();
+    _downDouble = _waiting != null;
+    _waiting?.cancel();
+    _waiting = null;
+  }
+
+  void _tap(int index) {
+    final at = _tappedAt;
+    _tappedAt = null;
+    final downAt = _downAt;
+    // A tap with no press before it is a screen reader's: it copies.
+    final pressed =
+        downAt != null &&
+        DateTime.now().difference(downAt) < const Duration(seconds: 5);
+    _downAt = null;
+    // A tap on words selected elsewhere ends the selection, as a tap on
+    // plain text does; the code beneath copies with the next tap.
+    if (pressed && _downSelecting) {
+      _state.context
+          .findAncestorStateOfType<SelectableRegionState>()
+          ?.clearSelection();
+      return;
+    }
+    if (pressed && _downDouble) return;
+    final code = _made[index].code;
+    final size = _made[index].fontSize;
+    _waiting = Timer(pressed ? kDoubleTapTimeout : Duration.zero, () {
+      _waiting = null;
+      if (_disposed || !_state.mounted || _selecting()) return;
+      unawaited(copyCode(_state.context, code));
+      _copied?.cancel();
+      _copied = Timer(copiedFor, () {
+        _setState(() {
+          _flashed = null;
+          _copiedAt = null;
+        });
+        if (_hovered == null && layer.isShowing) layer.hide();
+      });
+      _setState(() {
+        _flashed = index;
+        _copiedAt = at;
+        // Above the line, from the middle of it.
+        _lift = MediaQuery.textScalerOf(_state.context).scale(size) * 0.7;
+      });
+      if (at != null && !layer.isShowing) layer.show();
+    });
+  }
+
+  /// The next inline code in the text, [code], in [look].
+  InlineSpan next(String code, TextStyle look) {
+    final index = _next++;
+    if (index >= _made.length ||
+        _made[index].code != code ||
+        _made[index].fontSize != (look.fontSize ?? 13)) {
+      final made = _Code(code, look.fontSize ?? 13, TapGestureRecognizer());
+      if (index < _made.length) {
+        _made[index].recognizer.dispose();
+        _made[index] = made;
+      } else {
+        _made.add(made);
+      }
+    }
+    final made = _made[index];
+    made.recognizer
+      ..onTapUp = ((details) => _tappedAt = details.globalPosition)
+      ..onTap = () => _tap(index);
+    final lit = _hovered == index || _flashed == index;
+    final fill = look.backgroundColor;
+    return TextSpan(
+      text: code,
+      style: lit && fill != null
+          ? look.copyWith(
+              backgroundColor: Color.alphaBlend(
+                Palette.of(_state.context).text.withValues(alpha: 0.1),
+                fill,
+              ),
+            )
+          : look,
+      recognizer: made.recognizer,
+      mouseCursor: SystemMouseCursors.click,
+      onEnter: (event) {
+        _setState(() {
+          _hovered = index;
+          _hoveredAt = event.position;
+        });
+        if (!layer.isShowing) layer.show();
+      },
+      onExit: (_) {
+        if (_hovered != index) return;
+        _setState(() => _hovered = null);
+        if (_copiedAt == null && layer.isShowing) layer.hide();
+      },
+    );
+  }
+
+  /// "Copied" above where the code was tapped, else the tip for the code
+  /// under the pointer, which only a pointer shows: "Click to copy".
+  Widget buildLayer(BuildContext context) {
+    final overlay = Overlay.maybeOf(context)?.context.findRenderObject();
+    if (overlay is! RenderBox || !overlay.hasSize) {
+      return const SizedBox.shrink();
+    }
+    final copiedAt = _copiedAt;
+    if (copiedAt != null) {
+      if (systemConfirmsCopy) return const SizedBox.shrink();
+      return CustomSingleChildLayout(
+        delegate: _AboveLayout(
+          overlay.globalToLocal(copiedAt),
+          _lift,
+          _scrollBox(overlay) ?? Offset.zero & overlay.size,
+        ),
+        child: const CopiedCapsule(),
+      );
+    }
+    final hovered = _hovered;
+    final at = _hoveredAt;
+    if (hovered == null || at == null) return const SizedBox.shrink();
+    return _tipCard(
+      context,
+      overlay.globalToLocal(at),
+      hovered,
+      'Click to copy',
+    );
+  }
+
+  /// Where the text's nearest up-and-down scrolling view is in [overlay]:
+  /// a pane's transcript or page, so "Copied" never covers its header or
+  /// the pane beside it.
+  Rect? _scrollBox(RenderBox overlay) {
+    if (!_state.mounted) return null;
+    ScrollableState? found;
+    _state.context.visitAncestorElements((element) {
+      if (element is StatefulElement &&
+          element.state is ScrollableState &&
+          axisDirectionToAxis(
+                (element.state as ScrollableState).axisDirection,
+              ) ==
+              Axis.vertical) {
+        found = element.state as ScrollableState;
+        return false;
+      }
+      return true;
+    });
+    final box = found?.context.findRenderObject();
+    if (box is! RenderBox || !box.hasSize || !box.attached) return null;
+    return MatrixUtils.transformRect(
+      box.getTransformTo(overlay),
+      Offset.zero & box.size,
+    );
+  }
+}
+
+class _Code {
+  _Code(this.code, this.fontSize, this.recognizer);
+
+  final String code;
+  final double fontSize;
+  final TapGestureRecognizer recognizer;
+}
+
+/// Just above [point], centred on it, kept inside [bounds]; just below
+/// its line where there's no room above.
+class _AboveLayout extends SingleChildLayoutDelegate {
+  _AboveLayout(this.point, this.lift, this.bounds);
+
+  final Offset point;
+
+  /// How far above [point] it ends, besides a small gap.
+  final double lift;
+
+  final Rect bounds;
+
+  @override
+  BoxConstraints getConstraintsForChild(BoxConstraints constraints) =>
+      constraints.loosen();
+
+  @override
+  Offset getPositionForChild(Size size, Size childSize) {
+    const margin = Space.xs;
+    final area = bounds.intersect(Offset.zero & size);
+    final left = (point.dx - childSize.width / 2)
+        .clamp(
+          area.left + margin,
+          math.max(area.left + margin, area.right - margin - childSize.width),
+        )
+        .toDouble();
+    final above = point.dy - lift - Space.xs - childSize.height;
+    final top = above >= area.top + margin ? above : point.dy + lift + Space.xs;
+    return Offset(left, top);
+  }
+
+  @override
+  bool shouldRelayout(_AboveLayout old) =>
+      old.point != point || old.lift != lift || old.bounds != bounds;
+}
+
 class _Link {
   _Link(this.key, this.recognizer, this.onEnter, this.onExit);
 
@@ -396,7 +721,7 @@ class _Link {
 }
 
 /// A fenced code block: Geist Mono on a panel, scrolling sideways rather
-/// than wrapping.
+/// than wrapping, with a copy button in its corner ([CopyCorner]).
 class CodeBlock extends StatelessWidget {
   const CodeBlock(
     this.code, {
@@ -404,10 +729,15 @@ class CodeBlock extends StatelessWidget {
     this.color,
     this.text,
     this.links = false,
+    this.copy = true,
   });
 
   final String code;
   final Color? color;
+
+  /// Whether it has its own copy button: not where a form beside it has
+  /// a labelled Copy (a pairing command, a public key).
+  final bool copy;
 
   /// Whether web addresses in [code] open when clicked, with [openLink]
   /// (a command's output, where a CLI prints the page to sign in on).
@@ -421,37 +751,62 @@ class CodeBlock extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
     final code = TypeScale.of(context).code;
+    // On touch, a line's block is a finger's height, the button's target
+    // all inside it.
+    final touch = copy && touchFirst(context);
+    // Its sideways scroll is its own: a phone's drawer doesn't take it.
+    Widget block = NoDrawerGesture(
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        padding: EdgeInsets.fromLTRB(
+          Space.m,
+          Space.s + 2,
+          copy ? Space.s + copyGutter(context) : Space.m,
+          Space.s + 2,
+        ),
+        // Selected where the pointer is at any zoom, scrolled or not.
+        child: ScrolledSelection(
+          child:
+              text ??
+              (links && webAddresses.hasMatch(this.code)
+                  ? _LinkedCode(
+                      this.code,
+                      style: code.copyWith(color: color ?? palette.text),
+                    )
+                  : _plainCode(
+                      context,
+                      this.code,
+                      code.copyWith(color: color ?? palette.text),
+                    )),
+        ),
+      ),
+    );
+    if (touch) {
+      block = ConstrainedBox(
+        constraints: BoxConstraints(minHeight: Metrics.of(context).target),
+        child: Align(
+          alignment: Alignment.centerLeft,
+          heightFactor: 1,
+          child: block,
+        ),
+      );
+    }
+    if (copy) {
+      block = CopyCorner(
+        text: this.code,
+        mask: true,
+        oneLine: !this.code.contains('\n'),
+        child: block,
+      );
+    }
     return Container(
+      clipBehavior: Clip.antiAlias,
       decoration: BoxDecoration(
         color: palette.sidebar,
         borderRadius: BorderRadius.circular(Radii.panel),
         border: Border.all(color: palette.hairline),
       ),
-      // Its sideways scroll is its own: a phone's drawer doesn't take it.
-      child: NoDrawerGesture(
-        child: SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          padding: const EdgeInsets.symmetric(
-            horizontal: Space.m,
-            vertical: Space.s + 2,
-          ),
-          // Selected where the pointer is at any zoom, scrolled or not.
-          child: ScrolledSelection(
-            child:
-                text ??
-                (links && webAddresses.hasMatch(this.code)
-                    ? _LinkedCode(
-                        this.code,
-                        style: code.copyWith(color: color ?? palette.text),
-                      )
-                    : _plainCode(
-                        context,
-                        this.code,
-                        code.copyWith(color: color ?? palette.text),
-                      )),
-          ),
-        ),
-      ),
+      child: block,
     );
   }
 }
@@ -611,7 +966,12 @@ class _Renderer {
     this.mark,
     this.files,
     this.fileLink,
+    this.code,
   ]);
+
+  /// Inline code as a span copied by a click or tap on it
+  /// ([_InlineCodes.next]); null where it's only shown.
+  final InlineSpan Function(String code, TextStyle style)? code;
 
   /// Pictures and videos shown in place ([Markdown.files]); null where
   /// a picture is its words.
@@ -730,6 +1090,7 @@ class _Renderer {
                 mark,
                 files,
                 fileLink,
+                code,
               ).blocks(node.children ?? const []),
             ),
           ),
@@ -942,7 +1303,13 @@ class _Renderer {
         : blocks.block(span, _plainRich);
   }
 
-  void _inline(List<md.Node> nodes, TextStyle style, List<InlineSpan> out) {
+  /// [inLink]: inside a link that opens, where a click on code opens it.
+  void _inline(
+    List<md.Node> nodes,
+    TextStyle style,
+    List<InlineSpan> out, {
+    bool inLink = false,
+  }) {
     for (final node in nodes) {
       if (node is md.Text) {
         out.add(TextSpan(text: node.text));
@@ -962,15 +1329,16 @@ class _Renderer {
       };
       switch (node.tag) {
         case 'code':
+          final look = TextStyle(
+            fontFamily: TextStyles.mono,
+            fontSize: (style.fontSize ?? 13) - 1,
+            backgroundColor: palette.selected,
+          );
+          final copied = inLink ? null : code;
           out.add(
-            TextSpan(
-              text: node.textContent,
-              style: TextStyle(
-                fontFamily: TextStyles.mono,
-                fontSize: (style.fontSize ?? 13) - 1,
-                backgroundColor: palette.selected,
-              ),
-            ),
+            copied == null
+                ? TextSpan(text: node.textContent, style: look)
+                : copied(node.textContent, look),
           );
         case mentionTag:
           final word = node.textContent;
@@ -999,10 +1367,10 @@ class _Renderer {
           final checked = node.attributes['checked'] != null;
           out.add(TextSpan(text: checked ? '☑ ' : '☐ '));
         case 'a':
-          var nested = <InlineSpan>[];
-          _inline(children, style, nested);
           final href = node.attributes['href'] ?? '';
           final look = link?.call(href);
+          var nested = <InlineSpan>[];
+          _inline(children, style, nested, inLink: look != null);
           final short = look == null || shortened == null
               ? null
               : shortAddress(node.textContent, href);
@@ -1028,7 +1396,7 @@ class _Renderer {
           );
         default:
           final nested = <InlineSpan>[];
-          _inline(children, style, nested);
+          _inline(children, style, nested, inLink: inLink);
           out.add(TextSpan(style: inner, children: nested));
       }
     }
@@ -1063,6 +1431,25 @@ class _Renderer {
     'hr',
     'table',
   }.contains(tag);
+}
+
+/// An HTML block, read and left out: an empty text, which the renderer
+/// skips.
+class _HiddenHtmlBlock extends md.HtmlBlockSyntax {
+  const _HiddenHtmlBlock();
+
+  @override
+  md.Node parse(md.BlockParser parser) {
+    parseChildLines(parser);
+    return md.Text('');
+  }
+}
+
+/// An inline HTML tag or comment, left out; the words between an opening
+/// and closing tag stay.
+class _HiddenInlineHtml extends md.InlineHtmlSyntax {
+  @override
+  bool onMatch(md.InlineParser parser, Match match) => true;
 }
 
 String _trimTrailingNewline(String text) =>

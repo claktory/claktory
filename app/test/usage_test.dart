@@ -1,7 +1,9 @@
+import 'package:factory_app/identity.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/usage.dart';
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -292,6 +294,8 @@ void main() {
       ('anthropic', 24.0),
       ('openai-codex', 40.0),
       ('openrouter', 24.0),
+      ('grok', 1024.0),
+      ('gemini', 24.0),
     ]) {
       final mark = providerMark(id)!;
       var length = 0.0;
@@ -305,6 +309,84 @@ void main() {
       expect(bounds.right, lessThanOrEqualTo(grid + 0.5), reason: id);
     }
     expect(providerMark('someone-new'), isNull);
+  });
+
+  group('a provider without a mark here', () {
+    test('shows its initial', () {
+      expect(providerMark('mistral'), isNull);
+      expect(providerLetter(Provider(id: 'grok', name: 'Grok')), 'G');
+      expect(providerLetter(Provider(id: 'x', name: ' mistral ')), 'M');
+      expect(providerLetter(Provider(id: 'zeta', name: '')), 'Z');
+      expect(providerLetter(Provider()), '');
+    });
+
+    testWidgets('has a color of its own, the same every time', (tester) async {
+      late Palette palette;
+      await tester.pumpWidget(
+        Builder(
+          builder: (context) {
+            palette = Palette.of(context);
+            return const SizedBox();
+          },
+        ),
+      );
+      // Grok's is xAI's own black (this test's appearance is light).
+      expect(providerColor('grok', palette), const Color(0xFF0A0A0A));
+      for (final id in ['someone-new', 'qwen', 'mistral', 'deepseek']) {
+        final color = providerColor(id, palette);
+        expect(agentColors.values, contains(color), reason: id);
+        expect(providerColor(id, palette), color, reason: id);
+      }
+      expect(
+        {
+          for (final id in ['someone-new', 'qwen', 'mistral', 'deepseek'])
+            providerColor(id, palette),
+        }.length,
+        greaterThan(1),
+      );
+    });
+
+    testWidgets('draws its initial in the circle, not a dot', (tester) async {
+      Future<int> ink(Provider provider) async {
+        final key = GlobalKey();
+        await tester.pumpWidget(
+          Directionality(
+            textDirection: TextDirection.ltr,
+            child: Center(
+              child: RepaintBoundary(
+                key: key,
+                child: UsageRing(
+                  meter: UsageMeter(provider),
+                  size: 40,
+                  cell: 48,
+                ),
+              ),
+            ),
+          ),
+        );
+        final boundary =
+            key.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+        return (await tester.runAsync(() async {
+          final image = await boundary.toImage();
+          final bytes = (await image.toByteData())!;
+          image.dispose();
+          // Inked pixels well inside the ring: the middle third.
+          var inked = 0;
+          for (var y = 16; y < 32; y++) {
+            for (var x = 16; x < 32; x++) {
+              if (bytes.getUint8((y * 48 + x) * 4 + 3) > 0) inked++;
+            }
+          }
+          return inked;
+        }))!;
+      }
+
+      Provider signedIn(String id, String name) =>
+          Provider(id: id, name: name, signedInWith: name, usage: weekly(3));
+      final letter = await ink(signedIn('mistral', 'Mistral'));
+      final dot = await ink(signedIn('', ''));
+      expect(letter, greaterThan(dot * 2));
+    });
   });
 
   testWidgets('many subscriptions wrap on their own row, never overlapping', (

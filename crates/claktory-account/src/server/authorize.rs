@@ -23,6 +23,9 @@ use crate::protocol::*;
 const STARTS_PER_EMAIL: u32 = 5;
 /// Requests to join an address may start an hour.
 const STARTS_PER_IP: u32 = 10;
+/// Where an email's starts are counted, and over how many seconds.
+const STARTS_KEY: &str = "authorize-hour";
+const STARTS_PERIOD: i64 = 3600;
 
 fn unauthorized() -> ApiError {
     ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", "This request isn't signed by the computer that asked.")
@@ -42,6 +45,14 @@ fn two_at_once() -> ApiError {
         "two_at_once",
         "Two computers asked to join this account at the same time, so neither was added. Start again.",
     )
+}
+
+/// A request to join that ended unused, declined or run out, gives back
+/// the start it took from its email's limit, so the person can ask again
+/// at once.
+fn give_back_start(service: &Service, asked: &db::Authorization) -> Result<(), ApiError> {
+    db::give_back(&service.db(), &db::email_key(STARTS_KEY, &asked.email), asked.started, STARTS_PERIOD)?;
+    Ok(())
 }
 
 fn expired() -> ApiError {
@@ -143,7 +154,7 @@ pub(super) async fn start(service: &Service, call: &Call) -> Result<Reply, ApiEr
     }
     let key = key.ok_or_else(unauthorized)?;
     service.limit(&[
-        (&db::email_key("authorize-hour", &email), 3600, STARTS_PER_EMAIL),
+        (&db::email_key(STARTS_KEY, &email), STARTS_PERIOD, STARTS_PER_EMAIL),
         (&format!("authorize-ip:{}", call.ip), 3600, STARTS_PER_IP),
     ])?;
     signed_by(service, call, &key, unauthorized)?;
@@ -228,11 +239,16 @@ pub(super) fn poll(service: &Service, call: &Call) -> Result<Reply, ApiError> {
     if asked.kind == KIND_MOVE {
         return move_polled(service, &asked, now);
     }
+    if asked.state == "waiting" && asked.expires <= now && db::expire_authorization(&service.db(), &asked.id, now)? {
+        give_back_start(service, &asked)?;
+    }
     match asked.state.as_str() {
         "waiting" if asked.expires > now => return Err(pending(&asked.id, asked.expires - now)),
         "declined" => return Err(ApiError::new(StatusCode::FORBIDDEN, "access_denied", "The person declined this computer.")),
         "two_at_once" => return Err(two_at_once()),
-        "approved" => {}
+        // Kept for a week now it ended, for History: signing in on it stays
+        // as short as it was.
+        "approved" if now < asked.expires + AUTHORIZE_LIFETIME => {}
         _ => return Err(expired()),
     }
     if db::backend_key_retired(&service.db(), &asked.backend_key)? {
@@ -438,6 +454,9 @@ pub(super) async fn decide(service: &Service, call: &Call, id: &str) -> Result<R
             return Err(expired());
         }
         db::log_authorization(&service.db(), &asked.account_id, &asked.id, "declined", &call.ip, now)?;
+        if asked.kind != KIND_MOVE {
+            give_back_start(service, &asked)?;
+        }
         tracing::info!("declined: a computer asking to join account {}", asked.account_id);
         return Ok(Reply::json(&serde_json::json!({})));
     }
@@ -536,9 +555,12 @@ fn allowed_by_a_claktory(
 
 /// Once the account has a DM identity its devices set up before the
 /// request, by a device never vouched for, the approver must be on its
-/// current signed device list too, as the worker holds it. A service
-/// without a worker checks nothing here; a worker that can't be asked
-/// decides nothing.
+/// current signed device list too, as the worker holds it. An identity
+/// the worker doesn't know the maker of (made before it kept `set_by`)
+/// restricts nothing: its account has only the baseline rule, any device
+/// signed in by email, until a new security key or a backfill names who
+/// made it. A service without a worker checks nothing here; a worker
+/// that can't be asked decides nothing.
 async fn on_the_dm_list(service: &Service, device: &db::Device, asked: &db::Authorization) -> Result<(), ApiError> {
     let listed = match apps::device_listed(service, &device.account_id, &device.account_key).await {
         Ok(Some(listed)) => listed,
@@ -558,17 +580,52 @@ async fn on_the_dm_list(service: &Service, device: &db::Device, asked: &db::Auth
     let older = listed.since.is_none_or(|since| since < asked.started.saturating_mul(1000));
     let by_the_person = match listed.set_by.as_deref() {
         Some(set_by) => !db::ever_vouched(&service.db(), set_by)?,
-        None => true,
+        None => false,
     };
     if older && by_the_person && !listed.listed {
-        return Err(not_allowed("not on the account's DM device list"));
+        tracing::warn!("an approval refused: not on the account's DM device list");
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "not_on_messages_devices",
+            "First add this device to Your devices in People: on a device already there, choose Add a device… in People. Then approve this again.",
+        ));
     }
     Ok(())
 }
 
-/// `GET /v1/claktories/authorizations`.
+/// `GET /v1/claktories/authorizations`: the request waiting, and those
+/// that stopped lately, as their cards showed them.
 pub(super) fn waiting(service: &Service, call: &Call) -> Result<Reply, ApiError> {
     let claktory = super::api::authenticate(service, call)?;
-    let waiting = db::authorizations_waiting(&service.db(), &claktory.account_id, service.now())?;
-    Ok(Reply::json(&ClaktoryAuthorizations { waiting }))
+    let now = service.now();
+    let conn = service.db();
+    let waiting = db::authorizations_waiting(&conn, &claktory.account_id, now)?;
+    let mut ended = Vec::new();
+    for asked in db::authorizations_ended(&conn, &claktory.account_id, now, ENDED_KEPT)? {
+        // Its own way in isn't news to it.
+        if asked.claktory_id == claktory.id {
+            continue;
+        }
+        let (how, by, at) = match asked.state.as_str() {
+            "approved" | "spent" => (AuthorizationEnding::Approved, asked.approver.clone(), asked.decided),
+            "declined" => (AuthorizationEnding::Declined, asked.declined_by.clone(), asked.decided),
+            "two_at_once" => (AuthorizationEnding::TwoAtOnce, None, asked.decided),
+            // Run out when it expired, whenever its computer polled since.
+            _ => (AuthorizationEnding::Expired, None, Some(asked.expires)),
+        };
+        let answered_by = match by {
+            Some(key) => db::device(&conn, &key)?.filter(|by| by.account_id == asked.account_id).map(|by| clean_card_name(&by.name)),
+            None => None,
+        };
+        ended.push(AuthorizationEnded {
+            id: asked.id,
+            how,
+            seen: AuthorizationSeen { ip: asked.ip, network: asked.network, place: asked.place },
+            says: AuthorizationSays { name: asked.name, platform: asked.platform, version: asked.version },
+            started: asked.started,
+            ended: at.unwrap_or(asked.expires),
+            answered_by: answered_by.unwrap_or_default(),
+        });
+    }
+    Ok(Reply::json(&ClaktoryAuthorizations { waiting, ended: Some(ended) }))
 }

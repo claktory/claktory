@@ -3,6 +3,7 @@
 // does in the conversation: on the Mac's page, in the chip's drop-down and
 // on a phone, without closing and opening it again.
 import 'package:factory_app/ask_card.dart';
+import 'package:factory_app/controls.dart' show Button;
 import 'package:factory_app/inbox.dart' show NeedsYouChip;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/scope.dart';
@@ -82,11 +83,23 @@ Workspace _workspace({
 /// it starts or stops working).
 Future<void> _done(WidgetTester tester, Harness harness, int at) async {
   await tester.ensureVisible(find.text('Step $at of 7'));
-  // The card's own Done, its primary button (not the page's).
+  // Its Done: the card's own, or the dock's where a request shows alone
+  // (never the page's).
+  final own = find.descendant(
+    of: find.byType(AskPersonCard),
+    matching: find.text('Done'),
+  );
   await tester.tap(
-    find
-        .descendant(of: find.byType(AskPersonCard), matching: find.text('Done'))
-        .last,
+    own.evaluate().isNotEmpty
+        ? own.last
+        : find
+              .descendant(
+                of: find.byWidgetPredicate(
+                  (w) => w is Button && w.label == 'Done',
+                ),
+                matching: find.text('Done'),
+              )
+              .last,
   );
   await tester.pump();
   final answer = harness.last.answerAsk;
@@ -232,11 +245,26 @@ void main() {
     await settle(tester);
     expect(find.text('Step 6 of 7'), findsOneWidget);
 
+    // Words typed with the keyboard up; Done takes it down, so the next
+    // step isn't under it.
+    await tester.showKeyboard(find.byType(EditableText).last);
+    await tester.enterText(find.byType(EditableText).last, 'Found it');
+    await pumpFrames(tester);
     // Still waiting on step 7: it stays.
     await _done(tester, harness, 6);
     await tester.pump(const Duration(seconds: 1));
     await settle(tester);
     expect(find.text('Step 6 of 7'), findsNothing);
     expect(find.text('Step 7 of 7'), findsOneWidget);
+    expect(
+      harness.backend.sent.lastWhere((m) => m.hasAnswerAsk()).answerAsk.text,
+      'Found it',
+    );
+    expect([
+      for (final field in tester.widgetList<EditableText>(
+        find.byType(EditableText),
+      ))
+        if (field.focusNode.hasFocus) field,
+    ], isEmpty);
   });
 }

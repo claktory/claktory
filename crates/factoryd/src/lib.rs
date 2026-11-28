@@ -2,6 +2,7 @@
 //! protocol defined in `proto/factory/v1/factory.proto`.
 
 mod account;
+mod activity;
 mod answered_on;
 mod annotations;
 mod app_archive;
@@ -17,6 +18,7 @@ pub mod browser_runner;
 pub mod browser_host;
 mod calls;
 mod card_actions;
+mod card_text;
 mod command_cards;
 mod catalog;
 pub mod channel;
@@ -30,6 +32,7 @@ mod credit;
 #[doc(hidden)]
 pub mod connectors;
 mod decisions;
+mod delivery;
 pub mod diagnostics;
 pub mod disk;
 #[doc(hidden)]
@@ -42,10 +45,13 @@ mod explorer;
 mod explorer_watch;
 mod file_watch;
 pub mod log_file;
+#[doc(hidden)]
+pub mod browser_hours;
 mod browser_switches;
 mod extensions;
 pub mod factory;
 mod find;
+mod focus_layout;
 mod focus_mode;
 pub mod fork;
 mod forward;
@@ -92,11 +98,13 @@ mod provider_waits;
 pub mod remote;
 mod repeats;
 #[doc(hidden)]
+mod review_since;
 pub mod review_watch;
 mod rivet_reach;
 mod runner;
 mod runs;
 mod seals;
+mod shortcuts;
 mod service;
 mod sketch;
 pub mod speech;

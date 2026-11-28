@@ -7,6 +7,9 @@ import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/widgets.dart';
 
 import 'backend.dart';
+import 'controls.dart' show Button, HoverCard;
+import 'decision.dart' show CommentTyped;
+import 'identity.dart' show Space;
 
 /// The key of [agentId]'s card [askId]: the one its voice drafts and files
 /// are kept by too.
@@ -69,6 +72,13 @@ class CardAnswer {
     this.pressTwice = false,
     this.keep = false,
     this.choices = const [],
+    this.onReply,
+    this.onResolve,
+    this.wordsTakeYes = true,
+    this.leading,
+    this.talkedWith = '',
+    this.rowDocked = false,
+    this.line,
   });
 
   /// The Needs you item the card answers (NeedsYouItem.key: 'agent:kai/7',
@@ -148,6 +158,39 @@ class CardAnswer {
   /// it chosen; choosing sends nothing.
   final List<CardChoice> choices;
 
+  /// Reply: what's typed (and its files) sent as the person's words,
+  /// deciding nothing; null where the card takes no reply or nothing's
+  /// typed to send.
+  final Future<void> Function()? onReply;
+
+  /// Resolve: ends it without deciding, once there's been a talk; null
+  /// where it can't be resolved.
+  final Future<void> Function()? onResolve;
+
+  /// Whether what's typed goes with the yes as the person's comment.
+  /// False for a request that does exactly what it shows (app access, a
+  /// held pipe message, Execute, a pipe start): its yes takes no words, so
+  /// it's off while there are any, and Reply sends them.
+  final bool wordsTakeYes;
+
+  /// Another way to answer it, before the rest of the row (a secret
+  /// request's Other ways…).
+  final CardAction? leading;
+
+  /// Whom the person has talked with on it: the agent whose reply is the
+  /// last turn of its talk, so its yes agrees with that reply; empty
+  /// before any talk.
+  final String talkedWith;
+
+  /// The card keeps its own field (or has none) and leaves its row (the
+  /// leading action, the no and the yes) to a stage's foot: it draws no
+  /// buttons of its own while [PublishesAnswer.bareInDock].
+  final bool rowDocked;
+
+  /// The card's own line for a dock drawing its field (a step's: where
+  /// typed words go, what Can't do this asks), in place of the dock's.
+  final String? line;
+
   /// This answer, as [key]'s.
   CardAnswer withKey(String key) => CardAnswer(
     key: key,
@@ -169,6 +212,13 @@ class CardAnswer {
     pressTwice: pressTwice,
     keep: keep,
     choices: choices,
+    onReply: onReply,
+    onResolve: onResolve,
+    wordsTakeYes: wordsTakeYes,
+    leading: leading,
+    talkedWith: talkedWith,
+    rowDocked: rowDocked,
+    line: line,
   );
 
   /// The same answer, as far as a dock can tell: only a change republishes.
@@ -191,7 +241,24 @@ class CardAnswer {
       filesKey == other.filesKey &&
       pressTwice == other.pressTwice &&
       keep == other.keep &&
-      listEquals(choices, other.choices);
+      listEquals(choices, other.choices) &&
+      (onReply == null) == (other.onReply == null) &&
+      (onResolve == null) == (other.onResolve == null) &&
+      line == other.line &&
+      wordsTakeYes == other.wordsTakeYes &&
+      leading?.label == other.leading?.label &&
+      talkedWith == other.talkedWith &&
+      rowDocked == other.rowDocked;
+}
+
+/// A button of a card's answer other than its yes and no: [label], and
+/// what pressing it does.
+@immutable
+class CardAction {
+  const CardAction(this.label, this.run);
+
+  final String label;
+  final VoidCallback run;
 }
 
 /// One of a card's [CardAnswer.choices]: [label], whether it's the one
@@ -229,10 +296,26 @@ class AnswerDock extends InheritedWidget {
     required this.answer,
     this.draft,
     this.itemKey,
+    this.bare = false,
+    this.reviewOpen = false,
+    this.answerNew = false,
     required super.child,
   });
 
   final ValueNotifier<CardAnswer?> answer;
+
+  /// The file a review card asks about is open above it (focus mode's
+  /// review): the card leaves out the file and its Review.
+  final bool reviewOpen;
+
+  /// Its agent answered on the card's talk since the person last answered
+  /// it there: the answer is marked New, and glows once.
+  final bool answerNew;
+
+  /// The card stands alone on a stage whose header already says whose it
+  /// is (focus mode's): no frame of its own, and no line repeating who
+  /// asks.
+  final bool bare;
 
   /// The Needs you item the dock shows (NeedsYouItem.key): the key of what
   /// its card publishes, which may not know it.
@@ -289,7 +372,27 @@ class AnswerDock extends InheritedWidget {
 
   @override
   bool updateShouldNotify(AnswerDock old) =>
-      answer != old.answer || draft != old.draft || itemKey != old.itemKey;
+      answer != old.answer ||
+      draft != old.draft ||
+      itemKey != old.itemKey ||
+      bare != old.bare ||
+      reviewOpen != old.reviewOpen ||
+      answerNew != old.answerNew;
+}
+
+/// Above a card opened under a head that already says whose and what it
+/// is (a Needs you row, opened): the card has no frame of its own and no
+/// line repeating who asks, and shows its title once. Unlike a bare
+/// [AnswerDock], it keeps its own answer row.
+class UnderHead extends InheritedWidget {
+  const UnderHead({super.key, required super.child});
+
+  /// Whether the card at [context] sits under one.
+  static bool on(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<UnderHead>() != null;
+
+  @override
+  bool updateShouldNotify(UnderHead old) => false;
 }
 
 /// A card's state that publishes its answer into the [AnswerDock] above it,
@@ -306,6 +409,25 @@ mixin PublishesAnswer<T extends StatefulWidget> on State<T> {
   /// and its yes and no to it.
   bool get inDock => _dock != null;
 
+  /// Whether the dock above the card has it stand alone ([AnswerDock.bare]).
+  bool get bareInDock => _dock?.bare ?? false;
+
+  /// Whether the card sits under a head ([UnderHead]).
+  bool get underHead => _underHead;
+  var _underHead = false;
+
+  /// Whether something above says whose and what the card is: no frame of
+  /// its own, no line repeating who asks, its title once. Docking (its
+  /// row and field) follows [bareInDock] alone.
+  bool get bare => bareInDock || underHead;
+
+  /// Whether the file the card asks to have reviewed is open above it
+  /// ([AnswerDock.reviewOpen]).
+  bool get reviewOpenInDock => _dock?.reviewOpen ?? false;
+
+  /// Whether its agent's answer on the talk is new ([AnswerDock.answerNew]).
+  bool get answerNewInDock => _dock?.answerNew ?? false;
+
   /// The dock's draft for card [key], else [CardDrafts]' own.
   TextEditingController? dockDraft(String key) => _dock?.draft?.call(key);
 
@@ -313,6 +435,7 @@ mixin PublishesAnswer<T extends StatefulWidget> on State<T> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     _dock = AnswerDock.of(context);
+    _underHead = UnderHead.on(context);
   }
 
   /// Publishes [answerNow] into the dock: call it in build.
@@ -345,6 +468,23 @@ mixin PublishesAnswer<T extends StatefulWidget> on State<T> {
 /// A card's field before anything's typed: where the words go.
 String replyPlaceholder(String agent) => 'Reply to $agent';
 
+/// The line once words are typed on a request whose [yes] and [no] take
+/// them as the person's comment; [tap] where there's no Return to press.
+String wordsGoLine(String yes, String no, {required bool tap}) => tap
+    ? 'Your words go with $yes or $no, or tap Reply to send them without '
+          'deciding.'
+    : 'Your words go with $yes or $no. ↩ replies without deciding.';
+
+/// The line once words are typed on a request whose [yes] does exactly
+/// what it shows, and so takes none.
+String wordsCantGoLine(String yes) =>
+    "$yes can't take words here. Reply sends them.";
+
+/// The line after a talk that ended on [agent]'s reply: [yes] agrees
+/// with it.
+String agreesLine(String yes, String agent) =>
+    "$yes means you agree with $agent's last reply.";
+
 /// The line once words are typed on a plain card, whose buttons gave way to
 /// Submit: [verbing] is the card's own yes ("approving", "allowing",
 /// "sending").
@@ -359,3 +499,50 @@ const drawingGoesLine = 'Your drawing goes with it.';
 String commentsGoLine(int n) => n == 1
     ? 'Your comment on the file goes too.'
     : 'Your $n comments on the file go too.';
+
+/// Reply beside a card's field: sends what's typed in [controller] (or
+/// [holdsFiles], files alone) as the person's words, deciding nothing;
+/// off while [onReply] is null (the card busy) or there's nothing to send.
+/// [attach], the paperclip, after it.
+class ReplyButton extends StatelessWidget {
+  const ReplyButton({
+    super.key,
+    required this.controller,
+    required this.onReply,
+    this.holdsFiles = false,
+    this.attach,
+  });
+
+  final TextEditingController controller;
+  final VoidCallback? onReply;
+  final bool holdsFiles;
+  final Widget? attach;
+
+  @override
+  Widget build(BuildContext context) {
+    final reply = CommentTyped(
+      controller: controller,
+      builder: (context, typed) => HoverCard(
+        card: (context) => const Text('Reply · ↩'),
+        child: Button(
+          label: 'Reply',
+          onPressed: onReply == null || !(typed || holdsFiles) ? null : onReply,
+        ),
+      ),
+    );
+    final attach = this.attach;
+    if (attach == null) return reply;
+    // As tall as its buttons: a finger's button fills the height it's
+    // given.
+    return IntrinsicHeight(
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          reply,
+          const SizedBox(width: Space.xs),
+          attach,
+        ],
+      ),
+    );
+  }
+}

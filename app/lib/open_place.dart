@@ -1,7 +1,13 @@
 import 'package:clock/clock.dart';
 import 'package:flutter/widgets.dart';
 
-import 'app_dock.dart' show closeExpandedApp;
+import 'agent_menu.dart' show showAgentSettings;
+import 'app_dock.dart' show closeExpandedApp, openAppsTab;
+import 'chats.dart' show openChat;
+import 'controls.dart' show showModal;
+import 'explorer.dart' show openFile;
+import 'forms.dart' show ProjectSettingsForm;
+import 'pipes.dart' show openPipe;
 import 'backend.dart';
 import 'checklist_reply.dart' show showChecklistItem;
 import 'ipad/workbench.dart' show WorkbenchScope;
@@ -53,12 +59,82 @@ final class OpenTask extends AgentTarget {
   final String task;
 }
 
+/// [agent]'s conversation at its entry [seq] (0: at its end).
+final class OpenEntry extends AgentTarget {
+  const OpenEntry(super.agent, this.seq);
+
+  final int seq;
+}
+
+/// [agent]'s settings.
+final class OpenAgentSettings extends AgentTarget {
+  const OpenAgentSettings(super.agent);
+}
+
+/// The chat [chat].
+final class OpenChat extends OpenTarget {
+  const OpenChat(this.chat);
+
+  final String chat;
+}
+
+/// Settings → Secrets, at the secret named [name].
+final class OpenSecret extends OpenTarget {
+  const OpenSecret(this.name);
+
+  final String name;
+}
+
+/// Settings → Devices, at the device [device].
+final class OpenDevice extends OpenTarget {
+  const OpenDevice(this.device);
+
+  final String device;
+}
+
+/// A section of Settings, by its id ("secrets", "general"); "apps" is the
+/// Marketplace's Apps, "activity" Device activity.
+final class OpenSettings extends OpenTarget {
+  const OpenSettings(this.section);
+
+  final String section;
+}
+
+/// The pipe [pipe].
+final class OpenPipe extends OpenTarget {
+  const OpenPipe(this.pipe);
+
+  final String pipe;
+}
+
+/// The project [project]'s settings.
+final class OpenProject extends OpenTarget {
+  const OpenProject(this.project);
+
+  final String project;
+}
+
+/// The file at [path], in a viewer.
+final class OpenFile extends OpenTarget {
+  const OpenFile(this.path);
+
+  final String path;
+}
+
+/// The app [app], in the Marketplace's Apps.
+final class OpenApp extends OpenTarget {
+  const OpenApp(this.app);
+
+  final String app;
+}
+
 /// Why [target] can't be opened now, in a sentence ("This item was
 /// deleted."), or null when it can.
 Future<String?> whyGone(Backend backend, OpenTarget target) async {
   if (target is AgentTarget && backend.workspace.agent(target.agent) == null) {
     return 'This agent was deleted.';
   }
+  final workspace = backend.workspace.workspace;
   switch (target) {
     case OpenAgent():
       return null;
@@ -84,6 +160,32 @@ Future<String?> whyGone(Backend backend, OpenTarget target) async {
           ) ??
           false;
       return found ? null : 'This task has ended.';
+    case OpenEntry() || OpenAgentSettings() || OpenSettings() || OpenFile():
+      return null;
+    case OpenChat(:final chat):
+      return workspace.chats.any((each) => each.id == chat)
+          ? null
+          : 'This chat was deleted.';
+    case OpenSecret(:final name):
+      return workspace.vault.secrets.any((each) => each.name == name)
+          ? null
+          : 'This secret was deleted.';
+    case OpenDevice(:final device):
+      return workspace.remote.devices.any((each) => each.id == device)
+          ? null
+          : 'This device was removed.';
+    case OpenPipe(:final pipe):
+      return workspace.pipes.any((each) => each.id == pipe)
+          ? null
+          : 'This pipe was deleted.';
+    case OpenProject(:final project):
+      return workspace.projects.any((each) => each.id == project)
+          ? null
+          : 'This project was deleted.';
+    case OpenApp(:final app):
+      return workspace.apps.any((each) => each.id == app)
+          ? null
+          : 'This app was uninstalled.';
   }
 }
 
@@ -137,6 +239,55 @@ void openTarget(BuildContext context, OpenTarget target) {
       if (phone?.pushConversation(agent, panel: 'tasks') ?? false) return;
       ScreenOpener.openConversation(context, agent);
       fireAndLog(backend.openPanel(agent, 'tasks'));
+    case OpenEntry(:final agent, :final seq):
+      if (seq > 0) backend.reveal.reachSeq(agent, seq);
+      if (phone?.pushConversation(agent) ?? false) return;
+      ScreenOpener.openConversation(context, agent);
+    case OpenAgentSettings(:final agent):
+      if (backend.workspace.agent(agent) case final found?) {
+        showAgentSettings(context, found);
+      }
+    case OpenChat(:final chat):
+      final found = backend.workspace.workspace.chats
+          .where((each) => each.id == chat)
+          .firstOrNull;
+      if (found == null) return;
+      openChat(context, found);
+      PhoneNavigation.of(context)?.value = true;
+    case OpenSecret(:final name):
+      AppScope.openSettingsAt(context, 'secrets', setting: 'secret:$name');
+    case OpenDevice(:final device):
+      AppScope.openSettingsAt(context, 'devices', setting: 'device:$device');
+    case OpenSettings(:final section):
+      switch (section) {
+        case 'apps':
+          openAppsTab(context);
+        case 'activity':
+          AppScope.openSettingsAt(context, 'device-activity');
+        default:
+          AppScope.openSettingsAt(context, section);
+      }
+    case OpenPipe(:final pipe):
+      final found = backend.workspace.workspace.pipes
+          .where((each) => each.id == pipe)
+          .firstOrNull;
+      if (found == null) return;
+      openPipe(context, found);
+      PhoneNavigation.of(context)?.value = true;
+    case OpenProject(:final project):
+      final found = backend.workspace.workspace.projects
+          .where((each) => each.id == project)
+          .firstOrNull;
+      if (found == null) return;
+      showModal(
+        context,
+        (context, close) => ProjectSettingsForm(project: found, close: close),
+      );
+    case OpenFile(:final path):
+      openFile(context, path);
+    case OpenApp(:final app):
+      openAppsTab(context);
+      backend.marketplaceApp.value = app;
   }
 }
 

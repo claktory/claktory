@@ -358,7 +358,14 @@ class _PressableState extends State<Pressable> {
         onTapUp: tappable ? (_) => _press(false) : null,
         onTapCancel: tappable ? () => _press(false) : null,
         onSecondaryTap: widget.onSecondaryTap,
-        child: widget.builder(context, _hovered || _pressed),
+        // In a selectable area each text sets the text cursor over itself,
+        // nearer than this region: over a label here, the hand instead.
+        child: tappable
+            ? DefaultSelectionStyle.merge(
+                mouseCursor: SystemMouseCursors.click,
+                child: widget.builder(context, _hovered || _pressed),
+              )
+            : widget.builder(context, _hovered || _pressed),
       ),
     );
   }
@@ -377,11 +384,16 @@ class Button extends StatefulWidget {
     this.semanticLabel,
     this.filled = false,
     this.selected = false,
+    this.danger = false,
   });
 
   final String label;
   final VoidCallback? onPressed;
   final bool primary;
+
+  /// It removes or destroys something: a quiet button whose words are in
+  /// `danger` ("Remove…").
+  final bool danger;
 
   /// A quiet button filled at rest, as it is on a touch screen, where it
   /// must be seen before the pointer finds it (focus mode's Done).
@@ -419,7 +431,7 @@ class _ButtonState extends State<Button> {
     final phone = touchFirst(context);
     final hovered = _hovered || _pressed;
     final Color background;
-    final Color foreground;
+    Color foreground;
     if (widget.primary) {
       background = enabled
           ? palette.text.withValues(alpha: hovered ? 0.88 : 1)
@@ -444,6 +456,9 @@ class _ButtonState extends State<Button> {
           : hovered
           ? palette.text
           : palette.textMuted;
+    }
+    if (widget.danger && enabled && !widget.primary) {
+      foreground = palette.danger;
     }
     // A button to a screen reader (TalkBack, VoiceOver), dimmed while it
     // can't be pressed.
@@ -1117,11 +1132,16 @@ class Select<T> extends StatefulWidget {
     required this.options,
     required this.onChanged,
     this.title,
+    this.shown,
   });
 
   final T value;
   final List<SelectOption<T>> options;
   final ValueChanged<T> onChanged;
+
+  /// What the closed control says for [value], when it isn't its option's
+  /// label ("Device: Matt's iPad" for a row reading "Matt's iPad · iPad").
+  final String Function(T value)? shown;
 
   /// What's chosen, over the phone's sheet of choices ("Model").
   final String? title;
@@ -1239,9 +1259,9 @@ class _SelectState<T> extends State<Select<T>> {
   Widget _control(BuildContext context) {
     final palette = Palette.of(context);
     final phone = touchFirst(context);
-    final label = widget.options.isEmpty
-        ? ''
-        : widget.options[_selectedIndex].label;
+    final label =
+        widget.shown?.call(widget.value) ??
+        (widget.options.isEmpty ? '' : widget.options[_selectedIndex].label);
     return TapRegion(
       groupId: _tapRegion,
       onTapOutside: (_) => _close(),
@@ -2914,6 +2934,7 @@ final _lucide = <String, void Function(Canvas, Paint)>{
   'ellipsis': _drawEllipsis,
   'plus': _drawPlus,
   'terminal': _drawTerminal,
+  'activity': _drawActivity,
   'sparkles': _drawSparkles,
   'git-branch': _drawGitBranch,
   'history': _drawHistory,
@@ -2925,9 +2946,12 @@ final _lucide = <String, void Function(Canvas, Paint)>{
   'gauge': _drawGauge,
   'send': _drawSend,
   'panels-top-left': _drawPanelsTopLeft,
+  'panel-left': _drawPanelLeft,
+  'panel-right': _drawPanelRight,
   'key-round': _drawKeyRound,
   'folder-lock': _drawFolderLock,
   'monitor': _drawMonitor,
+  'keyboard': _drawKeyboard,
   'server': _drawServer,
   'laptop-minimal': _drawLaptopMinimal,
   'smartphone': _drawSmartphone,
@@ -2961,7 +2985,24 @@ final _lucide = <String, void Function(Canvas, Paint)>{
   'calendar': _drawCalendar,
   'puzzle': _drawPuzzle,
   'stamp': _drawStamp,
+  'file': _drawFile,
+  'file-pen': _drawFilePen,
+  'arrow-up-right': _drawArrowUpRight,
 };
+
+final _drawArrowUpRight = _paths(const ['M7 7h10v10', 'M7 17 17 7']);
+
+final _drawFile = _paths(const [
+  'M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z',
+  'M14 2v4a2 2 0 0 0 2 2h4',
+]);
+
+final _drawFilePen = _paths(const [
+  'M12.5 22H18a2 2 0 0 0 2-2V7l-5-5H6a2 2 0 0 0-2 2v9.5',
+  'M14 2v4a2 2 0 0 0 2 2h4',
+  'M13.378 15.626a1 1 0 1 0-3.004-3.004l-5.01 5.012a2 2 0 0 0-.506.854'
+      'l-.837 2.87a.5.5 0 0 0 .62.62l2.87-.837a2 2 0 0 0 .854-.506z',
+]);
 
 final _drawStamp = _paths(const [
   'M14 13V8.5C14 7 15 7 15 5a3 3 0 0 0-6 0c0 2 1 2 1 3.5V13',
@@ -3139,6 +3180,19 @@ final _drawMonitor = _paths(const [
   'M12 17v4',
 ]);
 
+// Lucide's keyboard: Settings' Shortcuts.
+final _drawKeyboard = _paths(const [
+  'M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z',
+  'M10 8h.01',
+  'M12 12h.01',
+  'M14 8h.01',
+  'M16 12h.01',
+  'M18 8h.01',
+  'M6 8h.01',
+  'M7 16h10',
+  'M8 12h.01',
+]);
+
 // Lucide's server: a computer asking to join the account.
 final _drawServer = _paths(const [
   'M4 2h16a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z',
@@ -3244,6 +3298,16 @@ final _drawPanelsTopLeft = _paths(const [
   'M9 21V9',
 ]);
 
+final _drawPanelLeft = _paths(const [
+  'M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z',
+  'M9 3v18',
+]);
+
+final _drawPanelRight = _paths(const [
+  'M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z',
+  'M15 3v18',
+]);
+
 final _drawGauge = _paths(const ['m12 14 4-4', 'M3.34 19a10 10 0 1 1 17.32 0']);
 
 final _drawGlobe = _paths(const [
@@ -3302,6 +3366,11 @@ final _drawSparkles = _paths(const [
 final _drawArrowLeft = _paths(const ['m12 19-7-7 7-7', 'M19 12H5']);
 
 final _drawTerminal = _paths(const ['m4 17 6-6-6-6', 'M12 19h8']);
+
+final _drawActivity = _paths(const [
+  'M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0'
+      'L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2',
+]);
 
 final _drawPlus = _paths(const ['M5 12h14', 'M12 5v14']);
 

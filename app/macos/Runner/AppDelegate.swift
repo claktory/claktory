@@ -20,6 +20,7 @@ class AppDelegate: FlutterAppDelegate {
     // MainMenu.xib says "About APP_NAME", "Hide APP_NAME", "Quit APP_NAME".
     if let menu = NSApp.mainMenu { Self.name(menu) }
     MainFlutterWindow.addZoomItems()
+    MainFlutterWindow.addUpdateItem()
     super.applicationWillFinishLaunching(notification)
   }
 

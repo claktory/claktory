@@ -64,7 +64,7 @@ async fn a_signed_in_claktory_vouches_for_the_app_on_its_computer_once() {
     let answer = verify(&instance, &mac, &vouched).await;
     assert_eq!(answer.status, 200, "{}", answer.text());
     let account: DeviceAccount = answer.json();
-    let expected = DeviceAccount { account_id: signed_in.account_id, email: "matt@example.com".into(), name: "Matt's MacBook Pro".into() };
+    let expected = DeviceAccount { account_id: signed_in.account_id, email: "matt@example.com".into(), name: "Matt's MacBook Pro".into(), vouched: true };
     assert_eq!(account, expected);
     assert_eq!(me(&instance, &mac).await, "signed in");
     assert_eq!(verify(&instance, &mac, &vouched).await.error(), "code_expired", "once");

@@ -38,6 +38,7 @@ use Reach::{Config, Person, Tool, View};
 const SIGN_IN: &str = "the person's own accounts: only they sign in or out";
 const VAULT: &str = "only the person adds secret values or sets the vault's protections";
 const CARD: &str = "the person's answer to a request or a question";
+const BROWSER_HOURS: &str = "when agents may act in their browsers: a limit on agents no agent sets";
 const VOICE: &str = "the person's own words";
 const DRAWING: &str = "the person's own drawing";
 const CHAT: &str = "chats are the person's, and agents can't see them";
@@ -68,6 +69,7 @@ pub(crate) fn reach(body: &Body) -> Vec<Reach> {
         Body::RestoreSettings(_) => vec![Config(&[])],
         Body::SetHighlights(_) => vec![Config(&["highlights"])],
         Body::SetAttribution(_) => vec![Config(&["attribution"])],
+        Body::SetShortcut(_) => vec![Config(&["shortcuts"])],
         Body::SetZoom(_) => vec![Config(&["display.zoom"])],
         Body::SetFileCache(_) => vec![Config(&["display.file_cache"])],
         Body::PinAgent(_) | Body::UnpinAgent(_) => vec![Config(&["pinned_agents"])],
@@ -97,6 +99,7 @@ pub(crate) fn reach(body: &Body) -> Vec<Reach> {
         Body::ShowRecoveryCodes(_) | Body::KeepRecoveryCodes(_) => vec![Person(CODES)],
         // Page text (Fugo 36686): never read untainted through View.
         Body::ListErrandLog(_) => vec![Person(BROWSER)],
+        Body::SetBrowserHours(_) => vec![Person(BROWSER_HOURS)],
         // Refused for everyone since browser-simple (agents open their own
         // browser, and none is contained for it): kept for older apps.
         Body::OpenErrand(_) | Body::SetAgentContained(_) => vec![Person(BROWSER)],
@@ -106,6 +109,8 @@ pub(crate) fn reach(body: &Body) -> Vec<Reach> {
         Body::SelectAgent(_)
         | Body::WatchTranscript(_)
         | Body::SetFocusMode(_)
+        | Body::SetFocusLayout(_)
+        | Body::DiffReviewFile(_)
         | Body::FocusProject(_)
         | Body::ExpandFolder(_)
         | Body::ShowAllFiles(_)

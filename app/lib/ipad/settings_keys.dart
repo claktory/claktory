@@ -5,6 +5,7 @@
 // from every text field.
 import 'package:flutter/widgets.dart';
 
+import '../settings_view.dart' show SectionSearch;
 import 'workbench.dart' show WorkbenchFocus, WorkbenchScope;
 
 /// Puts the keys in Settings' search field: settings_view.dart handles it,
@@ -29,6 +30,12 @@ class WorkbenchSettings extends StatefulWidget {
 class _WorkbenchSettingsState extends State<WorkbenchSettings> {
   WorkbenchFocus? _focus;
 
+  /// Which field ⌘F goes to: a section with its own search (Device
+  /// activity) retitles the menu's ⌘F while it shows.
+  SectionSearch? _search;
+
+  void _searchChanged() => _focus?.settingsChanged();
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
@@ -36,10 +43,14 @@ class _WorkbenchSettingsState extends State<WorkbenchSettings> {
     // Not depending on it: the workbench's changes needn't rebuild Settings.
     _focus = context.getInheritedWidgetOfExactType<WorkbenchScope>()?.notifier
       ?..showSettings(context);
+    if (_focus != null) {
+      _search = SectionSearch.maybeOf(context)?..addListener(_searchChanged);
+    }
   }
 
   @override
   void dispose() {
+    _search?.removeListener(_searchChanged);
     _focus?.hideSettings(context);
     super.dispose();
   }

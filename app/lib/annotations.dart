@@ -12,6 +12,7 @@ import 'backend.dart';
 import 'card_answer.dart' show insteadLine;
 import 'controls.dart';
 import 'decision.dart';
+import 'dictation.dart' show cardWordsIn;
 import 'identity.dart';
 import 'mobile/comment_editor.dart';
 import 'mobile/drawer.dart' show largeText;
@@ -145,10 +146,13 @@ class Moment extends Mark {
 
   /// A media fragment: `t=31.2,45` (a range), `t=31.2` (a moment), with
   /// `&xywh=percent:x,y,w,h` for a region of the frame.
+  /// [value] as it's saved: to the tenth of a second.
+  static double _saved(double value) => (value * 10).round() / 10;
+
   @override
   List<Selector> get selectors {
     String seconds(double value) {
-      final tenths = (value * 10).round() / 10;
+      final tenths = _saved(value);
       return tenths == tenths.roundToDouble()
           ? tenths.round().toString()
           : tenths.toString();
@@ -170,12 +174,13 @@ class Moment extends Mark {
     ];
   }
 
-  /// "0:31–0:45", or "0:31" for a moment.
+  /// "0:31–0:45", or "0:31" for a moment: as saved, so the comment being
+  /// written says the time it will have.
   String get label {
     final end = this.end;
     return end == null || end <= start
-        ? formatTime(start)
-        : '${formatTime(start)}–${formatTime(end)}';
+        ? formatTime(_saved(start))
+        : '${formatTime(_saved(start))}–${formatTime(_saved(end))}';
   }
 
   /// Whether [seconds] is in it (a moment: within half a second of it).
@@ -660,11 +665,19 @@ class CommentsController extends ChangeNotifier {
   }
 
   /// The agent comments go to unless the person picks another: the one
-  /// whose pane shows the file.
-  String get defaultAgent =>
-      backend.workspace.workspace.selectedAgentId.isNotEmpty
-      ? backend.workspace.workspace.selectedAgentId
-      : (backend.workspace.workspace.agents.firstOrNull?.id ?? '');
+  /// the file shows for ([CommentsTo]), else the one whose pane shows it.
+  String get defaultAgent {
+    final to = addressee;
+    if (to != null && to.isNotEmpty) return to;
+    final workspace = backend.workspace.workspace;
+    return workspace.selectedAgentId.isNotEmpty
+        ? workspace.selectedAgentId
+        : (workspace.agents.firstOrNull?.id ?? '');
+  }
+
+  /// The agent whose request the file shows for, as [CommentsTo] above
+  /// its [Commented] says.
+  String? addressee;
 
   /// Drafts on this file, by the agent they're addressed to.
   Map<String, int> get drafts {
@@ -988,6 +1001,21 @@ class Commented extends StatefulWidget {
   State<Commented> createState() => _CommentedState();
 }
 
+/// Where a file shows for an agent's request rather than in its own pane
+/// (focus mode's review, whose agent isn't the one selected): comments on
+/// it go to [agentId] unless the person picks another.
+class CommentsTo extends InheritedWidget {
+  const CommentsTo({super.key, required this.agentId, required super.child});
+
+  final String agentId;
+
+  static String? of(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<CommentsTo>()?.agentId;
+
+  @override
+  bool updateShouldNotify(CommentsTo old) => old.agentId != agentId;
+}
+
 class _CommentedState extends State<Commented> {
   final _stack = GlobalKey();
 
@@ -997,7 +1025,7 @@ class _CommentedState extends State<Commented> {
 
   @override
   Widget build(BuildContext context) {
-    final controller = widget.controller;
+    final controller = widget.controller..addressee = CommentsTo.of(context);
     final phone = isPhoneLayout(context);
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -1211,8 +1239,10 @@ class _Popovers extends StatelessWidget {
       final mark = controller.selection.value;
       // Selected with a finger where text selects the platform's way (an
       // iPad), its own menu has Comment and Suggest already: none float
-      // over it too. A trackpad's selection has no menu, so they do.
-      final menu = touch.value && nativeSelectionHere;
+      // over it too. A trackpad's selection has no menu, so they do, and
+      // so does a moment of a video or a spot of a picture, which no
+      // system menu offers.
+      final menu = touch.value && nativeSelectionHere && mark is Passage;
       if (mark != null && !mark.isEmpty && !menu) {
         return _Popover(
           anchor: local(controller.rectOf(mark)) ?? fallback,
@@ -2027,15 +2057,19 @@ class _DecideState extends State<_Decide> {
     super.dispose();
   }
 
-  void _decide({required bool accept}) => widget.controller.decide(
-    widget.thread,
-    accept: accept,
-    comment: _comment.text.trim(),
-  );
+  Future<void> _decide({required bool accept}) async {
+    if (!await cardWordsIn(this, _comment)) return;
+    await widget.controller.decide(
+      widget.thread,
+      accept: accept,
+      comment: _comment.text.trim(),
+    );
+  }
 
   /// The comment into the thread, as a reply: nothing accepted or
   /// rejected. Sent, the field empties for the next.
   Future<void> _reply() async {
+    if (!await cardWordsIn(this, _comment)) return;
     final sent = await widget.controller.decide(
       widget.thread,
       accept: false,
@@ -2059,11 +2093,11 @@ class _DecideState extends State<_Decide> {
     final accept = Button(
       label: own ? 'Apply' : 'Accept',
       primary: true,
-      onPressed: canAccept ? () => _decide(accept: true) : null,
+      onPressed: canAccept ? () => unawaited(_decide(accept: true)) : null,
     );
     final reject = Button(
       label: own ? 'Discard' : 'Reject',
-      onPressed: () => _decide(accept: false),
+      onPressed: () => unawaited(_decide(accept: false)),
     );
     final name = agent?.name ?? 'The agent';
     return Unselectable(

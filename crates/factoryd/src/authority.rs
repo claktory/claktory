@@ -45,6 +45,11 @@ pub enum Authority {
     /// It may send what `local_may` allows, never the boundary set; its
     /// Workspace is stripped as a tool's. Nothing in its Hello upgrades it.
     LocalUncontained,
+    /// The test person: an agent's command acting as the person on the dev
+    /// Claktory of a QA build, with `<home>/qa-person-token`
+    /// (`test_person`). It may send what `test_person_may` allows, never
+    /// the boundary set; its Workspace is stripped as a tool's.
+    TestPerson,
 }
 
 /// The device id a tool connection is welcomed as: never a paired
@@ -119,6 +124,11 @@ pub(crate) fn not_on_windows() -> (v1::ErrorCode, &'static str) {
     (v1::ErrorCode::PersonOnly, "Claktory on Windows can't do this. Do it on your phone, tablet or Mac.")
 }
 
+/// What the test person's Welcome says it can't approve.
+pub(crate) fn test_person_cannot_approve() -> &'static str {
+    BOUNDARY
+}
+
 /// A tool connection's Workspace: the codes and digits it could carry left
 /// out (a pipe's or a move's digits to compare, a provider sign-in's code),
 /// and the no-code setup's requests waiting (an agent can't watch for one
@@ -174,6 +184,10 @@ pub enum Class {
     /// The Windows app's token unless it approves (or answers) a proposal
     /// whose grants change a pipe's settings, which only the person may.
     LocalUnlessPipeGrant,
+    /// The Windows app's token unless it approves a card that turns an
+    /// agent's browser on (`crate::errands::turn_on`), which only the
+    /// person may.
+    LocalUnlessBrowserCard,
     /// Only the person: a paired device, or Claktory's own Mac app. The
     /// boundary set (§9): devices, the tunnel, approving a computer's
     /// sign-in or a move, the account, the recovery key and codes, moves,
@@ -226,6 +240,7 @@ pub fn class(body: &Body) -> Class {
         | Body::SetFolderCollapsed(_)
         | Body::SetHighlights(_)
         | Body::SetAttribution(_)
+        | Body::SetShortcut(_)
         | Body::PaymentOpened(_)
         | Body::StopTask(_)
         | Body::ChangeMonitor(_)
@@ -292,7 +307,6 @@ pub fn class(body: &Body) -> Class {
         | Body::RemoveSpeechModel(_)
         | Body::RetryVoiceMessage(_)
         | Body::DiscardVoiceMessage(_)
-        | Body::AnswerAsk(_)
         | Body::CreateChat(_)
         | Body::SelectChat(_)
         | Body::SendChatMessage(_)
@@ -381,8 +395,11 @@ pub fn class(body: &Body) -> Class {
         | Body::ListErrandLog(_)
         | Body::OpenErrand(_)
         | Body::SetAgentBrowserLocale(_)
+        | Body::SetBrowserHours(_)
         | Body::ListTimeZones(_)
         | Body::SetFocusMode(_)
+        | Body::SetFocusLayout(_)
+        | Body::DiffReviewFile(_)
         | Body::WatchTranscript(_)
         | Body::DismissAllowNotice(_)
         | Body::SetSecretSites(_)
@@ -465,6 +482,7 @@ pub fn class(body: &Body) -> Class {
             }
         }
         Body::DecideProposal(_) => Class::LocalUnlessPipeGrant,
+        Body::AnswerAsk(_) => Class::LocalUnlessBrowserCard,
     }
 }
 
@@ -481,8 +499,145 @@ pub(crate) fn local_may(factory: &crate::Factory, body: &Body) -> bool {
             }
             _ => true,
         },
+        Class::LocalUnlessBrowserCard => match body {
+            Body::AnswerAsk(answer) => !crate::errands::turn_on::answer_turns_browser_on(factory, answer),
+            _ => true,
+        },
         Class::Person => false,
     }
+}
+
+/// Why the test person can't send something.
+const BOUNDARY: &str = "A test person can't do this: devices, codes, the account, moves, pipes and direct messages are the person's alone.";
+const SECRETS: &str = "A test person can't release, show or grant secrets.";
+const ADD_SECRETS: &str = "A test person can't add secrets to this Claktory: try the vault in a QA sandbox.";
+const HANDOFFS: &str = "A test person can't take a browser handoff or sign the browser out of a site.";
+const COMMANDS: &str = "A test person can't run commands on this computer.";
+const PIPES: &str = "A test person can't approve a change to a pipe.";
+const PLANS: &str = "A test person can't change how Claktory uses your plans.";
+const BROWSER_CONTROL: &str = "A test person can't stand in for the app's browser control.";
+const SIGN_INS: &str = "A test person can't change your model sign-ins.";
+const OFF_THE_COMPUTER: &str = "A test person can't send anything off this computer.";
+const THE_COMPUTER: &str = "A test person can't change how this computer runs Claktory.";
+const BROWSER_HOURS: &str = "A test person can't change browser hours.";
+
+/// What the test person may send, by the message alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TestPersonRule {
+    May,
+    Refused(&'static str),
+    /// As the Windows app's token: not a proposal that widens a pipe.
+    UnlessPipeGrant,
+    /// Approving or answering a card: by what the card does.
+    ByCard,
+}
+
+/// `TestPersonRule` for `body`: what the Windows app's token may send
+/// (`local_may`), the ordinary session, less what releases a secret, takes
+/// a browser handoff, runs a command as the person or spends their plans.
+/// Anything only the person sends (`Class::Person`), including messages
+/// added later, is refused.
+fn test_person_rule(body: &Body) -> TestPersonRule {
+    use TestPersonRule::{ByCard, May, Refused, UnlessPipeGrant};
+    match class(body) {
+        Class::Person | Class::LocalBeforeFirstSignIn => return Refused(BOUNDARY),
+        Class::LocalUnlessPipeGrant => return UnlessPipeGrant,
+        Class::Tool | Class::Local | Class::LocalUnlessBrowserCard => {}
+    }
+    match body {
+        Body::RevealSecret(_)
+        | Body::GrantSecret(_)
+        | Body::SetSecretSites(_)
+        | Body::SetSecretAskEachTime(_)
+        | Body::SetAppSecret(_)
+        | Body::DecideSecretApproval(_) => Refused(SECRETS),
+        Body::DecideSecretRequest(decision) if decision.approve => Refused(SECRETS),
+        Body::CreateSecret(_) | Body::ImportEnv(_) | Body::DeriveSecret(_) | Body::StartConnect(_) | Body::FinishConnect(_) => {
+            Refused(ADD_SECRETS)
+        }
+        Body::SignOutAgentBrowserAccount(_) | Body::PaymentOpened(_) => Refused(HANDOFFS),
+        Body::BrowserCapability(_) | Body::BrowserGrant(_) | Body::BrowserResult(_) | Body::BrowserHeartbeat(_) | Body::BrowserStop(_) => {
+            Refused(BROWSER_CONTROL)
+        }
+        Body::UseUsageReset(_) | Body::SetUsageAutoContinue(_) => Refused(PLANS),
+        Body::StartLogin(_)
+        | Body::AnswerLogin(_)
+        | Body::CancelLogin(_)
+        | Body::SignOut(_)
+        | Body::MoveAccount(_)
+        | Body::UpdateAccount(_) => Refused(SIGN_INS),
+        Body::ReportReply(_) | Body::SendDiagnostics(_) | Body::RegisterNotifications(_) => Refused(OFF_THE_COMPUTER),
+        Body::DismissAllowNotice(_) => Refused(BOUNDARY),
+        Body::SetBrowserHours(_) => Refused(BROWSER_HOURS),
+        Body::SetKeepAwake(_) | Body::SetLidClosed(_) | Body::StopEngine(_) | Body::RestoreBackendService(_) => Refused(THE_COMPUTER),
+        Body::AnswerAsk(answer) if !answer.dismiss && !answer.reply && !answer.resolve => ByCard,
+        _ => May,
+    }
+}
+
+/// Whether the test person may approve a card that makes `action` when
+/// approved (none: a question, a review, a procedure's step).
+fn test_person_may_approve(action: Option<&crate::card_actions::Action>) -> Result<(), &'static str> {
+    use crate::card_actions::Action;
+    match action {
+        None | Some(Action::UninstallApp { .. } | Action::Browser(_)) => Ok(()),
+        Some(Action::Execute(_)) => Err(COMMANDS),
+        Some(Action::Handoff { .. } | Action::BrowserSignOut { .. }) => Err(HANDOFFS),
+        Some(Action::AutoContinue { .. }) => Err(PLANS),
+        Some(
+            Action::Pipe(_)
+            | Action::GroupPipe { .. }
+            | Action::Share { .. }
+            | Action::ShowShare { .. }
+            | Action::ReleaseReader { .. }
+            | Action::DecideReports { .. }
+            | Action::ApprovePipe(_)
+            | Action::TrustPipe(_),
+        ) => Err(PIPES),
+    }
+}
+
+/// Whether the test person may approve a proposal that has Rivet use
+/// `tool` once: an app's access or its removal, and nothing else.
+fn test_person_may_grant(tool: &str) -> Result<(), &'static str> {
+    match tool {
+        crate::apps::access::SET_TOOL | crate::card_actions::UNINSTALL_TOOL => Ok(()),
+        crate::card_actions::AUTO_CONTINUE_TOOL => Err(PLANS),
+        _ => Err(PIPES),
+    }
+}
+
+/// Whether the test person (`Authority::TestPerson`) may send `body`, for
+/// this Claktory as it is now; why not, in a sentence, when it may not.
+/// Nothing, once the Claktory holds something real (`nothing_real`), even
+/// on a connection let in before.
+pub(crate) async fn test_person_may(factory: &std::sync::Arc<crate::Factory>, body: &Body) -> Result<(), &'static str> {
+    nothing_real(factory.home.root())?;
+    match test_person_rule(body) {
+        TestPersonRule::May => Ok(()),
+        TestPersonRule::Refused(why) => Err(why),
+        TestPersonRule::UnlessPipeGrant => match body {
+            Body::DecideProposal(decision) if decision.approve || decision.reply => {
+                let Ok(number) = decision.proposal_id.trim().parse::<i64>() else { return Ok(()) };
+                let tools = crate::proposal_grants::tools_asked(&factory.store.db(), number).ok_or(PIPES)?;
+                tools.iter().try_for_each(|tool| test_person_may_grant(tool))
+            }
+            _ => Ok(()),
+        },
+        TestPersonRule::ByCard => match body {
+            Body::AnswerAsk(answer) => {
+                test_person_may_approve(crate::extensions::ask::action_of(factory, &answer.agent_id, answer.seq).await.as_ref())
+            }
+            _ => Ok(()),
+        },
+    }
+}
+
+/// Tests: `test_person_may`.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub async fn test_person_may_for_tests(factory: &std::sync::Arc<crate::Factory>, body: &Body) -> Result<(), &'static str> {
+    test_person_may(factory, body).await
 }
 
 /// Tests: `local_may`.
@@ -542,26 +697,26 @@ compile_error!("The test-hooks feature is for QA builds only (the tests): a rele
 #[cfg(all(feature = "qa-person", not(debug_assertions)))]
 compile_error!("The qa-person feature is for QA builds only: a release build never carries it.");
 
-/// The person tokens of this process's Claktories, by home (tests and QA
-/// builds only): each lets a client in on the loopback port as this
-/// computer's app.
+/// A new token: 32 random bytes, in hex.
 #[cfg(any(feature = "test-hooks", feature = "qa-person"))]
+fn new_token() -> String {
+    let mut token = [0_u8; 32];
+    getrandom::fill(&mut token).expect("random numbers");
+    hex(&token)
+}
+
+/// The person tokens of this process's Claktories, by home (tests only):
+/// each lets a client in on the loopback port as this computer's app.
+#[cfg(feature = "test-hooks")]
 fn person_tokens() -> std::sync::MutexGuard<'static, std::collections::HashMap<PathBuf, String>> {
     static TOKENS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf, String>>> =
         std::sync::LazyLock::new(Default::default);
     TOKENS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-#[cfg(any(feature = "test-hooks", feature = "qa-person"))]
+#[cfg(feature = "test-hooks")]
 fn person_token(home: &Path) -> String {
-    person_tokens()
-        .entry(home.to_owned())
-        .or_insert_with(|| {
-            let mut token = [0_u8; 32];
-            getrandom::fill(&mut token).expect("random numbers");
-            hex(&token)
-        })
-        .clone()
+    person_tokens().entry(home.to_owned()).or_insert_with(new_token).clone()
 }
 
 /// Tests: the token that lets a client in on the loopback port as this
@@ -574,31 +729,136 @@ pub fn person_token_for_test(home: &Path) -> String {
     person_token(home)
 }
 
-/// QA builds: the person token is `<home>/qa-person-token`, where
-/// claktory-qa's driver reads it; kept across restarts, as the tool token.
+/// Where a QA build keeps the QA person's token, in the home's root.
 #[cfg(feature = "qa-person")]
-pub(crate) fn prepare_qa_person(home: &Home) {
-    let path = home.root().join("qa-person-token");
+const QA_PERSON_TOKEN: &str = "qa-person-token";
+
+/// What the QA person's token stands for, by which Claktory this is
+/// (`qa_person_here`).
+#[cfg(any(test, feature = "qa-person"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QaPerson {
+    /// A claktory-qa sandbox, which holds nothing real: the person.
+    Sandbox,
+    /// The dev Claktory: the test person (`Authority::TestPerson`).
+    Dev,
+}
+
+/// The QA person's tokens of this process's Claktories, by home, with what
+/// each stands for: only those `init_qa_person` let have one.
+#[cfg(feature = "qa-person")]
+fn qa_tokens() -> std::sync::MutexGuard<'static, std::collections::HashMap<PathBuf, (String, QaPerson)>> {
+    static TOKENS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf, (String, QaPerson)>>> =
+        std::sync::LazyLock::new(Default::default);
+    TOKENS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether `token` is the QA person's token at `home`, standing for `role`.
+#[cfg(feature = "qa-person")]
+fn is_qa_token(home: &Path, role: QaPerson, token: &str) -> bool {
+    !token.is_empty() && qa_tokens().get(home).is_some_and(|(kept, kept_role)| *kept_role == role && same(kept, token))
+}
+
+/// QA builds, once the home is ready: the QA person's token, in
+/// `<home>/qa-person-token` (kept across restarts, as the tool token), where
+/// claktory-qa's driver reads it, on a QA sandbox or the dev Claktory alone
+/// (`qa_person_here`). Anywhere else there's none, and one left there is
+/// deleted.
+#[cfg(feature = "qa-person")]
+pub fn init_qa_person(home: &Home, port: u16) {
+    let path = home.root().join(QA_PERSON_TOKEN);
+    let (real, dev) = crate::home::account_instance_roots();
+    let role = match qa_person_here(home.root(), port, real.as_deref(), dev.as_deref()) {
+        Ok(role) => role,
+        Err(why) => {
+            tracing::warn!(why, "no QA person on this Claktory");
+            qa_tokens().remove(home.root());
+            if let Err(error) = std::fs::remove_file(&path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::error!(%error, "could not delete a QA person's token left here");
+            }
+            return;
+        }
+    };
     let kept = std::fs::read_to_string(&path).unwrap_or_default();
-    if well_formed(kept.trim()) {
-        person_tokens().insert(home.root().to_owned(), kept.trim().to_owned());
-        return;
+    let token = if well_formed(kept.trim()) {
+        kept.trim().to_owned()
+    } else {
+        let token = new_token();
+        if let Err(error) = crate::remote::write_private(&path, format!("{token}\n").as_bytes()) {
+            tracing::error!(%error, "could not write the QA person's token");
+            return;
+        }
+        token
+    };
+    tracing::info!(?role, "the QA person's token is ready");
+    qa_tokens().insert(home.root().to_owned(), (token, role));
+}
+
+/// What the QA person may be at `home`, served on `port`, given the real
+/// Claktory's folder and the dev one's: the person in a claktory-qa
+/// sandbox, the test person in the dev Claktory, and nothing, with why, in
+/// the real Claktory (its folder, its port or its key) or anywhere else.
+#[cfg(any(test, feature = "qa-person"))]
+fn qa_person_here(home: &Path, port: u16, real: Option<&Path>, dev: Option<&Path>) -> Result<QaPerson, &'static str> {
+    let canonical = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let home = canonical(home);
+    if real.is_some_and(|real| canonical(real) == home) {
+        return Err("this is the real Claktory's folder");
     }
-    let token = person_token(home.root());
-    if let Err(error) = crate::remote::write_private(&path, format!("{token}\n").as_bytes()) {
-        tracing::error!(%error, "could not write the QA person token");
+    if port == crate::home::PORT {
+        return Err("this is the real Claktory's port");
+    }
+    if let Some(real) = real
+        && !another_key(&home, real)
+    {
+        return Err("this Claktory may have the real Claktory's key");
+    }
+    if dev.is_some_and(|dev| canonical(dev) == home) {
+        return Ok(QaPerson::Dev);
+    }
+    if in_sandbox(&home) {
+        return Ok(QaPerson::Sandbox);
+    }
+    Err("this is neither the dev Claktory nor a QA sandbox")
+}
+
+/// Whether `home`'s tunnel key (`remote/iroh.key`) is known to differ from
+/// the real Claktory's at `real`: true when the real one has none; false
+/// when `home`'s can't be read, since a copy of the real Claktory's folder
+/// is the real Claktory wherever it is.
+#[cfg(any(test, feature = "qa-person"))]
+fn another_key(home: &Path, real: &Path) -> bool {
+    let key = |root: &Path| std::fs::read_to_string(root.join("remote/iroh.key")).map(|key| key.trim().to_owned());
+    match (key(home), key(real)) {
+        (_, Err(error)) if error.kind() == std::io::ErrorKind::NotFound => true,
+        (Ok(ours), Ok(real)) => !ours.is_empty() && !same(&ours, &real),
+        _ => false,
     }
 }
 
+/// Whether `home` is a claktory-qa sandbox's: `sandboxes/<name>/home`,
+/// beside the sandbox's `sandbox.json`.
+#[cfg(any(test, feature = "qa-person"))]
+fn in_sandbox(home: &Path) -> bool {
+    let Some(sandbox) = home.parent() else { return false };
+    home.file_name() == Some("home".as_ref())
+        && sandbox.join("sandbox.json").is_file()
+        && sandbox.parent().and_then(Path::file_name) == Some("sandboxes".as_ref())
+}
+
 /// Whether `token` lets a client in as the person on the loopback port:
-/// never, except in test and QA builds.
+/// never, except in test builds, and in QA builds in a claktory-qa sandbox.
 pub(crate) fn is_person_token(home: &Home, token: &str) -> bool {
-    #[cfg(any(feature = "test-hooks", feature = "qa-person"))]
+    if token.is_empty() {
+        return false;
+    }
+    #[cfg(feature = "test-hooks")]
     {
-        if !token.is_empty() && same(&person_token(home.root()), token) {
+        if same(&person_token(home.root()), token) {
             return true;
         }
-        #[cfg(feature = "test-hooks")]
         if let Ok(given) = std::env::var("FACTORY_TEST_PERSON_TOKEN")
             && !given.is_empty()
             && same(&given, token)
@@ -606,8 +866,82 @@ pub(crate) fn is_person_token(home: &Home, token: &str) -> bool {
             return true;
         }
     }
-    let _ = (home, token);
+    #[cfg(feature = "qa-person")]
+    if is_qa_token(home.root(), QaPerson::Sandbox, token) {
+        return true;
+    }
+    let _ = home;
     false
+}
+
+// ---- the test person ----
+
+/// The device id the test person is welcomed as.
+pub const TEST_PERSON_DEVICE: &str = "test-person";
+
+/// Who the test person's messages are from, as agents and the person read it.
+pub(crate) const TEST_PERSON_NAME: &str = "Test person (an agent's command)";
+
+/// Why the test person is turned away while the dev Claktory's vault holds
+/// secrets.
+pub const VAULT_HOLDS_SECRETS: &str = "This Claktory's vault has secrets of yours; a test person can't act here until they're gone.";
+
+/// Why the test person is turned away while the dev Claktory's browser
+/// keeps a sign-in to a real site.
+pub const REAL_SIGN_IN: &str = "This Claktory has a real sign-in in its browser; a test person can't act here until it's forgotten.";
+
+/// Whether `token` is the test person's, on the dev Claktory of a QA build:
+/// None when it isn't; else whether it's let in, or why not while this
+/// Claktory holds something real of the person's (`nothing_real`).
+pub(crate) fn test_person(home: &Home, token: &str) -> Option<Result<(), &'static str>> {
+    #[cfg(feature = "qa-person")]
+    if is_qa_token(home.root(), QaPerson::Dev, token) {
+        return Some(nothing_real(home.root()));
+    }
+    let _ = (home, token);
+    None
+}
+
+/// Whether the Claktory at `home` holds nothing real of the person's that
+/// the test person could reach through its agents: no secret in its vault
+/// and no sign-in to a real site kept by its browser. Model sign-ins don't
+/// count: agents can't read them, and they're how its agents run.
+pub fn nothing_real(home: &Path) -> Result<(), &'static str> {
+    if vault_holds_secrets(home) {
+        return Err(VAULT_HOLDS_SECRETS);
+    }
+    if crate::browser_host::kept_sites(home).iter().any(|site| !test_site(site)) {
+        return Err(REAL_SIGN_IN);
+    }
+    Ok(())
+}
+
+/// Whether the vault at `home` holds a secret, or an identity provider's
+/// account its browser signed in with; one that can't be read counts as
+/// holding them.
+fn vault_holds_secrets(home: &Path) -> bool {
+    let path = home.join("vault/vault.db");
+    if !path.exists() {
+        return false;
+    }
+    let Ok(db) = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else { return true };
+    let count = |table: &str| db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get::<_, i64>(0));
+    !matches!((count("secrets"), count("browser_accounts")), (Ok(0), Ok(0)))
+}
+
+/// Whether `origin` ("https://shop.test:8443", or a cookie's domain such as
+/// ".shop.test") is a test site's: this
+/// computer, or a .test or .localhost name. Never claktory.com: a sign-in
+/// kept there may be the person's own account.
+fn test_site(origin: &str) -> bool {
+    let rest = origin.split_once("://").map_or(origin, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) if !host.ends_with(':') && port.bytes().all(|byte| byte.is_ascii_digit()) => host,
+        _ => authority,
+    };
+    let host = host.trim_matches('.').to_ascii_lowercase();
+    matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]") || host.ends_with(".localhost") || host.ends_with(".test")
 }
 
 // ---- the app's socket ----
@@ -924,7 +1258,6 @@ mod tests {
             Body::SetSecretAskEachTime(v1::SetSecretAskEachTime::default()),
             Body::DecideSecretApproval(v1::DecideSecretApproval::default()),
             Body::RegisterNotifications(v1::RegisterNotifications::default()),
-            Body::AnswerAsk(v1::AnswerAsk::default()),
             Body::LoadPipeMessages(v1::LoadPipeMessages::default()),
             Body::SelectPipe(v1::SelectPipe::default()),
             Body::StartLogin(v1::StartLogin::default()),
@@ -944,6 +1277,7 @@ mod tests {
             assert_eq!(class(&body), Class::LocalBeforeFirstSignIn, "{body:?}");
         }
         assert_eq!(class(&Body::DecideProposal(v1::DecideProposal::default())), Class::LocalUnlessPipeGrant);
+        assert_eq!(class(&Body::AnswerAsk(v1::AnswerAsk::default())), Class::LocalUnlessBrowserCard);
         let person = [
             Body::DecidePipeMessage(v1::DecidePipeMessage::default()),
             Body::ConfirmDevice(v1::ConfirmDevice::default()),
@@ -1019,5 +1353,151 @@ mod tests {
         assert!(path.as_os_str().len() <= SOCKET_PATH_MOST, "{}", path.display());
         assert!(path.parent().and_then(Path::file_name).is_some_and(|name| name.to_string_lossy().starts_with("claktory-")));
         assert_eq!(path, socket_path(&long), "the same every time");
+    }
+
+    /// The QA person stands for the person in a claktory-qa sandbox and for
+    /// the test person on the dev Claktory, and for nothing in the real
+    /// Claktory, by its folder (or a link to it), its port or its key, or
+    /// anywhere else.
+    #[test]
+    fn the_qa_person_is_the_person_in_a_sandbox_the_test_person_on_dev_and_nothing_elsewhere() {
+        let root = std::env::temp_dir().join(format!("qa-person-{}", std::process::id()));
+        let (real, dev, sandbox, elsewhere) =
+            (root.join("user/.factory"), root.join("user/.factory-dev"), root.join("qa/sandboxes/one/home"), root.join("elsewhere"));
+        let key = |home: &Path, key: &str| {
+            std::fs::create_dir_all(home.join("remote")).expect("remote");
+            std::fs::write(home.join("remote/iroh.key"), format!("{key}\n")).expect("key");
+        };
+        key(&real, "aa");
+        key(&dev, "bb");
+        key(&sandbox, "cc");
+        key(&elsewhere, "dd");
+        let here = |home: &Path, port: u16| qa_person_here(home, port, Some(&real), Some(&dev));
+        assert_eq!(here(&dev, 7421), Ok(QaPerson::Dev));
+        assert_eq!(here(&sandbox, 7512), Err("this is neither the dev Claktory nor a QA sandbox"), "no sandbox.json beside it");
+        std::fs::write(root.join("qa/sandboxes/one/sandbox.json"), "{}").expect("sandbox.json");
+        assert_eq!(here(&sandbox, 7512), Ok(QaPerson::Sandbox));
+        assert_eq!(here(&elsewhere, 7600), Err("this is neither the dev Claktory nor a QA sandbox"));
+        assert_eq!(here(&real, 7421), Err("this is the real Claktory's folder"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real, root.join("link")).expect("link");
+            assert_eq!(here(&root.join("link"), 7421), Err("this is the real Claktory's folder"));
+        }
+        assert_eq!(here(&dev, 7420), Err("this is the real Claktory's port"));
+        key(&sandbox, "aa");
+        assert_eq!(here(&sandbox, 7512), Err("this Claktory may have the real Claktory's key"));
+        std::fs::remove_file(dev.join("remote/iroh.key")).expect("removed");
+        assert_eq!(here(&dev, 7421), Err("this Claktory may have the real Claktory's key"), "its own key unread");
+        std::fs::remove_file(real.join("remote/iroh.key")).expect("removed");
+        assert_eq!(here(&dev, 7421), Ok(QaPerson::Dev), "the real one has no key to share");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn only_this_computer_and_dot_test_names_are_test_sites() {
+        for site in ["http://localhost:3000", "https://shop.test", "https://a.b.localhost", "http://127.0.0.1:8080", "http://[::1]:80", "https://Shop.Test.", "shop.test", ".a.localhost"] {
+            assert!(test_site(site), "{site}");
+        }
+        for site in ["https://www.linkedin.com", "https://x.com", "unknown", "https://claktory.com.example.com", "https://shop.test.example.com", "https://localhost.example.com", "https://claktory.com", "https://www.claktory.com", "https://account.claktory.com", "linkedin.com", ".x.com"] {
+            assert!(!test_site(site), "{site}");
+        }
+    }
+
+    /// Every request: the test person sends what an ordinary session does
+    /// (`local_may`), never one only the person sends, nor one that
+    /// releases a secret, runs a command as the person or spends their
+    /// plans; a card's approval goes by the card.
+    #[test]
+    fn the_test_person_sends_only_an_ordinary_sessions_requests() {
+        use prost::Message as _;
+        use TestPersonRule::{ByCard, May, Refused, UnlessPipeGrant};
+        let requests: Vec<Body> = (2..1000)
+            .filter_map(|number: u32| {
+                let mut bytes = Vec::new();
+                prost::encoding::encode_key(number, prost::encoding::WireType::LengthDelimited, &mut bytes);
+                bytes.push(0);
+                v1::ClientMessage::decode(bytes.as_slice()).ok()?.body
+            })
+            .collect();
+        assert!(requests.len() > 200, "{} requests", requests.len());
+        let mut may = 0;
+        for body in &requests {
+            let rule = test_person_rule(body);
+            match class(body) {
+                Class::Person | Class::LocalBeforeFirstSignIn => assert_eq!(rule, Refused(BOUNDARY), "{body:?}"),
+                Class::LocalUnlessPipeGrant => assert_eq!(rule, UnlessPipeGrant, "{body:?}"),
+                Class::Tool | Class::Local | Class::LocalUnlessBrowserCard => may += usize::from(rule == May),
+            }
+        }
+        assert!(may > 150, "{may} allowed");
+        let refused = [
+            Body::RevealSecret(v1::RevealSecret::default()),
+            Body::GrantSecret(v1::GrantSecret::default()),
+            Body::SetSecretSites(v1::SetSecretSites::default()),
+            Body::SetSecretAskEachTime(v1::SetSecretAskEachTime::default()),
+            Body::SetAppSecret(v1::SetAppSecret::default()),
+            Body::DecideSecretApproval(v1::DecideSecretApproval { allow: true, ..Default::default() }),
+            Body::DecideSecretRequest(v1::DecideSecretRequest { approve: true, ..Default::default() }),
+            Body::CreateSecret(v1::CreateSecret::default()),
+            Body::ImportEnv(v1::ImportEnv::default()),
+            Body::DeriveSecret(v1::DeriveSecret::default()),
+            Body::StartConnect(v1::StartConnect::default()),
+            Body::SignOutAgentBrowserAccount(v1::SignOutAgentBrowserAccount::default()),
+            Body::BrowserCapability(v1::BrowserCapability::default()),
+            Body::UseUsageReset(v1::UseUsageReset::default()),
+            Body::SetUsageAutoContinue(v1::SetUsageAutoContinue::default()),
+            Body::StartLogin(v1::StartLogin::default()),
+            Body::SignOut(v1::SignOut::default()),
+            Body::UpdateAccount(v1::UpdateAccount::default()),
+            Body::ReportReply(v1::ReportReply::default()),
+            Body::SendDiagnostics(v1::SendDiagnostics::default()),
+            Body::RegisterNotifications(v1::RegisterNotifications::default()),
+            Body::DismissAllowNotice(v1::DismissAllowNotice::default()),
+            Body::SetKeepAwake(v1::SetKeepAwake::default()),
+            Body::SetLidClosed(v1::SetLidClosed::default()),
+            Body::StopEngine(v1::StopEngine::default()),
+            Body::SetBrowserHours(v1::SetBrowserHours::default()),
+            Body::UpdateAgent(v1::UpdateAgent {
+                extension: Some(v1::ExtensionChange { id: "browser".into(), enabled: Some(true), ..Default::default() }),
+                ..Default::default()
+            }),
+        ];
+        for body in &refused {
+            assert!(matches!(test_person_rule(body), Refused(_)), "{body:?}");
+        }
+        let allowed = [
+            Body::SendMessage(v1::SendMessage::default()),
+            Body::CreateAgent(v1::CreateAgent::default()),
+            Body::UpdateAgent(v1::UpdateAgent::default()),
+            Body::DecideSecretRequest(v1::DecideSecretRequest::default()),
+            Body::AnswerAsk(v1::AnswerAsk { dismiss: true, ..Default::default() }),
+            Body::AnswerAsk(v1::AnswerAsk { reply: true, text: "Why?".into(), ..Default::default() }),
+        ];
+        for body in &allowed {
+            assert_eq!(test_person_rule(body), May, "{body:?}");
+        }
+        assert_eq!(test_person_rule(&Body::AnswerAsk(v1::AnswerAsk::default())), ByCard);
+    }
+
+    #[test]
+    fn the_test_person_approves_a_question_or_an_app_removal_and_no_other_change() {
+        use crate::card_actions::Action;
+        assert_eq!(test_person_may_approve(None), Ok(()));
+        assert_eq!(test_person_may_approve(Some(&Action::UninstallApp { app: "charts".into(), keep_data: true })), Ok(()));
+        assert_eq!(test_person_may_approve(Some(&Action::AutoContinue { on: true })), Err(PLANS));
+        let reader = Action::ReleaseReader { agent: "builder".into(), fresh: false };
+        assert_eq!(test_person_may_approve(Some(&reader)), Err(PIPES));
+    }
+
+    #[test]
+    fn the_test_person_approves_a_proposal_for_an_app_and_no_other_grant() {
+        use crate::card_actions::{AUTO_CONTINUE_TOOL, GROUP_TOOL, PIPE_TOOL, SHARE_TOOL, UNINSTALL_TOOL};
+        assert_eq!(test_person_may_grant(crate::apps::access::SET_TOOL), Ok(()));
+        assert_eq!(test_person_may_grant(UNINSTALL_TOOL), Ok(()));
+        assert_eq!(test_person_may_grant(AUTO_CONTINUE_TOOL), Err(PLANS));
+        for tool in [PIPE_TOOL, GROUP_TOOL, SHARE_TOOL, "a_tool_added_later"] {
+            assert_eq!(test_person_may_grant(tool), Err(PIPES), "{tool}");
+        }
     }
 }

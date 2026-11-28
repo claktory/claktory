@@ -194,7 +194,10 @@ void main() {
       );
       harness.appVersion = '2026.11.18-1700';
       await harness.show(tester);
-      expect(find.text('Claktory 2026.11.18-1700 is ready.'), findsOneWidget);
+      expect(
+        find.textContaining('Claktory 2026.11.18-1700 is ready'),
+        findsOneWidget,
+      );
       expect(
         find.text('Claktory 2026.11.18-1600 · app 2026.11.18-1700'),
         findsOneWidget,
@@ -276,7 +279,7 @@ void main() {
           app: '2026.11.18-1600',
         );
         expect(
-          find.textContaining('Claktory 2026.11.18-1700 is ready.'),
+          find.textContaining('Claktory 2026.11.18-1700 is ready'),
           findsOneWidget,
         );
         await tester.tap(find.text('Update'));
@@ -536,7 +539,7 @@ void main() {
       harness.appVersion = '2026.11.18-1700';
       await harness.show(tester);
       expect(
-        find.textContaining('The working agent picks up where it left off.'),
+        find.text('1 agent is working and will carry on after the update.'),
         findsOneWidget,
       );
     }, variant: desktop);

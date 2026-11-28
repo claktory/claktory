@@ -81,6 +81,8 @@ class Adapters private constructor(private val all: List<AutoCloseable>) : AutoC
             val share = ShareSheet(activity)
             // The system's save dialog, for a text file.
             val saves = TextSave(activity)
+            // The owner's fingerprint, face or screen lock before an approval.
+            val owner = OwnerAuth(activity)
             return Adapters(
                 listOf(
                     // No channel: the system bars' icons, dark on light and light on dark.
@@ -88,7 +90,7 @@ class Adapters private constructor(private val all: List<AutoCloseable>) : AutoC
                     // factory/network: iroh can't see network moves on Android.
                     NetworkPath(messenger, context),
                     // factory/device: what this phone keeps and what it is.
-                    DeviceChannel(messenger, context, attachments, camera, webAuth, share, photos, saves),
+                    DeviceChannel(messenger, context, attachments, camera, webAuth, share, photos, saves, owner),
                     // factory/dm-keys: the keys of end-to-end direct messages.
                     DmKeysChannel(messenger, context),
                     // factory/secret-clipboard: Copy code's secret, cleared only if still there.
@@ -96,6 +98,7 @@ class Adapters private constructor(private val all: List<AutoCloseable>) : AutoC
                     webAuth,
                     share,
                     saves,
+                    owner,
                     // factory/back-gesture: where the system's Back swipe doesn't start (the mic).
                     BackGestureExclusion(messenger, activity),
                     // factory/links: claktory://add?code=… opens the app.

@@ -1,13 +1,19 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
-import 'package:factory_app/controls.dart' show Button, GlyphButton, Toggle;
+import 'package:clock/clock.dart';
+import 'package:factory_app/controls.dart'
+    show Button, GlyphButton, Select, Toggle;
 import 'package:factory_app/history/board.dart' show HistoryBoard;
 import 'package:factory_app/history/controller.dart';
 import 'package:factory_app/history/export.dart';
 import 'package:factory_app/history/export_job.dart';
+import 'package:factory_app/history/pulses.dart' show PulseKind;
+import 'package:factory_app/history/routes.dart' show Routes;
 import 'package:factory_app/history/scene.dart';
+import 'package:factory_app/history/sound.dart';
 import 'package:factory_app/history/timeline.dart';
 import 'package:factory_app/history/view.dart';
 import 'package:factory_app/identity.dart' show TextStyles;
@@ -101,19 +107,37 @@ void main() {
     });
   });
 
-  test('the video fits its length, and steps from the start to the end', () {
+  test('the video fits its length: its card, the peak, the rewind, the '
+      'replay from the start to the end, and its card again', () {
     final replay = loaded();
     final video = ReplayVideo(replay, length: ReplayLength.half);
-    expect(video.frames, inInclusiveRange(30 * replayFps - 2, 30 * replayFps));
+    expect(video.frames, 30 * replayFps);
     final words = ShareWords(video.scene, const ReplayPrivacy());
+    int frame(double seconds) => (seconds * replayFps).round();
+    // The cover: the end card over the team as it ends.
     video.step(0, words);
+    expect(video.part, ReplayPart.cover);
+    expect(video.card, 1);
+    expect(video.time, video.end);
+    expect(video.messages, 6);
+    video.step(frame(1.25), words);
+    expect(video.part, ReplayPart.peak);
+    expect(video.card, closeTo(0.5, 0.05));
+    expect(video.time, video.end);
+    // Running back, faster as it goes.
+    video.step(frame(1.75), words);
+    expect(video.part, ReplayPart.rewind);
+    expect(video.time, lessThan(video.end));
+    expect(video.time, greaterThan((video.from + video.end) / 2));
+    video.step(frame(ReplayVideo.replayStart), words);
+    expect(video.part, ReplayPart.replay);
     expect(video.time, video.timeline.start);
     expect(video.camera, isNotNull);
     expect(video.agents, 1);
     expect(video.messages, 0);
     // Kai fades in over a few frames once there.
     final kaiAt = day1 + 2 * hour;
-    var i = 0;
+    var i = frame(ReplayVideo.replayStart);
     while (video.time < kaiAt) {
       video.step(++i, words);
     }
@@ -132,9 +156,17 @@ void main() {
           .opacity,
       1,
     );
+    // The replay ends as the card comes, 4 seconds before the end.
+    video.step(frame(30 - ReplayVideo.cardFor) - 1, words);
+    expect(video.part, ReplayPart.replay);
+    video.step(frame(30 - ReplayVideo.cardFor + 0.3), words);
+    expect(video.part, ReplayPart.toCard);
+    expect(video.card, closeTo(0.5, 0.05));
     // The last frame is the end, with every message sent.
     video.step(video.frames - 1, words);
-    expect(video.time, video.video.end);
+    expect(video.part, ReplayPart.card);
+    expect(video.card, 1);
+    expect(video.time, video.end);
     expect(video.messages, 6);
     expect(video.agents, 3);
     // Only the team: no secrets, nor their lines.
@@ -148,6 +180,363 @@ void main() {
       }
     }
     video.dispose();
+  });
+
+  test('its last frame is its first, so it loops with no seam', () {
+    final video = ReplayVideo(loaded(), length: ReplayLength.half);
+    final words = ShareWords(video.scene, const ReplayPrivacy());
+    List<Object?> drawn() => [
+      video.time,
+      video.camera,
+      video.card,
+      for (final chip in video.still!.chips)
+        (chip.chip, chip.rect, chip.opacity),
+      ...video.still!.boxRects,
+      ...video.still!.boxOpacity,
+      ...video.still!.padOpacity,
+    ];
+    video.step(0, words);
+    final first = drawn();
+    for (var i = 1; i < video.frames; i++) {
+      video.step(i, words);
+    }
+    expect(drawn(), first);
+    video.dispose();
+  });
+
+  group('a period: today, this week or all of it', () {
+    /// The fixture's events, with Ana working alongside Kai for a while,
+    /// and 1.2 billion tokens an hour over its 48 hours.
+    HistoryController busy() {
+      final timeline = HistoryTimeline.of(
+        fixtureOverview()
+          ..tokens.addAll([for (var h = 0; h < 48; h++) Int64(1200000000)]),
+      );
+      return HistoryController(_NoSource())
+        ..timeline = timeline
+        ..scene = HistoryScene.build(timeline)
+        ..log = (HistoryLog()
+          ..add(
+            fixtureEvents()
+              ..runNode.add(ana)
+              // Five minutes after Kai's, as runs are each from the last.
+              ..runStart.add(Int64(5 * 60000))
+              ..runMs.add(Int64(30 * 60000)),
+          ))
+        ..loaded = true;
+    }
+
+    /// Late on the day of the last message, here.
+    DateTime lateOnLastDay() {
+      final last = DateTime.fromMillisecondsSinceEpoch(
+        day1 + 41 * hour + 30 * 60000,
+      );
+      return DateTime(last.year, last.month, last.day, 23, 59);
+    }
+
+    test("today's starts at midnight here and counts only what came since", () {
+      final now = lateOnLastDay();
+      final video = withClock(
+        Clock.fixed(now),
+        () => ReplayVideo(
+          busy(),
+          length: ReplayLength.half,
+          period: ReplayPeriod.today,
+        ),
+      );
+      final midnight = DateTime(now.year, now.month, now.day);
+      expect(video.from, midnight.millisecondsSinceEpoch.toDouble());
+      expect(video.empty, isFalse);
+      final words = ShareWords(video.scene, const ReplayPrivacy());
+      video.step((ReplayVideo.replayStart * replayFps).round(), words);
+      expect(video.time, video.from);
+      expect(video.messages, 0);
+      // The team as it was then, not an empty board.
+      expect(video.agents, 3);
+      video.step(video.frames - 1, words);
+      final since = fixtureEvents().dt
+          .fold(<int>[], (times, dt) {
+            times.add((times.isEmpty ? day1 : times.last) + dt.toInt());
+            return times;
+          })
+          .where((t) => t > video.from);
+      expect(video.messages, since.length);
+      expect(video.messages, lessThan(6));
+      // Tokens from midnight, not since the start.
+      final hours = (video.end - video.from) / hour;
+      expect(video.tokensSince(video.end), closeTo(hours * 1.2e9, 1e6));
+      // Only Ana, asking you something: Kai and Ana's turns together were
+      // the first day.
+      expect(video.worked, (agents: 1, atOnce: 0));
+    });
+
+    test("the week's is the last 7 days: all of a 2-day history", () {
+      final video = withClock(
+        Clock.fixed(lateOnLastDay()),
+        () => ReplayVideo(
+          busy(),
+          length: ReplayLength.half,
+          period: ReplayPeriod.week,
+        ),
+      );
+      expect(video.from, video.timeline.start);
+      expect(video.mostMessages, 6);
+      // Rivet, Kai and Ana sent or got messages; two at once at the most.
+      expect(video.worked, (agents: 3, atOnce: 2));
+    });
+
+    test('a day with nothing in it is empty', () {
+      final video = withClock(
+        Clock.fixed(lateOnLastDay().add(const Duration(days: 2))),
+        () => ReplayVideo(
+          busy(),
+          length: ReplayLength.half,
+          period: ReplayPeriod.today,
+        ),
+      );
+      expect(video.empty, isTrue);
+      expect(ReplayVideo(busy(), length: ReplayLength.half).empty, isFalse);
+    });
+
+    for (final dates in [false, true]) {
+      testWidgets(
+        dates ? 'with Dates, the video says the day' : 'the video says Today',
+        (tester) async {
+          final now = lateOnLastDay();
+          final video = withClock(
+            Clock.fixed(now),
+            () => ReplayVideo(
+              busy(),
+              length: ReplayLength.half,
+              period: ReplayPeriod.today,
+            ),
+          );
+          final privacy = ReplayPrivacy(dates: dates);
+          video.step(
+            (ReplayVideo.replayStart * replayFps).round() + 10,
+            ShareWords(video.scene, privacy),
+          );
+          await Harness(claktoryWorkspace()).show(
+            tester,
+            size: const Size(1000, 1000),
+            home: Align(
+              alignment: Alignment.topLeft,
+              child: ReplayStage(
+                video: video,
+                shape: ReplayShape.x,
+                privacy: privacy,
+                person: Person(),
+              ),
+            ),
+          );
+          expect(
+            find.text(dates ? replayDays(video.from, video.from) : 'Today'),
+            findsOneWidget,
+          );
+          expect(find.textContaining('Day '), findsNothing);
+        },
+      );
+    }
+
+    test('days read "28 Nov", "22–28 Nov" and "28 Oct–3 Nov"', () {
+      double at(int month, int day) =>
+          DateTime(2026, month, day, 12).millisecondsSinceEpoch.toDouble();
+      withClock(Clock.fixed(DateTime(2026, 11, 28)), () {
+        expect(replayDays(at(11, 28), at(11, 28)), '28 Nov');
+        expect(replayDays(at(11, 22), at(11, 28)), '22–28 Nov');
+        expect(replayDays(at(10, 28), at(11, 3)), '28 Oct–3 Nov');
+      });
+      withClock(Clock.fixed(DateTime(2027, 1, 2)), () {
+        expect(replayDays(at(12, 28), at(12, 28)), '28 Dec 2026');
+      });
+    });
+
+    Future<void> cover(
+      WidgetTester tester,
+      ReplayVideo video,
+      ReplayPrivacy privacy, {
+      ReplayShape shape = ReplayShape.x,
+    }) async {
+      video.step(0, ShareWords(video.scene, privacy));
+      await Harness(claktoryWorkspace()).show(
+        tester,
+        size: const Size(1000, 1000),
+        home: Align(
+          alignment: Alignment.topLeft,
+          child: ReplayStage(
+            video: video,
+            shape: shape,
+            privacy: privacy,
+            person: Person(name: 'Matt', initials: 'MS'),
+          ),
+        ),
+      );
+    }
+
+    for (final (privacy, period) in [
+      (const ReplayPrivacy(), 'In 3 days'),
+      (
+        const ReplayPrivacy(names: true, roles: true, projects: true),
+        'App · In 3 days',
+      ),
+    ]) {
+      testWidgets('the end card says "$period" with the figures, never a '
+          'name', (tester) async {
+        final replay = busy()..project = 'app';
+        final video = ReplayVideo(replay, length: ReplayLength.half);
+        await cover(tester, video, privacy);
+        final days = replayDay(video.from, video.end);
+        expect(find.text(period.replaceFirst('3', '$days')), findsOneWidget);
+        for (final figure in ['2 agents', '6 messages', '57.6B tokens']) {
+          expect(find.text(figure, findRichText: true), findsOneWidget);
+        }
+        final atOnce = tester.widget<Text>(find.text('Up to 2 at once'));
+        expect(atOnce.style?.color, const Color(0xFF6AA8FF));
+        // The replay's top isn't there, and no one's named.
+        expect(find.textContaining(' of '), findsNothing);
+        for (final name in ['Kai', 'Ana', 'Rivet']) {
+          expect(
+            find.descendant(
+              of: find.byType(ReplayStage),
+              matching: find.textContaining(name, findRichText: true),
+            ),
+            findsNothing,
+          );
+        }
+      });
+    }
+
+    testWidgets('with Dates, all of it is "Since" its first day; in a tall '
+        'frame each number stands over its unit', (tester) async {
+      final video = ReplayVideo(busy(), length: ReplayLength.half);
+      await cover(
+        tester,
+        video,
+        const ReplayPrivacy(dates: true),
+        shape: ReplayShape.vertical,
+      );
+      expect(
+        find.text('Since ${replayDays(video.from, video.from)}'),
+        findsOneWidget,
+      );
+      final number = tester.getRect(find.text('6'));
+      final unit = tester.getRect(find.text('messages'));
+      expect(unit.top, greaterThanOrEqualTo(number.bottom - 0.5));
+      expect(unit.left, number.left);
+    });
+
+    testWidgets('one agent, never two at once: no "at once"', (tester) async {
+      // You, to Kai, and Kai's turn.
+      final all = fixtureEvents();
+      final replay = loaded()
+        ..log = (HistoryLog()
+          ..add(
+            HistoryEvents(
+              baseMs: all.baseMs,
+              dt: [Int64(6 * hour)],
+              from: [you],
+              to: [kai],
+              toCount: [1],
+              kind: [HistoryEventKind.HISTORY_EVENT_KIND_PERSON],
+              runNode: all.runNode,
+              runStart: all.runStart,
+              runMs: all.runMs,
+            ),
+          ));
+      await cover(
+        tester,
+        ReplayVideo(replay, length: ReplayLength.half),
+        const ReplayPrivacy(),
+      );
+      expect(find.text('1 agent', findRichText: true), findsOneWidget);
+      expect(find.textContaining('at once'), findsNothing);
+    });
+
+    group('its caption', () {
+      test('counts read exact under 100,000, then to three figures', () {
+        final cases = {
+          1: '1',
+          4210: '4,210',
+          65237: '65,237',
+          99999: '99,999',
+          100000: '100K',
+          125400: '125K',
+          999999: '1M',
+          4210000: '4.21M',
+          310000000: '310M',
+          69200000000: '69.2B',
+        };
+        for (final MapEntry(key: n, value: words) in cases.entries) {
+          expect(captionCount(n), words, reason: '$n');
+        }
+      });
+
+      ReplayVideo video(ReplayPeriod period, {String? project}) {
+        final replay = busy()..project = project;
+        return withClock(
+          Clock.fixed(lateOnLastDay()),
+          () => ReplayVideo(replay, length: ReplayLength.half, period: period),
+        );
+      }
+
+      test('all of it, so far, or since its first day with Dates', () {
+        expect(
+          replayCaption(video(ReplayPeriod.all), const ReplayPrivacy()),
+          'So far, 3 agents have worked in my Claktory: 6 messages and '
+          '57.6B tokens, up to 2 at once. claktory.com',
+        );
+        final all = video(ReplayPeriod.all);
+        expect(
+          replayCaption(all, const ReplayPrivacy(dates: true)),
+          startsWith('Since ${replayDays(all.from, all.from)}, 3 agents have '),
+        );
+      });
+
+      test('this week, and a day one agent worked: no "at once"', () {
+        expect(
+          replayCaption(video(ReplayPeriod.week), const ReplayPrivacy()),
+          startsWith('This week, 3 agents worked in my Claktory: 6 messages'),
+        );
+        final today = video(ReplayPeriod.today);
+        final caption = replayCaption(today, const ReplayPrivacy());
+        expect(caption, startsWith('Today, 1 agent worked in my Claktory: '));
+        expect(caption, isNot(contains('at once')));
+        expect(caption, endsWith('tokens. claktory.com'));
+      });
+
+      test('one project: named only with Project names, and never a name', () {
+        final one = video(ReplayPeriod.all, project: 'app');
+        final hidden = replayCaption(
+          one,
+          const ReplayPrivacy(names: true, roles: true),
+        );
+        expect(hidden, contains(' worked on a project: '));
+        for (final name in ['App', 'Kai', 'Ana', 'Rivet']) {
+          expect(hidden, isNot(contains(name)));
+        }
+        expect(
+          replayCaption(one, const ReplayPrivacy(projects: true)),
+          contains(' worked on App: '),
+        );
+      });
+
+      test('no tokens counted: none said', () {
+        final timeline = HistoryTimeline.of(fixtureOverview());
+        final replay = HistoryController(_NoSource())
+          ..timeline = timeline
+          ..scene = HistoryScene.build(timeline)
+          ..log = (HistoryLog()..add(fixtureEvents()))
+          ..loaded = true;
+        expect(
+          replayCaption(
+            ReplayVideo(replay, length: ReplayLength.half),
+            const ReplayPrivacy(),
+          ),
+          'So far, 3 agents have worked in my Claktory: 6 messages. '
+          'claktory.com',
+        );
+      });
+    });
   });
 
   test('days count from the first', () {
@@ -251,7 +640,17 @@ void main() {
     await pumpFrames(tester);
     expect(find.text('Share replay'), findsOneWidget);
     expect(find.byType(ReplayStage), findsOneWidget);
-    // Everything but the shape is off.
+    // Sound is on; everything but the shape is off.
+    expect(
+      tester
+          .widget<Toggle>(
+            find.byWidgetPredicate(
+              (widget) => widget is Toggle && widget.label == 'Sound',
+            ),
+          )
+          .value,
+      isTrue,
+    );
     for (final label in ['Names', 'Roles', 'Project names', 'Dates']) {
       expect(
         tester
@@ -322,6 +721,14 @@ void main() {
       ((calls[1].arguments as Map)['rgba'] as Uint8List).length,
       1080 * 1080 * 4,
     );
+    // With its soundtrack: the 30 seconds' bed from the start, at full.
+    final sound = (calls.last.arguments as Map)['sound'] as Map;
+    final files = sound['files'] as List;
+    final bed = (await tester.runAsync(
+      () => rootBundle.load('assets/replay-sound/bed-30.m4a'),
+    ))!;
+    expect((files.first as Uint8List).length, bed.lengthInBytes);
+    expect((sound['cues'] as List).first, [0, 0.0, 1.0]);
     // Saved first, where everyone knows to look, with its date in its name.
     final job = replayJobs.current!;
     expect(job.state, ReplayJobState.saved);
@@ -450,6 +857,62 @@ void main() {
       temp.deleteSync(recursive: true);
     });
 
+    testWidgets('a busy history is made to its last frame, its highlights '
+        'coming and going on the way', (tester) async {
+      writer(tester);
+      debugReplayFrames = null;
+      final (:overview, :events) = momentsHistory();
+      final timeline = HistoryTimeline.of(overview);
+      final scene = HistoryScene.build(timeline);
+      final busy = ReplayJob(
+        video: ReplayVideo(
+          HistoryController(_NoSource())
+            ..timeline = timeline
+            ..scene = scene
+            ..routes = Routes(scene)
+            ..log = (HistoryLog()..add(events))
+            ..loaded = true,
+          length: ReplayLength.half,
+        ),
+        shape: ReplayShape.x,
+        privacy: const ReplayPrivacy(),
+        person: Person(),
+        media: const MediaQueryData(),
+        sound: false,
+      );
+      expect(busy.video.highlights, isNotEmpty);
+      replayJobs.start(busy);
+      for (var i = 0; i < 5000 && !busy.done; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 1)),
+        );
+        await tester.pump();
+      }
+      expect(busy.state, ReplayJobState.saved);
+      expect(
+        calls.where((call) => call.method == 'frame').length,
+        busy.video.frames,
+      );
+    });
+
+    testWidgets('with Sound off, the video has no sound at all', (
+      tester,
+    ) async {
+      writer(tester);
+      final quiet = ReplayJob(
+        video: ReplayVideo(loaded(), length: ReplayLength.half),
+        shape: ReplayShape.x,
+        privacy: const ReplayPrivacy(dates: true),
+        person: Person(),
+        media: const MediaQueryData(),
+        sound: false,
+      );
+      replayJobs.start(quiet);
+      await settle(tester, () => quiet.done);
+      final finish = calls.singleWhere((call) => call.method == 'finish');
+      expect(finish.arguments, isNull);
+    });
+
     testWidgets('shows how far it is wherever the person is, and Cancel '
         'stops it and deletes what was made', (tester) async {
       debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
@@ -559,6 +1022,51 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
+    testWidgets('a period with nothing in it says so, and Make video waits '
+        'for another', (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final harness = Harness(claktoryWorkspace());
+      harness.backend
+        ..historyReply = fixtureOverview()
+        ..historyPages = [fixtureEvents()];
+      await harness.show(tester, size: const Size(1440, 900));
+      harness.page.value = AppPage.map;
+      await pumpFrames(tester);
+      await tester.tap(
+        find.descendant(
+          of: find.byType(MapModeSwitch),
+          matching: find.text('History'),
+        ),
+      );
+      await pumpFrames(tester);
+      await tester.tap(find.text('Share replay…'));
+      await pumpFrames(tester);
+      expect(find.text('Period'), findsOneWidget);
+      expect(find.text('All time'), findsOneWidget);
+      Button make() => tester.widget<Button>(
+        find.ancestor(
+          of: find.text('Make video'),
+          matching: find.byType(Button),
+        ),
+      );
+      expect(make().onPressed, isNotNull);
+      // The fixture's days are long before today.
+      tester
+          .widget<Select<ReplayPeriod>>(find.byType(Select<ReplayPeriod>))
+          .onChanged(ReplayPeriod.today);
+      await pumpFrames(tester);
+      expect(find.text('Nothing has happened today yet.'), findsOneWidget);
+      expect(make().onPressed, isNull);
+      tester
+          .widget<Select<ReplayPeriod>>(find.byType(Select<ReplayPeriod>))
+          .onChanged(ReplayPeriod.all);
+      await pumpFrames(tester);
+      expect(find.textContaining('Nothing has happened'), findsNothing);
+      expect(make().onPressed, isNotNull);
+      expect(tester.takeException(), isNull);
+    });
+
     testWidgets("on an iPhone, Photos refused: it's kept, never deleted "
         'without asking, and Save to Files… saves it', (tester) async {
       debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
@@ -622,6 +1130,7 @@ void main() {
       debugSharesFolder = Directory('${temp.path}/shares');
       addTearDown(() => debugSharesFolder = null);
       final shared = <String>[];
+      String? text;
       writer(
         tester,
         device: (call) async {
@@ -629,6 +1138,7 @@ void main() {
           shared.addAll(
             ((call.arguments as Map)['paths'] as List).cast<String>(),
           );
+          text = (call.arguments as Map)['text'] as String?;
           return true;
         },
       );
@@ -648,6 +1158,11 @@ void main() {
       await settle(tester, () => shared.isNotEmpty);
       final copy = File(shared.single);
       expect(copy.uri.pathSegments.last, 'Claktory History.mp4');
+      // Its words, ready to post with it.
+      expect(
+        text,
+        'So far, 3 agents have worked in my Claktory: 6 messages. claktory.com',
+      );
       expect(copy.path, startsWith(debugSharesFolder!.path));
       expect(File('${copy.parent.path}/.sent').existsSync(), isTrue);
       // The one in Movies keeps its dated name.
@@ -689,7 +1204,7 @@ void main() {
     });
   });
 
-  group("the video's numbers hold still (Matt, Bruno 53194)", () {
+  group("the video's numbers", () {
     test('counts read as Trish wrote them (53232)', () {
       final cases = {
         0: '0',
@@ -712,8 +1227,6 @@ void main() {
       }
       expect(countOf(1, 'message', 'messages'), '1 message');
       expect(countOf(0, 'token', 'tokens'), '0 tokens');
-      expect(countShapes(1204), ['1,204']);
-      expect(countShapes(2300000), contains('99.9K'));
     });
 
     Future<void> stats(
@@ -721,6 +1234,8 @@ void main() {
       required int working,
       int agents = 23,
       required int messages,
+      int? tokens,
+      int lines = 1,
     }) => tester.pumpWidget(
       Directionality(
         textDirection: TextDirection.ltr,
@@ -731,10 +1246,11 @@ void main() {
             child: ReplayStats(
               working: working,
               agents: agents,
-              mostAgents: 23,
               messages: messages,
-              mostMessages: 1204,
+              tokens: tokens,
+              lines: lines,
               style: TextStyles.caption,
+              strong: const Color(0xFFFFFFFF),
             ),
           ),
         ),
@@ -746,13 +1262,11 @@ void main() {
     ) async {
       await stats(tester, working: 0, messages: 1);
       expect(find.text('0'), findsOneWidget);
-      expect(find.text(' of '), findsOneWidget);
-      expect(find.text('23'), findsOneWidget);
-      expect(find.text(' agents working'), findsOneWidget);
-      expect(find.text(' message'), findsOneWidget);
+      expect(find.text(' of 23 agents working'), findsOneWidget);
+      expect(find.text('1 message'), findsOneWidget);
       await stats(tester, working: 1, agents: 1, messages: 0);
-      expect(find.text(' agent working'), findsOneWidget, reason: '1 of 1');
-      expect(find.text(' messages'), findsOneWidget);
+      expect(find.text(' of 1 agent working'), findsOneWidget);
+      expect(find.text('0 messages'), findsOneWidget);
     });
 
     test("the tokens each hour used count up through it, from the "
@@ -788,64 +1302,41 @@ void main() {
     testWidgets('tokens follow the messages on the second line', (
       tester,
     ) async {
-      await tester.pumpWidget(
-        const Directionality(
-          textDirection: TextDirection.ltr,
-          child: Align(
-            alignment: Alignment.topLeft,
-            child: ReplayStats(
-              working: 1,
-              agents: 1,
-              mostAgents: 1,
-              messages: 1204,
-              mostMessages: 1204,
-              tokens: 2300000,
-              mostTokens: 2300000,
-              lines: 2,
-              style: TextStyles.caption,
-            ),
-          ),
+      await stats(
+        tester,
+        working: 1,
+        agents: 1,
+        messages: 1204,
+        tokens: 2300000,
+        lines: 2,
+      );
+      final talk = find.text('1,204 messages · 2.3M tokens');
+      expect(talk, findsOneWidget);
+      expect(
+        tester.getRect(talk).top,
+        greaterThanOrEqualTo(
+          tester.getRect(find.text(' of 1 agent working')).bottom - 0.5,
         ),
-      );
-      expect(find.text(' agent working'), findsOneWidget);
-      expect(find.text('2.3M'), findsOneWidget);
-      expect(find.text(' tokens'), findsOneWidget);
-      final tokens = tester.getRect(find.text(' tokens'));
-      expect(
-        tokens.center.dy,
-        closeTo(tester.getCenter(find.text(' messages')).dy, 0.5),
-      );
-      expect(
-        tokens.top,
-        greaterThanOrEqualTo(tester.getRect(find.text(' of ')).bottom - 0.5),
       );
     });
 
-    testWidgets('nothing moves sideways as the numbers grow', (tester) async {
-      Map<String, double> at() => {
-        for (final text in [' of ', ' · '])
-          text: tester.getTopLeft(find.text(text).first).dx,
-        'agents': tester.getTopLeft(find.textContaining('agent')).dx,
-        'messages': tester.getTopLeft(find.textContaining('message')).dx,
-      };
-      await stats(tester, working: 0, messages: 1);
-      final first = at();
-      for (final (working, messages) in const [
-        (3, 12),
-        (12, 980),
-        (23, 1204),
-      ]) {
-        await stats(tester, working: working, messages: messages);
-        expect(at(), first, reason: '$working working, $messages messages');
-      }
-      // A number inside the line ends where its room does: right-aligned.
+    testWidgets('every number left-aligned with ordinary spaces, the '
+        'working count bright', (tester) async {
       await stats(tester, working: 3, messages: 12);
-      final twelve = tester.getRect(find.text('12'));
-      await stats(tester, working: 3, messages: 980);
-      expect(tester.getRect(find.text('980')).right, twelve.right);
-      // One starting the line starts where the line does.
-      final line = tester.getTopLeft(find.byType(ReplayStats)).dx;
-      expect(tester.getTopLeft(find.text('3')).dx, line);
+      expect(tester.getTopLeft(find.text('3')).dx, 0);
+      expect(
+        tester.getTopLeft(find.text(' of 23 agents working')).dx,
+        tester.getRect(find.text('3')).right,
+      );
+      await stats(tester, working: 12, messages: 12);
+      expect(tester.getTopLeft(find.text('12').first).dx, 0);
+      expect(
+        tester.widget<Text>(find.text('12').first).style?.color,
+        const Color(0xFFFFFFFF),
+      );
+      // Messages right after the dot, with no room kept.
+      final dot = tester.getRect(find.text(' · '));
+      expect(tester.getTopLeft(find.text('12 messages')).dx, dot.right);
     });
   });
 
@@ -885,7 +1376,11 @@ void main() {
           const privacy = ReplayPrivacy(names: true, projects: true);
           final video = ReplayVideo(replay, length: ReplayLength.half);
           final words = ShareWords(video.scene, privacy);
-          video.step(video.frames - 1, words);
+          // The replay's end, just before the card.
+          video.step(
+            video.frames - (ReplayVideo.cardFor * replayFps).round() - 1,
+            words,
+          );
           final boundary = GlobalKey();
           await Harness(claktoryWorkspace()).show(
             tester,
@@ -973,10 +1468,15 @@ void main() {
     }
 
     for (final shape in ReplayShape.values) {
-      for (final named in [true, false]) {
+      for (final (named, cover) in [
+        (true, false),
+        (false, false),
+        (true, true),
+        (false, true),
+      ]) {
         testWidgets(
           '${shape.title}, ${named ? 'with dates, names and the '
-                    'project' : 'Day N, nothing named'}: every word, the watermark '
+                    'project' : 'Day N, nothing named'}${cover ? ', its end card' : ''}: every word, the watermark '
           'and the numbers stay inside its box, never cut',
           (tester) async {
             final replay = loaded();
@@ -989,9 +1489,8 @@ void main() {
               dates: named,
             );
             final words = ShareWords(video.scene, privacy);
-            video
-              ..step(0, words)
-              ..step(video.frames * 2 ~/ 3, words);
+            video.step(0, words);
+            if (!cover) video.step(video.frames * 2 ~/ 3, words);
             final boundary = GlobalKey();
             await Harness(claktoryWorkspace()).show(
               tester,
@@ -1056,15 +1555,24 @@ void main() {
               );
             }
             final mark = tester.getRect(find.byType(ReplayWatermark));
-            expect(mark.left, safe.left, reason: 'left, under the chapter');
+            expect(mark.left, safe.left);
             expect(mark.bottom, closeTo(safe.bottom, 0.5));
-            // The numbers on two lines in a social network's box.
-            final team = tester.getRect(find.text(' of '));
-            final talk = tester.getRect(find.textContaining('message'));
-            if (shape.statLines == 2) {
-              expect(talk.top, greaterThanOrEqualTo(team.bottom - 0.5));
+            if (cover) {
+              // The card's words, and nothing of the replay's top.
+              expect(find.textContaining(' of '), findsNothing);
+              expect(
+                find.textContaining('messages', findRichText: true),
+                findsOneWidget,
+              );
             } else {
-              expect(talk.center.dy, closeTo(team.center.dy, 0.5));
+              // The numbers on two lines in a social network's box.
+              final team = tester.getRect(find.textContaining(' of '));
+              final talk = tester.getRect(find.textContaining('message'));
+              if (shape.statLines == 2) {
+                expect(talk.top, greaterThanOrEqualTo(team.bottom - 0.5));
+              } else {
+                expect(talk.center.dy, closeTo(team.center.dy, 0.5));
+              }
             }
             expect(tester.takeException(), isNull);
             // SHOTS=/tmp/replay flutter test test/replay_export_test.dart
@@ -1080,8 +1588,10 @@ void main() {
                 () => image!.toByteData(format: ui.ImageByteFormat.png),
               );
               Directory(folder).createSync(recursive: true);
-              File('$folder/${shape.name}-${named ? 'named' : 'plain'}.png')
-                  .writeAsBytesSync(bytes!.buffer.asUint8List());
+              File(
+                '$folder/${shape.name}-${named ? 'named' : 'plain'}'
+                '${cover ? '-cover' : ''}.png',
+              ).writeAsBytesSync(bytes!.buffer.asUint8List());
             }
           },
         );
@@ -1141,6 +1651,849 @@ void main() {
           File('$folder/sheet-${phone ? 'iphone' : 'mac'}.png')
               .writeAsBytesSync(bytes!.buffer.asUint8List());
         }
+      });
+    }
+  });
+
+  group('its moments', () {
+    setUpAll(loadGeist);
+
+    HistoryController moments({String? project}) {
+      final (:overview, :events) = momentsHistory();
+      final timeline = HistoryTimeline.of(overview);
+      final scene = HistoryScene.build(timeline);
+      return HistoryController(_NoSource())
+        ..timeline = timeline
+        ..scene = scene
+        ..routes = Routes(scene)
+        ..log = (HistoryLog()..add(events))
+        ..project = project
+        ..loaded = true;
+    }
+
+    int frameAt(double seconds) => (seconds * replayFps).round();
+
+    for (final length in ReplayLength.values) {
+      test('${length.title}: up to three highlights, best first, played in '
+          'the order they happened, clear of the ends and of each other', () {
+        final video = ReplayVideo(moments(), length: length);
+        final highlights = video.highlights;
+        // Five at once, five joining and the other Claktory; the new
+        // project, fourth best, waits.
+        expect(
+          [for (final it in highlights) it.moment],
+          [ReplayMoment.atOnce, ReplayMoment.joined, ReplayMoment.connected],
+        );
+        expect([for (final it in highlights) it.count], [5, 5, 0]);
+        final span = length == ReplayLength.half ? 2.4 : 3.2;
+        expect(video.highlightFor, span);
+        for (var k = 0; k < highlights.length; k++) {
+          final start = highlights[k].start;
+          expect(start, greaterThanOrEqualTo(3));
+          expect(start + span, lessThanOrEqualTo(video.seconds - 4.5));
+          if (k > 0) {
+            expect(start - highlights[k - 1].start, greaterThanOrEqualTo(4));
+          }
+          // Its hour plays in its seconds.
+          final warp = video.video.warp!;
+          expect(highlights[k].to - highlights[k].from, hour);
+          expect(
+            warp.playAt(highlights[k].to) - warp.playAt(highlights[k].from),
+            closeTo(span, 1e-9),
+          );
+        }
+        // Its middle is the moment: five working at once, as the top
+        // block counts them then.
+        final busiest = highlights.first;
+        video.step(
+          frameAt(busiest.start + span / 2),
+          ShareWords(video.scene, const ReplayPrivacy()),
+        );
+        expect(video.working.working, 5);
+        video.dispose();
+      });
+    }
+
+    test('the other Claktory: its first message, framed with the agent it '
+        'reached; none without one', () {
+      final video = ReplayVideo(moments(), length: ReplayLength.half);
+      final connected = video.moments.singleWhere(
+        (it) => it.moment == ReplayMoment.connected,
+      );
+      expect(connected.at, day1 + 80.5 * hour);
+      final ids = {
+        for (final node in connected.nodes)
+          video.timeline.nodes[node - 1].node.id,
+      };
+      expect(ids, {'pipe:x', 'agent:a0'});
+      video.dispose();
+      final (:overview, :events) = momentsHistory();
+      final quiet = HistoryLog()
+        ..add(
+          events
+            ..kind.setAll(0, [
+              for (final kind in events.kind)
+                kind == HistoryEventKind.HISTORY_EVENT_KIND_PIPE_IN
+                    ? HistoryEventKind.HISTORY_EVENT_KIND_TASK
+                    : kind,
+            ]),
+        );
+      final timeline = HistoryTimeline.of(overview);
+      final none = ReplayVideo(
+        HistoryController(_NoSource())
+          ..timeline = timeline
+          ..scene = HistoryScene.build(timeline)
+          ..log = quiet
+          ..loaded = true,
+        length: ReplayLength.half,
+      );
+      expect(
+        none.moments.where((it) => it.moment == ReplayMoment.connected),
+        isEmpty,
+      );
+      none.dispose();
+    });
+
+    test('a new project: begun after the first tenth, with three agents in '
+        'a day of it, framed as its third arrives', () {
+      final video = ReplayVideo(moments(), length: ReplayLength.half);
+      final started = video.moments.singleWhere(
+        (it) => it.moment == ReplayMoment.project,
+      );
+      expect(started.at, day1 + 38 * hour);
+      // Its window opens a fifth of an hour before B2 comes.
+      expect(started.from, day1 + 42 * hour - 0.2 * hour);
+      video.dispose();
+      // Core, there from the start, and Shop's with its third agent more
+      // than a day on: neither.
+      final (:overview, :events) = momentsHistory();
+      for (final it in overview.nodes) {
+        if (it.node.id == 'agent:b2') {
+          it.present
+            ..clear()
+            ..add(span(day1 + 63 * hour));
+        }
+      }
+      final timeline = HistoryTimeline.of(overview);
+      final late = ReplayVideo(
+        HistoryController(_NoSource())
+          ..timeline = timeline
+          ..scene = HistoryScene.build(timeline)
+          ..log = (HistoryLog()..add(events))
+          ..loaded = true,
+        length: ReplayLength.half,
+      );
+      expect(
+        late.moments.where((it) => it.moment == ReplayMoment.project),
+        isEmpty,
+      );
+      late.dispose();
+    });
+
+    test('one project: only its own moments; a quiet stretch before them '
+        'plays quickly, so two a day apart need a minute', () {
+      final video = ReplayVideo(
+        moments(project: 'shop'),
+        length: ReplayLength.minute,
+      );
+      expect(
+        [for (final it in video.highlights) it.moment],
+        [ReplayMoment.project, ReplayMoment.joined],
+      );
+      video.dispose();
+    });
+
+    test('no moment in a team that never had one: three at once, three '
+        'joining, a first project or another Claktory', () {
+      final timeline = HistoryTimeline.of(
+        fixtureOverview()
+          ..nodes.removeWhere(
+            (it) =>
+                it.node.kind == MapNodeKind.MAP_NODE_KIND_PIPE ||
+                it.node.kind == MapNodeKind.MAP_NODE_KIND_PROJECT,
+          ),
+      );
+      final video = ReplayVideo(
+        HistoryController(_NoSource())
+          ..timeline = timeline
+          ..scene = HistoryScene.build(timeline)
+          ..log = (HistoryLog()..add(fixtureEvents()))
+          ..loaded = true,
+        length: ReplayLength.half,
+      );
+      expect(video.highlights, isEmpty);
+      video.dispose();
+    });
+
+    test('its pace: each hour as the square root of its messages, a fifth of '
+        'the average hour at the least', () {
+      final busy = ReplayVideo(moments(), length: ReplayLength.half);
+      double seconds(ReplayVideo video, int from) {
+        final warp = video.video.warp!;
+        return warp.playAt(day1 + (from + 1) * hour.toDouble()) -
+            warp.playAt(day1 + from * hour.toDouble());
+      }
+
+      // Hour 28: the burst's 120 and the usual 3; hour 10: the usual 3.
+      expect(
+        seconds(busy, 28) / seconds(busy, 10),
+        closeTo(math.sqrt(41), 1e-6),
+      );
+      // A task doesn't count.
+      expect(seconds(busy, 9), closeTo(seconds(busy, 10), 1e-9));
+      expect(busy.video.warp!.duration, closeTo(30 - 2 - 4, 1e-9));
+      busy.dispose();
+      // Three hours of two messages in 48: the hours with none play for
+      // a fifth of the average hour.
+      final quiet = ReplayVideo(loaded(), length: ReplayLength.half);
+      expect(
+        seconds(quiet, 10) / seconds(quiet, 3),
+        closeTo(0.2 * 3 / 48, 1e-6),
+      );
+      quiet.dispose();
+    });
+
+    test('how busy each frame is: full on the peak, more in a burst than a '
+        'quiet hour, 0.8 at least in a highlight', () {
+      final video = ReplayVideo(moments(), length: ReplayLength.half);
+      final words = ShareWords(video.scene, const ReplayPrivacy());
+      final quiet = <double>[];
+      final burst = <double>[];
+      for (var i = 0; i < video.frames; i++) {
+        video.step(i, words);
+        expect(video.activity, inInclusiveRange(0, 1));
+        if (video.part == ReplayPart.peak) expect(video.activity, 1);
+        if (video.highlight case final shown? when shown.push == 1) {
+          expect(video.activity, greaterThanOrEqualTo(0.8));
+        }
+        if (video.part != ReplayPart.replay || video.highlight != null) {
+          continue;
+        }
+        final h = (video.time - day1) / hour;
+        if (h > 29 && h < 29.9) burst.add(video.activity);
+        if (h > 40 && h < 48) quiet.add(video.activity);
+      }
+      expect(burst, isNotEmpty);
+      expect(quiet, isNotEmpty);
+      expect(burst.reduce(math.min), greaterThan(quiet.reduce(math.max)));
+      video.dispose();
+    });
+
+    test('the tally never counts more working than agents, keeps the '
+        "end's working count over the rewind, and no team gone for a frame "
+        'shows', () {
+      final (:overview, :events) = momentsHistory();
+      // History begins an hour before anyone's there: the replay's first
+      // frame, at its start, has no team.
+      overview.startMs = Int64(day1 - hour);
+      // Rivet and Core's four working at the end (their runs at hour 30
+      // the last before these).
+      for (final node in [rivet, 4, 5, 6, 7]) {
+        events
+          ..runNode.add(node)
+          ..runStart.add(Int64(node == rivet ? 65 * hour : 0))
+          ..runMs.add(Int64(2 * hour));
+      }
+      final timeline = HistoryTimeline.of(overview);
+      final scene = HistoryScene.build(timeline);
+      final video = ReplayVideo(
+        HistoryController(_NoSource())
+          ..timeline = timeline
+          ..scene = scene
+          ..routes = Routes(scene)
+          ..log = (HistoryLog()..add(events))
+          ..loaded = true,
+        length: ReplayLength.half,
+      );
+      final words = ShareWords(video.scene, const ReplayPrivacy());
+      final shown = <({int working, int agents})>[];
+      int? atRewind;
+      for (var i = 0; i < video.frames; i++) {
+        video.step(i, words);
+        shown.add((working: video.shownWorking, agents: video.shownAgents));
+        expect(video.shownWorking, lessThanOrEqualTo(video.shownAgents));
+        if (video.part == ReplayPart.rewind) {
+          atRewind ??= video.shownWorking;
+          expect(
+            video.shownWorking,
+            math.min(atRewind, video.shownAgents),
+          );
+        }
+      }
+      final first = frameAt(ReplayVideo.replayStart);
+      expect(video.scene.agentsAt(video.video.log, video.from).total, 0);
+      expect(shown[first].agents, shown[first - 1].agents);
+      expect(shown[first].agents, greaterThan(0));
+      expect(atRewind, greaterThan(0));
+      video.dispose();
+    });
+
+    test('the working count holds each value half a second at least', () {
+      final (:overview, :events) = momentsHistory();
+      // Rivet working on and off every ten minutes from hour 10 to 20.
+      for (var m = 0; m < 60; m++) {
+        events
+          ..runNode.add(rivet)
+          ..runStart.add(Int64(m == 0 ? -20 * hour : 10 * 60000))
+          ..runMs.add(Int64(5 * 60000));
+      }
+      final timeline = HistoryTimeline.of(overview);
+      final video = ReplayVideo(
+        HistoryController(_NoSource())
+          ..timeline = timeline
+          ..scene = HistoryScene.build(timeline)
+          ..log = (HistoryLog()..add(events))
+          ..loaded = true,
+        length: ReplayLength.half,
+      );
+      final words = ShareWords(video.scene, const ReplayPrivacy());
+      int? last;
+      int? raw;
+      var since = 0;
+      var changes = 0;
+      var flips = 0;
+      for (var i = 0; i < video.frames; i++) {
+        video.step(i, words);
+        if (video.part != ReplayPart.replay) continue;
+        if (raw != null && video.working.working != raw) flips++;
+        raw = video.working.working;
+        if (last != null && video.shownWorking != last) {
+          expect(
+            i - since,
+            greaterThanOrEqualTo(ReplayVideo.holdWorking * replayFps),
+          );
+          changes++;
+          since = i;
+        }
+        last = video.shownWorking;
+      }
+      expect(changes, greaterThan(0));
+      expect(changes, lessThan(flips));
+      video.dispose();
+    });
+
+    test('in a highlight the rest of the board dims to 35%, and its wires '
+        'further', () {
+      final video = ReplayVideo(moments(), length: ReplayLength.half);
+      final words = ShareWords(video.scene, const ReplayPrivacy());
+      video.step(frameAt(video.highlights.first.start - 0.5), words);
+      expect(video.still!.wires, 0.28);
+      final joined = video.highlights[1];
+      video.step(frameAt(joined.start + video.highlightFor / 2), words);
+      expect(video.highlight!.push, 1);
+      final scene = video.scene;
+      for (final chip in video.still!.chips) {
+        final id = scene.chips[chip.chip].id;
+        expect(
+          chip.opacity,
+          closeTo(
+            const [
+                  'agent:b3',
+                  'agent:b4',
+                  'agent:b5',
+                  'agent:b6',
+                  'agent:b7',
+                ].contains(id)
+                ? 1
+                : 0.35,
+            1e-9,
+          ),
+          reason: id,
+        );
+      }
+      int box(String id) => scene.boxes.indexWhere((b) => b.box.id == id);
+      expect(video.still!.boxOpacity[box('project:shop')], 1);
+      expect(video.still!.boxOpacity[box('project:core')], closeTo(0.35, 1e-9));
+      expect(video.still!.wires, closeTo(0.28 * 0.35, 1e-9));
+      video.dispose();
+    });
+
+    test('the camera pushes in on what a highlight frames, up to 2.2 times '
+        'as large as at rest, never smaller', () {
+      final video = ReplayVideo(moments(), length: ReplayLength.half);
+      final words = ShareWords(video.scene, const ReplayPrivacy());
+      final joined = video.highlights[1];
+      video.step(frameAt(joined.start + video.highlightFor / 2), words);
+      const area = Rect.fromLTWH(20, 100, 500, 300);
+      final rest = ReplayStage.pushedFit(video.camera!, area, null);
+      final pushed = ReplayStage.pushedFit(
+        video.camera!,
+        area,
+        video.highlight,
+      );
+      final scale = pushed.entry(0, 0) / rest.entry(0, 0);
+      expect(scale, greaterThan(1));
+      expect(scale, lessThanOrEqualTo(2.2 + 1e-9));
+      // Its agents in the picture, clear of its edges.
+      expect(
+        area
+            .deflate(12)
+            .contains(MatrixUtils.transformPoint(pushed, joined.frame!.center)),
+        isTrue,
+      );
+      // A frame larger than the view at rest isn't drawn smaller.
+      final wide = (
+        highlight: joined..frame = video.camera!.inflate(500),
+        push: 1.0,
+        line: 1.0,
+        rise: 1.0,
+      );
+      expect(
+        ReplayStage.pushedFit(video.camera!, area, wide).entry(0, 0),
+        closeTo(rest.entry(0, 0), 1e-9),
+      );
+      video.dispose();
+    });
+
+    test('over the rewind the camera holds all that is drawn, and only ever '
+        'closes in', () {
+      final video = ReplayVideo(moments(), length: ReplayLength.half);
+      final words = ShareWords(video.scene, const ReplayPrivacy());
+      Rect? last;
+      for (
+        var i = frameAt(ReplayVideo.rewindAt);
+        i < frameAt(ReplayVideo.replayStart);
+        i++
+      ) {
+        video.step(i, words);
+        expect(video.part, ReplayPart.rewind);
+        final camera = video.camera!.inflate(0.5);
+        for (final chip in video.still!.chips) {
+          final node = video.scene.chips[chip.chip].chip.node;
+          if (node.kind != MapNodeKind.MAP_NODE_KIND_AGENT) continue;
+          expect(
+            camera.contains(chip.rect.topLeft) &&
+                camera.contains(chip.rect.bottomRight),
+            isTrue,
+            reason: 'frame $i: ${chip.rect} outside $camera',
+          );
+        }
+        if (last != null) {
+          expect(video.camera!.width, lessThanOrEqualTo(last.width + 1e-6));
+          expect(video.camera!.height, lessThanOrEqualTo(last.height + 1e-6));
+        }
+        last = video.camera;
+      }
+      // It came in from the end's framing toward the start's.
+      video.step(frameAt(ReplayVideo.rewindAt), words);
+      final first = video.camera!;
+      expect(last!.width, lessThan(first.width));
+      video.dispose();
+    });
+
+    for (final shape in ReplayShape.values) {
+      testWidgets('${shape.title}: from the cover into the replay, the team '
+          'never runs under the watermark', (tester) async {
+        final video = ReplayVideo(moments(), length: ReplayLength.half);
+        const privacy = ReplayPrivacy();
+        final words = ShareWords(video.scene, privacy);
+        final frame = ValueNotifier(0);
+        video.step(0, words);
+        await Harness(claktoryWorkspace()).show(
+          tester,
+          size: const Size(1000, 1000),
+          home: Align(
+            alignment: Alignment.topLeft,
+            child: ValueListenableBuilder(
+              valueListenable: frame,
+              builder: (context, _, _) => ReplayStage(
+                video: video,
+                shape: shape,
+                privacy: privacy,
+                person: Person(),
+              ),
+            ),
+          ),
+        );
+        final mark = tester.getRect(find.byType(ReplayWatermark));
+        for (
+          var i = frameAt(ReplayVideo.peakAt);
+          i <= frameAt(ReplayVideo.replayStart);
+          i++
+        ) {
+          video.step(i, words);
+          frame.value = i;
+          await tester.pump();
+          // Each board's clip, less the room kept round what it frames.
+          final boards = find.ancestor(
+            of: find.byType(HistoryBoard),
+            matching: find.byType(ClipRect),
+          );
+          for (final board in boards.evaluate()) {
+            final box = board.renderObject! as RenderBox;
+            final rect = box.localToGlobal(Offset.zero) & box.size;
+            if (rect.height >=
+                tester.getSize(find.byType(ReplayStage)).height) {
+              continue;
+            }
+            expect(
+              rect.deflate(24).overlaps(mark),
+              isFalse,
+              reason: 'frame $i: ${rect.deflate(24)} over $mark',
+            );
+          }
+        }
+        video.dispose();
+      });
+    }
+
+    for (final privacy in [
+      const ReplayPrivacy(),
+      const ReplayPrivacy(dates: true),
+    ]) {
+      testWidgets('the card\'s words and the top block never show at once'
+          '${privacy.dates ? ', tokens and all' : ''}', (tester) async {
+        final video = ReplayVideo(moments(), length: ReplayLength.half);
+        final words = ShareWords(video.scene, privacy);
+        final frame = ValueNotifier(0);
+        video.step(0, words);
+        await Harness(claktoryWorkspace()).show(
+          tester,
+          size: const Size(1000, 1000),
+          home: Align(
+            alignment: Alignment.topLeft,
+            child: ValueListenableBuilder(
+              valueListenable: frame,
+              builder: (context, _, _) => ReplayStage(
+                video: video,
+                shape: ReplayShape.x,
+                privacy: privacy,
+                person: Person(),
+              ),
+            ),
+          ),
+        );
+        double shows(Finder words) {
+          var most = 0.0;
+          for (final element in words.evaluate()) {
+            var opacity = 1.0;
+            element.visitAncestorElements((a) {
+              final widget = a.widget;
+              if (widget is Opacity) opacity *= widget.opacity;
+              return widget is! ReplayStage;
+            });
+            most = math.max(most, opacity);
+          }
+          return most;
+        }
+
+        final top = find.byType(ReplayStats);
+        final edges = [
+          for (
+            var i = frameAt(ReplayVideo.peakAt);
+            i <= frameAt(ReplayVideo.replayStart);
+            i++
+          )
+            i,
+          for (
+            var i = frameAt(30 - ReplayVideo.cardFor) - 1;
+            i <=
+                frameAt(30 - ReplayVideo.cardFor + ReplayVideo.cardEntrance) +
+                    1;
+            i++
+          )
+            i,
+        ];
+        for (final i in edges) {
+          video.step(i, words);
+          frame.value = i;
+          await tester.pump();
+          final lines = find.descendant(
+            of: find.byWidgetPredicate(
+              (w) => w.runtimeType.toString() == '_EndCard',
+            ),
+            matching: find.byType(Text),
+          );
+          final a = shows(lines);
+          final b = shows(
+            find.descendant(of: top, matching: find.byType(Text)),
+          );
+          expect(a > 0 && b > 0, isFalse, reason: 'frame $i: card $a, top $b');
+        }
+        video.dispose();
+      });
+    }
+
+    for (final length in ReplayLength.values) {
+      testWidgets('${length.title}: its soundtrack is the bed, a swell at each '
+          'highlight, and a tick as messages land, louder when busier, at '
+          'most 6 a second', (tester) async {
+        final video = ReplayVideo(moments(), length: length);
+        final words = ShareWords(video.scene, const ReplayPrivacy());
+        final json = (await tester.runAsync(
+          () => rootBundle.loadString('assets/replay-sound/cues.json'),
+        ))!;
+        final rules = ReplayCues.parse(json, video.seconds.round())!;
+        final track = ReplaySoundtrack(rules, video);
+        final activity = <double, double>{};
+        var landings = 0;
+        for (var i = 0; i < video.frames; i++) {
+          video.step(i, words);
+          track.frame(video);
+          activity[video.at] = video.activity;
+          if (video.arrivals.any((a) => a.age * 0.25 < 1 / replayFps)) {
+            landings++;
+          }
+        }
+        double db(double gain) => 20 * math.log(gain) / math.ln10;
+        final cues = track.cues;
+        expect(cues.first, (
+          file: 'bed-${video.seconds.round()}.m4a',
+          at: 0.0,
+          gain: 1.0,
+        ));
+        final swells = cues.where((c) => c.file == 'swell.m4a').toList();
+        expect(
+          [for (final c in swells) c.at],
+          [for (final h in video.highlights) h.start],
+        );
+        expect(swells, isNotEmpty);
+        for (final c in swells) {
+          expect(db(c.gain), closeTo(-2, 1e-9));
+        }
+        final ticks = cues.where((c) => c.file.startsWith('tick-')).toList();
+        expect(ticks.length, greaterThan(10));
+        expect(ticks.length, lessThan(landings));
+        for (final (k, c) in ticks.indexed) {
+          expect(c.file, 'tick-${k % 4 + 1}.m4a');
+          expect(c.at, greaterThanOrEqualTo(2.0));
+          expect(c.at, lessThan(video.seconds - 4));
+          expect(db(c.gain), closeTo(-32 + 24 * activity[c.at]!, 1e-9));
+          if (k > 0) {
+            expect(c.at - ticks[k - 1].at, greaterThanOrEqualTo(0.12 - 1e-9));
+          }
+          expect(
+            ticks.where((o) => o.at <= c.at && c.at - o.at < 1).length,
+            lessThanOrEqualTo(6),
+          );
+        }
+        // Busier, louder: the loudest tick well above the quietest.
+        final gains = [for (final c in ticks) db(c.gain)]..sort();
+        expect(gains.last - gains.first, greaterThan(6));
+        video.dispose();
+      });
+    }
+
+    test('no soundtrack for a length the cues have no bed for', () {
+      expect(ReplayCues.parse('{"beds": {"30": {}}}', 45), isNull);
+    });
+
+    test("a highlight's words: how many, never a name, a project's only "
+        'with Project names, and when only with Dates', () {
+      final video = ReplayVideo(moments(), length: ReplayLength.half);
+      final [busiest, joined, connected] = video.highlights;
+      String line(ReplayHighlight it, [ReplayPrivacy? privacy]) =>
+          replayHighlightWords(
+            it,
+            video,
+            privacy ?? const ReplayPrivacy(),
+          ).line;
+      expect(line(busiest), '5 agents at once');
+      expect(line(joined), '5 new agents in a day');
+      expect(line(connected), 'Connected to another Claktory');
+      expect(
+        replayHighlightWords(busiest, video, const ReplayPrivacy()).date,
+        isNull,
+      );
+      // The hour it began, or the day.
+      final at = DateTime.fromMillisecondsSinceEpoch(day1 + 30 * hour);
+      const weekdays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+      final day = withClock(
+        Clock.fixed(at),
+        () => '${weekdays[at.weekday - 1]} ${at.day} Nov',
+      );
+      final twelve = at.hour % 12 == 0 ? 12 : at.hour % 12;
+      withClock(Clock.fixed(at), () {
+        expect(
+          replayHighlightWords(
+            busiest,
+            video,
+            const ReplayPrivacy(dates: true),
+            h24: false,
+          ).date,
+          '$day, $twelve ${at.hour < 12 ? 'AM' : 'PM'}',
+        );
+        expect(
+          replayHighlightWords(
+            busiest,
+            video,
+            const ReplayPrivacy(dates: true),
+          ).date,
+          '$day, ${'${at.hour}'.padLeft(2, '0')}:00',
+        );
+        final joinedAt = DateTime.fromMillisecondsSinceEpoch(joined.at.round());
+        expect(
+          replayHighlightWords(
+            joined,
+            video,
+            const ReplayPrivacy(dates: true),
+          ).date,
+          '${weekdays[joinedAt.weekday - 1]} ${joinedAt.day} Nov',
+        );
+      });
+      final shop = ReplayVideo(
+        moments(project: 'shop'),
+        length: ReplayLength.minute,
+      );
+      final started = shop.highlights.first;
+      expect(
+        replayHighlightWords(
+          started,
+          shop,
+          const ReplayPrivacy(names: true),
+        ).line,
+        'A new project starts',
+      );
+      expect(
+        replayHighlightWords(
+          started,
+          shop,
+          const ReplayPrivacy(projects: true),
+        ).line,
+        'New project: Shop',
+      );
+      video.dispose();
+      shop.dispose();
+    });
+
+    test('messages travel as comets; through another Claktory, as before; '
+        'and the cards they reach light up', () {
+      final video = ReplayVideo(moments(), length: ReplayLength.half);
+      final words = ShareWords(video.scene, const ReplayPrivacy());
+      var pipes = 0;
+      var arrived = 0;
+      for (var i = 0; i < video.frames; i++) {
+        video.step(i, words);
+        expect(video.comets.where((it) => it.kind == PulseKind.pipe), isEmpty);
+        final moving = video.still!.moving!;
+        expect(moving.pulses.where((it) => it.kind != PulseKind.pipe), isEmpty);
+        pipes += moving.pulses.length;
+        for (final tick in video.arrivals) {
+          arrived++;
+          expect(tick.age, inInclusiveRange(0, 1));
+          expect(video.scene.chips[tick.chip].id, startsWith('agent:'));
+        }
+      }
+      expect(pipes, greaterThan(0));
+      expect(arrived, greaterThan(0));
+      video.dispose();
+    });
+
+    for (final shape in ReplayShape.values) {
+      testWidgets('${shape.title}: a highlight says what happened over the '
+          'watermark, the board making room; its first frame is its last', (
+        tester,
+      ) async {
+        const privacy = ReplayPrivacy(dates: true);
+        final video = ReplayVideo(moments(), length: ReplayLength.half);
+        final words = ShareWords(video.scene, privacy);
+        final boundary = GlobalKey();
+        final drawn = ValueNotifier(0);
+        Future<Uint8List> shot(String name) async {
+          if (drawn.value++ == 0) {
+            await Harness(claktoryWorkspace()).show(
+              tester,
+              size: const Size(1000, 1000),
+              home: Align(
+                alignment: Alignment.topLeft,
+                child: RepaintBoundary(
+                  key: boundary,
+                  child: ValueListenableBuilder(
+                    valueListenable: drawn,
+                    builder: (context, _, _) => ReplayStage(
+                      video: video,
+                      shape: shape,
+                      privacy: privacy,
+                      person: Person(name: 'Matt', initials: 'MS'),
+                    ),
+                  ),
+                ),
+              ),
+            );
+          } else {
+            await tester.pump();
+          }
+          final render =
+              boundary.currentContext!.findRenderObject()!
+                  as RenderRepaintBoundary;
+          final image = await tester.runAsync(
+            () => render.toImage(pixelRatio: 2),
+          );
+          final bytes = (await tester.runAsync(
+            () => image!.toByteData(format: ui.ImageByteFormat.png),
+          ))!.buffer.asUint8List();
+          image!.dispose();
+          final folder = Platform.environment['SHOTS'];
+          if (folder != null) {
+            Directory(folder).createSync(recursive: true);
+            File('$folder/${shape.name}-$name.png').writeAsBytesSync(bytes);
+          }
+          return bytes;
+        }
+
+        // A quiet frame and a busy one, outside the highlights.
+        double? quiet;
+        double? busy;
+        final shots = <int, String>{
+          frameAt(1.25): '1.25s',
+          frameAt(1.75): '1.75s',
+          for (final (k, it) in video.highlights.indexed)
+            frameAt(it.start + video.highlightFor / 2): 'highlight-${k + 1}',
+        };
+        for (var i = 0; i < video.frames; i++) {
+          video.step(i, words);
+          if (video.part != ReplayPart.replay || video.highlight != null) {
+            continue;
+          }
+          if (quiet == null || video.activity < quiet) quiet = video.activity;
+          if (busy == null || video.activity > busy) busy = video.activity;
+        }
+        for (var i = 0; i < video.frames; i++) {
+          video.step(i, words);
+          if (video.part == ReplayPart.replay && video.highlight == null) {
+            if (video.activity == quiet) shots.putIfAbsent(i, () => 'quiet');
+            if (video.activity == busy) shots.putIfAbsent(i, () => 'busy');
+          }
+        }
+        video.step(0, words);
+        final first = await shot('first');
+        for (final MapEntry(key: i, value: name)
+            in (shots.entries.toList()
+              ..sort((a, b) => a.key.compareTo(b.key)))) {
+          video.step(i, words);
+          await shot(name);
+          if (name.startsWith('highlight')) {
+            final line = replayHighlightWords(
+              video.highlight!.highlight,
+              video,
+              privacy,
+              h24: false,
+            );
+            final said = find.text(line.line);
+            expect(said, findsOneWidget);
+            expect(find.text(line.date!), findsOneWidget);
+            final mark = tester.getRect(find.byType(ReplayWatermark));
+            expect(
+              tester.getRect(find.text(line.date!)).bottom,
+              lessThanOrEqualTo(mark.top),
+            );
+            // The board ends above the line.
+            final board = tester.getRect(
+              find
+                  .ancestor(
+                    of: find.byType(HistoryBoard),
+                    matching: find.byType(ClipRect),
+                  )
+                  .first,
+            );
+            expect(board.bottom, lessThanOrEqualTo(tester.getRect(said).top));
+          } else {
+            expect(find.textContaining('agents at once'), findsNothing);
+          }
+        }
+        video.step(video.frames - 1, words);
+        expect(await shot('last'), first);
+        video.dispose();
       });
     }
   });

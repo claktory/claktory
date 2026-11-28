@@ -84,6 +84,9 @@ pub(crate) struct Sent {
     pub send_id: String,
     pub sender_run: Option<i64>,
     pub taint: String,
+    /// The device the sender's run was asked from, the sender added to its
+    /// way (`crate::activity::origin`).
+    pub origin: Option<crate::activity::origin::Origin>,
 }
 
 /// What the sender said of its message.
@@ -118,8 +121,12 @@ pub(crate) fn send_id() -> String {
 /// What the sender records now: the send's id and its run. Its taint is
 /// `{}`: what a sender read never reaches those it messages.
 pub(crate) fn sent(factory: &Factory, sender: &str) -> Sent {
-    let sender_run = factory.lock().agents.get(sender).and_then(|runtime| runtime.run);
-    Sent { send_id: send_id(), sender_run, taint: "{}".to_owned() }
+    let inner = factory.lock();
+    let runtime = inner.agents.get(sender);
+    let sender_run = runtime.and_then(|runtime| runtime.run);
+    let name = inner.config.agent(sender).map_or(sender, |agent| agent.name.as_str());
+    let origin = runtime.and_then(|runtime| runtime.origin.as_ref()).map(|origin| origin.via(name));
+    Sent { send_id: send_id(), sender_run, taint: "{}".to_owned(), origin }
 }
 
 /// `said`, checked before anything is sent: a known intent, never a
@@ -423,7 +430,7 @@ mod tests {
             pipe_seqs: Vec::new(),
             provenance: Some(provenance),
         };
-        let sent = Sent { send_id: "s1".to_owned(), sender_run: Some(3), taint: "{}".to_owned() };
+        let sent = Sent { send_id: "s1".to_owned(), sender_run: Some(3), taint: "{}".to_owned(), origin: None };
         let queued = Queued { sent: Some(sent), ..Queued::event("Over to you.".to_owned(), event) };
         let id = store.add_message("max", &queued).expect("added");
         store

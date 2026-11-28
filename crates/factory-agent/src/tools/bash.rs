@@ -230,7 +230,7 @@ impl Finished {
             self.ended(),
             self.command,
             self.log.display(),
-            self.tail
+            super::nested_sandbox::noted_text(&self.tail)
         )
     }
 }
@@ -693,7 +693,9 @@ pub async fn run(
             return start_background(cwd, args, background, &injected).await;
         }
         // macOS refusing a protected folder says so.
-        return run_logged(cwd, args, cancel, detach, update, background, &injected).await.map(|result| super::protected::noted(result, cwd));
+        return run_logged(cwd, args, cancel, detach, update, background, &injected)
+            .await
+            .map(|result| super::nested_sandbox::noted(super::protected::noted(result, cwd)));
     }
     let began = std::time::Instant::now();
     let started = crate::clock::now_ms();
@@ -712,7 +714,7 @@ pub async fn run(
         text,
         json!({"exitCode": ended.exit_code, "exitSignal": ended.exit_signal, "stopped": ended.stopped, "characters": ended.characters, "outputBytes": ended.output_bytes}),
     );
-    Ok(super::protected::noted(result, cwd))
+    Ok(super::nested_sandbox::noted(super::protected::noted(result, cwd)))
 }
 
 /// Runs a command whose whole output (stdout) is saved as a new secret

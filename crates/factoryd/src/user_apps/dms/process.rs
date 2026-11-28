@@ -31,6 +31,7 @@
 //!   until a device of the person's gives it. Enrolled under the person's
 //!   new key, the leaf moves to it in every group, by an Update each.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -41,7 +42,7 @@ use claktory_dm_crypto::certificate::LeafKind;
 use claktory_dm_crypto::content::{Content, kind};
 use claktory_dm_crypto::envelope::Envelope;
 use claktory_dm_crypto::group::{Group, Incoming, LAST_RESORT_RENEW, WINDOW_MOST, Window};
-use claktory_dm_crypto::validation::Pins;
+use claktory_dm_crypto::validation::{HeldPin, Pins};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -653,6 +654,11 @@ async fn welcomes(factory: &Arc<Factory>) -> Result<(), Stop> {
         let joined = leaf::step(factory, |step| join(step, &welcome));
         match joined {
             Ok(()) => {}
+            // Kept at the service for the next round; the others go on.
+            Err(StepError::Unready(Unready::FriendsNewKey)) => {
+                tracing::info!(kind = %welcome.kind, "a Welcome for this Claktory waits for a friend's new security key");
+                continue;
+            }
             Err(StepError::Unready(unready)) => return Err(Stop::Unready(unready)),
             // One that doesn't join never will: it goes.
             Err(StepError::Failed(error)) => tracing::warn!(%error, kind = %welcome.kind, "a Welcome for this Claktory was refused"),
@@ -701,7 +707,14 @@ fn join(step: &mut leaf::Step<'_>, welcome: &Welcome) -> Result<(), StepError> {
     }
     let bytes = Envelope::from_json(&welcome.welcome)?;
     let kind = step.kind_of(&leaf, &kept);
-    let group = Group::join(&step.provider()?, &leaf.pins, kind, &group_id, bytes.bytes())?;
+    let group = match Group::join(&step.provider()?, &leaf.pins, kind, &group_id, bytes.bytes()) {
+        // Under a friend's key the person's devices haven't moved this leaf
+        // to yet (they started over): it joins once they have.
+        Err(claktory_dm_crypto::Error::UnknownIdentity { account }) if account != leaf.account_id => {
+            return Err(StepError::Unready(Unready::FriendsNewKey));
+        }
+        joined => joined?,
+    };
     // The friend comes from the service's labels: the tree itself has to
     // hold exactly the person and that friend, or a service could swap two
     // granted conversations' labels (Fugo). Refused, the transaction takes
@@ -814,6 +827,8 @@ struct Done {
     /// old key along with the rest, and the Claktory, enrolled again under
     /// the new one, rejoins.
     removed: bool,
+    /// What a pins share from one of the person's devices did here.
+    pins: leaf::Imported,
 }
 
 /// Processes `group` from its position to the end of its mailbox.
@@ -849,9 +864,13 @@ async fn catch_up(factory: &Arc<Factory>, group: &KeptGroup) -> Result<(), Stop>
         let mut removed = false;
         let mut waits = None;
         let mut waits_at = 0;
+        let mut tell = Vec::new();
+        let mut moved = false;
         for (at, message) in page.messages.iter().enumerate() {
             match leaf::step(factory, |step| process(step, group, message)) {
                 Ok(done) => {
+                    tell.extend(done.pins.tell);
+                    moved |= done.pins.moved;
                     added |= done.added_in_channel;
                     behind |= done.behind;
                     removed |= done.removed;
@@ -869,6 +888,14 @@ async fn catch_up(factory: &Arc<Factory>, group: &KeptGroup) -> Result<(), Stop>
         }
         if added {
             super::sends::reposted(factory).await;
+        }
+        if !tell.is_empty() {
+            tell_pins(factory, tell);
+        }
+        // A friend's key moved here: what waited for it (their commits, a
+        // Welcome) is read now, not at the next round.
+        if moved {
+            wake(factory);
         }
         // Out of step, nothing more it reads here opens: the channel
         // rejoins at the current epoch (else the round looks again).
@@ -989,7 +1016,7 @@ fn process(step: &mut leaf::Step<'_>, kept: &KeptGroup, message: &Message) -> Re
         let bytes = Envelope::from_json(&message.envelope).map(Envelope::into_bytes);
         match bytes.and_then(|bytes| group.process(&provider, &leaf.pins, &bytes)) {
             Ok(Incoming::Application { from, content, .. }) => {
-                received(step, &leaf, kept, message, &from, &content, false)?;
+                done.pins = received(step, &leaf, kept, message, &from, &content, false)?;
             }
             Ok(Incoming::Committed { .. }) => {
                 done.added_in_channel = kept.channel && group.members(&leaf.pins).len() > before;
@@ -1139,7 +1166,7 @@ fn received(
     from: &claktory_dm_crypto::validation::Member,
     content: &[u8],
     departed: bool,
-) -> Result<(), StepError> {
+) -> Result<leaf::Imported, StepError> {
     let content = Content::decode(content)?;
     if kept.channel {
         // Pins only from the person's own devices, merged as at enrollment.
@@ -1153,14 +1180,15 @@ fn received(
                 .ok_or_else(|| StepError::Failed("pins that don't read".to_owned()))?;
             let mut given = given;
             given.reparse()?;
-            if let Err(error) = step.import_pins(&given) {
-                tracing::warn!(?error, "pins from the person's device disagree with this Claktory's: kept its own");
+            match step.import_pins(&given) {
+                Ok(imported) => return Ok(imported),
+                Err(error) => tracing::warn!(?error, "pins from the person's device disagree with this Claktory's: kept its own"),
             }
         }
-        return Ok(());
+        return Ok(leaf::Imported::default());
     }
     if content.kind != kind::TEXT {
-        return Ok(());
+        return Ok(leaf::Imported::default());
     }
     let mut row = json!({
         "from_account": from.account(),
@@ -1180,7 +1208,36 @@ fn received(
     if from.account() != leaf.account_id && !kept.conversation.is_empty() {
         step.hear(&kept.conversation, message.seq, message.accepted_ms);
     }
-    Ok(())
+    Ok(leaf::Imported::default())
+}
+
+/// Tells the person's devices, in this Claktory's channel, the friends'
+/// keys it pins differently from what one of them just shared, the latest
+/// for each friend: each device shows the change from this Claktory's key,
+/// and its next pins move this Claktory. Never what the device didn't ask
+/// about, so nothing is told while no device shares.
+fn tell_pins(factory: &Factory, mut held: Vec<HeldPin>) {
+    held.reverse();
+    let mut told = HashSet::new();
+    held.retain(|pin| told.insert(pin.account.clone()));
+    let sealed = leaf::step(factory, |step| {
+        let envelopes = step.tell_pins(&held)?;
+        let channel = step.channel()?.1.group_id().to_vec();
+        Ok((envelopes, channel, step.leaf()?.me.certificate.leaf.leaf_id))
+    });
+    let (envelopes, channel, leaf_id) = match sealed {
+        Ok(sealed) => sealed,
+        Err(error) => {
+            tracing::warn!(?error, friends = held.len(), "this Claktory couldn't tell the person's devices the keys it pins");
+            return;
+        }
+    };
+    for envelope in envelopes {
+        if let Err(why) = super::sends::to_home(factory, &channel, &leaf_id, envelope) {
+            tracing::warn!(why, "the home didn't take the keys this Claktory pins, for the person's devices");
+        }
+    }
+    tracing::info!(friends = held.len(), "this Claktory told the person's devices the friends' keys it pins differently");
 }
 
 /// Too far behind a group's mailbox: its own channel it rejoins by external

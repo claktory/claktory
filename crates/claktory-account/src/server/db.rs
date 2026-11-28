@@ -567,6 +567,16 @@ fn count_in(conn: &Connection, key: &str, window: i64) -> rusqlite::Result<u32> 
         .unwrap_or(0))
 }
 
+/// Gives back one use of `key` counted at `at`, in the window of `period`
+/// seconds it was counted in.
+pub fn give_back(conn: &Connection, key: &str, at: i64, period: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE limits SET count = count - 1 WHERE key = ?1 AND window = ?2 AND count > 0",
+        params![key, at - at.rem_euclid(period)],
+    )?;
+    Ok(())
+}
+
 fn bump(conn: &Connection, key: &str, window: i64) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO limits (key, window, count) VALUES (?1, ?2, 1) ON CONFLICT (key, window) DO UPDATE SET count = count + 1",
@@ -1698,16 +1708,22 @@ pub fn delete_session(conn: &Connection, token: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Forgets what has expired: requests, sessions, old limit windows, share
-/// releases (with their IPs) after 30 days, and device keys a day after
+/// Forgets what has expired: requests, sessions, old limit windows,
+/// requests to join a week after they ended, share releases (with their
+/// IPs) after 30 days, and device keys a day after
 /// their last assertion; and rolls old hourly activity up to days.
 pub fn purge(conn: &Connection, now: i64) -> rusqlite::Result<()> {
     if conn.execute("DELETE FROM device_keys WHERE issued < ?1", params![now - DEVICE_KEYS_KEPT])? > 0 {
         bump_allowlist(conn)?;
     }
     conn.execute("DELETE FROM requests WHERE expires <= ?1", params![now])?;
-    // Kept 10 minutes past their end, so a card can say why one ended.
-    conn.execute("DELETE FROM authorizations WHERE expires <= ?1", params![now - crate::protocol::AUTHORIZE_LIFETIME])?;
+    // Moves kept 10 minutes past their end, so a card can say why one
+    // ended; requests to join a week past theirs, for History.
+    conn.execute("DELETE FROM authorizations WHERE kind = 'move' AND expires <= ?1", params![now - crate::protocol::AUTHORIZE_LIFETIME])?;
+    conn.execute(
+        "DELETE FROM authorizations WHERE kind <> 'move' AND MAX(COALESCE(decided, expires), expires) <= ?1",
+        params![now - crate::protocol::ENDED_KEPT],
+    )?;
     conn.execute("DELETE FROM sessions WHERE expires <= ?1", params![now])?;
     conn.execute("DELETE FROM limits WHERE window < ?1", params![now - 2 * 86_400])?;
     conn.execute("DELETE FROM share_releases WHERE time < ?1", params![now - RELEASES_KEPT])?;
@@ -2262,6 +2278,22 @@ pub fn authorizations_shown(conn: &Connection, account_id: &str, kind: &str, now
     )
 }
 
+/// The account's requests to join (never a move) that stopped within
+/// `kept` seconds of `now`: answered, expired (marked so, or still waiting
+/// past its time) or ended by another asking at once; oldest first.
+pub fn authorizations_ended(conn: &Connection, account_id: &str, now: i64, kept: i64) -> rusqlite::Result<Vec<Authorization>> {
+    query(
+        conn.prepare(&format!(
+            "{AUTHORIZATION} WHERE account_id = ?1 AND kind <> 'move'
+             AND ((state IN ('approved', 'spent', 'declined', 'expired', 'two_at_once') AND decided > ?2 - ?3)
+                  OR (state = 'waiting' AND expires <= ?2 AND expires > ?2 - ?3))
+             ORDER BY started, id"
+        ))?,
+        params![account_id, now, kept],
+        authorization_row,
+    )
+}
+
 /// The account's request to join waiting at `now`, by id: never a move,
 /// which rings no bell.
 pub fn authorizations_waiting(conn: &Connection, account_id: &str, now: i64) -> rusqlite::Result<Vec<String>> {
@@ -2349,6 +2381,16 @@ pub fn decide_authorization(conn: &Connection, id: &str, approve: bool, by: &str
         "UPDATE authorizations SET state = ?2, approver = ?3, declined_by = ?5, decided = ?4
          WHERE id = ?1 AND state = 'waiting' AND expires > ?4",
         params![id, state, approver, now, declined_by],
+    )?;
+    Ok(changed > 0)
+}
+
+/// Marks a request to join that ran out unanswered as expired, once: false
+/// when it isn't one (still waiting, answered, or marked already).
+pub fn expire_authorization(conn: &Connection, id: &str, now: i64) -> rusqlite::Result<bool> {
+    let changed = conn.execute(
+        "UPDATE authorizations SET state = 'expired', decided = ?2 WHERE id = ?1 AND kind <> 'move' AND state = 'waiting' AND expires <= ?2",
+        params![id, now],
     )?;
     Ok(changed > 0)
 }

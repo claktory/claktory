@@ -16,6 +16,11 @@
 #       (ripgrep, from the source tree scripts/build-rg.sh gives as
 #       FACTORY_LINUX_SRC: its package ripgrep, its binary rg)
 #
+#   FACTORY_LINUX_QA=1         factoryd as a QA sandbox needs it: a debug build
+#       with the QA features its Cargo.toml has (qa-provider, qa-lies,
+#       qa-person), which a release build refuses; claktory-qa waits for the
+#       QA person's token only such a factoryd writes
+#
 #   FACTORY_LINUX_SRC=DIR      build this source tree instead of the checkout
 #       (scripts/qa.sh --container builds a commit's `git archive` this way)
 #
@@ -84,6 +89,18 @@ PLATFORM="$CONTAINER_PLATFORM"
 # x86_room lets it have (scripts/lib.sh).
 JOBS="${FACTORY_LINUX_JOBS:-2}"; [[ -z "$X86_REMOTE" || -n "${FACTORY_LINUX_JOBS:-}" ]] || JOBS="${FACTORY_X86_CPUS:-8}"
 TARGET="$ARCH-unknown-linux-musl"
+# A QA sandbox's factoryd: debug, with the QA features its source has.
+CARGO_ARGS="--release"
+if [[ "${FACTORY_LINUX_QA:-}" == 1 ]]; then
+  [[ "$PACKAGE" == factoryd ]] || { echo "FACTORY_LINUX_QA builds factoryd only" >&2; exit 2; }
+  # The features' own names, never factoryd/NAME: cargo-zigbuild drops
+  # those without a word.
+  features=""
+  for feature in qa-provider qa-lies qa-person; do
+    if grep -q "^$feature = " "$SRC_ROOT/crates/factoryd/Cargo.toml"; then features="$features${features:+,}$feature"; fi
+  done
+  CARGO_ARGS="--features $features"
+fi
 
 mkdir -p "$(dirname "$OUT")"
 # The real path: the container engine's VM shares /private, not the /tmp
@@ -133,9 +150,10 @@ engine run --rm --platform "$PLATFORM" \
       # Its own release profile, as upstream ships it (LTO, symbols stripped).
       cargo zigbuild --profile release-lto --locked -p ripgrep --bin rg --target "$3" -j "$1"
     else
-      cargo zigbuild --release --locked -p "$4" --target "$3" -j "$1"
+      cargo zigbuild $5 --locked -p "$4" --target "$3" -j "$1"
     fi
     profile=release; [ "$4" != rg ] || profile=release-lto
+    case "$5" in --release*) ;; *) [ "$4" = rg ] || profile=debug ;; esac
     file="$CARGO_TARGET_DIR/$3/$profile/$4"
     # Static, or it would need the libraries of the distribution it was built on.
     if ! file "$file" | grep -Eq "statically linked|static-pie linked"; then echo "$4 isn'"'"'t static" >&2; exit 1; fi
@@ -153,6 +171,6 @@ engine run --rm --platform "$PLATFORM" \
       esac
     fi
     cp "$file" "/out/.$2.partial"
-  ' sh "$JOBS" "$(basename "$OUT")" "$TARGET" "$PACKAGE"
+  ' sh "$JOBS" "$(basename "$OUT")" "$TARGET" "$PACKAGE" "$CARGO_ARGS"
 mv -f "$OUT_DIR/.$(basename "$OUT").partial" "$OUT"
 echo "built $OUT ($ARCH)"

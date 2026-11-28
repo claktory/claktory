@@ -359,7 +359,8 @@ impl Typing<'_> {
             return Err(refused("stale_target", format!("something covers the {what}: read the page again")));
         }
         self.mouse("mousePressed", at).await?;
-        tokio::time::sleep(super::pace::hold(hand.rng)).await;
+        let hold = super::pace::hold(hand.rng);
+        let at = self.page.held_down(hand, at, view, hold).await;
         self.mouse("mouseReleased", at).await?;
         let pause = super::pace::hover(hand.rng);
         hand.wait_until(std::time::Instant::now() + pause).await
@@ -399,9 +400,9 @@ impl Typing<'_> {
         let control = if cfg!(target_os = "macos") { 4 } else { 2 };
         let key = |kind: &str, modifiers: u32| json!({"type": kind, "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": modifiers, "commands": ["selectAll"]});
         self.page.call("Input.dispatchKeyEvent", key("rawKeyDown", control)).await.map_err(lost)?;
-        tokio::time::sleep(super::pace::key_hold(hand.rng)).await;
+        tokio::time::sleep(super::pace::key_hold(hand.rng, hand.person)).await;
         self.page.call("Input.dispatchKeyEvent", key("keyUp", control)).await.map_err(lost)?;
-        let pause = gap(hand.rng);
+        let pause = gap(hand);
         hand.wait_until(std::time::Instant::now() + pause).await?;
         self.press("Backspace", "Backspace", 8, "", hand).await?;
         match self.held(object).await {
@@ -414,10 +415,9 @@ impl Typing<'_> {
         self.page.mouse(kind, at).await.map(drop).map_err(lost)
     }
 
-    /// Types `value` into the field with the browser's own keys, at a
-    /// person's pace (134 to 190 ms from one key going down to
-    /// the next, each held 70 to 102 ms, drawn from the errand's random
-    /// source, never from the characters). Before every key the field must
+    /// Types `value` into the field with the browser's own keys, at the
+    /// errand's person's pace, as the agent's own typing goes (drawn from
+    /// the errand's random source, never from the characters). Before every key the field must
     /// hold the keyboard with what was typed so far, and after it one more
     /// character, else it stops at once and empties the field:
     /// at most one character can land elsewhere. What was in the field is
@@ -435,7 +435,8 @@ impl Typing<'_> {
             self.select_and_delete(hand, object).await?;
             length = 0;
         }
-        let mut next = std::time::Instant::now() + gap(hand.rng);
+        let mut typist = super::pace::Typist::new(hand.person, hand.rng);
+        let mut next = std::time::Instant::now() + typist.gap(hand.rng, "", std::time::Duration::ZERO);
         for grapheme in value.graphemes(true) {
             if let Err(stopped) = hand.wait_until(next).await {
                 let _ = self.abort(object).await;
@@ -445,7 +446,7 @@ impl Typing<'_> {
                 return Err(self.abort(object).await);
             }
             let down = std::time::Instant::now();
-            let held = std::time::Duration::from_millis(u64::from(hand.rng.whole(70, 102)));
+            let held = super::pace::key_hold(hand.rng, hand.person);
             let typed = match keys {
                 Keys::Keys => self.type_one(grapheme, held).await,
                 Keys::Text => self.page.call("Input.insertText", json!({"text": grapheme})).await.map(drop),
@@ -457,7 +458,7 @@ impl Typing<'_> {
             if self.held(object).await != Some(length) {
                 return Err(self.abort(object).await);
             }
-            next = down + gap(hand.rng);
+            next = down + typist.gap(hand.rng, grapheme, held);
         }
         Ok(())
     }
@@ -501,15 +502,15 @@ impl Typing<'_> {
             down["unmodifiedText"] = json!(text);
         }
         self.page.call("Input.dispatchKeyEvent", down).await.map_err(lost)?;
-        tokio::time::sleep(std::time::Duration::from_millis(u64::from(hand.rng.whole(70, 102)))).await;
+        tokio::time::sleep(super::pace::key_hold(hand.rng, hand.person)).await;
         let up = json!({"type": "keyUp", "key": key, "code": code, "windowsVirtualKeyCode": vk});
         self.page.call("Input.dispatchKeyEvent", up).await.map(drop).map_err(lost)
     }
 }
 
-/// From one key going down to the next.
-fn gap(rng: &mut super::pace::Rng) -> std::time::Duration {
-    std::time::Duration::from_millis(u64::from(rng.whole(134, 190)))
+/// From one key going down to the next, at the errand's person's pace.
+fn gap(hand: &mut super::reader::Hand<'_>) -> std::time::Duration {
+    super::pace::Typist::new(hand.person, hand.rng).gap(hand.rng, "", std::time::Duration::ZERO)
 }
 
 /// What the page shows as a sign-in settles, asked in the reader's world:
@@ -576,6 +577,10 @@ enum Settled {
     /// Another page that isn't the site itself yet (a check, a challenge,
     /// another step): its path.
     Asks(String),
+    /// Another page, without the form, with words of a refusal it didn't
+    /// have before: its path. Neither signed in nor refused, as far as
+    /// Claktory can tell.
+    Unsure(String),
 }
 
 /// Words a site refuses a login with.
@@ -628,17 +633,20 @@ fn after_sign_in(before: &After, now: &After) -> Option<Settled> {
     if now.code {
         return Some(Settled::CodeNext);
     }
+    // New words, or the same said once more (a page that explains its own
+    // errors beforehand, say).
+    let (was, is) = (before.text.to_lowercase(), now.text.to_lowercase());
+    let refused = REFUSALS.iter().any(|words| is.matches(words).count() > was.matches(words).count());
     if now.passwords > 0 {
-        // New words, or the same said once more (a page that explains its
-        // own errors beforehand, say).
-        let (was, is) = (before.text.to_lowercase(), now.text.to_lowercase());
-        let refused = REFUSALS.iter().any(|words| is.matches(words).count() > was.matches(words).count());
         return Some(if refused { Settled::Refused } else { Settled::Form });
     }
     if !now.ready {
         return None;
     }
     let path = url::Url::parse(&now.url).map(|url| url.path().to_owned()).unwrap_or_default();
+    if refused {
+        return Some(Settled::Unsure(path));
+    }
     if without_fragment(&now.url) == without_fragment(&before.url) {
         return Some(Settled::Asks(path));
     }
@@ -652,6 +660,11 @@ fn after_sign_in(before: &After, now: &After) -> Option<Settled> {
 /// How long the page may stay as it is after a sign-in before it's taken
 /// as its answer: a site checking a login takes a few seconds.
 const QUIET: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long a page that looks signed in must stay so before it's taken
+/// as signed in: a site that shows its form again with an error from
+/// script draws it a moment after its page has loaded.
+const SIGNED_IN_HOLDS: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// The longest a sign-in is watched after it's sent.
 const LONGEST: std::time::Duration = std::time::Duration::from_secs(30);
@@ -749,7 +762,10 @@ pub(crate) async fn sign_in(
         }
         fields.push(LoginField { object, field });
     }
-    let person = factory.lock().config.person().to_owned();
+    let (person, the_person) = {
+        let inner = factory.lock();
+        (inner.config.person_capitalized().to_owned(), inner.config.person().to_owned())
+    };
     // While the person is asked, nothing is typed: the login they give is
     // what's tried next.
     if let Some(waiting) = factory.vault.login_request(agent, &origin).map_err(|error| error.to_string())?
@@ -757,7 +773,7 @@ pub(crate) async fn sign_in(
     {
         return Ok((
             format!(
-                "Your sign-in to {} waits for {person} on request {}. You're told when it's in: then call {SIGN_IN_TOOL} again.",
+                "Your sign-in to {} waits for {the_person} on request {}. You're told when it's in: then call {SIGN_IN_TOOL} again.",
                 waiting.login_site, waiting.id
             ),
             Value::Null,
@@ -770,7 +786,7 @@ pub(crate) async fn sign_in(
             .map_err(|error| error.to_string())?;
         factory.vault_changed();
         let said = format!(
-            "Asked {person} to sign you in to {}: they type your login on a request in your conversation, or give you one of theirs. You're told when it's in: then call {SIGN_IN_TOOL} again on this page. You never see it: Claktory types it.",
+            "Asked {the_person} to sign you in to {}: they type your login on a request in your conversation, or give you one of theirs. You're told when it's in: then call {SIGN_IN_TOOL} again on this page. You never see it: Claktory types it.",
             request.login_site
         );
         return Ok((said, crate::vault::asks::details(&request)));
@@ -866,7 +882,7 @@ async fn type_login(
         return Err(said(stopped));
     }
     let before = After::of(page).await.unwrap_or_default();
-    let pause = gap(hand.rng);
+    let pause = gap(hand);
     hand.wait_until(std::time::Instant::now() + pause).await.map_err(said)?;
     typing.press("Enter", "Enter", 13, "\r", hand).await.map_err(said)?;
     let password_field = fields.iter().find(|field| field.field == Field::Password);
@@ -891,8 +907,9 @@ async fn type_login(
         }
         Seen::Settled(Settled::CodeNext) => {
             outcome(SecretLoginOutcome::CodeNext);
+            let the_person = factory.lock().config.person().to_owned();
             Ok((
-                format!("Typed {} on {site}; it asks for a code next. Read the page, and hand the code to {person} as your browser tools say.", login.name),
+                format!("Typed {} on {site}; it asks for a code next. Read the page, and hand the code to {the_person} as your browser tools say.", login.name),
                 Value::Null,
             ))
         }
@@ -937,6 +954,17 @@ async fn type_login(
             Ok((
                 format!(
                     "Not signed in: {site} still shows its sign-in form at {address}, with no error Claktory recognized. Take a browser_screenshot to see what it says (an error, a check that you're a person, or something else) and go on from there; don't say you're signed in."
+                ),
+                Value::Null,
+            ))
+        }
+        Seen::Settled(Settled::Unsure(path)) => {
+            outcome(SecretLoginOutcome::Unspecified);
+            log::write(&factory.store, &entry(format!("Signed in with {}", login.name), format!("the site shows what may be an error at {path}"), String::new()));
+            Ok((
+                format!(
+                    "Typed {} on {site} and sent it. Not signed in as far as Claktory can tell: the site went to {address}, which shows words of an error (such as a wrong password) and no sign-in form. Take a browser_screenshot to see what it says, and go on from there; don't say you're signed in.",
+                    login.name
                 ),
                 Value::Null,
             ))
@@ -992,6 +1020,7 @@ async fn settle(
             changed = std::time::Instant::now();
         } else if now.ready
             && let Some(settled @ (Settled::SignedIn | Settled::CodeNext | Settled::Refused)) = judged.clone()
+            && (settled != Settled::SignedIn || changed.elapsed() >= SIGNED_IN_HOLDS)
         {
             return Ok((Seen::Settled(settled), now));
         }
@@ -1239,6 +1268,9 @@ mod tests {
         assert_eq!(after_sign_in(&form, &at("https://www.linkedin.com/checkpoint/challenge/AgF", 0, "let's do a quick security check")), Some(Settled::Asks("/checkpoint/challenge/AgF".into())));
         assert_eq!(after_sign_in(&form, &at("https://www.linkedin.com/login#step2", 0, "")), Some(Settled::Asks("/login".into())));
         assert_eq!(after_sign_in(&form, &at("https://accounts.shop.example/two-factor", 0, "")), Some(Settled::Asks("/two-factor".into())));
+        // Another page, no form, with an error on it: never signed in.
+        let erred = at("https://spa.example/welcome", 0, "wrong email or password.\ntry again");
+        assert_eq!(after_sign_in(&form, &erred), Some(Settled::Unsure("/welcome".into())));
         // A code asked for next.
         let code = After { code: true, ..at("https://x.com/i/flow/login", 0, "enter your code") };
         assert_eq!(after_sign_in(&form, &code), Some(Settled::CodeNext));

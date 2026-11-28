@@ -1,0 +1,68 @@
+{
+  "version": 2,
+  "sample_rate": 48000,
+  "bpm": 120,
+  "bar_seconds": 2.0,
+  "beds": {
+    "30": {
+      "cover_riser": [
+        0.0,
+        1.0
+      ],
+      "open_hit": 1.0,
+      "rewind": [
+        1.5,
+        2.0
+      ],
+      "body_start": 2.0,
+      "end_card": 26.0,
+      "logo": 26.5,
+      "silent_from": 29.7,
+      "file": "bed-30.m4a",
+      "lufs": -14.0,
+      "true_peak": -2.2
+    },
+    "60": {
+      "cover_riser": [
+        0.0,
+        1.0
+      ],
+      "open_hit": 1.0,
+      "rewind": [
+        1.5,
+        2.0
+      ],
+      "body_start": 2.0,
+      "end_card": 56.0,
+      "logo": 56.5,
+      "silent_from": 59.7,
+      "file": "bed-60.m4a",
+      "lufs": -14.1,
+      "true_peak": -2.2
+    }
+  },
+  "swell": {
+    "file": "swell.m4a",
+    "peak_offset": 0.6,
+    "start": "at the highlight start",
+    "length": 3.2,
+    "gain_db": -2.0
+  },
+  "ticks": {
+    "files": [
+      "tick-1.m4a",
+      "tick-2.m4a",
+      "tick-3.m4a",
+      "tick-4.m4a"
+    ],
+    "gain_db_at_activity_1": -8.0,
+    "gain_db_at_activity_0": -32.0,
+    "max_per_second": 6,
+    "min_gap": 0.12,
+    "note": "round-robin, when a pulse lands; none before body_start or after end_card"
+  },
+  "mix": {
+    "order": "bed + swells + ticks, then a soft clip",
+    "soft_clip": "y = x if |x| < 0.7 else sign(x)*(0.7 + 0.3*tanh((|x|-0.7)/0.3))"
+  }
+}

@@ -12,6 +12,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'harness.dart';
+import 'ipad/as_ipad.dart';
 import 'panes_test.dart' show beside, showPanes;
 
 /// A player that plays nothing: a minute of 1280×720, and what it was told.
@@ -253,6 +254,11 @@ void main() {
     expect(back.end, isNull);
     expect(back.region!.left, closeTo(0.1, 1e-9));
     expect(formatTime(3725), '1:02:05');
+    // Being written, it says the time it's saved with: to the tenth.
+    final saved = Moment(3.96, end: 8.96);
+    expect((jsonDecode(saved.selectors.single.json) as Map)['value'], 't=4,9');
+    expect(saved.label, '0:04–0:09');
+    expect(Moment(5.96).label, '0:06');
     expect(formatTime(7.9), '0:07');
   });
 
@@ -535,6 +541,33 @@ void main() {
     final back = momentOf(Thread(selectors: made.createThread.selectors))!;
     expect(back.start, closeTo(15, 0.5));
     expect(back.end, closeTo(30, 0.5));
+  });
+
+  testWidgets('on an iPad, Comment, then a tap on the timeline, opens a '
+      'comment on that moment', (tester) async {
+    asIPad();
+    await _showVideo(tester);
+    await tester.tap(
+      find.descendant(
+        of: find.byType(CommentPick),
+        matching: find.text('Comment'),
+      ),
+    );
+    await settle(tester);
+    final track = _timeline(tester);
+    await tester.tapAt(Offset(track.left + track.width * 0.5, track.center.dy));
+    await settle(tester);
+    final marked = _controller(tester).selection.value! as Moment;
+    expect(marked.start, closeTo(30, 0.5));
+    await tester.tap(find.text('Comment').last);
+    await settle(tester);
+    expect(
+      find.descendant(
+        of: find.byType(Commented),
+        matching: find.byType(EditableText),
+      ),
+      findsOneWidget,
+    );
   });
 
   testWidgets('typing "a b" in a comment types a space; Space plays only '

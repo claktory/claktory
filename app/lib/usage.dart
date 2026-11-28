@@ -272,6 +272,7 @@ class UsageRing extends StatelessWidget {
                 mark: mark,
                 used: used,
                 logo: providerMark(provider.id),
+                letter: providerLetter(provider),
               ),
             ),
           ),
@@ -407,6 +408,7 @@ class _CirclePainter extends CustomPainter {
     required this.mark,
     required this.used,
     required this.logo,
+    required this.letter,
   });
 
   final Color color;
@@ -415,8 +417,12 @@ class _CirclePainter extends CustomPainter {
   /// 0 to 1.
   final double used;
 
-  /// The provider's mark, drawn in the middle; null draws a dot there.
+  /// The provider's mark, drawn in the middle; null draws [letter] there.
   final Path? logo;
+
+  /// The provider's initial, for one without a mark here; empty draws a
+  /// dot.
+  final String letter;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -464,13 +470,17 @@ class _CirclePainter extends CustomPainter {
         }
     }
     final logo = this.logo;
+    // The mark fills the middle, clear of the ring.
+    final box = size.shortestSide * (mark == UsageMark.noLimits ? 0.8 : 0.5);
     if (logo == null) {
-      canvas.drawCircle(center, 3, Paint()..color = color);
+      if (letter.isEmpty) {
+        canvas.drawCircle(center, 3, Paint()..color = color);
+      } else {
+        _paintLetter(canvas, center, box, letter, color);
+      }
       return;
     }
-    // The mark fills the middle, clear of the ring.
     final bounds = logo.getBounds();
-    final box = size.shortestSide * (mark == UsageMark.noLimits ? 0.8 : 0.5);
     final scale = box / math.max(bounds.width, bounds.height);
     canvas
       ..save()
@@ -486,7 +496,50 @@ class _CirclePainter extends CustomPainter {
       old.color != color ||
       old.mark != mark ||
       old.used != used ||
-      old.logo != logo;
+      old.logo != logo ||
+      old.letter != letter;
+}
+
+/// [letter] in [color], centered on [center] in a [box] square as a mark
+/// is: a capital four fifths of it tall, a wide one (M, W) narrowed to fit,
+/// so it weighs about what the drawn marks do.
+void _paintLetter(
+  Canvas canvas,
+  Offset center,
+  double box,
+  String letter,
+  Color color,
+) {
+  // A capital is 0.71 of the font's size in the app's sans.
+  const capHeight = 0.71;
+  TextPainter laid(double cap) => TextPainter(
+    text: TextSpan(
+      text: letter,
+      style: TextStyle(
+        fontFamily: TextStyles.label.fontFamily,
+        fontSize: cap / capHeight,
+        fontWeight: FontWeight.w500,
+        height: 1,
+        color: color,
+      ),
+    ),
+    textDirection: TextDirection.ltr,
+  )..layout();
+  var cap = box * 0.8;
+  var painter = laid(cap);
+  if (painter.width > box) {
+    cap *= box / painter.width;
+    painter.dispose();
+    painter = laid(cap);
+  }
+  final baseline = painter.computeDistanceToActualBaseline(
+    TextBaseline.alphabetic,
+  );
+  painter.paint(
+    canvas,
+    Offset(center.dx - painter.width / 2, center.dy + cap / 2 - baseline),
+  );
+  painter.dispose();
 }
 
 UsageWindow? _window(ProviderUsage usage, String id) {
@@ -888,7 +941,8 @@ String formatReset(int ms, DateTime now) {
 
 // Provider marks as SVG path data, filled. Claude's spark and OpenRouter's
 // mark are from Simple Icons (24-unit grid); OpenAI's blossom is its
-// official mark (40-unit grid). Each is fitted to its circle when drawn.
+// official mark (40-unit grid); Grok's is xAI's own (1024-unit grid). Each
+// is fitted to its circle when drawn, scaled whole.
 
 /// Claude's spark, for Anthropic.
 const _claudeMark =
@@ -986,7 +1040,47 @@ const _openRouterMark =
     ' 1.56-1.109 2.614-1.377 3.978-1.466.667-.044 1.418-.017 2.278.02v2.176'
     'L24 6.014Z';
 
+/// Grok's mark, xAI's own: the path data of Grok_Logomark_Dark.svg and
+/// Grok_Logomark_Light.svg (the same two paths, filled #0A0A0A and white;
+/// 1024-unit grid), unchanged, from SpaceXAI_Grok_Assets.zip, the download
+/// on https://x.ai/legal/brand-guidelines (data.x.ai/logos/), which allows
+/// the logos only exactly as provided: scaled whole, in their own black on
+/// light and white on dark (`providerColor`), never recolored or cropped.
+const _grokMark =
+    'M395.479 633.828L735.91 381.105C752.599 368.715 776.454 373.548 784.40'
+    '6 392.792C826.26 494.285 807.561 616.253 724.288 699.996C641.016 783.7'
+    '39 525.151 802.104 419.247 760.277L303.556 814.143C469.49 928.202 670.'
+    '987 899.995 796.901 773.282C896.776 672.843 927.708 535.937 898.785 41'
+    '2.476L899.047 412.739C857.105 231.37 909.358 158.874 1016.4 10.6326C10'
+    '18.93 7.11771 1021.47 3.60279 1024 0L883.144 141.651V141.212L395.392 6'
+    '33.916'
+    'M325.226 695.251C206.128 580.84 226.662 403.776 328.285 301.668C403.43'
+    '1 226.097 526.549 195.254 634.026 240.596L749.454 186.994C728.657 171.'
+    '88 702.007 155.623 671.424 144.2C533.19 86.9942 367.693 115.465 255.32'
+    '3 228.382C147.234 337.081 113.244 504.215 171.613 646.833C215.216 753.'
+    '423 143.739 828.818 71.7385 904.916C46.2237 931.893 20.6216 958.87 0 9'
+    '87.429L325.139 695.339';
+
+/// Gemini's spark, as a single shape (the Gemini app's own is a gradient):
+/// the path simple-icons draws for Google Gemini, on a 24-unit grid, its two
+/// smooth curves written out as the quadratic ones they stand for.
+const _geminiMark =
+    'M11.04 19.32Q12 21.51 12 24q0-2.49.93-4.68.96-2.19 2.58-3.81'
+    'Q17.13 13.89 19.32 12.96Q21.51 12 24 12q-2.49 0-4.68-.93a12.3 12.3 0 0 '
+    '1-3.81-2.58 12.3 12.3 0 0 1-2.58-3.81Q12 2.49 12 0q0 2.49-.96 4.68-.93 '
+    '2.19-2.55 3.81a12.3 12.3 0 0 1-3.81 2.58Q2.49 12 0 12q2.49 0 4.68.96 '
+    '2.19.93 3.81 2.55Q10.11 17.13 11.04 19.32Z';
+
 final _marks = <String, Path>{};
+
+/// [provider]'s initial, capitalized ("M" for Mistral), drawn where a
+/// provider without a mark here would have one: a provider added later
+/// still reads as itself. Empty for a provider without a name.
+String providerLetter(Provider provider) {
+  final name = provider.name.trim().isEmpty ? provider.id : provider.name;
+  final first = name.trim().characters.firstOrNull;
+  return first == null ? '' : first.toUpperCase();
+}
 
 /// [providerId]'s product mark, or null for a provider without one here.
 Path? providerMark(String providerId) {
@@ -994,6 +1088,8 @@ Path? providerMark(String providerId) {
     'anthropic' => _claudeMark,
     'openai' || 'openai-codex' => _openAiMark,
     'openrouter' => _openRouterMark,
+    'grok' => _grokMark,
+    'gemini' => _geminiMark,
     _ => null,
   };
   if (data == null) return null;

@@ -34,6 +34,10 @@ dev_dependencies:
 
 flutter:
   uses-material-design: false
+  # Share replay's soundtrack: synthesised, Claktory's own (cues.json says
+  # where each sound goes).
+  assets:
+    - assets/replay-sound/
   # Geist and Geist Mono, SIL OFL 1.1 (fonts/OFL.txt).
   fonts:
     - family: Geist

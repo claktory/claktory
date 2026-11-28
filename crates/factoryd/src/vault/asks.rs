@@ -73,6 +73,10 @@ pub(crate) struct Wanted {
     /// agent sends (`ask` clears them).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<Login>,
+    /// The admin agent's line on why the secret it gave fits
+    /// (SecretRequest.given_why).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub given_why: String,
 }
 
 /// What makes a request a login's (SecretRequest.sites, fill_only, login,
@@ -230,6 +234,7 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<v1::SecretRequest> {
         })
         .unwrap_or_default();
     let login = wanted.as_ref().and_then(|wanted| wanted.login.clone());
+    let given_why = wanted.as_ref().map(|wanted| wanted.given_why.clone()).unwrap_or_default();
     let new_secret = wanted.map(|wanted| v1::NewSecret {
         name: wanted.name,
         description: wanted.description,
@@ -252,6 +257,7 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<v1::SecretRequest> {
         place,
         done_ms,
         added,
+        given_why,
         id: row.get(0)?,
         agent_id: row.get(1)?,
         secret_id: row.get(2)?,
@@ -493,6 +499,9 @@ fn check_reason(reason: &str) -> Result<String, VaultError> {
     if reason.chars().count() > MAX_REASON {
         return Err(VaultError::Invalid(format!("Keep reason under {MAX_REASON} characters.")));
     }
+    if let Some(why) = crate::card_text::unseen("reason", reason) {
+        return Err(VaultError::Invalid(format!("{why} Nothing was asked.")));
+    }
     Ok(reason.to_owned())
 }
 
@@ -500,6 +509,9 @@ fn check_description(description: &str) -> Result<String, VaultError> {
     let description = description.trim();
     if description.chars().count() > MAX_REASON {
         return Err(VaultError::Invalid(format!("Keep description under {MAX_REASON} characters.")));
+    }
+    if let Some(why) = crate::card_text::unseen("description", description) {
+        return Err(VaultError::Invalid(format!("{why} Nothing was asked.")));
     }
     Ok(description.to_owned())
 }
@@ -630,6 +642,7 @@ impl Vault {
             // Only Claktory asks for a login (`ask_login`), from Chrome's
             // origin: never an agent's words.
             login: None,
+            given_why: String::new(),
         };
         let json = serde_json::to_string(&wanted).map_err(|error| VaultError::Invalid(error.to_string()))?;
         let mut inner = self.lock();
@@ -927,6 +940,19 @@ impl Vault {
         pending(db)
     }
 
+    /// The requests still open: waiting for the person, or approved and with
+    /// the admin agent.
+    pub(crate) fn open_requests(&self) -> Result<Vec<v1::SecretRequest>, VaultError> {
+        let inner = self.lock();
+        let Some(db) = &inner.db else { return Ok(Vec::new()) };
+        Ok(crate::store::query(
+            db,
+            &format!("SELECT {COLUMNS} FROM requests WHERE state IN ('pending', 'approved') ORDER BY created, id"),
+            [],
+            row,
+        )?)
+    }
+
     /// Marks `agent`'s request `id` expired, if it's still waiting; returns
     /// it as it is now, or None if it was decided meanwhile.
     pub(crate) fn expire_request(&self, agent: &str, id: &str) -> Result<Option<v1::SecretRequest>, VaultError> {
@@ -1057,6 +1083,12 @@ impl Vault {
     /// card (SecretRequest.added); returns it as it is now.
     pub(crate) fn mark_added(&self, id: &str) -> Result<v1::SecretRequest, VaultError> {
         self.change_wanted(id, |wanted| wanted.added = true)
+    }
+
+    /// The admin agent gave request `id` a secret, saying `why` it fits;
+    /// returns the request as it is now.
+    pub(crate) fn mark_given_why(&self, id: &str, why: &str) -> Result<v1::SecretRequest, VaultError> {
+        self.change_wanted(id, |wanted| wanted.given_why = why.to_owned())
     }
 
     /// The person put `agent`'s generated key in place (K6,

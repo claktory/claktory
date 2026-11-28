@@ -47,20 +47,27 @@ bool peopleAvailable(Workspace workspace) =>
     workspace.extensions.any((extension) => extension.id == 'dm');
 
 /// Opens People.
-Future<void> showPeople(BuildContext context) => showModal(
-  context,
-  (sheet, close) => PeopleView(
-    close: close,
-    // On a phone a chat is a page, and pages sit under sheets: People
-    // closes first, and the chat opens from where People was opened.
-    openChat: PhoneRoutes.of(context) == null
-        ? null
-        : (conversation) {
-            close();
-            unawaited(showChat(context, conversation));
-          },
-  ),
-);
+///
+/// What it needs from [context] is read now: People is built again while
+/// it shows, and the place it was opened from may be gone by then (the
+/// sidebar rebuilt after a change).
+Future<void> showPeople(BuildContext context) {
+  final routes = PhoneRoutes.of(context);
+  return showModal(
+    context,
+    (context, close) => PeopleView(
+      close: close,
+      // On a phone a chat is a page, and pages sit under sheets: People
+      // closes first, and the chat opens as a page.
+      openChat: routes == null
+          ? null
+          : (conversation) {
+              close();
+              unawaited(pushChat(routes, conversation));
+            },
+    ),
+  );
+}
 
 /// Stands in for the account service in tests.
 ContactsApi Function(BuildContext context)? contactsApi;
@@ -80,7 +87,7 @@ class PeopleView extends StatefulWidget {
   State<PeopleView> createState() => _PeopleViewState();
 }
 
-class _PeopleViewState extends State<PeopleView> {
+class _PeopleViewState extends State<PeopleView> with WidgetsBindingObserver {
   late final ContactsApi _api = _contacts(context);
   late final ChatApi _chats =
       chatApi?.call(context) ?? ChatApi(UserAppsSession.of(context));
@@ -99,10 +106,38 @@ class _PeopleViewState extends State<PeopleView> {
   /// This device isn't signed in to the account: why, and Sign in….
   var _signedOut = false;
 
+  /// The account service says nothing when the lists change (a request
+  /// that came, one accepted, a friend who removed the person): read again
+  /// this often while People shows, and when the app comes back.
+  static const _readEvery = Duration(seconds: 10);
+  late final Timer _reads;
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _reads = Timer.periodic(_readEvery, (_) => _readAgain());
     unawaited(_load());
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _readAgain();
+  }
+
+  @override
+  void dispose() {
+    _reads.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  /// Reads the lists again by itself, not while an action runs, never
+  /// clearing what an action said went wrong, and a read that fails
+  /// leaves the lists as they were.
+  void _readAgain() {
+    if (_busy) return;
+    unawaited(_load(again: true));
   }
 
   /// Reads made so far: only the latest one's answer is shown, so a read
@@ -110,7 +145,7 @@ class _PeopleViewState extends State<PeopleView> {
   /// they were (a removed friend back).
   var _loads = 0;
 
-  Future<void> _load() async {
+  Future<void> _load({bool again = false}) async {
     final load = ++_loads;
     bool latest() => mounted && load == _loads;
     try {
@@ -119,10 +154,11 @@ class _PeopleViewState extends State<PeopleView> {
         setState(() {
           _lists = lists;
           _signedOut = false;
-          _error = null;
+          if (!again) _error = null;
         });
       }
     } on UserAppError catch (error) {
+      if (again) return;
       if (latest()) {
         setState(() {
           _signedOut = error.problem == UserAppProblem.notSignedIn;

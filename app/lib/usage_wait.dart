@@ -50,21 +50,31 @@ String _waitLine(String text, int ms, DateTime? now) {
 /// for a sign-in, since asking again does nothing until then. [waiting] is
 /// the agent's or chat's id.
 class TryNow extends StatelessWidget {
-  const TryNow({super.key, required this.wait, required this.waiting});
+  const TryNow({
+    super.key,
+    required this.wait,
+    required this.waiting,
+    this.filled = false,
+  });
 
   final String wait;
   final String waiting;
+
+  /// A card's secondary, filled at rest as every card's are.
+  final bool filled;
 
   @override
   Widget build(BuildContext context) {
     if (wait.startsWith('Waiting for you to sign in to')) {
       return Button(
         label: 'Sign in…',
+        filled: filled,
         onPressed: () => AppScope.openProviders(context),
       );
     }
     return Button(
       label: 'Try now',
+      filled: filled,
       onPressed: () {
         if (isPhoneLayout(context)) unawaited(Haptics.light());
         // A second tap after the wait ended is refused: its line has gone

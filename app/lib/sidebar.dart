@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:clock/clock.dart';
+
 import 'package:flutter/foundation.dart'
     show ValueListenable, defaultTargetPlatform;
 import 'package:flutter/gestures.dart';
@@ -56,6 +58,7 @@ import 'protocol/factory/v1/factory.pb.dart';
 import 'scope.dart';
 import 'settings_view.dart' show versionLabel;
 import 'state.dart' show isAdminAgent;
+import 'update.dart' show UpdateFootBox;
 import 'usage.dart';
 import 'usage_wait.dart';
 import 'waiting.dart' show NeedsYouMark, waitingIn, waitingLabel;
@@ -592,11 +595,13 @@ class _SectionsState extends State<_Sections> {
   void initState() {
     super.initState();
     sidebarDragging.addListener(_dragged);
+    _revealing.addListener(_revealChanged);
   }
 
   @override
   void dispose() {
     sidebarDragging.removeListener(_dragged);
+    _revealing.removeListener(_revealChanged);
     super.dispose();
   }
 
@@ -611,6 +616,15 @@ class _SectionsState extends State<_Sections> {
       if (top != null) _topHeight = top;
       if (needed != null) _needed = needed;
     });
+  }
+
+  /// While [revealInTree] looks for a row: every row is built, so it's
+  /// there to scroll to however far down; else the lists' own default.
+  ScrollCacheExtent? get _cache =>
+      _revealing.value == null ? null : const ScrollCacheExtent.pixels(1e6);
+
+  void _revealChanged() {
+    if (mounted) setState(() {});
   }
 
   @override
@@ -661,6 +675,7 @@ class _SectionsState extends State<_Sections> {
     if (_needed case final needed? when widget.height < needed) {
       return ListView(
         key: const ValueKey('sidebar-one-list'),
+        scrollCacheExtent: _cache,
         padding: const EdgeInsets.only(bottom: Space.m),
         children: [
           ?top,
@@ -682,6 +697,7 @@ class _SectionsState extends State<_Sections> {
         3 * MediaQuery.textScalerOf(context).scale(Metrics.of(context).target);
     Widget list(List<Widget> children, {double bottom = 0}) => ListView(
       shrinkWrap: true,
+      scrollCacheExtent: _cache,
       padding: _inset.copyWith(bottom: bottom),
       children: children,
     );
@@ -703,6 +719,7 @@ class _SectionsState extends State<_Sections> {
           Flexible(
             child: ListView(
               shrinkWrap: true,
+              scrollCacheExtent: _cache,
               children: [
                 top,
                 Padding(padding: _inset, child: widget.projectsHeading),
@@ -1593,9 +1610,14 @@ class _Row extends StatefulWidget {
     this.underlay,
     this.height = 28,
     this.holdForMenu = true,
+    this.onDoubleClick,
   });
 
   final VoidCallback onTap;
+
+  /// A pointer's second click in quick succession, in place of a second
+  /// [onTap]: the first click's [onTap] has run already, at once.
+  final VoidCallback? onDoubleClick;
 
   /// A finger's touch and hold is [onSecondaryTap], unless the row drags
   /// on a hold instead (a project's).
@@ -1630,6 +1652,31 @@ class _RowState extends State<_Row> {
   var _hovered = false;
   var _focused = false;
   final _focus = FocusNode(debugLabel: 'sidebar row');
+
+  /// The pointer's last press, and the click before it, if it was one.
+  TapDownDetails? _down;
+  ({DateTime at, Offset where})? _clicked;
+
+  void _tapped() {
+    final down = _down;
+    final before = _clicked;
+    final pointer =
+        down != null &&
+        down.kind != PointerDeviceKind.touch &&
+        down.kind != PointerDeviceKind.stylus;
+    final now = clock.now();
+    if (widget.onDoubleClick case final double?
+        when pointer &&
+            before != null &&
+            now.difference(before.at) <= kDoubleTapTimeout &&
+            (down.globalPosition - before.where).distance <= kDoubleTapSlop) {
+      _clicked = null;
+      double();
+      return;
+    }
+    _clicked = pointer ? (at: now, where: down.globalPosition) : null;
+    widget.onTap();
+  }
 
   @override
   void dispose() {
@@ -1681,7 +1728,8 @@ class _RowState extends State<_Row> {
             ? _focus.requestFocus
             : null,
         child: GestureDetector(
-          onTap: widget.onTap,
+          onTapDown: (details) => _down = details,
+          onTap: _tapped,
           onSecondaryTap: widget.onSecondaryTap,
           // A phone's right click.
           onLongPress: widget.holdForMenu ? widget.onSecondaryTap : null,
@@ -2568,7 +2616,11 @@ class _AgentRow extends StatefulWidget {
     required this.siblings,
     this.inset = Space.l,
     this.pinOrder,
+    this.onDoubleClick,
   });
+
+  /// A pointer's double click (a pin's: its row in the tree).
+  final VoidCallback? onDoubleClick;
 
   /// Set on a pin under Rivet: the pins' ids in order. Its second line is
   /// its role and project, it has no disclosure, and it drags only among
@@ -2650,6 +2702,7 @@ class _AgentRowState extends State<_AgentRow> {
   void initState() {
     super.initState();
     _move.addListener(_moveChanged);
+    if (!_pin) _treeRows[agent.id] = this;
   }
 
   @override
@@ -2663,6 +2716,12 @@ class _AgentRowState extends State<_AgentRow> {
   @override
   void didUpdateWidget(_AgentRow oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!_pin && oldWidget.agent.id != agent.id) {
+      if (identical(_treeRows[oldWidget.agent.id], this)) {
+        _treeRows.remove(oldWidget.agent.id);
+      }
+      _treeRows[agent.id] = this;
+    }
     // The move came back from Claktory: the row is where it went now.
     final was = oldWidget.agent;
     if (_moveEnds != null &&
@@ -2708,6 +2767,34 @@ class _AgentRowState extends State<_AgentRow> {
   }
 
   Timer? _showing;
+
+  /// Where this row lies in its list and how long the list is, once laid
+  /// out: what [revealInTree] waits on to stop changing.
+  ({double top, double length})? layoutInList() {
+    final box = context.findRenderObject();
+    final position = Scrollable.maybeOf(context)?.position;
+    if (box is! RenderBox || !box.hasSize || position == null) return null;
+    final viewport = RenderAbstractViewport.maybeOf(box);
+    if (viewport == null || !position.hasContentDimensions) return null;
+    return (
+      top: viewport.getOffsetToReveal(box, 0).offset,
+      length: position.maxScrollExtent,
+    );
+  }
+
+  /// Scrolls this row into the middle of its list and points at it once
+  /// ([revealInTree]).
+  Future<void> reveal({required bool still}) {
+    final backend = AppScope.of(context);
+    // Its own key: the pin it came from doesn't glow with it.
+    backend.highlights.glow('tree:${agent.id}', [agentColor(agent.color)]);
+    return Scrollable.ensureVisible(
+      context,
+      duration: still ? Duration.zero : Motion.base,
+      curve: Curves.easeOut,
+      alignment: 0.5,
+    );
+  }
 
   void _timeMove() {
     _moveEnds?.cancel();
@@ -2946,6 +3033,7 @@ class _AgentRowState extends State<_AgentRow> {
 
   @override
   void dispose() {
+    if (identical(_treeRows[agent.id], this)) _treeRows.remove(agent.id);
     // Scrolled away mid-drag: what the drag set doesn't stay set.
     _dragDone();
     _move.removeListener(_moveChanged);
@@ -2988,6 +3076,7 @@ class _AgentRowState extends State<_AgentRow> {
       store: backend.highlights,
       matches: (key) =>
           (_pin && key == 'pin:${agent.id}') ||
+          (!_pin && key == 'tree:${agent.id}') ||
           matchesAgents(key, stands, shownAgentId: shown),
       child: _row(palette, backend),
     );
@@ -3151,6 +3240,7 @@ class _AgentRowState extends State<_AgentRow> {
           : 40,
       selected: widget.selected,
       onTap: widget.onTap,
+      onDoubleClick: widget.onDoubleClick,
       onSecondaryTap: () => unawaited(
         _agentMenu(
           context,
@@ -4242,6 +4332,82 @@ String _menuTitle(
   return name;
 }
 
+/// The tree's row of each agent shown there (not its pin), while built.
+final _treeRows = <String, _AgentRowState>{};
+
+/// The agent whose tree row [revealInTree] is bringing into view: the
+/// sidebar's lists build all their rows meanwhile, so it's there to scroll
+/// to, however far down.
+final _revealing = ValueNotifier<String?>(null);
+
+/// How long [revealInTree] waits for the row to show (its project opening
+/// first): past that, nothing scrolls.
+const _revealFor = Duration(seconds: 3);
+
+/// Brings [agent]'s row in the sidebar's tree into view, its project, the
+/// Projects section and the agents it's under opened if folded, scrolled
+/// to smoothly (at once with Reduce Motion), and points at it once with
+/// the usual glow: a pin's double click, so it shows among its neighbours.
+void revealInTree(BuildContext context, Agent agent) {
+  final backend = AppScope.of(context);
+  final workspace = backend.workspace.workspace;
+  final still = MediaQuery.disableAnimationsOf(context);
+  if (workspace.projectsCollapsed) {
+    fireAndLog(
+      backend.updateSettings(UpdateSettings(projectsCollapsed: false)),
+    );
+  }
+  final project = projectById(workspace, agent.projectId);
+  if (project != null && project.collapsed) {
+    fireAndLog(backend.setProjectCollapsed(project.id, false));
+  }
+  final byId = {for (final other in workspace.agents) other.id: other};
+  final seen = <String>{};
+  for (
+    var lead = byId[agent.parentId];
+    lead != null && seen.add(lead.id);
+    lead = byId[lead.parentId]
+  ) {
+    if (lead.collapsed) fireAndLog(backend.setAgentCollapsed(lead.id, false));
+  }
+  _revealing.value = agent.id;
+  final until = clock.now().add(_revealFor);
+  (({double top, double length})?, Duration)? laidOut;
+  void look(Duration _) {
+    if (_revealing.value != agent.id) return;
+    final row = _treeRows[agent.id];
+    if (row != null && row.mounted) {
+      // Once a project and a lead opening above it have finished growing
+      // (one inside the other, the outer chases the inner, so longer than
+      // either): where it lies and the list's length the same over two
+      // frames time passed between. Every row stays built meanwhile: the
+      // list's length is only guessed past the rows it has built.
+      final now = (
+        row.layoutInList(),
+        SchedulerBinding.instance.currentFrameTimeStamp,
+      );
+      final before = laidOut;
+      laidOut = now;
+      if (before != null && before.$1 == now.$1 && before.$2 != now.$2) {
+        unawaited(() async {
+          await row.reveal(still: still);
+          if (_revealing.value == agent.id) _revealing.value = null;
+        }());
+        return;
+      }
+    }
+    if (clock.now().isAfter(until)) {
+      _revealing.value = null;
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback(look);
+    WidgetsBinding.instance.scheduleFrame();
+  }
+
+  WidgetsBinding.instance.addPostFrameCallback(look);
+  WidgetsBinding.instance.scheduleFrame();
+}
+
 /// The agents pinned under Rivet, from any project, in the person's order:
 /// each the agent row people know, its role
 /// and project on its second line, with no disclosure and no reports
@@ -4287,6 +4453,7 @@ class _Pins extends StatelessWidget {
                 selected: pin.id == selectedAgentId,
                 onTap: () => _selectAgent(context, pin),
                 onReach: () => _selectAgent(context, pin, reach: true),
+                onDoubleClick: () => revealInTree(context, pin),
                 gutter: gutter,
                 children: const [],
                 siblings: order,
@@ -5772,6 +5939,11 @@ class _Footer extends StatelessWidget {
                     const ExcludeSemantics(child: PersonAvatar(size: 20)),
               ),
             ),
+          ),
+          // An update ready, beside the version it replaces, until it's
+          // installed.
+          const UpdateFootBox(
+            padding: EdgeInsets.fromLTRB(Space.xs, Space.xs, Space.xs, Space.s),
           ),
           // How it's connected, always in sight: which Claktory this is,
           // and whether what shows is live.

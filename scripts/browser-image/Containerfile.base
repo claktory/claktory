@@ -1,7 +1,9 @@
 # Claktory's browser on Mac (#435), the base image: Ubuntu, Google Chrome,
 # Xvfb, Openbox, fonts, Chrome's policy and the firewall, with no Claktory binary.
-# Rebuilt when Chrome stable moves (scripts/browser-image.sh base); each
-# release adds its runner on top (Containerfile). linux/arm64 only: Apple's
+# Built afresh for every release (scripts/browser-image.sh base): FRESH_AT is
+# new each build, so the layer that installs Chrome and upgrades Ubuntu is
+# never reused from the cache. Each release adds its runner on top
+# (Containerfile). linux/arm64 only: Apple's
 # container runs arm64 Linux.
 ARG UBUNTU=docker.io/library/ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
 
@@ -17,8 +19,10 @@ RUN apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -yq --no
 
 FROM ${UBUNTU}
 ENV DEBIAN_FRONTEND=noninteractive
+ARG FRESH_AT
 COPY --from=key /google-chrome.gpg /etc/apt/keyrings/google-chrome.gpg
-RUN apt-get update -q && apt-get install -yq --no-install-recommends ca-certificates >/dev/null \
+RUN echo "packages at $FRESH_AT" \
+ && apt-get update -q && apt-get upgrade -yq >/dev/null && apt-get install -yq --no-install-recommends ca-certificates >/dev/null \
  && echo "deb [arch=arm64 signed-by=/etc/apt/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" >/etc/apt/sources.list.d/google-chrome.list \
  && apt-get update -q \
  && apt-get install -yq --no-install-recommends google-chrome-stable xvfb xauth openbox nftables util-linux tzdata \
@@ -27,7 +31,7 @@ RUN apt-get update -q && apt-get install -yq --no-install-recommends ca-certific
  && rm -rf /var/lib/apt/lists/* \
  && useradd --system --home-dir /var/lib/claktory-browser --no-create-home --shell /usr/sbin/nologin claktory-browser \
  && install -d -m 0755 /etc/opt/chrome/policies/managed /opt/claktory-browser \
- && echo '{"LocalNetworkAccessRestrictionsEnabled": true, "LocalNetworkAccessBlockedForUrls": ["*"], "BrowserSignin": 0, "SyncDisabled": true, "CommandLineFlagSecurityWarningsEnabled": false, "AutofillCreditCardEnabled": false, "AutofillAddressEnabled": false, "PasswordManagerEnabled": false, "SafeBrowsingProtectionLevel": 1, "DisableSafeBrowsingProceedAnyway": true}' >/etc/opt/chrome/policies/managed/claktory.json
+ && echo '{"LocalNetworkAccessRestrictionsEnabled": true, "LocalNetworkAccessBlockedForUrls": ["*"], "BrowserSignin": 0, "SyncDisabled": true, "CommandLineFlagSecurityWarningsEnabled": false, "AutofillCreditCardEnabled": false, "AutofillAddressEnabled": false, "PasswordManagerEnabled": false, "SafeBrowsingProtectionLevel": 1, "DisableSafeBrowsingProceedAnyway": true, "AudioCaptureAllowed": false, "VideoCaptureAllowed": false}' >/etc/opt/chrome/policies/managed/claktory.json
 COPY --chmod=0644 claktory-browser.nft /etc/claktory-browser.nft
 COPY --chmod=0755 claktory-browser-nft.sh /usr/local/sbin/claktory-browser-nft
 LABEL org.opencontainers.image.source=https://github.com/claktory/claktory \

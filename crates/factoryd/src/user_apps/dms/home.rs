@@ -1837,13 +1837,11 @@ pub(crate) fn listed_device(factory: &impl Host, leaf: &str) -> Result<Option<bo
 /// The leaves of `group_id`'s tree as the home's public state has them
 /// (each one's certificate, unchecked but for its own signature key); None
 /// when the home has no state of the group.
-pub(crate) fn tree_leaves(factory: &impl Host, group_id: &[u8]) -> Result<Option<Vec<claktory_dm_crypto::certificate::Leaf>>, Refusal> {
+pub(crate) fn tree_leaves(factory: &impl Host, group_id: &[u8]) -> Result<Option<Vec<LeafCertificate>>, Refusal> {
     factory.run(|step| {
         let provider = step.provider()?;
         let public = PublicGroup::load(provider.storage(), &GroupId::from_slice(group_id)).map_err(|error| Refusal::Unready(error.to_string()))?;
-        Ok(public.map(|public| {
-            public.members().filter_map(|member| certified(&member.credential, &member.signature_key)).map(|certificate| certificate.leaf).collect()
-        }))
+        Ok(public.map(|public| public.members().filter_map(|member| certified(&member.credential, &member.signature_key)).collect()))
     })
 }
 

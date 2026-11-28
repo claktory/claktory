@@ -124,6 +124,7 @@ class _BrowserSessionCardState extends State<BrowserSessionCard> {
     alignment: AlignmentDirectional.centerStart,
     child: Button(
       label: 'Set up Chrome on this Mac',
+      filled: true,
       onPressed: _busy
           ? null
           : () => _do(() async {
@@ -353,6 +354,7 @@ class _BrowserSessionCardState extends State<BrowserSessionCard> {
         alignment: AlignmentDirectional.centerEnd,
         child: Button(
           label: 'Decline',
+          filled: true,
           onPressed: _busy
               ? null
               : () => _do(
@@ -415,6 +417,7 @@ class _BrowserSessionCardState extends State<BrowserSessionCard> {
           ),
           action: Button(
             label: 'Show panel',
+            filled: true,
             onPressed: () => unawaited(
               widget.local!.bridge.showReview(widget.local!.active!.tab.helper),
             ),

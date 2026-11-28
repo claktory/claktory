@@ -25,8 +25,10 @@ import 'controls.dart';
 import 'device_account.dart'
     show AccountServiceError, AccountServiceUnreachable, DeviceAccount, b64;
 import 'device_approval.dart';
+import 'devices.dart' show thisDeviceKind;
 import 'identity.dart';
 import 'mobile/metrics.dart' show TypeScale;
+import 'people/people_view.dart' show peopleAvailable, showPeople;
 import 'scope.dart';
 import 'visible_codes.dart' show visibleCodes;
 
@@ -327,6 +329,7 @@ class _AccountMoveApprovalState extends State<AccountMoveApproval> {
     setState(() {
       _busy = move.id;
       _error = null;
+      _notOnMessages = false;
     });
     try {
       if (approve) {
@@ -412,7 +415,12 @@ class _AccountMoveApprovalState extends State<AccountMoveApproval> {
     } on RequestFailure catch (failure) {
       _say(failure.message);
     } on AccountServiceError catch (error) {
+      _notOnMessages = error.code == 'not_on_messages_devices';
       _say(switch (error.code) {
+        'not_on_messages_devices' =>
+          'First add this $thisDeviceKind to Your devices in People: on a '
+              'device already there, choose Add a device… in People. Then '
+              'approve this again.',
         'not_allowed_to_approve' =>
           "This device can't approve this move. Approve it on a device you "
               'signed in to your account with your email, connected to $name.',
@@ -444,6 +452,10 @@ class _AccountMoveApprovalState extends State<AccountMoveApproval> {
   void _say(String? words) {
     if (mounted) setState(() => _error = words);
   }
+
+  /// Refused because this device isn't one of the account's Messages
+  /// devices yet: People adds it, then it approves.
+  var _notOnMessages = false;
 
   @override
   Widget build(BuildContext context) {
@@ -478,6 +490,11 @@ class _AccountMoveApprovalState extends State<AccountMoveApproval> {
           if (_error case final error?) ...[
             const SizedBox(height: Space.xs),
             Text(error, style: type.caption.copyWith(color: palette.danger)),
+          ],
+          if (_notOnMessages &&
+              peopleAvailable(AppScope.of(context).workspace.workspace)) ...[
+            const SizedBox(height: Space.s),
+            Button(label: 'Open People', onPressed: () => showPeople(context)),
           ],
         ],
       ),

@@ -16,6 +16,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import 'backend.dart';
+import 'card_answer.dart' show AnswerNotSent;
 import 'controls.dart';
 import 'identity.dart';
 import 'mobile/haptics.dart';
@@ -206,6 +207,7 @@ class Dictation extends StatefulWidget {
     this.focusNode,
     this.enabled = true,
     this.trailing,
+    this.instead,
     this.keep,
     this.shrinks = false,
   });
@@ -228,6 +230,11 @@ class Dictation extends StatefulWidget {
   /// What follows the mic on the field's line (a bar's Send): it steps
   /// aside, with the field, while recording.
   final Widget? trailing;
+
+  /// What takes the mic's place once the field has words and nothing is
+  /// being recorded or sent (a phone's Reply, as in Messages): the mic
+  /// comes back when the field is emptied.
+  final Widget? instead;
 
   /// The field's focus: back to it once the words are in.
   final FocusNode? focusNode;
@@ -282,6 +289,13 @@ class DictationFieldState extends State<Dictation> implements DictationHold {
 
   /// Let go while the recording was still starting (hold-to-say).
   var _letGo = false;
+
+  /// What's said is being finished for the card's answer, which waits for
+  /// its words: the field says "Adding your words…".
+  var _forAnswer = false;
+
+  /// The words on their way into the field, from [_done].
+  Future<void>? _finishing;
 
   @override
   Future<void> holdStart() {
@@ -340,9 +354,24 @@ class DictationFieldState extends State<Dictation> implements DictationHold {
   @override
   void dispose() {
     _unlisten();
-    // Being recorded, it goes on: the floating bar finishes or cancels it.
+    _finishingFields.remove(this);
     if (_session.field == this) _session.field = null;
-    if (!_session.live && _session.field == null) _session.dispose();
+    if (!_session.live && _session.field == null) {
+      _session.dispose();
+    } else if (_session.live) {
+      // A recording never outlives its field (its card answered, left or
+      // gone): it stops, and what was said is kept for the field, to come
+      // back to it. Unless the same field, built again in this frame, has
+      // taken it back.
+      final session = _session;
+      WidgetsBinding.instance
+        ..ensureVisualUpdate()
+        ..addPostFrameCallback((_) {
+          if (session.live && session.field == null) {
+            unawaited(session._keepForField(note: stoppedForField));
+          }
+        });
+    }
     _recordingFocus.dispose();
     super.dispose();
   }
@@ -443,8 +472,44 @@ class DictationFieldState extends State<Dictation> implements DictationHold {
 
   /// Done: what was said is kept on the device, transcribed, and goes in
   /// at the caret.
-  Future<void> _done() async {
-    if (_state != DictationState.recording) return;
+  Future<void> _done() {
+    if (_state != DictationState.recording) return _finishing ?? Future.value();
+    final finishing = _finishing = _finish();
+    _finishingFields.add(this);
+    return finishing.whenComplete(() {
+      if (!identical(_finishing, finishing)) return;
+      _finishing = null;
+      if (_transcribing == null) _finishingFields.remove(this);
+    });
+  }
+
+  /// For a card's answer: what's being said, or on its way, goes in the
+  /// field first. False when another answer already waits on it (a second
+  /// press), which then sends nothing.
+  Future<bool> _beforeAnswer() async {
+    if (_forAnswer) return false;
+    final transcribing = _transcribing;
+    if (_state != DictationState.recording &&
+        _finishing == null &&
+        transcribing == null) {
+      return true;
+    }
+    _forAnswer = true;
+    if (mounted) setState(() {});
+    try {
+      if (_state == DictationState.recording || _finishing != null) {
+        await _done();
+      }
+      // Already on its way (brought back, sent again): its words first.
+      await _transcribing;
+    } finally {
+      _forAnswer = false;
+      if (mounted) setState(() {});
+    }
+    return true;
+  }
+
+  Future<void> _finish() async {
     final voices = _voices!;
     final recording = await _voice.finish();
     if (recording == null) return _set(DictationState.idle);
@@ -475,7 +540,20 @@ class DictationFieldState extends State<Dictation> implements DictationHold {
   /// waits for it; failing otherwise, it's kept for Retry, unless it can
   /// never become words. [again]: tried again at once, the connection
   /// being back by the time it failed.
-  Future<void> _transcribe({bool again = false}) async {
+  Future<void> _transcribe({bool again = false}) {
+    final transcribing = _transcribing = _transcribeOnce(again: again);
+    _finishingFields.add(this);
+    return transcribing.whenComplete(() {
+      if (!identical(_transcribing, transcribing)) return;
+      _transcribing = null;
+      if (_finishing == null) _finishingFields.remove(this);
+    });
+  }
+
+  /// The words of what was said on their way in ([_transcribe]).
+  Future<void>? _transcribing;
+
+  Future<void> _transcribeOnce({required bool again}) async {
     final kept = _kept;
     final backend = _backend;
     if (kept == null || backend == null) return;
@@ -619,20 +697,31 @@ class DictationFieldState extends State<Dictation> implements DictationHold {
   Widget _build(BuildContext context) {
     final workspace = AppScope.of(context).workspace;
     return ListenableBuilder(
-      listenable: workspace,
+      listenable: widget.instead == null
+          ? workspace
+          : Listenable.merge([workspace, widget.controller]),
       builder: (context, _) {
         // A recording not sent yet shows even before the Claktory says
         // it takes voice (the app just started, not connected yet).
         if (!micOffered(workspace.workspace) &&
             _state != DictationState.unsent) {
           final trailing = widget.trailing;
-          if (trailing == null) return widget.child;
+          final instead = widget.controller.text.trim().isEmpty
+              ? null
+              : widget.instead;
+          if (trailing == null && instead == null) return widget.child;
           return Row(
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
               Expanded(child: widget.child),
-              const SizedBox(width: Space.s),
-              trailing,
+              if (instead != null) ...[
+                const SizedBox(width: Space.xs),
+                instead,
+              ],
+              if (trailing != null) ...[
+                const SizedBox(width: Space.s),
+                trailing,
+              ],
             ],
           );
         }
@@ -647,6 +736,22 @@ class DictationFieldState extends State<Dictation> implements DictationHold {
             onCancel: () => unawaited(_cancel()),
             onDone: () => unawaited(_done()),
           ),
+          _
+              when widget.instead != null &&
+                  _state == DictationState.idle &&
+                  widget.controller.text.trim().isNotEmpty =>
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Expanded(child: widget.child),
+                const SizedBox(width: Space.xs),
+                widget.instead!,
+                if (widget.trailing case final trailing?) ...[
+                  const SizedBox(width: Space.s),
+                  trailing,
+                ],
+              ],
+            ),
           _ => Row(
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
@@ -678,6 +783,7 @@ class DictationFieldState extends State<Dictation> implements DictationHold {
           ),
         };
         final note = switch (_state) {
+          DictationState.transcribing when _forAnswer => addingWords,
           DictationState.transcribing => transcribingText(model),
           _ => null,
         };
@@ -826,7 +932,8 @@ class _FieldVoice extends VoiceSession {
   }
 
   /// Done with the field gone: kept for it, and its words asked for.
-  Future<bool> _keepForField() async {
+  /// [note]: what the floating bar says then.
+  Future<bool> _keepForField({String note = keptForField}) async {
     final voices = this.voices;
     final backend = this.backend;
     final made = await recording.finish();
@@ -853,7 +960,7 @@ class _FieldVoice extends VoiceSession {
     if (backend.connected.value) {
       kept.heard = transcribeRecording(backend, kept)..ignore();
     }
-    sayAway(keptForField);
+    sayAway(note);
     return true;
   }
 
@@ -888,6 +995,63 @@ bool dictationLive(String key) =>
 /// What the floating bar says when an answer is finished there, its field
 /// gone.
 const keptForField = 'Done. Your words go in when you go back to it.';
+
+/// What it says when a recording stopped because its field went (its card
+/// left or answered elsewhere).
+const stoppedForField =
+    'Recording stopped. Your words go in when you go back to it.';
+
+/// What a field says while what was said goes in before its card's answer.
+const addingWords = 'Adding your words…';
+
+/// The field editing [controller], while an answer is said into it or its
+/// words are on their way there.
+DictationFieldState? _saying(TextEditingController controller) {
+  final live = activeVoice.value;
+  if (live is _FieldVoice) {
+    final field = live._here;
+    if (field != null && identical(field.widget.controller, controller)) {
+      return field;
+    }
+  }
+  for (final field in _finishingFields) {
+    if (field.mounted && identical(field.widget.controller, controller)) {
+      return field;
+    }
+  }
+  return null;
+}
+
+/// Fields whose words are on their way in: being finished or transcribed.
+final _finishingFields = <DictationFieldState>{};
+
+/// Whether an answer is being said into [controller]'s field now, or its
+/// words are on their way there.
+bool sayingInto(TextEditingController controller) =>
+    _saying(controller) != null;
+
+/// Before a card answers with what's in [controller]: anything being said
+/// into its field stops, and its words go in first (the field says
+/// [addingWords] meanwhile). If they can't come, the answer still goes
+/// with what's typed, and the recording is kept as one not sent. False
+/// when another answer already waits on those words (a second press):
+/// that one sends nothing.
+Future<bool> wordsBeforeAnswer(TextEditingController controller) async =>
+    await _saying(controller)?._beforeAnswer() ?? true;
+
+/// [wordsBeforeAnswer] for [card]'s own answer: false when nothing is to
+/// be sent (a press before this one waits on those words, or the card went
+/// meanwhile). [rethrowing], from focus mode's keys, it throws
+/// [AnswerNotSent] instead, so the sitting stays on the card.
+Future<bool> cardWordsIn(
+  State card,
+  TextEditingController controller, {
+  bool rethrowing = false,
+}) async {
+  if (await wordsBeforeAnswer(controller) && card.mounted) return true;
+  if (rethrowing) throw const AnswerNotSent();
+  return false;
+}
 
 /// Done from the floating bar with its field still there, out of sight:
 /// "Done. Your words go in your answer to June."

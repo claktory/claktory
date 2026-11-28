@@ -9,6 +9,7 @@ import 'backend.dart';
 import 'card_answer.dart' show CardAnswer, PublishesAnswer;
 import 'claktory_identity.dart' show claktoryNameInText;
 import 'controls.dart';
+import 'decision.dart' show CardRow;
 import 'identity.dart';
 import 'mobile/metrics.dart' show TypeScale;
 import 'protected_places.dart' show openFilesAndFolders, protectedPlacesAskHere;
@@ -90,6 +91,7 @@ class _ProtectedPlaceCardState extends State<ProtectedPlaceCard>
           error: _failure,
           onYes: openFilesAndFolders,
           onNo: _busy ? null : (_) => _ok(rethrowing: true),
+          rowDocked: bareInDock,
         )
       : CardAnswer(
           key: 'protected:${widget.place.root}',
@@ -99,6 +101,7 @@ class _ProtectedPlaceCardState extends State<ProtectedPlaceCard>
           busy: _busy,
           error: _failure,
           onYes: _busy ? null : () => _ok(rethrowing: true),
+          rowDocked: bareInDock,
         );
 
   @override
@@ -108,7 +111,7 @@ class _ProtectedPlaceCardState extends State<ProtectedPlaceCard>
     final here = _here;
     publishAnswer();
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         // Elsewhere, whose System Settings it is, and the way there.
         if (!here) ...[
@@ -121,21 +124,31 @@ class _ProtectedPlaceCardState extends State<ProtectedPlaceCard>
           ),
           const SizedBox(height: Space.s),
         ],
-        Wrap(
-          spacing: Space.s,
-          runSpacing: Space.s,
-          // Quiet first, the primary filled at the end (Lucy's
-          // needs-you-cards rule 2).
-          children: [
-            Button(label: 'OK', onPressed: _busy ? null : _ok),
-            if (here)
-              Button(
-                label: 'Open System Settings',
-                primary: true,
-                onPressed: openFilesAndFolders,
-              ),
-          ],
-        ),
+        // OK, filled, then Open System Settings, the yes, last; elsewhere
+        // OK is the only answer, so it's the yes. On focus mode's stage,
+        // its answers are at the stage's foot.
+        if (!bareInDock)
+          CardRow(
+            quiet: [
+              if (here)
+                Button(
+                  label: 'OK',
+                  filled: true,
+                  onPressed: _busy ? null : _ok,
+                ),
+            ],
+            primary: here
+                ? Button(
+                    label: 'Open System Settings',
+                    primary: true,
+                    onPressed: openFilesAndFolders,
+                  )
+                : Button(
+                    label: 'OK',
+                    primary: true,
+                    onPressed: _busy ? null : _ok,
+                  ),
+          ),
         if (_failure case final failure?) ...[
           const SizedBox(height: Space.s),
           ErrorLine(failure, about: 'Setting aside a protected place:'),

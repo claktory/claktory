@@ -52,7 +52,7 @@ class FakeAccountApi extends DeviceAccountService {
   );
 
   @override
-  Future<({String accountId, String email})> verify({
+  Future<({String accountId, String email, bool vouched})> verify({
     required String requestId,
     required String code,
   }) async {
@@ -61,7 +61,7 @@ class FakeAccountApi extends DeviceAccountService {
         'attempts_left': 4,
       });
     }
-    return (accountId: 'acc', email: 'matt@example.com');
+    return (accountId: 'acc', email: 'matt@example.com', vouched: false);
   }
 }
 

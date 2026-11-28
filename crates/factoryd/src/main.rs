@@ -28,6 +28,100 @@ const STOP_WITHIN: Duration = Duration::from_secs(10);
 /// Quick failures in a row, outside an update's trial, after which the
 /// supervisor puts the previous backend back.
 const FAILURES_TO_FALL_BACK: u32 = 5;
+
+/// How long the supervisor waits for a held port before starting the
+/// backend again.
+const PORT_WAIT: Duration = Duration::from_secs(5);
+
+/// While an update is on trial, a port held longer than this counts as the
+/// update failing, so it's undone.
+const TRIAL_PORT_WAIT: Duration = Duration::from_secs(120);
+
+/// How the supervisor checks that its backend answers: every `every`, a
+/// Hello and the Workspace within `wait` (`cli::answers`). Once it has
+/// answered, missed `MISSED_TO_RESTART` times in a row, it's stuck (on its
+/// own locks, say), and it's stopped and started again. One that hasn't
+/// answered yet is starting (a long migration, say) and left to it.
+#[derive(Clone, Copy)]
+struct Checks {
+    every: Duration,
+    wait: Duration,
+}
+
+impl Checks {
+    fn new() -> Checks {
+        let checks = Checks { every: Duration::from_secs(60), wait: Duration::from_secs(20) };
+        // Tests check a stuck backend in seconds rather than minutes.
+        #[cfg(feature = "test-hooks")]
+        if let Ok(given) = std::env::var("FACTORY_SUPERVISOR_CHECKS") {
+            let ms: Vec<u64> = given.split(',').filter_map(|part| part.trim().parse().ok()).collect();
+            if let [every, wait] = ms[..] {
+                return Checks { every: Duration::from_millis(every), wait: Duration::from_millis(wait) };
+            }
+        }
+        checks
+    }
+}
+
+/// Checks missed in a row after which the backend counts as stuck.
+const MISSED_TO_RESTART: u32 = 3;
+/// A backend stuck this many times within `STUCK_WINDOW` is a broken one:
+/// the update on trial is undone, or the previous backend put back. Fewer
+/// times, it's started again as it is.
+const STUCK_TO_GO_BACK: usize = 3;
+const STUCK_WINDOW: Duration = Duration::from_secs(3600);
+
+/// Checks that the backend at `addr` answers (`Checks`), and says why once
+/// it's stuck.
+async fn watch_answers(home: Home, addr: SocketAddr, checks: Checks, stuck: tokio::sync::oneshot::Sender<String>) {
+    let mut answered = false;
+    let mut missed = 0;
+    loop {
+        tokio::time::sleep(checks.every).await;
+        match factoryd::cli::answers(&home, addr, checks.wait).await {
+            Ok(()) => {
+                answered = true;
+                missed = 0;
+            }
+            Err(_) if !answered => {}
+            Err(why) => {
+                missed += 1;
+                tracing::warn!(%why, missed, "the backend didn't answer the supervisor's check");
+                if missed >= MISSED_TO_RESTART {
+                    let _ = stuck.send(format!("It stopped answering ({why})."));
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Whether something else holds `addr` now, as the backend binds it.
+fn port_held(addr: SocketAddr) -> bool {
+    #[cfg(windows)]
+    let bound = factoryd::windows::listener::bind_exclusive(addr);
+    #[cfg(not(windows))]
+    let bound = std::net::TcpListener::bind(addr);
+    match bound {
+        Ok(_) => false,
+        #[cfg(windows)]
+        Err(error) => matches!(error.kind(), std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied),
+        #[cfg(not(windows))]
+        Err(error) => error.kind() == std::io::ErrorKind::AddrInUse,
+    }
+}
+
+/// How the supervised backend ended.
+enum Ended {
+    /// Exited on purpose, to hand over to an update.
+    HandedOver,
+    /// Something else holds its port.
+    PortInUse,
+    /// Stopped or crashed, or couldn't be started: why.
+    Stopped(String),
+    /// Stopped by the supervisor, stuck: why.
+    Stuck(String),
+}
 #[cfg(unix)]
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
@@ -81,6 +175,16 @@ enum MainError {
     #[cfg(feature = "qa-lies")]
     #[error("{0}")]
     QaLies(String),
+}
+
+impl MainError {
+    /// Something else holds the backend's port (`update::PORT_IN_USE`).
+    fn port_in_use(&self) -> bool {
+        #[cfg(unix)]
+        return matches!(self, MainError::PortInUse(_));
+        #[cfg(windows)]
+        return matches!(self, MainError::PortTaken(_));
+    }
 }
 
 fn main() -> ExitCode {
@@ -187,6 +291,10 @@ async fn serve_main() -> ExitCode {
     }
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
+        Err(error) if error.port_in_use() => {
+            tracing::error!(%error, "factoryd stopped");
+            ExitCode::from(update::PORT_IN_USE)
+        }
         Err(error) => {
             tracing::error!(%error, "factoryd stopped");
             ExitCode::FAILURE
@@ -251,7 +359,7 @@ async fn run() -> Result<(), MainError> {
             }
             served
         }
-        [supervise] if supervise == "supervise" => supervise_backend(instance.home, dev).await,
+        [supervise] if supervise == "supervise" => supervise_backend(instance.home, dev, instance.addr).await,
         [login] if login == "login" => Ok(factory_agent::login_terminal(&instance.home.auth_path(), None).await?),
         [login, provider] if login == "login" => Ok(factory_agent::login_terminal(&instance.home.auth_path(), Some(provider)).await?),
         // `pair --show-code` (`cli` has every other `pair`): the installer's
@@ -627,7 +735,7 @@ async fn allow_in_terminal(home: &Home, device: &factoryd::remote::Device) -> Re
 /// and hands the vault's key over through a pair of anonymous pipes only
 /// the backend inherits (`windows::handoff`); its backend there is
 /// `bin\factoryd.exe` (`home::program`).
-async fn supervise_backend(home: Home, dev: bool) -> Result<(), MainError> {
+async fn supervise_backend(home: Home, dev: bool, addr: SocketAddr) -> Result<(), MainError> {
     #[cfg(unix)]
     use tokio::signal::unix::{SignalKind, signal};
     #[cfg(unix)]
@@ -651,6 +759,11 @@ async fn supervise_backend(home: Home, dev: bool) -> Result<(), MainError> {
     // needs no replacing: no SUPERVISOR_VERSION bump for it.
     factoryd::open_files::raise();
     let mut holder = factoryd::vault::handoff::Holder::default();
+    // Since when the backend has found its port held, run after run.
+    let mut held_since: Option<Instant> = None;
+    let checks = Checks::new();
+    // When the backend was last found stuck, within STUCK_WINDOW.
+    let mut stuck_at: Vec<Instant> = Vec::new();
     loop {
         if let Err(error) = update::start_trial(&home) {
             tracing::error!(%error, "could not start the update's trial");
@@ -702,10 +815,16 @@ async fn supervise_backend(home: Home, dev: bool) -> Result<(), MainError> {
         let ended = match spawned {
             #[cfg(windows)]
             Ok(factoryd::windows::handoff::Started { mut child, mut written }) => {
+                let (stuck_tx, mut stuck) = tokio::sync::oneshot::channel();
+                let watching = AbortOnDrop(tokio::spawn(watch_answers(home.clone(), addr, checks, stuck_tx)));
                 let status = loop {
                     tokio::select! {
-                        status = child.wait() => break status,
+                        status = child.wait() => break Ok(status),
                         _ = terminate.recv() => return stop(child).await,
+                        Ok(why) = &mut stuck => {
+                            halt(&mut child).await;
+                            break Err(why);
+                        }
                         bytes = async { match written.as_mut() { Some(written) => written.recv().await, None => std::future::pending().await } } => match bytes {
                             Some(bytes) => holder.read(&bytes),
                             None => written = None,
@@ -718,21 +837,30 @@ async fn supervise_backend(home: Home, dev: bool) -> Result<(), MainError> {
                         holder.read(&bytes);
                     }
                 }
+                drop(watching);
                 match status {
-                    Ok(status) if status.success() && update::on_trial(&home) => None,
-                    Ok(status) if status.success() => Some("It stopped by itself.".to_owned()),
-                    Ok(status) => Some(format!("It stopped ({status}).")),
-                    Err(error) => Some(format!("It stopped: {error}.")),
+                    Err(why) => Ended::Stuck(why),
+                    Ok(Ok(status)) if status.code() == Some(update::PORT_IN_USE.into()) => Ended::PortInUse,
+                    Ok(Ok(status)) if status.success() && update::on_trial(&home) => Ended::HandedOver,
+                    Ok(Ok(status)) if status.success() => Ended::Stopped("It stopped by itself.".to_owned()),
+                    Ok(Ok(status)) => Ended::Stopped(format!("It stopped ({status}).")),
+                    Ok(Err(error)) => Ended::Stopped(format!("It stopped: {error}.")),
                 }
             }
             #[cfg(unix)]
             Ok(mut child) => {
                 let mut buffer = zeroize::Zeroizing::new([0u8; 256]);
+                let (stuck_tx, mut stuck) = tokio::sync::oneshot::channel();
+                let watching = AbortOnDrop(tokio::spawn(watch_answers(home.clone(), addr, checks, stuck_tx)));
                 let status = loop {
                     tokio::select! {
-                        status = child.wait() => break status,
+                        status = child.wait() => break Ok(status),
                         _ = terminate.recv() => return stop(child).await,
                         _ = interrupt.recv() => return stop(child).await,
+                        Ok(why) = &mut stuck => {
+                            halt(&mut child).await;
+                            break Err(why);
+                        }
                         read = async { match ours.as_mut() { Some(ours) => ours.read(buffer.as_mut_slice()).await, None => std::future::pending().await } } => match read {
                             Ok(0) | Err(_) => ours = None,
                             Ok(read) => holder.read(&buffer[..read]),
@@ -748,18 +876,54 @@ async fn supervise_backend(home: Home, dev: bool) -> Result<(), MainError> {
                         holder.read(&buffer[..read]);
                     }
                 }
+                drop(watching);
                 match status {
+                    Err(why) => Ended::Stuck(why),
+                    Ok(Ok(status)) if status.code() == Some(update::PORT_IN_USE.into()) => Ended::PortInUse,
                     // Handing over to an update leaves its trial behind;
                     // exiting cleanly without one (a backend a power cut
                     // left empty runs as an empty script) counts as stopping.
-                    Ok(status) if status.success() && update::on_trial(&home) => None,
-                    Ok(status) if status.success() => Some("It stopped by itself.".to_owned()),
-                    Ok(status) => Some(format!("It stopped ({status}).")),
-                    Err(error) => Some(format!("It stopped: {error}.")),
+                    Ok(Ok(status)) if status.success() && update::on_trial(&home) => Ended::HandedOver,
+                    Ok(Ok(status)) if status.success() => Ended::Stopped("It stopped by itself.".to_owned()),
+                    Ok(Ok(status)) => Ended::Stopped(format!("It stopped ({status}).")),
+                    Ok(Err(error)) => Ended::Stopped(format!("It stopped: {error}.")),
                 }
             }
-            Err(error) => Some(format!("It couldn't be started: {error}.")),
+            Err(error) => Ended::Stopped(format!("It couldn't be started: {error}.")),
         };
+        // Stuck once in a while (a lock taken out of order, say), it's
+        // started again as it is; stuck again and again, it's broken.
+        let stuck = matches!(ended, Ended::Stuck(_));
+        if stuck {
+            stuck_at.retain(|at| at.elapsed() < STUCK_WINDOW);
+            stuck_at.push(Instant::now());
+        }
+        let keeps_sticking = stuck_at.iter().filter(|at| at.elapsed() < STUCK_WINDOW).count() >= STUCK_TO_GO_BACK;
+        let ended = match ended {
+            Ended::Stuck(how) => {
+                tracing::error!(%how, times = stuck_at.len(), "the backend stopped answering; stopped it to start it again");
+                Some(how)
+            }
+            // Taken on the supervisor's own check, never the backend's
+            // word: a backend that says so wrongly is a failing one.
+            Ended::PortInUse if !port_held(addr) => Some("It said its port was busy, but it wasn't.".to_owned()),
+            // Not the backend's fault: an earlier one would find the port
+            // held too. Started again once it may be free, uncounted,
+            // except for so long that an update on trial is undone.
+            Ended::PortInUse => {
+                let since = *held_since.get_or_insert_with(Instant::now);
+                if update::on_trial(&home) && since.elapsed() > TRIAL_PORT_WAIT {
+                    Some("Something else kept its port busy for more than 2 minutes.".to_owned())
+                } else {
+                    tracing::error!(port = addr.port(), holder = %update::port_holder(addr.port()), "the backend's port is held; starting it again in a moment");
+                    tokio::time::sleep(PORT_WAIT).await;
+                    continue;
+                }
+            }
+            Ended::HandedOver => None,
+            Ended::Stopped(how) => Some(how),
+        };
+        held_since = None;
         // A disk that can't be written (friend bug #36) isn't the backend's
         // fault: going back to an earlier one would only fail there too, and
         // write over it once the disk works. It's started again as it is.
@@ -767,7 +931,7 @@ async fn supervise_backend(home: Home, dev: bool) -> Result<(), MainError> {
         if let Some(fault) = disk {
             tracing::error!(?fault, "the disk can't be written; not going back to an earlier backend");
         }
-        if disk.is_none() && update::update_failed(&home) {
+        if disk.is_none() && update::update_failed(&home) && (!stuck || keeps_sticking) {
             match update::roll_back(&home, ended.as_deref().unwrap_or("It stopped.")) {
                 Ok(()) => continue,
                 Err(error) => tracing::error!(%error, "could not go back to the previous backend"),
@@ -779,12 +943,13 @@ async fn supervise_backend(home: Home, dev: bool) -> Result<(), MainError> {
         };
         // Broken outside a trial (a power cut during an update, say): the
         // one before, once.
-        if failures >= FAILURES_TO_FALL_BACK
+        if (failures >= FAILURES_TO_FALL_BACK || (stuck && keeps_sticking))
             && disk.is_none()
             && let Some(how) = &ended
             && update::fall_back(&home, how)
         {
             failures = 0;
+            stuck_at.clear();
             continue;
         }
         match ended {
@@ -810,6 +975,12 @@ async fn supervise_backend(home: Home, dev: bool) -> Result<(), MainError> {
 /// On Windows its stop event stands for SIGTERM, and TerminateProcess for
 /// SIGKILL.
 async fn stop(mut child: Backend) -> Result<(), MainError> {
+    halt(&mut child).await;
+    Ok(())
+}
+
+/// Stops the backend as `stop` does, keeping hold of it.
+async fn halt(child: &mut Backend) {
     if let Some(pid) = child.id() {
         // SAFETY: kill only sends a signal to the backend, our child.
         #[cfg(unix)]
@@ -823,14 +994,22 @@ async fn stop(mut child: Backend) -> Result<(), MainError> {
             .inspect_err(|error| tracing::warn!(%error, "could not ask the backend to stop; stopping it now"))
             .is_ok();
         if asked && tokio::time::timeout(STOP_WITHIN, child.wait()).await.is_ok() {
-            return Ok(());
+            return;
         }
         tracing::warn!("the backend didn't stop within {}s; killing it", STOP_WITHIN.as_secs());
     }
     if let Err(error) = child.kill().await {
         tracing::warn!(%error, "could not stop the backend");
     }
-    Ok(())
+}
+
+/// Aborts the task it holds when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// The backend the supervisor started.
@@ -930,12 +1109,18 @@ async fn serve(instance: Instance, handed: Option<factoryd::vault::handoff::Hand
         return Ok(());
     }
     let factory = Factory::open(home.clone(), models).await?;
+    // QA builds: the QA person's token, once the home is ready, in a QA
+    // sandbox or the dev Claktory alone.
+    #[cfg(feature = "qa-person")]
+    factoryd::authority::init_qa_person(&home, addr.port());
     #[cfg(windows)]
     factory.set_app_token(app_token.clone());
     if let Some(handed) = handed {
         factory.take_vault_key(handed);
     }
     factoryd::backend_started(&factory);
+    #[cfg(feature = "test-hooks")]
+    factory.stall_for_test();
     // A move a restart interrupted while copying carries on.
     factoryd::move_run::resume(&factory);
     // Factories installed from published releases download newer ones.

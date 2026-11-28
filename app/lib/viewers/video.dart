@@ -17,7 +17,6 @@ import '../mobile/viewer_chrome.dart';
 import '../pane_chrome.dart';
 import '../protocol/factory/v1/factory.pb.dart';
 import '../resources.dart' show formatBytes;
-import '../review_answer.dart' show ReviewAnswering;
 import '../scope.dart';
 import '../selection.dart';
 import '../paced.dart' show FilePreviews, PreviewBox, lostWhileReading;
@@ -777,12 +776,7 @@ class _VideoViewerState extends State<VideoViewer>
     final file = this.file;
     final state = _state;
     final phone = isPhoneLayout(context);
-    // Answering a review, nothing but the answer: no comments meanwhile.
-    final comments =
-        file != null &&
-            file.sha256.isNotEmpty &&
-            state.ready &&
-            !ReviewAnswering.of(context)
+    final comments = file != null && file.sha256.isNotEmpty && state.ready
         ? this.comments
         : null;
     final details = this.details(

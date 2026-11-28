@@ -7,9 +7,9 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `add_group`, `apply_view`, `become_leaf`, `bytes32`, `change_group`, `change_pins`, `commit_place`, `commit`, `committed`, `delete_row`, `each`, `envelope_json`, `every_leaf`, `forked_place`, `from_content`, `give_up`, `group_kind`, `group_row`, `guard`, `has`, `holds`, `json`, `keep_rotation`, `keep_side`, `keep`, `listed_ids`, `load`, `made`, `member_line`, `merge_own`, `message`, `not_joined`, `note_removed`, `now_ms`, `of`, `of`, `open_handoff`, `openmls_group_id`, `own_message`, `pending_commit`, `place`, `proposal_place`, `proposal_position`, `read_envelope`, `read_row`, `read_view`, `recertify`, `refusal`, `roster`, `rotated_pins`, `safety`, `save_pins`, `save_row`, `sent_at`, `set_up`, `settle`, `snapshot`, `sql`, `state`, `stateless`, `store`, `take_others`, `take`, `to_content`, `unchecked`, `unlisted`, `view_name`
+// These functions are ignored because they are not marked as `pub`: `add_group`, `apply_view`, `become_leaf`, `bytes32`, `change_group`, `change_pins`, `commit_place`, `commit`, `committed`, `delete_row`, `each`, `envelope_json`, `every_leaf`, `forked_place`, `from_content`, `give_up`, `group_kind`, `group_row`, `guard`, `has`, `holds`, `json`, `keep_rotation`, `keep_side`, `keep`, `listed_ids`, `load`, `made`, `member_line`, `merge_own`, `message`, `not_joined`, `note_removed`, `now_ms`, `of`, `of`, `open_handoff`, `openmls_group_id`, `own_message`, `pending_commit`, `place`, `proposal_place`, `proposal_position`, `read_envelope`, `read_row`, `read_view`, `recertify`, `refusal`, `roster`, `rotated_pins`, `safety`, `save_pins`, `save_row`, `sent_at`, `set_up`, `settle`, `snapshot`, `sql`, `state`, `stateless`, `store`, `take_claktory_pins`, `take_others`, `take`, `to_content`, `unchecked`, `unlisted`, `view_name`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Forked`, `Kept`, `PendingRow`, `Pending`, `ProposalPlace`, `Snapshot`, `State`, `Stateless`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `try_from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `try_from`
 // These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`
 
 /// 32 new random bytes: a key for the platform key store (the identity,
@@ -654,6 +654,28 @@ class DmByAgent {
           agentId == other.agentId &&
           incarnation == other.incarnation &&
           name == other.name;
+}
+
+/// A friend's key the person's Claktory pins differently from this device,
+/// kept here as one they had before: [flagged] when the friend's key now
+/// shows as changed from it, the person not having verified the key pinned
+/// here; otherwise the pins go to the Claktory again, which moves it.
+class DmClaktoryPin {
+  final String account;
+  final bool flagged;
+
+  const DmClaktoryPin({required this.account, required this.flagged});
+
+  @override
+  int get hashCode => account.hashCode ^ flagged.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DmClaktoryPin &&
+          runtimeType == other.runtimeType &&
+          account == other.account &&
+          flagged == other.flagged;
 }
 
 /// A change to a group, for the worker: the commit; for an Add, the
@@ -1419,6 +1441,11 @@ class DmProcessed {
   /// then is refused as before.
   final bool unlisted;
 
+  /// The friends' keys the person's Claktory said it pins differently
+  /// ([claktory_dm_crypto::content::kind::CLAKTORY_PINS]), as this device
+  /// took them.
+  final List<DmClaktoryPin> claktoryPins;
+
   const DmProcessed({
     required this.outcome,
     this.message,
@@ -1428,6 +1455,7 @@ class DmProcessed {
     required this.replaced,
     required this.behind,
     required this.unlisted,
+    required this.claktoryPins,
   });
 
   @override
@@ -1439,7 +1467,8 @@ class DmProcessed {
       handshake.hashCode ^
       replaced.hashCode ^
       behind.hashCode ^
-      unlisted.hashCode;
+      unlisted.hashCode ^
+      claktoryPins.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1453,7 +1482,8 @@ class DmProcessed {
           handshake == other.handshake &&
           replaced == other.replaced &&
           behind == other.behind &&
-          unlisted == other.unlisted;
+          unlisted == other.unlisted &&
+          claktoryPins == other.claktoryPins;
 }
 
 /// A removal the person confirmed (Remove…, or Lock out with a new

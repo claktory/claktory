@@ -5,12 +5,14 @@
 // from; a reopened card rises in Needs you by its thread's last message;
 // History says Resolved.
 import 'package:factory_app/ask_card.dart';
+import 'package:factory_app/controls.dart' show Button;
 import 'package:factory_app/avatar.dart' show PersonAvatar;
 import 'package:factory_app/characters/character.dart' show AgentCharacter;
-import 'package:factory_app/decision.dart' show DecisionComment, QuietLink;
+import 'package:factory_app/decision.dart' show DecisionComment;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/scope.dart';
 import 'package:fixnum/fixnum.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -101,7 +103,7 @@ final _comment = find.descendant(
 
 void main() {
   testWidgets('the talk shows oldest first above the buttons, with Resolve '
-      'beneath them; Resolve ends it, for this version, from here', (
+      'leading them; Resolve ends it, for this version, from here', (
     tester,
   ) async {
     final harness = _inConversation(_ask(thread: _thread()));
@@ -120,8 +122,10 @@ void main() {
     );
     final approve = tester.getTopLeft(_inCard(find.text('Approve')));
     expect(theirs.dy, lessThan(approve.dy));
-    final resolve = tester.getTopLeft(_inCard(find.text('Resolve')));
-    expect(approve.dy, lessThan(resolve.dy));
+    final resolve = tester.getCenter(_inCard(find.text('Resolve')));
+    final dismiss = tester.getCenter(_inCard(find.text('Dismiss')));
+    expect(resolve.dy, moreOrLessEquals(dismiss.dy, epsilon: 1));
+    expect(resolve.dx, lessThan(dismiss.dx));
 
     await tester.tap(_inCard(find.text('Resolve')));
     await settle(tester);
@@ -149,19 +153,19 @@ void main() {
   });
 
   testWidgets('a typed comment on an approval is the reply, sent with '
-      'Submit', (tester) async {
+      'Reply', (tester) async {
     final harness = _inConversation(_ask(thread: _thread()));
     await harness.show(tester);
     await settle(tester);
     await tester.enterText(_comment, 'Fine, but encrypt them');
     await settle(tester);
-    await tester.tap(_inCard(find.text('Submit')));
+    await tester.tap(_inCard(find.text('Reply')));
     await settle(tester);
     expect(harness.last.answerAsk.reply, isTrue);
     expect(harness.last.answerAsk.text, 'Fine, but encrypt them');
   });
 
-  testWidgets('a written answer has Reply beside Resolve: Reply keeps '
+  testWidgets('a written answer has Reply beside its field: Reply keeps '
       'talking, Answer answers, and the field starts empty once sent', (
     tester,
   ) async {
@@ -171,8 +175,8 @@ void main() {
     final field = _inCard(find.byType(EditableText)).first;
     expect(
       tester
-          .widget<QuietLink>(_inCard(find.widgetWithText(QuietLink, 'Reply')))
-          .onTap,
+          .widget<Button>(_inCard(find.widgetWithText(Button, 'Reply')))
+          .onPressed,
       isNull,
     );
     await tester.enterText(field, 'And the cost?');
@@ -347,8 +351,8 @@ void main() {
     });
   });
 
-  testWidgets('a procedure with a thread has Resolve under Done, and Send '
-      'once words are typed (#533)', (tester) async {
+  testWidgets('a procedure with a thread has Resolve under Done, and Reply '
+      'beside its field (#533)', (tester) async {
     final harness = _inConversation(
       _ask(
         thread: _thread(),
@@ -364,8 +368,8 @@ void main() {
     expect(_inCard(find.text('Resolve')), findsOneWidget);
     await tester.enterText(_comment, 'Which console?');
     await settle(tester);
-    expect(_inCard(find.text('Reply')), findsNothing);
-    await tester.tap(_inCard(find.text('Send')));
+    expect(_inCard(find.text('Send')), findsNothing);
+    await tester.tap(_inCard(find.text('Reply')));
     await settle(tester);
     expect(harness.last.answerAsk.reply, isTrue);
     expect(harness.last.answerAsk.hasStep(), isFalse);
@@ -402,8 +406,6 @@ void main() {
     await settle(tester);
     expect(_inCard(find.text('The new one, under Settings.')), findsOneWidget);
     expect(_inCard(find.text('Resolve')), findsOneWidget);
-    // Send, once words are typed, replies.
-    expect(_inCard(find.text('Reply')), findsNothing);
     await tester.tap(_inCard(find.text('Done')));
     await settle(tester);
     expect(harness.last.answerAsk.step, 1);
@@ -620,7 +622,11 @@ void main() {
       expect(find.text('Answered'), findsNothing);
     });
 
-    testWidgets('on a phone, the talk and Resolve fit', (tester) async {
+    testWidgets('in a window as narrow as a phone, the talk and Resolve '
+        'fit', (tester) async {
+      // A phone opens it alone, Resolve in its ⋯; a computer keeps it here.
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
       final harness = await open(tester, size: const Size(390, 844));
       await tester.tap(find.text('Use the EU bucket?').first);
       await pumpFrames(tester);

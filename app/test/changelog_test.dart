@@ -105,22 +105,30 @@ void main() {
     expect(inPage('No release notes yet.'), findsOneWidget);
   });
 
-  testWidgets("the Update banner offers What's new", (tester) async {
+  testWidgets("the update in the sidebar's foot offers What's new", (
+    tester,
+  ) async {
     final harness = await show(tester, offering());
-    expect(find.text('Claktory 2026.11.18-2123 is ready.'), findsOneWidget);
+    expect(
+      find.textContaining('Claktory 2026.11.18-2123 is ready'),
+      findsOneWidget,
+    );
     await tester.tap(find.text("What's new"));
     await settle(tester);
     expect(harness.page.value, AppPage.changelog);
     expect(inPage('Update to get it'), findsOneWidget);
   });
 
-  testWidgets("no What's new on the banner when the changelog doesn't say", (
+  testWidgets("no What's new on the update when the changelog doesn't say", (
     tester,
   ) async {
     final workspace = offering()
       ..changelog.removeWhere((v) => v.version == '2026.11.18-2123');
     await show(tester, workspace);
-    expect(find.text('Claktory 2026.11.18-2123 is ready.'), findsOneWidget);
+    expect(
+      find.textContaining('Claktory 2026.11.18-2123 is ready'),
+      findsOneWidget,
+    );
     expect(find.text("What's new"), findsNothing);
   });
 }

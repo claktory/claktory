@@ -443,11 +443,18 @@ class ShareUnavailable implements Exception {
 }
 
 /// Opens the share sheet for [file], a file the person keeps (History's
-/// video, saved), pointing at [from]; it's never deleted here. True once it
+/// video, saved), pointing at [from]; it's never deleted here. [text] goes
+/// with it where the place it's shared to takes words (a post, a message),
+/// ready to send. True once it
 /// was sent somewhere, false when the person closed the sheet. Throws
 /// [ShareUnavailable] when the sheet can't open at all, so the person is
 /// told why rather than seeing nothing (Matt's export).
-Future<bool> shareFile(File file, {required String mime, Rect? from}) async {
+Future<bool> shareFile(
+  File file, {
+  required String mime,
+  Rect? from,
+  String? text,
+}) async {
   if (!canShareFiles) {
     throw const ShareUnavailable("this device can't share files.");
   }
@@ -458,6 +465,7 @@ Future<bool> shareFile(File file, {required String mime, Rect? from}) async {
     return await _device.invokeMethod<bool>('shareFiles', {
           'paths': [file.path],
           'mimes': [mime],
+          'text': ?text,
           if (from != null)
             'rect': [from.left, from.top, from.width, from.height],
         }) ??

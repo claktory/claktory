@@ -627,14 +627,16 @@ void main() {
   group('the step over the window', () {
     Future<(Harness, FakeSetupChannel, MacSetup)> show(
       WidgetTester tester,
-      FakeSetupChannel channel,
-    ) async {
+      FakeSetupChannel channel, {
+      VoidCallback? elsewhere,
+    }) async {
       final harness = Harness(workspace());
       harness.backend.connected.value = false;
       final setup = MacSetup(
         channel: channel,
         connected: harness.backend.connected,
         reconnect: harness.backend.reconnectNow,
+        elsewhere: elsewhere,
       );
       addTearDown(setup.dispose);
       tester.view.physicalSize = const Size(1200, 900);
@@ -668,6 +670,29 @@ void main() {
       await tester.pump();
       return (harness, channel, setup);
     }
+
+    testWidgets("before this Mac is set up, the sidebar's foot says so, not "
+        'Connecting…; while it sets up, that it does', (tester) async {
+      final channel = FakeSetupChannel(
+        results: {
+          'install --check': const InstallResult(result: 'not_installed'),
+          'install': const InstallResult(result: 'installed'),
+        },
+      );
+      final (_, _, setup) = await show(tester, channel, elsewhere: () {});
+      expect(setup.stage, SetupStage.choosing);
+      expect(find.text('Not set up yet'), findsOneWidget);
+      expect(find.text('Connecting…'), findsNothing);
+
+      channel.hold = Completer();
+      unawaited(setup.setUpHere());
+      await tester.pump();
+      expect(find.text('Setting up…'), findsOneWidget);
+      expect(find.text('Connecting…'), findsNothing);
+      channel.hold!.complete();
+      await tester.pump();
+      await tester.pump();
+    });
 
     testWidgets('setting up, then a failure with its reason and details', (
       tester,

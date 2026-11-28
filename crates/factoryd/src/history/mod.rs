@@ -758,14 +758,50 @@ fn current_version(factory: &Factory) -> rusqlite::Result<u64> {
     Ok(version(max_seq, next))
 }
 
-/// "A", "A and B", "A, B and C", "A, B and 4 others".
+/// Who joined, each name once: "A", "A and B", "A, B and C", "A, B and 4
+/// others", a name two agents share as "2 agents named Ana".
 fn names(names: &[String]) -> String {
-    match names {
-        [] => String::new(),
-        [one] => one.clone(),
-        [first, second, _, _, ..] => format!("{first}, {second} and {} others", names.len() - 2),
-        _ => factory_agent::text::list_and(names),
+    let mut counted: Vec<(&String, usize)> = Vec::new();
+    for name in names {
+        match counted.iter_mut().find(|(seen, _)| *seen == name) {
+            Some((_, count)) => *count += 1,
+            None => counted.push((name, 1)),
+        }
     }
+    let said: Vec<String> =
+        counted.iter().map(|(name, count)| if *count == 1 { (*name).clone() } else { format!("{count} agents named {name}") }).collect();
+    match said.as_slice() {
+        [first, second, _, _, ..] => {
+            let others: usize = counted[2..].iter().map(|(_, count)| count).sum();
+            format!("{first}, {second} and {others} others")
+        }
+        _ => factory_agent::text::list_and(&said),
+    }
+}
+
+/// Agents that join each within this of the one before join together, in
+/// one chapter.
+const TOGETHER: i64 = 5 * 60_000;
+
+/// Who joined when, as chapters: (when the last of them joined, who, their
+/// ids). `agents`: (when it joined, its id, its name).
+fn joins(mut agents: Vec<(i64, String, String)>) -> Vec<(i64, String, Vec<String>)> {
+    agents.sort();
+    let mut groups: Vec<Vec<(i64, String, String)>> = Vec::new();
+    for agent in agents {
+        match groups.last_mut() {
+            Some(group) if group.last().is_some_and(|(before, _, _)| agent.0 - before <= TOGETHER) => group.push(agent),
+            _ => groups.push(vec![agent]),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|group| {
+            let at = group.last().map_or(0, |(at, _, _)| *at);
+            let who: Vec<String> = group.iter().map(|(_, _, name)| name.clone()).collect();
+            (at, format!("{} joined", names(&who)), group.into_iter().map(|(_, id, _)| id).collect())
+        })
+        .collect()
 }
 
 /// The big moments, oldest first. Those that name nodes name only the ones
@@ -786,12 +822,12 @@ fn chapters(
         chapters.push(chapter(since, Kind::Recording, "Recording began".to_owned(), Vec::new()));
     }
     let label = |life: &Life| text(&life.fields, "label").to_owned();
-    let mut joined: BTreeMap<i64, Vec<(&String, &Life)>> = BTreeMap::new();
+    let mut joined: Vec<(i64, String, String)> = Vec::new();
     let mut first_secret: Option<(&String, &Life)> = None;
     for (id, life) in nodes.iter().filter(|(id, life)| life.first > 0 && ours(id, life.first)) {
         match text(&life.fields, "kind") {
             "project" => chapters.push(chapter(life.first, Kind::Project, format!("{} began", label(life)), vec![id.clone()])),
-            "agent" => joined.entry(life.first.div_euclid(24 * HOUR)).or_default().push((id, life)),
+            "agent" => joined.push((life.first, id.clone(), label(life))),
             "pipe" => {
                 let title = match label(life).as_str() {
                     "Pipe" => "A pipe to another Claktory opened".to_owned(),
@@ -804,13 +840,7 @@ fn chapters(
             _ => {}
         }
     }
-    for agents in joined.into_values() {
-        let mut agents = agents;
-        agents.sort_by_key(|(_, life)| life.first);
-        let at = agents[0].1.first;
-        let who: Vec<String> = agents.iter().map(|(_, life)| label(life)).collect();
-        chapters.push(chapter(at, Kind::Agents, format!("{} joined", names(&who)), agents.iter().map(|(id, _)| (*id).clone()).collect()));
-    }
+    chapters.extend(joins(joined).into_iter().map(|(at, title, ids)| chapter(at, Kind::Agents, title, ids)));
     if let Some((id, life)) = first_secret {
         chapters.push(chapter(life.first, Kind::Secret, format!("The first secret: {}", label(life)), vec![id.clone()]));
     }
@@ -930,7 +960,37 @@ impl Watch {
 
 #[cfg(test)]
 mod tests {
-    use super::Membership;
+    use super::{Membership, joins};
+
+    /// A chapter of who joined names only those there by its time, so one
+    /// who joined later is a chapter of its own; a name two agents share
+    /// is counted, never said twice.
+    #[test]
+    fn who_joined_together_is_one_chapter_at_the_last_of_them() {
+        let minute = 60_000;
+        let agent = |at: i64, id: &str, name: &str| (at, id.to_owned(), name.to_owned());
+        let chapters = joins(vec![
+            agent(8 * minute, "ana-2", "Ana"),
+            agent(0, "rivet", "Rivet"),
+            agent(0, "ana", "Ana"),
+            agent(20 * minute, "a", "Bo"),
+            agent(22 * minute, "b", "Bo"),
+            agent(24 * minute, "c", "Cy"),
+            agent(26 * minute, "d", "Di"),
+            agent(28 * minute, "e", "Ed"),
+        ]);
+        let ids = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            chapters,
+            [
+                (0, "Ana and Rivet joined".to_owned(), ids(&["ana", "rivet"])),
+                (8 * minute, "Ana joined".to_owned(), ids(&["ana-2"])),
+                (28 * minute, "2 agents named Bo, Cy and 2 others joined".to_owned(), ids(&["a", "b", "c", "d", "e"])),
+            ]
+        );
+        let twins = joins(vec![agent(0, "ana", "Ana"), agent(minute, "ana-2", "Ana"), agent(2 * minute, "rivet", "Rivet")]);
+        assert_eq!(twins[0].1, "2 agents named Ana and Rivet joined");
+    }
 
     /// What was counted holds while what the projects were up to then
     /// stays the same: a node added since, or a move since, leaves it.

@@ -1,5 +1,5 @@
 // A step takes
-// words without deciding (Send: the step stays, its agent fixes or answers
+// words without deciding (Reply: the step stays, its agent fixes or answers
 // it), Return in its field never presses Done, the talk shows above the
 // step it's about, an Execute card's Dismiss can say why (Execute never
 // takes words), and words typed on a card taken back stay, to send to its
@@ -7,6 +7,8 @@
 import 'package:factory_app/ask_card.dart';
 import 'package:factory_app/controls.dart' show Button;
 import 'package:factory_app/decision.dart' show DecisionComment;
+import 'package:factory_app/loopback_forward.dart' show linkLauncher;
+import 'package:factory_app/mobile/needs_you_phone.dart' show phoneThumbRow;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter/services.dart';
@@ -14,6 +16,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'harness.dart';
+import 'phone_test.dart' show phone;
 
 Workspace _workspace() => Workspace(
   projects: [Project(id: 'p1', name: 'Factory', path: '/Users/me/factory')],
@@ -28,6 +31,7 @@ Workspace _workspace() => Workspace(
     ),
   ],
   selectedAgentId: 'june',
+  highlights: true,
 );
 
 /// June's procedure at step 2 of 3.
@@ -107,26 +111,29 @@ int _answers(Harness harness) =>
     harness.backend.sent.where((message) => message.hasAnswerAsk()).length;
 
 void main() {
-  testWidgets('a step with words typed has Send, which replies and marks '
-      'nothing; the line says the step waits for its agent', (tester) async {
+  testWidgets('a step with words typed keeps Can\'t do this and Done, Done '
+      'the primary; the line says where the words go, and Reply sends them '
+      'on their own, marking nothing', (tester) async {
     final harness = await _show(tester, _procedure());
     expect(_inCard(find.text('Send')), findsNothing);
     expect(_button(tester, 'Done').primary, isTrue);
+    expect(_button(tester, "Can't do this").filled, isTrue);
 
     await _type(tester, "The menu isn't there");
-    expect(_inCard(find.text("Can't do this")), findsOneWidget);
-    expect(_button(tester, 'Done').primary, isFalse);
-    expect(_button(tester, 'Send').primary, isTrue);
+    expect(_inCard(find.text('Send')), findsNothing);
+    expect(_button(tester, 'Done').primary, isTrue);
+    expect(_button(tester, "Can't do this").filled, isTrue);
     expect(
       _inCard(
         find.text(
-          "Send gives June your words. Step 2 waits for June's answer.",
+          "Your words go with Done or Can't do this. ↩ replies and leaves "
+          'the step open.',
         ),
       ),
       findsOneWidget,
     );
 
-    await tester.tap(_inCard(find.text('Send')));
+    await tester.tap(_inCard(find.text('Reply')));
     await settle(tester);
     final answer = harness.last.answerAsk;
     expect(answer.reply, isTrue);
@@ -163,7 +170,7 @@ void main() {
   });
 
   testWidgets("a step's talk shows above the step, under the steps done; "
-      'Resolve is there, Reply is Send', (tester) async {
+      'Resolve is there, Reply beside the field', (tester) async {
     await _show(
       tester,
       _procedure(
@@ -187,7 +194,7 @@ void main() {
     expect(done.dy, lessThan(talk.dy));
     expect(talk.dy, lessThan(step.dy));
     expect(_inCard(find.text('Resolve')), findsOneWidget);
-    expect(_inCard(find.text('Reply')), findsNothing);
+    expect(_inCard(find.text('Reply')), findsOneWidget);
   });
 
   testWidgets('a turn about another step than the one waiting says which; '
@@ -338,5 +345,135 @@ void main() {
     expect(message.sendMessage.text, 'Half of what I meant to say');
     expect(_inCard(find.text('Sent to June.')), findsOneWidget);
     expect(_inCard(find.textContaining('Not sent')), findsNothing);
+  });
+
+  test("a step's first web address is its button: a link's words when "
+      'short, else Open and the host; none without https://', () {
+    expect(
+      stepAddress('Open https://www.analytics.google.com/web, then Admin.'),
+      (
+        address: Uri.parse('https://www.analytics.google.com/web'),
+        label: 'Open analytics.google.com',
+      ),
+    );
+    expect(
+      stepAddress(
+        'Go to [the Hetzner console](https://console.hetzner.cloud/p) '
+        'and then https://example.com.',
+      ),
+      (
+        address: Uri.parse('https://console.hetzner.cloud/p'),
+        label: 'the Hetzner console',
+      ),
+    );
+    expect(
+      stepAddress('[${'a' * 41}](https://example.com/x)')?.label,
+      'Open example.com',
+    );
+    expect(stepAddress('Go to spreadshop.com and sign in.'), isNull);
+    expect(stepAddress('Open http://example.com'), isNull);
+  });
+
+  testWidgets("a step with an address has a filled button that opens it; "
+      "Done stays the primary", (tester) async {
+    final opened = <Uri>[];
+    linkLauncher = (url) async {
+      opened.add(url);
+      return true;
+    };
+    addTearDown(() => linkLauncher = null);
+    final ask = _procedure();
+    ask.steps[1] = AskStep(
+      text: 'Open https://analytics.google.com/analytics/web and choose Admin.',
+    );
+    await _show(tester, ask);
+    final button = _button(tester, 'Open analytics.google.com');
+    expect(button.filled, isTrue);
+    expect(button.primary, isFalse);
+    expect(_button(tester, 'Done').primary, isTrue);
+    await tester.tap(_inCard(find.text('Open analytics.google.com')));
+    await settle(tester);
+    expect(opened, [Uri.parse('https://analytics.google.com/analytics/web')]);
+  });
+
+  testWidgets('the steps done are counted with a check, Show and Hide after '
+      "them; Can't do this with nothing typed asks what's in the way", (
+    tester,
+  ) async {
+    await _show(tester, _procedure());
+    expect(
+      _inCard(find.text('✓ 1 step done · Show', findRichText: true)),
+      findsOneWidget,
+    );
+    await tester.tap(
+      _inCard(find.text('✓ 1 step done · Show', findRichText: true)),
+    );
+    await settle(tester);
+    expect(
+      _inCard(find.text('✓ 1 step done · Hide', findRichText: true)),
+      findsOneWidget,
+    );
+    await tester.tap(_inCard(find.text("Can't do this")));
+    await settle(tester);
+    expect(
+      _inCard(
+        find.text(
+          "Say what's in the way, or click Can't do this again to stop "
+          'without saying why.',
+        ),
+      ),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('after Done the next step glows once where the last one was, '
+      'and on a Mac the field keeps the focus', (tester) async {
+    final harness = await _show(tester, _procedure());
+    await tester.tap(_inCard(find.text('Done')));
+    await settle(tester);
+    expect(harness.last.answerAsk.step, 1);
+    final next = _procedure();
+    next.steps[1].state = AskStepState.ASK_STEP_STATE_DONE;
+    harness.backend.transcript.update(
+      EntryUpdate(
+        agentId: 'june',
+        entry: Entry(seq: Int64(7), timestampMs: Int64(900), askPerson: next),
+      ),
+    );
+    await settle(tester);
+    expect(_inCard(find.text('Step 3 of 3')), findsOneWidget);
+    expect(
+      harness.backend.highlights.glows.map((glow) => glow.key),
+      contains('step:june/7/2'),
+    );
+    final field = tester.widget<EditableText>(_comment);
+    expect(field.focusNode.hasFocus, isTrue);
+    await tester.pump(const Duration(seconds: 3));
+  });
+
+  testWidgets("on a phone the step's address button takes the card's "
+      "width, as tall as the thumb row's", (tester) async {
+    final ask = _procedure();
+    ask.steps[1] = AskStep(text: 'Open https://analytics.google.com/web');
+    final harness = Harness(_workspace());
+    _load(harness, ask);
+    await harness.show(tester, size: phone);
+    await settle(tester);
+    final button = _inCard(
+      find.widgetWithText(Button, 'Open analytics.google.com'),
+    );
+    final step = _inCard(find.text('Step 2 of 3'));
+    expect(
+      tester.getSize(button).width,
+      greaterThan(
+        tester
+                .getSize(
+                  find.ancestor(of: step, matching: find.byType(Column)).first,
+                )
+                .width -
+            1,
+      ),
+    );
+    expect(tester.getSize(button).height, phoneThumbRow);
   });
 }

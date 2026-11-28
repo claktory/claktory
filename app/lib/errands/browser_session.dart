@@ -34,7 +34,7 @@ List<String> deviceLanguages() {
 }
 
 /// What the person does with Claktory's browser, for one Claktory: stop
-/// it, delete what it keeps, set its time zone and languages.
+/// it, delete what it keeps, set its time zone, languages and hours.
 class AgentBrowserSession {
   AgentBrowserSession({
     required this.send,
@@ -66,6 +66,23 @@ class AgentBrowserSession {
       setAgentBrowserLocale: SetAgentBrowserLocale(
         timeZone: timeZone,
         languages: languages,
+      ),
+    ),
+  );
+
+  /// Sets when agents can act in their browsers: the default with no
+  /// [agentId], else that agent's own. No [hours] is any time; [useDefault]
+  /// puts the agent back on the default.
+  Future<void> setHours({
+    String agentId = '',
+    BrowserHours? hours,
+    bool useDefault = false,
+  }) => send(
+    ClientMessage(
+      setBrowserHours: SetBrowserHours(
+        agentId: agentId,
+        hours: hours,
+        useDefault: useDefault,
       ),
     ),
   );

@@ -7,6 +7,8 @@ import 'package:factory_app/scope.dart';
 import 'package:factory_app/secrets.dart';
 import 'package:factory_app/update.dart';
 import 'package:fixnum/fixnum.dart';
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, debugDefaultTargetPlatformOverride;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -952,10 +954,7 @@ void main() {
     final passed = resend()..adminAgentId = 'mike';
     expect(secretRequestSummary(passed, workspace), 'Needs a secret: Resend');
     passed.state = SecretRequestState.SECRET_REQUEST_STATE_APPROVED;
-    expect(
-      secretRequestSummary(passed, workspace),
-      'Mike is finding it: Resend',
-    );
+    expect(secretRequestSummary(passed, workspace), 'With Mike: Resend');
     passed.collecting = true;
     expect(
       secretRequestSummary(passed, workspace, shownIn: 'mike'),
@@ -963,7 +962,7 @@ void main() {
     );
     expect(
       secretRequestSummary(passed, workspace, shownIn: 'june'),
-      'Mike is finding it: Resend',
+      'With Mike: Resend',
     );
     // Handed back to the person (its admin /cleared or deleted): approved
     // with no admin, it asks them again, as its card does.
@@ -973,21 +972,31 @@ void main() {
   });
 
   group('with an admin agent to pass it to', () {
-    SecretRequest approval() => resend()..adminAgentId = 'mike';
+    SecretRequest approval() => resend()
+      ..adminAgentId = 'mike'
+      ..adminCanChoose = true;
 
-    testWidgets('nothing fits: the form, no Approve; Let Mike choose is under '
-        'Give one of yours… (#360 K2, K4)', (tester) async {
+    testWidgets('nothing fits and no link: the form folded, Ask Mike leads '
+        "and approves it, the note going to Mike (#707)", (tester) async {
       final harness = Harness(_workspace());
       await _show(tester, harness, SecretRequestCard(approval()));
       expect(find.text('June needs a secret: Resend'), findsOneWidget);
-      expect(find.text('Approve'), findsNothing);
-      expect(find.text('Your secrets'), findsNothing);
-      expect(find.text('Add and give to June'), findsOneWidget);
-      expect(field('Paste it here'), findsOneWidget);
-      await tester.tap(find.text('Other ways…'));
+      expect(
+        find.text('None of your secrets has this name or sets RESEND_API_KEY.'),
+        findsOneWidget,
+      );
+      expect(field('Paste it here'), findsNothing);
+      expect(
+        find.text(
+          'Mike finds it in your secrets and tells you which one it gave '
+          'June.',
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('Other ways…'), findsNothing);
+      await tester.enterText(field(_comment), 'The one for the newsletter.');
       await pumpFrames(tester);
-      expect(find.text('Add a new one'), findsNothing, reason: 'it is one');
-      await tester.tap(find.text('Let Mike choose'));
+      await tester.tap(find.text('Ask Mike'));
       await pumpFrames(tester);
       final decided = _sent(
         harness,
@@ -997,10 +1006,99 @@ void main() {
       expect(decided.approveOnly, isTrue);
       expect(decided.agentId, 'june');
       expect(decided.entries, isEmpty);
+      expect(decided.comment, 'The one for the newsletter.');
     });
 
-    testWidgets('one fits: Give it; Give another… for the others, a new one '
-        'or Mike\'s choice', (tester) async {
+    testWidgets('Add it yourself opens the form, with Ask Mike beside Add and '
+        'give', (tester) async {
+      final harness = Harness(_workspace());
+      await _show(tester, harness, SecretRequestCard(approval()));
+      await tester.tap(find.text('Add it yourself'));
+      await pumpFrames(tester);
+      expect(find.text('Add it yourself'), findsNothing);
+      expect(find.text('Ask Mike'), findsOneWidget);
+      await tester.enterText(field('Paste it here'), 're_1');
+      await pumpFrames(tester);
+      await tester.tap(find.text('Add and give to June'));
+      await pumpFrames(tester);
+      final decided = _sent(
+        harness,
+        (m) => m.hasDecideSecretRequest(),
+      ).single.decideSecretRequest;
+      expect(decided.approveOnly, isFalse);
+      expect(decided.entries.single.value, 're_1');
+    });
+
+    testWidgets("with the agent's link, the form shows and Ask Mike is beside "
+        'Add and give', (tester) async {
+      final harness = Harness(_workspace());
+      await _show(
+        tester,
+        harness,
+        SecretRequestCard(
+          approval()
+            ..link = 'https://resend.com/api-keys'
+            ..linkHost = 'resend.com',
+        ),
+      );
+      expect(field('Paste it here'), findsOneWidget);
+      expect(find.text('Ask Mike'), findsOneWidget);
+      expect(find.text('Add and give to June'), findsOneWidget);
+      expect(find.byKey(const ValueKey('secret-none-fits')), findsNothing);
+    });
+
+    testWidgets('one fits, on an iPhone SE at the largest text: Add a new one '
+        'goes under the name, which keeps the width', (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      tester.platformDispatcher.textScaleFactorTestValue = 53 / 17;
+      addTearDown(() {
+        debugDefaultTargetPlatformOverride = null;
+        tester.platformDispatcher.clearTextScaleFactorTestValue();
+      });
+      final harness = Harness(
+        _workspace(
+          secrets: [
+            SecretInfo(
+              id: 's2',
+              name: 'QA Fixture Key',
+              variables: [SecretVariable(name: 'QA_FIXTURE_KEY')],
+            ),
+          ],
+        ),
+      );
+      await _show(
+        tester,
+        harness,
+        SingleChildScrollView(
+          child: SecretRequestCard(
+            approval()
+              ..fittingSecretId = 's2'
+              ..fittingSecretName = 'QA Fixture Key',
+          ),
+        ),
+      );
+      tester.view.physicalSize = const Size(320, 568);
+      await pumpFrames(tester);
+      final tile = find.byKey(const ValueKey('secret-fit-tile'));
+      final name = find.descendant(
+        of: tile,
+        matching: find.text('QA Fixture Key'),
+      );
+      final add = find.widgetWithText(Button, 'Add a new one');
+      expect(
+        tester.getTopLeft(add).dy,
+        greaterThanOrEqualTo(tester.getBottomLeft(name).dy),
+      );
+      expect(tester.getTopLeft(add).dx, tester.getTopLeft(name).dx);
+      // Its words a line each at most, never a letter to a line.
+      expect(
+        tester.getSize(name).height,
+        lessThan(tester.getSize(find.text('Sets QA_FIXTURE_KEY')).height * 3),
+      );
+    });
+
+    testWidgets('one fits: Give it, Ask Mike beside it, and Add a new one on '
+        'its tile', (tester) async {
       final harness = Harness(
         _workspace(
           secrets: [
@@ -1023,36 +1121,39 @@ void main() {
         ),
       );
       expect(find.text('Give Resend old to June'), findsOneWidget);
+      expect(find.text('Resend old'), findsOneWidget, reason: 'its tile');
       expect(find.text('Sets RESEND_API_KEY'), findsOneWidget);
-      expect(field('Paste it here'), findsNothing);
-      await tester.tap(find.text('Other ways…'));
-      await pumpFrames(tester);
-      expect(find.text('Let Mike choose'), findsOneWidget);
-      expect(find.text('Resend old'), findsNothing, reason: 'on the button');
+      expect(find.text('Ask Mike'), findsOneWidget);
+      expect(find.text('Choose from your secrets…'), findsNothing);
       await tester.tap(find.text('Add a new one'));
       await pumpFrames(tester);
       expect(find.text('Add and give to June'), findsOneWidget);
-      await tester.tap(find.text('Other ways…'));
+      expect(field('Paste it here'), findsOneWidget);
+      await tester.tap(find.text('Ask Mike'));
       await pumpFrames(tester);
-      await tester.tap(find.text('AWS').last);
-      await pumpFrames(tester);
-      await tester.tap(find.text('Give AWS to June'));
-      await pumpFrames(tester);
-      final decided = _sent(
-        harness,
-        (m) => m.hasDecideSecretRequest(),
-      ).single.decideSecretRequest;
-      expect(decided.secretId, 's1');
-      expect(decided.approveOnly, isFalse);
+      expect(
+        _sent(
+          harness,
+          (m) => m.hasDecideSecretRequest(),
+        ).single.decideSecretRequest.approveOnly,
+        isTrue,
+      );
     });
 
-    testWidgets('a website login is never offered for commands', (
+    testWidgets("Mike can't choose: says why, and Choose from your secrets… "
+        'searches yours, the likeliest first, never a website login', (
       tester,
     ) async {
       final harness = Harness(
         _workspace(
           secrets: [
             _aws(),
+            SecretInfo(
+              id: 's2',
+              name: 'Mail sender',
+              description: 'Resend for the newsletter',
+              variables: [SecretVariable(name: 'RESEND_API_KEY')],
+            ),
             SecretInfo(
               id: 's3',
               name: 'Shop login',
@@ -1061,15 +1162,57 @@ void main() {
           ],
         ),
       );
-      await _show(tester, harness, SecretRequestCard(approval()));
-      await tester.tap(find.text('Other ways…'));
+      await _show(
+        tester,
+        harness,
+        SecretRequestCard(approval()..adminCanChoose = false),
+      );
+      expect(
+        find.text(
+          "Choose this one yourself: Mike has read a web page or a pipe, so "
+          "it can't pick secrets for you right now.",
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('Ask Mike'), findsNothing);
+      expect(field('Paste it here'), findsOneWidget);
+      await tester.tap(find.text('Choose from your secrets…'));
       await pumpFrames(tester);
-      expect(find.text('AWS'), findsOneWidget);
+      expect(field('Search your secrets'), findsOneWidget);
       expect(find.text('Shop login'), findsNothing);
+      // Like the one asked for first.
+      expect(
+        tester.getTopLeft(find.text('Mail sender')).dy,
+        lessThan(tester.getTopLeft(find.text('AWS')).dy),
+      );
+      await tester.enterText(field('Search your secrets'), 'aws');
+      await pumpFrames(tester);
+      expect(find.text('Mail sender'), findsNothing);
+      await tester.enterText(field('Search your secrets'), 'newsletter');
+      await pumpFrames(tester);
+      await tester.tap(find.text('Mail sender'));
+      await pumpFrames(tester);
+      await tester.tap(find.text('Give Mail sender to June'));
+      await pumpFrames(tester);
+      final decided = _sent(
+        harness,
+        (m) => m.hasDecideSecretRequest(),
+      ).single.decideSecretRequest;
+      expect(decided.secretId, 's2');
+      expect(decided.approveOnly, isFalse);
     });
 
-    testWidgets('a connected service that can make it: Let Mike make it, and '
-        'Mike makes one', (tester) async {
+    testWidgets('no admin agent: no Ask, and Choose from your secrets… with no '
+        'line about one', (tester) async {
+      final harness = Harness(_workspace());
+      await _show(tester, harness, SecretRequestCard(resend()));
+      expect(find.textContaining('Ask '), findsNothing);
+      expect(find.byKey(const ValueKey('secret-admin-barred')), findsNothing);
+      expect(find.text('Choose from your secrets…'), findsOneWidget);
+    });
+
+    testWidgets('a connected service that can make it: Ask Mike to make it, '
+        'and Mike makes one', (tester) async {
       final harness = Harness(
         _workspace(
           secrets: [
@@ -1094,7 +1237,7 @@ void main() {
         find.text('Mike makes one from your Cloudflare connection.'),
         findsOneWidget,
       );
-      await tester.tap(find.text('Let Mike make it'));
+      await tester.tap(find.text('Ask Mike to make it'));
       await pumpFrames(tester);
       expect(
         _sent(
@@ -1109,7 +1252,7 @@ void main() {
       (
         'idle',
         Agent(id: 'mike', name: 'Mike'),
-        'Approved. Mike is finding it.',
+        'Mike is looking through your secrets.',
       ),
       (
         'working',
@@ -1242,9 +1385,10 @@ void main() {
         ),
       );
       expect(
-        find.text("Waiting for you to add it in Mike's conversation."),
+        find.text("Mike couldn't find it and asked you to add it."),
         findsOneWidget,
       );
+      expect(find.text("Go to Mike's request"), findsOneWidget);
       expect(
         find.text('Mike asks you to add a secret for June: Resend'),
         findsOneWidget,
@@ -1266,9 +1410,8 @@ void main() {
       expect(decided.entries.single.value, 're_123');
     });
 
-    testWidgets('given after approval, it says what the agent got', (
-      tester,
-    ) async {
+    testWidgets("given by Mike: which secret, under the names asked for, and "
+        "Mike's why in its words (#707)", (tester) async {
       final harness = Harness(_workspace());
       await _show(
         tester,
@@ -1277,14 +1420,39 @@ void main() {
           approval()
             ..state = SecretRequestState.SECRET_REQUEST_STATE_GRANTED
             ..approvedMs = Int64(1000)
+            ..givenSecretId = 's9'
             ..givenSecretName = 'Resend mail'
+            ..givenWhy = 'It sends the newsletter, which June described.'
             ..decidedMs = Int64(2000),
         ),
       );
+      expect(find.text('Resend mail'), findsOneWidget);
       expect(
-        find.textContaining('June got Resend mail · ', findRichText: true),
+        find.textContaining('Given as RESEND_API_KEY · by Mike · '),
         findsOneWidget,
       );
+      expect(
+        find.text('Mike: “It sends the newsletter, which June described.”'),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets("Mike barred while it holds it: the wait says so", (
+      tester,
+    ) async {
+      final harness = Harness(_workspace());
+      await _show(
+        tester,
+        harness,
+        SecretRequestCard(
+          approval()
+            ..adminCanChoose = false
+            ..state = SecretRequestState.SECRET_REQUEST_STATE_APPROVED
+            ..approvedMs = Int64(1000),
+        ),
+      );
+      expect(find.byKey(const ValueKey('secret-admin-barred')), findsOneWidget);
+      expect(find.text('Add it here instead'), findsOneWidget);
     });
   });
 

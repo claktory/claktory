@@ -3,7 +3,7 @@
 # for the App Store and uploads it to App Store Connect, where it shows up
 # in TestFlight and can be submitted for review.
 #
-#   scripts/testflight.sh [--no-upload] [--source COMMIT]
+#   scripts/testflight.sh [--no-upload] [--source COMMIT] [--manual-signing]
 #
 # --no-upload archives and signs it, and leaves the .ipa in
 # app/build/ios/testflight/, without sending it anywhere.
@@ -34,6 +34,26 @@
 # 0.1.3); the build number is the time it's built, so every upload is new.
 # Nothing here is committed, and no secret is printed.
 #
+# --manual-signing signs the export with our Apple Distribution certificate
+# and App Store profiles instead of Xcode's cloud signing, and uploads with
+# altool. Xcode's cloud signing goes through its App Store Connect service,
+# which refuses a caller inside a macOS sandbox, as agents' commands run on
+# a Mac where Claktory's browser is set up; altool and manual signing don't
+# use it. It needs:
+#
+#   APPLE_DIST_KEY          the certificate's private key (PEM), a file
+#   CLAKTORY_DIST_CERT      the certificate (DER); by default
+#                           ~/.appstoreconnect/dist/claktory-distribution.cer
+#   CLAKTORY_DIST_PROFILES  a folder with app.mobileprovision and
+#                           notif.mobileprovision, App Store profiles for
+#                           com.claktory.app and its NotificationService;
+#                           by default ~/.appstoreconnect/dist
+#
+# The key goes only into a keychain made for this run (a private folder, a
+# random password, codesign alone allowed to use the key), on the search
+# list only while it runs, and deleted with the folder however the script
+# ends. Nothing here prints the key or the keychain's password.
+#
 # --source builds that commit, which must be on main: a release's own
 # source (the `source` in its folder in ~/.factory/releases), so the iPhone
 # app of v0.1.16 is v0.1.16's code even once main has moved on.
@@ -51,12 +71,14 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$root/scripts/lib.sh"
 upload=true
 from=""
-usage() { echo "usage: scripts/testflight.sh [--no-upload] [--source COMMIT]" >&2; exit 2; }
+manual=false
+usage() { echo "usage: scripts/testflight.sh [--no-upload] [--source COMMIT] [--manual-signing]" >&2; exit 2; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-upload) upload=false; shift ;;
     --ipad) echo "--ipad is gone: every build is for iPhone and iPad, as the project says (6e042e1c)." >&2; exit 2 ;;
     --source) [ $# -ge 2 ] || usage; from="$2"; shift 2 ;;
+    --manual-signing) manual=true; shift ;;
     *) usage ;;
   esac
 done
@@ -81,6 +103,15 @@ missing=()
 [ -n "${ASC_KEY_ID:-}" ] || missing+=("ASC_KEY_ID (the App Store Connect API key's ID)")
 [ -n "${ASC_ISSUER_ID:-}" ] || missing+=("ASC_ISSUER_ID (the API key's issuer ID)")
 key_path="${ASC_KEY_PATH:-$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID:-KEYID}.p8}"
+dist_cert="${CLAKTORY_DIST_CERT:-$HOME/.appstoreconnect/dist/claktory-distribution.cer}"
+dist_profiles="${CLAKTORY_DIST_PROFILES:-$HOME/.appstoreconnect/dist}"
+if $manual; then
+  [ -n "${APPLE_DIST_KEY:-}" ] && [ -f "$APPLE_DIST_KEY" ] || missing+=("APPLE_DIST_KEY (the Apple Distribution certificate's private key, a file)")
+  [ -f "$dist_cert" ] || missing+=("the Apple Distribution certificate, $dist_cert")
+  for profile in app notif; do
+    [ -f "$dist_profiles/$profile.mobileprovision" ] || missing+=("the App Store profile $dist_profiles/$profile.mobileprovision")
+  done
+fi
 if [ ${#missing[@]} -gt 0 ] || [ ! -f "$key_path" ]; then
   {
     echo "Can't build for TestFlight yet. Missing:"
@@ -125,7 +156,25 @@ else
 fi
 src="$(release_tree "$root" "$commit")"
 signing="$(mktemp -d)"
-trap 'rm -rf "$signing"; release_unlock' EXIT
+keychain_dir=""
+keychains_before=()
+profiles_installed=()
+cleanup() {
+  if [ -n "$keychain_dir" ]; then
+    if [ ${#keychains_before[@]} -gt 0 ]; then
+      security list-keychains -d user -s "${keychains_before[@]}" || true
+    fi
+    security delete-keychain "$keychain_dir/dist.keychain-db" 2>/dev/null || true
+    rm -rf "$keychain_dir"
+  fi
+  if [ ${#profiles_installed[@]} -gt 0 ]; then rm -f "${profiles_installed[@]}"; fi
+  rm -rf "$signing"
+  release_unlock
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 release_inputs
 release_pub_get "$src/app"
 
@@ -273,8 +322,73 @@ python3 "$root/scripts/ios-privacy-scan.py" "$app_dir" ||
   { echo "Not uploading: App Review would refuse this build (above)." >&2; exit 1; }
 
 destination=export
-$upload && destination=upload
+$upload && ! $manual && destination=upload
 options="$out/ExportOptions.plist"
+if $manual; then
+  # The keychain: a private folder, a random password never printed, the
+  # key usable by codesign alone, on the search list only until cleanup.
+  # The search list as it was, read first so cleanup always has it, without
+  # keychains whose file is gone (one left by an earlier run that was killed).
+  while IFS= read -r line; do
+    line="${line#"${line%%[![:space:]]*}"}"; line="${line%\"}"; line="${line#\"}"
+    if [ -e "$line" ]; then keychains_before+=("$line"); fi
+  done < <(security list-keychains -d user)
+  keychain_dir="$(mktemp -d)"
+  chmod 700 "$keychain_dir"
+  keychain="$keychain_dir/dist.keychain-db"
+  keychain_password="$(openssl rand -hex 32)"
+  security create-keychain -p "$keychain_password" "$keychain"
+  security set-keychain-settings -lut 1800 "$keychain"
+  security unlock-keychain -p "$keychain_password" "$keychain"
+  # security reads only OpenSSL's traditional RSA form, so the key is
+  # converted on its way in, never written anywhere else.
+  openssl pkey -in "$APPLE_DIST_KEY" -traditional |
+    security import /dev/stdin -k "$keychain" -t priv -f openssl -x -T /usr/bin/codesign >/dev/null
+  security import "$dist_cert" -k "$keychain" -t cert -f x509 >/dev/null
+  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
+  unset keychain_password
+  security list-keychains -d user -s "$keychain" "${keychains_before[@]}"
+  # The profiles, where Xcode looks for them, removed again at cleanup.
+  profile_dir="$HOME/Library/MobileDevice/Provisioning Profiles"
+  mkdir -p "$profile_dir"
+  for profile in app notif; do
+    security cms -D -i "$dist_profiles/$profile.mobileprovision" >"$signing/$profile.plist"
+    uuid="$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$signing/$profile.plist")"
+    kind="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:get-task-allow' "$signing/$profile.plist")"
+    if /usr/libexec/PlistBuddy -c 'Print :ProvisionedDevices' "$signing/$profile.plist" >/dev/null 2>&1 ||
+      /usr/libexec/PlistBuddy -c 'Print :ProvisionsAllDevices' "$signing/$profile.plist" >/dev/null 2>&1 ||
+      [ "$kind" != false ]; then
+      echo "Not exporting: $profile.mobileprovision isn't an App Store profile." >&2
+      exit 1
+    fi
+    printf -v "uuid_$profile" '%s' "$uuid"
+    if [ ! -e "$profile_dir/$uuid.mobileprovision" ]; then
+      cp "$dist_profiles/$profile.mobileprovision" "$profile_dir/$uuid.mobileprovision"
+      profiles_installed+=("$profile_dir/$uuid.mobileprovision")
+    fi
+  done
+  cat >"$options" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>method</key><string>app-store-connect</string>
+  <key>destination</key><string>export</string>
+  <key>teamID</key><string>$CLAKTORY_TEAM_ID</string>
+  <key>signingStyle</key><string>manual</string>
+  <key>signingCertificate</key><string>Apple Distribution</string>
+  <key>provisioningProfiles</key>
+  <dict>
+    <key>com.claktory.app</key><string>$uuid_app</string>
+    <key>com.claktory.app.NotificationService</key><string>$uuid_notif</string>
+  </dict>
+  <key>uploadSymbols</key><true/>
+  <key>manageAppVersionAndBuildNumber</key><false/>
+</dict>
+</plist>
+EOF
+  auth=()
+else
 cat >"$options" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -289,6 +403,7 @@ cat >"$options" <<EOF
 </dict>
 </plist>
 EOF
+fi
 
 # Xcode packages the .ipa with /usr/bin/rsync (Apple's openrsync), which
 # starts its other half as the first `rsync` on PATH: Homebrew's rsync 3.x
@@ -297,11 +412,11 @@ EOF
 mkdir "$signing/rsync" && ln -s /usr/bin/rsync "$signing/rsync/rsync"
 PATH="$signing/rsync:$PATH" xcodebuild -exportArchive -quiet \
   -archivePath "$archive" -exportOptionsPlist "$options" -exportPath "$out" \
-  "${auth[@]}"
+  ${auth[@]+"${auth[@]}"}
 
 # Uploading exports straight to App Store Connect and leaves no .ipa here;
 # --no-upload does, and gets the same check on what would be sent.
-if ! $upload; then
+if ! $upload || $manual; then
   payload="$signing/payload"
   mkdir "$payload"
   unzip -q "$out"/*.ipa -d "$payload"
@@ -310,6 +425,14 @@ if ! $upload; then
   # And as the distribution signature left it.
   python3 "$root/scripts/ios-build-vars.py" check "$payload/Payload/Runner.app" "$CLAKTORY_TEAM_ID"
   python3 "$root/scripts/ios-privacy-scan.py" "$payload/Payload/Runner.app" >/dev/null
+fi
+if $upload && $manual; then
+  # altool with the same API key: it talks to App Store Connect itself,
+  # where Xcode's export would go through its own service.
+  mkdir -m 700 "$signing/keys"
+  cp "$key_path" "$signing/keys/AuthKey_$ASC_KEY_ID.p8"
+  API_PRIVATE_KEYS_DIR="$signing/keys" xcrun altool --upload-app -f "$(ls "$out"/*.ipa)" -t ios \
+    --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
 fi
 if $upload; then
   echo "Uploaded Claktory $version ($build) for $devices. It shows in TestFlight once App Store Connect has processed it, usually within half an hour."

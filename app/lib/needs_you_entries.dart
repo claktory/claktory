@@ -19,6 +19,7 @@ import 'inbox.dart'
         needsYouItems,
         pendingDeviceOf;
 import 'ask_card.dart' show waitingSince;
+import 'forms.dart' show archivedProjectOf;
 import 'protocol/factory/v1/factory.pb.dart';
 import 'state.dart' show TranscriptStore;
 
@@ -115,6 +116,10 @@ class NeedsYouEntries extends ChangeNotifier {
     final chats = {for (final chat in workspace.chats) chat.id: chat};
     for (final item in items) {
       if (!_has(item) || _changedSince(item, agents, chats)) fetch(item);
+    }
+    // Replied on: what it asked, for its row under Replied.
+    for (final item in repliedNeedsYouItems(workspace)) {
+      if (!_has(item)) fetch(item);
     }
     for (final (:item, count: _) in _held.values) {
       if (_waiting.contains(item.key) && !now.contains(item.key)) fetch(item);
@@ -324,6 +329,10 @@ class NeedsYouEntries extends ChangeNotifier {
     NeedsYouKind.entry || NeedsYouKind.chat => waitingSince(entryOf(item)),
     NeedsYouKind.pipeHeld ||
     NeedsYouKind.pipeUnanswered => messageOf(item)?.timestampMs.toInt() ?? 0,
+    NeedsYouKind.pipeApproval || NeedsYouKind.pipeLoop =>
+      _pipeOf(workspace, item)?.stateSinceMs.toInt() ?? 0,
+    NeedsYouKind.pipeIdentity =>
+      _pipeOf(workspace, item)?.peer.identityChangeMs.toInt() ?? 0,
     NeedsYouKind.browser =>
       browserSessionOf(workspace, item)?.createdMs.toInt() ?? 0,
     NeedsYouKind.dmSend =>
@@ -332,4 +341,35 @@ class NeedsYouEntries extends ChangeNotifier {
       pendingDeviceOf(workspace, item)?.requestedMs.toInt() ?? 0,
     _ => 0,
   };
+
+  Pipe? _pipeOf(Workspace workspace, NeedsYouItem item) =>
+      workspace.pipes.where((pipe) => pipe.id == item.pipeId).firstOrNull;
+}
+
+/// The heading over [repliedNeedsYouItems], under what waits.
+const repliedHeading = 'Replied';
+
+/// The requests the person replied on whose agents haven't answered yet,
+/// oldest reply first: no longer waiting on the person, so not in
+/// [needsYouItems], until the agent answers on the card (then it waits
+/// again), either side closes it, or the agent's run ends without either.
+/// Only an agent's questions are replied on; archived projects' stay out
+/// of sight, as in the sidebar.
+List<NeedsYouItem> repliedNeedsYouItems(Workspace workspace) => [
+  for (final agent in workspace.agents)
+    if (archivedProjectOf(workspace, agent) == null)
+      for (final seq in agent.repliedSeqs)
+        NeedsYouItem.entry(agent.id, seq.toInt()),
+];
+
+/// What a replied request's row says instead of what it asks: whether its
+/// agent is at work on the reply, by name.
+String repliedRowLine(Workspace workspace, NeedsYouItem item) {
+  final agent = workspace.agents
+      .where((agent) => agent.id == item.agentId)
+      .firstOrNull;
+  final name = agent?.name ?? 'the agent';
+  return agent?.status == AgentStatus.AGENT_STATUS_WORKING
+      ? '$name is answering…'
+      : "Waiting for $name's answer";
 }

@@ -35,9 +35,14 @@ impl Drop for Supervisor {
 }
 
 fn supervise(home: &Path, port: u16) -> Supervisor {
+    supervise_with(home, port, &[])
+}
+
+fn supervise_with(home: &Path, port: u16, env: &[(&str, &str)]) -> Supervisor {
     let log = std::fs::File::create(home.join("factoryd.log")).expect("log");
     let child = Command::new(factoryd("FACTORYD_UNDER_TEST"))
         .arg("supervise")
+        .envs(env.iter().copied())
         .env("FACTORY_HOME", home)
         .env("FACTORY_PORT", port.to_string())
         // The tests' person token for this home, as its backend's.
@@ -199,4 +204,114 @@ async fn a_backend_update_that_does_not_start_is_undone_and_a_good_one_sticks() 
     }
     let (_client, view) = reconnect(addr, |_| true).await;
     assert!(view.workspace.update_error.is_empty(), "{}", view.workspace.update_error);
+}
+
+/// A port something else holds isn't the backend failing: the supervisor
+/// waits for it and starts the backend again, however long it takes, never
+/// going back to the one before, and logs what holds it.
+#[tokio::test]
+async fn a_held_port_is_waited_for_never_taken_for_a_broken_backend() {
+    let home = temp_dir().join("home");
+    std::fs::create_dir_all(home.join("bin")).expect("mkdir");
+    let original = std::fs::read(factoryd("FACTORYD_UNDER_TEST")).expect("read factoryd");
+    let paths = factoryd::home::Home::new(home.clone());
+    let (installed, previous) = (paths.backend(), paths.previous_backend());
+    let broken: &[u8] = if cfg!(windows) { b"not a program" } else { b"#!/bin/sh\nexit 3\n" };
+    std::fs::write(&installed, &original).expect("install");
+    std::fs::write(&previous, broken).expect("the one before");
+    #[cfg(unix)]
+    for program in [&installed, &previous] {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let held = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = held.local_addr().expect("addr");
+    serves(addr, paths);
+    let _supervisor = supervise(&home, addr.port());
+    // Longer than five quick failures in a row take, after which a
+    // backend that keeps stopping is replaced by the one before.
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    drop(held);
+
+    let (_client, view) = reconnect(addr, |_| true).await;
+    assert_eq!(view.workspace.version, "dev");
+    assert!(view.workspace.update_error.is_empty(), "{}", view.workspace.update_error);
+    assert_eq!(std::fs::read(&installed).expect("read"), original, "still the backend installed");
+    assert_eq!(std::fs::read(&previous).expect("read"), broken);
+    let log = std::fs::read_to_string(home.join("factoryd.log")).expect("the log");
+    assert!(log.contains("the backend's port is held"), "{log}");
+    assert!(!log.contains("went back to the previous one"), "{log}");
+}
+
+/// A backend that says its port is held when it isn't is a failing one:
+/// the supervisor checks the port itself, and goes back to the backend
+/// before as for any backend that keeps stopping.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_backend_saying_its_port_is_held_when_it_is_free_is_gone_back_from() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = temp_dir().join("home");
+    std::fs::create_dir_all(home.join("bin")).expect("mkdir");
+    let good = std::fs::read(factoryd("FACTORYD_UNDER_TEST")).expect("read factoryd");
+    let paths = factoryd::home::Home::new(home.clone());
+    let (installed, previous) = (paths.backend(), paths.previous_backend());
+    std::fs::write(&installed, format!("#!/bin/sh\nexit {}\n", factoryd::update::PORT_IN_USE)).expect("install");
+    std::fs::write(&previous, &good).expect("the one before");
+    for program in [&installed, &previous] {
+        std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let port = std::net::TcpListener::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr").port();
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    serves(addr, paths);
+    let _supervisor = supervise(&home, port);
+
+    let (_client, view) = reconnect(addr, |workspace| !workspace.update_error.is_empty()).await;
+    assert_eq!(
+        view.workspace.update_error,
+        "Claktory's backend kept stopping, so it went back to the one before. It said its port was busy, but it wasn't."
+    );
+    assert_eq!(std::fs::read(&installed).expect("read"), good, "the backend before is back");
+}
+
+/// A backend that stops answering (stuck on its own locks, say) is stopped
+/// and started again by the supervisor, as it is: a restart, never a step
+/// back to the backend before.
+#[tokio::test]
+async fn a_backend_that_stops_answering_is_started_again_as_it_is() {
+    let home = temp_dir().join("home");
+    std::fs::create_dir_all(home.join("bin")).expect("mkdir");
+    let original = std::fs::read(factoryd("FACTORYD_UNDER_TEST")).expect("read factoryd");
+    let paths = factoryd::home::Home::new(home.clone());
+    let (installed, previous) = (paths.backend(), paths.previous_backend());
+    let broken: &[u8] = if cfg!(windows) { b"not a program" } else { b"#!/bin/sh\nexit 3\n" };
+    std::fs::write(&installed, &original).expect("install");
+    std::fs::write(&previous, broken).expect("the one before");
+    #[cfg(unix)]
+    for program in [&installed, &previous] {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    // The first backend holds the workspace for ever once it's up.
+    std::fs::write(home.join("stall-once"), "").expect("stall");
+    let port = std::net::TcpListener::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr").port();
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    serves(addr, paths);
+    // Checked every 0.3 s, each answer awaited 0.3 s.
+    let _supervisor = supervise_with(&home, port, &[("FACTORY_SUPERVISOR_CHECKS", "300,300")]);
+
+    let log = || std::fs::read_to_string(home.join("factoryd.log")).unwrap_or_default();
+    let deadline = tokio::time::Instant::now() + HANG;
+    while !log().contains("the backend stopped answering") {
+        assert!(tokio::time::Instant::now() < deadline, "the supervisor never saw it stuck: {}", log());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!home.join("stall-once").exists(), "the first backend stalled: {}", log());
+    let (_client, view) = reconnect(addr, |_| true).await;
+    assert_eq!(view.workspace.version, "dev");
+    assert!(view.workspace.update_error.is_empty(), "{}", view.workspace.update_error);
+    assert_eq!(std::fs::read(&installed).expect("read"), original, "still the backend installed");
+    let log = log();
+    assert!(log.contains("It stopped answering (no Workspace within"), "{log}");
+    assert!(!log.contains("went back to the previous one"), "{log}");
 }

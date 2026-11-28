@@ -143,6 +143,46 @@ fn locale(view: &View) -> (String, Vec<String>) {
     (browser.time_zone, browser.languages)
 }
 
+/// The person's device fills them as it connects, so a server's browser
+/// never starts in the server's own; an agent's command never does, an
+/// app that says nothing changes nothing, and a later device's never
+/// overwrite them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_browsers_time_zone_and_languages_come_from_the_persons_device_as_it_connects() {
+    factoryd::browser_host::enable_for_test();
+    let dir = temp_dir();
+    let (addr, _factory) = start(&dir).await;
+    let connect = async |token: String, zone: &str, languages: &[&str]| {
+        let hello = v1::Hello {
+            protocol_version: factory_protocol::PROTOCOL_VERSION,
+            client_version: "test".into(),
+            token,
+            device_time_zone: zone.to_owned(),
+            device_languages: languages.iter().map(|tag| (*tag).to_owned()).collect(),
+            ..Default::default()
+        };
+        let mut client = Client::open(addr).await;
+        client.send(v1::ClientMessage { id: 1, body: Some(Request::Hello(hello)) }).await;
+        let (workspace, _) = client.welcomed().await;
+        (client, View { workspace, ..View::default() })
+    };
+    let config = || std::fs::read_to_string(dir.join("home/config.json")).unwrap_or_default();
+
+    let (_command, _) = connect(common::tool_token(addr), "Asia/Tokyo", &["ja"]).await;
+    let (_older, view) = connect(common::local_token(addr), "", &[]).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(locale(&view), (String::new(), Vec::new()));
+    assert!(!config().contains("Asia/Tokyo"), "an agent's command set it: {}", config());
+
+    let (mut client, mut view) = connect(common::local_token(addr), "Europe/London", &["en-GB", "--lang=x", "en"]).await;
+    let london = ("Europe/London".to_owned(), vec!["en-GB".to_owned(), "en".to_owned()]);
+    tokio::time::timeout(Duration::from_secs(10), view.follow(&mut client, |view| locale(view) == london)).await.expect("filled from the device");
+
+    let (_other, _) = connect(common::local_token(addr), "Asia/Tokyo", &["ja"]).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(config().contains("Europe/London") && !config().contains("Asia/Tokyo"), "{}", config());
+}
+
 /// Its time zone and languages (change 3): the first device's fill them,
 /// a later device's never overwrite them, Settings changes them, and only
 /// a known zone and well-formed languages are taken.
@@ -223,16 +263,18 @@ async fn an_errands_download_lands_named_by_claktory_in_its_agents_folder() {
     let (addr, factory) = start(&dir).await;
     let (mut client, workspace, _) = Client::connect(addr).await;
     let mut view = View { workspace, ..View::default() };
-    assert!(factoryd::browser_host::land_for_test(&factory, "errand-1", "runner", "x.txt", b"x").await.is_err(), "no browser without it");
+    // A session's id as Claktory makes it, whatever its form.
+    let session = factoryd::errands::session_id_for_test();
+    assert!(factoryd::browser_host::land_for_test(&factory, &session, "runner", "x.txt", b"x").await.is_err(), "no browser without it");
     browser_on(&mut client, &mut view, "runner").await;
     let land = |suggested: &'static str, bytes: Vec<u8>| {
-        let factory = factory.clone();
-        async move { factoryd::browser_host::land_for_test(&factory, "errand-1", "runner", suggested, &bytes).await }
+        let (factory, session) = (factory.clone(), session.clone());
+        async move { factoryd::browser_host::land_for_test(&factory, &session, "runner", suggested, &bytes).await }
     };
 
     let (name, path, flag) = land("../../setup.sh", b"#!/bin/sh\necho hi\n".to_vec()).await.expect("landed");
     assert_eq!((name.as_str(), flag.as_str()), ("setup.sh", "a script"));
-    assert_eq!(path, dir.join("home/errands/runner/downloads/errand-1/setup.sh"));
+    assert_eq!(path, dir.join("home/agents/runner/downloads").join(&session).join("setup.sh"));
     assert_eq!(std::fs::read(&path).unwrap(), b"#!/bin/sh\necho hi\n");
     use std::os::unix::fs::PermissionsExt;
     assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o644, "never executable");
@@ -244,7 +286,7 @@ async fn an_errands_download_lands_named_by_claktory_in_its_agents_folder() {
     assert_eq!(std::fs::read(&path).unwrap(), big);
     let (plain, _, flag) = land("report.pdf", b"%PDF-1.7".to_vec()).await.expect("landed");
     assert_eq!((plain.as_str(), flag.as_str()), ("report.pdf", ""));
-    factoryd::browser_host::end_agent_for_test(&factory, "runner", "errand-1").expect("ended");
+    factoryd::browser_host::end_agent_for_test(&factory, "runner", &session).expect("ended");
 }
 
 /// Stopped while an errand's agent is connected to it (Ghiaccio 38462):

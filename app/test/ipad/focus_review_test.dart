@@ -147,7 +147,15 @@ void main() {
     expect(find.byType(InkTools), findsOneWidget);
     expect(find.byType(DocumentReviewBar), findsOneWidget);
     expect(find.byType(NeedsYouCard), findsNothing);
+    // Asked once, in the strip above the document, not again in the bar.
     expect(_onStage('Check the figures on page 3'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(DocumentReviewBar),
+        matching: find.text('Check the figures on page 3'),
+      ),
+      findsNothing,
+    );
     expect(_onStage('Approve'), findsOneWidget);
     expect(session.answer.value?.yes, 'Approve');
 
@@ -194,21 +202,15 @@ void main() {
     expect(_onStage('Ship it on Friday?'), findsOneWidget);
   });
 
-  testWidgets('⌘⌫ asks why first; a reason goes as the dismissal', (
-    tester,
-  ) async {
+  testWidgets('⌘⌫ dismisses at once, asking nothing', (tester) async {
     DocumentNative();
     final harness = await _show(tester);
     await _run(tester, 'focus.no');
-    expect(sentOf(harness, (m) => m.hasAnswerAsk()), isEmpty);
-    expect(_onStage(focusDismissReasons[1]), findsOneWidget);
-    expect(_onStage(focusDismissWithoutReason), findsOneWidget);
-    await tester.tap(_onStage(focusDismissReasons[1]));
     await settle(tester);
     final answer = sentOf(harness, (m) => m.hasAnswerAsk()).single.answerAsk;
     expect(answer.dismiss, isTrue);
     expect(answer.reply, isFalse);
-    expect(answer.text, focusDismissReasons[1]);
+    expect(answer.text, isEmpty);
   });
 
   testWidgets('a comment typed is a reply, sent with Return; the menu '

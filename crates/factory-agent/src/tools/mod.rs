@@ -7,6 +7,7 @@ pub mod diff;
 pub mod fs;
 pub mod images;
 pub mod protected;
+pub mod nested_sandbox;
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};

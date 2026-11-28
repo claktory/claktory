@@ -2,8 +2,9 @@
 // account key only after its owner authenticates (Fugo's server-authorize.md
 // item 5): Face ID, Touch ID or the passcode on iPhone and iPad
 // (LocalAuthentication's deviceOwnerAuthentication, in AppDelegate.swift's
-// OwnerAuth); the Mac's and Android's follow through their owners, and say
-// they can't approve yet until then. Never from a notification, a URL,
+// OwnerAuth); Touch ID or the login password on the Mac (OwnerAuth in
+// MainFlutterWindow.swift); a fingerprint, face or the screen lock on
+// Android (OwnerAuth.kt). Never from a notification, a URL,
 // launch arguments or the Claktory: only a person's deliberate act in the
 // app (Settings → Move's approval, move_approval.dart; a join's card in
 // account_join.dart).
@@ -15,6 +16,12 @@ import 'package:flutter/services.dart';
 import 'device_account.dart'
     show AccountKeys, DeviceAccount, RustAccountKeys, b64;
 import 'move_approval.dart' show endpointFingerprint;
+
+/// What a device without it sets up so its owner can be asked
+/// ([OwnerAuthFailure.unavailable]), for "set up … on this device first".
+String get ownerLockToSetUp => defaultTargetPlatform == TargetPlatform.android
+    ? 'a screen lock'
+    : 'a passcode, Touch ID or a login password';
 
 /// Why the owner wasn't authenticated, and so nothing was signed.
 enum OwnerAuthFailure {

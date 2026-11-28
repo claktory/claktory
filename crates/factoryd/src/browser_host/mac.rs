@@ -226,7 +226,7 @@ pub(crate) fn problem(home: &Path) -> Option<v1::AgentBrowserSetup> {
         return Some(unsupported(&why));
     }
     let Some(container) = container() else {
-        let brew = Path::new("/opt/homebrew/bin/brew").is_file();
+        let brew = Path::new(BREW).is_file();
         return Some(v1::AgentBrowserSetup {
             problem: if brew {
                 "Claktory's browser runs in Apple's container tool, which isn't on this Mac. Install it, then try again.".to_owned()
@@ -241,7 +241,7 @@ pub(crate) fn problem(home: &Path) -> Option<v1::AgentBrowserSetup> {
     let said = std::process::Command::new(&container).arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).output();
     let version = said.ok().and_then(|said| container_version(&String::from_utf8_lossy(&said.stdout)));
     if version.is_none_or(|version| version < CONTAINER_MIN) {
-        let brew = Path::new("/opt/homebrew/bin/brew").is_file();
+        let brew = Path::new(BREW).is_file();
         return Some(v1::AgentBrowserSetup {
             problem: "Claktory's browser needs Apple's container tool 1.7.1 or later. Update it, then try again.".to_owned(),
             command: if brew { "brew upgrade container".to_owned() } else { String::new() },
@@ -266,6 +266,23 @@ pub(crate) fn problem(home: &Path) -> Option<v1::AgentBrowserSetup> {
     // meanwhile.
     image(home, &Engine::Container(container)).err().map(|problem| v1::AgentBrowserSetup { problem, ..Default::default() })
 }
+
+/// The one command that sets this Mac up for the browser without a
+/// password, for a card's Execute (`crate::errands::turn_on`): `problem`'s
+/// own fix, and after installing the container tool, starting it. Only
+/// these fixed commands; None when none fixes `problem` (no Homebrew, the
+/// image still to come).
+pub(crate) fn setup_command(problem: &v1::AgentBrowserSetup) -> Option<String> {
+    let start = |container: &str| format!("{container} system start --enable-kernel-install");
+    match problem.command.as_str() {
+        "brew install container" => Some(format!("{BREW} install container && {}", start(CONTAINER[0]))),
+        "brew upgrade container" => Some(format!("{BREW} upgrade container")),
+        command => container().filter(|container| command == start(&container.display().to_string())).map(|_| command.to_owned()),
+    }
+}
+
+/// Homebrew, where Apple silicon has it.
+const BREW: &str = "/opt/homebrew/bin/brew";
 
 /// `container --version`'s version ("container CLI version 1.7.1 (build: …)").
 fn container_version(said: &str) -> Option<(u32, u32, u32)> {

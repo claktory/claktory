@@ -766,6 +766,24 @@ void main() {
       },
     );
 
+    test('a project with no agents shows its box while it exists, as the '
+        'Map does', () {
+      final scene = HistoryScene.build(HistoryTimeline.of(fixtureWithAlphas()));
+      expect(scene.projects.map((project) => project.id).toSet(), {
+        'app',
+        'alpha',
+        'alpha-2',
+      });
+      final alpha = scene.projectBox('alpha');
+      expect(scene.boxes[alpha].chips, isEmpty);
+      expect(scene.at((day1 + 11 * hour).toDouble()).boxes[alpha], hidden);
+      final t = (day1 + 42 * hour).toDouble();
+      expect(scene.at(t).boxes[alpha], shown);
+      final only = scene.at(t, project: 'alpha');
+      expect(only.boxes[alpha], shown);
+      expect(only.boxes[scene.projectBox('app')], hidden);
+    });
+
     test('counts its agents, and those working', () {
       final t = (day1 + 3 * hour + 5 * 60000).toDouble();
       expect(scene.agentsAt(log, t), (working: 1, total: 2));

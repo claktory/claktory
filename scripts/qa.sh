@@ -15,6 +15,9 @@
 #                                       built with the QA provider override, debug only);
 #                                       scripts/qa.sh limit qa1 --for 120 puts it at its
 #                                       usage limit
+#   scripts/qa.sh up --browser          Claktory's browser on for its agents (off in a
+#                                       debug factoryd unless asked; it runs where
+#                                       this computer's browser setup lets it)
 #   scripts/qa.sh up --version v0.1.17  a sandbox whose factoryd says it's v0.1.17,
 #                                       as a release's does (built once per commit
 #                                       and version), so apps of other versions
@@ -162,6 +165,10 @@ EOF
   for arg in "$@"; do
     if [[ "$arg" == "--speech" ]]; then
       echo '{"ok":false,"error":"usage","message":"--speech runs only outside the container: its claktory-speech and model are this Mac'\''s."}'
+      exit 2
+    fi
+    if [[ "$arg" == "--browser" ]]; then
+      echo '{"ok":false,"error":"usage","message":"--browser runs only outside the container, which has no network for a browser to reach."}'
       exit 2
     fi
   done

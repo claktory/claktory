@@ -184,7 +184,7 @@ void main() {
     expect(find.text('Failed'), findsOneWidget);
     expect(find.textContaining('passes'), findsOneWidget);
 
-    await tester.tap(find.text('src/lib.rs'));
+    await tester.tap(find.text('Edited'));
     await tester.tap(find.text('Earlier messages summarized'));
     await tester.pump();
     expect(find.text('Summarized at 412k tokens.'), findsOneWidget);
@@ -424,6 +424,32 @@ void main() {
     await tester.tap(find.text('Delete agent'));
     await settle(tester);
     expect(harness.last.deleteAgent.agentId, 'a1');
+  });
+
+  testWidgets("a model read while an agent's model list is open joins it", (
+    tester,
+  ) async {
+    final harness = await showApp(tester, workspace());
+    await openAgentSettings(tester);
+    await tester.ensureVisible(find.byType(ModelSelect).first);
+    await tester.tap(find.byType(ModelSelect).first);
+    await settle(tester);
+    expect(
+      harness.backend.sent.where((m) => m.hasProvidersShown()),
+      isNotEmpty,
+    );
+    expect(find.text('GPT-6 Astra'), findsNothing);
+
+    harness.backend.workspace.apply(
+      workspace()
+        ..models.add(Model(id: 'openai/gpt-6-astra', name: 'GPT-6 Astra')),
+    );
+    await settle(tester);
+    await tester.tap(find.text('GPT-6 Astra'));
+    await settle(tester);
+    await tester.tap(find.text('Save'));
+    await settle(tester);
+    expect(harness.last.updateAgent.model, 'openai/gpt-6-astra');
   });
 
   testWidgets('project settings rename and delete, keeping files', (

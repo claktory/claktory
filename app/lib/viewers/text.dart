@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
@@ -10,10 +11,12 @@ import '../backend.dart';
 import '../controls.dart';
 import '../find.dart';
 import '../identity.dart';
+import '../kept.dart';
 import '../markdown.dart';
 import '../pane_chrome.dart';
 import '../protocol/factory/v1/factory.pb.dart';
 import '../resources.dart' show formatBytes;
+import '../review_changes.dart';
 import '../selection.dart';
 import '../mobile/viewer_chrome.dart' show ChromeTap, ViewerScreen;
 import 'markdown_media.dart';
@@ -260,6 +263,40 @@ class _TextViewerState extends State<TextViewer> with FileLoading<TextViewer> {
   }
 }
 
+/// Where a wheel turned beside a text viewer scrolls it: a page that shows
+/// the text in a column narrower than itself (focus mode's review) hears
+/// the wheel in its margins and turns it into [scroll], which the viewer
+/// below sets to its own.
+class TextWheel extends InheritedWidget {
+  const TextWheel({super.key, required this.scroll, required super.child});
+
+  final ValueNotifier<ScrollController?> scroll;
+
+  /// Puts [controller] in the [TextWheel] above [context], if any, taking
+  /// it out of the one it was in ([before]); the one it's in now.
+  static ValueNotifier<ScrollController?>? attach(
+    BuildContext context,
+    ScrollController controller,
+    ValueNotifier<ScrollController?>? before,
+  ) {
+    final now = context.dependOnInheritedWidgetOfExactType<TextWheel>()?.scroll;
+    if (now != before) detach(before, controller);
+    now?.value = controller;
+    return now;
+  }
+
+  /// Takes [controller] out of [wheel], as its viewer goes.
+  static void detach(
+    ValueNotifier<ScrollController?>? wheel,
+    ScrollController controller,
+  ) {
+    if (wheel?.value == controller) wheel!.value = null;
+  }
+
+  @override
+  bool updateShouldNotify(TextWheel old) => old.scroll != scroll;
+}
+
 /// What a phone's whole-screen page leaves at its foot for the home
 /// indicator, for the text to scroll clear of; nothing elsewhere.
 double _footInset(BuildContext context) =>
@@ -426,6 +463,14 @@ class _Block {
   }
 
   void dispose() => selection.dispose();
+}
+
+/// Moves VoiceOver's (or TalkBack's) focus to the block under [key], once
+/// it has stopped moving: a change brought into view is where they land.
+void _focusOn(GlobalKey key) {
+  final object = key.currentContext?.findRenderObject();
+  if (object == null || !object.attached) return;
+  object.sendSemanticsEvent(const FocusSemanticEvent());
 }
 
 /// What the blocks of a viewer's text have in common: telling the
@@ -685,12 +730,119 @@ class _FormattedTextState extends State<_FormattedText>
   final _building = <String>[];
   var _offset = 0;
 
+  /// What changed since the person last answered on this file, where it's
+  /// under review: bars in the margin, and the way through them.
+  ReviewChanges? _changes;
+  List<ChangeBar> _bars = const [];
+  ReviewFileDiff? _barsFrom;
+
+  /// The content the bars are painted over.
+  final _content = GlobalKey();
+
+  /// Places the bars from what changed and where the blocks are, and tells
+  /// [_changes] how many there are.
+  void _placeBars() {
+    final changes = _changes;
+    if (!mounted || changes == null) return;
+    final diff = changes.diff;
+    _barsFrom = diff;
+    final count = inUse < blocks.length ? inUse : blocks.length;
+    final bars = diff == null || diff.sha256 != widget.version
+        ? const <ChangeBar>[]
+        : renderedBars(
+            diff.changes,
+            [for (var i = 0; i < count; i++) blocks[i].base],
+            [for (var i = 0; i < count; i++) blocks[i].length],
+          );
+    if (!listEquals(bars, _bars)) setState(() => _bars = bars);
+    changes.attach(this, bars.length, _revealBar);
+  }
+
+  /// Brings bar [index] a little below the view's top.
+  void _revealBar(int index) {
+    if (index >= _bars.length || inUse == 0) return;
+    final at = _bars[index].first.clamp(0, inUse - 1);
+    final key = blocks[at].key;
+    final context = key.currentContext;
+    if (context == null) return;
+    unawaited(
+      Scrollable.ensureVisible(
+        context,
+        alignment: 0.15,
+        duration: Motion.base,
+        curve: Curves.easeOut,
+      ).then((_) => _focusOn(key)),
+    );
+  }
+
+  /// The bars where the blocks are laid out now, in the content's box.
+  List<Rect> _barRects() {
+    final content = _content.currentContext?.findRenderObject();
+    if (content is! RenderBox || !content.attached) return const [];
+    Rect? boxOf(int index) {
+      if (index < 0 || index >= inUse || index >= blocks.length) return null;
+      final box = blocks[index].key.currentContext?.findRenderObject();
+      if (box is! RenderBox || !box.attached || !box.hasSize) return null;
+      return box.localToGlobal(Offset.zero, ancestor: content) & box.size;
+    }
+
+    const x = -Space.l / 2 - changeBarWidth / 2;
+    return [
+      for (final bar in _bars)
+        if (bar.gap)
+          if (boxOf(bar.first) case final below?)
+            Rect.fromLTWH(
+              x,
+              below.top - changeGapHeight - Space.xs / 2,
+              changeBarWidth,
+              changeGapHeight,
+            )
+          else if (boxOf(inUse - 1) case final above?)
+            Rect.fromLTWH(
+              x,
+              above.bottom + Space.xs / 2,
+              changeBarWidth,
+              changeGapHeight,
+            )
+          else
+            Rect.zero
+        else if ((boxOf(bar.first), boxOf(bar.last)) case (
+          final top?,
+          final bottom?,
+        ))
+          Rect.fromLTRB(x, top.top, x + changeBarWidth, bottom.bottom),
+    ];
+  }
+
   @override
   void initState() {
     super.initState();
     _scroll.addListener(_moved);
     _attach();
+    widget.comments?.addListener(_commentsChanged);
     widget.hook.attach(_findItems, _findGo);
+  }
+
+  /// Counts the comments' changes (their threads, where they are, which is
+  /// picked, the passage being commented on): each one highlights the text
+  /// anew.
+  var _commentsRevision = 0;
+
+  void _commentsChanged() => _commentsRevision++;
+
+  /// The color of each shown thread's agent, which its highlight takes.
+  List<String> _threadColors() {
+    final comments = widget.comments;
+    if (comments == null) return const [];
+    final agents = comments.backend.workspace.workspace.agents;
+    return [
+      for (final thread in comments.shown)
+        agents
+                .where((agent) => agent.id == thread.agentId)
+                .firstOrNull
+                ?.color ??
+            '',
+    ];
   }
 
   @override
@@ -700,7 +852,12 @@ class _FormattedTextState extends State<_FormattedText>
       _clearSelection(context);
       renewBlocks();
     }
-    if (old.comments != widget.comments) _attach();
+    if (old.comments != widget.comments) {
+      old.comments?.removeListener(_commentsChanged);
+      widget.comments?.addListener(_commentsChanged);
+      _commentsRevision++;
+      _attach();
+    }
     widget.hook.attach(_findItems, _findGo);
   }
 
@@ -769,10 +926,13 @@ class _FormattedTextState extends State<_FormattedText>
   @override
   void dispose() {
     final comments = widget.comments;
+    comments?.removeListener(_commentsChanged);
     if (comments?.yOf == yOf) comments?.yOf = null;
     if (comments?.rectOfRange == rectOf) comments?.rectOfRange = null;
     if (comments?.scrollBy == _scrollBy) comments?.scrollBy = null;
+    TextWheel.detach(_wheel, _scroll);
     _scroll.dispose();
+    _changes?.detach(this);
     super.dispose();
   }
 
@@ -781,9 +941,20 @@ class _FormattedTextState extends State<_FormattedText>
   /// The screen's width as last built: turned, the text flows anew.
   double? _width;
 
+  /// Where a wheel turned beside the text finds its scroll, if anywhere.
+  ValueNotifier<ScrollController?>? _wheel;
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _wheel = TextWheel.attach(context, _scroll, _wheel);
+    final changes = ReviewChangesScope.of(context);
+    if (changes != _changes) {
+      _changes?.detach(this);
+      _changes = changes;
+      _barsFrom = null;
+      unawaited(changes?.load());
+    }
     final width = MediaQuery.sizeOf(context).width;
     if (_width != null && width != _width) _keepPlace();
     _width = width;
@@ -900,6 +1071,7 @@ class _FormattedTextState extends State<_FormattedText>
     _shown = List.of(_building);
     widget.comments?.show(kind: kind, text: shownText, version: widget.version);
     widget.comments?.relayout();
+    _placeBars();
   }
 
   /// The highlight of the passage a comment is being written on.
@@ -912,6 +1084,11 @@ class _FormattedTextState extends State<_FormattedText>
     _writing = Palette.of(context).signal.withValues(alpha: 0.28);
     // Room at the right for the comments' cards, inside what scrolls.
     final inset = CommentsInset.of(context);
+    final changes = _changes;
+    if (changes != null && changes.diff != _barsFrom) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _placeBars());
+    }
+    final leading = ViewerLeading.of(context);
     Widget content() => SingleChildScrollView(
       controller: _scroll,
       // Its end clear of the home indicator on a phone's whole screen.
@@ -926,16 +1103,42 @@ class _FormattedTextState extends State<_FormattedText>
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // Its blocks are found in and marked, commented on or not.
-            ValueListenableBuilder(
-              valueListenable: widget.find.marks,
-              builder: (context, _, _) => Markdown(
-                widget.text,
-                textBlock: _block,
-                files: FileMarkdownMedia(
-                  widget.path,
-                  reloads: widget.mediaReloads,
-                ),
+            ?leading,
+            CustomPaint(
+              key: _content,
+              foregroundPainter: changes == null || _bars.isEmpty
+                  ? null
+                  : ChangeBarsPainter(color: changes.color, rects: _barRects),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  // Its blocks are found in and marked, commented on or not.
+                  // Built again only when something its blocks show changes, not
+                  // for every change elsewhere in the Workspace: a long file
+                  // takes a while to lay out.
+                  ValueListenableBuilder(
+                    valueListenable: widget.find.marks,
+                    builder: (context, found, _) => Kept(
+                      inputs: [
+                        widget.text,
+                        widget.version,
+                        widget.path,
+                        found,
+                        _commentsRevision,
+                        _threadColors(),
+                        _writing,
+                      ],
+                      builder: (context) => Markdown(
+                        widget.text,
+                        textBlock: _block,
+                        files: FileMarkdownMedia(
+                          widget.path,
+                          reloads: widget.mediaReloads,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ),
             if (note != null) _CutNote(note),
@@ -1021,6 +1224,95 @@ class _NumberedTextState extends State<_NumberedText>
       at += line.length + 1;
     }
     return starts;
+  }
+
+  /// What changed since the person last answered on this file, where it's
+  /// under review: bars beside its lines, and the way through them.
+  ReviewChanges? _changes;
+  List<ChangeBar> _bars = const [];
+
+  /// Lines brought into view as a change, when the lines have no blocks of
+  /// their own (not commentable): where VoiceOver's focus goes.
+  final _lineKeys = <int, GlobalKey>{};
+
+  /// Where a wheel turned beside the text finds its scroll, if anywhere.
+  ValueNotifier<ScrollController?>? _wheel;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _wheel = TextWheel.attach(context, _down, _wheel);
+    final changes = ReviewChangesScope.of(context);
+    if (changes != _changes) {
+      _changes?.detach(this);
+      _changes = changes;
+      unawaited(changes?.load());
+    }
+    final diff = changes?.diff;
+    final bars = diff == null || diff.sha256 != widget.version
+        ? const <ChangeBar>[]
+        : lineBars(diff.changes);
+    if (!listEquals(bars, _bars)) _bars = bars;
+    if (changes != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _changes == changes) {
+          changes.attach(this, _bars.length, _revealBar);
+        }
+      });
+    }
+  }
+
+  /// Brings bar [index]'s first line a little below the view's top.
+  void _revealBar(int index) {
+    if (index >= _bars.length || !_down.hasClients) return;
+    final position = _down.position;
+    final line = _bars[index].first;
+    // Its block's key where the lines are commentable; otherwise one of its
+    // own, put on the line as it's built.
+    final GlobalKey key;
+    if (widget.comments != null) {
+      key = blockAt(line).key;
+    } else {
+      key = _lineKeys.putIfAbsent(line, () {
+        final made = GlobalKey();
+        setState(() {});
+        return made;
+      });
+    }
+    final target =
+        _padding + line * _lineHeight - position.viewportDimension * 0.15;
+    unawaited(
+      _down
+          .animateTo(
+            target.clamp(position.minScrollExtent, position.maxScrollExtent),
+            duration: Motion.base,
+            curve: Curves.easeOut,
+          )
+          .then((_) => _focusOn(key)),
+    );
+  }
+
+  /// The bars beside the lines as scrolled now.
+  List<Rect> _lineRects() {
+    final scrolled = _down.hasClients ? _down.offset : 0.0;
+    double top(int line) => _padding + line * _lineHeight - scrolled;
+    const x = Space.xs / 2;
+    return [
+      for (final bar in _bars)
+        bar.gap
+            ? Rect.fromLTWH(
+                x,
+                top(bar.first) - changeGapHeight / 2,
+                changeBarWidth,
+                changeGapHeight,
+              )
+            : Rect.fromLTWH(
+                x,
+                top(bar.first),
+                changeBarWidth,
+                (bar.last - bar.first + 1) * _lineHeight,
+              ),
+    ];
   }
 
   @override
@@ -1140,6 +1432,8 @@ class _NumberedTextState extends State<_NumberedText>
     if (comments?.rectOfRange == _rectOf) comments?.rectOfRange = null;
     if (comments?.scrollBy == _scrollBy) comments?.scrollBy = null;
     widget.find.marks.removeListener(_marked);
+    _changes?.detach(this);
+    TextWheel.detach(_wheel, _down);
     _across.dispose();
     _down.dispose();
     super.dispose();
@@ -1224,7 +1518,10 @@ class _NumberedTextState extends State<_NumberedText>
         softWrap: false,
         overflow: TextOverflow.clip,
       );
-      if (comments == null) return text;
+      if (comments == null) {
+        final key = _lineKeys[index];
+        return key == null ? text : KeyedSubtree(key: key, child: text);
+      }
       final block = blockAt(index)
         ..base = _starts[index]
         ..length = _lines[index].length;
@@ -1259,11 +1556,12 @@ class _NumberedTextState extends State<_NumberedText>
       );
     }
 
+    final changes = _changes;
     Widget view() => LayoutBuilder(
       builder: (context, constraints) {
         final room = constraints.maxWidth - gutter - Space.m - inset;
         final textWidth = (width > room ? width : room) + inset;
-        return RawScrollbar(
+        final lines = RawScrollbar(
           controller: _across,
           child: SingleChildScrollView(
             controller: _across,
@@ -1327,21 +1625,44 @@ class _NumberedTextState extends State<_NumberedText>
             ),
           ),
         );
+        // Always there, bars or not: the lines keep their place in the tree.
+        return CustomPaint(
+          foregroundPainter: changes == null || _bars.isEmpty
+              ? null
+              : ChangeBarsPainter(
+                  color: changes.color,
+                  rects: _lineRects,
+                  repaint: _down,
+                ),
+          child: lines,
+        );
       },
     );
-    if (comments == null) return view();
-    return ListenableBuilder(
-      listenable: comments,
-      builder: (context, _) => Listener(
-        key: viewer,
-        onPointerDown: (event) => _pressed = event.position,
-        onPointerUp: (event) {
-          final down = _pressed;
-          if (down != null && (event.position - down).distance < 4) {
-            tapped(event.position);
-          }
-        },
-        child: view(),
+    final leading = ViewerLeading.of(context);
+    Widget withLeading(Widget viewer) => leading == null
+        ? viewer
+        : Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              leading,
+              Expanded(child: viewer),
+            ],
+          );
+    if (comments == null) return withLeading(view());
+    return withLeading(
+      ListenableBuilder(
+        listenable: comments,
+        builder: (context, _) => Listener(
+          key: viewer,
+          onPointerDown: (event) => _pressed = event.position,
+          onPointerUp: (event) {
+            final down = _pressed;
+            if (down != null && (event.position - down).distance < 4) {
+              tapped(event.position);
+            }
+          },
+          child: view(),
+        ),
       ),
     );
   }

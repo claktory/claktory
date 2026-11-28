@@ -442,7 +442,7 @@ void main() {
       find.textContaining('Kai · Acme launch', findRichText: true),
     );
     await pumpFrames(tester);
-    await tester.tap(find.text('Open pipe'));
+    await tester.tap(find.text('Go to pipe'));
     await settle(tester);
     expect(harness.last.selectPipe.pipeId, 'pipe1');
     expect(harness.backend.reveal.value?.seq, 7);
@@ -454,7 +454,7 @@ void main() {
       find.text("Let in a message from Ana's Claktory?\nPlease send the deck"),
     );
     await pumpFrames(tester);
-    await tester.tap(find.text('Open pipe'));
+    await tester.tap(find.text('Go to pipe'));
     await settle(tester);
     expect(harness.last.selectPipe.pipeId, 'pipe1');
     expect(harness.backend.reveal.extra?.key, 'pipe:3');

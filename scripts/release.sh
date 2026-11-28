@@ -180,6 +180,8 @@ elif [[ "$APP_NAME" == "Factory.app" ]]; then
   # left is used (release_inputs).
   SRC_ROOT="$(release_tree "$ROOT" "$SOURCE")"
   trap release_unlock EXIT
+  # Nothing it ships may depend on a crate with a known advisory.
+  "$ROOT/scripts/check-deps.sh" "$SRC_ROOT"
   export SRC_ROOT
   release_rustflags
   release_inputs
@@ -277,7 +279,7 @@ else
     set +a
   fi
   # In the source folder: cargo reads the configuration of the folder it runs in.
-  (cd "$SRC_ROOT" && cargo build --manifest-path "$SRC_ROOT/Cargo.toml" --release -p factoryd -p claktory-apps -p claktory-speech)
+  (cd "$SRC_ROOT" && cargo build --manifest-path "$SRC_ROOT/Cargo.toml" --release --locked -p factoryd -p claktory-apps -p claktory-speech)
   BACKEND="$SRC_ROOT/target/release"
   rm -f "$BACKEND/claktory-video-preview"
   if $VIDEO_PREVIEW; then build_video_preview "$BACKEND/claktory-video-preview"; fi

@@ -289,6 +289,9 @@ pub struct Transcript {
     /// The entries waiting for the person's answer (see `waits`), each with
     /// its fingerprint as held now (`fingerprint`).
     waiting: BTreeMap<u64, u64>,
+    /// The questions the person replied to that the agent hasn't answered
+    /// on yet (AskPerson.awaits_agent), each with when they replied.
+    replied: BTreeMap<u64, i64>,
     /// The person's message the next assistant text answers (its entry seq):
     /// set by their message, cleared by an event (the text then answers the
     /// event, which quotes nothing) and taken by the first assistant text.
@@ -409,6 +412,7 @@ impl Transcript {
             old_form: Arc::new(AtomicBool::new(false)),
             context_tokens: 0,
             waiting: BTreeMap::new(),
+            replied: BTreeMap::new(),
             awaiting_reply: None,
             live: Live::default(),
             models: Vec::new(),
@@ -798,13 +802,26 @@ impl Transcript {
         self.waiting.iter().filter(|&(&seq, &version)| seq != 0 && version != 0).map(|(&seq, &version)| (seq, version)).collect()
     }
 
-    /// Notes whether `entry` waits for the person now, and as what.
+    /// The seqs of the questions the person replied to that the agent
+    /// hasn't answered on yet, oldest reply first (Agent.replied_seqs).
+    pub fn replied_seqs(&self) -> Vec<u64> {
+        let mut replied: Vec<(i64, u64)> = self.replied.iter().map(|(&seq, &at)| (at, seq)).collect();
+        replied.sort_unstable();
+        replied.into_iter().map(|(_, seq)| seq).collect()
+    }
+
+    /// Notes whether `entry` waits for the person now, and as what, or
+    /// for its agent's answer to their reply.
     fn track(&mut self, entry: &Entry) {
         if waits(entry.kind.as_ref(), &self.owner) {
             self.waiting.insert(entry.seq, fingerprint(entry));
         } else {
             self.waiting.remove(&entry.seq);
         }
+        match &entry.kind {
+            Some(Kind::AskPerson(ask)) if ask.awaits_agent => self.replied.insert(entry.seq, ask.decided_ms),
+            _ => self.replied.remove(&entry.seq),
+        };
     }
 
     /// Replaces the latest shown item of the same kind and id, keeping its entry metadata.

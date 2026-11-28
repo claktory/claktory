@@ -65,6 +65,31 @@ void main() {
     }
   });
 
+  testWidgets(
+    "a Markdown file's HTML shows nothing; an agent's words show it",
+    (tester) async {
+      const text = '''<!-- reviewed -->
+Some <kbd>Esc</kbd> words<!-- note -->.
+
+<div align="center">
+  <img src="a.png">
+</div>
+
+<!-- heading -->
+Heading
+-------
+''';
+      List<String> shown() => [
+        for (final t in tester.widgetList<Text>(find.byType(Text)))
+          t.data ?? t.textSpan!.toPlainText(),
+      ];
+      await _show(tester, const Markdown(text, files: _NoFiles()));
+      expect(shown(), ['Some Esc words.', 'Heading']);
+      await _show(tester, const Markdown(text));
+      expect(shown().first, '<!-- reviewed -->');
+    },
+  );
+
   testWidgets('a text block builder gets every block in reading order', (
     tester,
   ) async {
@@ -342,4 +367,14 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   });
+}
+
+class _NoFiles implements MarkdownFiles {
+  const _NoFiles();
+
+  @override
+  Widget? embed(String src, String alt) => null;
+
+  @override
+  VoidCallback? opener(BuildContext context, String src) => null;
 }

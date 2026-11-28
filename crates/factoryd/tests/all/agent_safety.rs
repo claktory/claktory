@@ -598,6 +598,7 @@ async fn a_tool_connection_is_never_sent_a_pipes_digits() {
 /// tool connection's Workspaces carry none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tool_connection_is_never_sent_a_moves_digits() {
+    factoryd::move_run::hold_at_freeze();
     let source = temp_dir();
     let (addr, _factory) = start(&source).await;
     let mut agents = Vec::new();
@@ -1310,8 +1311,10 @@ const SHAPED: &[(&str, How)] = &[
     ("SecretUse.secret_id", How::Not("a secret's id")),
     ("SecretUse.secret_name", How::Not("a secret's name")),
     ("NeedsYouRecord.secret_given_name", How::Not("a secret's name")),
+    ("NeedsYouRecord.secret_given_why", How::Not("the admin agent's words on why the secret it gave fits, never a value")),
     ("VaultState.recovery_key_made_on", How::Not("the name of the Claktory that made the account's recovery key")),
     ("VaultState.recovery_key_change_made_on", How::Not("the name of the Claktory that made a new account recovery key")),
+    ("ShortcutBinding.keys", How::Not("the keys that go Back or Forward in the app, such as Primary+[")),
 ];
 
 /// Whether a field's name is shaped like a code, a key, digits, a token or
@@ -2550,4 +2553,185 @@ async fn a_hard_link_made_before_containment_writes_nothing_to_config_json() {
     contained(&mut client, &mut view, &dir).await;
     let before = std::fs::read(&config).expect("config.json");
     through_link(&mut client, &mut view, &config, &late, &before, "while Claktory was stopped").await;
+}
+
+// The dev Claktory's test person (an agent's command acting as the person,
+// in QA builds): an ordinary session, never what's the person's alone, never
+// a vault value, a login, a command run as the person, their model
+// sign-ins, their plans, or anything sent off this computer.
+
+/// What the test person may send, of NEVER_FOR_TOOLS: what an ordinary
+/// session needs. Each of these still goes by what it does (a card's
+/// action, a proposal's grants, approving a secret's request).
+const TEST_PERSON_MAY: &[&str] = &["AnswerAsk", "DecideProposal", "DecideSecretRequest", "InstallUpdate", "SkipAccountSignIn"];
+
+/// Never for the test person, beyond NEVER_FOR_TOOLS: the vault, browser
+/// hand-offs and control, plans, model sign-ins, and what leaves this
+/// computer.
+const NEVER_FOR_THE_TEST_PERSON: &[&str] = &[
+    "GrantSecret",
+    "SetAppSecret",
+    "CreateSecret",
+    "ImportEnv",
+    "DeriveSecret",
+    "StartConnect",
+    "FinishConnect",
+    "SignOutAgentBrowserAccount",
+    "PaymentOpened",
+    "UseUsageReset",
+    "SetUsageAutoContinue",
+    "SignOut",
+    "MoveAccount",
+    "ReportReply",
+    "SendDiagnostics",
+    "SetKeepAwake",
+];
+
+/// The test person is refused, before anything is handled, everything
+/// that's the person's alone and everything that releases what's theirs,
+/// and may send what an ordinary session needs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_test_person_is_refused_whats_the_persons_alone() {
+    let dir = temp_dir();
+    let (_addr, factory) = start(&dir).await;
+    // Its own browser's data deleted, so the person's browser holds nothing real.
+    factoryd::browser_host::persons_data_deleted_for_test(factory.home().root());
+    let requests = every_request();
+    let names: Vec<String> = requests.iter().map(|(_, body)| name(body)).collect();
+    let mut wrongly_allowed = Vec::new();
+    for (_, body) in &requests {
+        let request = name(body);
+        let never = NEVER_FOR_THE_TEST_PERSON.contains(&request.as_str())
+            || (NEVER_FOR_TOOLS.contains(&request.as_str()) && !TEST_PERSON_MAY.contains(&request.as_str()));
+        if never && factoryd::authority::test_person_may_for_tests(&factory, body).await.is_ok() {
+            wrongly_allowed.push(request);
+        }
+    }
+    assert!(wrongly_allowed.is_empty(), "the test person may send: {wrongly_allowed:?}");
+    let missing: Vec<&&str> = NEVER_FOR_THE_TEST_PERSON.iter().filter(|listed| !names.iter().any(|name| name == *listed)).collect();
+    assert!(missing.is_empty(), "not in the protocol any more: {missing:?}");
+
+    let ordinary = [
+        client_message::Body::SendMessage(v1::SendMessage { agent_id: "lea".into(), text: "Carry on.".into(), ..Default::default() }),
+        client_message::Body::SelectAgent(v1::SelectAgent { agent_id: "lea".into() }),
+        client_message::Body::AnswerAsk(v1::AnswerAsk { agent_id: "lea".into(), seq: 1, dismiss: true, ..Default::default() }),
+    ];
+    for body in &ordinary {
+        assert_eq!(factoryd::authority::test_person_may_for_tests(&factory, body).await, Ok(()), "{}", name(body));
+    }
+    let approve = client_message::Body::DecideSecretRequest(v1::DecideSecretRequest { approve: true, ..Default::default() });
+    assert!(
+        factoryd::authority::test_person_may_for_tests(&factory, &approve).await.is_err(),
+        "the test person approved a secret's request"
+    );
+}
+/// What reaches an agent's context goes through `delivery`'s gate, which
+/// types where each word came from. Until every producer is moved there,
+/// the calls that queue for an agent without it are counted per file: one
+/// more anywhere fails here, so new code goes through the gate; one fewer
+/// fails too, so the count is lowered and can't grow back unnoticed.
+const UNGATED_PRODUCERS: &[(&str, usize)] = &[
+    ("annotations/mod.rs", 2),
+    ("apps/access.rs", 2),
+    ("apps/events.rs", 1),
+    ("apps/mod.rs", 1),
+    ("chats.rs", 1),
+    ("command_cards.rs", 1),
+    ("connection.rs", 1),
+    ("connectors/proposals.rs", 3),
+    ("errands/code.rs", 4),
+    ("errands/handoff.rs", 2),
+    ("errands/mod.rs", 4),
+    ("errands/turn_on.rs", 2),
+    ("extensions/agents.rs", 1),
+    ("extensions/ask.rs", 9),
+    ("extensions/checklist.rs", 9),
+    ("extensions/devices.rs", 1),
+    ("extensions/monitors/run.rs", 2),
+    ("extensions/nudge.rs", 5),
+    ("extensions/resources.rs", 1),
+    ("extensions/tasks.rs", 1),
+    ("extensions/tree/caches.rs", 2),
+    ("factory.rs", 8),
+    ("fork/mod.rs", 1),
+    ("onboarding.rs", 1),
+    ("pipes/agents.rs", 6),
+    ("pipes/bound.rs", 2),
+    ("pipes/curator.rs", 2),
+    ("pipes/handoff/mod.rs", 2),
+    ("pipes/handoff/wake.rs", 1),
+    ("pipes/mod.rs", 3),
+    ("pipes/quarantine.rs", 1),
+    ("pipes/shares.rs", 1),
+    ("pipes/start.rs", 2),
+    ("pipes/trust_card.rs", 1),
+    ("proposals.rs", 2),
+    ("runner.rs", 1),
+    ("runs.rs", 3),
+    ("speech/voice.rs", 1),
+    ("upgrades.rs", 2),
+    ("user_apps/dms/sends.rs", 2),
+    ("user_apps/dms/watch.rs", 1),
+    ("user_apps/mod.rs", 2),
+    ("vault/requests.rs", 9),
+];
+
+/// The calls that put words in an agent's queue without the gate.
+const PRODUCERS: [&str; 9] = [
+    "deliver_event_from",
+    "deliver_event",
+    "deliver_sent",
+    "deliver_queued",
+    "send_message_about",
+    "send_message_once",
+    "send_message",
+    "enqueue",
+    "add_message",
+];
+
+#[test]
+fn nothing_new_reaches_an_agent_without_the_delivery_gate() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut found = std::collections::BTreeMap::new();
+    let mut folders = vec![src.clone()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).expect("a source folder") {
+            let path = entry.expect("an entry").path();
+            let relative = path.strip_prefix(&src).expect("under src").to_string_lossy().replace('\\', "/");
+            if path.is_dir() {
+                if relative != "delivery" {
+                    folders.push(path);
+                }
+                continue;
+            }
+            if path.extension().is_none_or(|extension| extension != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("a source file");
+            let code = text.split("\n#[cfg(test)]\nmod ").next().unwrap_or_default();
+            let calls: usize =
+                PRODUCERS.iter().map(|name| code.matches(&format!(".{name}(")).count() + code.matches(&format!("::{name}(")).count()).sum();
+            if calls > 0 {
+                found.insert(relative, calls);
+            }
+        }
+    }
+    let allowed: std::collections::BTreeMap<String, usize> =
+        UNGATED_PRODUCERS.iter().map(|(file, calls)| ((*file).to_owned(), *calls)).collect();
+    let more: Vec<String> = found
+        .iter()
+        .filter(|(file, calls)| allowed.get(*file).is_none_or(|allowed| *calls > allowed))
+        .map(|(file, calls)| format!("{file}: {calls}, allowed {}", allowed.get(file).copied().unwrap_or(0)))
+        .collect();
+    assert!(
+        more.is_empty(),
+        "new calls queue words for an agent without the delivery gate; send them through delivery:: instead:\n{}",
+        more.join("\n")
+    );
+    let fewer: Vec<String> = allowed
+        .iter()
+        .filter(|(file, calls)| found.get(*file).copied().unwrap_or(0) < **calls)
+        .map(|(file, calls)| format!("{file}: {}, listed {calls}", found.get(file).copied().unwrap_or(0)))
+        .collect();
+    assert!(fewer.is_empty(), "fewer calls bypass the gate now; lower UNGATED_PRODUCERS to match:\n{}", fewer.join("\n"));
 }

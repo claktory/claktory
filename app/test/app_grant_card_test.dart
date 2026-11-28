@@ -222,18 +222,20 @@ void main() {
     expect(decide.reply, isFalse);
   });
 
-  testWidgets('a typed comment: one Submit, a reply that gives nothing '
-      '(#370)', (tester) async {
+  testWidgets('a typed comment: Approve is off, since it gives exactly what '
+      'it shows; Reply sends the words, giving nothing', (tester) async {
     final harness = await _card(tester, _grant());
+    Button approve() =>
+        tester.widget<Button>(find.widgetWithText(Button, 'Approve'));
     await tester.enterText(_comment, ' Only Ana, and only reading. ');
     await settle(tester);
-    expect(find.text('Approve'), findsNothing);
-    expect(find.text('Decline'), findsNothing);
+    expect(approve().onPressed, isNull);
+    expect(find.text('Decline'), findsOneWidget);
     expect(
-      find.text('Submit sends your words instead of approving.'),
+      find.text("Approve can't take words here. Reply sends them."),
       findsOneWidget,
     );
-    await tester.tap(find.text('Submit'));
+    await tester.tap(find.text('Reply'));
     await settle(tester);
     final decide = harness.last.decideAppGrant;
     expect(decide.reply, isTrue);
@@ -241,14 +243,13 @@ void main() {
     expect(decide.approve, isFalse);
     expect(decide.comment, 'Only Ana, and only reading.');
 
-    // Cleared, the buttons are back.
+    // Cleared, Approve is back.
     await tester.enterText(_comment, '  ');
     await settle(tester);
-    expect(find.text('Approve'), findsOneWidget);
-    expect(find.text('Submit'), findsNothing);
+    expect(approve().onPressed, isNotNull);
   });
 
-  testWidgets('Return in the comment is Submit, never Approve', (tester) async {
+  testWidgets('Return in the comment is Reply, never Approve', (tester) async {
     final harness = await _card(tester, _grant());
     await tester.enterText(_comment, 'Read only, please.');
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);

@@ -261,3 +261,177 @@ List<HistoryCursor> fixtureCursors() => [
   HistoryCursor(atMs: Int64(day1 + 6 * hour), cursor: [1]),
   HistoryCursor(atMs: Int64(day1 + 41 * hour), cursor: [2]),
 ];
+
+/// [fixtureOverview] with two more projects, both named "Alpha" and with no
+/// agents, there from hour 12.
+HistoryOverview fixtureWithAlphas() => fixtureOverview()
+  ..nodes.addAll([
+    for (final id in ['alpha', 'alpha-2'])
+      node(
+        'project:$id',
+        MapNodeKind.MAP_NODE_KIND_PROJECT,
+        'Alpha',
+        present: [span(day1 + 12 * hour)],
+      ),
+  ]);
+
+/// A team of four days, for a video's moments: Rivet and four agents
+/// (A0–A3) in Core from the start, chatting every 20 minutes and every 30
+/// seconds from hour 28 to 32, where Rivet and all four work at once from
+/// 30:00 to 30:20; a new project, Shop, at hour 38, its first three agents
+/// (B0–B2) joining an hour apart from hour 40 and five more (B3–B7) eight
+/// minutes apart from hour 66, chatting every 2 minutes until hour 76; and
+/// another Claktory connected to A0 at hour 80, with two messages from it
+/// at 80:30 and 81:00. Each agent ticks once an hour on the hour.
+({HistoryOverview overview, HistoryEvents events}) momentsHistory() {
+  const agent = MapNodeKind.MAP_NODE_KIND_AGENT;
+  const messages = MapEdgeKind.MAP_EDGE_KIND_MESSAGES;
+  const writes = MapEdgeKind.MAP_EDGE_KIND_WRITES;
+  const minute = 60000;
+  final core = [for (var k = 0; k < 4; k++) 'agent:a$k'];
+  final shop = [for (var k = 0; k < 8; k++) 'agent:b$k'];
+  int joins(int k) =>
+      k < 3 ? day1 + (40 + k) * hour : day1 + 66 * hour + k * 8 * minute;
+  final nodes = [
+    node(
+      'workspace',
+      MapNodeKind.MAP_NODE_KIND_WORKSPACE,
+      'Workspace',
+      present: [span(day1)],
+    ),
+    node(
+      'agent:rivet',
+      agent,
+      'Rivet',
+      admin: true,
+      color: 'blue',
+      detail: 'Admin',
+      present: [span(day1)],
+    ),
+    node(
+      'project:core',
+      MapNodeKind.MAP_NODE_KIND_PROJECT,
+      'Core',
+      present: [span(day1)],
+    ),
+    for (var k = 0; k < 4; k++)
+      node(
+        core[k],
+        agent,
+        'A$k',
+        color: 'green',
+        parent: 'project:core',
+        project: 'core',
+        present: [span(day1)],
+      ),
+    node(
+      'project:shop',
+      MapNodeKind.MAP_NODE_KIND_PROJECT,
+      'Shop',
+      present: [span(day1 + 38 * hour)],
+    ),
+    for (var k = 0; k < 8; k++)
+      node(
+        shop[k],
+        agent,
+        'B$k',
+        color: 'pink',
+        parent: 'project:shop',
+        project: 'shop',
+        present: [span(joins(k))],
+      ),
+    node(
+      'pipe:x',
+      MapNodeKind.MAP_NODE_KIND_PIPE,
+      'Pipe',
+      parent: 'project:core',
+      project: 'core',
+      detail: 'Another Claktory',
+      present: [span(day1 + 80 * hour)],
+    ),
+  ];
+  final edges = [
+    edge('agent:rivet', 'workspace', writes, [span(day1)]),
+    for (final id in core) ...[
+      edge(id, 'project:core', writes, [span(day1)]),
+      edge('agent:rivet', id, messages, [span(day1)]),
+    ],
+    for (var k = 0; k < 4; k++)
+      edge(core[k], core[(k + 1) % 4], messages, [span(day1)], both: true),
+    for (var k = 0; k < 8; k++) ...[
+      edge(shop[k], 'project:shop', writes, [span(joins(k))]),
+      if (k > 0)
+        edge(shop[k], shop[k - 1], messages, [span(joins(k))], both: true),
+    ],
+    edge('agent:a0', 'pipe:x', MapEdgeKind.MAP_EDGE_KIND_PIPE, [
+      span(day1 + 80 * hour),
+    ]),
+  ];
+  final overview = HistoryOverview(
+    startMs: Int64(day1),
+    endMs: Int64(day1 + 96 * hour),
+    recordingSinceMs: Int64(day1),
+    nodes: nodes,
+    edges: edges,
+    messageCount: Int64(0),
+    historyVersion: Int64(1),
+  );
+  int index(String id) => nodes.indexWhere((n) => n.node.id == id) + 1;
+  final rivetAt = index('agent:rivet');
+  final coreAt = [for (final id in core) index(id)];
+  final shopAt = [for (final id in shop) index(id)];
+  final pipeAt = index('pipe:x');
+  final events = <(int, int, List<int>, HistoryEventKind)>[];
+  const message = HistoryEventKind.HISTORY_EVENT_KIND_AGENT;
+  var n = 0;
+  for (var t = day1 + 10 * minute; t < day1 + 96 * hour; t += 20 * minute) {
+    events.add((t, coreAt[n % 4], [coreAt[(n + 1) % 4]], message));
+    n++;
+  }
+  for (var t = day1 + 28 * hour; t < day1 + 32 * hour; t += 30000) {
+    events.add((t + 1, coreAt[n % 4], [coreAt[(n + 2) % 4]], message));
+    n++;
+  }
+  for (var t = joins(7) + minute; t < day1 + 76 * hour; t += 2 * minute) {
+    events.add((t, shopAt[n % 8], [shopAt[(n + 3) % 8]], message));
+    n++;
+  }
+  for (final t in [80 * hour + 30 * minute, 81 * hour]) {
+    events.add((
+      day1 + t,
+      pipeAt,
+      [coreAt[0]],
+      HistoryEventKind.HISTORY_EVENT_KIND_PIPE_IN,
+    ));
+  }
+  for (var h = 1; h < 96; h++) {
+    events.add((
+      day1 + h * hour,
+      0,
+      [coreAt[h % 4]],
+      HistoryEventKind.HISTORY_EVENT_KIND_TASK,
+    ));
+  }
+  events.sort((a, b) => a.$1.compareTo(b.$1));
+  final out = HistoryEvents(baseMs: Int64(day1));
+  var last = day1;
+  for (final (t, from, to, kind) in events) {
+    out
+      ..dt.add(Int64(t - last))
+      ..from.add(from)
+      ..kind.add(kind)
+      ..flags.add(0)
+      ..toCount.add(to.length)
+      ..to.addAll(to);
+    last = t;
+  }
+  var lastRun = day1;
+  for (final node in [rivetAt, ...coreAt]) {
+    out
+      ..runNode.add(node)
+      ..runStart.add(Int64(day1 + 30 * hour - lastRun))
+      ..runMs.add(Int64(20 * minute));
+    lastRun = day1 + 30 * hour;
+  }
+  return (overview: overview..messageCount = Int64(events.length), events: out);
+}

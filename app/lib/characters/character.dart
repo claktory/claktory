@@ -9,6 +9,13 @@ import 'pose.dart';
 
 export 'identity.dart' show Mood, CharacterShape, CharacterSpec;
 
+/// How characters are lit on this page: from above, with a contact
+/// shadow deeper on a dark page.
+CharacterLight characterLight(BuildContext context) =>
+    MediaQuery.platformBrightnessOf(context) == Brightness.dark
+    ? CharacterLight.dark
+    : CharacterLight.light;
+
 /// What [agent]'s face shows: the mood Factory resolved for it. From a
 /// backend that doesn't say (or says something this app doesn't know),
 /// only what the app knows for sure: working is thinking, else no model,
@@ -225,6 +232,8 @@ class _AgentCharacterState extends State<AgentCharacter> {
           size: Size.square(widget.size),
           painter: CharacterPainter(
             spec: _spec,
+            light: characterLight(context),
+            pixelRatio: MediaQuery.devicePixelRatioOf(context),
             repaint: subscription,
             onPaint: subscription?.painted,
             morph: _morph,
@@ -239,7 +248,8 @@ class _AgentCharacterState extends State<AgentCharacter> {
 }
 
 /// The plain stand-in for an agent the app doesn't know (deleted, or from
-/// elsewhere): a faint circle with still eyes, no identity invented.
+/// elsewhere): a faint circle with still eyes, no identity invented. A
+/// ghost, not a character: flat and unlit, with no shadow.
 class UnknownCharacter extends StatelessWidget {
   const UnknownCharacter({super.key, required this.size});
 
@@ -256,6 +266,7 @@ class UnknownCharacter extends StatelessWidget {
           color: palette.textFaint,
           seed: 0,
         ),
+        light: CharacterLight.flat,
         eyeColor: palette.canvas,
         pose: () => Pose.rest,
       ),
@@ -274,7 +285,12 @@ class StillCharacter extends StatelessWidget {
   @override
   Widget build(BuildContext context) => CustomPaint(
     size: Size.square(size),
-    painter: CharacterPainter(spec: spec, pose: _rest),
+    painter: CharacterPainter(
+      spec: spec,
+      light: characterLight(context),
+      pixelRatio: MediaQuery.devicePixelRatioOf(context),
+      pose: _rest,
+    ),
   );
 
   static Pose _rest() => Pose.rest;

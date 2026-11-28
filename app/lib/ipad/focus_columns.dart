@@ -14,7 +14,7 @@ enum FocusComposition {
   /// Queue and stage; Context opens as a panel over the stage's right.
   contextOver,
 
-  /// The stage alone, with "3 of 7" and ‹ › in its header: the queue is a
+  /// The stage alone, with "3 of 7" and ˄ ˅ in its header: the queue is a
   /// popover from the count, Context a panel over nearly all of the stage.
   stageOnly,
 

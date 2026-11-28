@@ -3,7 +3,8 @@
 // ⌘F is "Search Settings" in the system's menu (hold ⌘) and puts the keys
 // in its search field; ↑/↓ in the index step through the sections, after a
 // row's tapped too; Esc clears the search, then closes Settings.
-import 'package:factory_app/ipad/commands.dart' show workbenchCommands;
+import 'package:factory_app/ipad/commands.dart'
+    show WorkbenchCommand, workbenchCommands;
 import 'package:factory_app/ipad/workbench.dart'
     show WorkbenchFocus, WorkbenchScope;
 import 'package:factory_app/ipad/columns.dart' show WorkbenchTier;
@@ -124,6 +125,31 @@ void main() {
     await tester.pump();
     final search = FocusManager.instance.primaryFocus;
     expect(search?.debugLabel, 'Search Settings');
+  });
+
+  testWidgets('⌘F is Search Activity while Device activity shows, Search '
+      'Settings again once it goes', (tester) async {
+    final (harness, focus) = await _settings(tester);
+    harness.backend.workspace.apply(snapshot()..deviceActivity = true);
+    await settle(tester);
+    WorkbenchCommand find() => workbenchCommands(
+      tier: WorkbenchTier.full,
+      focus: focus,
+      agent: null,
+    ).singleWhere((command) => command.id == 'find');
+
+    harness.backend.settingsSection.value = 'device-activity';
+    await settle(tester);
+    await settle(tester);
+    expect(find().title, 'Search Activity');
+    find().run!();
+    await tester.pump();
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Search activity');
+
+    harness.backend.settingsSection.value = 'devices';
+    await settle(tester);
+    await settle(tester);
+    expect(find().title, 'Search Settings');
   });
 
   testWidgets('↑/↓ step through the sections after a row\'s tapped; Esc '

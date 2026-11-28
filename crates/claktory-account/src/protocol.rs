@@ -1006,6 +1006,11 @@ pub struct DeviceAccount {
     /// The device's name, as it signed in.
     #[serde(default)]
     pub name: String,
+    /// Signed in through a Claktory's vouch (`/v1/devices/vouch`), not by
+    /// email itself: such a device may decline a computer's request but
+    /// never approve one, until it signs in by email.
+    #[serde(default)]
+    pub vouched: bool,
 }
 
 /// `GET /v1/claktories`: the account's Claktories, newest contact first.
@@ -1381,10 +1386,43 @@ pub struct MoveTake {
 }
 
 /// `GET /v1/claktories/authorizations`: the account's request waiting, by
-/// id only, for a Claktory to ring the bell on the person's devices.
+/// id only, for a Claktory to ring the bell on the person's devices; and
+/// the requests to join that stopped lately, for its History. `ended` is
+/// None from a service from before it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClaktoryAuthorizations {
     pub waiting: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<Vec<AuthorizationEnded>>,
+}
+
+/// How long a request to join that stopped stays in `ended`, in seconds.
+pub const ENDED_KEPT: i64 = 7 * 24 * 3600;
+
+/// A computer's request to join that stopped, as its card showed it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AuthorizationEnded {
+    pub id: String,
+    pub how: AuthorizationEnding,
+    pub seen: AuthorizationSeen,
+    pub says: AuthorizationSays,
+    /// When it was asked, and when it stopped (unix seconds).
+    pub started: i64,
+    pub ended: i64,
+    /// APPROVED and DECLINED: the device that answered, by its name; empty
+    /// when that device is gone from the account.
+    #[serde(default)]
+    pub answered_by: String,
+}
+
+/// How a request to join stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthorizationEnding {
+    Approved,
+    Declined,
+    Expired,
+    TwoAtOnce,
 }
 
 /// The short fingerprint of a backend key a card shows: the first 16 hex

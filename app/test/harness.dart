@@ -5,6 +5,7 @@ import 'package:factory_app/mobile/platform_policy.dart'
 import 'package:factory_app/app_update.dart';
 import 'package:factory_app/app_views/transport.dart' show AppSurfaceData;
 import 'package:factory_app/backend.dart';
+import 'package:factory_app/focus_layout.dart' show focusLayoutOf;
 import 'package:factory_app/paced.dart'
     show PreviewBox, ReadFirst, ReadOnward, ReadProgress;
 import 'package:factory_app/connections.dart';
@@ -1042,8 +1043,9 @@ class RecordingBackend extends Backend {
       _record(ClientMessage(clearBuildCache: ClearBuildCache(path: path)));
 
   @override
-  Future<void> checkForUpdates() =>
-      _record(ClientMessage(checkForUpdates: CheckForUpdates()));
+  Future<void> checkForUpdates({bool ifStale = false}) => _record(
+    ClientMessage(checkForUpdates: CheckForUpdates(ifStale: ifStale)),
+  );
 
   @override
   Future<void> installUpdate(String appPath) =>
@@ -1716,6 +1718,81 @@ class RecordingBackend extends Backend {
     );
   }
 
+  /// What [diffReviewFile] answers, by "agent/seq"; missing, it refuses.
+  final reviewDiffs = <String, ReviewFileDiff>{};
+
+  @override
+  Future<ReviewFileDiff> diffReviewFile(String agentId, Int64 seq) async {
+    await _record(
+      ClientMessage(
+        diffReviewFile: DiffReviewFile(agentId: agentId, seq: seq),
+      ),
+    );
+    final diff = reviewDiffs['$agentId/$seq'];
+    if (diff == null) {
+      throw const RequestFailure("This review's changes can't be read.");
+    }
+    return diff;
+  }
+
+  /// What [listDeviceActivity] pages through, newest first: the rows, their
+  /// sessions and devices, filtered and paged as the backend would.
+  var deviceActivity = DeviceActivity();
+
+  /// Set, [listDeviceActivity] refuses with it.
+  String? refuseActivity;
+
+  @override
+  Future<DeviceActivity> listDeviceActivity({
+    String deviceId = '',
+    int beforeId = 0,
+    String search = '',
+    bool watch = false,
+    int limit = 0,
+  }) async {
+    await _record(
+      ClientMessage(
+        listDeviceActivity: ListDeviceActivity(
+          deviceId: deviceId,
+          beforeId: Int64(beforeId),
+          search: search,
+          watch: watch,
+          limit: limit,
+        ),
+      ),
+    );
+    if (refuseActivity case final why?) throw RequestFailure(why);
+    final words = search.toLowerCase().split(' ').where((w) => w.isNotEmpty);
+    final matching = [
+      for (final row in deviceActivity.rows)
+        if ((deviceId.isEmpty || row.deviceId == deviceId) &&
+            (beforeId == 0 || row.id < beforeId) &&
+            words.every(
+              (word) => [
+                row.text,
+                row.about,
+                row.deviceName,
+              ].any((field) => field.toLowerCase().contains(word)),
+            ))
+          row,
+    ];
+    final most = limit == 0 ? 200 : limit;
+    final page = matching.take(most).toList();
+    final sessions = {for (final row in page) row.sessionId};
+    return DeviceActivity(
+      rows: page,
+      sessions: [
+        for (final session in deviceActivity.sessions)
+          if (sessions.contains(session.id) ||
+              deviceId.isNotEmpty && session.deviceId == deviceId ||
+              deviceId.isEmpty && deviceActivity.rows.isEmpty)
+            session,
+      ],
+      devices: deviceActivity.devices,
+      more: matching.length > most,
+    );
+  }
+
   /// What [undoAppAccessChange] answers; History's records of the change
   /// it undoes are marked undone, as the backend's would be.
   var undoAnswer = AppAccessUndone(changeId: 'undo-1');
@@ -2004,6 +2081,50 @@ class RecordingBackend extends Backend {
         appId: appId,
         sourceId: sourceId,
         granted: granted,
+      ),
+    ),
+  );
+
+  @override
+  Future<void> setFocusLayout({
+    bool? showList,
+    bool? showConversation,
+    bool? showReviewConversation,
+  }) {
+    final layout = SetFocusLayout();
+    if (showList != null) layout.showList = showList;
+    if (showConversation != null) layout.showConversation = showConversation;
+    if (showReviewConversation != null) {
+      layout.showReviewConversation = showReviewConversation;
+    }
+    final recorded = _record(ClientMessage(setFocusLayout: layout));
+    // As the backend does: this device's layout, the parts given changed.
+    final now = workspace.workspace.deepCopy();
+    final device = focusDeviceId;
+    final kept = focusLayoutOf(now, device).deepCopy();
+    if (showList != null) kept.showList = showList;
+    if (showConversation != null) kept.showConversation = showConversation;
+    if (showReviewConversation != null) {
+      kept.showReviewConversation = showReviewConversation;
+    }
+    now.settings.focusLayouts
+      ..removeWhere((each) => each.device == device)
+      ..add(kept);
+    workspace.apply(now);
+    return recorded;
+  }
+
+  @override
+  Future<void> setShortcut(
+    String action, {
+    List<ShortcutBinding> bindings = const [],
+    bool reset = false,
+  }) => _record(
+    ClientMessage(
+      setShortcut: SetShortcut(
+        action: action,
+        bindings: bindings,
+        reset: reset,
       ),
     ),
   );

@@ -397,3 +397,35 @@ async fn the_workspace_says_which_waiting_card_changed() {
     view.follow(&mut client, |view| view.agent("builder").waiting_versions.len() == 2).await;
     assert_eq!(view.agent("builder").waiting_versions, versions);
 }
+
+/// A review card's file changing while the Workspace goes out, again and
+/// again, from requests on another connection: neither waits on the other
+/// for ever, and the card is marked.
+#[tokio::test]
+async fn a_review_file_changing_while_the_workspace_goes_out_stalls_nothing() {
+    let dir = temp_dir();
+    let (addr, factory) = start(&dir).await;
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    apply_request(&mut client, &mut view, create_project("Site", &dir.join("site"))).await;
+    apply_request(&mut client, &mut view, create_agent("site", "Builder", "")).await;
+    apply_request(&mut client, &mut view, create_agent("site", "Writer", "")).await;
+    factoryd::review_watch::set_times_for_test(&factory, std::time::Duration::from_millis(5), std::time::Duration::from_millis(5));
+    let file = dir.join("site/notes.md");
+    std::fs::write(&file, "first\n").expect("the file");
+    let id = id_in(&call(&mut client, &mut view, "builder", "ask_person", serde_json::json!({"title": "Review the notes", "body": "B", "review": "notes.md"})).await);
+    let broadcasting = tokio::spawn(async move {
+        let (mut other, _, _) = Client::connect(addr).await;
+        for at in 0..150 {
+            let role = client_message::Body::UpdateAgent(v1::UpdateAgent { agent_id: "writer".into(), role: Some(format!("Writer {at}")), ..Default::default() });
+            other.request(role).await;
+        }
+    });
+    for at in 0..40 {
+        std::fs::write(&file, format!("draft {at}\n")).expect("saved");
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    view.follow(&mut client, |view| card(view, &id).1.revision >= 2).await;
+    broadcasting.await.expect("every request answered");
+    let _ = client.ping(b"still answering").await;
+}

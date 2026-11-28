@@ -13,13 +13,15 @@ import 'claktory_identity.dart' show claktoryNameInText;
 import 'connectors.dart';
 import 'controls.dart';
 import 'decision.dart';
+import 'dictation.dart' show cardWordsIn;
 import 'errands/browser_agent.dart' show browserRefusal;
 import 'extensions.dart' show logTime;
+import 'focus_mode.dart' show leaveFocusModeForAgent;
 import 'forms.dart';
 import 'identity.dart';
 import 'mobile/drawer.dart' show largeText;
 import 'mobile/metrics.dart' show TypeScale;
-import 'mobile/presentation.dart' show SheetAction, showActions;
+import 'mobile/presentation.dart' show showPanel;
 import 'mobile/input.dart' show InputKind;
 import 'loopback_forward.dart' show openLink;
 import 'markdown.dart';
@@ -108,7 +110,11 @@ class SecretsSettings extends StatelessWidget {
               )
             else
               for (final secret in vault.secrets)
-                _SecretRow(key: ValueKey(secret.id), secret: secret),
+                SettingAnchor(
+                  key: ValueKey(secret.id),
+                  id: 'secret:${secret.name}',
+                  child: _SecretRow(secret: secret),
+                ),
             const SizedBox(height: Space.s),
             Wrap(
               spacing: Space.s,
@@ -392,7 +398,7 @@ const askEachTimeNote =
 /// last used. Opened, its values (hidden, or shown for 30 seconds), Copy,
 /// giving and taking back, Edit, Delete, and its recent use.
 class _SecretRow extends StatefulWidget {
-  const _SecretRow({super.key, required this.secret});
+  const _SecretRow({required this.secret});
 
   final SecretInfo secret;
 
@@ -2383,7 +2389,7 @@ String secretRequestSummary(
       for (final agent in workspace.agents)
         if (agent.id == request.adminAgentId) agent.name,
     ].firstOrNull;
-    return '${admin ?? 'An admin agent'} is finding it: $name';
+    return 'With ${admin ?? 'the admin agent'}: $name';
   }
   if (request.adminAgentId.isNotEmpty && request.secretId.isEmpty) {
     return 'Needs a secret: $name';
@@ -2478,7 +2484,7 @@ bool opensLink(SecretRequest request) {
 /// 18:00."), what it's doing now, or nothing (it's finding it).
 String adminWaitLine(SecretRequest request, Agent? admin, String adminName) {
   if (request.collecting) {
-    return "Waiting for you to add it in $adminName's conversation.";
+    return "$adminName couldn't find it and asked you to add it.";
   }
   if (admin != null && admin.usageWait.isNotEmpty) {
     final line = usageWaitLine(admin);
@@ -2490,7 +2496,78 @@ String adminWaitLine(SecretRequest request, Agent? admin, String adminName) {
   if (admin != null && atWork(admin)) {
     return "$adminName will do this when it finishes what it's doing.";
   }
-  return 'Approved. $adminName is finding it.';
+  return '$adminName is looking through your secrets.';
+}
+
+/// What Ask Rivet does, said beside it.
+String askAdminLine(String admin, String agent) =>
+    '$admin finds it in your secrets and tells you which one it gave $agent.';
+
+/// Why the person chooses the secret themselves while an admin agent
+/// could otherwise: it has read a web page or a pipe, whose words may be
+/// someone else's (SecretRequest.admin_can_choose).
+String adminBarredLine(String admin) =>
+    "Choose this one yourself: $admin has read a web page or a pipe, so it "
+    "can't pick secrets for you right now.";
+
+/// That nothing in the vault has the name asked for or sets the variables
+/// asked for.
+String noneFitsLine(List<String> variables) => variables.isEmpty
+    ? 'None of your secrets has this name.'
+    : 'None of your secrets has this name or sets ${_and(variables)}.';
+
+/// [secrets] for a person choosing one for [wanted]: those like it first
+/// (by name, description and the variables asked for), the closest first,
+/// then the rest, the most recently given first. With [query], only those
+/// whose name, description or variables hold every word of it.
+List<SecretInfo> secretsToChoose(
+  NewSecret wanted,
+  List<SecretInfo> secrets, {
+  String query = '',
+}) {
+  Set<String> words(String text) => {
+    for (final word in text.toLowerCase().split(RegExp('[^a-z0-9]+')))
+      if (word.length > 1 && !_commonWords.contains(word)) word,
+  };
+  final asked = words(wanted.name);
+  final about = words(wanted.description);
+  final variables = {for (final variable in wanted.variables) variable.name};
+  int likeness(SecretInfo secret) {
+    if (secret.name.toLowerCase() == wanted.name.toLowerCase()) return 1000;
+    final name = words(secret.name);
+    final description = words(secret.description);
+    final sets = {for (final variable in secret.variables) variable.name};
+    return name.intersection(asked).length * 20 +
+        sets.intersection(variables).length * 15 +
+        name.intersection(about).length * 5 +
+        description.intersection(asked.union(about)).length * 2;
+  }
+
+  int lastGiven(SecretInfo secret) => [
+    secret.lastUsedMs.toInt(),
+    for (final grant in secret.grants) grant.grantedMs.toInt(),
+  ].fold(0, (latest, ms) => ms > latest ? ms : latest);
+
+  final typed = words(query);
+  bool found(SecretInfo secret) {
+    if (typed.isEmpty) return true;
+    final text = [
+      secret.name,
+      secret.description,
+      for (final variable in secret.variables) variable.name,
+    ].join(' ').toLowerCase();
+    return typed.every(text.contains);
+  }
+
+  final scored = [
+    for (final secret in secrets)
+      if (found(secret)) (secret: secret, like: likeness(secret)),
+  ];
+  scored.sort((a, b) {
+    if (a.like != b.like) return b.like.compareTo(a.like);
+    return lastGiven(b.secret).compareTo(lastGiven(a.secret));
+  });
+  return [for (final entry in scored) entry.secret];
 }
 
 /// What an import request (SecretRequest.imports) brings into the vault:
@@ -2806,6 +2883,109 @@ class _SecretRequestCardState extends State<SecretRequestCard>
   /// it here, #360 K5).
   var _here = false;
 
+  /// Add it yourself: the form, folded while Ask Rivet leads, is open.
+  var _unfolded = false;
+
+  /// The admin agent may choose the secret for this request.
+  bool get _adminChooses =>
+      request.adminAgentId.isNotEmpty && request.adminCanChoose;
+
+  /// An admin agent has Secrets, but can't choose for it now.
+  bool get _adminBarred =>
+      request.adminAgentId.isNotEmpty && !request.adminCanChoose;
+
+  /// Where the answer stands: the secret chosen, or a new one;
+  /// whether the admin agent makes it from a connected service ([derives]),
+  /// is offered ([asks]), and leads with the form folded ([leads]); and,
+  /// where it can't choose, whether the person picks from their secrets
+  /// ([choose]).
+  ({
+    SecretInfo? chosen,
+    bool adding,
+    bool derives,
+    bool asks,
+    bool leads,
+    bool choose,
+  })
+  _shape(List<SecretInfo> secrets) {
+    if (_adding == null) {
+      final fitting = secrets
+          .where((secret) => secret.id == request.fittingSecretId)
+          .firstOrNull;
+      _adding = fitting == null;
+      _chosen = fitting?.id ?? '';
+    }
+    final found = secrets.where((secret) => secret.id == _chosen).firstOrNull;
+    final admin = _adminChooses;
+    // A connected service is given only by the admin agent making one.
+    final adding =
+        _adding! || found == null || (found.hasConnection() && !admin);
+    final derives = !adding && found.hasConnection();
+    // Taken back to do here, it's not offered to the admin agent again.
+    final asks = admin && !derives && !_here;
+    return (
+      chosen: adding ? null : found,
+      adding: adding,
+      derives: derives,
+      asks: asks,
+      leads: asks && adding && !opensLink(request) && !_unfolded,
+      choose: !admin && secrets.any(_givable),
+    );
+  }
+
+  /// Add a new one: the form, open.
+  void _addNew() => setState(() {
+    _adding = true;
+    _unfolded = true;
+    _error = null;
+    _aliases.clear();
+  });
+
+  /// Choose from your secrets…: a search over the person's own, those
+  /// like the one asked for first.
+  Future<void> _chooseOwn(
+    BuildContext context,
+    List<SecretInfo> secrets,
+  ) async {
+    SecretInfo? picked;
+    await showPanel(
+      context,
+      title: 'Choose from your secrets',
+      builder: (context, close) => _SecretSearch(
+        wanted: request.newSecret,
+        secrets: [
+          for (final secret in secrets)
+            if (_givable(secret)) secret,
+        ],
+        choose: (secret) {
+          picked = secret;
+          close();
+        },
+      ),
+    );
+    final secret = picked;
+    if (!mounted || secret == null) return;
+    setState(() {
+      _adding = false;
+      _chosen = secret.id;
+      _error = null;
+      _aliases.clear();
+    });
+  }
+
+  /// Go to Rivet's request: the admin agent's conversation, where its card
+  /// to add the secret waits.
+  void _goToAdmin(BuildContext context) {
+    final id = request.adminAgentId;
+    final backend = AppScope.of(context);
+    leaveFocusModeForAgent(context, id);
+    AppScope.closePage(context);
+    if (backend.workspace.workspace.selectedAgentId != id) {
+      fireAndLog(backend.selectAgent(id));
+    }
+    PhoneNavigation.of(context)?.value = true;
+  }
+
   /// The request answered on its own card (#360 K2, K4): give the secret
   /// that fits, or add the one asked for, or let the admin agent choose.
   /// Not the admin agent's add-secret card, a request naming a secret, a
@@ -3003,6 +3183,9 @@ class _SecretRequestCardState extends State<SecretRequestCard>
       _notSent();
       return;
     }
+    if (!await cardWordsIn(this, _comment, rethrowing: _fromDock) || !mounted) {
+      return;
+    }
     setState(() {
       _deciding = true;
       _error = null;
@@ -3064,7 +3247,8 @@ class _SecretRequestCardState extends State<SecretRequestCard>
       final Future<void> Function() yes = fits ? _useLogin : _signIn;
       return CardAnswer(
         key: 'agent:${request.agentId}/secret/${request.id}',
-        docked: false,
+        docked: bareInDock,
+        field: bareInDock ? _comment : null,
         yes: fits ? 'Use it' : 'Sign in',
         no: 'Dismiss',
         busy: _deciding,
@@ -3078,6 +3262,7 @@ class _SecretRequestCardState extends State<SecretRequestCard>
     final secrets = _secrets;
     String yes = '';
     Future<void> Function()? onYes;
+    CardAction? second;
     var choices = const <CardChoice>[];
     CardChoice choice(SecretInfo secret) => CardChoice(
       secret.name,
@@ -3094,37 +3279,70 @@ class _SecretRequestCardState extends State<SecretRequestCard>
       final give = !request.grantToNobody;
       yes = give ? 'Import and give' : 'Import only';
       onYes = blocked ? null : () => _import(give: give);
+      if (give) {
+        second = CardAction(
+          'Import only',
+          _deciding || blocked ? () {} : () => unawaited(_import(give: false)),
+        );
+      }
     } else if (_generates) {
       yes = 'Generate';
       onYes = _generate;
     } else if (_answers) {
       final approved =
           request.state == SecretRequestState.SECRET_REQUEST_STATE_APPROVED;
-      if (!approved || _here) {
-        final chosen = secrets.where((s) => s.id == _chosen).firstOrNull;
-        final adding = _adding != false || chosen == null;
-        final derives =
-            !adding &&
-            chosen.hasConnection() &&
-            request.adminAgentId.isNotEmpty;
-        final admin =
-            AppScope.of(context).workspace.agent(request.adminAgentId)?.name ??
-            request.adminAgentId;
-        yes = derives
-            ? 'Let $admin make it'
-            : adding
+      final admin =
+          AppScope.of(context).workspace.agent(request.adminAgentId)?.name ??
+          request.adminAgentId;
+      if (approved && !_here && request.collecting) {
+        yes = "Go to $admin's request";
+        onYes = () async => _goToAdmin(context);
+      } else if (approved && !_here) {
+        second = CardAction(
+          'Add it here instead',
+          _deciding
+              ? () {}
+              : () => setState(() {
+                  _here = true;
+                  _error = null;
+                }),
+        );
+      } else {
+        final shape = _shape(secrets);
+        final chosen = shape.chosen;
+        yes = shape.derives
+            ? 'Ask $admin to make it'
+            : shape.leads
+            ? 'Ask $admin'
+            : chosen == null
             ? 'Add and give to $_agentName'
             : 'Give ${chosen.name} to $_agentName';
         // Off until every value is in.
-        onYes = derives
+        onYes = shape.derives || shape.leads
             ? _approve
-            : adding && _missingValues.isNotEmpty
+            : chosen == null && _missingValues.isNotEmpty
             ? null
             : () => _give(secrets);
-        choices = [
-          for (final secret in secrets)
-            if (_givable(secret)) choice(secret),
-        ];
+        // On a phone it's a button in the page, under the card's body.
+        if (!isPhoneLayout(context)) {
+          final idle = _deciding;
+          second = shape.leads
+              ? CardAction(
+                  'Add it yourself',
+                  idle ? () {} : () => setState(() => _unfolded = true),
+                )
+              : shape.asks
+              ? CardAction(
+                  'Ask $admin',
+                  idle ? () {} : () => unawaited(_approve()),
+                )
+              : shape.choose
+              ? CardAction(
+                  'Choose from your secrets…',
+                  idle ? () {} : () => unawaited(_chooseOwn(context, secrets)),
+                )
+              : null;
+        }
       }
     } else {
       final adding = !_names && _adding == true;
@@ -3146,7 +3364,11 @@ class _SecretRequestCardState extends State<SecretRequestCard>
     // Words typed go with the yes, never in its place (#533): no Submit.
     return CardAnswer(
       key: 'agent:${request.agentId}/secret/${request.id}',
-      docked: false,
+      // On focus mode's stage, its field and buttons are the stage's foot;
+      // what Give means stays in the card's line.
+      docked: bareInDock,
+      field: bareInDock ? _comment : null,
+      leading: second,
       yes: yes,
       no: 'Dismiss',
       busy: _deciding,
@@ -3532,6 +3754,7 @@ class _SecretRequestCardState extends State<SecretRequestCard>
       } else {
         line = typed ? '$base $agent gets your words either way.' : base;
       }
+      if (bareInDock) return CardLine(line, color: color);
       return CardRow(
         quietLine: !typed && !refused && _error == null && !_deciding,
         line: CardLine(line, color: color),
@@ -3850,12 +4073,38 @@ class _SecretRequestCardState extends State<SecretRequestCard>
     List<SecretInfo> secrets,
   ) {
     final type = TypeScale.of(context);
-    final hasAdmin = request.adminAgentId.isNotEmpty;
     final approved =
         request.state == SecretRequestState.SECRET_REQUEST_STATE_APPROVED;
+    final barred = _adminBarred
+        ? [
+            Text(
+              adminBarredLine(adminName),
+              key: const ValueKey('secret-admin-barred'),
+              style: type.caption.copyWith(color: palette.textMuted),
+            ),
+            const SizedBox(height: Space.m),
+          ]
+        : const <Widget>[];
+    if (approved && !_here && request.collecting) {
+      // It found none and asked the person to add it, in its own
+      // conversation: that's where this goes on.
+      return [
+        _row(
+          agent,
+          base: adminWaitLine(request, admin, adminName),
+          baseColor: palette.textMuted,
+          primary: Button(
+            label: "Go to $adminName's request",
+            primary: true,
+            onPressed: () => _goToAdmin(context),
+          ),
+        ),
+      ];
+    }
     if (approved && !_here) {
       // Nothing waits on the person: no primary.
       return [
+        ...barred,
         _row(
           agent,
           base: adminWaitLine(request, admin, adminName),
@@ -3872,52 +4121,70 @@ class _SecretRequestCardState extends State<SecretRequestCard>
         ),
       ];
     }
-    if (_adding == null) {
-      final fitting = secrets
-          .where((secret) => secret.id == request.fittingSecretId)
-          .firstOrNull;
-      _adding = fitting == null;
-      _chosen = fitting?.id ?? '';
-    }
-    final chosen = secrets.where((secret) => secret.id == _chosen).firstOrNull;
-    final adding = _adding! || chosen == null;
-    // A connected service makes one: the admin agent does it.
-    final derives = !adding && chosen.hasConnection() && hasAdmin;
-    // What can be given instead: the person's own secrets ([_givable]), a
-    // new one, or the admin agent's choice.
-    final others = [
-      for (final secret in secrets)
-        if (_givable(secret) && (adding || secret.id != _chosen)) secret,
-    ];
+    final shape = _shape(secrets);
+    final chosen = shape.chosen;
+    final adding = shape.adding;
+    final derives = shape.derives;
     final variables = [
       for (final variable in request.newSecret.variables) variable.name,
     ];
     final link = request.link;
     final showsLink = adding && opensLink(request);
+    final idle = !_deciding;
     final Widget primary;
     final String base;
+    var neverSees = false;
+    // The one other way, beside the primary: Add it yourself while Ask
+    // Rivet leads, else Ask Rivet, or where it can't choose, the person's
+    // own secrets.
+    final ({String label, VoidCallback run})? other;
     if (derives) {
       primary = Button(
-        label: 'Let $adminName make it',
+        label: 'Ask $adminName to make it',
         primary: true,
-        onPressed: _deciding ? null : _approve,
+        onPressed: idle ? _approve : null,
       );
-      base = '$adminName makes one from your ${chosen.name} connection.';
+      base = '$adminName makes one from your ${chosen!.name} connection.';
+      other = null;
+    } else if (shape.leads) {
+      primary = Button(
+        label: 'Ask $adminName',
+        primary: true,
+        onPressed: idle ? _approve : null,
+      );
+      base = askAdminLine(adminName, agent);
+      other = (
+        label: 'Add it yourself',
+        run: () => setState(() => _unfolded = true),
+      );
     } else {
       primary = Button(
         // The same words on every device, stacking on a phone when they
         // don't fit (Trish 43715).
-        label: adding
+        label: chosen == null
             ? 'Add and give to $agent'
             : 'Give ${chosen.name} to $agent',
         primary: true,
-        onPressed: _deciding || (adding && _missingValues.isNotEmpty)
+        onPressed: !idle || (adding && _missingValues.isNotEmpty)
             ? null
             : () => _give(secrets),
       );
       base = '$agent never sees the ${_valueWord(adding)}.';
+      neverSees = true;
+      other = shape.asks
+          ? (label: 'Ask $adminName', run: () => unawaited(_approve()))
+          : shape.choose
+          ? (
+              label: 'Choose from your secrets…',
+              run: () => unawaited(_chooseOwn(context, secrets)),
+            )
+          : null;
     }
+    // On a phone, the other way is a full-width button in the page, under
+    // the body; the thumb row keeps Dismiss and the primary.
+    final inPage = bareInDock && isPhoneLayout(context);
     return [
+      ...barred,
       if (showsLink) ...[
         Align(
           alignment: AlignmentDirectional.centerStart,
@@ -3940,7 +4207,10 @@ class _SecretRequestCardState extends State<SecretRequestCard>
         ],
         const SizedBox(height: Space.m),
       ],
-      if (!adding && variables.isNotEmpty) ...[
+      if (chosen != null && !derives) ...[
+        _fitTile(context, palette, chosen, variables),
+        const SizedBox(height: Space.m),
+      ] else if (chosen != null && variables.isNotEmpty) ...[
         Text(
           variables.length == 1
               ? 'Sets ${variables.single}'
@@ -3952,43 +4222,34 @@ class _SecretRequestCardState extends State<SecretRequestCard>
         ),
         const SizedBox(height: Space.m),
       ],
-      if (!adding && !derives && _missing(chosen).isNotEmpty)
+      if (chosen != null && !derives && _missing(chosen).isNotEmpty)
         _mismatch(palette, agent, chosen),
-      if (adding) ..._newSecret(context, palette),
-      // In focus mode, the secrets to give instead are a list in place,
-      // numbered for its keys (FS5, #514); elsewhere Other ways…, in the
-      // card above its field, never in the thumb row (Lucy's §5.2).
-      if (inDock && secrets.any(_givable)) ...[
-        _SecretChoices(
-          choices: answerNow()?.choices ?? const [],
-          adding: adding,
-          onAdd: _deciding
-              ? null
-              : () => setState(() {
-                  _adding = true;
-                  _error = null;
-                  _aliases.clear();
-                }),
-          adminName: request.adminAgentId.isNotEmpty && !derives
-              ? adminName
-              : null,
-          onAdmin: _deciding ? null : () => unawaited(_approve()),
-        ),
-        const SizedBox(height: Space.m),
-      ] else if (others.isNotEmpty ||
-          !adding ||
-          (request.adminAgentId.isNotEmpty && !derives)) ...[
-        // Give one of yours, a new one, or the admin agent's choice: one
-        // quiet link, not buttons of their own (rule 3).
-        Builder(
-          builder: (context) => QuietLink(
-            label: 'Other ways…',
-            onTap: _deciding
-                ? null
-                : () => _another(context, others, adding, derives, adminName),
+      if (adding && shape.leads) ...[
+        Container(
+          key: const ValueKey('secret-none-fits'),
+          padding: const EdgeInsets.all(Space.m),
+          decoration: BoxDecoration(
+            color: palette.hover,
+            borderRadius: BorderRadius.circular(Radii.control),
+          ),
+          child: Text(
+            proseCodes(noneFitsLine(variables)),
+            style: type.body.copyWith(color: palette.textMuted),
           ),
         ),
-        const SizedBox(height: Space.s),
+        const SizedBox(height: Space.m),
+      ] else if (adding)
+        ..._newSecret(context, palette),
+      if (inPage && other != null) ...[
+        SizedBox(
+          height: 50,
+          child: Button(
+            label: other.label,
+            filled: true,
+            onPressed: idle ? other.run : null,
+          ),
+        ),
+        const SizedBox(height: Space.m),
       ],
       CardAnswerBlock(
         focus: _commentFocus,
@@ -3996,27 +4257,90 @@ class _SecretRequestCardState extends State<SecretRequestCard>
         row: _row(
           agent,
           base: base,
-          neverSees: !derives,
-          values: adding,
+          neverSees: neverSees,
+          values: adding && !shape.leads,
+          second: other == null || inPage
+              ? null
+              : Button(label: other.label, onPressed: idle ? other.run : null),
           primary: primary,
         ),
       ),
     ];
   }
 
+  /// The secret of the person's that fits (or was chosen): its name, what
+  /// it sets, and Add a new one.
+  Widget _fitTile(
+    BuildContext context,
+    Palette palette,
+    SecretInfo secret,
+    List<String> variables,
+  ) {
+    final type = TypeScale.of(context);
+    final sets = [for (final variable in secret.variables) variable.name];
+    // At large text, Add a new one goes under the name, which takes the
+    // tile's width rather than breaking a letter to a line beside it.
+    final stacked = largeText(context);
+    final addNew = Button(
+      label: 'Add a new one',
+      filled: true,
+      onPressed: _deciding ? null : _addNew,
+    );
+    return Container(
+      key: const ValueKey('secret-fit-tile'),
+      padding: const EdgeInsets.symmetric(
+        horizontal: Space.m,
+        vertical: Space.s,
+      ),
+      decoration: BoxDecoration(
+        border: Border.all(color: palette.hairline),
+        borderRadius: BorderRadius.circular(Radii.control),
+      ),
+      child: Row(
+        children: [
+          ExtensionGlyph(icon: 'key-round', name: '', color: palette.textMuted),
+          const SizedBox(width: Space.s),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  proseCodes(secret.name),
+                  style: type.body.copyWith(
+                    color: palette.text,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                if (sets.isNotEmpty)
+                  Text(
+                    'Sets ${_and(sets)}',
+                    style: type.caption.copyWith(color: palette.textMuted),
+                  ),
+                if (stacked) ...[const SizedBox(height: Space.s), addNew],
+              ],
+            ),
+          ),
+          if (!stacked) ...[const SizedBox(width: Space.s), addNew],
+        ],
+      ),
+    );
+  }
+
   /// The field, open from the start (Lucy's rule 4): its words go with
   /// whichever the person presses (D4), as the reason with Dismiss.
   /// Return in it sends nothing (rule 6).
-  Widget _commentField(String agent) => DecisionComment(
-    controller: _comment,
-    focusNode: _commentFocus,
-    agent: agent,
-    enabled: !_deciding,
-    above: _changedWhileTyping && commentTyped(_comment)
-        ? '$_agentName updated this request while you were typing. Your '
-              'words are kept.'
-        : null,
-  );
+  Widget _commentField(String agent) => bareInDock
+      ? const SizedBox.shrink()
+      : DecisionComment(
+          controller: _comment,
+          focusNode: _commentFocus,
+          agent: agent,
+          enabled: !_deciding,
+          above: _changedWhileTyping && commentTyped(_comment)
+              ? '$_agentName updated this request while you were typing. Your '
+                    'words are kept.'
+              : null,
+        );
 
   /// The card's row (Lucy's rule 2): what pressing does, then Dismiss,
   /// any [second] action and the [primary]. Its buttons never change as
@@ -4071,6 +4395,8 @@ class _SecretRequestCardState extends State<SecretRequestCard>
         line = typed ? '$base $either' : base;
         hint = !typed && neverSees;
       }
+      // On focus mode's stage its buttons are the stage's foot.
+      if (bareInDock) return CardLine(line, color: color);
       return CardRow(
         quietLine: hint,
         line: CardLine(line, color: color),
@@ -4141,43 +4467,6 @@ class _SecretRequestCardState extends State<SecretRequestCard>
           ],
         ),
       );
-
-  /// Give another…: one of the person's other secrets, a new one, or the
-  /// admin agent's choice (approve_only).
-  Future<void> _another(
-    BuildContext context,
-    List<SecretInfo> others,
-    bool adding,
-    bool derives,
-    String adminName,
-  ) async {
-    const add = '\u0000add';
-    const admin = '\u0000admin';
-    final chosen = await showActions<String>(
-      context,
-      actions: [
-        for (final secret in others) SheetAction(secret.name, secret.id),
-        if (!adding) const SheetAction('Add a new one', add),
-        if (request.adminAgentId.isNotEmpty && !derives)
-          SheetAction('Let $adminName choose', admin),
-      ],
-    );
-    if (!mounted || chosen == null) return;
-    if (chosen == admin) {
-      await _approve();
-      return;
-    }
-    setState(() {
-      _error = null;
-      _aliases.clear();
-      if (chosen == add) {
-        _adding = true;
-      } else {
-        _adding = false;
-        _chosen = chosen;
-      }
-    });
-  }
 
   Future<void> _approve() => _decide(
     () => AppScope.of(context).decideSecretRequest(
@@ -4278,6 +4567,75 @@ class _SecretRequestCardState extends State<SecretRequestCard>
     );
   }
 
+  /// Given by the admin agent: which secret, under which names, by
+  /// whom and when, then its why in its own words, quoted.
+  List<Widget> _givenByAdmin(Palette palette, int decided) {
+    final type = TypeScale.of(context);
+    final admin =
+        AppScope.of(context).workspace.agent(request.adminAgentId)?.name ??
+        'The admin agent';
+    final names = [
+      for (final variable in request.newSecret.variables) variable.name,
+    ];
+    return [
+      Container(
+        key: const ValueKey('secret-given-tile'),
+        padding: const EdgeInsets.symmetric(
+          horizontal: Space.m,
+          vertical: Space.s,
+        ),
+        decoration: BoxDecoration(
+          border: Border.all(color: palette.hairline),
+          borderRadius: BorderRadius.circular(Radii.control),
+        ),
+        child: Row(
+          children: [
+            ExtensionGlyph(
+              icon: 'key-round',
+              name: '',
+              color: palette.textMuted,
+            ),
+            const SizedBox(width: Space.s),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    proseCodes(request.givenSecretName),
+                    style: type.body.copyWith(
+                      color: palette.text,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  Text(
+                    [
+                      if (names.isNotEmpty) 'Given as ${_and(names)}',
+                      'by $admin',
+                      if (decided > 0)
+                        logTime(DateTime.fromMillisecondsSinceEpoch(decided)),
+                    ].join(' · '),
+                    style: type.caption.copyWith(color: palette.textMuted),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+      // Its words, quoted as its own, never as Claktory's.
+      if (request.givenWhy.isNotEmpty) ...[
+        const SizedBox(height: Space.s),
+        Text(
+          proseCodes('$admin: “${request.givenWhy}”'),
+          style: type.body.copyWith(
+            color: palette.textMuted,
+            fontStyle: FontStyle.italic,
+          ),
+        ),
+      ],
+    ];
+  }
+
   List<Widget> _decided(Palette palette, Color color, String agent) {
     final dismissed =
         request.state == SecretRequestState.SECRET_REQUEST_STATE_DISMISSED;
@@ -4289,6 +4647,9 @@ class _SecretRequestCardState extends State<SecretRequestCard>
         request.state == SecretRequestState.SECRET_REQUEST_STATE_WITHDRAWN;
     final decided = request.decidedMs.toInt();
     final byAdmin = _byAdmin(request);
+    if (byAdmin && request.givenSecretName.isNotEmpty) {
+      return _givenByAdmin(palette, decided);
+    }
     return [
       // Who decided: the person (not when it expired, the agent took it
       // back, or it may have been the admin agent).
@@ -4587,7 +4948,7 @@ class _PublicKeyState extends State<_PublicKey> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        CodeBlock(request.publicKey),
+        CodeBlock(request.publicKey, copy: false),
         const SizedBox(height: Space.s),
         CardRow(
           line: const CardLine(
@@ -4615,91 +4976,123 @@ class _PublicKeyState extends State<_PublicKey> {
   }
 }
 
-/// A secret request's choices in focus mode (FS5, #514): the person's
-/// secrets in place, numbered for 1 to 9, the one chosen marked; then a
-/// new one, and the admin agent's choice.
-class _SecretChoices extends StatelessWidget {
-  const _SecretChoices({
-    required this.choices,
-    required this.adding,
-    required this.onAdd,
-    required this.adminName,
-    required this.onAdmin,
+/// Choose from your secrets…: Search your secrets, focused, over the
+/// person's own, those like the one asked for first ([secretsToChoose]); at
+/// most 60% of the window high, scrolling.
+class _SecretSearch extends StatefulWidget {
+  const _SecretSearch({
+    required this.wanted,
+    required this.secrets,
+    required this.choose,
   });
 
-  final List<CardChoice> choices;
-  final bool adding;
-  final VoidCallback? onAdd;
-  final String? adminName;
-  final VoidCallback? onAdmin;
+  final NewSecret wanted;
+  final List<SecretInfo> secrets;
+  final ValueChanged<SecretInfo> choose;
+
+  @override
+  State<_SecretSearch> createState() => _SecretSearchState();
+}
+
+class _SecretSearchState extends State<_SecretSearch> {
+  final _query = TextEditingController();
+
+  @override
+  void dispose() {
+    _query.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
     final type = TypeScale.of(context);
-    Widget row(String? number, String label, bool chosen, VoidCallback? tap) =>
-        Semantics(
-          button: true,
-          selected: chosen,
-          child: Pressable(
-            onTap: tap,
-            builder: (context, hovered) => Container(
-              constraints: const BoxConstraints(minHeight: 28),
-              padding: const EdgeInsets.symmetric(
-                horizontal: Space.s,
-                vertical: Space.xs,
-              ),
-              decoration: BoxDecoration(
-                border: Border(
-                  left: BorderSide(
-                    width: 2,
-                    color: chosen ? palette.signal : const Color(0x00000000),
-                  ),
-                ),
-              ),
-              child: Row(
-                children: [
-                  SizedBox(
-                    width: 20,
+    return ConstrainedBox(
+      constraints: BoxConstraints(
+        maxHeight: MediaQuery.sizeOf(context).height * 0.6,
+        maxWidth: 480,
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          TextField(
+            controller: _query,
+            autofocus: true,
+            placeholder: 'Search your secrets',
+            autocorrect: false,
+            semanticsLabel: 'Search your secrets',
+          ),
+          const SizedBox(height: Space.s),
+          Flexible(
+            child: ListenableBuilder(
+              listenable: _query,
+              builder: (context, _) {
+                final found = secretsToChoose(
+                  widget.wanted,
+                  widget.secrets,
+                  query: _query.text,
+                );
+                if (found.isEmpty) {
+                  return Padding(
+                    padding: const EdgeInsets.all(Space.m),
                     child: Text(
-                      number ?? '',
-                      style: type.caption.copyWith(color: palette.textFaint),
+                      'None of your secrets matches.',
+                      style: type.body.copyWith(color: palette.textMuted),
                     ),
-                  ),
-                  Expanded(
-                    child: Text(
-                      label,
-                      style: type.body.copyWith(
-                        color: chosen || hovered
-                            ? palette.text
-                            : palette.textMuted,
+                  );
+                }
+                return ListView(
+                  shrinkWrap: true,
+                  children: [
+                    for (final secret in found)
+                      Semantics(
+                        button: true,
+                        child: Pressable(
+                          onTap: () => widget.choose(secret),
+                          builder: (context, hovered) => Container(
+                            constraints: BoxConstraints(
+                              minHeight: isPhoneLayout(context) ? 44 : 32,
+                            ),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: Space.s,
+                              vertical: Space.xs,
+                            ),
+                            decoration: BoxDecoration(
+                              color: hovered ? palette.hover : null,
+                              borderRadius: BorderRadius.circular(
+                                Radii.control,
+                              ),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Text(
+                                  proseCodes(secret.name),
+                                  style: type.body.copyWith(
+                                    color: palette.text,
+                                  ),
+                                ),
+                                if (secret.variables.isNotEmpty)
+                                  Text(
+                                    'Sets ${_and([for (final variable in secret.variables) variable.name])}',
+                                    style: type.caption.copyWith(
+                                      color: palette.textMuted,
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
                       ),
-                    ),
-                  ),
-                ],
-              ),
+                  ],
+                );
+              },
             ),
           ),
-        );
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Text(
-          'Or give one of yours',
-          style: type.caption.copyWith(color: palette.textFaint),
-        ),
-        const SizedBox(height: Space.xs),
-        for (final (index, choice) in choices.indexed)
-          row(
-            '${index + 1}',
-            choice.label,
-            choice.chosen,
-            onAdd == null ? null : choice.choose,
-          ),
-        row(null, 'Add a new one', adding, onAdd),
-        if (adminName case final admin?)
-          row(null, 'Let $admin choose', false, onAdmin),
-      ],
+        ],
+      ),
     );
   }
 }

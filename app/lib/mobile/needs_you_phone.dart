@@ -12,13 +12,14 @@
 // FocusSession (needs_you_focus.dart): only the layout is a phone's.
 import 'dart:async';
 
+import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:flutter/widgets.dart';
 
 import '../card_answer.dart' show AnswerDock, CardAnswer;
 import '../card_files.dart' show CardAttachButton;
 import '../characters/character.dart';
 import '../controls.dart';
-import '../dictation.dart' show Dictation, DictationFor;
+import '../dictation.dart' show Dictation, DictationFor, addingWords;
 import '../identity.dart';
 import '../backend.dart' show fireAndLog;
 import '../account_join.dart' show joinOpenLine;
@@ -38,6 +39,7 @@ import '../recovery_key.dart' show SaveRecoveryKeyForm;
 import '../scope.dart';
 import '../secrets.dart' show UnlockSecretsForm;
 import '../usage.dart' show formatAge;
+import 'device.dart' show Idiom, deviceCapabilities;
 import 'drawer.dart' show largeText;
 import '../name_role_line.dart';
 import 'haptics.dart';
@@ -51,6 +53,9 @@ const phoneThumbRow = 50.0;
 
 /// The answer pinned at the foot (tests find its buttons by it).
 const phoneThumbDockKey = Key('needs-you-thumb-dock');
+
+/// What shows in the answer's place once it's replied to.
+const phoneWaitingFootKey = Key('needs-you-waiting-foot');
 
 /// How long an answered request tapped in the list stays, its receipt
 /// showing, before the list comes back.
@@ -133,10 +138,17 @@ class _PhoneNeedsYouState extends State<PhoneNeedsYou> {
     super.dispose();
   }
 
-  /// An answer accepted: felt, as a message sent is.
+  /// An answer accepted: felt, as a message sent is. A reply was felt
+  /// as it went, and decides nothing.
   void _changed() {
     final receipt = _session.receipt;
-    if (receipt != null && receipt != _receipt) unawaited(Haptics.success());
+    final replied = switch (_session.current?.key) {
+      final key? => _session.outcomeOf(key)?.replied ?? false,
+      null => false,
+    };
+    if (receipt != null && receipt != _receipt && !replied) {
+      unawaited(Haptics.success());
+    }
     _receipt = receipt;
     _holdOnly();
     _closeOnceAnswered();
@@ -156,7 +168,8 @@ class _PhoneNeedsYouState extends State<PhoneNeedsYou> {
 
   /// A request alone goes back to the list once its answer here was
   /// accepted (a card with something to show once answered, a pipe
-  /// invite's code, stays until Back), or at once when it's gone.
+  /// invite's code, stays until Back, and so does one replied to, for its
+  /// agent's answer), or at once when it's gone.
   void _closeOnceAnswered() {
     final only = widget.only;
     if (only == null || _closing != null) return;
@@ -166,6 +179,7 @@ class _PhoneNeedsYouState extends State<PhoneNeedsYou> {
         outcome != null &&
         outcome.state == FocusOutcomeState.ended &&
         outcome.here &&
+        !outcome.replied &&
         !(session.answer.value?.keep ?? false);
     final gone =
         session.items.isNotEmpty &&
@@ -179,6 +193,52 @@ class _PhoneNeedsYouState extends State<PhoneNeedsYou> {
   void _close() {
     final close = widget.onClose;
     close == null ? AppScope.closePage(context) : close();
+  }
+
+  /// The ⋯ in the header has something: the rare ways out of answering
+  /// (another way, Resolve, the conversation), never what's chosen
+  /// between, which is the thumb row's.
+  bool _moreFor(FocusSession session, NeedsYouItem item) {
+    final answer = session.answer.value;
+    return answer != null && answer.onResolve != null ||
+        answer?.leading != null ||
+        focusGoesSomewhere(item) &&
+            _contextOpener(context, session, item, '', widget.onContext) !=
+                null;
+  }
+
+  Future<void> _more(
+    BuildContext context,
+    FocusSession session,
+    NeedsYouItem item,
+    String who,
+  ) async {
+    final answer = session.answer.value;
+    final open = focusGoesSomewhere(item)
+        ? _contextOpener(context, session, item, who, widget.onContext)
+        : null;
+    final leading = answer?.leading;
+    final resolve = answer?.onResolve != null && session.answerable;
+    final chosen = await showActions<_More>(
+      context,
+      message: resolve ? 'Resolve closes it without deciding.' : null,
+      actions: [
+        if (leading != null) SheetAction(leading.label, _More.leading),
+        if (resolve) const SheetAction('Resolve', _More.resolve),
+        if (open != null) SheetAction(focusOpenLabel(item), _More.open),
+      ],
+    );
+    if (!mounted) return;
+    switch (chosen) {
+      case _More.leading:
+        leading?.run();
+      case _More.resolve:
+        unawaited(Haptics.light());
+        unawaited(session.resolve());
+      case _More.open:
+        open?.call();
+      case null:
+    }
   }
 
   @override
@@ -235,6 +295,15 @@ class _PhoneNeedsYouState extends State<PhoneNeedsYou> {
                   : 'Needs you',
               titleHint: only ? null : 'Shows everything that waits',
               trailing: [
+                // A phone's bar has two places, and no ˄ ˅; a narrow
+                // iPad's has three: ⋯ ˄ ˅.
+                if (item != null &&
+                    (!moving || deviceCapabilities.idiom == Idiom.pad) &&
+                    _moreFor(session, item))
+                  HeaderButton.more(
+                    label: 'More for this request',
+                    onTap: () => unawaited(_more(context, session, item, who)),
+                  ),
                 if (moving) ...[
                   HeaderButton(
                     label: 'Previous',
@@ -266,53 +335,142 @@ class _PhoneNeedsYouState extends State<PhoneNeedsYou> {
               ],
             ),
             Expanded(
-              child: item == null
-                  ? _NothingLeft(session: session, onDone: _close)
-                  // The next card fades up as the last goes (§7.4); with
-                  // Reduce Motion it simply swaps. Only one card is built.
-                  : TweenAnimationBuilder<double>(
-                      key: ValueKey(item.key),
-                      tween: Tween(begin: 0, end: 1),
-                      duration: MediaQuery.disableAnimationsOf(context)
-                          ? Duration.zero
-                          : Motion.base,
-                      curve: Curves.easeOut,
-                      builder: (context, shown, child) =>
-                          Opacity(opacity: shown, child: child),
-                      child: _Card(
-                        session: session,
-                        item: item,
-                        onDone: _close,
-                        alone: widget.only != null,
-                        own: own,
-                        onContext: widget.onContext,
-                      ),
+              child: LayoutBuilder(
+                builder: (context, box) => Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Expanded(
+                      child: item == null
+                          ? _NothingLeft(session: session, onDone: _close)
+                          // The next card fades up as the last goes
+                          // (§7.4); with Reduce Motion it simply swaps.
+                          // Only one card is built.
+                          : TweenAnimationBuilder<double>(
+                              key: ValueKey(item.key),
+                              tween: Tween(begin: 0, end: 1),
+                              duration: MediaQuery.disableAnimationsOf(context)
+                                  ? Duration.zero
+                                  : Motion.base,
+                              curve: Curves.easeOut,
+                              builder: (context, shown, child) =>
+                                  Opacity(opacity: shown, child: child),
+                              child: _Card(
+                                session: session,
+                                item: item,
+                                onDone: _close,
+                                alone: widget.only != null,
+                                own: own,
+                                onContext: widget.onContext,
+                              ),
+                            ),
                     ),
-            ),
-            if (session.receipt case final receipt?)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: Space.xs),
-                child: Text(
-                  receipt,
-                  textAlign: TextAlign.center,
-                  style: TypeScale.of(context).caption
-                      .copyWith(color: palette.textMuted),
+                    if (session.receipt case final receipt?)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: Space.xs),
+                        child: Text(
+                          receipt,
+                          textAlign: TextAlign.center,
+                          style: TypeScale.of(context).caption
+                              .copyWith(color: palette.textMuted),
+                        ),
+                      ),
+                    // A request alone, once its answer is accepted,
+                    // takes no more: its receipt shows until the list
+                    // comes back. One replied to keeps it, saying whose
+                    // answer it waits for.
+                    if (item != null &&
+                        !(own?.answers ?? false) &&
+                        !(only && _settled(session.outcomeOf(item.key))))
+                      // However tall the answer grows (the largest
+                      // text, the keyboard up, lines typed), it never
+                      // runs past the screen: what doesn't fit scrolls,
+                      // the buttons in view.
+                      ConstrainedBox(
+                        constraints: BoxConstraints(maxHeight: box.maxHeight),
+                        child: switch (_waitingOn(session, item)) {
+                          final words? => _WaitingFoot(
+                            session: session,
+                            item: item,
+                            words: words,
+                          ),
+                          null => _ThumbDock(
+                            key: phoneThumbDockKey,
+                            session: session,
+                            item: item,
+                          ),
+                        },
+                      ),
+                  ],
                 ),
               ),
-            // A request alone, once its answer is accepted, takes no more:
-            // its receipt shows until the list comes back.
-            if (item != null &&
-                !(own?.answers ?? false) &&
-                !(only &&
-                    session.outcomeOf(item.key)?.state ==
-                        FocusOutcomeState.ended))
-              _ThumbDock(key: phoneThumbDockKey, session: session, item: item),
+            ),
           ],
         );
       },
     );
   }
 }
+
+/// Replied to, with its agent's answer to come: whose answer it waits
+/// for, in the answer's place, as the Mac's focus mode says it.
+String? _waitingOn(FocusSession session, NeedsYouItem item) =>
+    !session.isWaiting(item.key) &&
+        (session.isReplied(item.key) ||
+            (session.outcomeOf(item.key)?.replied ?? false))
+    ? session.footOf(item)
+    : null;
+
+/// The foot of a request replied to: whose answer it waits for, the
+/// working dot while its agent answers. Back is the way on.
+class _WaitingFoot extends StatelessWidget {
+  const _WaitingFoot({
+    required this.session,
+    required this.item,
+    required this.words,
+  });
+
+  final FocusSession session;
+  final NeedsYouItem item;
+  final String words;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    return Container(
+      key: phoneWaitingFootKey,
+      decoration: BoxDecoration(
+        color: palette.canvas,
+        border: Border(top: BorderSide(color: palette.hairline)),
+      ),
+      padding: const EdgeInsets.fromLTRB(Space.l, Space.m, Space.l, Space.l),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          if (session.answeringNow(item)) ...[
+            const LiveDot(),
+            const SizedBox(width: Space.xs + 2),
+          ],
+          Flexible(
+            child: Text(
+              words,
+              textAlign: TextAlign.center,
+              style: TypeScale.of(context).label
+                  .copyWith(color: palette.textMuted),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+bool _settled(FocusOutcome? outcome) =>
+    outcome != null &&
+    outcome.state == FocusOutcomeState.ended &&
+    !outcome.replied;
+
+/// What the header's ⋯ offers.
+enum _More { leading, resolve, open }
 
 /// "3 of 7 ▾": where the card is among those waiting, a button that opens
 /// the queue. "Needs you" with nothing waiting.
@@ -425,8 +583,11 @@ class _Card extends StatelessWidget {
                 children: [
                   // Taken back, or answered on another device, while it
                   // shows: it says so and never moves on by itself (§8).
+                  // Replied to, alone: its foot says whose answer it
+                  // waits for, and Back is the way on.
                   if (outcome != null &&
-                      outcome.state == FocusOutcomeState.ended) ...[
+                      outcome.state == FocusOutcomeState.ended &&
+                      !(alone && outcome.replied)) ...[
                     Row(
                       children: [
                         Expanded(
@@ -462,6 +623,7 @@ class _Card extends StatelessWidget {
                     answer: session.answer,
                     draft: null,
                     itemKey: item.key,
+                    bare: true,
                     // Changed by its agent a moment ago: its own buttons
                     // take nothing until it's been seen (§8).
                     child: AbsorbPointer(
@@ -569,18 +731,7 @@ class _WhoAsks extends StatelessWidget {
         : what;
     final time = entries.timeOf(item, workspace);
     final watch = focusWatchOf(item) != null;
-    final routes = PhoneRoutes.of(context);
-    final open =
-        onContext ??
-        (routes == null
-            ? null
-            : () => routes.push<void>(
-                PhoneRoute(
-                  id: 'needs-you:context:${item.key}',
-                  builder: (context) =>
-                      _ContextPage(session: session, who: who),
-                ),
-              ));
+    final open = _contextOpener(context, session, item, who, onContext);
     final row = Container(
       constraints: const BoxConstraints(minHeight: Touch.target),
       padding: const EdgeInsets.fromLTRB(Space.l, Space.s, Space.m, Space.s),
@@ -678,6 +829,26 @@ class _WhoAsks extends StatelessWidget {
   }
 }
 
+/// What opens [item]'s conversation over its card ([_ContextPage]), or
+/// [onContext] where the platform has its own; null with neither.
+VoidCallback? _contextOpener(
+  BuildContext context,
+  FocusSession session,
+  NeedsYouItem item,
+  String who,
+  VoidCallback? onContext,
+) {
+  if (onContext != null) return onContext;
+  final routes = PhoneRoutes.of(context);
+  if (routes == null) return null;
+  return () => routes.push<void>(
+    PhoneRoute(
+      id: 'needs-you:context:${item.key}',
+      builder: (context) => _ContextPage(session: session, who: who),
+    ),
+  );
+}
+
 /// The card's conversation, pushed over the card: Context, as a phone
 /// shows it (§7.6). It's watched, never selected, so the person's other
 /// devices stay where they are; Back goes back to the card.
@@ -759,87 +930,118 @@ class _ThumbDockState extends State<_ThumbDock> {
   /// What didn't go in as files were added, said over the field.
   String? _filesNote;
 
-  Future<void> _yes() async {
+  /// The yes, with what's typed or said as the person's comment (Submit,
+  /// on a card from before Reply).
+  Future<void> _yes(CardAnswer answer) async {
     unawaited(Haptics.light());
     await _session.yes();
   }
 
-  /// The no: with words typed they go as its reason; with none, the quick
-  /// reasons as an action sheet (§7.5), one tap each.
+  /// Reply: what's typed goes as the person's words, deciding nothing;
+  /// the request stays for its agent's answer.
+  Future<void> _reply() async {
+    unawaited(Haptics.light());
+    await _session.reply();
+  }
+
+  /// The no, at once: what's typed or said goes with it as the person's
+  /// comment.
   Future<void> _no(CardAnswer answer) async {
     unawaited(Haptics.light());
-    if (answer.typed) return _session.no(reason: null);
-    const none = '';
-    final reason = await showActions<String>(
-      context,
-      title: 'Why not?',
-      message:
-          'The reason goes to ${focusWho(_session.backend.workspace.workspace, widget.item)}.',
-      actions: [
-        for (final reason in focusDismissReasons) SheetAction(reason, reason),
-        const SheetAction(focusDismissWithoutReason, none, destructive: true),
-      ],
-    );
-    if (reason == null || !mounted) return;
-    await _session.no(reason: reason == none ? null : reason, askWhy: false);
+    await _session.no();
   }
 
   @override
   Widget build(BuildContext context) {
     final answer = _session.answer.value;
     final field = answer?.field;
-    if (answer == null || !answer.docked || field == null) {
+    // A card that keeps its own field (or has none) and leaves only its
+    // row here: the no and the yes, under the thumb as the others'.
+    final rowOnly = answer != null && !answer.docked && answer.rowDocked;
+    if (answer == null || !rowOnly && (!answer.docked || field == null)) {
       return const SizedBox.shrink();
     }
     final palette = Palette.of(context);
     final who = focusWho(_session.backend.workspace.workspace, widget.item);
-    final placeholder = who.isEmpty ? 'Your answer' : 'Your answer to $who';
+    final placeholder = answer.placeholder.isNotEmpty
+        ? answer.placeholder
+        : who.isEmpty
+        ? 'Your answer'
+        : 'Your answer to $who';
+    final replies = answer.onReply != null;
     // At the largest text sizes the full words cut off after a word or
-    // two ("Your an…", Zucchero 48776): the field then says only
-    // "Answer", and VoiceOver still reads it in full.
+    // two ("Your an…"): the field then says only what it's for, and
+    // VoiceOver still reads it in full.
     final big = MediaQuery.textScalerOf(context).scale(16) / 16 > 1.6;
-    final shown = big ? 'Answer' : placeholder;
+    final shown = !big
+        ? placeholder
+        : replies && !answer.wantsText
+        ? 'Reply'
+        : 'Answer';
     final answerable = _session.answerable;
     final files = answer.filesKey;
-    return Container(
-      decoration: BoxDecoration(
-        color: palette.canvas,
-        border: Border(top: BorderSide(color: palette.hairline)),
-      ),
-      padding: const EdgeInsets.fromLTRB(Space.l, Space.s, Space.l, Space.s),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          // Files to go with the answer, as the card in its conversation
-          // takes them (#511; Zucchero row 651).
-          // The files themselves show on the card, under its words
-          // (Zucchero 46973): here, only what didn't go in.
-          if (files != null) ...[
-            if (_filesNote case final note?)
-              Padding(
-                padding: const EdgeInsets.only(bottom: Space.xs),
-                child: Text(
-                  note,
-                  style: TypeScale.of(context).caption
-                      .copyWith(color: palette.danger),
-                ),
+    String? adding(FocusAnswer which) =>
+        _session.addingWords == which ? addingWords : null;
+    // In the mic's place once there are words, as Messages' send.
+    final replyPill = replies && field != null
+        ? ListenableBuilder(
+            listenable: field,
+            builder: (context, _) => Button(
+              label: adding(FocusAnswer.reply) ?? 'Reply',
+              onPressed: answerable && focusCanReply(answer)
+                  ? () => unawaited(_reply())
+                  : null,
+            ),
+          )
+        : null;
+    // Files to go with the answer, as the card in its conversation takes
+    // them. The files themselves show on the card, under its words: here,
+    // only what didn't go in.
+    final fileNote = files == null
+        ? null
+        : switch (_filesNote) {
+            final note? => Padding(
+              padding: const EdgeInsets.only(bottom: Space.xs),
+              child: Text(
+                note,
+                style: TypeScale.of(context).caption
+                    .copyWith(color: palette.danger),
               ),
-          ],
-          Row(
+            ),
+            null => null,
+          };
+    final fieldRowWidget = rowOnly || field == null
+        ? null
+        : Row(
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
               Expanded(
                 child: Dictation(
                   controller: field,
                   focusNode: _focus,
+                  instead: replyPill,
                   keep: DictationFor('focus/${widget.item.key}', placeholder),
-                  child: TextField(
-                    controller: field,
-                    focusNode: _focus,
-                    placeholder: shown,
-                    minLines: 1,
-                    maxLines: 5,
-                    semanticsLabel: placeholder,
+                  // A hardware keyboard's Return replies (Shift-Return is
+                  // a new line); the on-screen one types a new line.
+                  child: CallbackShortcuts(
+                    bindings: {
+                      if (replies)
+                        const SingleActivator(LogicalKeyboardKey.enter): () {
+                          if (answerable && focusCanReply(answer)) {
+                            unawaited(_reply());
+                          }
+                        },
+                    },
+                    child: TextField(
+                      controller: field,
+                      focusNode: _focus,
+                      placeholder: shown,
+                      minLines: 1,
+                      // At the largest sizes it scrolls inside after two
+                      // lines, so the request keeps some of the screen.
+                      maxLines: largeText(context) ? 2 : 5,
+                      semanticsLabel: placeholder,
+                    ),
                   ),
                 ),
               ),
@@ -852,68 +1054,150 @@ class _ThumbDockState extends State<_ThumbDock> {
                   },
                 ),
             ],
-          ),
-          const SizedBox(height: Space.s),
-          ListenableBuilder(
-            listenable: field,
-            builder: (context, _) {
-              final typed = answer.typed;
-              final yes = typed ? answer.onSubmit : answer.onYes;
-              final yesButton = Button(
-                // Changed a moment ago: it says so, and waits (§8).
-                label: _session.guarded
-                    ? 'Updated'
-                    : typed
-                    ? 'Submit'
-                    : answer.yes,
-                primary: true,
-                onPressed: answerable && yes != null
-                    ? () => unawaited(_yes())
-                    : null,
-              );
-              // A card with no "no" (a usage limit's Continue) has none.
-              final noButton = typed || answer.no.isEmpty
-                  ? null
-                  : Button(
-                      label: answer.no,
-                      onPressed: answerable && answer.onNo != null
-                          ? () => unawaited(_no(answer))
-                          : null,
-                    );
-              // At the accessibility sizes they stack, the yes at the
-              // bottom, nearest the thumb.
-              if (largeText(context)) {
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    if (noButton != null) ...[
-                      noButton,
-                      const SizedBox(height: Space.s),
-                    ],
-                    yesButton,
-                  ],
-                );
-              }
-              return SizedBox(
-                height: phoneThumbRow,
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    // The no and the yes 2:3, as Lucy's spec has them
-                    // (Zucchero 49328).
-                    if (noButton != null) ...[
-                      Expanded(flex: 2, child: noButton),
-                      const SizedBox(width: Space.s),
-                    ],
-                    Expanded(flex: 3, child: yesButton),
-                  ],
+          );
+    // It grows with the text only so far (as the review bar), so the
+    // request keeps the screen at the largest sizes.
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 2,
+      child: Container(
+        decoration: BoxDecoration(
+          color: palette.canvas,
+          border: Border(top: BorderSide(color: palette.hairline)),
+        ),
+        padding: const EdgeInsets.fromLTRB(Space.l, Space.s, Space.l, Space.s),
+        child: ListenableBuilder(
+          listenable: Listenable.merge([?field, _focus]),
+          child: fieldRowWidget,
+          builder: (context, fieldRow) {
+            final typed = answer.typed;
+            final words = field?.text.trim().isNotEmpty ?? false;
+            // A card from before Reply: words typed make its yes Submit.
+            final legacy = !replies && typed;
+            final yes = FocusSession.yesOf(answer);
+            final yesButton = Button(
+              // Changed a moment ago: it says so, and waits (§8).
+              label:
+                  adding(FocusAnswer.yes) ??
+                  (_session.guarded
+                      ? 'Updated'
+                      : legacy
+                      ? 'Submit'
+                      : answer.yes),
+              primary: true,
+              onPressed: answerable && yes != null
+                  ? () => unawaited(_yes(answer))
+                  : null,
+            );
+            // A card with no "no" (a usage limit's Continue) has none.
+            final noButton = legacy || answer.no.isEmpty
+                ? null
+                : Button(
+                    label: adding(FocusAnswer.no) ?? answer.no,
+                    onPressed: answerable && answer.onNo != null
+                        ? () => unawaited(_no(answer))
+                        : null,
+                  );
+            // What pressing does: where typed words go, once there are
+            // some; with none, what the yes agrees with, unless the
+            // keyboard is up and the thread needs the room.
+            final line = words || !_focus.hasFocus
+                ? focusDockLine(answer, words: words, tap: true)
+                : null;
+            final lineText = line == null
+                ? null
+                : Padding(
+                    padding: const EdgeInsets.only(bottom: Space.s),
+                    child: MediaQuery.withClampedTextScaling(
+                      maxScaleFactor: phoneTitleTextScale,
+                      child: Text(
+                        line,
+                        key: const ValueKey('phone-dock-line'),
+                        textAlign: TextAlign.center,
+                        style: TypeScale.of(context).caption
+                            .copyWith(color: palette.textMuted),
+                      ),
+                    ),
+                  );
+            final row = _row(context, noButton, yesButton);
+            // The buttons stay; what's above them scrolls when the
+            // answer is taller than its room.
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Flexible(
+                  child: SingleChildScrollView(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        ?fileNote,
+                        if (fieldRow != null) ...[
+                          fieldRow,
+                          const SizedBox(height: Space.s),
+                        ],
+                        ?lineText,
+                      ],
+                    ),
+                  ),
                 ),
-              );
-            },
-          ),
+                row,
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  /// The thumb row: the no and the yes side by side, the yes wider; at the
+  /// accessibility sizes (the keyboard down), or when a label wouldn't
+  /// fit, stacked, the yes at the bottom, nearest the thumb.
+  Widget _row(BuildContext context, Button? noButton, Button yesButton) {
+    // With the keyboard up the height is what's short: side by side
+    // whenever both fit, the no's words too at these sizes.
+    final large = largeText(context);
+    if ((large && !_focus.hasFocus) ||
+        !_fits(context, yesButton.label, noButton == null ? 1 : 0.6) ||
+        (large && noButton != null && !_fits(context, noButton.label, 0.4))) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (noButton != null) ...[noButton, const SizedBox(height: Space.s)],
+          yesButton,
+        ],
+      );
+    }
+    return SizedBox(
+      height: phoneThumbRow,
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // The no and the yes 2:3.
+          if (noButton != null) ...[
+            Expanded(flex: 2, child: noButton),
+            const SizedBox(width: Space.s),
+          ],
+          Expanded(flex: 3, child: yesButton),
         ],
       ),
     );
+  }
+
+  /// Whether a button's [label] fits its [share] of the row on one line:
+  /// a long yes ("Add and give to Leo") is never cut, the two stack
+  /// instead. The no's words are short by design, but not at the largest
+  /// sizes.
+  bool _fits(BuildContext context, String label, double share) {
+    final width = MediaQuery.sizeOf(context).width - Space.l * 2 - Space.s;
+    final painter = TextPainter(
+      text: TextSpan(text: label, style: TypeScale.of(context).emphasis),
+      textDirection: TextDirection.ltr,
+      textScaler: MediaQuery.textScalerOf(context),
+      maxLines: 1,
+    )..layout();
+    final wide = painter.width;
+    painter.dispose();
+    return wide <= width * share - Space.l * 2;
   }
 }
 

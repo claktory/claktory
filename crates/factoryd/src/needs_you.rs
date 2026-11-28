@@ -217,6 +217,8 @@ struct Row {
     codes_kept_as: String,
     /// SEALED: the file.
     sealed_path: String,
+    /// SERVER_JOIN: the request.
+    server_join: Option<v1::ServerJoinRecord>,
     /// Its agent's name when it happened, for one deleted since.
     name_then: String,
     /// All the text a search looks in, lowercase.
@@ -267,6 +269,8 @@ struct SecretOutcome {
     outcome: v1::NeedsYouSecretOutcome,
     /// The secret it got, by name.
     given_name: String,
+    /// ADMIN, given: the admin agent's line on why that secret fits.
+    given_why: String,
     /// ADMIN: the admin agent it was left to.
     admin: String,
     /// GENERATED or IMPORTED: given to no one (the vault's "generated"
@@ -297,9 +301,14 @@ impl SecretOutcome {
             _ => return SecretOutcome::default(),
         };
         let admin = if outcome == Secret::Admin { admin } else { String::new() };
-        let given_name = if outcome == Secret::Admin { String::new() } else { given_name };
+        let admin_gave = outcome == Secret::Admin && state == "granted";
+        let given_name = if outcome == Secret::Admin && !admin_gave { String::new() } else { given_name };
+        let given_why = match new.get("given_why") {
+            Some(Value::String(why)) if admin_gave => why.clone(),
+            _ => String::new(),
+        };
         let to_no_one = matches!(outcome, Secret::Generated | Secret::Imported) && state == "generated";
-        SecretOutcome { outcome, given_name, admin, to_no_one }
+        SecretOutcome { outcome, given_name, given_why, admin, to_no_one }
     }
 }
 
@@ -385,6 +394,7 @@ impl Row {
             action_error: String::new(),
             codes_kept_as: String::new(),
             sealed_path: String::new(),
+            server_join: None,
             name_then: String::new(),
             search: String::new(),
         }
@@ -731,6 +741,7 @@ fn from_factory(
     from_recovery_key_changes(db, window, found)?;
     from_browser_switches(db, window, names, found)?;
     from_seals(db, window, names, found)?;
+    from_server_joins(db, window, found)?;
     Ok(())
 }
 
@@ -745,6 +756,26 @@ fn from_seals(db: &Connection, window: &Window, names: &HashMap<String, String>,
         row.sealed_path = seal.path.clone();
         row.name_then = seal.agent_name.clone();
         row.searched(&[&seal.note, &seal.path])
+    });
+    Ok(())
+}
+
+/// Computers' requests to join the account that stopped waiting
+/// (`account::joins`), with no card here: Claktory's sentence, and the
+/// request as the person's devices showed it.
+fn from_server_joins(db: &Connection, window: &Window, found: &mut Found) -> rusqlite::Result<()> {
+    let joins = crate::account::joins::between(db, window.since, window.before, i64::from(MAX_SCAN) + 1)?;
+    found.changes(joins, |join| {
+        let outcome = match join.record.ended() {
+            v1::ServerJoinEnded::Approved => Outcome::Approved,
+            v1::ServerJoinEnded::Declined => Outcome::Denied,
+            _ => Outcome::Failed,
+        };
+        let mut row = Row::new(Kind::ServerJoin, format!("join:{}", join.id), String::new(), outcome, join.asked_ms, join.decided_ms);
+        row.title = cut(join.title(), MAX_TITLE);
+        let record = &join.record;
+        let row = row.searched(&[&record.name, &record.platform, &record.network, &record.place, &record.answered_by]);
+        Row { server_join: Some(join.record), ..row }
     });
     Ok(())
 }
@@ -1373,12 +1404,14 @@ impl Factory {
                     step_stopped: row.procedure.stopped,
                     secret_outcome: row.secret.outcome.into(),
                     secret_given_name: row.secret.given_name,
+                    secret_given_why: row.secret.given_why,
                     secret_to_no_one: row.secret.to_no_one,
                     command: row.command,
                     handoff: row.handoff,
                     action_error: row.action_error,
                     codes_kept_as: row.codes_kept_as,
                     sealed_path: row.sealed_path,
+                    server_join: row.server_join,
                 }
             })
             .collect();

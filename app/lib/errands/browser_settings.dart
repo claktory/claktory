@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -12,8 +13,10 @@ import '../extensions.dart' show logTime;
 import '../forms.dart' show FormFrame;
 import '../identity.dart';
 import '../markdown.dart' show CodeBlock;
+import '../message_time.dart' show clockTime;
 import '../mobile/lines.dart';
 import '../mobile/metrics.dart' show TypeScale;
+import '../notification_settings.dart' show NotificationSwitch, minutesOfDay;
 import '../mobile/presentation.dart' show SheetAction, showActions;
 import '../protocol/factory/v1/factory.pb.dart';
 import '../scope.dart';
@@ -91,7 +94,7 @@ class _CopyableState extends State<_Copyable> {
 
   @override
   Widget build(BuildContext context) => ActionLine(
-    lead: CodeBlock(widget.text),
+    lead: CodeBlock(widget.text, copy: false),
     action: Button(
       label: _copied ? 'Copied' : 'Copy',
       onPressed: () {
@@ -140,6 +143,8 @@ class AgentBrowserSettings extends StatelessWidget {
         else
           for (final agent in agents)
             AgentBrowserRow(key: ValueKey(agent.id), agent: agent),
+        heading('Browser hours'),
+        _Hours(browser: browser),
         heading('Time zone and languages'),
         _Locale(browser: browser),
         heading('Browser log'),
@@ -295,6 +300,7 @@ class _AgentBrowserRowState extends State<AgentBrowserRow> {
       actions: [
         for (final host in sites.keys)
           SheetAction('Sign out of $host', 'site:$host'),
+        const SheetAction('Browser hours…', 'hours'),
         const SheetAction('Delete browser data…', 'delete'),
         const SheetAction('Turn off browser…', 'off', destructive: true),
       ],
@@ -307,6 +313,16 @@ class _AgentBrowserRowState extends State<AgentBrowserRow> {
           await session.signOut(agentId: agent.id, site: origin);
         }
       });
+    } else if (action == 'hours') {
+      await showModal(
+        context,
+        (context, close) => AgentBrowserHoursForm(
+          agent: agent,
+          browser: browserOf(workspace, agent.id),
+          defaults: workspace.agentBrowser,
+          close: close,
+        ),
+      );
     } else if (action == 'delete') {
       final sure = await showActions<bool>(
         context,
@@ -330,6 +346,11 @@ class _AgentBrowserRowState extends State<AgentBrowserRow> {
     final backend = AppScope.of(context);
     final agent = widget.agent;
     final hosts = signedInHosts(backend.workspace.workspace, agent.id);
+    final browser = browserOf(backend.workspace.workspace, agent.id);
+    final h24 = MediaQuery.maybeAlwaysUse24HourFormatOf(context) ?? true;
+    final own = browser != null && browser.ownHours
+        ? 'Own hours: ${hoursRange(browser, h24: h24)}'
+        : null;
     return Padding(
       padding: const EdgeInsets.only(bottom: Space.s),
       child: Column(
@@ -354,6 +375,16 @@ class _AgentBrowserRowState extends State<AgentBrowserRow> {
                       signedInText(hosts),
                       style: type.caption.copyWith(color: palette.textMuted),
                     ),
+                    LookOnlyLine(
+                      of: () =>
+                          browserOf(backend.workspace.workspace, agent.id),
+                      style: type.caption.copyWith(color: palette.textMuted),
+                    ),
+                    if (own != null)
+                      Text(
+                        own,
+                        style: type.caption.copyWith(color: palette.textMuted),
+                      ),
                   ],
                 ),
               ),
@@ -386,6 +417,410 @@ class _AgentBrowserRowState extends State<AgentBrowserRow> {
             ErrorLine(error, about: "Couldn't change ${agent.name}'s browser"),
         ],
       ),
+    );
+  }
+}
+
+/// [minute] after midnight as a clock reads it ("07:00", "7:00 AM"), its
+/// start and end "midnight".
+String hoursClock(int minute, {bool h24 = true}) =>
+    minute % 1440 == 0 ? 'midnight' : minutesOfDay(minute, h24: h24);
+
+/// When [browser]'s hours let agents act: "from 07:00 until midnight", or
+/// "at any time" without hours.
+String hoursText(AgentBrowser browser, {bool h24 = true}) => browser.hasHours()
+    ? 'from ${hoursClock(browser.hours.fromMinute, h24: h24)} until '
+          '${hoursClock(browser.hours.untilMinute, h24: h24)}'
+    : 'at any time';
+
+/// [browser]'s hours as a range: "07:00–midnight", or "any time" without
+/// hours.
+String hoursRange(AgentBrowser browser, {bool h24 = true}) => browser.hasHours()
+    ? '${hoursClock(browser.hours.fromMinute, h24: h24)}–'
+          '${hoursClock(browser.hours.untilMinute, h24: h24)}'
+    : 'any time';
+
+/// An agent's browser outside its hours, when it can act again: "Can only
+/// look until 07:00". In [zone], the time zone the hours are in (Claktory's
+/// browser's), named as the hours' note names it, when [deviceZone], this
+/// device's, is known to be another; else on this device's clock. Null while
+/// it can act.
+String? lookOnlyLine(
+  AgentBrowser? browser, {
+  bool h24 = true,
+  String zone = '',
+  String? deviceZone,
+}) {
+  if (browser == null || !browser.lookOnly) return null;
+  final until = browser.hoursChangeMs.toInt();
+  if (until <= 0) return 'Can only look';
+  if (browser.hasHours() &&
+      zone.isNotEmpty &&
+      deviceZone != null &&
+      zone != deviceZone) {
+    return 'Can only look until '
+        '${hoursClock(browser.hours.fromMinute, h24: h24)}, in '
+        '${zone.replaceAll('_', ' ')} time';
+  }
+  final at = DateTime.fromMillisecondsSinceEpoch(until);
+  return 'Can only look until '
+      '${at.hour == 0 && at.minute == 0 ? 'midnight' : clockTime(until, h24: h24)}';
+}
+
+/// [lookOnlyLine] for the browser [of] gives, with this device's time
+/// zone; nothing while it can act.
+class LookOnlyLine extends StatefulWidget {
+  const LookOnlyLine({
+    super.key,
+    required this.of,
+    required this.style,
+    this.textKey,
+    this.padding = EdgeInsets.zero,
+  });
+
+  final AgentBrowser? Function() of;
+  final TextStyle style;
+
+  /// Around the line, while it shows.
+  final EdgeInsets padding;
+
+  /// The line's own key, while it shows.
+  final Key? textKey;
+
+  @override
+  State<LookOnlyLine> createState() => _LookOnlyLineState();
+}
+
+class _LookOnlyLineState extends State<LookOnlyLine> {
+  String? _deviceZone;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    unawaited(_ask());
+  }
+
+  Future<void> _ask() async {
+    final zone = await AgentBrowserSession.of(AppScope.of(context)).timeZone();
+    if (mounted && zone != _deviceZone) setState(() => _deviceZone = zone);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final store = AppScope.of(context).workspace;
+    return ListenableBuilder(
+      listenable: store,
+      builder: (context, _) {
+        final line = lookOnlyLine(
+          widget.of(),
+          h24: MediaQuery.maybeAlwaysUse24HourFormatOf(context) ?? true,
+          zone: store.workspace.agentBrowser.timeZone,
+          deviceZone: _deviceZone,
+        );
+        return line == null
+            ? const SizedBox.shrink()
+            : Padding(
+                padding: widget.padding,
+                child: Text(line, key: widget.textKey, style: widget.style),
+              );
+      },
+    );
+  }
+}
+
+/// What browser hours' times are in: the browser's time zone, named when
+/// it isn't [deviceZone], this device's.
+String hoursZoneNote(AgentBrowser browser, String? deviceZone) {
+  if (browser.timeZone.isEmpty) {
+    return ', in the time zone of the computer Claktory runs on';
+  }
+  if (browser.timeZone == deviceZone) return '';
+  return ', in ${browser.timeZone.replaceAll('_', ' ')} time';
+}
+
+/// The hours agents start with when the person turns them on.
+final _usualHours = BrowserHours(fromMinute: 7 * 60, untilMinute: 24 * 60);
+
+/// The default browser hours: any time, or from and until, each change
+/// sent at once; the Workspace that follows shows it.
+class _Hours extends StatefulWidget {
+  const _Hours({required this.browser});
+
+  final AgentBrowser browser;
+
+  @override
+  State<_Hours> createState() => _HoursState();
+}
+
+class _HoursState extends State<_Hours> {
+  String? _deviceZone;
+  String? _error;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    unawaited(_ask());
+  }
+
+  Future<void> _ask() async {
+    final zone = await AgentBrowserSession.of(AppScope.of(context)).timeZone();
+    if (mounted && zone != _deviceZone) setState(() => _deviceZone = zone);
+  }
+
+  Future<void> _set(BrowserHours? hours) async {
+    setState(() => _error = null);
+    try {
+      await AgentBrowserSession.of(AppScope.of(context)).setHours(hours: hours);
+    } on RequestFailure catch (failure) {
+      if (mounted) setState(() => _error = failure.message);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final browser = widget.browser;
+    final h24 = MediaQuery.maybeAlwaysUse24HourFormatOf(context) ?? true;
+    final hours = browser.hours;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        NotificationSwitch(
+          label: 'Only at set hours',
+          note: browser.hasHours()
+              ? 'Agents can act ${hoursText(browser, h24: h24)}'
+                    '${hoursZoneNote(browser, _deviceZone)}. Outside these '
+                    "hours they can only look at what's open."
+              : 'Agents can act at any time.',
+          value: browser.hasHours(),
+          onChanged: (on) => unawaited(_set(on ? _usualHours : null)),
+        ),
+        if (browser.hasHours()) ...[
+          LookOnlyLine(
+            of: () => AppScope.of(context).workspace.workspace.agentBrowser,
+            textKey: const ValueKey('browser-hours-look-only'),
+            padding: const EdgeInsets.only(left: Space.xl, top: Space.xs),
+            style: TypeScale.of(context).caption
+                .copyWith(color: Palette.of(context).textMuted),
+          ),
+          const SizedBox(height: Space.s),
+          Padding(
+            padding: const EdgeInsets.only(left: Space.xl),
+            child: BrowserHoursTimes(
+              from: hours.fromMinute,
+              until: hours.untilMinute,
+              onChanged: (from, until) => unawaited(
+                _set(BrowserHours(fromMinute: from, untilMinute: until)),
+              ),
+            ),
+          ),
+        ],
+        if (_error case final error?)
+          ErrorLine(error, about: "Couldn't change the browser hours"),
+      ],
+    );
+  }
+}
+
+/// Browser hours' From and Until, each a choice of half hours (the time
+/// set added when it isn't one); never the other's time, since the hours
+/// can't start and end at once.
+class BrowserHoursTimes extends StatelessWidget {
+  const BrowserHoursTimes({
+    super.key,
+    required this.from,
+    required this.until,
+    required this.onChanged,
+  });
+
+  final int from;
+  final int until;
+  final void Function(int from, int until) onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final h24 = MediaQuery.maybeAlwaysUse24HourFormatOf(context) ?? true;
+    final phone = isPhoneLayout(context);
+    final labelStyle = TypeScale.of(context).body
+        .copyWith(color: palette.textMuted);
+    // Both labels as wide as the wider, so the boxes line up when Until
+    // goes under From (a phone), at any text size.
+    double wide(String label) {
+      final painter = TextPainter(
+        text: TextSpan(text: label, style: labelStyle),
+        textDirection: Directionality.of(context),
+        textScaler: MediaQuery.textScalerOf(context),
+        maxLines: 1,
+      )..layout();
+      final width = painter.width;
+      painter.dispose();
+      return width;
+    }
+
+    final labelWidth = math.max(
+      40.0,
+      math.max(wide('From'), wide('Until')).ceilToDouble(),
+    );
+    Widget pick(
+      String label,
+      int value,
+      List<int> times,
+      ValueChanged<int> onPicked,
+    ) => Wrap(
+      spacing: Space.s,
+      runSpacing: Space.xs,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        SizedBox(
+          width: labelWidth,
+          child: Text(label, style: labelStyle),
+        ),
+        SizedBox(
+          width: phone ? 160 : 120,
+          child: Select(
+            title: label,
+            value: value,
+            options: [
+              for (final minute in {value, ...times}.toList()..sort())
+                SelectOption(minute, hoursClock(minute, h24: h24)),
+            ],
+            onChanged: (minute) {
+              if (minute != value) onPicked(minute);
+            },
+          ),
+        ),
+      ],
+    );
+    return Wrap(
+      spacing: Space.l,
+      runSpacing: Space.s,
+      children: [
+        pick('From', from, [
+          for (var minute = 0; minute < 1440; minute += 30)
+            if (minute != until % 1440) minute,
+        ], (picked) => onChanged(picked, until)),
+        pick('Until', until, [
+          for (var minute = 30; minute <= 1440; minute += 30)
+            if (minute % 1440 != from % 1440) minute,
+        ], (picked) => onChanged(from, picked)),
+      ],
+    );
+  }
+}
+
+/// How an agent's browser hours are set: as the default, its own, or any
+/// time.
+enum _HoursChoice { usual, own, anyTime }
+
+/// One agent's browser hours: the same as the default, its own from and
+/// until, or any time.
+class AgentBrowserHoursForm extends StatefulWidget {
+  const AgentBrowserHoursForm({
+    super.key,
+    required this.agent,
+    required this.browser,
+    required this.defaults,
+    required this.close,
+  });
+
+  final Agent agent;
+
+  /// Its browser's entry, with the hours in effect for it; null before it
+  /// has one, on the default.
+  final AgentBrowser? browser;
+
+  /// The machine-wide browser, with the default hours.
+  final AgentBrowser defaults;
+  final VoidCallback close;
+
+  @override
+  State<AgentBrowserHoursForm> createState() => _AgentBrowserHoursFormState();
+}
+
+class _AgentBrowserHoursFormState extends State<AgentBrowserHoursForm> {
+  late var _choice = switch (widget.browser) {
+    final browser? when browser.ownHours =>
+      browser.hasHours() ? _HoursChoice.own : _HoursChoice.anyTime,
+    _ => _HoursChoice.usual,
+  };
+  late var _from = _start.fromMinute;
+  late var _until = _start.untilMinute;
+  var _saving = false;
+  String? _error;
+
+  /// The hours the times start at: its own, the default's, or the usual.
+  BrowserHours get _start => switch (widget.browser) {
+    final browser? when browser.ownHours && browser.hasHours() => browser.hours,
+    _ when widget.defaults.hasHours() => widget.defaults.hours,
+    _ => _usualHours,
+  };
+
+  Future<void> _save() async {
+    if (_saving) return;
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    final session = AgentBrowserSession.of(AppScope.of(context));
+    final id = widget.agent.id;
+    try {
+      await switch (_choice) {
+        _HoursChoice.usual => session.setHours(agentId: id, useDefault: true),
+        _HoursChoice.anyTime => session.setHours(agentId: id),
+        _HoursChoice.own => session.setHours(
+          agentId: id,
+          hours: BrowserHours(fromMinute: _from, untilMinute: _until),
+        ),
+      };
+      widget.close();
+    } on RequestFailure catch (failure) {
+      if (mounted) {
+        setState(() {
+          _saving = false;
+          _error = failure.message;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final name = widget.agent.name;
+    final h24 = MediaQuery.maybeAlwaysUse24HourFormatOf(context) ?? true;
+    return FormFrame(
+      title: "$name's browser hours",
+      body: "Outside these hours, $name can only look at what's open.",
+      error: _error,
+      submitLabel: 'Save',
+      onSubmit: _saving ? null : _save,
+      onCancel: widget.close,
+      fields: [
+        Field(
+          label: 'Can act',
+          child: Select<_HoursChoice>(
+            title: 'Can act',
+            value: _choice,
+            options: [
+              SelectOption(
+                _HoursChoice.usual,
+                'Default (${hoursRange(widget.defaults, h24: h24)})',
+              ),
+              const SelectOption(_HoursChoice.own, 'At set hours'),
+              const SelectOption(_HoursChoice.anyTime, 'At any time'),
+            ],
+            onChanged: (choice) => setState(() => _choice = choice),
+          ),
+        ),
+        if (_choice == _HoursChoice.own)
+          BrowserHoursTimes(
+            from: _from,
+            until: _until,
+            onChanged: (from, until) => setState(() {
+              _from = from;
+              _until = until;
+            }),
+          ),
+      ],
     );
   }
 }

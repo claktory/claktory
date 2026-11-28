@@ -22,6 +22,7 @@ import 'dart:async';
 
 import 'package:flutter/widgets.dart';
 
+import 'account.dart' show showEmailSignIn;
 import 'backend.dart';
 import 'card_answer.dart' show CardAnswer, PublishesAnswer;
 import 'connections.dart' show Connections, RemoteFactory;
@@ -39,6 +40,7 @@ import 'identity.dart';
 import 'message_time.dart' show clockTime;
 import 'mobile/metrics.dart' show TypeScale;
 import 'move_approval.dart' show fingerprintGroups;
+import 'people/people_view.dart' show peopleAvailable, showPeople;
 import 'protocol/factory/v1/factory.pb.dart';
 import 'scope.dart';
 import 'settings_view.dart' show thisDeviceTitle;
@@ -366,16 +368,26 @@ class JoinWatch extends ChangeNotifier {
     }
   }
 
-  /// Every 10 seconds while one rang that still has time and something
-  /// shows it, so "9 min left" counts down where it is.
+  /// Every 10 seconds while one rang that still has time, or isn't fetched
+  /// yet, and something shows it: "9 min left" counts down where it is,
+  /// and one not fetched or still waiting as last fetched is fetched
+  /// again, so its row says how it was answered on another device before
+  /// this Claktory hears and the bell stops.
   void _ticking() {
     final now = DateTime.now();
+    final rung = joinsWaiting(_backend.workspace.workspace);
     final counting =
         hasListeners &&
-        joinsWaiting(_backend.workspace.workspace)
-            .any((id) => (_requests[id]?.left(now) ?? 0) > 0);
+        rung.any((id) {
+          final request = _requests[id];
+          return request == null || request.left(now) > 0;
+        });
     if (counting && _tick == null) {
       _tick = Timer.periodic(const Duration(seconds: 10), (_) {
+        final unanswered = joinsWaiting(_backend.workspace.workspace).any(
+          (id) => _outcomes[id] == null && (_requests[id]?.waiting ?? true),
+        );
+        if (unanswered) unawaited(look());
         notifyListeners();
         _ticking();
       });
@@ -524,6 +536,10 @@ class _AccountJoinCardState extends State<AccountJoinCard>
   var _connect = true;
   String? _error;
 
+  /// Refused because this device isn't one of the account's Messages
+  /// devices yet: People adds it, then it approves.
+  var _notOnMessages = false;
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
@@ -584,10 +600,10 @@ class _AccountJoinCardState extends State<AccountJoinCard>
   /// Welcome's cannot_approve: a device paired with a code before it
   /// showed the account, say).
   String? _whyNot(JoinRequest request) {
+    // Signed in through this Mac's own Claktory: its email sign-in, here.
     if (!request.mayApprove) {
-      return "This device can't approve it: it signed in to your account "
-          'through a Claktory. Approve it on a device you signed in to with '
-          'your email.';
+      return 'To approve it on this $thisDeviceKind, sign in with your email '
+          'first.';
     }
     final cannot = _backend.cannotApprove.value;
     return cannot.isEmpty ? null : cannot;
@@ -618,6 +634,7 @@ class _AccountJoinCardState extends State<AccountJoinCard>
     setState(() {
       _busy = true;
       _error = null;
+      _notOnMessages = false;
     });
     try {
       // The person, deliberately, on this device: nothing goes before.
@@ -670,8 +687,7 @@ class _AccountJoinCardState extends State<AccountJoinCard>
         OwnerAuthFailure.failed =>
           "This device couldn't confirm it's you, so nothing was approved.",
         OwnerAuthFailure.unavailable =>
-          'To approve here, set up a passcode, Touch ID or a login password '
-              'on this device first.',
+          'To approve here, set up $ownerLockToSetUp on this device first.',
       });
     } on UnimplementedError {
       _say("This device can't approve new Claktories yet.");
@@ -687,6 +703,12 @@ class _AccountJoinCardState extends State<AccountJoinCard>
     } finally {
       if (mounted) setState(() => _busy = false);
     }
+  }
+
+  /// Signs this Mac in by email, then asks whether it may approve now.
+  Future<void> _signInByEmail() async {
+    await showEmailSignIn(context);
+    await _watch.look();
   }
 
   /// Connects to the Claktory that joined once the account lists it: its
@@ -718,6 +740,7 @@ class _AccountJoinCardState extends State<AccountJoinCard>
     setState(() {
       _busy = true;
       _error = null;
+      _notOnMessages = false;
     });
     try {
       await _approvals.decide(request.id, {
@@ -747,7 +770,12 @@ class _AccountJoinCardState extends State<AccountJoinCard>
       case 'expired_token' || 'not_found':
         _watch.settle(widget.id, _expiredWords);
       default:
+        _notOnMessages = error.code == 'not_on_messages_devices';
         _say(switch (error.code) {
+          'not_on_messages_devices' =>
+            'First add this $thisDeviceKind to Your devices in People: on a '
+                'device already there, choose Add a device… in People. Then '
+                'approve this again.',
           'not_allowed_to_approve' =>
             "This device can't approve it. Approve it on a device you signed "
                 "in to with your email that's connected to one of your "
@@ -954,12 +982,23 @@ class _AccountJoinCardState extends State<AccountJoinCard>
             null => null,
           },
           quiet: [
+            if (_notOnMessages && peopleAvailable(_backend.workspace.workspace))
+              Button(
+                label: 'Open People',
+                onPressed: () => showPeople(context),
+              ),
             Button(
               label: 'Decline',
               onPressed: _busy || !_waiting ? null : _decline,
             ),
           ],
-          primary: _whyNot(request) == null
+          primary: !request.mayApprove
+              ? Button(
+                  label: 'Sign in with email…',
+                  primary: true,
+                  onPressed: _busy || !_waiting ? null : _signInByEmail,
+                )
+              : _whyNot(request) == null
               ? Button(
                   label: _busy ? 'Approving…' : 'Approve',
                   primary: true,

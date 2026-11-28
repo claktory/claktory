@@ -8,6 +8,7 @@ import '../find.dart' show FindSessions;
 import '../layout.dart';
 import '../panes.dart' show pageKinds;
 import '../scope.dart' show AppPage;
+import '../settings_view.dart' show SectionSearch;
 import '../protocol/factory/v1/factory.pb.dart';
 import 'columns.dart';
 import 'document_host.dart' show DocumentPanel, documentKind;
@@ -96,6 +97,8 @@ List<WorkbenchCommand> workbenchCommands({
       settings != null &&
       settings.mounted &&
       (agent == null || focused?.leaf.kind == pageKinds[AppPage.settings]);
+  final searchSection =
+      searchSettings && SectionSearch.maybeOf(settings)?.own != null;
 
   return [
     WorkbenchCommand(
@@ -139,7 +142,11 @@ List<WorkbenchCommand> workbenchCommands({
     WorkbenchCommand(
       id: 'find',
       // One word, whatever's read: the list names keys.
-      title: searchSettings ? 'Search Settings' : 'Find',
+      title: searchSection
+          ? 'Search Activity'
+          : searchSettings
+          ? 'Search Settings'
+          : 'Find',
       keys: const SingleActivator(LogicalKeyboardKey.keyF, meta: true),
       run: searchSettings
           ? () =>

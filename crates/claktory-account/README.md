@@ -37,6 +37,10 @@ same report is at `/account/admin` for the `--admin-email` addresses.
 `claktory-account ai-reports --db account.db` prints the replies people
 reported with Report this reply that are still kept (30 days), oldest
 first, 50 at a time (`--after ID` for the next); it only reads.
+`claktory-account delete-account --db account.db --email ADDRESS --confirm
+ADDRESS` deletes that account as its owner's Delete account does, for one
+whose emails no one can read any more (an old store review address): it
+prints the counts it deletes, never the email, and `--dry-run` only counts.
 `--geoip FILE` takes a GeoIP city file (`.mmdb`: DB-IP's free "IP to City
 Lite", <https://db-ip.com/db/download/ip-to-city-lite>, CC BY 4.0, or
 GeoLite2 City) to know roughly where Claktories are.

@@ -303,7 +303,6 @@ void main() {
       await tester.enterText(values.first, 'matt.test@gmail.com');
       await settle(tester);
       expect(find.text('Enter GOOGLE_TEST_PASSWORD first.'), findsOneWidget);
-      expect(find.text('Other ways…'), findsOneWidget);
       await _shot(tester, 'secret-$where-one-value');
       await tester.enterText(values.last, 'correct horse');
       await settle(tester);

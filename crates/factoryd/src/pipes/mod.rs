@@ -281,6 +281,9 @@ pub(crate) struct Record {
     pub state: State,
     pub paused: Pause,
     pub created: i64,
+    /// When it entered its current state, or its current pause (ms since
+    /// 1970; 0 in pipes kept before it, until their next change).
+    pub state_since: i64,
     pub peer: Option<PeerRecord>,
     pub purpose: String,
     pub prompt: String,
@@ -652,7 +655,11 @@ pub(crate) fn change<R>(factory: &Factory, id: &str, edit: impl FnOnce(&mut Reco
         // turn void (`approval_card`).
         let before = (record.state == State::Approval).then(|| record.clone());
         let was = record.state;
+        let paused = record.paused;
         let result = edit(record);
+        if record.state != was || record.paused != paused {
+            record.state_since = now_ms();
+        }
         (result, record.clone(), before, was)
     };
     save(factory, &record);
@@ -1047,6 +1054,32 @@ fn messages_from(factory: &Factory, pipe: &str, from: u64, before: u64) -> (Vec<
     })
 }
 
+/// How many messages the loop breaker's card quotes.
+const LOOP_QUOTED: i64 = 3;
+
+/// The last messages that passed through the pipe, oldest first, as the
+/// person's app shows them: what the agents said before the loop breaker
+/// paused it.
+fn loop_messages(factory: &Factory, pipe: &str) -> Vec<v1::PipeMessage> {
+    let read = || -> rusqlite::Result<Vec<Message>> {
+        let db = factory.store.db();
+        let mut statement = db.prepare(&format!(
+            "SELECT {COLUMNS} FROM pipe_messages WHERE pipe = ?1 AND state IN ('{}', '{}', '{}') ORDER BY seq DESC LIMIT ?2",
+            MessageState::Queued.as_str(),
+            MessageState::Delivered.as_str(),
+            MessageState::Received.as_str(),
+        ))?;
+        let rows = statement.query_map(params![pipe, LOOP_QUOTED], read_message)?;
+        rows.collect()
+    };
+    let mut found = read().unwrap_or_else(|error| {
+        tracing::error!(%pipe, %error, "could not read a pipe's last messages");
+        Vec::new()
+    });
+    found.reverse();
+    found.iter().map(|message| for_person(factory, pipe, message)).collect()
+}
+
 /// How many of this side's agents' messages wait for the person to send them.
 pub(crate) fn waiting_outgoing(factory: &Factory, pipe: &str) -> u32 {
     counted(factory, pipe, &[Author::MyAgent], &[MessageState::Held], i64::MAX / 2)
@@ -1120,6 +1153,11 @@ pub(crate) fn view(factory: &Factory, inner: &Inner) -> (Vec<v1::Pipe>, String) 
             let (forward, reports) = handoff::pipe_view(factory, record);
             let (peer_waiting, peer_waiting_until_ms) = waiting::shown(record);
             v1::Pipe {
+                loop_messages: if record.state == State::Paused && record.paused == Pause::Loop {
+                    loop_messages(factory, &record.id)
+                } else {
+                    Vec::new()
+                },
                 held_agents: sealed::view(&inner.config, &records, record),
                 cant_limit: Vec::new(),
                 peer_waiting,
@@ -1130,6 +1168,7 @@ pub(crate) fn view(factory: &Factory, inner: &Inner) -> (Vec<v1::Pipe>, String) 
                 state: state_proto(record.state).into(),
                 paused: pause_proto(record.paused).into(),
                 created_ms: record.created,
+                state_since_ms: record.state_since,
                 peer: record.peer.as_ref().map(|peer| identity::peer(factory, &record.id, can_check, peer.to_proto())),
                 purpose: record.purpose.clone(),
                 prompt: record.prompt.clone(),
@@ -1387,13 +1426,15 @@ fn new_record(factory: &Factory, project: &str, name: &str, purpose: &str, state
         return Err(RequestError::UnknownProject(project.to_owned()));
     }
     let id = random_hex(16);
+    let now = now_ms();
     Ok(Record {
         folder: format!("{}-{}", slug(name), &id[..6]),
         id,
         name: name.to_owned(),
         project: project.to_owned(),
         state,
-        created: now_ms(),
+        created: now,
+        state_since: now,
         purpose: purpose.trim().to_owned(),
         next_seq: 1,
         quarantine_set: true,

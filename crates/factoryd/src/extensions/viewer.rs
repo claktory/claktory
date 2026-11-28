@@ -731,6 +731,110 @@ fn beside_chat(node: &mut v1::ViewNode, pane: &mut Option<v1::ViewNode>, fresh: 
     true
 }
 
+/// Opens `leaf` in `agent`'s layout as `show` does: the pane already
+/// showing the same (kind and path) is brought forward, or a new one goes
+/// beside the conversation, in place of the pane opened longest ago when
+/// the layout is full; it glows, so the person sees where. The pane's id,
+/// and what it took the place of.
+pub(crate) fn place(factory: &Factory, agent: &str, leaf: v1::ViewLeaf) -> Result<(String, Option<v1::ViewLeaf>), String> {
+    let (person, most) = {
+        let inner = factory.lock();
+        (inner.config.person().to_owned(), crate::config::open_panes(inner.state.max_open_panes) as usize)
+    };
+    let (kind, path_text) = (leaf.kind.clone(), leaf.path.clone());
+    let root = factory.viewer.layout(agent).unwrap_or_else(|| v1::ViewNode {
+        id: CHAT.to_owned(),
+        node: Some(Node::Leaf(v1::ViewLeaf { kind: CHAT.to_owned(), path: String::new(), title: String::new(), ..Default::default() })),
+    });
+    let open = leaves(&root).into_iter().find(|(_, leaf)| leaf.path == path_text && leaf.kind == kind).map(|(id, _)| id.to_owned());
+    // What a full layout's new pane took the place of.
+    let mut replaced: Option<v1::ViewLeaf> = None;
+    let pane = match open {
+        // Shown again, it counts as opened now (and is the last a full
+        // layout gives up).
+        Some(pane) => {
+            reopened(factory, agent, &pane).map_err(|error| format!("Couldn't save the layout: {error}"))?;
+            pane
+        }
+        None => {
+            let id = new_id(&root, "pane");
+            let node = v1::ViewNode { id: id.clone(), node: Some(Node::Leaf(leaf)) };
+            // A pane in focus stays so: the new one waits behind it.
+            let focus = factory.viewer.focus(agent);
+            // Full (every pane counts, whoever opened it: files, and pages
+            // such as Settings), the new one takes the place, size and spot
+            // of the pane opened longest ago, never the one in focus. A new
+            // id, so no device carries its place in the old file over.
+            let panes = leaves(&root).iter().filter(|(_, leaf)| leaf.kind != CHAT).count();
+            let root = if panes >= most {
+                let opened = factory.viewer.lock().get(agent).map(|kept| kept.opened.clone()).unwrap_or_default();
+                let Some((old, leaf)) = oldest(&root, &opened, &focus).map(|(old, leaf)| (old.to_owned(), leaf.clone())) else {
+                    return Err(format!(
+                        "The only pane beside this conversation is the one {person} expanded to fill the window, and Settings → Display lets it have {most}: show it again once they've closed that pane or allowed more."
+                    ));
+                };
+                let mut root = root;
+                replace(&mut root, &old, &node);
+                replaced = Some(leaf);
+                root
+            } else {
+                add_pane(root, node)
+            };
+            validate(&root).map_err(|why| format!("The layout couldn't take it: {why}"))?;
+            store_layout(factory, agent, Some(root), &focus).map_err(|error| format!("Couldn't save the layout: {error}"))?;
+            id
+        }
+    };
+    // The pane glows, so the person sees where it is.
+    factory.send(Body::Highlight(v1::Highlight {
+        targets: vec![v1::HighlightTarget { kind: "pane".to_owned(), id: format!("{agent}:{pane}") }],
+        text: String::new(),
+        from_agent_id: agent.to_owned(),
+        kind: v1::HighlightKind::Agent.into(),
+    }));
+    Ok((pane, replaced))
+}
+
+/// `node` without its panes of `kind`: a split left with one pane is that
+/// pane, and one with none is gone.
+fn without_kind(node: v1::ViewNode, kind: &str) -> Option<v1::ViewNode> {
+    match node.node {
+        Some(Node::Leaf(leaf)) if leaf.kind == kind => None,
+        Some(Node::Split(split)) => {
+            let weighted = split.weights.len() == split.children.len();
+            let mut children = Vec::new();
+            let mut weights = Vec::new();
+            for (at, child) in split.children.into_iter().enumerate() {
+                if let Some(child) = without_kind(child, kind) {
+                    children.push(child);
+                    if weighted {
+                        weights.push(split.weights[at]);
+                    }
+                }
+            }
+            match children.len() {
+                0 => None,
+                1 => children.pop(),
+                _ => Some(v1::ViewNode { id: node.id, node: Some(Node::Split(v1::ViewSplit { axis: split.axis, children, weights })) }),
+            }
+        }
+        other => Some(v1::ViewNode { id: node.id, node: other }),
+    }
+}
+
+/// Closes every pane of `kind` in `agent`'s layout; whether there was one.
+pub(crate) fn close_kind(factory: &Factory, agent: &str, kind: &str) -> Result<bool, RequestError> {
+    let Some(root) = factory.viewer.layout(agent) else { return Ok(false) };
+    if !leaves(&root).iter().any(|(_, leaf)| leaf.kind == kind) {
+        return Ok(false);
+    }
+    let focus = factory.viewer.focus(agent);
+    let root = without_kind(root, kind);
+    let focus = if root.as_ref().is_some_and(|root| leaves(root).iter().any(|(id, _)| *id == focus)) { focus } else { String::new() };
+    store_layout(factory, agent, root, &focus)?;
+    Ok(true)
+}
+
 #[derive(Deserialize)]
 struct ShowArgs {
     path: String,
@@ -746,11 +850,11 @@ const SHOW_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// layout) it's in.
 fn show(factory: &Factory, agent: &str, args: Value) -> Result<ToolResult, String> {
     let args: ShowArgs = serde_json::from_value(args).map_err(|error| error.to_string())?;
-    let (folder, person, most) = {
+    let (folder, person) = {
         let inner = factory.lock();
         let me = super::caller(&inner.config, agent)?;
         let folder = crate::runner::places(&factory.home, &inner.config, me, &[]).folder;
-        (folder, inner.config.person().to_owned(), crate::config::open_panes(inner.state.max_open_panes) as usize)
+        (folder, inner.config.person().to_owned())
     };
     let asked = args.path.trim();
     if asked.is_empty() {
@@ -782,62 +886,12 @@ fn show(factory: &Factory, agent: &str, args: Value) -> Result<ToolResult, Strin
         }
     };
     let path_text = path.display().to_string();
-    let root = factory.viewer.layout(agent).unwrap_or_else(|| v1::ViewNode {
-        id: CHAT.to_owned(),
-        node: Some(Node::Leaf(v1::ViewLeaf { kind: CHAT.to_owned(), path: String::new(), title: String::new(), ..Default::default() })),
-    });
-    let open = leaves(&root).into_iter().find(|(_, leaf)| leaf.path == path_text && leaf.kind == kind).map(|(id, _)| id.to_owned());
-    // What a full layout's new pane took the place of.
-    let mut replaced: Option<v1::ViewLeaf> = None;
-    let pane = match open {
-        // Shown again, it counts as opened now (and is the last a full
-        // layout gives up).
-        Some(pane) => {
-            reopened(factory, agent, &pane).map_err(|error| format!("Couldn't save the layout: {error}"))?;
-            pane
-        }
-        None => {
-            let id = new_id(&root, "pane");
-            let title = path.file_name().map_or_else(|| path_text.clone(), |name| name.to_string_lossy().into_owned());
-            let leaf = v1::ViewLeaf { kind: kind.to_owned(), path: path_text.clone(), title, ..Default::default() };
-            let node = v1::ViewNode { id: id.clone(), node: Some(Node::Leaf(leaf)) };
-            // A pane in focus stays so: the new one waits behind it.
-            let focus = factory.viewer.focus(agent);
-            // Full (every pane counts, whoever opened it: files, and pages
-            // such as Settings), the new one takes the place, size and spot
-            // of the pane opened longest ago, never the one in focus. A new
-            // id, so no device carries its place in the old file over.
-            let panes = leaves(&root).iter().filter(|(_, leaf)| leaf.kind != CHAT).count();
-            let root = if panes >= most {
-                let opened = factory.viewer.lock().get(agent).map(|kept| kept.opened.clone()).unwrap_or_default();
-                let Some((old, leaf)) = oldest(&root, &opened, &focus).map(|(old, leaf)| (old.to_owned(), leaf.clone())) else {
-                    return Err(format!(
-                        "The only pane beside this conversation is the one {person} expanded to fill the window, and Settings → Display lets it have {most}: show it again once they've closed that pane or allowed more."
-                    ));
-                };
-                let mut root = root;
-                replace(&mut root, &old, &node);
-                replaced = Some(leaf);
-                root
-            } else {
-                add_pane(root, node)
-            };
-            validate(&root).map_err(|why| format!("The layout couldn't take it: {why}"))?;
-            store_layout(factory, agent, Some(root), &focus).map_err(|error| format!("Couldn't save the layout: {error}"))?;
-            id
-        }
-    };
+    let title = path.file_name().map_or_else(|| path_text.clone(), |name| name.to_string_lossy().into_owned());
+    let (pane, replaced) = place(factory, agent, v1::ViewLeaf { kind: kind.to_owned(), path: path_text.clone(), title, ..Default::default() })?;
     // A phone that opens it gets its preview without waiting for it.
     if kind == "image" || kind == "video" || kind == "pdf" {
         crate::previews::ahead(factory.home.root(), &path);
     }
-    // The pane glows, so the person sees where it is.
-    factory.send(Body::Highlight(v1::Highlight {
-        targets: vec![v1::HighlightTarget { kind: "pane".to_owned(), id: format!("{agent}:{pane}") }],
-        text: String::new(),
-        from_agent_id: agent.to_owned(),
-        kind: v1::HighlightKind::Agent.into(),
-    }));
     let mut details = json!({"path": path_text, "kind": kind, "pane": pane, "agent": agent});
     let said = match &replaced {
         Some(old) => {
@@ -895,6 +949,23 @@ impl Extension for Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_a_kind_of_pane_leaves_the_rest_as_they_were() {
+        let leaf = |id: &str, kind: &str| v1::ViewNode { id: id.into(), node: Some(Node::Leaf(v1::ViewLeaf { kind: kind.into(), ..Default::default() })) };
+        let split = |id: &str, axis: v1::ViewAxis, children: Vec<v1::ViewNode>, weights: Vec<f64>| v1::ViewNode {
+            id: id.into(),
+            node: Some(Node::Split(v1::ViewSplit { axis: axis.into(), children, weights })),
+        };
+        let viewers = split("v", v1::ViewAxis::Column, vec![leaf("b", "browser"), leaf("t", "text"), leaf("i", "image")], vec![1.0, 2.0, 3.0]);
+        let root = split("r", v1::ViewAxis::Row, vec![leaf("c", CHAT), viewers], vec![2.0, 1.0]);
+        let left = without_kind(root.clone(), "browser").expect("the rest");
+        let expected = split("r", v1::ViewAxis::Row, vec![leaf("c", CHAT), split("v", v1::ViewAxis::Column, vec![leaf("t", "text"), leaf("i", "image")], vec![2.0, 3.0])], vec![2.0, 1.0]);
+        assert_eq!(left, expected);
+        let only = split("r", v1::ViewAxis::Row, vec![leaf("c", CHAT), leaf("b", "browser")], Vec::new());
+        assert_eq!(without_kind(only, "browser"), Some(leaf("c", CHAT)), "a split left with one pane is that pane");
+        assert_eq!(without_kind(root.clone(), "markdown"), Some(root), "nothing of that kind: as it was");
+    }
 
     fn leaf(id: &str, kind: &str, path: &str) -> v1::ViewNode {
         v1::ViewNode {

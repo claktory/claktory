@@ -27,3 +27,5 @@ Fixes go into the next release. Claktory offers each release in the app, and you
 ## How Claktory protects you
 
 What Claktory keeps on your computer, what goes over the network and how it's protected: [claktory.com/security](https://claktory.com/security).
+
+Who could attack Claktory, what each could get, what stops them and what doesn't: the [threat model](docs/THREAT-MODEL.md).

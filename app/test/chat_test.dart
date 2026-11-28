@@ -727,6 +727,24 @@ void main() {
         'Ana removed a device: Old phone',
       ],
     );
+    // A friend with no name: theirs, never "They's".
+    expect(
+      memberLines(
+        DmMembers(
+          joined: const [],
+          setUpAgain: const [],
+          added: [member('ana', 'qa-zva', DmLeafKind.claktory)],
+          removed: [member('ana', 'qa-zva', DmLeafKind.claktory)],
+          keyChanged: const [],
+        ),
+        me: 'matt',
+        friend: '',
+      ),
+      [
+        'Their Claktory qa-zva can now read this chat',
+        'Their Claktory qa-zva can no longer read this chat',
+      ],
+    );
   });
 
   test('this device removed by another of the person\'s says so, never '
@@ -1060,6 +1078,88 @@ void main() {
       await _settleHome();
     });
 
+    group("Matt's Claktory pins Ana's key from before she started over", () {
+      final before = List.filled(32, 5);
+      String told() => FakeDmDevice.claktorySays(
+        _channel,
+        _mini,
+        DmContent(
+          kind: 'claktory_pins',
+          clientMessageId: 'cp-${dmB64(before)}',
+          extraJson: jsonEncode({
+            'pins': [
+              {'account': 'ana', 'identity': dmB64(before)},
+            ],
+          }),
+        ),
+      );
+      int pinsToIt() => home.sends
+          .where(
+            (send) =>
+                dmB64(send.groupId) == _channel &&
+                (readFake(dmEnvelopeOf(send.envelope))['c']! as Map)['kind'] ==
+                    'pins',
+          )
+          .length;
+      Future<void> tell() async {
+        world.worker.deliver(_channel, told());
+        home.pull(_channel);
+        await _settleHome();
+      }
+
+      test('her key shows as changed from it, nothing goes to her until the '
+          'person has seen it, and then the pins move the Claktory', () async {
+        final thread = world.thread();
+        unawaited(thread.follow());
+        await _settleHome();
+        final shared = pinsToIt();
+        await tell();
+        expect(thread.keyChanged, isTrue);
+        expect(
+          world.matt.device.pin(account: 'ana')!.changedFrom,
+          Uint8List.fromList(before),
+        );
+        await thread.send('hi');
+        expect(thread.outgoing.single.problem, 'unencryptable');
+        expect(pinsToIt(), shared);
+        await thread.keySeen();
+        await _settleHome();
+        expect(thread.keyChanged, isFalse);
+        expect(pinsToIt(), greaterThan(shared));
+        thread.close();
+      });
+
+      test('verified here: no notice, and the pins go to it at once', () async {
+        final thread = world.thread();
+        unawaited(thread.follow());
+        await _settleHome();
+        await world.matt.e2ee.verify('ana');
+        await _settleHome();
+        final shared = pinsToIt();
+        await tell();
+        expect(thread.keyChanged, isFalse);
+        expect(pinsToIt(), greaterThan(shared));
+        thread.close();
+      });
+
+      test("the numbers don't match: back to the Claktory's key", () async {
+        final thread = world.thread();
+        unawaited(thread.follow());
+        await _settleHome();
+        final now = world.matt.device.pin(account: 'ana')!.identityPublic;
+        await tell();
+        expect(await world.matt.e2ee.undoKeyChange('ana'), isTrue);
+        // The service still gives the key she has now: shown again as a
+        // change, marked as the one that didn't match.
+        final pin = world.matt.device.pin(account: 'ana')!;
+        expect(
+          (dmB64(pin.identityPublic), dmB64(pin.changedFrom!), pin.mismatched),
+          (dmB64(now), dmB64(before), true),
+        );
+        thread.close();
+      });
+    });
+
     test("an agent's proposal shows once its message came from its "
         'Claktory through the home, on its way until then; approved, then '
         'sent through the home under its id, by its agent', () async {
@@ -1272,6 +1372,10 @@ void main() {
       await tester.pump(chatDraftAfter);
     }
 
+    Button sendAgain(WidgetTester tester) => tester.widget<Button>(
+      find.ancestor(of: find.text('Send again'), matching: find.byType(Button)),
+    );
+
     testWidgets('who, the history, and sending', (tester) async {
       await show(tester, _conversation());
       await world.fromAna(['message 1', 'message 2']);
@@ -1359,9 +1463,29 @@ void main() {
         ),
         findsOneWidget,
       );
+      // Written before the note was seen: not sent, and Send again waits
+      // for it.
+      await tester.enterText(find.byType(EditableText), 'hi Ana');
+      await tester.pump();
+      await tester.tap(find.text('Send'));
+      await settle(tester);
+      expect(sendAgain(tester).onPressed, isNull);
       await tester.tap(find.text('OK'));
       await settle(tester);
-      expect(find.textContaining('security key changed'), findsNothing);
+      expect(
+        find.textContaining(
+          'This happens when Ana sets up',
+          findRichText: true,
+        ),
+        findsNothing,
+      );
+      expect(sendAgain(tester).onPressed, isNotNull);
+      await tester.tap(find.text('Send again'));
+      await settle(tester);
+      await world.matt.e2ee.sync();
+      await settle(tester);
+      expect(find.text('Send again'), findsNothing);
+      expect(find.text('hi Ana'), findsOneWidget);
       await close(tester);
     });
 
@@ -2177,6 +2301,105 @@ void main() {
       await close(tester);
     });
 
+    testWidgets('a removed device still in the chat: not sent, said so, and '
+        'Send again seals it afresh once nothing holds the chat', (
+      tester,
+    ) async {
+      final home = FakeHome(world.worker);
+      world.matt.e2ee.home = home;
+      await world.matt.e2ee.sync();
+      await show(tester, _conversation());
+      home.answer = DmSendResult.DM_SEND_RESULT_REMOVED_DEVICE_IN_GROUP;
+      await tester.enterText(find.byType(EditableText), 'hello');
+      await tester.pump();
+      await tester.tap(find.text('Send'));
+      await settle(tester);
+      expect(
+        find.text(
+          "Not sent: this chat was being updated. Send it again once it's "
+          'done.',
+        ),
+        findsOneWidget,
+      );
+      final first = home.sends.last;
+
+      // While Ana's new key holds the chat, Send again waits.
+      final commits = 'POST groups/${world.group}/commits';
+      world.worker.refuse = (route) => route == commits
+          ? const AccountServiceError(503, 'unavailable', 'unavailable')
+          : null;
+      final tablet = FakeEndpoint(world.worker, 'ana', 'tablet')
+        ..skipSecrets(100);
+      await tablet.e2ee.start();
+      await tablet.e2ee.startNewKey();
+      await world.matt.e2ee.refreshKeys('ana');
+      await world.matt.e2ee.sync();
+      await settle(tester);
+      expect(
+        find.text("Waiting for Ana's new security key to finish."),
+        findsOneWidget,
+      );
+      expect(sendAgain(tester).onPressed, isNull);
+
+      world.worker.refuse = null;
+      await tablet.e2ee.sync();
+      await world.matt.e2ee.sync();
+      await settle(tester);
+      // Her new key, seen first, as for anything sent.
+      expect(sendAgain(tester).onPressed, isNull);
+      await tester.tap(find.text('OK'));
+      await settle(tester);
+      expect(sendAgain(tester).onPressed, isNotNull);
+      await tester.tap(find.text('Send again'));
+      await settle(tester);
+      await world.matt.e2ee.sync();
+      await settle(tester);
+      final again = home.sends.last;
+      expect(again.clientMessageId, isNot(first.clientMessageId));
+      expect(again.envelope, isNot(first.envelope));
+      expect(find.text('Send again'), findsNothing);
+      expect(find.text('hello'), findsOneWidget);
+      expect(find.text('Sent'), findsOneWidget);
+      await close(tester);
+    });
+
+    testWidgets("a device the person's Claktory doesn't list: it waits, "
+        'then, still not listed, is refused with Send again', (tester) async {
+      final home = FakeHome(world.worker);
+      world.matt.e2ee.home = home;
+      await world.matt.e2ee.sync();
+      await show(tester, _conversation());
+      home.answerFor = (send) =>
+          switch (readFake(dmEnvelopeOf(send.envelope))['c']) {
+            {'kind': 'text'} => DmSendResult.DM_SEND_RESULT_NOT_LISTED,
+            _ => null,
+          };
+      await tester.enterText(find.byType(EditableText), 'hello');
+      await tester.pump();
+      await tester.tap(find.text('Send'));
+      await settle(tester);
+      expect(
+        find.text(
+          'Waiting for your Claktory to finish adding this device. It goes '
+          "once it's done.",
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('Send again'), findsNothing);
+      world.matt.now += E2ee.notListedFor.inMilliseconds;
+      await tester.pump(FakeEndpoint.retryAfter);
+      await settle(tester);
+      expect(
+        find.text(
+          "Not sent: your Claktory doesn't know this device. If you just "
+          'added it, send it again.',
+        ),
+        findsOneWidget,
+      );
+      expect(sendAgain(tester).onPressed, isNotNull);
+      await close(tester);
+    });
+
     testWidgets("the friend's Claktory couldn't read it, someone having "
         'joined since: asked, and Resend sends it again (#451)', (
       tester,
@@ -2386,7 +2609,7 @@ void main() {
   });
 
   testWidgets("Needs you: an agent's messages to a friend, never their text; "
-      'Open chat opens the chat, where its card sends it', (tester) async {
+      'Go to chat opens the chat, where its card sends it', (tester) async {
     world.service.proposals.add(_proposal());
     chatApi = (_) => world.api();
     e2eeFor = (_) => world.matt.e2ee;
@@ -2435,14 +2658,14 @@ void main() {
     expect(
       find.descendant(
         of: find.byType(Button),
-        matching: find.text('Open chat'),
+        matching: find.text('Go to chat'),
       ),
       findsOneWidget,
     );
-    expect(find.text('Open chat'), findsOneWidget);
-    await tester.ensureVisible(find.text('Open chat'));
+    expect(find.text('Go to chat'), findsOneWidget);
+    await tester.ensureVisible(find.text('Go to chat'));
     await settle(tester);
-    await tester.tap(find.text('Open chat'));
+    await tester.tap(find.text('Go to chat'));
     await settle(tester);
     await pumpFrames(tester, const Duration(seconds: 1));
     await settle(tester);
@@ -2451,6 +2674,73 @@ void main() {
       find.text('June wants to send this to Ana · K7QF2M', findRichText: true),
       findsOneWidget,
     );
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(chatDraftAfter);
+  });
+
+  testWidgets('from People, opened from a place since rebuilt away (the '
+      'sidebar after a change): the chat opens over People', (tester) async {
+    addTearDown(() {
+      chatApi = null;
+      e2eeFor = null;
+      contactsApi = null;
+    });
+    chatApi = (_) => world.api();
+    e2eeFor = (_) => world.matt.e2ee;
+    await world.thread().load();
+    await world.fromAna(['message 1']);
+    contactsApi = (_) => ContactsApi(
+      UserAppsSession(
+        DeviceAccount(key: 'ab' * 32, email: 'matt@example.com'),
+        nonce: () => 'n',
+        call: (method, path, [body]) async =>
+            path.startsWith('/v1/apps/dms/contacts')
+            ? {
+                'contacts': [
+                  {
+                    'id': 'c1',
+                    'name': 'Ana',
+                    'avatar_seed': 'aaaa',
+                    'tag': 'K7QF2M',
+                    'conversation_id': 'v1',
+                    'generation': 3,
+                    'since_ms': _now,
+                  },
+                ],
+              }
+            : <String, Object?>{},
+      ),
+    );
+    final opener = ValueNotifier(0);
+    addTearDown(opener.dispose);
+    await Harness(workspace()).show(
+      tester,
+      size: const Size(1200, 900),
+      home: ValueListenableBuilder(
+        valueListenable: opener,
+        builder: (context, generation, _) => Builder(
+          key: ValueKey(generation),
+          builder: (context) => Center(
+            child: GestureDetector(
+              onTap: () => showPeople(context),
+              child: const Text('Open'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Open'));
+    await pumpFrames(tester, const Duration(seconds: 1));
+    expect(find.byType(PeopleView), findsOneWidget);
+    opener.value++;
+    await pumpFrames(tester);
+    await tester.tap(find.text('Message'));
+    await pumpFrames(tester, const Duration(seconds: 1));
+    expect(tester.takeException(), isNull);
+    expect(find.byType(ErrorWidget), findsNothing);
+    expect(find.byType(PeopleView), findsOneWidget);
+    expect(find.byType(ChatView), findsOneWidget);
+    expect(find.text('message 1').hitTestable(), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
     await tester.pump(chatDraftAfter);
   });

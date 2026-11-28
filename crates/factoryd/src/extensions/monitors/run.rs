@@ -327,7 +327,8 @@ fn trigger(factory: &Arc<Factory>, monitor: &mut Monitor, trigger: Trigger, now:
     };
     // Another agent's prompt carries what that agent read.
     crate::errands::relayed(factory, &monitor.agent, &monitor.created_by);
-    factory.deliver_event(&monitor.agent, text, event);
+    let origin = crate::activity::origin::of_monitor(factory, &monitor.agent, monitor.id);
+    factory.deliver_event_from(&monitor.agent, text, event, origin);
     monitor.last_fired = Some(now);
     monitor.carry.clear();
     monitor.cursor.last_after_carry = false;

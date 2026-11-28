@@ -205,6 +205,12 @@ pub(crate) fn cached(factory: &Factory) -> Option<v1::AgentBrowserSetup> {
     checked.and_then(|(_, answer)| answer)
 }
 
+/// `problem`, from the home alone (`crate::errands::turn_on`): never under
+/// the Factory's lock.
+pub(crate) fn check_now(home: &Path) -> Option<v1::AgentBrowserSetup> {
+    check(home, known_key().as_deref())
+}
+
 fn check(home: &Path, runner_key: Option<&str>) -> Option<v1::AgentBrowserSetup> {
     if cfg!(target_os = "linux") {
         linux(home, runner_key)

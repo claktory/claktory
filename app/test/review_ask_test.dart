@@ -61,7 +61,8 @@ void main() {
       "agent's conversation, expanded", (tester) async {
     final harness = await _inNeedsYou(tester, Harness(_workspace()));
     expect(find.text('threat-model.md'), findsOneWidget);
-    expect(find.text('~/factory/coordination/security'), findsOneWidget);
+    // Its folder by its project's name, never a full path.
+    expect(find.text('Factory › coordination › security'), findsOneWidget);
     expect(find.text('Your comments on it go to Fugo.'), findsOneWidget);
     expect(find.text('Approve'), findsOneWidget);
 
@@ -122,9 +123,11 @@ void main() {
       'Looks right',
     );
     await tester.pump();
-    expect(find.text('Approve'), findsNothing);
-    expect(find.text('Dismiss'), findsNothing);
-    await tester.tap(find.text('Submit'));
+    // Approve and Dismiss stay, and would take the note along; Reply sends
+    // it alone.
+    expect(find.text('Approve'), findsOneWidget);
+    expect(find.text('Dismiss'), findsOneWidget);
+    await tester.tap(find.text('Reply'));
     await settle(tester);
     final answer = harness.last.answerAsk;
     expect(answer.agentId, 'fugo');

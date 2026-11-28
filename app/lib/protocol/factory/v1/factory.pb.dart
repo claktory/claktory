@@ -293,6 +293,10 @@ enum ClientMessage_Body {
   watchAgentTab,
   agentTabFrameAck,
   agentTabInput,
+  setShortcut,
+  diffReviewFile,
+  setFocusLayout,
+  setBrowserHours,
   notSet
 }
 
@@ -570,6 +574,10 @@ class ClientMessage extends $pb.GeneratedMessage {
     WatchAgentTab? watchAgentTab,
     AgentTabFrameAck? agentTabFrameAck,
     AgentTabInput? agentTabInput,
+    SetShortcut? setShortcut,
+    DiffReviewFile? diffReviewFile,
+    SetFocusLayout? setFocusLayout,
+    SetBrowserHours? setBrowserHours,
   }) {
     final result = ClientMessage._();
     if (id != null) result.id = id;
@@ -885,6 +893,10 @@ class ClientMessage extends $pb.GeneratedMessage {
     if (watchAgentTab != null) result.watchAgentTab = watchAgentTab;
     if (agentTabFrameAck != null) result.agentTabFrameAck = agentTabFrameAck;
     if (agentTabInput != null) result.agentTabInput = agentTabInput;
+    if (setShortcut != null) result.setShortcut = setShortcut;
+    if (diffReviewFile != null) result.diffReviewFile = diffReviewFile;
+    if (setFocusLayout != null) result.setFocusLayout = setFocusLayout;
+    if (setBrowserHours != null) result.setBrowserHours = setBrowserHours;
     return result;
   }
 
@@ -1170,6 +1182,10 @@ class ClientMessage extends $pb.GeneratedMessage {
     282: ClientMessage_Body.watchAgentTab,
     283: ClientMessage_Body.agentTabFrameAck,
     284: ClientMessage_Body.agentTabInput,
+    285: ClientMessage_Body.setShortcut,
+    286: ClientMessage_Body.diffReviewFile,
+    287: ClientMessage_Body.setFocusLayout,
+    288: ClientMessage_Body.setBrowserHours,
     0: ClientMessage_Body.notSet
   };
   static final $pb.BuilderInfo _i = $pb.BuilderInfo(
@@ -1447,7 +1463,11 @@ class ClientMessage extends $pb.GeneratedMessage {
       281,
       282,
       283,
-      284
+      284,
+      285,
+      286,
+      287,
+      288
     ])
     ..a<$fixnum.Int64>(1, _omitFieldNames ? '' : 'id', $pb.PbFieldType.OU6,
         defaultOrMaker: $fixnum.Int64.ZERO)
@@ -2017,6 +2037,14 @@ class ClientMessage extends $pb.GeneratedMessage {
         subBuilder: AgentTabFrameAck.$_createMessage)
     ..aOM<AgentTabInput>(284, _omitFieldNames ? '' : 'agentTabInput',
         subBuilder: AgentTabInput.$_createMessage)
+    ..aOM<SetShortcut>(285, _omitFieldNames ? '' : 'setShortcut',
+        subBuilder: SetShortcut.$_createMessage)
+    ..aOM<DiffReviewFile>(286, _omitFieldNames ? '' : 'diffReviewFile',
+        subBuilder: DiffReviewFile.$_createMessage)
+    ..aOM<SetFocusLayout>(287, _omitFieldNames ? '' : 'setFocusLayout',
+        subBuilder: SetFocusLayout.$_createMessage)
+    ..aOM<SetBrowserHours>(288, _omitFieldNames ? '' : 'setBrowserHours',
+        subBuilder: SetBrowserHours.$_createMessage)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -2312,6 +2340,10 @@ class ClientMessage extends $pb.GeneratedMessage {
   @$pb.TagNumber(282)
   @$pb.TagNumber(283)
   @$pb.TagNumber(284)
+  @$pb.TagNumber(285)
+  @$pb.TagNumber(286)
+  @$pb.TagNumber(287)
+  @$pb.TagNumber(288)
   ClientMessage_Body whichBody() => _ClientMessage_BodyByTag[$_whichOneof(0)]!;
   @$pb.TagNumber(2)
   @$pb.TagNumber(3)
@@ -2584,6 +2616,10 @@ class ClientMessage extends $pb.GeneratedMessage {
   @$pb.TagNumber(282)
   @$pb.TagNumber(283)
   @$pb.TagNumber(284)
+  @$pb.TagNumber(285)
+  @$pb.TagNumber(286)
+  @$pb.TagNumber(287)
+  @$pb.TagNumber(288)
   void clearBody() => $_clearField($_whichOneof(0));
 
   @$pb.TagNumber(1)
@@ -5822,6 +5858,60 @@ class ClientMessage extends $pb.GeneratedMessage {
   void clearAgentTabInput() => $_clearField(284);
   @$pb.TagNumber(284)
   AgentTabInput ensureAgentTabInput() => $_ensure(271);
+
+  /// Changes one shortcut's bindings, or puts its defaults back. Answered
+  /// with Ack, or Error saying why in words to show.
+  @$pb.TagNumber(285)
+  SetShortcut get setShortcut => $_getN(272);
+  @$pb.TagNumber(285)
+  set setShortcut(SetShortcut value) => $_setField(285, value);
+  @$pb.TagNumber(285)
+  $core.bool hasSetShortcut() => $_has(272);
+  @$pb.TagNumber(285)
+  void clearSetShortcut() => $_clearField(285);
+  @$pb.TagNumber(285)
+  SetShortcut ensureSetShortcut() => $_ensure(272);
+
+  /// The changes in a review card's file since the person last answered
+  /// on it (AskPerson.review_since). Answered with ReviewFileDiff, or
+  /// Error when the card has no review_since that's diffable.
+  @$pb.TagNumber(286)
+  DiffReviewFile get diffReviewFile => $_getN(273);
+  @$pb.TagNumber(286)
+  set diffReviewFile(DiffReviewFile value) => $_setField(286, value);
+  @$pb.TagNumber(286)
+  $core.bool hasDiffReviewFile() => $_has(273);
+  @$pb.TagNumber(286)
+  void clearDiffReviewFile() => $_clearField(286);
+  @$pb.TagNumber(286)
+  DiffReviewFile ensureDiffReviewFile() => $_ensure(273);
+
+  /// This device's focus mode layout (Settings.focus_layouts). Answered
+  /// with Ack.
+  @$pb.TagNumber(287)
+  SetFocusLayout get setFocusLayout => $_getN(274);
+  @$pb.TagNumber(287)
+  set setFocusLayout(SetFocusLayout value) => $_setField(287, value);
+  @$pb.TagNumber(287)
+  $core.bool hasSetFocusLayout() => $_has(274);
+  @$pb.TagNumber(287)
+  void clearSetFocusLayout() => $_clearField(287);
+  @$pb.TagNumber(287)
+  SetFocusLayout ensureSetFocusLayout() => $_ensure(274);
+
+  /// When agents may act in their browsers (BrowserHours): the default,
+  /// or one agent's own. The person's only, from their devices. Answered
+  /// with Ack, or Error saying why in words to show.
+  @$pb.TagNumber(288)
+  SetBrowserHours get setBrowserHours => $_getN(275);
+  @$pb.TagNumber(288)
+  set setBrowserHours(SetBrowserHours value) => $_setField(288, value);
+  @$pb.TagNumber(288)
+  $core.bool hasSetBrowserHours() => $_has(275);
+  @$pb.TagNumber(288)
+  void clearSetBrowserHours() => $_clearField(288);
+  @$pb.TagNumber(288)
+  SetBrowserHours ensureSetBrowserHours() => $_ensure(275);
 }
 
 /// Reads each place (ProtectedPlace.root; others are skipped) now, and keeps
@@ -7818,6 +7908,7 @@ enum ServerMessage_Body {
   agentTabFrame,
   agentTabViewEnded,
   agentTabNote,
+  reviewFileDiff,
   notSet
 }
 
@@ -7922,6 +8013,7 @@ class ServerMessage extends $pb.GeneratedMessage {
     AgentTabFrame? agentTabFrame,
     AgentTabViewEnded? agentTabViewEnded,
     AgentTabNote? agentTabNote,
+    ReviewFileDiff? reviewFileDiff,
   }) {
     final result = ServerMessage._();
     if (replyTo != null) result.replyTo = replyTo;
@@ -8031,6 +8123,7 @@ class ServerMessage extends $pb.GeneratedMessage {
     if (agentTabFrame != null) result.agentTabFrame = agentTabFrame;
     if (agentTabViewEnded != null) result.agentTabViewEnded = agentTabViewEnded;
     if (agentTabNote != null) result.agentTabNote = agentTabNote;
+    if (reviewFileDiff != null) result.reviewFileDiff = reviewFileDiff;
     return result;
   }
 
@@ -8139,6 +8232,7 @@ class ServerMessage extends $pb.GeneratedMessage {
     101: ServerMessage_Body.agentTabFrame,
     102: ServerMessage_Body.agentTabViewEnded,
     103: ServerMessage_Body.agentTabNote,
+    104: ServerMessage_Body.reviewFileDiff,
     0: ServerMessage_Body.notSet
   };
   static final $pb.BuilderInfo _i = $pb.BuilderInfo(
@@ -8239,7 +8333,8 @@ class ServerMessage extends $pb.GeneratedMessage {
       100,
       101,
       102,
-      103
+      103,
+      104
     ])
     ..a<$fixnum.Int64>(1, _omitFieldNames ? '' : 'replyTo', $pb.PbFieldType.OU6,
         defaultOrMaker: $fixnum.Int64.ZERO)
@@ -8437,6 +8532,8 @@ class ServerMessage extends $pb.GeneratedMessage {
         subBuilder: AgentTabViewEnded.$_createMessage)
     ..aOM<AgentTabNote>(103, _omitFieldNames ? '' : 'agentTabNote',
         subBuilder: AgentTabNote.$_createMessage)
+    ..aOM<ReviewFileDiff>(104, _omitFieldNames ? '' : 'reviewFileDiff',
+        subBuilder: ReviewFileDiff.$_createMessage)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -8555,6 +8652,7 @@ class ServerMessage extends $pb.GeneratedMessage {
   @$pb.TagNumber(101)
   @$pb.TagNumber(102)
   @$pb.TagNumber(103)
+  @$pb.TagNumber(104)
   ServerMessage_Body whichBody() => _ServerMessage_BodyByTag[$_whichOneof(0)]!;
   @$pb.TagNumber(2)
   @$pb.TagNumber(3)
@@ -8650,6 +8748,7 @@ class ServerMessage extends $pb.GeneratedMessage {
   @$pb.TagNumber(101)
   @$pb.TagNumber(102)
   @$pb.TagNumber(103)
+  @$pb.TagNumber(104)
   void clearBody() => $_clearField($_whichOneof(0));
 
   @$pb.TagNumber(1)
@@ -9856,6 +9955,18 @@ class ServerMessage extends $pb.GeneratedMessage {
   void clearAgentTabNote() => $_clearField(103);
   @$pb.TagNumber(103)
   AgentTabNote ensureAgentTabNote() => $_ensure(98);
+
+  /// The answer to DiffReviewFile.
+  @$pb.TagNumber(104)
+  ReviewFileDiff get reviewFileDiff => $_getN(99);
+  @$pb.TagNumber(104)
+  set reviewFileDiff(ReviewFileDiff value) => $_setField(104, value);
+  @$pb.TagNumber(104)
+  $core.bool hasReviewFileDiff() => $_has(99);
+  @$pb.TagNumber(104)
+  void clearReviewFileDiff() => $_clearField(104);
+  @$pb.TagNumber(104)
+  ReviewFileDiff ensureReviewFileDiff() => $_ensure(99);
 }
 
 class Hello extends $pb.GeneratedMessage {
@@ -9872,6 +9983,8 @@ class Hello extends $pb.GeneratedMessage {
     $core.String? workspaceRevision,
     $core.String? transcriptAgentId,
     $core.String? transcriptRevision,
+    $core.String? deviceTimeZone,
+    $core.Iterable<$core.String>? deviceLanguages,
   }) {
     final result = Hello._();
     if (protocolVersion != null) result.protocolVersion = protocolVersion;
@@ -9887,6 +10000,8 @@ class Hello extends $pb.GeneratedMessage {
     if (transcriptAgentId != null) result.transcriptAgentId = transcriptAgentId;
     if (transcriptRevision != null)
       result.transcriptRevision = transcriptRevision;
+    if (deviceTimeZone != null) result.deviceTimeZone = deviceTimeZone;
+    if (deviceLanguages != null) result.deviceLanguages.addAll(deviceLanguages);
     return result;
   }
 
@@ -9917,6 +10032,8 @@ class Hello extends $pb.GeneratedMessage {
     ..aOS(10, _omitFieldNames ? '' : 'workspaceRevision')
     ..aOS(11, _omitFieldNames ? '' : 'transcriptAgentId')
     ..aOS(12, _omitFieldNames ? '' : 'transcriptRevision')
+    ..aOS(13, _omitFieldNames ? '' : 'deviceTimeZone')
+    ..pPS(14, _omitFieldNames ? '' : 'deviceLanguages')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -10086,6 +10203,23 @@ class Hello extends $pb.GeneratedMessage {
   $core.bool hasTranscriptRevision() => $_has(11);
   @$pb.TagNumber(12)
   void clearTranscriptRevision() => $_clearField(12);
+
+  /// This device's IANA time zone, from the platform, and its preferred
+  /// languages (BCP 47, in order), as on WatchAgentBrowser. Sent at every
+  /// connect: while Claktory's browser's own time zone and languages
+  /// (AgentBrowser.time_zone, .languages) aren't set, the first device's
+  /// become them. Never overwrites a set one.
+  @$pb.TagNumber(13)
+  $core.String get deviceTimeZone => $_getSZ(12);
+  @$pb.TagNumber(13)
+  set deviceTimeZone($core.String value) => $_setString(12, value);
+  @$pb.TagNumber(13)
+  $core.bool hasDeviceTimeZone() => $_has(12);
+  @$pb.TagNumber(13)
+  void clearDeviceTimeZone() => $_clearField(13);
+
+  @$pb.TagNumber(14)
+  $pb.PbList<$core.String> get deviceLanguages => $_getList(13);
 }
 
 /// Where the person sent a message from: the device their app ran on.
@@ -10900,9 +11034,9 @@ class UnpairAccountKey extends $pb.GeneratedMessage {
 /// (CLAKTORY_ACCOUNT_STATE_AWAITING_APPROVAL, approval_expires_ms) for up to
 /// 10 minutes, then is signed in, and the device that approved gets in at
 /// once. Answered with Ack once the request is made (or already waiting for
-/// the same email); ERROR_CODE_INVALID_REQUEST when the account has no device
-/// that may approve (sign in with the emailed code instead) or another
-/// computer asked at the same time. The one request agents' commands may make
+/// the same email); ERROR_CODE_NO_APPROVER when the account has no device
+/// that may approve; ERROR_CODE_TWO_AT_ONCE when another computer asked at the
+/// same time; ERROR_CODE_RATE_LIMITED when the email asked too often. The one request agents' commands may make
 /// (`factoryd account authorize`), and only while this Claktory has never been
 /// signed in and has no device: otherwise ERROR_CODE_PERSON_ONLY.
 class AccountAuthorize extends $pb.GeneratedMessage {
@@ -16439,6 +16573,247 @@ class SetHighlights extends $pb.GeneratedMessage {
   $core.bool hasOn() => $_has(0);
   @$pb.TagNumber(1)
   void clearOn() => $_clearField(1);
+}
+
+/// A key, chord or mouse button that runs a shortcut's action.
+class ShortcutBinding extends $pb.GeneratedMessage {
+  factory ShortcutBinding({
+    $core.String? keys,
+    $core.Iterable<$core.String>? platforms,
+  }) {
+    final result = ShortcutBinding._();
+    if (keys != null) result.keys = keys;
+    if (platforms != null) result.platforms.addAll(platforms);
+    return result;
+  }
+
+  ShortcutBinding._();
+
+  factory ShortcutBinding.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      ShortcutBinding()..mergeFromBuffer(data, registry);
+  factory ShortcutBinding.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      ShortcutBinding()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'ShortcutBinding',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'factory.v1'),
+      createEmptyInstance: ShortcutBinding.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'keys')
+    ..pPS(2, _omitFieldNames ? '' : 'platforms')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ShortcutBinding clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ShortcutBinding copyWith(void Function(ShortcutBinding) updates) =>
+      super.copyWith((message) => updates(message as ShortcutBinding))
+          as ShortcutBinding;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use ShortcutBinding() / ShortcutBinding.new instead')
+  static ShortcutBinding create() => ShortcutBinding._();
+  static $pb.GeneratedMessage $_createMessage() => ShortcutBinding._();
+  @$core.override
+  ShortcutBinding createEmptyInstance() => ShortcutBinding._();
+  @$core.pragma('dart2js:noInline')
+  static ShortcutBinding getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<ShortcutBinding>(
+          ShortcutBinding.$_createMessage);
+  static ShortcutBinding? _defaultInstance;
+
+  /// Modifiers, then one key, joined with "+": "Primary+[", "Alt+ArrowLeft",
+  /// "Primary+Shift+f"; or a mouse button alone: "MouseBack", "MouseForward".
+  /// Modifiers: Primary (⌘ on a Mac and an iPad, Ctrl on Windows and Linux),
+  /// Control, Alt (Option), Shift, Meta (⌘, or the Windows key). The key: the
+  /// character it types, letters lowercase ("[", "f"; "+" is Plus), or its
+  /// KeyboardEvent.key name: ArrowLeft, ArrowRight, ArrowUp, ArrowDown, Home,
+  /// End, PageUp, PageDown, Escape, Enter, Tab, Backspace, Delete, Insert,
+  /// Space, F1 to F24, BrowserBack, BrowserForward.
+  @$pb.TagNumber(1)
+  $core.String get keys => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set keys($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasKeys() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearKeys() => $_clearField(1);
+
+  /// Only on these: "macos", "windows", "linux", "ipados". Empty: all.
+  @$pb.TagNumber(2)
+  $pb.PbList<$core.String> get platforms => $_getList(1);
+}
+
+/// An action the app runs from its bindings (Workspace.shortcuts).
+class Shortcut extends $pb.GeneratedMessage {
+  factory Shortcut({
+    $core.String? action,
+    $core.Iterable<ShortcutBinding>? bindings,
+    $core.Iterable<ShortcutBinding>? defaults,
+    $core.bool? changed,
+  }) {
+    final result = Shortcut._();
+    if (action != null) result.action = action;
+    if (bindings != null) result.bindings.addAll(bindings);
+    if (defaults != null) result.defaults.addAll(defaults);
+    if (changed != null) result.changed = changed;
+    return result;
+  }
+
+  Shortcut._();
+
+  factory Shortcut.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      Shortcut()..mergeFromBuffer(data, registry);
+  factory Shortcut.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      Shortcut()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'Shortcut',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'factory.v1'),
+      createEmptyInstance: Shortcut.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'action')
+    ..pPM<ShortcutBinding>(2, _omitFieldNames ? '' : 'bindings',
+        subBuilder: ShortcutBinding.$_createMessage)
+    ..pPM<ShortcutBinding>(3, _omitFieldNames ? '' : 'defaults',
+        subBuilder: ShortcutBinding.$_createMessage)
+    ..aOB(4, _omitFieldNames ? '' : 'changed')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  Shortcut clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  Shortcut copyWith(void Function(Shortcut) updates) =>
+      super.copyWith((message) => updates(message as Shortcut)) as Shortcut;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use Shortcut() / Shortcut.new instead')
+  static Shortcut create() => Shortcut._();
+  static $pb.GeneratedMessage $_createMessage() => Shortcut._();
+  @$core.override
+  Shortcut createEmptyInstance() => Shortcut._();
+  @$core.pragma('dart2js:noInline')
+  static Shortcut getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<Shortcut>(Shortcut.$_createMessage);
+  static Shortcut? _defaultInstance;
+
+  /// "back" or "forward". An app leaves out an action it doesn't know.
+  @$pb.TagNumber(1)
+  $core.String get action => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set action($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasAction() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearAction() => $_clearField(1);
+
+  /// In effect now, in order: the person's, or the defaults.
+  @$pb.TagNumber(2)
+  $pb.PbList<ShortcutBinding> get bindings => $_getList(1);
+
+  /// What restoring the defaults puts back.
+  @$pb.TagNumber(3)
+  $pb.PbList<ShortcutBinding> get defaults => $_getList(2);
+
+  /// The bindings are the person's, not the defaults.
+  @$pb.TagNumber(4)
+  $core.bool get changed => $_getBF(3);
+  @$pb.TagNumber(4)
+  set changed($core.bool value) => $_setBool(3, value);
+  @$pb.TagNumber(4)
+  $core.bool hasChanged() => $_has(3);
+  @$pb.TagNumber(4)
+  void clearChanged() => $_clearField(4);
+}
+
+/// Sets one shortcut's bindings (Workspace.shortcuts), in the settings
+/// file's "shortcuts". Refused, with why: an action or platform Claktory
+/// doesn't know, keys it can't read, a character key without a modifier,
+/// the same keys twice on a platform, or more than 8 bindings.
+class SetShortcut extends $pb.GeneratedMessage {
+  factory SetShortcut({
+    $core.String? action,
+    $core.Iterable<ShortcutBinding>? bindings,
+    $core.bool? reset,
+  }) {
+    final result = SetShortcut._();
+    if (action != null) result.action = action;
+    if (bindings != null) result.bindings.addAll(bindings);
+    if (reset != null) result.reset = reset;
+    return result;
+  }
+
+  SetShortcut._();
+
+  factory SetShortcut.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SetShortcut()..mergeFromBuffer(data, registry);
+  factory SetShortcut.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SetShortcut()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'SetShortcut',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'factory.v1'),
+      createEmptyInstance: SetShortcut.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'action')
+    ..pPM<ShortcutBinding>(2, _omitFieldNames ? '' : 'bindings',
+        subBuilder: ShortcutBinding.$_createMessage)
+    ..aOB(3, _omitFieldNames ? '' : 'reset')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SetShortcut clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SetShortcut copyWith(void Function(SetShortcut) updates) =>
+      super.copyWith((message) => updates(message as SetShortcut))
+          as SetShortcut;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use SetShortcut() / SetShortcut.new instead')
+  static SetShortcut create() => SetShortcut._();
+  static $pb.GeneratedMessage $_createMessage() => SetShortcut._();
+  @$core.override
+  SetShortcut createEmptyInstance() => SetShortcut._();
+  @$core.pragma('dart2js:noInline')
+  static SetShortcut getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<SetShortcut>(
+          SetShortcut.$_createMessage);
+  static SetShortcut? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.String get action => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set action($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasAction() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearAction() => $_clearField(1);
+
+  /// Replaces the action's bindings; empty turns them all off.
+  @$pb.TagNumber(2)
+  $pb.PbList<ShortcutBinding> get bindings => $_getList(1);
+
+  /// Puts the defaults back instead; bindings is ignored.
+  @$pb.TagNumber(3)
+  $core.bool get reset => $_getBF(2);
+  @$pb.TagNumber(3)
+  set reset($core.bool value) => $_setBool(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasReset() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearReset() => $_clearField(3);
 }
 
 /// Turns crediting Claktory (Workspace.attribution) on or off for this
@@ -22354,6 +22729,7 @@ class Workspace extends $pb.GeneratedMessage {
     $core.Iterable<AgentBrowser>? agentBrowsers,
     $core.bool? attribution,
     $core.bool? deviceActivity,
+    $core.Iterable<Shortcut>? shortcuts,
   }) {
     final result = Workspace._();
     if (projects != null) result.projects.addAll(projects);
@@ -22413,6 +22789,7 @@ class Workspace extends $pb.GeneratedMessage {
     if (agentBrowsers != null) result.agentBrowsers.addAll(agentBrowsers);
     if (attribution != null) result.attribution = attribution;
     if (deviceActivity != null) result.deviceActivity = deviceActivity;
+    if (shortcuts != null) result.shortcuts.addAll(shortcuts);
     return result;
   }
 
@@ -22523,6 +22900,8 @@ class Workspace extends $pb.GeneratedMessage {
         subBuilder: AgentBrowser.$_createMessage)
     ..aOB(56, _omitFieldNames ? '' : 'attribution')
     ..aOB(57, _omitFieldNames ? '' : 'deviceActivity')
+    ..pPM<Shortcut>(58, _omitFieldNames ? '' : 'shortcuts',
+        subBuilder: Shortcut.$_createMessage)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -23089,6 +23468,12 @@ class Workspace extends $pb.GeneratedMessage {
   $core.bool hasDeviceActivity() => $_has(56);
   @$pb.TagNumber(57)
   void clearDeviceActivity() => $_clearField(57);
+
+  /// The app's shortcuts (Settings → Shortcuts), every action this backend
+  /// knows, in the order Settings lists them. Empty from a backend without
+  /// them: the app then keeps its own defaults.
+  @$pb.TagNumber(58)
+  $pb.PbList<Shortcut> get shortcuts => $_getList(57);
 }
 
 /// A place macOS protects (Workspace.protected_places). macOS has no way to
@@ -23880,13 +24265,20 @@ class BundledApp extends $pb.GeneratedMessage {
   void clearUninstalled() => $_clearField(8);
 }
 
-/// Checks for a newer release now, as Claktory does on its own every half
-/// hour: the online channel, when this build was published with one
-/// (downloading a newer release the usual way), and the releases on this
-/// computer. Asking again while a check or its download runs joins it; within
-/// 10 seconds of the last check, its answer stands.
+/// Checks for a newer release now, as Claktory does on its own every 15
+/// minutes by the clock (so also within a minute of a Mac waking): the
+/// online channel, when this build was published with one (downloading a
+/// newer release the usual way), and the releases on this computer. Asking
+/// again while a check or its download runs joins it; within 10 seconds of
+/// the last check, its answer stands.
 class CheckForUpdates extends $pb.GeneratedMessage {
-  factory CheckForUpdates() => CheckForUpdates._();
+  factory CheckForUpdates({
+    $core.bool? ifStale,
+  }) {
+    final result = CheckForUpdates._();
+    if (ifStale != null) result.ifStale = ifStale;
+    return result;
+  }
 
   CheckForUpdates._();
 
@@ -23901,6 +24293,7 @@ class CheckForUpdates extends $pb.GeneratedMessage {
       _omitMessageNames ? '' : 'CheckForUpdates',
       package: const $pb.PackageName(_omitMessageNames ? '' : 'factory.v1'),
       createEmptyInstance: CheckForUpdates.$_createMessage)
+    ..aOB(1, _omitFieldNames ? '' : 'ifStale')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -23924,6 +24317,19 @@ class CheckForUpdates extends $pb.GeneratedMessage {
       _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<CheckForUpdates>(
           CheckForUpdates.$_createMessage);
   static CheckForUpdates? _defaultInstance;
+
+  /// Only if the last check, of any kind, started 15 minutes ago or more,
+  /// and as Claktory's own check, not shown as "Checking…": for an app that
+  /// comes back to the front after a while away. Older backends check as if
+  /// asked.
+  @$pb.TagNumber(1)
+  $core.bool get ifStale => $_getBF(0);
+  @$pb.TagNumber(1)
+  set ifStale($core.bool value) => $_setBool(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasIfStale() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearIfStale() => $_clearField(1);
 }
 
 /// Advanced diagnostics: while on, the person's devices record what
@@ -25259,6 +25665,9 @@ class UpdateCheck extends $pb.GeneratedMessage {
   void clearError() => $_clearField(3);
 
   /// When it started (CHECKING, DOWNLOADING) or finished, in ms since 1970.
+  /// Claktory's own checks set it too, each time one finds what's there
+  /// ("Checked 4 min ago"); a failed one the person didn't ask about leaves
+  /// it as it was.
   @$pb.TagNumber(4)
   $fixnum.Int64 get checkedMs => $_getI64(3);
   @$pb.TagNumber(4)
@@ -30177,6 +30586,7 @@ class Settings extends $pb.GeneratedMessage {
     $core.bool? resourceAlertsToAdmins,
     $core.Iterable<ResourceAlertAgent>? resourceAlertAgents,
     $core.Iterable<$core.String>? pinnedAgents,
+    $core.Iterable<FocusLayout>? focusLayouts,
   }) {
     final result = Settings._();
     if (defaultModel != null) result.defaultModel = defaultModel;
@@ -30213,6 +30623,7 @@ class Settings extends $pb.GeneratedMessage {
     if (resourceAlertAgents != null)
       result.resourceAlertAgents.addAll(resourceAlertAgents);
     if (pinnedAgents != null) result.pinnedAgents.addAll(pinnedAgents);
+    if (focusLayouts != null) result.focusLayouts.addAll(focusLayouts);
     return result;
   }
 
@@ -30277,6 +30688,8 @@ class Settings extends $pb.GeneratedMessage {
     ..pPM<ResourceAlertAgent>(38, _omitFieldNames ? '' : 'resourceAlertAgents',
         subBuilder: ResourceAlertAgent.$_createMessage)
     ..pPS(40, _omitFieldNames ? '' : 'pinnedAgents')
+    ..pPM<FocusLayout>(42, _omitFieldNames ? '' : 'focusLayouts',
+        subBuilder: FocusLayout.$_createMessage)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -30609,6 +31022,198 @@ class Settings extends $pb.GeneratedMessage {
   /// PinAgent and UnpinAgent, or by Rivet in config.json (pinned_agents).
   @$pb.TagNumber(40)
   $pb.PbList<$core.String> get pinnedAgents => $_getList(28);
+
+  /// How focus mode is laid out on each device that changed it, by device
+  /// id as Welcome.device_id gives it ("local" for this computer's app). A
+  /// device not listed has the defaults: the list shown, the conversation
+  /// shown beside requests and hidden beside reviews. Each device's own;
+  /// set with SetFocusLayout. Kept in factory.db; a removed device leaves
+  /// it.
+  @$pb.TagNumber(42)
+  $pb.PbList<FocusLayout> get focusLayouts => $_getList(29);
+}
+
+/// One device's focus mode layout (Settings.focus_layouts).
+class FocusLayout extends $pb.GeneratedMessage {
+  factory FocusLayout({
+    $core.String? device,
+    $core.bool? showList,
+    $core.bool? showConversation,
+    $core.bool? showReviewConversation,
+  }) {
+    final result = FocusLayout._();
+    if (device != null) result.device = device;
+    if (showList != null) result.showList = showList;
+    if (showConversation != null) result.showConversation = showConversation;
+    if (showReviewConversation != null)
+      result.showReviewConversation = showReviewConversation;
+    return result;
+  }
+
+  FocusLayout._();
+
+  factory FocusLayout.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      FocusLayout()..mergeFromBuffer(data, registry);
+  factory FocusLayout.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      FocusLayout()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'FocusLayout',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'factory.v1'),
+      createEmptyInstance: FocusLayout.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'device')
+    ..aOB(2, _omitFieldNames ? '' : 'showList')
+    ..aOB(3, _omitFieldNames ? '' : 'showConversation')
+    ..aOB(4, _omitFieldNames ? '' : 'showReviewConversation')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  FocusLayout clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  FocusLayout copyWith(void Function(FocusLayout) updates) =>
+      super.copyWith((message) => updates(message as FocusLayout))
+          as FocusLayout;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use FocusLayout() / FocusLayout.new instead')
+  static FocusLayout create() => FocusLayout._();
+  static $pb.GeneratedMessage $_createMessage() => FocusLayout._();
+  @$core.override
+  FocusLayout createEmptyInstance() => FocusLayout._();
+  @$core.pragma('dart2js:noInline')
+  static FocusLayout getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<FocusLayout>(
+          FocusLayout.$_createMessage);
+  static FocusLayout? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.String get device => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set device($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasDevice() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearDevice() => $_clearField(1);
+
+  /// The list of requests beside the stage.
+  @$pb.TagNumber(2)
+  $core.bool get showList => $_getBF(1);
+  @$pb.TagNumber(2)
+  set showList($core.bool value) => $_setBool(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasShowList() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearShowList() => $_clearField(2);
+
+  /// The agent's conversation beside a request that isn't a review.
+  @$pb.TagNumber(3)
+  $core.bool get showConversation => $_getBF(2);
+  @$pb.TagNumber(3)
+  set showConversation($core.bool value) => $_setBool(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasShowConversation() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearShowConversation() => $_clearField(3);
+
+  /// The agent's conversation beside a review.
+  @$pb.TagNumber(4)
+  $core.bool get showReviewConversation => $_getBF(3);
+  @$pb.TagNumber(4)
+  set showReviewConversation($core.bool value) => $_setBool(3, value);
+  @$pb.TagNumber(4)
+  $core.bool hasShowReviewConversation() => $_has(3);
+  @$pb.TagNumber(4)
+  void clearShowReviewConversation() => $_clearField(4);
+}
+
+/// Changes focus mode's layout for the device this connection is, never
+/// another (Settings.focus_layouts): each field set changes that one, and
+/// the others stay as they are.
+class SetFocusLayout extends $pb.GeneratedMessage {
+  factory SetFocusLayout({
+    $core.bool? showList,
+    $core.bool? showConversation,
+    $core.bool? showReviewConversation,
+  }) {
+    final result = SetFocusLayout._();
+    if (showList != null) result.showList = showList;
+    if (showConversation != null) result.showConversation = showConversation;
+    if (showReviewConversation != null)
+      result.showReviewConversation = showReviewConversation;
+    return result;
+  }
+
+  SetFocusLayout._();
+
+  factory SetFocusLayout.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SetFocusLayout()..mergeFromBuffer(data, registry);
+  factory SetFocusLayout.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SetFocusLayout()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'SetFocusLayout',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'factory.v1'),
+      createEmptyInstance: SetFocusLayout.$_createMessage)
+    ..aOB(1, _omitFieldNames ? '' : 'showList')
+    ..aOB(2, _omitFieldNames ? '' : 'showConversation')
+    ..aOB(3, _omitFieldNames ? '' : 'showReviewConversation')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SetFocusLayout clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SetFocusLayout copyWith(void Function(SetFocusLayout) updates) =>
+      super.copyWith((message) => updates(message as SetFocusLayout))
+          as SetFocusLayout;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use SetFocusLayout() / SetFocusLayout.new instead')
+  static SetFocusLayout create() => SetFocusLayout._();
+  static $pb.GeneratedMessage $_createMessage() => SetFocusLayout._();
+  @$core.override
+  SetFocusLayout createEmptyInstance() => SetFocusLayout._();
+  @$core.pragma('dart2js:noInline')
+  static SetFocusLayout getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<SetFocusLayout>(
+          SetFocusLayout.$_createMessage);
+  static SetFocusLayout? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.bool get showList => $_getBF(0);
+  @$pb.TagNumber(1)
+  set showList($core.bool value) => $_setBool(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasShowList() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearShowList() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  $core.bool get showConversation => $_getBF(1);
+  @$pb.TagNumber(2)
+  set showConversation($core.bool value) => $_setBool(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasShowConversation() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearShowConversation() => $_clearField(2);
+
+  @$pb.TagNumber(3)
+  $core.bool get showReviewConversation => $_getBF(2);
+  @$pb.TagNumber(3)
+  set showReviewConversation($core.bool value) => $_setBool(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasShowReviewConversation() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearShowReviewConversation() => $_clearField(3);
 }
 
 /// One agent that hears the Resources extension's alerts (Settings).
@@ -33026,6 +33631,7 @@ class Agent extends $pb.GeneratedMessage {
     $core.int? tasksRunning,
     $core.Iterable<$core.MapEntry<$fixnum.Int64, $fixnum.Int64>>?
         waitingVersions,
+    $core.Iterable<$fixnum.Int64>? repliedSeqs,
   }) {
     final result = Agent._();
     if (id != null) result.id = id;
@@ -33089,6 +33695,7 @@ class Agent extends $pb.GeneratedMessage {
     if (tasksRunning != null) result.tasksRunning = tasksRunning;
     if (waitingVersions != null)
       result.waitingVersions.addEntries(waitingVersions);
+    if (repliedSeqs != null) result.repliedSeqs.addAll(repliedSeqs);
     return result;
   }
 
@@ -33187,6 +33794,8 @@ class Agent extends $pb.GeneratedMessage {
         keyFieldType: $pb.PbFieldType.OU6,
         valueFieldType: $pb.PbFieldType.OU6,
         packageName: const $pb.PackageName('factory.v1'))
+    ..p<$fixnum.Int64>(
+        56, _omitFieldNames ? '' : 'repliedSeqs', $pb.PbFieldType.KU6)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -33838,6 +34447,14 @@ class Agent extends $pb.GeneratedMessage {
   /// here (a Claktory from before) is unknown: keep the copy.
   @$pb.TagNumber(55)
   $pb.PbMap<$fixnum.Int64, $fixnum.Int64> get waitingVersions => $_getMap(54);
+
+  /// The seqs of its questions the person replied to (AskPerson.replied)
+  /// that it hasn't answered yet (AskPerson.awaits_agent), oldest reply
+  /// first: Needs you's Replied. One leaves when the agent answers on it
+  /// (it's pending again, in waiting_seqs), either side closes it, or the
+  /// agent ends the run that read the reply without either.
+  @$pb.TagNumber(56)
+  $pb.PbList<$fixnum.Int64> get repliedSeqs => $_getList(55);
 }
 
 /// What an agent (or a chat) waiting on its provider's usage could continue
@@ -43959,6 +44576,8 @@ class SecretRequest extends $pb.GeneratedMessage {
     SecretLoginOutcome? loginOutcome,
     $core.String? lookalikeSecretName,
     $core.String? lookalikeSite,
+    $core.String? givenWhy,
+    $core.bool? adminCanChoose,
   }) {
     final result = SecretRequest._();
     if (id != null) result.id = id;
@@ -43999,6 +44618,8 @@ class SecretRequest extends $pb.GeneratedMessage {
     if (lookalikeSecretName != null)
       result.lookalikeSecretName = lookalikeSecretName;
     if (lookalikeSite != null) result.lookalikeSite = lookalikeSite;
+    if (givenWhy != null) result.givenWhy = givenWhy;
+    if (adminCanChoose != null) result.adminCanChoose = adminCanChoose;
     return result;
   }
 
@@ -44057,6 +44678,8 @@ class SecretRequest extends $pb.GeneratedMessage {
         enumValues: SecretLoginOutcome.values)
     ..aOS(36, _omitFieldNames ? '' : 'lookalikeSecretName')
     ..aOS(37, _omitFieldNames ? '' : 'lookalikeSite')
+    ..aOS(38, _omitFieldNames ? '' : 'givenWhy')
+    ..aOB(39, _omitFieldNames ? '' : 'adminCanChoose')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -44502,6 +45125,35 @@ class SecretRequest extends $pb.GeneratedMessage {
   $core.bool hasLookalikeSite() => $_has(36);
   @$pb.TagNumber(37)
   void clearLookalikeSite() => $_clearField(37);
+
+  /// GRANTED by the admin agent the person handed it to (Ask Rivet): its
+  /// own words, one line for the person, on why the secret it gave fits.
+  /// The card shows it quoted under the secret it gave; empty when the
+  /// person gave it, and while nothing is given.
+  @$pb.TagNumber(38)
+  $core.String get givenWhy => $_getSZ(37);
+  @$pb.TagNumber(38)
+  set givenWhy($core.String value) => $_setString(37, value);
+  @$pb.TagNumber(38)
+  $core.bool hasGivenWhy() => $_has(37);
+  @$pb.TagNumber(38)
+  void clearGivenWhy() => $_clearField(38);
+
+  /// Ask Rivet can be offered: the request is open (PENDING or APPROVED),
+  /// isn't a login, generate or imports, has an admin_agent_id, and that
+  /// admin hasn't read a web page or a pipe in its current conversation.
+  /// An open plain request with admin_agent_id set and this false: the
+  /// admin is marked, so it may give only the secret the request named,
+  /// and the card offers the person's own choice instead ("Choose this one
+  /// yourself"). Sent again whenever it changes.
+  @$pb.TagNumber(39)
+  $core.bool get adminCanChoose => $_getBF(38);
+  @$pb.TagNumber(39)
+  set adminCanChoose($core.bool value) => $_setBool(38, value);
+  @$pb.TagNumber(39)
+  $core.bool hasAdminCanChoose() => $_has(38);
+  @$pb.TagNumber(39)
+  void clearAdminCanChoose() => $_clearField(39);
 }
 
 /// The person put a generated key where it goes (K6's Done): the agent is
@@ -45049,6 +45701,7 @@ class ClaktoryAccount extends $pb.GeneratedMessage {
     $fixnum.Int64? approvalExpiresMs,
     $core.Iterable<$core.String>? authorizationsWaiting,
     $core.String? switchingTo,
+    ClaktoryApprovalEnded? approvalEnded,
   }) {
     final result = ClaktoryAccount._();
     if (state != null) result.state = state;
@@ -45068,6 +45721,7 @@ class ClaktoryAccount extends $pb.GeneratedMessage {
     if (authorizationsWaiting != null)
       result.authorizationsWaiting.addAll(authorizationsWaiting);
     if (switchingTo != null) result.switchingTo = switchingTo;
+    if (approvalEnded != null) result.approvalEnded = approvalEnded;
     return result;
   }
 
@@ -45101,6 +45755,8 @@ class ClaktoryAccount extends $pb.GeneratedMessage {
     ..aInt64(14, _omitFieldNames ? '' : 'approvalExpiresMs')
     ..pPS(15, _omitFieldNames ? '' : 'authorizationsWaiting')
     ..aOS(16, _omitFieldNames ? '' : 'switchingTo')
+    ..aE<ClaktoryApprovalEnded>(17, _omitFieldNames ? '' : 'approvalEnded',
+        enumValues: ClaktoryApprovalEnded.values)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -45295,6 +45951,19 @@ class ClaktoryAccount extends $pb.GeneratedMessage {
   $core.bool hasSwitchingTo() => $_has(15);
   @$pb.TagNumber(16)
   void clearSwitchingTo() => $_clearField(16);
+
+  /// Why the last request to join the account (AWAITING_APPROVAL) stopped
+  /// without signing in, beside problem's sentence: for what a command does
+  /// next. UNSPECIFIED while one waits, after it signed in, or when none
+  /// stopped.
+  @$pb.TagNumber(17)
+  ClaktoryApprovalEnded get approvalEnded => $_getN(16);
+  @$pb.TagNumber(17)
+  set approvalEnded(ClaktoryApprovalEnded value) => $_setField(17, value);
+  @$pb.TagNumber(17)
+  $core.bool hasApprovalEnded() => $_has(16);
+  @$pb.TagNumber(17)
+  void clearApprovalEnded() => $_clearField(17);
 }
 
 /// Emails a code to sign this Claktory in. Answered with Ack once it's sent;
@@ -53739,6 +54408,8 @@ class Pipe extends $pb.GeneratedMessage {
     $core.Iterable<$core.String>? sendOnlyIds,
     $core.Iterable<PipeAgentHeld>? heldAgents,
     $core.Iterable<PipeAgentHeld>? cantLimit,
+    $core.Iterable<PipeMessage>? loopMessages,
+    $fixnum.Int64? stateSinceMs,
   }) {
     final result = Pipe._();
     if (id != null) result.id = id;
@@ -53781,6 +54452,8 @@ class Pipe extends $pb.GeneratedMessage {
     if (sendOnlyIds != null) result.sendOnlyIds.addAll(sendOnlyIds);
     if (heldAgents != null) result.heldAgents.addAll(heldAgents);
     if (cantLimit != null) result.cantLimit.addAll(cantLimit);
+    if (loopMessages != null) result.loopMessages.addAll(loopMessages);
+    if (stateSinceMs != null) result.stateSinceMs = stateSinceMs;
     return result;
   }
 
@@ -53844,6 +54517,9 @@ class Pipe extends $pb.GeneratedMessage {
         subBuilder: PipeAgentHeld.$_createMessage)
     ..pPM<PipeAgentHeld>(37, _omitFieldNames ? '' : 'cantLimit',
         subBuilder: PipeAgentHeld.$_createMessage)
+    ..pPM<PipeMessage>(38, _omitFieldNames ? '' : 'loopMessages',
+        subBuilder: PipeMessage.$_createMessage)
+    ..aInt64(39, _omitFieldNames ? '' : 'stateSinceMs')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -54240,6 +54916,26 @@ class Pipe extends $pb.GeneratedMessage {
   /// boundary (Fugo 32063), and a liaison is only ever a new agent.
   @$pb.TagNumber(37)
   $pb.PbList<PipeAgentHeld> get cantLimit => $_getList(36);
+
+  /// PAUSED by the loop breaker (PIPE_PAUSE_LOOP): the last three messages
+  /// that passed through it (sent or received), oldest first, for the card to
+  /// quote; Claktory's lines and held, refused or discarded messages are left
+  /// out. Empty otherwise.
+  @$pb.TagNumber(38)
+  $pb.PbList<PipeMessage> get loopMessages => $_getList(37);
+
+  /// When it entered its current state (and, while PAUSED, its current
+  /// pause), in ms since 1970: when the other side joined, for APPROVAL; when
+  /// it paused, for PAUSED. 0 when not known (pipes kept before it, until
+  /// their next change).
+  @$pb.TagNumber(39)
+  $fixnum.Int64 get stateSinceMs => $_getI64(38);
+  @$pb.TagNumber(39)
+  set stateSinceMs($fixnum.Int64 value) => $_setInt64(38, value);
+  @$pb.TagNumber(39)
+  $core.bool hasStateSinceMs() => $_has(38);
+  @$pb.TagNumber(39)
+  void clearStateSinceMs() => $_clearField(39);
 }
 
 /// The other side of a pipe, as it describes itself.
@@ -54254,6 +54950,7 @@ class PipePeer extends $pb.GeneratedMessage {
     $core.String? verifiedEmail,
     PipeIdentityChange? identityChange,
     $core.String? previousEmail,
+    $fixnum.Int64? identityChangeMs,
   }) {
     final result = PipePeer._();
     if (claktoryName != null) result.claktoryName = claktoryName;
@@ -54265,6 +54962,7 @@ class PipePeer extends $pb.GeneratedMessage {
     if (verifiedEmail != null) result.verifiedEmail = verifiedEmail;
     if (identityChange != null) result.identityChange = identityChange;
     if (previousEmail != null) result.previousEmail = previousEmail;
+    if (identityChangeMs != null) result.identityChangeMs = identityChangeMs;
     return result;
   }
 
@@ -54291,6 +54989,7 @@ class PipePeer extends $pb.GeneratedMessage {
     ..aE<PipeIdentityChange>(8, _omitFieldNames ? '' : 'identityChange',
         enumValues: PipeIdentityChange.values)
     ..aOS(9, _omitFieldNames ? '' : 'previousEmail')
+    ..aInt64(10, _omitFieldNames ? '' : 'identityChangeMs')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -54407,6 +55106,18 @@ class PipePeer extends $pb.GeneratedMessage {
   $core.bool hasPreviousEmail() => $_has(8);
   @$pb.TagNumber(9)
   void clearPreviousEmail() => $_clearField(9);
+
+  /// When Claktory saw `identity_change`, in ms since 1970: for LAPSED, when
+  /// the statement stopped vouching. 0 with no change, or when not known
+  /// (a change seen before this field).
+  @$pb.TagNumber(10)
+  $fixnum.Int64 get identityChangeMs => $_getI64(9);
+  @$pb.TagNumber(10)
+  set identityChangeMs($fixnum.Int64 value) => $_setInt64(9, value);
+  @$pb.TagNumber(10)
+  $core.bool hasIdentityChangeMs() => $_has(9);
+  @$pb.TagNumber(10)
+  void clearIdentityChangeMs() => $_clearField(10);
 }
 
 class AcceptPipeIdentity extends $pb.GeneratedMessage {
@@ -56641,6 +57352,7 @@ class SecretApproval extends $pb.GeneratedMessage {
     $core.bool? keepsRunning,
     $core.bool? replied,
     $core.String? comment,
+    $fixnum.Int64? expiresMs,
   }) {
     final result = SecretApproval._();
     if (agentId != null) result.agentId = agentId;
@@ -56656,6 +57368,7 @@ class SecretApproval extends $pb.GeneratedMessage {
     if (keepsRunning != null) result.keepsRunning = keepsRunning;
     if (replied != null) result.replied = replied;
     if (comment != null) result.comment = comment;
+    if (expiresMs != null) result.expiresMs = expiresMs;
     return result;
   }
 
@@ -56686,6 +57399,7 @@ class SecretApproval extends $pb.GeneratedMessage {
     ..aOB(10, _omitFieldNames ? '' : 'keepsRunning')
     ..aOB(11, _omitFieldNames ? '' : 'replied')
     ..aOS(12, _omitFieldNames ? '' : 'comment')
+    ..aInt64(13, _omitFieldNames ? '' : 'expiresMs')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -56810,6 +57524,18 @@ class SecretApproval extends $pb.GeneratedMessage {
   $core.bool hasComment() => $_has(11);
   @$pb.TagNumber(12)
   void clearComment() => $_clearField(12);
+
+  /// When the card expires unanswered, in ms since 1970: 12 hours after the
+  /// agent asked. Deciding it after that answers that it expired. 0 on cards
+  /// made before this field: show no expiry.
+  @$pb.TagNumber(13)
+  $fixnum.Int64 get expiresMs => $_getI64(12);
+  @$pb.TagNumber(13)
+  set expiresMs($fixnum.Int64 value) => $_setInt64(12, value);
+  @$pb.TagNumber(13)
+  $core.bool hasExpiresMs() => $_has(12);
+  @$pb.TagNumber(13)
+  void clearExpiresMs() => $_clearField(13);
 }
 
 /// What an agent has read that may hold someone else's instructions: since
@@ -57062,6 +57788,8 @@ class AskPerson extends $pb.GeneratedMessage {
     ErrandHandoff? handoff,
     $core.bool? code,
     $core.String? updateNote,
+    $core.bool? awaitsAgent,
+    ReviewSince? reviewSince,
   }) {
     final result = AskPerson._();
     if (id != null) result.id = id;
@@ -57095,6 +57823,8 @@ class AskPerson extends $pb.GeneratedMessage {
     if (handoff != null) result.handoff = handoff;
     if (code != null) result.code = code;
     if (updateNote != null) result.updateNote = updateNote;
+    if (awaitsAgent != null) result.awaitsAgent = awaitsAgent;
+    if (reviewSince != null) result.reviewSince = reviewSince;
     return result;
   }
 
@@ -57149,6 +57879,9 @@ class AskPerson extends $pb.GeneratedMessage {
         subBuilder: ErrandHandoff.$_createMessage)
     ..aOB(28, _omitFieldNames ? '' : 'code')
     ..aOS(29, _omitFieldNames ? '' : 'updateNote')
+    ..aOB(30, _omitFieldNames ? '' : 'awaitsAgent')
+    ..aOM<ReviewSince>(31, _omitFieldNames ? '' : 'reviewSince',
+        subBuilder: ReviewSince.$_createMessage)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -57565,6 +58298,369 @@ class AskPerson extends $pb.GeneratedMessage {
   $core.bool hasUpdateNote() => $_has(28);
   @$pb.TagNumber(29)
   void clearUpdateNote() => $_clearField(29);
+
+  /// The person replied (replied) and its agent hasn't answered on it yet:
+  /// from the reply until the agent answers on the card (ask_reply: it's
+  /// PENDING again), either side closes it (resolve, Resolve), or the agent
+  /// ends the run that read the reply without either (it answered in its
+  /// conversation, or chose not to). Show "Waiting for <agent>'s answer."
+  /// while it's set. Kept across restarts.
+  @$pb.TagNumber(30)
+  $core.bool get awaitsAgent => $_getBF(29);
+  @$pb.TagNumber(30)
+  set awaitsAgent($core.bool value) => $_setBool(29, value);
+  @$pb.TagNumber(30)
+  $core.bool hasAwaitsAgent() => $_has(29);
+  @$pb.TagNumber(30)
+  void clearAwaitsAgent() => $_clearField(30);
+
+  /// A review card whose file reads differently now from when the person
+  /// last answered on a review of it (any agent's card, any answer: a
+  /// reply, a decision, Resolve, a step). Unset when they never answered on
+  /// it, or it reads the same; on cards that aren't reviews. Sent again
+  /// when it changes.
+  @$pb.TagNumber(31)
+  ReviewSince get reviewSince => $_getN(30);
+  @$pb.TagNumber(31)
+  set reviewSince(ReviewSince value) => $_setField(31, value);
+  @$pb.TagNumber(31)
+  $core.bool hasReviewSince() => $_has(30);
+  @$pb.TagNumber(31)
+  void clearReviewSince() => $_clearField(31);
+  @$pb.TagNumber(31)
+  ReviewSince ensureReviewSince() => $_ensure(30);
+}
+
+/// What a review card's file was when the person last answered on it
+/// (AskPerson.review_since).
+class ReviewSince extends $pb.GeneratedMessage {
+  factory ReviewSince({
+    $fixnum.Int64? seenMs,
+    $core.String? seenSha256,
+    $core.bool? diffable,
+  }) {
+    final result = ReviewSince._();
+    if (seenMs != null) result.seenMs = seenMs;
+    if (seenSha256 != null) result.seenSha256 = seenSha256;
+    if (diffable != null) result.diffable = diffable;
+    return result;
+  }
+
+  ReviewSince._();
+
+  factory ReviewSince.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      ReviewSince()..mergeFromBuffer(data, registry);
+  factory ReviewSince.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      ReviewSince()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'ReviewSince',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'factory.v1'),
+      createEmptyInstance: ReviewSince.$_createMessage)
+    ..aInt64(1, _omitFieldNames ? '' : 'seenMs')
+    ..aOS(2, _omitFieldNames ? '' : 'seenSha256')
+    ..aOB(3, _omitFieldNames ? '' : 'diffable')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ReviewSince clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ReviewSince copyWith(void Function(ReviewSince) updates) =>
+      super.copyWith((message) => updates(message as ReviewSince))
+          as ReviewSince;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use ReviewSince() / ReviewSince.new instead')
+  static ReviewSince create() => ReviewSince._();
+  static $pb.GeneratedMessage $_createMessage() => ReviewSince._();
+  @$core.override
+  ReviewSince createEmptyInstance() => ReviewSince._();
+  @$core.pragma('dart2js:noInline')
+  static ReviewSince getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<ReviewSince>(
+          ReviewSince.$_createMessage);
+  static ReviewSince? _defaultInstance;
+
+  /// When they last answered on it, in ms since 1970.
+  @$pb.TagNumber(1)
+  $fixnum.Int64 get seenMs => $_getI64(0);
+  @$pb.TagNumber(1)
+  set seenMs($fixnum.Int64 value) => $_setInt64(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasSeenMs() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearSeenMs() => $_clearField(1);
+
+  /// The SHA-256 of the file then, lowercase hex.
+  @$pb.TagNumber(2)
+  $core.String get seenSha256 => $_getSZ(1);
+  @$pb.TagNumber(2)
+  set seenSha256($core.String value) => $_setString(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasSeenSha256() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearSeenSha256() => $_clearField(2);
+
+  /// Its text then is kept (text files up to 2 MB), so DiffReviewFile
+  /// gives the changes; false: only that it changed (a PDF, a picture, a
+  /// video, or a bigger file).
+  @$pb.TagNumber(3)
+  $core.bool get diffable => $_getBF(2);
+  @$pb.TagNumber(3)
+  set diffable($core.bool value) => $_setBool(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasDiffable() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearDiffable() => $_clearField(3);
+}
+
+/// The changes in review card `seq`'s file since the person last answered
+/// on it (AskPerson.review_since).
+class DiffReviewFile extends $pb.GeneratedMessage {
+  factory DiffReviewFile({
+    $core.String? agentId,
+    $fixnum.Int64? seq,
+  }) {
+    final result = DiffReviewFile._();
+    if (agentId != null) result.agentId = agentId;
+    if (seq != null) result.seq = seq;
+    return result;
+  }
+
+  DiffReviewFile._();
+
+  factory DiffReviewFile.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      DiffReviewFile()..mergeFromBuffer(data, registry);
+  factory DiffReviewFile.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      DiffReviewFile()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'DiffReviewFile',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'factory.v1'),
+      createEmptyInstance: DiffReviewFile.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'agentId')
+    ..a<$fixnum.Int64>(2, _omitFieldNames ? '' : 'seq', $pb.PbFieldType.OU6,
+        defaultOrMaker: $fixnum.Int64.ZERO)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  DiffReviewFile clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  DiffReviewFile copyWith(void Function(DiffReviewFile) updates) =>
+      super.copyWith((message) => updates(message as DiffReviewFile))
+          as DiffReviewFile;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use DiffReviewFile() / DiffReviewFile.new instead')
+  static DiffReviewFile create() => DiffReviewFile._();
+  static $pb.GeneratedMessage $_createMessage() => DiffReviewFile._();
+  @$core.override
+  DiffReviewFile createEmptyInstance() => DiffReviewFile._();
+  @$core.pragma('dart2js:noInline')
+  static DiffReviewFile getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<DiffReviewFile>(
+          DiffReviewFile.$_createMessage);
+  static DiffReviewFile? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.String get agentId => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set agentId($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasAgentId() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearAgentId() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  $fixnum.Int64 get seq => $_getI64(1);
+  @$pb.TagNumber(2)
+  set seq($fixnum.Int64 value) => $_setInt64(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasSeq() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearSeq() => $_clearField(2);
+}
+
+class ReviewFileDiff extends $pb.GeneratedMessage {
+  factory ReviewFileDiff({
+    $core.String? sha256,
+    $core.Iterable<ReviewChange>? changes,
+  }) {
+    final result = ReviewFileDiff._();
+    if (sha256 != null) result.sha256 = sha256;
+    if (changes != null) result.changes.addAll(changes);
+    return result;
+  }
+
+  ReviewFileDiff._();
+
+  factory ReviewFileDiff.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      ReviewFileDiff()..mergeFromBuffer(data, registry);
+  factory ReviewFileDiff.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      ReviewFileDiff()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'ReviewFileDiff',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'factory.v1'),
+      createEmptyInstance: ReviewFileDiff.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'sha256')
+    ..pPM<ReviewChange>(2, _omitFieldNames ? '' : 'changes',
+        subBuilder: ReviewChange.$_createMessage)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ReviewFileDiff clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ReviewFileDiff copyWith(void Function(ReviewFileDiff) updates) =>
+      super.copyWith((message) => updates(message as ReviewFileDiff))
+          as ReviewFileDiff;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use ReviewFileDiff() / ReviewFileDiff.new instead')
+  static ReviewFileDiff create() => ReviewFileDiff._();
+  static $pb.GeneratedMessage $_createMessage() => ReviewFileDiff._();
+  @$core.override
+  ReviewFileDiff createEmptyInstance() => ReviewFileDiff._();
+  @$core.pragma('dart2js:noInline')
+  static ReviewFileDiff getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<ReviewFileDiff>(
+          ReviewFileDiff.$_createMessage);
+  static ReviewFileDiff? _defaultInstance;
+
+  /// The version compared: the file as it reads now (FileContent.sha256).
+  /// A copy read with another one is stale: read it again.
+  @$pb.TagNumber(1)
+  $core.String get sha256 => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set sha256($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasSha256() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearSha256() => $_clearField(1);
+
+  /// In the file's order.
+  @$pb.TagNumber(2)
+  $pb.PbList<ReviewChange> get changes => $_getList(1);
+}
+
+/// One change in a review's file (ReviewFileDiff).
+class ReviewChange extends $pb.GeneratedMessage {
+  factory ReviewChange({
+    $core.int? firstLine,
+    $core.int? lines,
+    $core.int? removed,
+    TextAnchor? rendered,
+  }) {
+    final result = ReviewChange._();
+    if (firstLine != null) result.firstLine = firstLine;
+    if (lines != null) result.lines = lines;
+    if (removed != null) result.removed = removed;
+    if (rendered != null) result.rendered = rendered;
+    return result;
+  }
+
+  ReviewChange._();
+
+  factory ReviewChange.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      ReviewChange()..mergeFromBuffer(data, registry);
+  factory ReviewChange.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      ReviewChange()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'ReviewChange',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'factory.v1'),
+      createEmptyInstance: ReviewChange.$_createMessage)
+    ..aI(1, _omitFieldNames ? '' : 'firstLine', fieldType: $pb.PbFieldType.OU3)
+    ..aI(2, _omitFieldNames ? '' : 'lines', fieldType: $pb.PbFieldType.OU3)
+    ..aI(3, _omitFieldNames ? '' : 'removed', fieldType: $pb.PbFieldType.OU3)
+    ..aOM<TextAnchor>(4, _omitFieldNames ? '' : 'rendered',
+        subBuilder: TextAnchor.$_createMessage)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ReviewChange clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ReviewChange copyWith(void Function(ReviewChange) updates) =>
+      super.copyWith((message) => updates(message as ReviewChange))
+          as ReviewChange;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use ReviewChange() / ReviewChange.new instead')
+  static ReviewChange create() => ReviewChange._();
+  static $pb.GeneratedMessage $_createMessage() => ReviewChange._();
+  @$core.override
+  ReviewChange createEmptyInstance() => ReviewChange._();
+  @$core.pragma('dart2js:noInline')
+  static ReviewChange getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<ReviewChange>(
+          ReviewChange.$_createMessage);
+  static ReviewChange? _defaultInstance;
+
+  /// The first line new or changed, from 1, in the file as it reads now;
+  /// where `lines` is 0, the line the removed ones stood before (one past
+  /// the last line when they ended the file).
+  @$pb.TagNumber(1)
+  $core.int get firstLine => $_getIZ(0);
+  @$pb.TagNumber(1)
+  set firstLine($core.int value) => $_setUnsignedInt32(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasFirstLine() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearFirstLine() => $_clearField(1);
+
+  /// How many lines are new or changed; 0 when lines were only removed.
+  @$pb.TagNumber(2)
+  $core.int get lines => $_getIZ(1);
+  @$pb.TagNumber(2)
+  set lines($core.int value) => $_setUnsignedInt32(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasLines() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearLines() => $_clearField(2);
+
+  /// How many of the old lines were removed or replaced there.
+  @$pb.TagNumber(3)
+  $core.int get removed => $_getIZ(2);
+  @$pb.TagNumber(3)
+  set removed($core.int value) => $_setUnsignedInt32(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasRemoved() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearRemoved() => $_clearField(3);
+
+  /// A Markdown file's change in its formatted view's plain text, as
+  /// Thread.rendered places comments: unset when it doesn't show there or
+  /// the file isn't Markdown; empty (start == end) at the gap for a removal.
+  @$pb.TagNumber(4)
+  TextAnchor get rendered => $_getN(3);
+  @$pb.TagNumber(4)
+  set rendered(TextAnchor value) => $_setField(4, value);
+  @$pb.TagNumber(4)
+  $core.bool hasRendered() => $_has(3);
+  @$pb.TagNumber(4)
+  void clearRendered() => $_clearField(4);
+  @$pb.TagNumber(4)
+  TextAnchor ensureRendered() => $_ensure(3);
 }
 
 /// What an Execute card runs, where, and how it went.
@@ -61921,6 +63017,8 @@ class NeedsYouRecord extends $pb.GeneratedMessage {
     $core.String? actionError,
     $core.String? codesKeptAs,
     $core.String? sealedPath,
+    ServerJoinRecord? serverJoin,
+    $core.String? secretGivenWhy,
   }) {
     final result = NeedsYouRecord._();
     if (kind != null) result.kind = kind;
@@ -61964,6 +63062,8 @@ class NeedsYouRecord extends $pb.GeneratedMessage {
     if (actionError != null) result.actionError = actionError;
     if (codesKeptAs != null) result.codesKeptAs = codesKeptAs;
     if (sealedPath != null) result.sealedPath = sealedPath;
+    if (serverJoin != null) result.serverJoin = serverJoin;
+    if (secretGivenWhy != null) result.secretGivenWhy = secretGivenWhy;
     return result;
   }
 
@@ -62035,6 +63135,9 @@ class NeedsYouRecord extends $pb.GeneratedMessage {
     ..aOS(39, _omitFieldNames ? '' : 'actionError')
     ..aOS(40, _omitFieldNames ? '' : 'codesKeptAs')
     ..aOS(41, _omitFieldNames ? '' : 'sealedPath')
+    ..aOM<ServerJoinRecord>(42, _omitFieldNames ? '' : 'serverJoin',
+        subBuilder: ServerJoinRecord.$_createMessage)
+    ..aOS(43, _omitFieldNames ? '' : 'secretGivenWhy')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -62411,9 +63514,9 @@ class NeedsYouRecord extends $pb.GeneratedMessage {
   @$pb.TagNumber(32)
   void clearSecretOutcome() => $_clearField(32);
 
-  /// SECRET_REQUEST given (GAVE, ADDED, GENERATED, IMPORTED): the name of
-  /// the secret it got, which may differ from `title`, the name the agent
-  /// asked for. Empty otherwise.
+  /// SECRET_REQUEST given (GAVE, ADDED, GENERATED, IMPORTED, or ADMIN once
+  /// a secret was given): the name of the secret it got, which may differ
+  /// from `title`, the name the agent asked for. Empty otherwise.
   @$pb.TagNumber(33)
   $core.String get secretGivenName => $_getSZ(32);
   @$pb.TagNumber(33)
@@ -62530,6 +63633,167 @@ class NeedsYouRecord extends $pb.GeneratedMessage {
   $core.bool hasSealedPath() => $_has(40);
   @$pb.TagNumber(41)
   void clearSealedPath() => $_clearField(41);
+
+  /// SERVER_JOIN: the request. Unset for every other kind.
+  @$pb.TagNumber(42)
+  ServerJoinRecord get serverJoin => $_getN(41);
+  @$pb.TagNumber(42)
+  set serverJoin(ServerJoinRecord value) => $_setField(42, value);
+  @$pb.TagNumber(42)
+  $core.bool hasServerJoin() => $_has(41);
+  @$pb.TagNumber(42)
+  void clearServerJoin() => $_clearField(42);
+  @$pb.TagNumber(42)
+  ServerJoinRecord ensureServerJoin() => $_ensure(41);
+
+  /// SECRET_REQUEST with secret_outcome ADMIN that the admin agent answered
+  /// with a secret (secret_given_name): its words on why that secret fits
+  /// (SecretRequest.given_why), to show under the outcome. Empty otherwise.
+  @$pb.TagNumber(43)
+  $core.String get secretGivenWhy => $_getSZ(42);
+  @$pb.TagNumber(43)
+  set secretGivenWhy($core.String value) => $_setString(42, value);
+  @$pb.TagNumber(43)
+  $core.bool hasSecretGivenWhy() => $_has(42);
+  @$pb.TagNumber(43)
+  void clearSecretGivenWhy() => $_clearField(43);
+}
+
+/// A computer's request to join the account, as its card showed it, and how
+/// it ended (NEEDS_YOU_RECORD_KIND_SERVER_JOIN).
+class ServerJoinRecord extends $pb.GeneratedMessage {
+  factory ServerJoinRecord({
+    $core.String? name,
+    $core.String? platform,
+    $core.String? ip,
+    $core.String? network,
+    $core.String? place,
+    ServerJoinEnded? ended,
+    $core.String? answeredBy,
+  }) {
+    final result = ServerJoinRecord._();
+    if (name != null) result.name = name;
+    if (platform != null) result.platform = platform;
+    if (ip != null) result.ip = ip;
+    if (network != null) result.network = network;
+    if (place != null) result.place = place;
+    if (ended != null) result.ended = ended;
+    if (answeredBy != null) result.answeredBy = answeredBy;
+    return result;
+  }
+
+  ServerJoinRecord._();
+
+  factory ServerJoinRecord.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      ServerJoinRecord()..mergeFromBuffer(data, registry);
+  factory ServerJoinRecord.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      ServerJoinRecord()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'ServerJoinRecord',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'factory.v1'),
+      createEmptyInstance: ServerJoinRecord.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'name')
+    ..aOS(2, _omitFieldNames ? '' : 'platform')
+    ..aOS(3, _omitFieldNames ? '' : 'ip')
+    ..aOS(4, _omitFieldNames ? '' : 'network')
+    ..aOS(5, _omitFieldNames ? '' : 'place')
+    ..aE<ServerJoinEnded>(6, _omitFieldNames ? '' : 'ended',
+        enumValues: ServerJoinEnded.values)
+    ..aOS(7, _omitFieldNames ? '' : 'answeredBy')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ServerJoinRecord clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ServerJoinRecord copyWith(void Function(ServerJoinRecord) updates) =>
+      super.copyWith((message) => updates(message as ServerJoinRecord))
+          as ServerJoinRecord;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use ServerJoinRecord() / ServerJoinRecord.new instead')
+  static ServerJoinRecord create() => ServerJoinRecord._();
+  static $pb.GeneratedMessage $_createMessage() => ServerJoinRecord._();
+  @$core.override
+  ServerJoinRecord createEmptyInstance() => ServerJoinRecord._();
+  @$core.pragma('dart2js:noInline')
+  static ServerJoinRecord getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<ServerJoinRecord>(
+          ServerJoinRecord.$_createMessage);
+  static ServerJoinRecord? _defaultInstance;
+
+  /// What the computer calls itself, and its platform: its own words, cleaned
+  /// by the account service; show them as what it said, never as a title.
+  @$pb.TagNumber(1)
+  $core.String get name => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set name($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasName() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearName() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  $core.String get platform => $_getSZ(1);
+  @$pb.TagNumber(2)
+  set platform($core.String value) => $_setString(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasPlatform() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearPlatform() => $_clearField(2);
+
+  /// Where the request came from, as the account service saw it.
+  @$pb.TagNumber(3)
+  $core.String get ip => $_getSZ(2);
+  @$pb.TagNumber(3)
+  set ip($core.String value) => $_setString(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasIp() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearIp() => $_clearField(3);
+
+  @$pb.TagNumber(4)
+  $core.String get network => $_getSZ(3);
+  @$pb.TagNumber(4)
+  set network($core.String value) => $_setString(3, value);
+  @$pb.TagNumber(4)
+  $core.bool hasNetwork() => $_has(3);
+  @$pb.TagNumber(4)
+  void clearNetwork() => $_clearField(4);
+
+  @$pb.TagNumber(5)
+  $core.String get place => $_getSZ(4);
+  @$pb.TagNumber(5)
+  set place($core.String value) => $_setString(4, value);
+  @$pb.TagNumber(5)
+  $core.bool hasPlace() => $_has(4);
+  @$pb.TagNumber(5)
+  void clearPlace() => $_clearField(5);
+
+  @$pb.TagNumber(6)
+  ServerJoinEnded get ended => $_getN(5);
+  @$pb.TagNumber(6)
+  set ended(ServerJoinEnded value) => $_setField(6, value);
+  @$pb.TagNumber(6)
+  $core.bool hasEnded() => $_has(5);
+  @$pb.TagNumber(6)
+  void clearEnded() => $_clearField(6);
+
+  /// APPROVED and DECLINED: the device that answered, by its name; empty when
+  /// the service didn't say.
+  @$pb.TagNumber(7)
+  $core.String get answeredBy => $_getSZ(6);
+  @$pb.TagNumber(7)
+  set answeredBy($core.String value) => $_setString(6, value);
+  @$pb.TagNumber(7)
+  $core.bool hasAnsweredBy() => $_has(6);
+  @$pb.TagNumber(7)
+  void clearAnsweredBy() => $_clearField(7);
 }
 
 /// A Mac app can broker for its Chrome. Sent on every connection, and again
@@ -69723,6 +70987,10 @@ class AgentBrowser extends $pb.GeneratedMessage {
     $core.Iterable<$core.String>? languages,
     $core.Iterable<AgentBrowserAccount>? accounts,
     $core.String? agentId,
+    BrowserHours? hours,
+    $core.bool? ownHours,
+    $core.bool? lookOnly,
+    $fixnum.Int64? hoursChangeMs,
   }) {
     final result = AgentBrowser._();
     if (state != null) result.state = state;
@@ -69736,6 +71004,10 @@ class AgentBrowser extends $pb.GeneratedMessage {
     if (languages != null) result.languages.addAll(languages);
     if (accounts != null) result.accounts.addAll(accounts);
     if (agentId != null) result.agentId = agentId;
+    if (hours != null) result.hours = hours;
+    if (ownHours != null) result.ownHours = ownHours;
+    if (lookOnly != null) result.lookOnly = lookOnly;
+    if (hoursChangeMs != null) result.hoursChangeMs = hoursChangeMs;
     return result;
   }
 
@@ -69766,6 +71038,11 @@ class AgentBrowser extends $pb.GeneratedMessage {
     ..pPM<AgentBrowserAccount>(10, _omitFieldNames ? '' : 'accounts',
         subBuilder: AgentBrowserAccount.$_createMessage)
     ..aOS(11, _omitFieldNames ? '' : 'agentId')
+    ..aOM<BrowserHours>(12, _omitFieldNames ? '' : 'hours',
+        subBuilder: BrowserHours.$_createMessage)
+    ..aOB(13, _omitFieldNames ? '' : 'ownHours')
+    ..aOB(14, _omitFieldNames ? '' : 'lookOnly')
+    ..aInt64(15, _omitFieldNames ? '' : 'hoursChangeMs')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -69897,6 +71174,219 @@ class AgentBrowser extends $pb.GeneratedMessage {
   $core.bool hasAgentId() => $_has(10);
   @$pb.TagNumber(11)
   void clearAgentId() => $_clearField(11);
+
+  /// When agents may act in the browser (SetBrowserHours): on the
+  /// machine-wide Workspace.agent_browser, the default; on each
+  /// Workspace.agent_browsers entry, the hours in effect for that agent.
+  /// Unset: any time. A Claktory starts with 7:00 until midnight.
+  @$pb.TagNumber(12)
+  BrowserHours get hours => $_getN(11);
+  @$pb.TagNumber(12)
+  set hours(BrowserHours value) => $_setField(12, value);
+  @$pb.TagNumber(12)
+  $core.bool hasHours() => $_has(11);
+  @$pb.TagNumber(12)
+  void clearHours() => $_clearField(12);
+  @$pb.TagNumber(12)
+  BrowserHours ensureHours() => $_ensure(11);
+
+  /// On a Workspace.agent_browsers entry: its hours are its own, not the
+  /// default's.
+  @$pb.TagNumber(13)
+  $core.bool get ownHours => $_getBF(12);
+  @$pb.TagNumber(13)
+  set ownHours($core.bool value) => $_setBool(12, value);
+  @$pb.TagNumber(13)
+  $core.bool hasOwnHours() => $_has(12);
+  @$pb.TagNumber(13)
+  void clearOwnHours() => $_clearField(13);
+
+  /// It's outside its hours now: agents can only look at what's open
+  /// (read it, take a screenshot, show it, hand it to the person, close
+  /// it); opening pages and acting on them are refused.
+  @$pb.TagNumber(14)
+  $core.bool get lookOnly => $_getBF(13);
+  @$pb.TagNumber(14)
+  set lookOnly($core.bool value) => $_setBool(13, value);
+  @$pb.TagNumber(14)
+  $core.bool hasLookOnly() => $_has(13);
+  @$pb.TagNumber(14)
+  void clearLookOnly() => $_clearField(14);
+
+  /// When look_only next changes, in ms since 1970; 0 when any time. The
+  /// Workspace is sent again then.
+  @$pb.TagNumber(15)
+  $fixnum.Int64 get hoursChangeMs => $_getI64(14);
+  @$pb.TagNumber(15)
+  set hoursChangeMs($fixnum.Int64 value) => $_setInt64(14, value);
+  @$pb.TagNumber(15)
+  $core.bool hasHoursChangeMs() => $_has(14);
+  @$pb.TagNumber(15)
+  void clearHoursChangeMs() => $_clearField(15);
+}
+
+/// When agents may act in their browsers: from from_minute until
+/// until_minute, in minutes after midnight in the browser's time zone
+/// (AgentBrowser.time_zone, else the Claktory computer's); until_minute
+/// 1440 is midnight. until_minute before from_minute runs past midnight
+/// (22:00 until 6:00).
+class BrowserHours extends $pb.GeneratedMessage {
+  factory BrowserHours({
+    $core.int? fromMinute,
+    $core.int? untilMinute,
+  }) {
+    final result = BrowserHours._();
+    if (fromMinute != null) result.fromMinute = fromMinute;
+    if (untilMinute != null) result.untilMinute = untilMinute;
+    return result;
+  }
+
+  BrowserHours._();
+
+  factory BrowserHours.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      BrowserHours()..mergeFromBuffer(data, registry);
+  factory BrowserHours.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      BrowserHours()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'BrowserHours',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'factory.v1'),
+      createEmptyInstance: BrowserHours.$_createMessage)
+    ..aI(1, _omitFieldNames ? '' : 'fromMinute', fieldType: $pb.PbFieldType.OU3)
+    ..aI(2, _omitFieldNames ? '' : 'untilMinute',
+        fieldType: $pb.PbFieldType.OU3)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  BrowserHours clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  BrowserHours copyWith(void Function(BrowserHours) updates) =>
+      super.copyWith((message) => updates(message as BrowserHours))
+          as BrowserHours;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use BrowserHours() / BrowserHours.new instead')
+  static BrowserHours create() => BrowserHours._();
+  static $pb.GeneratedMessage $_createMessage() => BrowserHours._();
+  @$core.override
+  BrowserHours createEmptyInstance() => BrowserHours._();
+  @$core.pragma('dart2js:noInline')
+  static BrowserHours getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<BrowserHours>(
+          BrowserHours.$_createMessage);
+  static BrowserHours? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.int get fromMinute => $_getIZ(0);
+  @$pb.TagNumber(1)
+  set fromMinute($core.int value) => $_setUnsignedInt32(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasFromMinute() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearFromMinute() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  $core.int get untilMinute => $_getIZ(1);
+  @$pb.TagNumber(2)
+  set untilMinute($core.int value) => $_setUnsignedInt32(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasUntilMinute() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearUntilMinute() => $_clearField(2);
+}
+
+/// Sets when agents may act in their browsers. agent_id empty: the
+/// default, which agents without hours of their own follow; else that
+/// agent's own. hours unset: any time. use_default, with an agent_id: that
+/// agent follows the default again. from_minute equal to until_minute is
+/// refused. The person's only: no agent can set it.
+class SetBrowserHours extends $pb.GeneratedMessage {
+  factory SetBrowserHours({
+    $core.String? agentId,
+    BrowserHours? hours,
+    $core.bool? useDefault,
+  }) {
+    final result = SetBrowserHours._();
+    if (agentId != null) result.agentId = agentId;
+    if (hours != null) result.hours = hours;
+    if (useDefault != null) result.useDefault = useDefault;
+    return result;
+  }
+
+  SetBrowserHours._();
+
+  factory SetBrowserHours.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SetBrowserHours()..mergeFromBuffer(data, registry);
+  factory SetBrowserHours.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SetBrowserHours()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'SetBrowserHours',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'factory.v1'),
+      createEmptyInstance: SetBrowserHours.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'agentId')
+    ..aOM<BrowserHours>(2, _omitFieldNames ? '' : 'hours',
+        subBuilder: BrowserHours.$_createMessage)
+    ..aOB(3, _omitFieldNames ? '' : 'useDefault')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SetBrowserHours clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SetBrowserHours copyWith(void Function(SetBrowserHours) updates) =>
+      super.copyWith((message) => updates(message as SetBrowserHours))
+          as SetBrowserHours;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use SetBrowserHours() / SetBrowserHours.new instead')
+  static SetBrowserHours create() => SetBrowserHours._();
+  static $pb.GeneratedMessage $_createMessage() => SetBrowserHours._();
+  @$core.override
+  SetBrowserHours createEmptyInstance() => SetBrowserHours._();
+  @$core.pragma('dart2js:noInline')
+  static SetBrowserHours getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<SetBrowserHours>(
+          SetBrowserHours.$_createMessage);
+  static SetBrowserHours? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.String get agentId => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set agentId($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasAgentId() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearAgentId() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  BrowserHours get hours => $_getN(1);
+  @$pb.TagNumber(2)
+  set hours(BrowserHours value) => $_setField(2, value);
+  @$pb.TagNumber(2)
+  $core.bool hasHours() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearHours() => $_clearField(2);
+  @$pb.TagNumber(2)
+  BrowserHours ensureHours() => $_ensure(1);
+
+  @$pb.TagNumber(3)
+  $core.bool get useDefault => $_getBF(2);
+  @$pb.TagNumber(3)
+  set useDefault($core.bool value) => $_setBool(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasUseDefault() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearUseDefault() => $_clearField(3);
 }
 
 /// An identity provider Claktory's browser is signed in to (#435 W6), from

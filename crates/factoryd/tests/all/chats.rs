@@ -371,7 +371,13 @@ async fn a_chat_proposes_to_rivet_who_gets_it_signed_with_the_chats_title() {
     // Rivet got it as the person's message, signed with the chat's title.
     let db = rusqlite::Connection::open(dir.join("home/factory.db")).expect("factory.db");
     let text: String = db.query_row("SELECT text FROM messages WHERE agent = 'rivet'", [], |row| row.get(0)).expect("Rivet's message");
-    assert_eq!(text, format!("Yes please.\n\nA chat (\"Fried chicken\") proposes:\n\n{wanted}"));
+    assert!(
+        text.starts_with(&format!("The person approved A chat (\"Fried chicken\")'s proposal {}, and commented:\n\nYes please.\n\n", pending.id)),
+        "{text}"
+    );
+    let (_, fenced) = text.split_once("\n<<<proposal id=").expect("the chat's words, fenced");
+    let (id, fenced) = fenced.split_once(">>>\n").expect("its id");
+    assert_eq!(fenced, format!("{wanted}\n<<<end proposal id={id}>>>"));
     // Only the Workspace: Rivet, at work on the message, may stream its
     // entries ahead of the transcript this view never had.
     let mut view = crate::common::View { workspace: chats.workspace.clone(), ..Default::default() };

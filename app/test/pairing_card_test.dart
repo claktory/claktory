@@ -374,7 +374,7 @@ void main() {
     );
     expect(_asks(harness), isEmpty);
     expect(
-      find.text('The code expired before Laptop used it.'),
+      find.text('The code expired before Laptop was added.'),
       findsOneWidget,
     );
   });

@@ -76,8 +76,9 @@ regexTarget = "match"
 regexes = ['''^/Users/matt$''']
 
 [[rules.allowlists]]
-description = "Calendar Open's shots test (6aec1586): a made-up /Users/matt home in two sample background tasks' log paths in app/test/calendar_open_shots_test.dart, not this machine's home, nothing real behind it. That file only, until it's moved to /Users/me after v0.1.28; then this narrows to that commit"
+description = "Calendar Open's shots test: a made-up /Users/matt home in two sample background tasks' log paths in app/test/calendar_open_shots_test.dart, not this machine's home, nothing real behind it. Only the two commits that added it, 6aec1586 here and Claktory v0.1.28's public commit; 64d103c3 moved it to /Users/me"
 condition = "AND"
+commits = ['''6aec1586244a78d15cbf0180939c9938c2aadac2''', '''cf6e398e6ecdb1616cbc4af9a2e572e96e3b50ce''']
 paths = ['''^app/test/calendar_open_shots_test\.dart$''']
 regexTarget = "match"
 regexes = ['''^/Users/matt$''']
@@ -149,6 +150,13 @@ paths = ['''^app/rust/src/api/account\.rs$''', '''^app/test/device_approval_test
 regexTarget = "secret"
 regexes = ['''^7UkoxijRwsbq6QM4kFmVYSlZJzpcY_k2NsFGFKyHN9E$''']
 
+[[rules.allowlists]]
+description = "The shortcuts test (crates/factoryd/tests/all/shortcuts.rs, since 32c885097) writes a keyboard binding as \"keys\": \"Primary+Shift+b\", which the generic rule reads as a key: a shortcut's keys, in that file only"
+condition = "AND"
+paths = ['''^crates/factoryd/tests/all/shortcuts\.rs$''']
+regexTarget = "secret"
+regexes = ['''^Primary\+Shift\+b$''']
+
 # Exceptions. One here, at the top level, names exact values only: given
 # paths, gitleaks (8.30) skips those files whole, whatever its condition. One
 # that holds only in some files goes under its rule, as above, where the
@@ -165,9 +173,9 @@ regexTarget = "secret"
 regexes = ['''^eyJhbGciOiJub25lIn0\.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdF8xMjMifX0\.sig$''']
 
 [[allowlists]]
-description = "The secrets tests' made-up values (vault, bash's secrets and the pipes test's outbox file): a fake Stripe-shaped key, a fake Resend key and AWS's documented sample secret key, cut short, with a dash variant for a file's content; they only check that values are hidden in output, sealed on disk and refused through a pipe"
+description = "The secrets tests' made-up values (vault, bash's secrets and the pipes test's outbox file): fake Stripe-shaped keys (one the hex digits in order, in the admin secret-request tests), a fake Resend key and AWS's documented sample secret key, cut short, with a dash variant for a file's content; they only check that values are hidden in output, sealed on disk and refused through a pipe"
 regexTarget = "secret"
-regexes = ['''^(?:sk_live_4f9a8b7c6d5e4f3a2b1c|re_123456789abcdef|wJalrXUtnFEMI[/-]K7MDENG)$''']
+regexes = ['''^(?:sk_live_4f9a8b7c6d5e4f3a2b1c|sk_live_0123456789abcdef|re_123456789abcdef|wJalrXUtnFEMI[/-]K7MDENG)$''']
 
 [[allowlists]]
 description = "Made-up tokens in tests: the hex digits in order, alone (the pairing tests' example both the backend and the app work the four-digit approval number out from, #132) or after a short prefix (the vault tests' fake keys, asc- and hz-)"
@@ -219,3 +227,9 @@ regexes = ['''^-----BEGIN OPENSSH PRIVATE KEY-----' "\$key"; then\n  python3 - "
 description = "The recovery key tests' made-up key (app/test/recovery_key_test.dart): the alphabet and digits in order, in the recovery key's groups of four"
 regexTarget = "secret"
 regexes = ['''^ABCD-EFGH-JKLM-NPQR-STUV-WXYZ-2345-6789$''']
+
+[[allowlists]]
+description = "The site team's release-gate checklist (coordination/copy/site/release-gate.md) as one batch commit wrote it: a step naming a helper script by its full path in an agent's folder on this machine. coordination/ never goes public (scripts/lib.sh's PUBLIC_TOP leaves it out), and the line was cut to a ~ path right after. That commit and file only; the file as it is now is checked like any other."
+condition = "AND"
+commits = ["166b877efafa90f3ffd096b9a41a303b42d3c1cb"]
+paths = ['''^coordination/copy/site/release-gate\.md$''']

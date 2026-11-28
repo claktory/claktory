@@ -160,6 +160,7 @@ void main() {
       'smartphone',
       'tablet',
       'monitor-smartphone',
+      'activity',
       'paperclip',
       'message-square',
       'play',

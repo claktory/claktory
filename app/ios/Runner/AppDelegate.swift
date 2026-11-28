@@ -81,6 +81,10 @@ import UniformTypeIdentifiers
     let drop = engineBridge.pluginRegistry.registrar(forPlugin: "Drop")!
     drop.addSceneDelegate(Drop.shared)
     Drop.shared.register(with: drop.messenger())
+    // Links dragged out to another app or into Split View, on an iPad (DragOut.swift).
+    let dragOut = engineBridge.pluginRegistry.registrar(forPlugin: "DragOut")!
+    dragOut.addSceneDelegate(DragOut.shared)
+    DragOut.shared.register(with: dragOut.messenger())
     // Notifications: those the app shows, its pushes' taps, and this
     // iPhone's registration for pushes (Notifications.swift, Push.swift).
     Notifications.shared.register(with: messenger)
@@ -331,7 +335,11 @@ import UniformTypeIdentifiers
       result(false)
       return
     }
-    present(urls, args, result)
+    var items: [Any] = urls
+    if let text = args["text"] as? String, !text.isEmpty {
+      items.append(ShareCaption(text))
+    }
+    present(items, args, result)
   }
 
   private static func present(_ items: [Any], _ args: [String: Any], _ result: @escaping FlutterResult) {
@@ -1006,6 +1014,33 @@ enum OwnerAuth {
       return "unavailable"
     default:
       return "failed"
+    }
+  }
+}
+
+/// Words to go with a shared file (History's video): given to a post or a
+/// message, ready to send, and left out where they'd only be a stray text
+/// beside the file (saved to Photos or Files, AirDrop, printing).
+final class ShareCaption: NSObject, UIActivityItemSource {
+  private let text: String
+
+  init(_ text: String) {
+    self.text = text
+  }
+
+  func activityViewControllerPlaceholderItem(_ controller: UIActivityViewController) -> Any {
+    text
+  }
+
+  func activityViewController(
+    _ controller: UIActivityViewController, itemForActivityType type: UIActivity.ActivityType?
+  ) -> Any? {
+    switch type {
+    case .saveToCameraRoll?, .airDrop?, .print?, .assignToContact?, .addToReadingList?,
+      UIActivity.ActivityType("com.apple.DocumentManagerUICore.SaveToFiles")?:
+      return nil
+    default:
+      return text
     }
   }
 }

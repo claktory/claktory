@@ -77,7 +77,7 @@ pub(super) fn authenticate(service: &Service, call: &Call) -> Result<db::Device,
 
 fn account(service: &Service, device: &db::Device) -> Result<DeviceAccount, ApiError> {
     let email = db::account_email(&service.db(), &device.account_id)?.ok_or_else(unauthorized)?;
-    Ok(DeviceAccount { account_id: device.account_id.clone(), email, name: device.name.clone() })
+    Ok(DeviceAccount { account_id: device.account_id.clone(), email, name: device.name.clone(), vouched: device.vouched_by.is_some() })
 }
 
 pub(super) async fn sign_in_start(service: &Service, call: &Call) -> Result<Reply, ApiError> {
@@ -150,7 +150,7 @@ pub(super) fn sign_in_verify(service: &Service, call: &Call) -> Result<Reply, Ap
         Some(by) if kind == "vouch" => tracing::info!("device signed in to account {account_id} through Claktory {by}"),
         _ => tracing::info!("device signed in to account {account_id}"),
     }
-    Ok(Reply::json(&DeviceAccount { account_id, email: request.email, name: request.name.unwrap_or_default() }))
+    Ok(Reply::json(&DeviceAccount { account_id, email: request.email, name: request.name.unwrap_or_default(), vouched: kind == "vouch" }))
 }
 
 /// A signed-in Claktory vouches for the app on its own computer (#529): a

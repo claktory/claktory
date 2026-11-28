@@ -290,7 +290,7 @@ void main() {
     );
     expect(find.text('June sent you an alert'), findsOneWidget);
     expect(find.text("Read it in June's conversation."), findsOneWidget);
-    expect(find.text('Open conversation'), findsOneWidget);
+    expect(find.text('Go to conversation'), findsOneWidget);
   });
 
   testWidgets("an alert others' alerts folded into says who else sent one", (

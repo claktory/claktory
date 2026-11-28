@@ -125,14 +125,36 @@ const conversationTintAlpha = 0.04;
 
 /// Each provider's own brand color, by provider id (`Provider.id`): its
 /// usage circle in the sidebar. OpenAI's is black or white, so it follows
-/// `text`; a provider this app doesn't know is `textMuted`.
+/// `text`; Grok's is xAI's own black on light and white on dark, as its
+/// logo files are filled (usage.dart's `_grokMark`); a provider this app
+/// doesn't know yet gets one of the agent colors, picked by its id, so it
+/// keeps the same one everywhere and on every device.
 Color providerColor(String id, Palette palette) => switch (id) {
   'anthropic' => const Color(0xFFD97757),
   'openai-codex' => const Color(0xFF10A37F),
   'openrouter' => const Color(0xFF6467F2),
+  'gemini' => const Color(0xFF8E75B2),
   'openai' => palette.text,
-  _ => palette.textMuted,
+  'grok' =>
+    palette.text.computeLuminance() > 0.5
+        ? const Color(0xFFFFFFFF)
+        : const Color(0xFF0A0A0A),
+  _ => _stableColor(id),
 };
+
+/// One of the agent colors for [id], the same for the same id: FNV-1a of
+/// its UTF-16 code units, 32 bits. Never slate, too dim a ring on dark.
+Color _stableColor(String id) {
+  var hash = 0x811c9dc5;
+  for (final unit in id.codeUnits) {
+    hash = ((hash ^ unit) * 0x01000193) & 0xffffffff;
+  }
+  final colors = [
+    for (final MapEntry(:key, :value) in agentColors.entries)
+      if (key != 'slate') value,
+  ];
+  return colors[hash % colors.length];
+}
 
 /// The single accent color (dark-theme value), for the OS task switcher.
 const signal = Color(0xFFFF5B1F);

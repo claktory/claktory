@@ -1,3 +1,5 @@
+import 'back_to_needs_you.dart' show BackToNeedsYou;
+
 import 'dart:async';
 
 import 'package:flutter/services.dart';
@@ -8,10 +10,18 @@ import 'approve_elsewhere.dart';
 import 'avatar.dart';
 import 'backend.dart';
 import 'card_answer.dart'
-    show AnswerNotSent, CardAnswer, PublishesAnswer, insteadLine, noComment;
+    show
+        AnswerNotSent,
+        CardAnswer,
+        PublishesAnswer,
+        ReplyButton,
+        insteadLine,
+        noComment,
+        wordsCantGoLine;
 import 'characters/character.dart';
 import 'controls.dart';
 import 'decision.dart';
+import 'dictation.dart' show cardWordsIn;
 import 'extensions.dart' show logTime;
 import 'conversation_find.dart';
 import 'find.dart' show FindHighlight, FindScope;
@@ -390,6 +400,7 @@ class PipeView extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          BackToNeedsYou(pipeId: pipe.id),
           _PipeHeader(
             pipe: pipe,
             project: project,
@@ -2162,6 +2173,10 @@ class _PipeApprovalCardState extends State<PipeApprovalCard>
     String? reason,
     bool rethrowing = false,
   }) async {
+    if (!await cardWordsIn(this, _commentField, rethrowing: rethrowing) ||
+        !mounted) {
+      return;
+    }
     final lead = _shownLead;
     final liaison = lead == _liaison;
     if (approve && liaison && _liaisonName.text.trim().isEmpty) {
@@ -2221,6 +2236,10 @@ class _PipeApprovalCardState extends State<PipeApprovalCard>
   /// The comment to [agent] (Pipe.reply_agent_id), as a reply: nothing
   /// approved or declined, the pipe still waiting.
   Future<void> _reply(String agent, {bool rethrowing = false}) async {
+    if (!await cardWordsIn(this, _commentField, rethrowing: rethrowing) ||
+        !mounted) {
+      return;
+    }
     setState(() {
       _busy = true;
       _error = null;
@@ -3000,12 +3019,27 @@ class _PipeMessageViewState extends State<PipeMessageView>
               message,
             ) !=
             null;
+    final hears =
+        pipeDecisionHearer(
+          AppScope.of(context).workspace.workspace,
+          widget.pipe,
+          message,
+        ) !=
+        null;
+    // On focus mode's stage, its field and buttons are the stage's foot.
+    final docked = bareInDock;
     return CardAnswer(
       key: 'pipe:${widget.pipe.id}/${message.seq}',
-      docked: false,
+      docked: docked,
+      field: docked && hears ? _comment : null,
       yes: held ? 'Send' : 'Let in',
       no: 'Discard',
       typed: replies && _typed,
+      // Send sends exactly what it shows: words go back only with Reply.
+      wordsTakeYes: !replies,
+      onReply: _busy || !replies
+          ? null
+          : () => _decide(false, reply: true, rethrowing: true),
       busy: _busy,
       error: _error,
       onYes: _busy ? null : () => _decide(true, rethrowing: true),
@@ -3034,6 +3068,10 @@ class _PipeMessageViewState extends State<PipeMessageView>
     String? reason,
     bool rethrowing = false,
   }) async {
+    if (!await cardWordsIn(this, _comment, rethrowing: rethrowing) ||
+        !mounted) {
+      return;
+    }
     setState(() {
       _busy = true;
       _error = null;
@@ -3361,7 +3399,12 @@ class _PipeMessageViewState extends State<PipeMessageView>
         widget.pipe,
         message,
       );
-      final choices = Row(
+      // An agent's held message: words typed go back with Reply, the
+      // message unsent; Send takes none, since it sends exactly what it
+      // shows, so it's off while there are some. The other side's takes
+      // them with Discard or Let in: its lead reads them once it's in.
+      final replies = held && hearer != null;
+      Widget choices(bool typed) => Row(
         mainAxisSize: MainAxisSize.min,
         children: [
           Button(
@@ -3372,14 +3415,10 @@ class _PipeMessageViewState extends State<PipeMessageView>
           Button(
             label: decide.$2,
             primary: true,
-            onPressed: _busy ? null : () => _decide(true),
+            onPressed: _busy || replies && typed ? null : () => _decide(true),
           ),
         ],
       );
-      // An agent's held message with a comment typed: one Submit, which
-      // sends it back unsent. The other side's keeps Discard and
-      // Let in: its lead reads it once it's in.
-      final replies = held && hearer != null;
       return Column(
         crossAxisAlignment: held && !start
             ? CrossAxisAlignment.end
@@ -3397,37 +3436,40 @@ class _PipeMessageViewState extends State<PipeMessageView>
           ),
           if (_error case final error?) line(error, color: palette.danger),
           const SizedBox(height: Space.xs),
-          // The field first, open from the start.
-          if (hearer != null)
+          // The field first, open from the start; on focus mode's stage,
+          // the field and buttons are its foot's.
+          if (hearer != null && !bareInDock)
             DecisionComment(
               controller: _comment,
               agent: hearer,
               peer: pipePeerClaktory(widget.pipe),
               enabled: !_busy,
               onSubmit: replies ? () => _decide(false, reply: true) : null,
+              attach: replies
+                  ? ReplyButton(
+                      controller: _comment,
+                      onReply: _busy ? null : () => _decide(false, reply: true),
+                    )
+                  : null,
             ),
-          if (hearer != null) const SizedBox(height: Space.s),
-          if (replies)
+          if (hearer != null && !bareInDock) const SizedBox(height: Space.s),
+          if (bareInDock)
+            const SizedBox.shrink()
+          else if (replies)
             CommentTyped(
               controller: _comment,
-              builder: (context, typed) => typed
-                  ? Wrap(
-                      spacing: Space.s,
-                      runSpacing: Space.xs,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        line(insteadLine('sending')),
-                        SubmitButton(
-                          onPressed: _busy
-                              ? null
-                              : () => _decide(false, reply: true),
-                        ),
-                      ],
-                    )
-                  : choices,
+              builder: (context, typed) => Wrap(
+                spacing: Space.s,
+                runSpacing: Space.xs,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  if (typed) line(wordsCantGoLine(decide.$2)),
+                  choices(typed),
+                ],
+              ),
             )
           else
-            choices,
+            choices(false),
         ],
       );
     }
@@ -5156,12 +5198,20 @@ class _SecretApprovalCardState extends State<SecretApprovalCard>
     if (approval.state != SecretApprovalState.SECRET_APPROVAL_STATE_PENDING) {
       return null;
     }
+    // On focus mode's stage, its field and buttons are the stage's foot.
+    final docked = bareInDock;
     return CardAnswer(
       key: 'agent:${approval.agentId}/${widget.seq}',
-      docked: false,
+      docked: docked,
+      field: docked ? _comment : null,
       yes: 'Allow once',
       no: "Don't allow",
       typed: _typed,
+      // It runs exactly what it shows: words go only with Reply.
+      wordsTakeYes: false,
+      onReply: _busy
+          ? null
+          : () => _decide(false, reply: true, rethrowing: true),
       busy: _busy,
       error: _error,
       onYes: _busy ? null : () => _decide(true, rethrowing: true),
@@ -5217,6 +5267,10 @@ class _SecretApprovalCardState extends State<SecretApprovalCard>
     String? reason,
     bool rethrowing = false,
   }) async {
+    if (!await cardWordsIn(this, _comment, rethrowing: rethrowing) ||
+        !mounted) {
+      return;
+    }
     setState(() {
       _busy = true;
       _error = null;
@@ -5313,9 +5367,17 @@ class _SecretApprovalCardState extends State<SecretApprovalCard>
             ),
           ],
           const SizedBox(height: Space.m),
-          if (pending) ...[
-            // The field, open from the start, above the row; a comment
-            // typed: one Submit, which doesn't allow it.
+          if (pending && bareInDock)
+            // On focus mode's stage the field and buttons are its foot's.
+            CardLine(
+              _error ?? 'If you allow it, this command runs once.',
+              color: _error == null ? null : palette.danger,
+            )
+          else if (pending) ...[
+            // The field, open from the start, above the row, with Reply
+            // beside it: the words as a reply, allowing nothing. Allow once
+            // takes none, so it's off while there are some; Don't allow
+            // takes them.
             CardAnswerBlock(
               field: (focus) => DecisionComment(
                 controller: _comment,
@@ -5323,6 +5385,10 @@ class _SecretApprovalCardState extends State<SecretApprovalCard>
                 agent: name,
                 enabled: !_busy,
                 onSubmit: () => _decide(false, reply: true),
+                attach: ReplyButton(
+                  controller: _comment,
+                  onReply: _busy ? null : () => _decide(false, reply: true),
+                ),
               ),
               row: CommentTyped(
                 controller: _comment,
@@ -5330,28 +5396,21 @@ class _SecretApprovalCardState extends State<SecretApprovalCard>
                   line: CardLine(
                     _error ??
                         (typed
-                            ? insteadLine('allowing')
+                            ? wordsCantGoLine('Allow once')
                             : 'If you allow it, this command runs once.'),
                     color: _error == null ? null : palette.danger,
                   ),
                   quiet: [
-                    if (!typed)
-                      Button(
-                        label: "Don't allow",
-                        onPressed: _busy ? null : () => _decide(false),
-                      ),
+                    Button(
+                      label: "Don't allow",
+                      onPressed: _busy ? null : () => _decide(false),
+                    ),
                   ],
-                  primary: typed
-                      ? SubmitButton(
-                          onPressed: _busy
-                              ? null
-                              : () => _decide(false, reply: true),
-                        )
-                      : Button(
-                          label: 'Allow once',
-                          primary: true,
-                          onPressed: _busy ? null : () => _decide(true),
-                        ),
+                  primary: Button(
+                    label: 'Allow once',
+                    primary: true,
+                    onPressed: _busy || typed ? null : () => _decide(true),
+                  ),
                 ),
               ),
             ),

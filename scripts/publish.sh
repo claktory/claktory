@@ -20,7 +20,9 @@
 #       to GitHub Releases, claktory/claktory unless --repo names another.
 #       Before building it checks that main is checked out and clean, and
 #       that no secret is anywhere in its history (scripts/check-secrets.sh,
-#       which needs gitleaks); after building, before uploading, it pushes
+#       which needs gitleaks); after building, before uploading, it checks
+#       that nothing it ships has a known advisory (scripts/check-deps.sh,
+#       which needs cargo-deny), then pushes
 #       the release's source to the repository as one commit on top of the
 #       previous release's (scripts/push-source.sh: never forced, except
 #       once over a new repository's README-only first commit), so the
@@ -62,6 +64,37 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 source "$ROOT/scripts/lib.sh"
+# The Codex client version factoryd asks OpenAI's model list as: openai/codex's
+# newest release (not a prerelease), its tag (rust-v0.172.0) cut to x.y.z.
+# CLAKTORY_CODEX_VERSION sets it instead (an offline --local channel, say).
+# Refused unless it's three numbers and at least the floor the source's
+# factory-agent was built with (CODEX_CLIENT_VERSION in providers/listing.rs).
+# $1: the source tree.
+codex_client_version() {
+  local version floor tag
+  if [[ -n "${CLAKTORY_CODEX_VERSION:-}" ]]; then
+    version="$CLAKTORY_CODEX_VERSION"
+  else
+    tag="$(curl -fsSL --proto '=https' -m 30 -H 'Accept: application/vnd.github+json' ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} https://api.github.com/repos/openai/codex/releases/latest |
+      python3 -c 'import json,sys; d=json.load(sys.stdin); print("" if d.get("prerelease") or d.get("draft") else d.get("tag_name",""))')" ||
+      { echo "publish.sh: couldn't read openai/codex's newest release, so codex_client_version can't be set" >&2; return 1; }
+    version="${tag#rust-}"; version="${version#v}"
+  fi
+  floor="$(sed -n 's/^pub const CODEX_CLIENT_VERSION: &str = "\(.*\)";$/\1/p' "$1/crates/factory-agent/src/providers/listing.rs")"
+  python3 - "$version" "$floor" <<'PY' || return 1
+import re, sys
+version, floor = sys.argv[1], sys.argv[2]
+parse = lambda v: tuple(map(int, v.split("."))) if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", v) else None
+if parse(floor) is None:
+    sys.exit(f"publish.sh: the source names no Codex client floor (CODEX_CLIENT_VERSION), so {version!r} can't be checked")
+if parse(version) is None:
+    sys.exit(f"publish.sh: codex_client_version {version!r} isn't x.y.z")
+if parse(version) < parse(floor):
+    sys.exit(f"publish.sh: codex_client_version {version} is below the floor {floor}")
+PY
+  echo "$version"
+}
+
 # issued_ms (#478, Fugo's #181): when a manifest was issued, in unix
 # milliseconds, inside what the signature covers. factoryd refuses a manifest
 # older than the newest it accepted on the channel, so a replayed old one
@@ -536,6 +569,9 @@ check_tar_headers "$STAGE"/*.tar.?z
 
 # When this manifest was issued (#478): next_issued_ms, above.
 ISSUED_MS="$(next_issued_ms "$STAGE")"
+# The Codex client version backends ask OpenAI's model list as.
+CODEX_VERSION="$(codex_client_version "$SRC")"
+echo "codex_client_version $CODEX_VERSION"
 
 # The top-level url is the Mac's, as every backend so far reads it; Linux
 # backends read theirs under "linux".
@@ -544,6 +580,7 @@ cat >"$STAGE/latest.json" <<JSON
   "version": "$VERSION",
   "released_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "issued_ms": $ISSUED_MS,
+  "codex_client_version": "$CODEX_VERSION",
   "backend": "$(cat "$RELEASE/backend-version")",
   "url": "$URL",
   "sha256": "$(shasum -a 256 "$STAGE/$NAME" | cut -d' ' -f1)",
@@ -563,6 +600,8 @@ sed "s|^MANIFEST_URL=\"\"\$|MANIFEST_URL=\"$MANIFEST_URL\"|" "$SRC/scripts/insta
 grep -q "^MANIFEST_URL=\"$MANIFEST_URL\"\$" "$STAGE/install.sh" || { echo "couldn't fill in install.sh" >&2; exit 1; }
 
 if [[ -n "$REPO" ]]; then
+  # Against today's advisories, not the build's: one published since stops it.
+  "$ROOT/scripts/check-deps.sh" --rev "$SOURCE"
   # The source first: a release is never public without its source.
   "$ROOT/scripts/push-source.sh" "https://github.com/$REPO.git" --version "$VERSION" --source "$SOURCE"
   # Its tag is the release's public commit, which push-source.sh left as the branch public.

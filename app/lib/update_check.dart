@@ -8,7 +8,7 @@ import 'package:flutter/widgets.dart';
 
 import 'android/android_app_updates.dart' show openAndroidAppUpdatePage;
 import 'app_source.dart' show AppSourceButton;
-import 'app_update.dart' show UpdateProgress, UpdateStage;
+import 'app_update.dart' show UpdateStage;
 import 'changelog.dart' show installedVersion;
 import 'claktory_identity.dart' show claktoryName, claktoryNameInSettings;
 import 'controls.dart';
@@ -18,6 +18,7 @@ import 'protocol/factory/v1/factory.pb.dart';
 import 'scope.dart';
 import 'settings_view.dart' show SettingRequests, SettingRow, versionLabel;
 import 'update.dart';
+import 'usage.dart' show formatAge;
 
 /// What a check found, in the person's words, and whether Update goes with
 /// it; null when there's nothing to say (no check yet). Ready, [behind]
@@ -104,6 +105,23 @@ updateCheckAnswer({
   };
 }
 
+/// When the last check ended, as the Version row says it ("Checked 4 min
+/// ago"); null while none has, or one is under way.
+String? updateCheckedText(UpdateCheck check, DateTime now) =>
+    switch (check.state) {
+      UpdateCheckState.UPDATE_CHECK_STATE_UP_TO_DATE ||
+      UpdateCheckState.UPDATE_CHECK_STATE_READY ||
+      UpdateCheckState.UPDATE_CHECK_STATE_FAILED when check.checkedMs > 0 =>
+        'Checked ${formatAge(check.checkedMs.toInt(), now)}',
+      _ => null,
+    };
+
+/// How often Claktory checks for updates, by the computer it runs on: a
+/// Mac's sleep holds checks back, so it checks again when it wakes.
+String updateCadenceText(Workspace workspace) => workspace.os == 'linux'
+    ? 'Claktory checks for updates every 15 minutes.'
+    : 'Claktory checks for updates every 15 minutes and when your Mac wakes.';
+
 /// The Version row: the version running here, Check for updates, and the
 /// answer in place under them, with Update when a release is ready. The
 /// same check on every device: the backend's.
@@ -121,12 +139,11 @@ class UpdateCheckRow extends StatefulWidget {
 }
 
 class _UpdateCheckRowState extends State<UpdateCheckRow> with SettingRequests {
-  var _updating = false;
-  String? _updateFailure;
-  UpdateProgress? _progress;
+  /// What Update is doing, shared with the strip and the sidebar's box.
+  UpdateRun? _run;
 
-  /// Lets Update be pressed again if a backend that should restart doesn't.
-  Timer? _restartTimeout;
+  /// "Checked 4 min ago" stays true as the minutes pass.
+  Timer? _minutes;
 
   /// Android, its app first: asking the browser for the download page, and
   /// whether it didn't open, since the last tap.
@@ -149,50 +166,41 @@ class _UpdateCheckRowState extends State<UpdateCheckRow> with SettingRequests {
   }
 
   @override
+  void initState() {
+    super.initState();
+    _minutes = Timer.periodic(const Duration(minutes: 1), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final scope = AppScope.scope(context);
+    final run = UpdateRun.of(scope.backend);
+    if (run == _run) return;
+    _run?.removeListener(_changed);
+    _run?.hidden();
+    _run = run..addListener(_changed);
+    run.shown(scope, widget.workspace);
+  }
+
+  void _changed() {
+    if (mounted) setState(() {});
+  }
+
+  @override
   void dispose() {
-    _restartTimeout?.cancel();
+    _minutes?.cancel();
+    _run?.removeListener(_changed);
+    _run?.hidden();
     super.dispose();
   }
 
-  Future<void> _update() async {
-    final scope = AppScope.scope(context);
-    final workspace = widget.workspace;
-    setState(() {
-      _updating = true;
-      _updateFailure = null;
-      _progress = null;
-    });
-    final bool appReplaced;
-    try {
-      appReplaced = await installLatest(
-        scope,
-        workspace,
-        app: replacesItself,
-        onProgress: (progress) {
-          if (mounted) setState(() => _progress = progress);
-        },
-      );
-    } on Exception catch (failure) {
-      if (!mounted) return;
-      setState(() {
-        _updating = false;
-        _progress = null;
-        _updateFailure = updateFailureText(failure);
-      });
-      return;
-    }
-    if (appReplaced) {
-      // As the banner's: the app's bundle is replaced once it's gone.
-      scope.appBuild.quit();
-      return;
-    }
-    // The backend restarts (or, with nothing of its own to change, is
-    // done): the answer follows once it's back.
-    _restartTimeout?.cancel();
-    _restartTimeout = Timer(const Duration(seconds: 15), () {
-      if (mounted) setState(() => _updating = false);
-    });
-  }
+  bool get _updating => _run?.updating ?? false;
+
+  void _update() =>
+      unawaited(_run?.update(AppScope.scope(context), widget.workspace));
 
   @override
   Widget build(BuildContext context) {
@@ -235,10 +243,13 @@ class _UpdateCheckRowState extends State<UpdateCheckRow> with SettingRequests {
                     Text(
                       // On a phone or an iPad, the computer's: named, since
                       // This iPhone has the app's own.
-                      replacesApp
-                          ? versionLabel(version)
-                          : '${claktoryNameInSettings(scope.backend)} · Claktory '
-                                '${versionLabel(version)}',
+                      [
+                        replacesApp
+                            ? versionLabel(version)
+                            : '${claktoryNameInSettings(scope.backend)} · '
+                                  'Claktory ${versionLabel(version)}',
+                        ?updateCheckedText(check, DateTime.now()),
+                      ].join(' · '),
                       style: type.body.copyWith(
                         color: palette.text,
                         fontFeatures: const [FontFeature.tabularFigures()],
@@ -251,6 +262,11 @@ class _UpdateCheckRowState extends State<UpdateCheckRow> with SettingRequests {
                         : () => run(AppScope.of(context).checkForUpdates),
                   ),
                 ],
+              ),
+              const SizedBox(height: Space.xs),
+              Text(
+                updateCadenceText(workspace),
+                style: type.caption.copyWith(color: palette.textMuted),
               ),
               if (answer != null) ...[
                 const SizedBox(height: Space.s),
@@ -322,7 +338,7 @@ class _UpdateCheckRowState extends State<UpdateCheckRow> with SettingRequests {
                   ),
                 ],
               ],
-              if (_progress case final progress? when _updating) ...[
+              if (_run?.progress case final progress? when _updating) ...[
                 const SizedBox(height: Space.xs),
                 Text(
                   switch (progress.stage) {
@@ -345,10 +361,10 @@ class _UpdateCheckRowState extends State<UpdateCheckRow> with SettingRequests {
                   ),
                 ),
               ],
-              if (_updateFailure != null) ...[
+              if (_run?.failure case final failure?) ...[
                 const SizedBox(height: Space.xs),
                 Text(
-                  "Couldn't update: $_updateFailure",
+                  "Couldn't update: $failure",
                   style: type.caption.copyWith(color: palette.danger),
                 ),
               ],

@@ -217,3 +217,19 @@ fn codexs_recorded_list_brings_its_gpt_6_models_with_the_efforts_claktory_sends(
     let luna = models.iter().find(|model| model.id == "gpt-6-luna").expect("listed");
     assert!(!factory_agent::providers::supported_thinking_levels(luna).iter().any(|level| level.as_str() == "ultra"));
 }
+
+/// Codex lists every model a subscription runs, as the Codex CLI's menu
+/// does: a model Claktory came with that it leaves out is no longer
+/// offered, while one it lists keeps Claktory's price for it.
+#[test]
+fn codexs_list_leaves_out_the_models_it_no_longer_offers() {
+    use factory_agent::providers::{catalog, listing};
+    let models = listing::parse("openai-codex", include_bytes!("../fixtures/codex_models.json")).expect("Codex's list");
+    for gone in ["gpt-5.3-codex-spark", "gpt-5.4", "gpt-5.4-mini", "gpt-5.5"] {
+        assert!(catalog::models("openai-codex").iter().any(|model| model.id == gone), "{gone} came with Claktory");
+        assert!(!models.iter().any(|model| model.id == gone), "{gone} isn't in Codex's list");
+    }
+    let sol = models.iter().find(|model| model.id == "gpt-5.6-sol").expect("listed");
+    let bundled = catalog::models("openai-codex").into_iter().find(|model| model.id == "gpt-5.6-sol").expect("came with Claktory");
+    assert_eq!(sol.cost.input, bundled.cost.input);
+}

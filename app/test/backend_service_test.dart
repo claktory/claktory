@@ -83,7 +83,7 @@ void main() {
       findsOneWidget,
     );
     // No conversation: the card is all there is.
-    expect(find.text('Open conversation'), findsNothing);
+    expect(find.text('Go to conversation'), findsNothing);
     await tester.ensureVisible(_restore);
     await pumpFrames(tester);
     await tester.tap(_restore);

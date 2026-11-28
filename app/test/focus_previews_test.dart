@@ -1,10 +1,14 @@
-// What opens from focus mode, on a Mac and an iPad: a file, a picture, a
-// PDF, a video or a made image, from Context's conversation (the show
-// line, an attachment, a picture sent) leaves focus mode first and opens
-// beside the request's conversation, in sight, never in the window focus
-// mode hides; a link opens the browser and leaves focus mode as it is. A
-// file the agent expands meanwhile waits behind focus mode, and Esc or
-// Done brings the window back with it, in sight and taking clicks.
+// Nothing opened from focus mode leaves it, on a Mac and an iPad: a file,
+// a picture, a PDF, a video or a made image, from Context's conversation
+// (the show line, an attachment, a picture sent), from the request (its
+// talk's files, a picture in the document under review) or
+// from History (a sealed file) opens over the stage, never in the window
+// focus mode hides, and Esc brings back the same request; a link opens the
+// browser and leaves focus mode as it is. Go to conversation leaves on
+// purpose, keeping the sitting: Back to Needs you, Esc there and ⌘⇧N come
+// back to the same request within the hour. A file the agent expands
+// meanwhile waits behind focus mode, and Esc or Done brings the window
+// back with it, in sight and taking clicks.
 import 'dart:convert' show utf8;
 import 'dart:io';
 
@@ -13,7 +17,9 @@ import 'package:factory_app/ipad/workbench.dart'
 import 'package:factory_app/layout.dart' show layoutOf, open;
 import 'package:factory_app/loopback_forward.dart' show linkLauncher;
 import 'package:factory_app/needs_you_focus.dart';
+import 'package:factory_app/back_to_needs_you.dart' show BackToNeedsYou;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
+import 'package:factory_app/review_answer.dart' show ReviewAnswering;
 import 'package:factory_app/shell.dart' show Shell;
 import 'package:factory_app/viewers/markdown_media.dart' show MarkdownPicture;
 import 'package:factory_app/tool_views.dart' show MadeImage;
@@ -61,6 +67,9 @@ Future<Harness> _focus(
   List<Entry> entries, {
   bool iPad = false,
   bool review = false,
+  Entry? ask,
+  List<NeedsYouRecord> history = const [],
+  Workspace? workspace,
 }) async {
   if (iPad) {
     asIPad();
@@ -68,7 +77,7 @@ Future<Harness> _focus(
     debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
   }
-  final harness = Harness(_workspace());
+  final harness = Harness(workspace ?? _workspace());
   final pixels = await png(tester, 64, 48);
   harness.backend
     ..appliesLayouts = true
@@ -77,7 +86,8 @@ Future<Harness> _focus(
     ..previews[_made] = image(_made, pixels)
     ..files[_made] = image(_made, pixels)
     ..entriesById['june/1'] = _ask(1, 30)
-    ..entriesById['mista/7'] = _ask(7, 5);
+    ..entriesById['mista/7'] = ask ?? _ask(7, 5)
+    ..needsYouHistory = history;
   if (review) {
     const document = '/w/plan.md';
     final text = utf8.encode('# Plan\n\n![The figure](fig.png)\n');
@@ -111,10 +121,12 @@ Future<Harness> _focus(
   setFocusMode(harness.backend, true);
   await settle(tester);
   harness.backend.watchedTranscript.load(
-    Transcript(agentId: 'mista', entries: [...entries, _ask(7, 5)]),
+    Transcript(agentId: 'mista', entries: [...entries, ask ?? _ask(7, 5)]),
   );
   await settle(tester);
-  expect(find.byType(FocusContext), findsOneWidget);
+  // A review's conversation is hidden until asked for, as the device's
+  // setting has it by default, on a Mac and beside an iPad's stage.
+  expect(find.byType(FocusContext), review ? findsNothing : findsOneWidget);
   return harness;
 }
 
@@ -138,8 +150,8 @@ void main() {
   for (final iPad in [false, true]) {
     final on = iPad ? 'an iPad' : 'a Mac';
 
-    testWidgets('on $on, the show line in Context leaves focus mode and '
-        'opens the file beside its conversation', (tester) async {
+    testWidgets('on $on, the show line in Context opens the file over the '
+        'stage', (tester) async {
       final harness = await _focus(tester, [
         call(
           'show',
@@ -154,13 +166,13 @@ void main() {
         ),
       ], iPad: iPad);
       await tester.tap(_inContext(find.text('notes.md')));
-      await _shown(tester, harness, '/w/notes.md');
+      await _overStage(tester, harness, '/w/notes.md');
     });
   }
 
   for (final name in ['report.pdf', 'clip.mp4', 'notes.txt']) {
     testWidgets('a file sent in the conversation ($name), opened from '
-        'Context, leaves focus mode and opens beside it', (tester) async {
+        'Context, opens over the stage', (tester) async {
       final path = '/u/mista/$name';
       final harness = await _focus(tester, [
         Entry(
@@ -172,12 +184,12 @@ void main() {
         ),
       ]);
       await tester.tap(_inContext(find.text(name)));
-      await _shown(tester, harness, path);
+      await _overStage(tester, harness, path);
     });
   }
 
   testWidgets('a picture sent in the conversation, opened from Context, '
-      'leaves focus mode and opens beside it', (tester) async {
+      'opens over the stage', (tester) async {
     final harness = await _focus(tester, [
       Entry(
         seq: Int64(5),
@@ -190,11 +202,11 @@ void main() {
       ),
     ]);
     await tester.tap(_inContext(find.bySemanticsLabel(RegExp('shot.png'))));
-    await _shown(tester, harness, _picture);
+    await _overStage(tester, harness, _picture);
   });
 
-  testWidgets('a picture the agent made, opened from Context, leaves focus '
-      'mode and opens beside its conversation', (tester) async {
+  testWidgets('a picture the agent made, opened from Context, opens over '
+      'the stage', (tester) async {
     final harness = await _focus(tester, [
       call(
         'image_generate',
@@ -210,11 +222,11 @@ void main() {
       ),
     ]);
     await tester.tap(_inContext(find.byType(MadeImage)));
-    await _shown(tester, harness, _made);
+    await _overStage(tester, harness, _made);
   });
 
-  testWidgets('a picture in the document on the stage for review leaves '
-      'focus mode and opens beside its conversation', (tester) async {
+  testWidgets('a picture in the document on the stage for review opens '
+      'over the stage', (tester) async {
     final harness = await _focus(tester, const [], review: true);
     for (var i = 0; i < 10; i++) {
       await tester.runAsync(
@@ -228,7 +240,7 @@ void main() {
     );
     expect(picture, findsOneWidget);
     await tester.tap(picture);
-    await _shown(tester, harness, '/w/fig.png');
+    await _overStage(tester, harness, '/w/fig.png');
   });
 
   testWidgets('a link in Context opens the browser, and focus mode stays as '
@@ -258,6 +270,258 @@ void main() {
           .where((m) => m.hasSetLayout() || m.hasSelectAgent()),
       isEmpty,
     );
+  });
+
+  for (final iPad in [false, true]) {
+    testWidgets('on ${iPad ? 'an iPad' : 'a Mac'}, a document under review '
+        'is open on the stage, answering its request, with no Review', (
+      tester,
+    ) async {
+      await _focus(tester, const [], review: true, iPad: iPad);
+      final stage = find.byType(FocusStage);
+      expect(
+        find.descendant(of: stage, matching: find.byType(ReviewAnswering)),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: stage,
+          matching: find.text('Review', skipOffstage: false),
+          skipOffstage: false,
+        ),
+        findsNothing,
+      );
+      expect(find.byType(StageViewer), findsNothing);
+    });
+  }
+
+  testWidgets("a file the person sent in a request's talk opens over the "
+      'stage', (tester) async {
+    final harness = await _focus(
+      tester,
+      const [],
+      ask: _ask(7, 5)
+        ..askPerson.thread.add(
+          AskThreadMessage(
+            text: 'This one',
+            attachments: [
+              Attachment(
+                path: '/u/me/notes.txt',
+                name: 'notes.txt',
+                size: Int64(9),
+              ),
+            ],
+          ),
+        ),
+    );
+    final file = find.descendant(
+      of: find.byType(FocusStage),
+      matching: find.text('notes.txt'),
+    );
+    await tester.ensureVisible(file);
+    await tester.tap(file);
+    await _overStage(tester, harness, '/u/me/notes.txt');
+  });
+
+  testWidgets('a sealed file on a History card opens over the stage', (
+    tester,
+  ) async {
+    final harness = await _focus(
+      tester,
+      const [],
+      history: [
+        NeedsYouRecord(
+          kind: NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_SEALED,
+          agentId: 'mista',
+          agentName: 'Mista',
+          seq: Int64(3),
+          title: 'Mista sealed passline.md',
+          sealedPath: '/w/passline.md',
+          outcome: NeedsYouOutcome.NEEDS_YOU_OUTCOME_CHANGED,
+          decidedMs: Int64(_now.millisecondsSinceEpoch),
+        ),
+      ],
+    );
+    final queue = find.byType(FocusQueue);
+    await tester.tap(
+      find.descendant(of: queue, matching: find.text('History')),
+    );
+    await settle(tester);
+    await tester.pump(const Duration(seconds: 1));
+    await settle(tester);
+    await tester.tap(
+      find.descendant(
+        of: queue,
+        matching: find.text('Mista sealed passline.md'),
+      ),
+    );
+    await settle(tester);
+    await tester.tap(find.text('Open file').hitTestable());
+    await settle(tester);
+    expect(focusModeOf(harness.backend).value, isTrue);
+    expect(
+      find.byWidgetPredicate(
+        (widget) => widget is StageViewer && widget.path == '/w/passline.md',
+      ),
+      findsOneWidget,
+    );
+    expect(
+      harness.backend.sent.where((m) => m.hasSetLayout() || m.hasSelectAgent()),
+      isEmpty,
+    );
+  });
+
+  group('Go to conversation keeps the sitting', () {
+    final band = find.byType(BackToNeedsYou);
+    final backTo = find.text('Back to Needs you');
+
+    /// June's question on the stage (the second), then Go to
+    /// conversation: June's conversation, with the band.
+    Future<Harness> leave(WidgetTester tester) async {
+      final harness = await _focus(tester, const []);
+      focusSessionOf(harness.backend)!.next();
+      await settle(tester);
+      expect(focusSessionOf(harness.backend)!.current!.agentId, 'june');
+      await tester.tap(find.text('Go to conversation').hitTestable().first);
+      await settle(tester);
+      expect(focusModeOf(harness.backend).value, isFalse);
+      expect(
+        harness.backend.sent
+            .lastWhere((m) => m.hasSelectAgent())
+            .selectAgent
+            .agentId,
+        'june',
+      );
+      expect(band, findsWidgets);
+      expect(backTo.hitTestable(), findsOneWidget);
+      return harness;
+    }
+
+    void onJune(Harness harness) {
+      expect(focusModeOf(harness.backend).value, isTrue);
+      final current = focusSessionOf(harness.backend)!.current!;
+      expect((current.agentId, current.seq), ('june', 1));
+      expect(backTo, findsNothing);
+    }
+
+    Future<void> focusKey(WidgetTester tester) async {
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyN);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+      await settle(tester);
+    }
+
+    testWidgets('Back to Needs you returns to the same request', (
+      tester,
+    ) async {
+      final harness = await leave(tester);
+      await tester.tap(backTo);
+      await settle(tester);
+      onJune(harness);
+    });
+
+    testWidgets('Esc that nothing else takes returns to it', (tester) async {
+      final harness = await leave(tester);
+      FocusManager.instance.primaryFocus?.unfocus();
+      await settle(tester);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await settle(tester);
+      onJune(harness);
+    });
+
+    testWidgets('⌘⇧N within the hour returns to it; after, it starts at '
+        'the top', (tester) async {
+      final harness = await leave(tester);
+      await tester.pump(const Duration(minutes: 50));
+      await focusKey(tester);
+      onJune(harness);
+
+      await tester.tap(find.text('Go to conversation').hitTestable().first);
+      await settle(tester);
+      await tester.pump(const Duration(minutes: 61));
+      await settle(tester);
+      expect(focusAwayOf(harness.backend), isNull);
+      await focusKey(tester);
+      expect(focusSessionOf(harness.backend)!.current!.agentId, 'mista');
+    });
+
+    testWidgets("its agent's browser, opened from Context, leaves as Go "
+        'to conversation does', (tester) async {
+      final harness = await _focus(
+        tester,
+        [
+          Entry(
+            seq: Int64(6),
+            reply: Int64(6),
+            toolCall: ToolCall(
+              callId: 'c6',
+              name: 'browser_watch',
+              input: '{}',
+              output: 'Showing your browser beside your conversation.',
+              details: '{"agent":"mista","pane":"browser-1"}',
+              state: ToolCallState.TOOL_CALL_STATE_DONE,
+            ),
+          ),
+        ],
+        workspace: _workspace()
+          ..agentBrowsers.add(
+            AgentBrowser(
+              agentId: 'mista',
+              state: AgentBrowserState.AGENT_BROWSER_STATE_WARM,
+            ),
+          ),
+      );
+      expect(_inContext(find.text('Live, watch only')), findsOneWidget);
+      await tester.tap(
+        _inContext(find.text('the browser', findRichText: true)),
+      );
+      await settle(tester);
+      expect(focusModeOf(harness.backend).value, isFalse);
+      expect(
+        harness.backend.sent
+            .lastWhere((m) => m.hasSelectAgent())
+            .selectAgent
+            .agentId,
+        'mista',
+      );
+      await harness.apply(
+        tester,
+        harness.backend.workspace.workspace.deepCopy()
+          ..selectedAgentId = 'mista',
+      );
+      await settle(tester);
+      await tester.tap(backTo.hitTestable());
+      await settle(tester);
+      expect(focusModeOf(harness.backend).value, isTrue);
+      final current = focusSessionOf(harness.backend)!.current!;
+      expect((current.agentId, current.seq), ('mista', 7));
+    });
+
+    testWidgets('only the conversation it went to has the band', (
+      tester,
+    ) async {
+      final harness = await leave(tester);
+      await harness.apply(
+        tester,
+        harness.backend.workspace.workspace.deepCopy()
+          ..selectedAgentId = 'mista',
+      );
+      await settle(tester);
+      expect(backTo, findsNothing);
+    });
+
+    testWidgets('Done ends the sitting', (tester) async {
+      final harness = await _focus(tester, const []);
+      focusSessionOf(harness.backend)!.next();
+      await settle(tester);
+      await tester.tap(find.text('Done').hitTestable().first);
+      await settle(tester);
+      expect(backTo, findsNothing);
+      await focusKey(tester);
+      expect(focusSessionOf(harness.backend)!.current!.agentId, 'mista');
+    });
   });
 
   for (final how in ['Esc', 'Done']) {
@@ -298,25 +562,30 @@ void main() {
   }
 }
 
-/// Focus mode is gone, Mista's conversation is asked for, and [path] is
-/// opened in a pane of its layout; with the backend's answer, the window
-/// shows it, in sight.
-Future<void> _shown(WidgetTester tester, Harness harness, String path) async {
+/// [path] is over the stage, focus mode on, nothing asked of the window
+/// (no agent selected, no layout changed); Esc closes it, back to Mista's
+/// request.
+Future<void> _overStage(
+  WidgetTester tester,
+  Harness harness,
+  String path, {
+  ({String agentId, int seq})? review,
+}) async {
   await settle(tester);
-  expect(focusModeOf(harness.backend).value, isFalse);
-  expect(find.byType(FocusContext), findsNothing);
-  final asked = harness.backend.sent.where((m) => m.hasSelectAgent());
-  expect(asked.last.selectAgent.agentId, 'mista');
-  final layout = harness.backend.sent.lastWhere((m) => m.hasSetLayout());
-  expect(layout.setLayout.agentId, 'mista');
-  final mista = harness.backend.workspace.agent('mista')!;
-  expect(identical(open(layoutOf(mista), path).root, layoutOf(mista)), isTrue);
-  await harness.apply(
-    tester,
-    harness.backend.workspace.workspace.deepCopy()..selectedAgentId = 'mista',
+  expect(focusModeOf(harness.backend).value, isTrue);
+  final viewer = find.byWidgetPredicate(
+    (widget) => widget is StageViewer && widget.path == path,
   );
+  expect(viewer, findsOneWidget);
+  expect(tester.widget<StageViewer>(viewer).review, review);
+  expect(
+    harness.backend.sent.where((m) => m.hasSetLayout() || m.hasSelectAgent()),
+    isEmpty,
+  );
+  await tester.sendKeyEvent(LogicalKeyboardKey.escape);
   await settle(tester);
-  await tester.pump(const Duration(seconds: 1));
-  final name = path.split('/').last;
-  expect(find.text(name).hitTestable(), findsWidgets);
+  expect(viewer, findsNothing);
+  expect(focusModeOf(harness.backend).value, isTrue);
+  final current = focusSessionOf(harness.backend)!.current!;
+  expect((current.agentId, current.seq), ('mista', 7));
 }

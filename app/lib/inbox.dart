@@ -7,11 +7,12 @@
 // chat's and pipe's waiting_seqs), and each card is fetched as it is now,
 // with LoadEntries for an agent's, LoadChatEntries for a chat's and
 // LoadPipeMessages for a pipe's.
-import 'dart:async' show Completer, Timer, unawaited;
+import 'dart:async' show Completer, FutureOr, Timer, unawaited;
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart' show defaultTargetPlatform;
-import 'package:flutter/semantics.dart' show CustomSemanticsAction;
+import 'package:flutter/semantics.dart'
+    show CustomSemanticsAction, FocusSemanticEvent;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
@@ -45,6 +46,7 @@ import 'connectors.dart' show ConnectProposalCard, serviceName;
 import 'controls.dart';
 import 'find.dart';
 import 'forms.dart' show archivedProjectOf, rivetIn;
+import 'highlights.dart' show Glow;
 import 'identity.dart';
 import 'keep_awake_card.dart';
 import 'lid_closed.dart' show LidClosedStuck, lidClosedStuck;
@@ -392,6 +394,10 @@ class NeedsYouItem {
   /// Whether it's a card in a conversation, an agent's or a chat's.
   bool get isEntry => kind == NeedsYouKind.entry || kind == NeedsYouKind.chat;
 
+  /// Whether it's one of a pipe's own: its approval, its pause, an account
+  /// change, a held or unanswered message, under the pipe's head.
+  bool get isPipe => pipeId.isNotEmpty;
+
   /// What tells it apart from every other.
   String get key => switch (kind) {
     NeedsYouKind.entry => 'agent:$agentId/$seq',
@@ -671,7 +677,7 @@ class InboxView extends StatefulWidget {
   /// What a tap on a request does instead of opening it in place: an
   /// iPhone's (and a narrow iPad's) opens it alone on its own screen
   /// (#599, needs-you-cards.md §4.5), as [NeedsYouList.onOpen].
-  final void Function(NeedsYouItem item)? onOpen;
+  final FutureOr<void> Function(NeedsYouItem item)? onOpen;
 
   @override
   State<InboxView> createState() => _InboxViewState();
@@ -691,6 +697,10 @@ class _InboxViewState extends State<InboxView> {
   /// Whether it shows History, what the person already decided, in place
   /// of what waits. Each opening starts at what waits, unless the person
   /// just opened a History row (Backend.needsYouHistoryNext).
+  /// The phone's title, where VoiceOver goes once the last request is
+  /// answered.
+  final _title = GlobalKey();
+
   late var _history = () {
     final backend = AppScope.of(context);
     final next = backend.needsYouHistoryNext;
@@ -719,6 +729,9 @@ class _InboxViewState extends State<InboxView> {
                         title: ValueListenableBuilder(
                           valueListenable: _refresh,
                           builder: (context, refresh, title) => Semantics(
+                            key: _title,
+                            container: true,
+                            header: true,
                             customSemanticsActions: refresh == null || _history
                                 ? null
                                 : {
@@ -891,6 +904,11 @@ class FocusModeButton extends StatelessWidget {
   }
 }
 
+/// How long VoiceOver and TalkBack take to put their focus on a screen's
+/// first element once the screen over it goes; the list's own move to the
+/// next request waits as long, so theirs doesn't take it back.
+const screenReaderSettles = Duration(milliseconds: 600);
+
 /// Everything that waits for the person, newest first, each a bubble that
 /// opens to its card. What they answer here stays, answered, until they
 /// leave, so they see it went through. A phone's drawer can show it too.
@@ -909,8 +927,10 @@ class NeedsYouList extends StatefulWidget {
 
   /// What a tap on a request does instead of opening it in place (an
   /// iPhone's: it alone, on its own screen). It stays in the list once
-  /// answered, showing how it ended, as one answered in place does.
-  final void Function(NeedsYouItem item)? onOpen;
+  /// answered, showing how it ended, as one answered in place does. Its
+  /// future completes once the screen has gone: answered there, the list
+  /// is at the next request ([_NeedsYouListState._onToNext]).
+  final FutureOr<void> Function(NeedsYouItem item)? onOpen;
 
   /// Around the list; the page's own by default.
   final EdgeInsets? padding;
@@ -1002,6 +1022,29 @@ class _NeedsYouListState extends State<NeedsYouList> {
   /// the pill counts them (Squalo's R1).
   var _times = const <String, int>{};
   var _movedUp = const <String>{};
+
+  /// The agents' answers on replied requests opened here, by when each
+  /// came: a row says "replied" until its newest is opened.
+  final _repliesSeen = <String, int>{};
+
+  /// The requests under Replied at the last build: one back among what
+  /// waits glows once.
+  var _lastReplied = const <String, String>{};
+
+  /// When [item]'s agent last answered on it (its card's talk ends with the
+  /// agent's turn), else 0.
+  int _agentAnsweredAt(NeedsYouItem item) {
+    final entry = _store.entryOf(item);
+    if (entry == null || entry.whichKind() != Entry_Kind.askPerson) return 0;
+    final last = entry.askPerson.thread.lastOrNull;
+    return last != null && last.fromAgent ? last.atMs.toInt() : 0;
+  }
+
+  /// [item] opened: its agent's answer is seen.
+  void _seeReply(NeedsYouItem item) {
+    final at = _agentAnsweredAt(item);
+    if (at > 0) _repliesSeen[item.key] = at;
+  }
 
   /// The rows in their order as last drawn, each as drawn, and those that
   /// left, drawn faded in their place meanwhile.
@@ -1095,6 +1138,8 @@ class _NeedsYouListState extends State<NeedsYouList> {
     _closeUp?.cancel();
     _scroll.dispose();
     _unhighlight?.cancel();
+    _answeredWait?.cancel();
+    _settling?.cancel();
     _find.dispose();
     _store.revealAlert.removeListener(_reveal);
     _store.removeListener(_rebuild);
@@ -1190,6 +1235,7 @@ class _NeedsYouListState extends State<NeedsYouList> {
   }
 
   void _toggle(NeedsYouItem item) {
+    _seeReply(item);
     final key = item.key;
     setState(() {
       if (!_open.remove(key)) {
@@ -1205,6 +1251,7 @@ class _NeedsYouListState extends State<NeedsYouList> {
   /// [item] alone, elsewhere ([NeedsYouList.onOpen]): kept here to show
   /// how it ended once answered.
   void _openAlone(NeedsYouItem item) {
+    _seeReply(item);
     if (_kept[item.key] == null) {
       _store.hold(item);
       setState(() => _kept[item.key] = item);
@@ -1213,7 +1260,166 @@ class _NeedsYouListState extends State<NeedsYouList> {
     // agent changed it would be answered as it was, and turned away
     // (Squalo's B4).
     _store.fetch(item);
-    widget.onOpen!(item);
+    final shown = widget.onOpen!(item);
+    if (shown is Future<void>) {
+      unawaited(shown.then((_) => _cameBack(item.key)));
+    }
+  }
+
+  /// The request answered on its own screen, waiting to leave the list's
+  /// queue: the backend's word may come a moment after the screen goes.
+  String? _answeredAlone;
+  Timer? _answeredWait;
+
+  /// Back from [key]'s screen: answered (or answered elsewhere, its screen
+  /// taken away), on to the request after it; still waiting, the list as
+  /// it was, VoiceOver back on its row as iOS puts it.
+  void _cameBack(String key) {
+    if (!mounted) return;
+    if (_waitingKeys().contains(key)) {
+      _answeredAlone = key;
+      _answeredWait?.cancel();
+      _answeredWait = Timer(const Duration(seconds: 2), () {
+        if (_answeredAlone == key) _answeredAlone = null;
+      });
+      return;
+    }
+    _onToNext(key);
+  }
+
+  Set<String> _waitingKeys() => {
+    for (final item in needsYouItems(_backend.workspace.workspace)) item.key,
+  };
+
+  /// Once a build shows [_answeredAlone] no longer waits: on to the next.
+  void _answeredSince() {
+    final key = _answeredAlone;
+    if (key == null || _waitingKeys().contains(key)) return;
+    _answeredAlone = null;
+    _answeredWait?.cancel();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _onToNext(key));
+  }
+
+  /// The request under [key] (the one before it when [key] was the last)
+  /// still waiting: in view, glowing once as a pointed-out row does, and
+  /// VoiceOver's focus on it, once the screen over the list has gone.
+  void _onToNext(String key) {
+    if (!mounted) return;
+    final waiting = _waitingKeys();
+    final requests = [for (final bubble in _shown) bubble.item.key];
+    final at = requests.indexOf(key);
+    if (at < 0) return;
+    final next =
+        requests.skip(at + 1).where(waiting.contains).firstOrNull ??
+        requests.take(at).toList().reversed.where(waiting.contains).firstOrNull;
+    if (next == null) {
+      // None left: the list's title.
+      _whenUncovered(
+        () => _onceScreenGone(() {
+          final title = context
+              .findAncestorStateOfType<_InboxViewState>()
+              ?._title
+              .currentContext;
+          if (title != null && title.mounted) {
+            title.findRenderObject()?.sendSemanticsEvent(
+              const FocusSemanticEvent(),
+            );
+          }
+        }),
+      );
+      return;
+    }
+    final place = _places[next]?.currentContext;
+    if (place == null || !place.mounted) return;
+    final box = place.findRenderObject();
+    final viewport = _scroll.hasClients
+        ? _scroll.position.context.notificationContext?.findRenderObject()
+        : null;
+    if (box is RenderBox && viewport is RenderBox && box.attached) {
+      final top = box.localToGlobal(Offset.zero, ancestor: viewport).dy;
+      if (top < 0 || top + box.size.height > viewport.size.height) {
+        unawaited(Scrollable.ensureVisible(place, alignment: 0.2));
+      }
+    }
+    _whenUncovered(() {
+      final item = _shown
+          .where((bubble) => bubble.item.key == next)
+          .firstOrNull
+          ?.item;
+      if (item == null) return;
+      final agent = _backend.workspace.agent(item.agentId);
+      _backend.highlights.glow(_glowKey(next), [
+        agent == null ? signal : agentColor(agent.color),
+      ]);
+      _onceScreenGone(() {
+        final row = _places[next]?.currentContext;
+        if (row != null && row.mounted) _focusHeader(row);
+      });
+    });
+  }
+
+  /// Once VoiceOver and TalkBack have taken in the screen over the list
+  /// going: a screen change puts their focus on its first element (Back)
+  /// a moment after, so ours goes after theirs.
+  void _onceScreenGone(VoidCallback then) {
+    _settling?.cancel();
+    _settling = Timer(screenReaderSettles, () {
+      if (mounted) then();
+    });
+  }
+
+  Timer? _settling;
+
+  /// [then], once nothing covers the list: at once, or as the screen over
+  /// it finishes going. Covered again meanwhile, never.
+  void _whenUncovered(VoidCallback then) {
+    final cover = ModalRoute.of(context)?.secondaryAnimation;
+    if (cover == null || cover.status == AnimationStatus.dismissed) {
+      return then();
+    }
+    void listen(AnimationStatus status) {
+      if (status == AnimationStatus.reverse) return;
+      cover.removeStatusListener(listen);
+      if (status == AnimationStatus.dismissed && mounted) then();
+    }
+
+    cover.addStatusListener(listen);
+  }
+
+  /// Moves VoiceOver's (and TalkBack's) focus to the row at [row]: its
+  /// header, the button that opens it.
+  static void _focusHeader(BuildContext row) {
+    RenderObject? header;
+    void visit(Element element) {
+      if (header != null) return;
+      final widget = element.widget;
+      if (widget is Semantics &&
+          widget.container &&
+          widget.properties.button == true) {
+        header = element.renderObject;
+        return;
+      }
+      element.visitChildElements(visit);
+    }
+
+    row.visitChildElements(visit);
+    header?.sendSemanticsEvent(const FocusSemanticEvent());
+  }
+
+  static String _glowKey(String key) => 'needs_you:$key';
+
+  /// [item], answered here, out of the list at once: the person's x on it,
+  /// rather than waiting for them to leave.
+  void _remove(NeedsYouItem item) {
+    final key = item.key;
+    setState(() {
+      if (_kept.remove(key) != null) _store.release(key);
+      _open.remove(key);
+      _lastOrder = [
+        for (final shown in _lastOrder)
+          if (shown != key) shown,
+      ];
+    });
   }
 
   /// Reads [alerts], [item]'s: they stay here, marked Read.
@@ -1275,6 +1481,27 @@ class _NeedsYouListState extends State<NeedsYouList> {
         if (!workspace.alerts.any((each) => each.id == alert.id)) alert,
     ];
     final unread = {for (final alert in workspace.alerts) alert.id};
+    // Replied on, waiting on its agent: in its own group at the foot.
+    final replied = repliedNeedsYouItems(workspace);
+    final repliedKeys = {for (final item in replied) item.key};
+    // Answered by its agent while the list shows: back among what waits,
+    // glowing once.
+    final back = {
+      for (final MapEntry(:key, value: agentId) in _lastReplied.entries)
+        if (keys.contains(key)) key: agentId,
+    };
+    _lastReplied = {for (final item in replied) item.key: item.agentId};
+    if (back.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        for (final MapEntry(:key, value: agentId) in back.entries) {
+          final agent = _backend.workspace.agent(agentId);
+          _backend.highlights.glow(_glowKey(key), [
+            agent == null ? signal : agentColor(agent.color),
+          ]);
+        }
+      });
+    }
     final all = [
       for (final item in waiting)
         if (!(item.kind == NeedsYouKind.alert &&
@@ -1283,7 +1510,10 @@ class _NeedsYouListState extends State<NeedsYouList> {
           item,
       // Answered here meanwhile: stays, showing how it ended.
       for (final item in _kept.values)
-        if (!keys.contains(item.key) && _stillThere(item, workspace)) item,
+        if (!keys.contains(item.key) &&
+            !repliedKeys.contains(item.key) &&
+            _stillThere(item, workspace))
+          item,
     ];
     int latest(NeedsYouItem item) =>
         alertsOf(alerts, item).firstOrNull?.sentMs.toInt() ?? 0;
@@ -1358,6 +1588,10 @@ class _NeedsYouListState extends State<NeedsYouList> {
               : null,
           failed: _store.failedOf(item),
           workspace: workspace,
+          onRemove: () => _remove(item),
+          replied:
+              keys.contains(item.key) &&
+              _agentAnsweredAt(item) > (_repliesSeen[item.key] ?? 0),
         ),
     ];
     Widget alertRow(NeedsYouItem item) => NeedsYouAlert(
@@ -1388,7 +1622,8 @@ class _NeedsYouListState extends State<NeedsYouList> {
     // An item answered here keeps its place, and with it its card's state
     // (how it ended), until it's no longer shown.
     final shownKeys = {
-      for (final item in [...items, ...urgent, ...lateAlerts]) item.key,
+      for (final item in [...items, ...urgent, ...lateAlerts, ...replied])
+        item.key,
     };
     // Came in since the list opened: new, until it's been in view.
     final known = _known;
@@ -1426,13 +1661,21 @@ class _NeedsYouListState extends State<NeedsYouList> {
               key: _places[item.key] ??= GlobalKey(),
               find: _find,
               itemKey: item.key,
-              child: child,
+              child: Glow(
+                store: _backend.highlights,
+                matches: (key) => key == _glowKey(item.key),
+                radius: Radii.panel,
+                child: child,
+              ),
             ),
           ),
         ),
       ),
     );
-    if (items.isEmpty && urgent.isEmpty && lateAlerts.isEmpty) {
+    if (items.isEmpty &&
+        urgent.isEmpty &&
+        lateAlerts.isEmpty &&
+        replied.isEmpty) {
       final nothing = Center(
         child: Padding(
           padding: padding,
@@ -1462,6 +1705,34 @@ class _NeedsYouListState extends State<NeedsYouList> {
     // Every word in it selects and copies (drag, ⌘C, a right click's Copy;
     // a long press on a phone), as in a conversation; its buttons and
     // controls don't.
+    (String, Widget) heading(String key, String words, bool first) => (
+      key,
+      Align(
+        key: ValueKey(key),
+        alignment: Alignment.topCenter,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 640, minWidth: 640),
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(
+              Space.m,
+              first ? 0 : Space.l,
+              Space.m,
+              Space.xs,
+            ),
+            child: Semantics(
+              header: true,
+              child: Text(
+                words,
+                style: TextStyles.label.copyWith(
+                  color: palette.textMuted,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
     // Copied, each item's lines on their own and a blank line between
     // items, as they read: the items in one Column inside the list, whose
     // own selection would run them together.
@@ -1475,40 +1746,34 @@ class _NeedsYouListState extends State<NeedsYouList> {
       for (final bubble in _shown)
         (bubble.item.key, placed(bubble.item, bubble)),
       if (lateAlerts.isNotEmpty) ...[
-        (
-          'alerts-heading',
-          Align(
-            key: const ValueKey('alerts-heading'),
-            alignment: Alignment.topCenter,
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 640, minWidth: 640),
-              child: Padding(
-                padding: EdgeInsets.fromLTRB(
-                  Space.m,
-                  _shown.isEmpty && urgent.isEmpty ? 0 : Space.l,
-                  Space.m,
-                  Space.xs,
-                ),
-                child: Semantics(
-                  header: true,
-                  child: Text(
-                    'Alerts',
-                    style: TextStyles.label.copyWith(
-                      color: palette.textMuted,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
+        heading('alerts-heading', 'Alerts', _shown.isEmpty && urgent.isEmpty),
+        for (final item in lateAlerts) (item.key, placed(item, alertRow(item))),
+      ],
+      // Replied on: nothing for the person to do until its agent answers,
+      // when it's back among what waits.
+      if (replied.isNotEmpty) ...[
+        heading(
+          'replied-heading',
+          repliedHeading,
+          _shown.isEmpty && urgent.isEmpty && lateAlerts.isEmpty,
+        ),
+        for (final item in replied)
+          (
+            item.key,
+            placed(
+              item,
+              _RepliedRow(
+                item: item,
+                entry: _store.entryOf(item),
+                workspace: workspace,
               ),
             ),
           ),
-        ),
-        for (final item in lateAlerts) (item.key, placed(item, alertRow(item))),
       ],
     ];
     _lastRows = {
       for (final (key, row) in rows)
-        if (key != 'alerts-heading') key: row,
+        if (!key.endsWith('-heading')) key: row,
     };
     // Those that left, faded where they were, after the row before them.
     for (final (index, key) in _lastOrder.indexed) {
@@ -1528,6 +1793,7 @@ class _NeedsYouListState extends State<NeedsYouList> {
       ));
     }
     _lastOrder = [for (final (key, _) in rows) key];
+    if (_answeredAlone != null) _answeredSince();
     _padTop = padding.top;
     if (_fresh.isNotEmpty || _above.requests + _above.alerts > 0) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _seeAbove());
@@ -1560,6 +1826,11 @@ class _NeedsYouListState extends State<NeedsYouList> {
                     SliverPadding(
                       padding: padding,
                       sliver: HeldBox(
+                        // As tall as its rows (the chip's drop-down): one
+                        // coming in at the top goes in where it belongs and
+                        // the list grows by it, since holding the rows would
+                        // make room below them as tall as the window.
+                        holdsAtTop: !widget.shrinkWrap,
                         rows: _rowBoxes,
                         movedUp: () => _movedUp,
                         onPushedAbove: _pushedAbove,
@@ -1649,6 +1920,8 @@ class _Bubble extends StatelessWidget with _ItemParts {
     required this.message,
     required this.failed,
     required this.workspace,
+    required this.onRemove,
+    this.replied = false,
   });
 
   @override
@@ -1656,6 +1929,13 @@ class _Bubble extends StatelessWidget with _ItemParts {
 
   /// Still waiting; else answered here, showing how it ended.
   final bool waiting;
+
+  /// Back from Replied, its agent's answer on it not opened yet: "· replied"
+  /// in place of its time.
+  final bool replied;
+
+  /// Takes it out of the list once answered ([waiting] false).
+  final VoidCallback onRemove;
   final bool open;
   final VoidCallback onToggle;
   @override
@@ -1695,7 +1975,8 @@ class _Bubble extends StatelessWidget with _ItemParts {
       // (N12, Lucy's §8): Gave Hetzner, Couldn't do step 2, Replied…
       secret != null
           ? secret.state == SecretRequestState.SECRET_REQUEST_STATE_APPROVED
-                ? 'Approved'
+                // Handed to the admin agent, which finds it.
+                ? 'With ${workspace.agents.where((agent) => agent.id == secret.adminAgentId).firstOrNull?.name ?? 'the admin agent'}'
                 : secretOutcome(secret, agent: agent?.name ?? secret.agentId)
           : ask != null
           ? askOutcome(ask, agent: agent?.name ?? 'The agent', short: true)
@@ -1712,6 +1993,11 @@ class _Bubble extends StatelessWidget with _ItemParts {
       NeedsYouKind.entry || NeedsYouKind.chat => waitingSince(entry),
       NeedsYouKind.pipeHeld ||
       NeedsYouKind.pipeUnanswered => message?.timestampMs.toInt() ?? 0,
+      // Since the other side joined, or it paused: 0 for a pipe kept from
+      // before Claktory said, which shows no time.
+      NeedsYouKind.pipeApproval ||
+      NeedsYouKind.pipeLoop => _pipe?.stateSinceMs.toInt() ?? 0,
+      NeedsYouKind.pipeIdentity => _pipe?.peer.identityChangeMs.toInt() ?? 0,
       NeedsYouKind.browser =>
         browserSessionOf(workspace, item)?.createdMs.toInt() ?? 0,
       NeedsYouKind.dmSend =>
@@ -1724,214 +2010,320 @@ class _Bubble extends StatelessWidget with _ItemParts {
         (item.kind == NeedsYouKind.entry || item.kind == NeedsYouKind.chat) &&
         time > 0 &&
         updatedSince(entry) == time;
-    final header = Semantics(
-      button: true,
-      expanded: open,
-      child: Pressable(
-        onTap: onToggle,
-        builder: (context, hovered) => AnimatedContainer(
-          duration: Motion.fast,
-          curve: Curves.easeOut,
-          constraints: const BoxConstraints(minHeight: 48),
-          padding: const EdgeInsets.symmetric(
-            horizontal: Space.m,
-            vertical: Space.s,
-          ),
-          color: hovered ? palette.hover : const Color(0x00000000),
-          child: Row(
-            children: [
-              // Who asks is said once, by the line beside it (Zucchero
-              // 48776: "Lea, Lea, Project Manager").
-              ExcludeSemantics(
-                child: SizedBox.square(
-                  dimension: 24,
-                  child: Center(
-                    child: agent != null
-                        ? AgentCharacter(agent: agent, size: 24)
-                        : item.kind == NeedsYouKind.providerWait
-                        // The provider's own circle, its ring as full as it is.
-                        ? switch (_providerWait) {
-                            final wait? => switch (providerWaitMeters(
-                              workspace,
-                              wait,
-                            ).firstOrNull) {
-                              final meter? => UsageRing(meter: meter),
-                              null => ExtensionGlyph(
-                                icon: 'chart-column',
+    // A proposal to Rivet goes stale: Dismiss it in one click, from the
+    // row or from VoiceOver's and TalkBack's actions.
+    final dismissable =
+        waiting && !open && entry?.whichKind() == Entry_Kind.proposal;
+    void dismiss() => fireAndLog(
+      backend.decideProposal(
+        item.agentId,
+        entry!.proposal.id,
+        approve: false,
+        chatId: item.chatId,
+        // As shown.
+        revision: entry?.proposal.revision,
+      ),
+    );
+    final phone = isPhoneLayout(context);
+    final dismissButton = ConstrainedBox(
+      // A finger's target on a touch screen.
+      constraints: BoxConstraints(
+        minHeight: phone ? Touch.target : 0,
+        minWidth: phone ? Touch.target : 0,
+      ),
+      child: Button(label: 'Dismiss', filled: true, onPressed: dismiss),
+    );
+    // A pipe's own item asks as the pipe, beside the other side's name
+    // ("Acme launch · Ana's Claktory"), and opened goes to the pipe from its
+    // head.
+    final pipe = item.isPipe ? _pipe : null;
+    final otherSide =
+        pipe != null &&
+            (pipe.peer.claktoryName.isNotEmpty ||
+                pipe.peer.ownerName.isNotEmpty)
+        ? pipePeerClaktory(pipe)
+        : '';
+    final goToPipe = open && pipe != null;
+    void toPipe() => openNeedsYouItem(context, item);
+    final header = LayoutBuilder(
+      builder: (context, constraints) {
+        // A phone, or an iPad pane too narrow for the words: the arrow
+        // alone, a finger's target, named for VoiceOver. At large text
+        // with room, the words go under the title rather than squeezing the
+        // name.
+        final narrow = phone || constraints.maxWidth < 400;
+        final goToBeside = !goToPipe
+            ? null
+            : narrow
+            ? GlyphButton(
+                key: const ValueKey('needs-you-go-to-pipe'),
+                label: 'Go to pipe',
+                active: false,
+                onTap: toPipe,
+                glyph: (color) => _ArrowGlyph(color: color),
+              )
+            : large
+            ? null
+            : Button(
+                key: const ValueKey('needs-you-go-to-pipe'),
+                label: 'Go to pipe',
+                filled: true,
+                glyph: (color) => _ArrowGlyph(color: color),
+                onPressed: toPipe,
+              );
+        final goToUnder = goToPipe && !narrow && large;
+        return Semantics(
+          // Its own element, which VoiceOver's focus can be put on.
+          container: true,
+          button: true,
+          expanded: open,
+          customSemanticsActions: dismissable
+              ? {const CustomSemanticsAction(label: 'Dismiss'): dismiss}
+              : null,
+          child: Pressable(
+            onTap: onToggle,
+            builder: (context, hovered) => AnimatedContainer(
+              duration: Motion.fast,
+              curve: Curves.easeOut,
+              constraints: const BoxConstraints(minHeight: 48),
+              padding: const EdgeInsets.symmetric(
+                horizontal: Space.m,
+                vertical: Space.s,
+              ),
+              color: hovered ? palette.hover : const Color(0x00000000),
+              child: Row(
+                children: [
+                  // Who asks is said once, by the line beside it (Zucchero
+                  // 48776: "Lea, Lea, Project Manager").
+                  ExcludeSemantics(
+                    child: SizedBox.square(
+                      dimension: 24,
+                      child: Center(
+                        child: agent != null
+                            ? AgentCharacter(agent: agent, size: 24)
+                            : item.kind == NeedsYouKind.providerWait
+                            // The provider's own circle, its ring as full as it is.
+                            ? switch (_providerWait) {
+                                final wait? => switch (providerWaitMeters(
+                                  workspace,
+                                  wait,
+                                ).firstOrNull) {
+                                  final meter? => UsageRing(meter: meter),
+                                  null => ExtensionGlyph(
+                                    icon: 'chart-column',
+                                    name: '',
+                                    color: palette.textMuted,
+                                  ),
+                                },
+                                null => ExtensionGlyph(
+                                  icon: 'chart-column',
+                                  name: '',
+                                  color: palette.textFaint,
+                                ),
+                              }
+                            : item.kind == NeedsYouKind.keepAwake ||
+                                  item.kind == NeedsYouKind.backendService ||
+                                  item.kind == NeedsYouKind.lidStuck
+                            ? ExtensionGlyph(
+                                icon: 'laptop-minimal',
+                                name: '',
+                                color: waiting
+                                    ? palette.textMuted
+                                    : palette.textFaint,
+                              )
+                            : item.kind == NeedsYouKind.protectedPlace ||
+                                  item.kind == NeedsYouKind.join
+                            ? ExtensionGlyph(
+                                icon: item.kind == NeedsYouKind.join
+                                    ? 'server'
+                                    : 'folder-lock',
+                                name: '',
+                                color: waiting
+                                    ? palette.textMuted
+                                    : palette.textFaint,
+                              )
+                            : item.isAction || item.kind == NeedsYouKind.device
+                            ? ExtensionGlyph(
+                                icon:
+                                    item.kind == NeedsYouKind.vault ||
+                                        item.kind == NeedsYouKind.recoveryKey
+                                    ? 'key-round'
+                                    : item.kind == NeedsYouKind.device
+                                    ? deviceGlyph(
+                                        pendingDeviceOf(
+                                              workspace,
+                                              item,
+                                            )?.kind ??
+                                            DeviceKind.DEVICE_KIND_PHONE,
+                                      )
+                                    : 'user',
                                 name: '',
                                 color: palette.textMuted,
-                              ),
-                            },
-                            null => ExtensionGlyph(
-                              icon: 'chart-column',
-                              name: '',
-                              color: palette.textFaint,
-                            ),
-                          }
-                        : item.kind == NeedsYouKind.keepAwake ||
-                              item.kind == NeedsYouKind.backendService ||
-                              item.kind == NeedsYouKind.lidStuck
-                        ? ExtensionGlyph(
-                            icon: 'laptop-minimal',
-                            name: '',
-                            color: waiting
-                                ? palette.textMuted
-                                : palette.textFaint,
-                          )
-                        : item.kind == NeedsYouKind.protectedPlace ||
-                              item.kind == NeedsYouKind.join
-                        ? ExtensionGlyph(
-                            icon: item.kind == NeedsYouKind.join
-                                ? 'server'
-                                : 'folder-lock',
-                            name: '',
-                            color: waiting
-                                ? palette.textMuted
-                                : palette.textFaint,
-                          )
-                        : item.isAction || item.kind == NeedsYouKind.device
-                        ? ExtensionGlyph(
-                            icon:
-                                item.kind == NeedsYouKind.vault ||
-                                    item.kind == NeedsYouKind.recoveryKey
-                                ? 'key-round'
-                                : item.kind == NeedsYouKind.device
-                                ? deviceGlyph(
-                                    pendingDeviceOf(workspace, item)?.kind ??
-                                        DeviceKind.DEVICE_KIND_PHONE,
-                                  )
-                                : 'user',
-                            name: '',
-                            color: palette.textMuted,
-                          )
-                        : item.kind == NeedsYouKind.chat
-                        ? ChatGlyph(
-                            color: waiting
-                                ? palette.textMuted
-                                : palette.textFaint,
-                          )
-                        : PortalGlyph(
-                            color: waiting ? pipeColor : palette.textFaint,
-                          ),
-                  ),
-                ),
-              ),
-              const SizedBox(width: Space.s + 2),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    // How long it has waited, ticking; past a day, while
-                    // it still waits, in signal.
-                    Ticking(
-                      active: time > 0,
-                      builder: (context, now) => NameRoleLine(
-                        name: named.name,
-                        // Quietly beside its name (§3.10), cut first.
-                        role: named.role,
-                        // Its name's matches marked when found (⌘F).
-                        mark: (span) => FindHighlight.mark(context, span),
-                        after: [
-                          if (named.after.isNotEmpty)
-                            TextSpan(text: named.after),
-                          if (time > 0) ...[
-                            // Changed by its agent last (#473): said so, in
-                            // signal, timed from then.
-                            if (updated)
-                              TextSpan(
-                                text: ' · $updatedMark',
-                                style: TextStyles.caption.copyWith(
-                                  color: palette.signal,
-                                  fontWeight: FontWeight.w500,
-                                ),
-                              ),
-                            TextSpan(
-                              text:
-                                  '${updated ? ' ' : ' · '}'
-                                  '${formatAge(time, now)}',
-                              style: TextStyles.caption.copyWith(
-                                color: waiting && waitedADay(time, now)
-                                    ? palette.signal
+                              )
+                            : item.kind == NeedsYouKind.chat
+                            ? ChatGlyph(
+                                color: waiting
+                                    ? palette.textMuted
                                     : palette.textFaint,
-                                fontWeight: FontWeight.w400,
+                              )
+                            : PortalGlyph(
+                                color: waiting ? pipeColor : palette.textFaint,
                               ),
-                            ),
-                          ],
-                        ],
-                        // At large text it wraps rather than cutting the
-                        // name ("Ri…" beside Answered).
-                        wrap: large,
-                        style: TextStyles.label.copyWith(
-                          color: waiting ? palette.text : palette.textMuted,
-                          fontWeight: FontWeight.w600,
-                        ),
-                        roleStyle: TextStyles.label.copyWith(
-                          color: palette.textMuted,
-                          fontWeight: FontWeight.w400,
-                        ),
-                      ),
-                    ),
-                    if (what.isNotEmpty)
-                      Text.rich(
-                        FindHighlight.markText(
-                          context,
-                          what,
-                          TextStyles.body.copyWith(
-                            color: waiting
-                                ? palette.textMuted
-                                : palette.textFaint,
-                          ),
-                        ),
-                        // At large text, all of it: a procedure's step
-                        // isn't cut to "· S…".
-                        maxLines: large ? null : (open ? 3 : 2),
-                        overflow: large ? null : TextOverflow.ellipsis,
-                      ),
-                    // At large text, under what it asked: beside it
-                    // there's no room.
-                    if (large && !waiting) answered,
-                  ],
-                ),
-              ),
-              const SizedBox(width: Space.s),
-              // A proposal to Rivet goes stale: Dismiss it in one click.
-              if (waiting && !open && entry?.whichKind() == Entry_Kind.proposal)
-                Padding(
-                  padding: const EdgeInsets.only(right: Space.s),
-                  child: Button(
-                    label: 'Dismiss',
-                    onPressed: () => fireAndLog(
-                      backend.decideProposal(
-                        item.agentId,
-                        entry!.proposal.id,
-                        approve: false,
-                        chatId: item.chatId,
-                        // As shown (#428).
-                        revision: entry?.proposal.revision,
                       ),
                     ),
                   ),
-                )
-              else if (waiting || large)
-                const SizedBox.shrink()
-              else
-                Padding(
-                  padding: const EdgeInsets.only(right: Space.s),
-                  child: answered,
-                ),
-              AnimatedRotation(
-                turns: open ? 0.25 : 0,
-                duration: Motion.fast,
-                curve: Curves.easeOut,
-                child: Chevron(
-                  color: hovered ? palette.textMuted : palette.textFaint,
-                  down: false,
-                ),
+                  const SizedBox(width: Space.s + 2),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        // How long it has waited, ticking; past a day, while
+                        // it still waits, in signal.
+                        Ticking(
+                          active: time > 0,
+                          builder: (context, now) => NameRoleLine(
+                            name: named.name,
+                            // Quietly beside its name (§3.10), cut first; a
+                            // pipe's other side, the same way.
+                            role: named.role.isNotEmpty
+                                ? named.role
+                                : otherSide,
+                            // Its name's matches marked when found (⌘F).
+                            mark: (span) => FindHighlight.mark(context, span),
+                            after: [
+                              if (named.after.isNotEmpty)
+                                TextSpan(text: named.after),
+                              if (replied)
+                                TextSpan(
+                                  text: ' · replied',
+                                  style: TextStyles.caption.copyWith(
+                                    color: palette.signal,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                )
+                              else if (time > 0) ...[
+                                // Changed by its agent last: said so, in
+                                // signal, timed from then.
+                                if (updated)
+                                  TextSpan(
+                                    text: ' · $updatedMark',
+                                    style: TextStyles.caption.copyWith(
+                                      color: palette.signal,
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                                  ),
+                                TextSpan(
+                                  text:
+                                      '${updated ? ' ' : ' · '}'
+                                      '${formatAge(time, now)}',
+                                  style: TextStyles.caption.copyWith(
+                                    color: waiting && waitedADay(time, now)
+                                        ? palette.signal
+                                        : palette.textFaint,
+                                    fontWeight: FontWeight.w400,
+                                  ),
+                                ),
+                              ],
+                            ],
+                            // At large text it wraps rather than cutting the
+                            // name ("Ri…" beside Answered).
+                            wrap: large,
+                            style: TextStyles.label.copyWith(
+                              color: waiting ? palette.text : palette.textMuted,
+                              fontWeight: FontWeight.w600,
+                            ),
+                            roleStyle: TextStyles.label.copyWith(
+                              color: palette.textMuted,
+                              fontWeight: FontWeight.w400,
+                            ),
+                          ),
+                        ),
+                        if (what.isNotEmpty)
+                          Text.rich(
+                            FindHighlight.markText(
+                              context,
+                              what,
+                              TextStyles.body.copyWith(
+                                color: waiting
+                                    ? palette.textMuted
+                                    : palette.textFaint,
+                              ),
+                            ),
+                            // At large text, all of it: a procedure's step
+                            // isn't cut to "· S…". On a phone, beside the
+                            // Dismiss pill, a proposal's title runs to 3 lines.
+                            maxLines: large
+                                ? null
+                                : (open || (phone && dismissable) ? 3 : 2),
+                            overflow: large ? null : TextOverflow.ellipsis,
+                          ),
+                        // At large text, the pill under the title: beside it
+                        // there's no room.
+                        if (large && dismissable) ...[
+                          const SizedBox(height: Space.xs),
+                          dismissButton,
+                        ],
+                        if (goToUnder) ...[
+                          const SizedBox(height: Space.xs),
+                          Button(
+                            key: const ValueKey('needs-you-go-to-pipe'),
+                            label: 'Go to pipe',
+                            filled: true,
+                            glyph: (color) => _ArrowGlyph(color: color),
+                            onPressed: toPipe,
+                          ),
+                        ],
+                        // At large text, under what it asked: beside it
+                        // there's no room.
+                        if (large && !waiting) answered,
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: Space.s),
+                  if (dismissable && !large)
+                    Padding(
+                      padding: const EdgeInsets.only(right: Space.s),
+                      child: dismissButton,
+                    )
+                  else if (waiting || large)
+                    const SizedBox.shrink()
+                  else
+                    Padding(
+                      padding: const EdgeInsets.only(right: Space.s),
+                      child: answered,
+                    ),
+                  if (goToBeside != null)
+                    Padding(
+                      padding: const EdgeInsets.only(right: Space.s),
+                      child: goToBeside,
+                    ),
+                  AnimatedRotation(
+                    turns: open ? 0.25 : 0,
+                    duration: Motion.fast,
+                    curve: Curves.easeOut,
+                    child: Chevron(
+                      color: hovered ? palette.textMuted : palette.textFaint,
+                      down: false,
+                    ),
+                  ),
+                  if (!waiting) ...[
+                    const SizedBox(width: Space.xs),
+                    _RemoveAnswered(
+                      label: clearAnsweredLabel(
+                        agent: item.kind == NeedsYouKind.entry
+                            ? agent?.name
+                            : null,
+                        who: named.name,
+                      ),
+                      onRemove: onRemove,
+                    ),
+                  ],
+                ],
               ),
-            ],
+            ),
           ),
-        ),
-      ),
+        );
+      },
     );
     return Container(
       clipBehavior: Clip.antiAlias,
@@ -1968,8 +2360,10 @@ class _Bubble extends StatelessWidget with _ItemParts {
                     ),
                     // A move's card is all there is to it, and a device's
                     // and keeping the Mac awake's, and a message to a
-                    // friend's has Open chat on it.
-                    if (item.kind != NeedsYouKind.move &&
+                    // friend's has Go to chat on it.
+                    // A pipe's goes to it from its head.
+                    if (!item.isPipe &&
+                        item.kind != NeedsYouKind.move &&
                         item.kind != NeedsYouKind.device &&
                         item.kind != NeedsYouKind.keepAwake &&
                         item.kind != NeedsYouKind.backendService &&
@@ -1984,16 +2378,16 @@ class _Bubble extends StatelessWidget with _ItemParts {
                           _OpenLink(
                             label: switch (item.kind) {
                               NeedsYouKind.entry when liaisonOf != null =>
-                                'Open pipe',
+                                'Go to pipe',
                               NeedsYouKind.entry ||
-                              NeedsYouKind.browser => 'Open conversation',
-                              NeedsYouKind.chat => 'Open chat',
+                              NeedsYouKind.browser => 'Go to conversation',
+                              NeedsYouKind.chat => 'Go to chat',
                               NeedsYouKind.providerWait
                                   when _providerWait?.agentIds.isEmpty ??
                                       false =>
-                                'Open chat',
-                              NeedsYouKind.providerWait => 'Open conversation',
-                              _ => 'Open pipe',
+                                'Go to chat',
+                              NeedsYouKind.providerWait => 'Go to conversation',
+                              _ => 'Go to pipe',
                             },
                             onTap: () => openNeedsYouItem(context, item),
                           ),
@@ -2021,6 +2415,135 @@ class _Bubble extends StatelessWidget with _ItemParts {
                 ),
               ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+/// A request replied on whose agent hasn't answered yet: who and what, and
+/// whether its agent is at work on the reply ([repliedRowLine]), quieter
+/// than what waits. A tap goes to it in its conversation, where the talk is.
+class _RepliedRow extends StatelessWidget with _ItemParts {
+  const _RepliedRow({
+    required this.item,
+    required this.entry,
+    required this.workspace,
+  });
+
+  @override
+  final NeedsYouItem item;
+  @override
+  final Entry? entry;
+  @override
+  final Workspace workspace;
+  @override
+  PipeMessage? get message => null;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final backend = AppScope.of(context);
+    final agent = _agent;
+    final (:who, :what) = words(backend);
+    final line = repliedRowLine(workspace, item);
+    final working = agent?.status == AgentStatus.AGENT_STATUS_WORKING;
+    return Container(
+      clipBehavior: Clip.antiAlias,
+      decoration: BoxDecoration(
+        color: palette.sidebar,
+        borderRadius: BorderRadius.circular(Radii.panel),
+        border: Border.all(color: palette.hairline),
+      ),
+      child: Semantics(
+        container: true,
+        button: true,
+        label: [
+          for (final part in [
+            repliedHeading,
+            what.isEmpty ? who : '$who: $what',
+            line.replaceAll('…', ''),
+          ])
+            RegExp(r'[.?!]$').hasMatch(part) ? part : '$part.',
+        ].join(' '),
+        excludeSemantics: true,
+        onTap: () => openNeedsYouItem(context, item),
+        child: Pressable(
+          onTap: () => openNeedsYouItem(context, item),
+          builder: (context, hovered) => AnimatedContainer(
+            duration: Motion.fast,
+            curve: Curves.easeOut,
+            constraints: const BoxConstraints(minHeight: 48),
+            padding: const EdgeInsets.symmetric(
+              horizontal: Space.m,
+              vertical: Space.s,
+            ),
+            color: hovered ? palette.hover : const Color(0x00000000),
+            child: Row(
+              children: [
+                SizedBox.square(
+                  dimension: 24,
+                  child: Center(
+                    // Dimmed: nothing for the person to do here.
+                    child: agent != null
+                        ? Opacity(
+                            opacity: 0.5,
+                            child: AgentCharacter(agent: agent, size: 24),
+                          )
+                        : const SizedBox.shrink(),
+                  ),
+                ),
+                const SizedBox(width: Space.s + 2),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        who,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyles.label.copyWith(
+                          color: palette.textMuted,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      if (what.isNotEmpty)
+                        Text(
+                          what,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyles.body.copyWith(
+                            color: palette.textMuted,
+                          ),
+                        ),
+                      Row(
+                        children: [
+                          if (working) ...[
+                            const LiveDot(),
+                            const SizedBox(width: Space.xs + 2),
+                          ],
+                          Flexible(
+                            child: Text(
+                              line,
+                              // The live part, at full strength.
+                              style: TextStyles.caption.copyWith(
+                                color: palette.text,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: Space.s),
+                Chevron(
+                  color: hovered ? palette.textMuted : palette.textFaint,
+                  down: false,
+                ),
+              ],
+            ),
+          ),
         ),
       ),
     );
@@ -2459,7 +2982,7 @@ class NeedsYouCard extends StatelessWidget with _ItemParts {
         final sends = dmSendsOf(workspace, item);
         if (sends.isEmpty) return line('No longer needs you.');
         // Never its text here: it's read and sent only in the chat, where
-        // Send and Don't send sit above the box. Open chat goes there in
+        // Send and Don't send sit above the box. Go to chat goes there in
         // one tap: opening it is the action.
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -2472,7 +2995,7 @@ class NeedsYouCard extends StatelessWidget with _ItemParts {
             ),
             const SizedBox(height: Space.s),
             Button(
-              label: 'Open chat',
+              label: 'Go to chat',
               primary: true,
               onPressed: () => openNeedsYouItem(context, item),
             ),
@@ -2643,6 +3166,44 @@ void openNeedsYouItem(
   PhoneNavigation.of(context)?.value = true;
 }
 
+/// A 16px → (Lucide's arrow-right), for going somewhere in Claktory; ↗
+/// would mean leaving it.
+class _ArrowGlyph extends StatelessWidget {
+  const _ArrowGlyph({required this.color});
+
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) =>
+      CustomPaint(size: const Size.square(16), painter: _ArrowPainter(color));
+}
+
+class _ArrowPainter extends CustomPainter {
+  _ArrowPainter(this.color);
+
+  final Color color;
+  static final _shaft = svgPath('M5 12h14');
+  static final _head = svgPath('m12 5 7 7-7 7');
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final scale = size.width / 24;
+    canvas.scale(scale);
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.5 / scale
+      ..strokeJoin = StrokeJoin.round
+      ..strokeCap = StrokeCap.round;
+    canvas
+      ..drawPath(_shaft, paint)
+      ..drawPath(_head, paint);
+  }
+
+  @override
+  bool shouldRepaint(_ArrowPainter old) => old.color != color;
+}
+
 /// A quiet link under an open bubble's card.
 class _OpenLink extends StatelessWidget {
   const _OpenLink({required this.label, required this.onTap});
@@ -2707,8 +3268,8 @@ String _waitingLine(Entry entry, Backend backend, {String? agentId}) =>
             '${serviceName(backend, entry.connectProposal.connectorId)}',
       Entry_Kind.devicePairing => 'Adds a device: ${entry.devicePairing.name}',
       Entry_Kind.proposal =>
-        'Proposes to ${rivetIn(backend.workspace.workspace)?.name ?? 'Rivet'}: '
-            '${entry.proposal.text.trim().split('\n').first}',
+        'To ${rivetIn(backend.workspace.workspace)?.name ?? 'Rivet'}: '
+            '${proposalHeadline(entry.proposal)}',
       Entry_Kind.secretApproval =>
         'Wants to use ${entry.secretApproval.secretNames.join(', ')}',
       Entry_Kind.askPerson => askSummary(entry.askPerson),
@@ -2723,6 +3284,13 @@ String _waitingLine(Entry entry, Backend backend, {String? agentId}) =>
       ),
       _ => 'Waiting for your answer',
     };
+
+/// What a proposal asks Rivet to do, in a line: its text's first sentence.
+String proposalHeadline(Proposal proposal) {
+  final line = proposal.text.trim().split('\n').first.trim();
+  final end = RegExp(r'[.!?](\s|$)').firstMatch(line);
+  return end == null ? line : line.substring(0, end.start + 1);
+}
 
 /// The card for a waiting [entry] of [agentId]'s (or, with [chatId], of
 /// that chat's), with its real controls, as its conversation shows it;
@@ -2811,10 +3379,44 @@ class NeedsYouChip extends StatefulWidget {
 class _NeedsYouChipState extends State<NeedsYouChip> {
   var _open = false;
 
+  /// The drop-down takes the keys as it opens, so Esc folds it at once,
+  /// and gives them back as it folds to what had them before.
+  final _keys = FocusNode(debugLabel: 'Needs you drop-down');
+  FocusNode? _before;
+
+  /// What had the keys as the pointer went down on the chip: a click
+  /// outside a field takes them from it before the chip's tap comes.
+  FocusNode? _beforeClick;
+
   void _toggle() {
     final onOpen = widget.onOpen;
     if (onOpen != null) return onOpen();
+    if (_open) {
+      final before = _before;
+      _before = null;
+      if (_keys.hasFocus || FocusManager.instance.primaryFocus == null) {
+        if (before != null &&
+            before.context != null &&
+            before.canRequestFocus) {
+          before.requestFocus();
+        } else {
+          _keys.unfocus();
+        }
+      }
+    } else {
+      _before = _beforeClick ?? FocusManager.instance.primaryFocus;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _open) _keys.requestFocus();
+      });
+    }
+    _beforeClick = null;
     setState(() => _open = !_open);
+  }
+
+  @override
+  void dispose() {
+    _keys.dispose();
+    super.dispose();
   }
 
   @override
@@ -2836,14 +3438,17 @@ class _NeedsYouChipState extends State<NeedsYouChip> {
               bindings: {
                 const SingleActivator(LogicalKeyboardKey.escape): _toggle,
               },
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  chip,
-                  const SizedBox(height: Space.xs),
-                  Flexible(child: _panel(context, width)),
-                ],
+              child: Focus(
+                focusNode: _keys,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    chip,
+                    const SizedBox(height: Space.xs),
+                    Flexible(child: _panel(context, width)),
+                  ],
+                ),
               ),
             );
           },
@@ -2863,45 +3468,55 @@ class _NeedsYouChipState extends State<NeedsYouChip> {
       container: true,
       onTap: _toggle,
       excludeSemantics: true,
-      child: Pressable(
-        onTap: _toggle,
-        builder: (context, hovered) => AnimatedContainer(
-          duration: Motion.fast,
-          curve: Curves.easeOut,
-          constraints: BoxConstraints(minHeight: Metrics.of(context).target),
-          padding: const EdgeInsets.only(
-            left: Space.xs + 2,
-            right: Space.s + 2,
-          ),
-          decoration: BoxDecoration(
-            color: hovered || _open ? palette.selected : palette.sidebar,
-            borderRadius: BorderRadius.circular(Radii.floating),
-            border: Border.all(color: palette.hairline),
-            boxShadow: floatingShadow,
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (count > 0) ...[
-                NeedsYouMark(count: count, label: ''),
-                const SizedBox(width: Space.xs + 2),
-              ],
-              Text(
-                count == 0 ? 'Close' : needsYouChipText(count),
-                style: TypeScale.of(context).label
-                    .copyWith(color: palette.text, fontWeight: FontWeight.w500),
-              ),
-              // It drops down: a sheet from below has no need of it.
-              if (widget.onOpen == null) ...[
-                const SizedBox(width: Space.xs + 2),
-                AnimatedRotation(
-                  turns: _open ? 0.5 : 0,
-                  duration: Motion.fast,
-                  curve: Curves.easeOut,
-                  child: Chevron(color: palette.textMuted, down: true),
+      child: Listener(
+        onPointerDown: (_) =>
+            _beforeClick = _open ? null : FocusManager.instance.primaryFocus,
+        child: Pressable(
+          onTap: _toggle,
+          builder: (context, hovered) => AnimatedContainer(
+            duration: Motion.fast,
+            curve: Curves.easeOut,
+            constraints: BoxConstraints(minHeight: Metrics.of(context).target),
+            padding: const EdgeInsets.only(
+              left: Space.xs + 2,
+              right: Space.s + 2,
+            ),
+            decoration: BoxDecoration(
+              // Over the conversation: selected's tint laid on the chip's own
+              // fill, never see-through.
+              color: hovered || _open
+                  ? Color.alphaBlend(palette.selected, palette.sidebar)
+                  : palette.sidebar,
+              borderRadius: BorderRadius.circular(Radii.floating),
+              border: Border.all(color: palette.hairline),
+              boxShadow: floatingShadow,
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (count > 0) ...[
+                  NeedsYouMark(count: count, label: ''),
+                  const SizedBox(width: Space.xs + 2),
+                ],
+                Text(
+                  count == 0 ? 'Close' : needsYouChipText(count),
+                  style: TypeScale.of(context).label.copyWith(
+                    color: palette.text,
+                    fontWeight: FontWeight.w500,
+                  ),
                 ),
+                // It drops down: a sheet from below has no need of it.
+                if (widget.onOpen == null) ...[
+                  const SizedBox(width: Space.xs + 2),
+                  AnimatedRotation(
+                    turns: _open ? 0.5 : 0,
+                    duration: Motion.fast,
+                    curve: Curves.easeOut,
+                    child: Chevron(color: palette.textMuted, down: true),
+                  ),
+                ],
               ],
-            ],
+            ),
           ),
         ),
       ),
@@ -2922,6 +3537,80 @@ class _NeedsYouChipState extends State<NeedsYouChip> {
       child: const NeedsYouList(
         shrinkWrap: true,
         padding: EdgeInsets.fromLTRB(Space.s, Space.s, Space.s, 0),
+      ),
+    );
+  }
+}
+
+/// What the x on an answered row says to VoiceOver, TalkBack and tests,
+/// naming whose it was, since it's often reached away from the row's words:
+/// an agent's ([agent]) as theirs, anything else as from [who].
+String clearAnsweredLabel({String? agent, required String who}) =>
+    agent != null ? "Clear $agent's request" : 'Clear the request from $who';
+
+/// The x at the end of a row answered here: out of the list at once. A
+/// key's Tab reaches it, Return or Space presses it.
+class _RemoveAnswered extends StatefulWidget {
+  const _RemoveAnswered({required this.label, required this.onRemove});
+
+  /// [clearAnsweredLabel]'s.
+  final String label;
+  final VoidCallback onRemove;
+
+  @override
+  State<_RemoveAnswered> createState() => _RemoveAnsweredState();
+}
+
+class _RemoveAnsweredState extends State<_RemoveAnswered> {
+  var _hovered = false;
+  var _focused = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final lit = _hovered || _focused;
+    final x = Container(
+      width: 28,
+      height: 28,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: lit ? palette.hover : const Color(0x00000000),
+        borderRadius: BorderRadius.circular(Radii.control),
+        border: Border.all(
+          color: _focused ? palette.signal : const Color(0x00000000),
+        ),
+      ),
+      child: CloseGlyph(color: lit ? palette.text : palette.textMuted),
+    );
+    return Semantics(
+      container: true,
+      button: true,
+      label: widget.label,
+      onTap: widget.onRemove,
+      excludeSemantics: true,
+      child: FocusableActionDetector(
+        mouseCursor: SystemMouseCursors.click,
+        onShowHoverHighlight: (value) => setState(() => _hovered = value),
+        onShowFocusHighlight: (value) => setState(() => _focused = value),
+        actions: {
+          ActivateIntent: CallbackAction<ActivateIntent>(
+            onInvoke: (_) {
+              widget.onRemove();
+              return null;
+            },
+          ),
+        },
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.onRemove,
+          // A finger's target on touch, the x in its middle.
+          child: touchFirst(context)
+              ? SizedBox.square(
+                  dimension: Metrics.of(context).target,
+                  child: Center(child: x),
+                )
+              : x,
+        ),
       ),
     );
   }

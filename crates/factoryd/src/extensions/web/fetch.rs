@@ -388,6 +388,21 @@ mod tests {
         format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
     }
 
+    /// A site that redirects to a deeply nested `blob:` address only gets
+    /// its redirect reported: reading that address's origin used to recurse
+    /// once per `blob:` until the backend overflowed its stack and stopped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_redirect_to_a_deeply_nested_address_is_only_reported() {
+        let to = format!("{}https://x.example/", "blob:".repeat(12_000));
+        let base = serve(vec![("/nest", redirect(&to))]).await;
+        let to = match Fetcher::local().fetch(&format!("{base}/nest")).await.expect("fetched") {
+            Fetched::Elsewhere(to) => to,
+            Fetched::Page(_) => panic!("followed it"),
+        };
+        let said = tokio::spawn(async move { super::super::elsewhere(&to, "Matt") }).await.expect("reported");
+        assert!(said.starts_with("Redirected to another site, "), "{}", said.chars().take(200).collect::<String>());
+    }
+
     #[tokio::test]
     async fn pages_are_read_redirects_followed_on_the_same_host_and_reported_elsewhere() {
         let html = "<html><head><title>Guide</title></head><body><article><h1>Guide</h1><p>Read the <a href=\"/docs/a\">docs</a> first. This paragraph is long enough to count as the article's content, with several sentences about the subject at hand.</p></article></body></html>";

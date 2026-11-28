@@ -58,7 +58,7 @@ const NEVER: [&str; 15] = [
 /// Every flag the runner gives Chrome, by its exact text or, ending in
 /// `=`, its name (the value is the runner's own: the profile, the window,
 /// the language). `arguments` refuses anything else.
-const ALLOWED: [&str; 13] = [
+const ALLOWED: [&str; 16] = [
     "--user-data-dir=",
     "--disk-cache-dir=",
     "--no-first-run",
@@ -70,9 +70,29 @@ const ALLOWED: [&str; 13] = [
     "--window-size=",
     "--start-maximized",
     "--enable-unsafe-swiftshader",
+    SPEAKERS,
+    MICROPHONE,
+    NO_PROMPTS,
     "--remote-debugging-pipe",
     AUTOMATION_HIDDEN,
 ];
+
+/// A speaker and a microphone, both ALSA's null device: whatever plays
+/// goes nowhere and the microphone records only silence. With no sound
+/// card (a server, the Mac's VM) Chrome lists no media devices at all,
+/// which a person's computer never does and bot checks count; with these
+/// it lists one output and one input, unnamed, as it does on a person's
+/// computer before they allow a site the microphone. Pages still can't
+/// record: the profile blocks the microphone and camera.
+const SPEAKERS: &str = "--alsa-output-device=null";
+const MICROPHONE: &str = "--alsa-input-device=null";
+
+/// Every permission a page asks for is refused at once, with no prompt:
+/// a prompt is Chrome's own, in the window the live view shows, where a
+/// page could time one to land under the person's click. So notifications
+/// can be left to ask, as a person's Chrome leaves them (a page reads
+/// "default"), and still nothing can be allowed.
+pub(crate) const NO_PROMPTS: &str = "--deny-permission-prompts";
 
 /// Driven, pages don't see `navigator.webdriver` (R11; Matt's decision,
 /// Fugo 41700): the debugging pipe turns Blink's AutomationControlled on,
@@ -228,6 +248,13 @@ pub(crate) fn prepare_preferences(profile: &Path, person: &Person, mode: Mode) -
         }
         chrome_profile["exit_type"] = serde_json::Value::String("Normal".to_owned());
         chrome_profile["exited_cleanly"] = serde_json::Value::Bool(true);
+        // Profiles from before NO_PROMPTS refused notifications outright,
+        // which pages read as "denied", rare on a person's Chrome.
+        if let Some(defaults) = chrome_profile.get_mut("default_content_setting_values").and_then(serde_json::Value::as_object_mut)
+            && defaults.get("notifications") == Some(&serde_json::Value::from(BLOCK))
+        {
+            defaults.insert("notifications".to_owned(), serde_json::Value::from(ASK));
+        }
     }
     let session = preferences.as_object_mut().map(|all| all.entry("session").or_insert_with(|| serde_json::json!({})));
     if let Some(session) = session {
@@ -296,6 +323,10 @@ fn profile_flag(profile: &Path) -> OsString {
     flag
 }
 
+/// A content setting's value: a site is asked, or refused.
+const ASK: i64 = 3;
+const BLOCK: i64 = 2;
+
 /// `session.restore_on_startup`: the pages it had, or a new tab.
 const RESTORE: i64 = 1;
 const NO_RESTORE: i64 = 5;
@@ -328,6 +359,9 @@ pub(crate) fn arguments(launch: &Launch<'_>) -> Result<Vec<OsString>, String> {
         // that the VM has no WebGL without it, or it becomes the host's
         // choice (Fugo 37292).
         "--enable-unsafe-swiftshader".into(),
+        SPEAKERS.into(),
+        MICROPHONE.into(),
+        NO_PROMPTS.into(),
     ];
     if launch.mode == Mode::Driven {
         arguments.push("--remote-debugging-pipe".into());
@@ -361,8 +395,9 @@ pub(crate) fn arguments(launch: &Launch<'_>) -> Result<Vec<OsString>, String> {
 
 /// The Preferences a profile starts with, before its first launch only (a
 /// kept profile keeps its own): sessions restored, no password manager,
-/// autofill or sign-in to Chrome, downloads asked, notifications, camera,
-/// microphone and location refused, and a colour of its own.
+/// autofill or sign-in to Chrome, downloads asked, camera, microphone and
+/// location refused, notifications left to ask (and refused by NO_PROMPTS
+/// when asked), and a colour of its own.
 pub(crate) fn first_preferences(profile: &Path) -> std::io::Result<bool> {
     let default = profile.join("Default");
     let path = default.join("Preferences");
@@ -375,7 +410,7 @@ pub(crate) fn first_preferences(profile: &Path) -> std::io::Result<bool> {
         "credentials_enable_service": false,
         "profile": {
             "password_manager_enabled": false,
-            "default_content_setting_values": {"notifications": 2, "geolocation": 2, "media_stream_camera": 2, "media_stream_mic": 2},
+            "default_content_setting_values": {"notifications": ASK, "geolocation": BLOCK, "media_stream_camera": BLOCK, "media_stream_mic": BLOCK},
         },
         "autofill": {"profile_enabled": false, "credit_card_enabled": false},
         "signin": {"allowed": false},
@@ -707,11 +742,34 @@ mod tests {
     }
 
     #[test]
+    fn notifications_are_left_to_ask_and_everything_else_stays_refused() {
+        let dir = std::env::temp_dir().join(format!("claktory-notifications-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(first_preferences(&dir).unwrap());
+        let read = || -> serde_json::Value { serde_json::from_slice(&std::fs::read(dir.join("Default/Preferences")).unwrap()).unwrap() };
+        let refused = |preferences: &serde_json::Value| {
+            let defaults = &preferences["profile"]["default_content_setting_values"];
+            ["geolocation", "media_stream_camera", "media_stream_mic"].map(|name| defaults[name].as_i64())
+        };
+        assert_eq!(read()["profile"]["default_content_setting_values"]["notifications"].as_i64(), Some(ASK));
+        assert_eq!(refused(&read()), [Some(BLOCK); 3]);
+        // A profile kept from before asks too from its next start; the rest
+        // it refused stays refused.
+        let kept = r#"{"profile":{"default_content_setting_values":{"notifications":2,"geolocation":2,"media_stream_camera":2,"media_stream_mic":2}}}"#;
+        std::fs::write(dir.join("Default/Preferences"), kept).unwrap();
+        prepare_preferences(&dir, &Person::default(), Mode::Driven).unwrap();
+        assert_eq!(read()["profile"]["default_content_setting_values"]["notifications"].as_i64(), Some(ASK));
+        assert_eq!(refused(&read()), [Some(BLOCK); 3]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn chrome_never_gets_a_port_an_extension_or_no_sandbox_and_the_page_is_never_a_flag() {
         let display = Display { number: 10, cookie_path: PathBuf::from("/tmp/x/Xauthority"), cookie: [0; 16] };
         let driven = arguments(&launch(&display, Mode::Driven, Some("https://play.google.com/console"))).unwrap();
         let driven: Vec<String> = driven.iter().map(|argument| argument.to_string_lossy().into_owned()).collect();
         assert!(driven.contains(&"--remote-debugging-pipe".to_owned()) && driven.contains(&"--enable-unsafe-swiftshader".to_owned()));
+        assert!(driven.contains(&SPEAKERS.to_owned()) && driven.contains(&MICROPHONE.to_owned()), "a silent speaker and microphone");
         // Driven, always a blank page first, whatever it was asked for (R11.2).
         assert_eq!(&driven[driven.len() - 2..], ["--", "about:blank"]);
         let undriven = arguments(&launch(&display, Mode::Undriven, Some("https://play.google.com/console"))).unwrap();
@@ -720,6 +778,7 @@ mod tests {
         let undriven = arguments(&launch(&display, Mode::Undriven, None)).unwrap();
         assert!(!undriven.iter().any(|argument| argument.to_string_lossy().contains("remote-debugging")));
         for every in [&driven, &undriven_page] {
+            assert!(every.contains(&NO_PROMPTS.to_owned()), "no permission prompt, driven or not");
             for flag in NEVER {
                 assert!(!every.iter().any(|argument| argument.starts_with(flag)), "{flag}");
             }

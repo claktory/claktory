@@ -3,13 +3,19 @@
 // the list once answered, and no focus mode. The same one-card screen is a
 // narrow iPad's focus mode: one card a screen, "3 of 7" opening the queue,
 // ˄ ˅ between cards, and the answer pinned under the thumb.
+import 'dart:async';
+
 import 'package:factory_app/card_answer.dart' show AnswerDock, CardAnswer;
+import 'package:factory_app/backend.dart' show RequestFailure;
 import 'package:factory_app/card_files.dart' show CardAttachButton;
 import 'package:factory_app/inbox.dart' show NeedsYouCard, NeedsYouList;
 import 'package:factory_app/controls.dart' show Button, FocusGlyph;
+import 'package:factory_app/dictation.dart'
+    show addingWords, transcribeRecording;
+import 'package:factory_app/recorder.dart' show deviceRecorder;
+import 'package:factory_app/voice.dart' show voiceMessagesOn;
 import 'package:factory_app/mobile/needs_you_phone.dart';
-import 'package:factory_app/needs_you_focus.dart'
-    show FocusReviewBody, focusDismissReasons;
+import 'package:factory_app/needs_you_focus.dart' show FocusReviewBody;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/scope.dart';
 import 'package:fixnum/fixnum.dart';
@@ -19,6 +25,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'harness.dart';
 import 'ipad/as_ipad.dart';
+import 'voice_test.dart' show FakeRecorder, io;
 
 final _base = DateTime.now();
 
@@ -33,6 +40,7 @@ Entry _ask(int seq, int minutesAgo, String title) => Entry(
 Workspace _workspace({
   List<int> june = const [1],
   List<int> mista = const [7],
+  List<int> mistaReplied = const [],
 }) => Workspace(
   agents: [
     Agent(
@@ -47,6 +55,7 @@ Workspace _workspace({
       name: 'Mista',
       modelAvailable: true,
       waitingSeqs: [for (final seq in mista) Int64(seq)],
+      repliedSeqs: [for (final seq in mistaReplied) Int64(seq)],
     ),
   ],
   selectedAgentId: 'june',
@@ -107,22 +116,29 @@ Finder _row(String title) =>
 Future<(TextEditingController, List<String>)> _dock(
   WidgetTester tester, {
   bool keep = false,
+  bool talk = false,
+  String yes = 'Approve',
 }) async {
   final field = TextEditingController();
   addTearDown(field.dispose);
   final pressed = <String>[];
   final card = tester.element(find.byType(NeedsYouCard));
   // The answer a card would publish, typed once its field has words.
+  // [talk]: today's, with Reply and Resolve, after a talk with Mista.
   CardAnswer ours() => CardAnswer(
     docked: true,
     field: field,
+    placeholder: talk ? 'Reply to Mista' : '',
     typed: field.text.trim().isNotEmpty,
-    yes: 'Approve',
+    yes: yes,
     no: 'Dismiss',
     keep: keep,
-    onYes: () async => pressed.add('yes'),
+    talkedWith: talk ? 'Mista' : '',
+    onYes: () async => pressed.add('yes ${field.text}'.trim()),
     onSubmit: () async => pressed.add('submit ${field.text}'),
     onNo: (reason) async => pressed.add('no ${reason ?? '-'}'),
+    onReply: talk ? () async => pressed.add('reply ${field.text}') : null,
+    onResolve: talk ? () async => pressed.add('resolve') : null,
   );
   final answer = AnswerDock.of(card)!.answer;
   var current = ours();
@@ -278,6 +294,127 @@ void main() {
       await pumpFrames(tester);
       expect(find.byType(NeedsYouList), findsNothing);
       expect(find.text('Turn on the relay rule?'), findsOneWidget);
+    });
+
+    testWidgets('Approve tapped while what was said is still being '
+        'transcribed waits for its words, and they go with it', (tester) async {
+      voiceMessagesOn = true;
+      final was = deviceRecorder;
+      final recorder = FakeRecorder();
+      deviceRecorder = recorder;
+      addTearDown(() => deviceRecorder = was);
+      final heard = Completer<String>();
+      final wasTranscribe = transcribeRecording;
+      transcribeRecording = (backend, recording) => heard.future;
+      addTearDown(() => transcribeRecording = wasTranscribe);
+      final harness = await _open(
+        tester,
+        workspace: _workspace()
+          ..speechModel = SpeechModel(
+            state: SpeechModelState.SPEECH_MODEL_STATE_READY,
+          ),
+      );
+      await tester.tap(_row('Turn on the relay rule?'));
+      await pumpFrames(tester);
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(phoneThumbDockKey),
+          matching: find.byKey(const ValueKey('dictate')),
+        ),
+      );
+      await io(tester);
+      expect(recorder.recordingInto, isNotNull);
+      // Done speaking: its words are on their way.
+      await tester.tap(_inDock('Done').first);
+      await io(tester);
+      expect(recorder.recordingInto, isNull);
+      await tester.pump(const Duration(seconds: 2));
+      await tester.tap(_inDock('Approve'));
+      await io(tester);
+      expect(find.text(addingWords), findsWidgets);
+      expect(harness.backend.sent.where((m) => m.hasAnswerAsk()), isEmpty);
+      heard.complete('Only for the staging pipe.');
+      await io(tester);
+      await pumpFrames(tester);
+      final sent = harness.backend.sent.where((m) => m.hasAnswerAsk());
+      expect(sent, hasLength(1));
+      expect(sent.single.answerAsk.text, 'Only for the staging pipe.');
+      expect(sent.single.answerAsk.dismiss, isFalse);
+    });
+
+    testWidgets('Approve tapped while a recording sent again (Retry) is '
+        'being transcribed waits for its words too', (tester) async {
+      voiceMessagesOn = true;
+      final was = deviceRecorder;
+      deviceRecorder = FakeRecorder();
+      addTearDown(() => deviceRecorder = was);
+      final heard = Completer<String>();
+      var asked = 0;
+      final wasTranscribe = transcribeRecording;
+      transcribeRecording = (backend, recording) {
+        asked++;
+        if (asked == 1) {
+          return Future.error(const RequestFailure('The model stopped.'));
+        }
+        return heard.future;
+      };
+      addTearDown(() => transcribeRecording = wasTranscribe);
+      final harness = await _open(
+        tester,
+        workspace: _workspace()
+          ..speechModel = SpeechModel(
+            state: SpeechModelState.SPEECH_MODEL_STATE_READY,
+          ),
+      );
+      await tester.tap(_row('Turn on the relay rule?'));
+      await pumpFrames(tester);
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(phoneThumbDockKey),
+          matching: find.byKey(const ValueKey('dictate')),
+        ),
+      );
+      await io(tester);
+      await tester.tap(_inDock('Done').first);
+      await io(tester);
+      await pumpFrames(tester);
+      // Not sent: kept, with Retry.
+      await tester.tap(_inDock('Retry'));
+      await io(tester);
+      await tester.pump(const Duration(seconds: 2));
+      await tester.tap(_inDock('Approve'));
+      await io(tester);
+      expect(harness.backend.sent.where((m) => m.hasAnswerAsk()), isEmpty);
+      heard.complete('Only for the staging pipe.');
+      await io(tester);
+      await pumpFrames(tester);
+      final sent = harness.backend.sent.where((m) => m.hasAnswerAsk());
+      expect(sent, hasLength(1));
+      expect(sent.single.answerAsk.text, 'Only for the staging pipe.');
+    });
+
+    testWidgets("a reply stays on the request, for its agent's answer, "
+        'rather than going back to the list', (tester) async {
+      final harness = await _open(tester);
+      await tester.tap(_row('Turn on the relay rule?'));
+      await pumpFrames(tester);
+      final (field, pressed) = await _dock(tester);
+      field.text = 'Only on staging?';
+      await pumpFrames(tester);
+      await tester.tap(_inDock('Submit'));
+      await pumpFrames(tester);
+      expect(pressed, ['submit Only on staging?']);
+      // Claktory accepts it: closed as a reply, its agent's turn.
+      harness.backend.entriesById['mista/7'] =
+          _ask(7, 60, 'Turn on the relay rule?')
+            ..askPerson.state = AskPersonState.ASK_PERSON_STATE_ANSWERED
+            ..askPerson.replied = true;
+      await harness.apply(tester, _workspace(mista: const []));
+      await tester.pump(phoneAnsweredFor * 2);
+      await pumpFrames(tester);
+      expect(find.byType(NeedsYouList), findsNothing);
+      expect(find.text('Turn on the relay rule?'), findsOneWidget);
+      expect(find.text('Replied'), findsWidgets);
     });
 
     testWidgets('a press it still waits after (a step done, the next to '
@@ -609,6 +746,185 @@ void main() {
     });
   }
 
+  group("today's answer on an iPhone", () {
+    late Harness harness;
+    Future<(TextEditingController, List<String>)> alone(
+      WidgetTester tester, {
+      String yes = 'Approve',
+    }) async {
+      harness = await _open(
+        tester,
+        workspace: _workspace()
+          ..speechModel = SpeechModel(
+            state: SpeechModelState.SPEECH_MODEL_STATE_READY,
+          ),
+      );
+      await tester.tap(_row('Turn on the relay rule?'));
+      await pumpFrames(tester);
+      return _dock(tester, talk: true, yes: yes);
+    }
+
+    Finder dictate() => find.descendant(
+      of: find.byKey(phoneThumbDockKey),
+      matching: find.byKey(const ValueKey('dictate')),
+    );
+
+    testWidgets("Reply takes the mic's place once there are words, and "
+        'sends them alone; Approve takes them as its comment', (tester) async {
+      final (field, pressed) = await alone(tester);
+      expect(dictate(), findsOneWidget);
+      expect(_inDock('Reply'), findsNothing);
+      expect(find.text('Reply to Mista'), findsOneWidget);
+      // After a talk, with nothing typed, what Approve agrees with.
+      expect(
+        find.text("Approve means you agree with Mista's last reply."),
+        findsOneWidget,
+      );
+
+      field.text = 'Only on staging?';
+      await pumpFrames(tester);
+      expect(dictate(), findsNothing);
+      expect(_inDock('Reply'), findsOneWidget);
+      expect(_inDock('Submit'), findsNothing);
+      expect(_inDock('Dismiss'), findsOneWidget);
+      expect(
+        find.text(
+          'Your words go with Approve or Dismiss, or tap Reply to send them '
+          'without deciding.',
+        ),
+        findsOneWidget,
+      );
+      await tester.tap(_inDock('Reply'));
+      await pumpFrames(tester);
+      expect(pressed, ['reply Only on staging?']);
+
+      field.clear();
+      await pumpFrames(tester);
+      expect(dictate(), findsOneWidget);
+      field.text = 'Yes, staging first.';
+      await pumpFrames(tester);
+      await tester.tap(_inDock('Approve'));
+      await pumpFrames(tester);
+      expect(pressed.last, 'yes Yes, staging first.');
+    });
+
+    testWidgets('replied, its foot says whose answer it waits for until the answer '
+        'comes back', (tester) async {
+      final (field, pressed) = await alone(tester);
+      field.text = 'Only on staging?';
+      await pumpFrames(tester);
+      await tester.tap(_inDock('Reply'));
+      await pumpFrames(tester);
+      field.clear();
+      await harness.apply(tester, _workspace(mista: [], mistaReplied: [7]));
+      await pumpFrames(tester);
+      expect(pressed, ['reply Only on staging?']);
+      Finder foot(String words) => find.descendant(
+        of: find.byKey(phoneWaitingFootKey),
+        matching: find.text(words),
+      );
+      expect(foot("Waiting for Mista's answer."), findsOneWidget);
+      expect(find.byKey(phoneThumbDockKey), findsNothing);
+      expect(find.text('Done'), findsNothing);
+
+      await harness.apply(
+        tester,
+        _workspace(mista: [], mistaReplied: [7])
+          ..agents[1].status = AgentStatus.AGENT_STATUS_WORKING,
+      );
+      await tester.pump();
+      expect(foot('Mista is answering…'), findsOneWidget);
+
+      // Its answer back: the request waits again, its answer under the
+      // thumb.
+      await harness.apply(tester, _workspace());
+      await pumpFrames(tester);
+      expect(find.byKey(phoneWaitingFootKey), findsNothing);
+      expect(_inDock('Approve'), findsOneWidget);
+    });
+
+    Future<(TextEditingController, List<String>)> typedOnAnSE(
+      WidgetTester tester, {
+      String yes = 'Approve',
+    }) async {
+      tester.platformDispatcher.textScaleFactorTestValue = 3.1;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await _open(
+        tester,
+        size: const Size(375, 667),
+        workspace: _workspace()
+          ..speechModel = SpeechModel(
+            state: SpeechModelState.SPEECH_MODEL_STATE_READY,
+          ),
+      );
+      await tester.ensureVisible(_row('Turn on the relay rule?'));
+      await pumpFrames(tester);
+      await tester.tap(_row('Turn on the relay rule?'));
+      await pumpFrames(tester);
+      final (field, pressed) = await _dock(tester, talk: true, yes: yes);
+      await tester.showKeyboard(
+        find.descendant(
+          of: find.byKey(phoneThumbDockKey),
+          matching: find.byType(EditableText),
+        ),
+      );
+      // An SE's keyboard with its suggestions.
+      tester.view.viewInsets = FakeViewPadding(
+        bottom: 291 * tester.view.devicePixelRatio,
+      );
+      addTearDown(tester.view.resetViewInsets);
+      field.text = 'Only on staging, and keep the shop open while it moves?';
+      await pumpFrames(tester);
+      return (field, pressed);
+    }
+
+    testWidgets('at the largest text on an SE with the keyboard up and two '
+        'lines typed, nothing is cut off and Approve still answers', (
+      tester,
+    ) async {
+      final (_, pressed) = await typedOnAnSE(tester);
+      expect(tester.takeException(), isNull);
+      await tester.tap(_inDock('Approve'));
+      await pumpFrames(tester);
+      expect(pressed.last, startsWith('yes Only on staging'));
+    });
+
+    testWidgets('with the keyboard up at the largest text, side by side only '
+        'when both labels fit whole', (tester) async {
+      await typedOnAnSE(tester, yes: 'OK');
+      for (final label in ['Dismiss', 'OK']) {
+        final words = tester.renderObject<RenderBox>(_inDock(label));
+        expect(
+          words.getMaxIntrinsicWidth(double.infinity),
+          lessThanOrEqualTo(words.size.width + 0.5),
+          reason: '$label whole',
+        );
+      }
+    });
+
+    testWidgets("Resolve is in the header's ⋯, with Go to conversation; the "
+        'thumb row stays the no and the yes', (tester) async {
+      final (_, pressed) = await alone(tester);
+      expect(_inDock('Resolve'), findsNothing);
+      await tester.tap(find.bySemanticsLabel('More for this request'));
+      await pumpFrames(tester);
+      expect(find.text('Resolve closes it without deciding.'), findsOneWidget);
+      expect(find.text('Go to conversation'), findsOneWidget);
+      await tester.tap(find.text('Resolve'));
+      await pumpFrames(tester);
+      expect(pressed, ['resolve']);
+    });
+
+    testWidgets('a yes too long for its place stacks the two, the yes '
+        'nearest the thumb, rather than cut', (tester) async {
+      await alone(tester, yes: 'Add and give to Mista');
+      final yes = tester.getRect(_inDock('Add and give to Mista'));
+      final no = tester.getRect(_inDock('Dismiss'));
+      expect(yes.top, greaterThan(no.bottom));
+      expect(tester.takeException(), isNull);
+    });
+  });
+
   group('the answer under the thumb', () {
     testWidgets('the no at the leading side, the yes wider at the trailing; '
         'both a finger tall, at the foot', (tester) async {
@@ -709,25 +1025,13 @@ void main() {
       expect(pressed.last, 'submit only the staging one');
     });
 
-    testWidgets('Dismiss with nothing typed asks why, one tap each', (
-      tester,
-    ) async {
+    testWidgets('one tap on Dismiss dismisses, asking nothing', (tester) async {
       await _focus(tester);
       final (_, pressed) = await _dock(tester);
       await tester.tap(_inDock('Dismiss'));
       await pumpFrames(tester);
-      for (final reason in focusDismissReasons) {
-        expect(find.text(reason), findsOneWidget, reason: reason);
-      }
-      await tester.tap(find.text('Unclear'));
-      await pumpFrames(tester);
-      expect(pressed, ['no Unclear']);
-
-      await tester.tap(_inDock('Dismiss'));
-      await pumpFrames(tester);
-      await tester.tap(find.text('Dismiss without a reason'));
-      await pumpFrames(tester);
-      expect(pressed.last, 'no -');
+      expect(pressed, ['no -']);
+      expect(find.text('Why not?'), findsNothing);
     });
   });
 

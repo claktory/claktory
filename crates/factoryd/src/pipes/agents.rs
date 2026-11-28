@@ -1179,6 +1179,8 @@ pub(crate) fn taint(factory: &Factory, agent: &str, key: &str) {
         tracing::error!(%agent, %error, "could not record what an agent read");
     }
     factory.broadcast_workspace(&factory.lock());
+    // An admin agent that read it can't choose secrets for requests now.
+    crate::vault::requests::refresh_fitting(factory);
 }
 
 /// /clear: a new conversation hasn't read any pipe.
@@ -1390,9 +1392,10 @@ fn ask(
         let reason = format!("Not run: {person} hasn't decided yet on your use of {}; you'll be told when they do.", names.join(", "));
         return factory_agent::agent::Block { reason: Some(reason), terminate: false, details: Value::Null };
     }
+    let created = now_ms();
     let made = db.execute(
         "INSERT INTO pipe_secret_approvals (agent, secrets, pipes, command, state, created) VALUES (?1, ?2, ?3, ?4, 'pending', ?5)",
-        params![agent, secrets, serde_json::to_string(&pipes).unwrap_or_default(), command, now_ms()],
+        params![agent, secrets, serde_json::to_string(&pipes).unwrap_or_default(), command, created],
     );
     if let Err(error) = made {
         tracing::error!(%agent, %error, "could not ask for a secret's use");
@@ -1409,6 +1412,7 @@ fn ask(
         "askEachTime": asking,
         "keepsRunning": keeps,
         "command": shown,
+        "expiresMs": created + ANSWER_WITHIN_MS,
     });
     factory_agent::agent::Block { reason: Some(reason), terminate: false, details }
 }
@@ -1433,6 +1437,7 @@ pub(crate) fn asked(tool: &str, details: &Value) -> Option<v1::SecretApproval> {
         command: details.get("command").and_then(Value::as_str).unwrap_or_default().to_owned(),
         state: v1::SecretApprovalState::Pending.into(),
         decided_ms: 0,
+        expires_ms: details.get("expiresMs").and_then(Value::as_i64).unwrap_or_default(),
         ..Default::default()
     })
 }

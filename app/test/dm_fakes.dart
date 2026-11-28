@@ -1002,6 +1002,24 @@ class FakeDmDevice implements DmDevice {
     );
   }
 
+  /// The person's Claktory pins [key] for [account]: kept as a key before;
+  /// unless the person verified the one pinned here, their key shows as
+  /// changed from it. Null for nothing to do, as the crate's
+  /// `Pins::claktory_pinned`.
+  DmClaktoryPin? _claktoryPinned(String account, Uint8List key) {
+    final now = pins[account];
+    if (now == null ||
+        account == this.account ||
+        dmB64(now.identityPublic) == dmB64(key) ||
+        (_previous[account]?.containsKey(dmB64(key)) ?? false)) {
+      return null;
+    }
+    (_previous[account] ??= {})[dmB64(key)] = _pin(key);
+    if (now.verified) return DmClaktoryPin(account: account, flagged: false);
+    pins[account] = _pin(now.identityPublic, changed: true, changedFrom: key);
+    return DmClaktoryPin(account: account, flagged: true);
+  }
+
   /// Keys (base64) [keyChanged] refuses.
   final refusedKeys = <String>{};
 
@@ -1242,6 +1260,7 @@ class FakeDmDevice implements DmDevice {
     final here = _groups[dmB64(groupId)]!;
     DmProcessed out(DmOutcome outcome) {
       final processed = DmProcessed(
+        claktoryPins: const [],
         outcome: outcome,
         epoch: BigInt.from(here.epoch),
         why: '',
@@ -1276,6 +1295,7 @@ class FakeDmDevice implements DmDevice {
     final here = _groups[dmB64(groupId)]!;
     DmProcessed out(DmOutcome outcome) {
       final processed = DmProcessed(
+        claktoryPins: const [],
         outcome: outcome,
         epoch: BigInt.from(here.epoch),
         why: '',
@@ -1638,8 +1658,10 @@ class FakeDmDevice implements DmDevice {
       DmMessage? message,
       bool handshake = false,
       bool behind = false,
+      List<DmClaktoryPin> claktoryPins = const [],
     }) {
       final processed = DmProcessed(
+        claktoryPins: claktoryPins,
         outcome: outcome,
         message: message,
         epoch: BigInt.from(here.epoch),
@@ -1688,6 +1710,7 @@ class FakeDmDevice implements DmDevice {
       if (_unlistedIn(here, body) case final leaf?) {
         here.seq = before;
         final held = DmProcessed(
+          claktoryPins: const [],
           outcome: DmOutcome.held,
           epoch: BigInt.from(here.epoch),
           why: leaf.split('/').first,
@@ -1707,6 +1730,7 @@ class FakeDmDevice implements DmDevice {
         if (pins[whose] == null || dmB64(pins[whose]!.identityPublic) != key) {
           here.seq = before;
           final held = DmProcessed(
+            claktoryPins: const [],
             outcome: DmOutcome.held,
             epoch: BigInt.from(here.epoch),
             why: whose,
@@ -1778,6 +1802,26 @@ class FakeDmDevice implements DmDevice {
       if (content.kind == 'rotation' && own == null) {
         _keepRotation(here, from, content);
       }
+    } else if (here.kind.kind == DmGroupType.channel &&
+        content.kind == 'claktory_pins') {
+      // Taken only from the person's own Claktory, as the Rust takes it.
+      _history.putIfAbsent(id, () => []).add(message);
+      if (claktoryOf(from.split('/').last) == null ||
+          from.split('/').first != account) {
+        return out(DmOutcome.message, message: message);
+      }
+      final held = (jsonDecode(content.extraJson) as Map)['pins'] as List;
+      return out(
+        DmOutcome.message,
+        message: message,
+        claktoryPins: [
+          for (final each in held.cast<Map<String, Object?>>())
+            ?_claktoryPinned(
+              each['account']! as String,
+              dmUnb64(each['identity']! as String),
+            ),
+        ],
+      );
     } else if (here.kind.kind == DmGroupType.channel &&
         (content.kind == 'proposal' || content.kind == 'agent_draft')) {
       // Kept by its digest, as the Rust keeps it.
@@ -1873,6 +1917,7 @@ class FakeDmDevice implements DmDevice {
         history[history.lastIndexOf(message)] = departed;
         taken.add(
           DmProcessed(
+            claktoryPins: const [],
             outcome: each.outcome,
             message: departed,
             epoch: each.epoch,

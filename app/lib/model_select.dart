@@ -5,7 +5,7 @@
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
-import 'backend.dart' show RequestFailure;
+import 'backend.dart' show RequestFailure, fireAndLog;
 import 'controls.dart';
 import 'forms.dart' show FormFrame;
 import 'identity.dart';
@@ -35,6 +35,14 @@ String modelProviderName(Workspace workspace, String modelId) {
 /// A model's display name, falling back to its id.
 String _name(Model model) => model.name.isEmpty ? model.id : model.name;
 
+/// The backend's workspace as it is now, else [given] until it has come: a
+/// field or list opened from a form shows a model list read since the form
+/// opened.
+Workspace _now(BuildContext context, Workspace given) {
+  final store = AppScope.of(context).workspace;
+  return store.received ? store.workspace : given;
+}
+
 /// A model field: what's chosen, with its provider after it, and a click
 /// (or Enter, Space or Down) opens [ModelChooser]. [extra] are choices
 /// before the models, such as the Claktory default or "No model
@@ -50,6 +58,7 @@ class ModelSelect extends StatefulWidget {
     this.title = 'Model',
   });
 
+  /// What it shows until the backend's workspace has come ([_now]).
   final Workspace workspace;
   final String value;
   final ValueChanged<String> onChanged;
@@ -104,11 +113,17 @@ class _ModelSelectState extends State<ModelSelect> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: AppScope.of(context).workspace,
+    builder: (context, _) => _field(context),
+  );
+
+  Widget _field(BuildContext context) {
     final palette = Palette.of(context);
     final type = TypeScale.of(context);
     final phone = touchFirst(context);
-    final model = widget.workspace.models
+    final workspace = _now(context, widget.workspace);
+    final model = workspace.models
         .where((model) => model.id == widget.value)
         .firstOrNull;
     final extra = widget.extra
@@ -119,7 +134,7 @@ class _ModelSelectState extends State<ModelSelect> {
         : extra?.label ?? 'No model available';
     final provider = model == null
         ? ''
-        : modelProviderName(widget.workspace, model.id);
+        : modelProviderName(workspace, model.id);
     return Unselectable(
       child: Semantics(
         button: true,
@@ -209,6 +224,7 @@ class ModelChooser extends StatefulWidget {
     this.embedded = false,
   });
 
+  /// What it lists until the backend's workspace has come ([_now]).
   final Workspace workspace;
   final String value;
   final List<SelectOption<String>> extra;
@@ -237,6 +253,9 @@ class _ModelChooserState extends State<ModelChooser> {
   @override
   void initState() {
     super.initState();
+    // Model lists read long ago are read again, and a new model joins the
+    // list while it's open.
+    fireAndLog(AppScope.of(context).providersShown());
     _search.addListener(
       () => setState(() {
         if (_checking == null) _error = null;
@@ -253,7 +272,7 @@ class _ModelChooserState extends State<ModelChooser> {
   List<({String id, String provider})> _typed() {
     final query = _search.text.trim();
     if (query.isEmpty || !_idChars.hasMatch(query)) return const [];
-    final workspace = widget.workspace;
+    final workspace = _now(context, widget.workspace);
     bool listed(String id) => workspace.models.any((model) => model.id == id);
     final slash = query.indexOf('/');
     if (slash > 0) {
@@ -303,7 +322,7 @@ class _ModelChooserState extends State<ModelChooser> {
   List<(String, List<Model>)> _groups() {
     final words = _search.text.toLowerCase().split(RegExp(r'\s+'))
       ..removeWhere((word) => word.isEmpty);
-    final workspace = widget.workspace;
+    final workspace = _now(context, widget.workspace);
     final byProvider = <String, List<Model>>{};
     for (final model in workspace.models) {
       final provider = modelProviderName(workspace, model.id);
@@ -349,7 +368,12 @@ class _ModelChooserState extends State<ModelChooser> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: AppScope.of(context).workspace,
+    builder: (context, _) => _list(context),
+  );
+
+  Widget _list(BuildContext context) {
     final palette = Palette.of(context);
     final type = TypeScale.of(context);
     final query = _search.text.trim();
@@ -444,7 +468,8 @@ class _ModelChooserState extends State<ModelChooser> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           // A search only for a long list: two models need none.
-          if (widget.workspace.models.length + widget.extra.length >
+          if (_now(context, widget.workspace).models.length +
+                  widget.extra.length >
               embeddedSearchPast)
             ...search,
           Flexible(

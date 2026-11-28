@@ -4,8 +4,9 @@
 //! internet. Their phones send and read only through their own home, and
 //! no application message ever reaches the service. Both homes away, then
 //! back; a message from a stale epoch; Matt's home moved to another of his
-//! Claktories; a flood, capped; and a first message kept pending at the
-//! friend's home until their device routes the conversation.
+//! Claktories; a flood, capped; a first message kept pending at the
+//! friend's home until their device routes the conversation; and both
+//! people starting over on new phones.
 //!
 //! A file of its own: direct messages are a process-wide preview until
 //! People ships.
@@ -709,5 +710,57 @@ async fn a_first_message_kept_pending_arrives_with_the_senders_home_away() {
     assert_eq!(matt.phone.join_welcomes(|_| kind.clone()).await, std::slice::from_ref(&group));
     matt.phone.route(&bo.phone, &[&group]).await;
     hears(&mut matt.phone, &group, "Hi Matt, it's Bo").await;
+    assert_eq!(kept_at_the_service(&world), 0);
+}
+
+/// Waits until `device`'s home follows it at `device`'s own epoch of
+/// `group`: it lists the device and holds the group's tree as it is now.
+async fn home_at_epoch(device: &Device, group: &str) {
+    let deadline = Instant::now() + WAIT;
+    while device.home_epoch(group).await != Some(device.epoch(group)) {
+        assert!(Instant::now() < deadline, "{}'s home never reached its epoch", device.account);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Bo starts over on a new phone, then Matt does too. Each home still pins
+/// the friend's key from before the friend started over (Matt's new phone
+/// pinned Bo's new key afresh, without the old one, so it can't move his
+/// home off it), and holds that key's list, which never named the friend's
+/// new phone. Neither home takes that phone for a device its person took
+/// off their list: each person's message is taken at once and read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_both_start_over_each_homes_old_pin_of_the_friend_doesnt_hold_their_messages() {
+    let world = World::new().await;
+    let (mut matt, mut bo, group) = conversation(&world).await;
+    let kind = GroupKind::Conversation { people: [matt.phone.account.clone(), bo.phone.account.clone()] };
+    matt.phone.enroll(&mut matt.home.client).await;
+    matt.phone.post(&group, "", 0, 1, "Hi Bo").await;
+    hears(&mut bo.phone, &group, "Hi Bo").await;
+
+    let mut bo2 = Device::start_over(&bo.phone, 19, &[bo.phone.identity.public()]).await;
+    bo2.pin(&matt.phone);
+    bo2.enroll(&mut bo.home.client).await;
+    bo2.rejoin(&group, kind.clone()).await;
+    bo2.route(&matt.phone, &[&group]).await;
+
+    let mut matt2 = Device::start_over(&matt.phone, 13, &[matt.phone.identity.public()]).await;
+    matt2.pin(&bo2);
+    matt2.enroll(&mut matt.home.client).await;
+    bo2.key_changed(&matt2);
+    matt2.rejoin(&group, kind).await;
+    matt2.route(&bo2, &[&group]).await;
+
+    home_at_epoch(&matt2, &group).await;
+    let (bytes, id) = matt2.seal(&group, 1, "Hi again");
+    let receipt = matt2.send_once(&group, bytes, &id).await;
+    assert_eq!(receipt.result(), v1::DmSendResult::Stored, "{receipt:?}");
+    hears(&mut bo2, &group, "Hi again").await;
+
+    home_at_epoch(&bo2, &group).await;
+    let (bytes, id) = bo2.seal(&group, 1, "Welcome back");
+    let receipt = bo2.send_once(&group, bytes, &id).await;
+    assert_eq!(receipt.result(), v1::DmSendResult::Stored, "{receipt:?}");
+    hears(&mut matt2, &group, "Welcome back").await;
     assert_eq!(kept_at_the_service(&world), 0);
 }

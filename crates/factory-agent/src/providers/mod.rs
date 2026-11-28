@@ -13,6 +13,7 @@ macro_rules! spawn_stream {
 
 pub mod anthropic;
 pub mod catalog;
+pub mod gemini;
 pub mod grok;
 pub mod gzip;
 pub mod keys;
@@ -265,10 +266,27 @@ pub fn tls_config() -> Arc<rustls::ClientConfig> {
     CONFIG.clone()
 }
 
+/// The client providers' requests go with. A redirect is followed only to
+/// where a key may go (`key_may_go_to`), since a key can travel in a header
+/// of its own that reqwest doesn't drop across hosts; a redirect elsewhere
+/// comes back as the answer itself.
 pub fn client() -> &'static reqwest::Client {
-    static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| reqwest::Client::builder().build().unwrap_or_default());
+    static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+        let policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= REDIRECTS_MOST {
+                attempt.error("too many redirects")
+            } else if crate::auth::key_may_go_to(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        });
+        reqwest::Client::builder().redirect(policy).build().unwrap_or_default()
+    });
     &CLIENT
 }
+
+const REDIRECTS_MOST: usize = 10;
 
 /// `getSupportedThinkingLevels`: a level mapped to `null` is unsupported; `xhigh` and `max` need an explicit mapping.
 pub fn supported_thinking_levels(model: &Model) -> Vec<ThinkingLevel> {

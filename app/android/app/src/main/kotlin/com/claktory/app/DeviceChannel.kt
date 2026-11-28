@@ -27,7 +27,7 @@ import java.util.concurrent.Executors
  * Take photo's camera [PhotoCapture]'s,
  * the camera's permission [CameraAccess]'s, QR codes [QrCodes]', web
  * sign-in [WebAuth]'s, the share sheet [ShareSheet]'s, saving a text
- * file [TextSave]'s.
+ * file [TextSave]'s, the owner's check before an approval [OwnerAuth]'s.
  */
 class DeviceChannel(
     messenger: BinaryMessenger,
@@ -38,6 +38,7 @@ class DeviceChannel(
     private val share: ShareSheet? = null,
     private val photos: PhotoCapture? = null,
     private val saves: TextSave? = null,
+    private val owner: OwnerAuth? = null,
 ) :
     MethodChannel.MethodCallHandler, AutoCloseable {
     private val channel = MethodChannel(messenger, "factory/device")
@@ -49,13 +50,16 @@ class DeviceChannel(
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
-            "connections" -> stored(result) { DeviceStores.credentials(context).read() }
-            "setConnections" -> stored(result) {
-                DeviceStores.credentials(context).write(call.arguments as? Map<*, *> ?: emptyMap<String, Any>())
-                null
+            "connections" -> stored(result, kept = { it as Map<*, *> }) { DeviceStores.credentials(context).read() }
+            "setConnections" -> {
+                val connections = call.arguments as? Map<*, *> ?: emptyMap<String, Any>()
+                stored(result, kept = { connections }) {
+                    DeviceStores.credentials(context).write(connections)
+                    null
+                }
             }
             // Only when the person chooses Start over.
-            "resetConnections" -> stored(result) {
+            "resetConnections" -> stored(result, kept = { emptyMap<String, Any>() }) {
                 DeviceStores.credentials(context).reset()
                 null
             }
@@ -96,6 +100,7 @@ class DeviceChannel(
                 ?: result.notImplemented()
             "shareFiles" -> share?.shareFiles(call.arguments as? Map<*, *>, result) ?: result.notImplemented()
             "saveText" -> saves?.save(call.arguments, result) ?: result.notImplemented()
+            "authenticateOwner" -> owner?.authenticate(call.arguments, result) ?: result.notImplemented()
             "cancelWebAuth" -> {
                 webAuth?.core?.cancel()
                 result.success(null)
@@ -106,8 +111,12 @@ class DeviceChannel(
 
     override fun close() = channel.setMethodCallHandler(null)
 
-    /** [body] on the stores' thread, its answer or [StoreFailure] back on the main one. */
-    private fun stored(result: MethodChannel.Result, body: () -> Any?) {
+    /**
+     * [body] on the stores' thread, its answer or [StoreFailure] back on the
+     * main one. [kept]: the connections the phone keeps once it worked, for
+     * pushes ([PushChannel.connectionsKept]).
+     */
+    private fun stored(result: MethodChannel.Result, kept: ((Any?) -> Map<*, *>)? = null, body: () -> Any?) {
         DeviceStores.thread.execute {
             val answer = try {
                 Result.success(body())
@@ -116,7 +125,13 @@ class DeviceChannel(
             }
             main.post {
                 answer.fold(
-                    onSuccess = { result.success(it) },
+                    onSuccess = {
+                        result.success(it)
+                        if (kept != null) {
+                            runCatching { PushChannel.connectionsKept(context, kept(it)) }
+                                .onFailure { error -> Log.i(TAG, "push token not followed (${error.javaClass.simpleName})") }
+                        }
+                    },
                     onFailure = { error ->
                         // Codes and categories only: nothing kept is ever in a message.
                         if (error is StoreFailure) result.error(error.code, error.message, null)
@@ -128,6 +143,8 @@ class DeviceChannel(
     }
 
     companion object {
+        private const val TAG = "Claktory"
+
         /** The phone's time zone as its IANA name ("Europe/London"), never an offset (#435). */
         fun timeZone(): String = java.util.TimeZone.getDefault().id
 

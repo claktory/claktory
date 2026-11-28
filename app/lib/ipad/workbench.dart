@@ -1,7 +1,8 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, ValueListenable, defaultTargetPlatform;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
@@ -79,6 +80,11 @@ class WorkbenchFocus extends ChangeNotifier {
   void showSettings(BuildContext settings) {
     _settings.add(settings);
     _notifyAfterFrame();
+  }
+
+  /// What [settings]' ⌘F goes to changed: the menu hears after the frame.
+  void settingsChanged() {
+    if (!_disposed) _notifyAfterFrame();
   }
 
   /// [settings] went.
@@ -223,6 +229,22 @@ class WorkbenchScope extends InheritedNotifier<WorkbenchFocus> {
 
   static WorkbenchFocus? maybeOf(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<WorkbenchScope>()?.notifier;
+}
+
+/// Whether an iPad's workbench shows its sidebar pinned beside the
+/// content now: the full tier, not hidden by the person, and not under
+/// focus mode. False anywhere else (a Mac, a phone, an iPad's narrower
+/// tiers, where the sidebar is an overlay that's mostly closed), so what
+/// the sidebar's foot shows also shows elsewhere there.
+bool workbenchSidebarPinned(BuildContext context) {
+  final focus = WorkbenchScope.maybeOf(context);
+  if (focus == null ||
+      defaultTargetPlatform != TargetPlatform.iOS ||
+      deviceIdiom(context) != Idiom.pad) {
+    return false;
+  }
+  if (focusModeOf(AppScope.of(context)).value) return false;
+  return windowTier(context) == WorkbenchTier.full && !focus.sidebarHidden;
 }
 
 /// The tier of the window [context] is in ([window], else the window's

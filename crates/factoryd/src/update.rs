@@ -18,7 +18,7 @@
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -45,7 +45,23 @@ pub const SUPERVISED: &str = "FACTORY_SUPERVISED";
 /// supervisor, which restarts the backend a second time, only when the
 /// installed supervisor's number is lower (`factoryd supervisor-version`);
 /// supervisors from before it don't answer, and count as 0.
-pub const SUPERVISOR_VERSION: u32 = 1;
+pub const SUPERVISOR_VERSION: u32 = 2;
+
+/// The backend's exit status when something else holds its port (another
+/// backend still stopping, a second supervisor's): the supervisor waits and
+/// starts it again, never counting it as the backend failing, so it never
+/// goes back to an earlier backend for it.
+pub const PORT_IN_USE: u8 = 75;
+
+/// What holds `port`, for the supervisor's log: a program of this user's
+/// with its pid, another account, or that it can't tell.
+pub fn port_holder(port: u16) -> String {
+    match crate::card_actions::heard(port) {
+        crate::card_actions::Heard::Mine(listener) => format!("{} (pid {})", listener.command, listener.pid),
+        crate::card_actions::Heard::Others(user) => format!("another account ({user})"),
+        crate::card_actions::Heard::Unknown => "not a program of this user's, or it can't tell".to_owned(),
+    }
+}
 
 /// Time for the ack to reach the app before the backend hands over.
 const RESTART_DELAY: Duration = Duration::from_millis(300);
@@ -436,6 +452,9 @@ pub struct Updates {
     asked: AtomicBool,
     /// When the person's last check finished.
     last: std::sync::Mutex<Option<std::time::Instant>>,
+    /// When the last check of any kind started, in ms since 1970 by the
+    /// clock (0: none yet), for `check_if_stale`.
+    started_ms: AtomicI64,
 }
 
 /// What a finished check says: `failed`, unless a newer release than this
@@ -529,6 +548,7 @@ impl Factory {
                 return Ok(());
             }
             self.updates.asked.store(true, Ordering::Relaxed);
+            self.updates.started_ms.store(crate::transcript::now_ms(), Ordering::Relaxed);
             *last = None;
         }
         self.show_check(v1::UpdateCheck { state: CheckState::Checking.into(), checked_ms: crate::transcript::now_ms(), ..Default::default() });
@@ -557,11 +577,40 @@ impl Factory {
         let _ = self.updates.channel.set(Arc::new(tokio::sync::Mutex::new(crate::channel::Channel::new(self.home.clone(), url))));
     }
 
-    /// The scheduled check of the channel. It keeps an answer the person
-    /// saw current, but shows a failure only of a download it showed; any
+    /// Checks on the schedule's behalf when 15 minutes or more by the clock
+    /// have passed since the last check started (`channel::poll` each
+    /// minute, and CheckForUpdates.if_stale when an app comes back to the
+    /// front); otherwise, or while a check runs, nothing.
+    pub fn check_if_stale(self: &Arc<Self>) {
+        let now = crate::transcript::now_ms();
+        let started = self.updates.started_ms.load(Ordering::Relaxed);
+        let every = i64::try_from(crate::channel::EVERY.as_millis()).unwrap_or(i64::MAX);
+        // A clock set back counts as due, rather than waiting for it to catch up.
+        let due = now < started || now - started >= every;
+        if !due || self.updates.asked.load(Ordering::Relaxed) || self.updates.channel.get().is_none() {
+            return;
+        }
+        if self.updates.started_ms.compare_exchange(started, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+            return;
+        }
+        let factory = self.clone();
+        tokio::spawn(async move { factory.check_on_schedule().await });
+    }
+
+    /// Tests: the last check started `minutes` ago by the clock.
+    #[doc(hidden)]
+    pub fn checked_minutes_ago_for_test(&self, minutes: i64) {
+        self.updates.started_ms.store(crate::transcript::now_ms() - minutes * 60_000, Ordering::Relaxed);
+    }
+
+    /// The scheduled check of the channel. A check that found what's there
+    /// is the answer shown, with when (UpdateCheck.checked_ms, "Checked 4
+    /// min ago"); a failure shows only of a download it showed, and any
     /// other failure leaves the answer as it was.
     pub async fn check_on_schedule(self: &Arc<Self>) {
         let Some(channel) = self.updates.channel.get().cloned() else { return };
+        // As `check_if_stale` took it, or now for the first check.
+        let _ = self.updates.started_ms.compare_exchange(0, crate::transcript::now_ms(), Ordering::Relaxed, Ordering::Relaxed);
         let result = self.check_channel(&mut *channel.lock().await, false).await;
         self.refresh_release().await;
         if self.updates.asked.load(Ordering::Relaxed) {
@@ -569,9 +618,6 @@ impl Factory {
         }
         let mut inner = self.lock();
         let shown = inner.update_check.state();
-        if shown == CheckState::None {
-            return;
-        }
         let now = match result {
             Ok(()) => answer(&inner.latest_release, None),
             // The download it showed failed.

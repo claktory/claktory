@@ -195,6 +195,26 @@ class ViewerProblem extends StatelessWidget {
   }
 }
 
+/// Told, below it, when a viewer shows its file as the file is now: read
+/// over the connection, or a kept copy confirmed still current; never a
+/// kept copy unchecked, or a sealed version.
+class FileShownScope extends InheritedWidget {
+  const FileShownScope({
+    super.key,
+    required this.onShown,
+    required super.child,
+  });
+
+  /// The file at [path] is on screen at [sha256].
+  final void Function(String path, String sha256) onShown;
+
+  static FileShownScope? _of(BuildContext context) =>
+      context.getInheritedWidgetOfExactType<FileShownScope>();
+
+  @override
+  bool updateShouldNotify(FileShownScope oldWidget) => false;
+}
+
 /// A file, read from the backend when the viewer opens, again on
 /// [reload], and by itself when it changes on the machine (FileChanged),
 /// so a viewer shows it as it is on the machine Claktory runs on. Its
@@ -567,6 +587,7 @@ mixin FileLoading<T extends StatefulWidget> on State<T> {
       _unchecked = !checked.current;
       if (checked.seals case final now?) seals = now;
     });
+    if (checked.current) _shownCurrent(read);
     return true;
   }
 
@@ -618,6 +639,7 @@ mixin FileLoading<T extends StatefulWidget> on State<T> {
         _unchecked = false;
         if (answer!.hasSeals()) seals = answer.seals;
       });
+      _shownCurrent(shown);
       return true;
     }
     // Gone: its copies go. Changed: the new version takes the copy's place.
@@ -642,6 +664,7 @@ mixin FileLoading<T extends StatefulWidget> on State<T> {
     });
     loaded(read);
     noteShown(read, from: ViewedFrom.read, bytes: read.data.length);
+    _shownCurrent(read);
     _keep(backend, read);
   }
 
@@ -781,6 +804,12 @@ mixin FileLoading<T extends StatefulWidget> on State<T> {
 
   /// After a read, for what the viewer works out from the bytes.
   void loaded(FileContent file) {}
+
+  /// [read] is on screen as the file is now: [FileShownScope] hears it.
+  void _shownCurrent(FileContent read) {
+    if (!mounted || sealed != null || read.error.isNotEmpty) return;
+    FileShownScope._of(context)?.onShown(path, read.sha256);
+  }
 
   /// [read] is on screen, from [from], [bytes] of it having come over the
   /// connection: diagnostics say how long it took, the first time in this

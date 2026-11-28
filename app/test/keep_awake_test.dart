@@ -4,9 +4,11 @@
 // Needs you's question while keep_awake.ask: Keep it awake or Let it sleep.
 
 import 'package:factory_app/controls.dart' show Button, Toggle;
+import 'package:factory_app/identity.dart' show Palette;
 import 'package:factory_app/highlights.dart' show HighlightStore;
 import 'package:factory_app/inbox.dart';
-import 'package:factory_app/keep_awake_card.dart' show keepAwakeAnswered;
+import 'package:factory_app/keep_awake_card.dart'
+    show KeepAwakeCard, keepAwakeAnswered;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/scope.dart';
 import 'package:factory_app/settings_shell.dart'
@@ -227,7 +229,7 @@ void main() {
         findsOneWidget,
       );
       // No conversation to open: the card is all there is.
-      expect(find.text('Open conversation'), findsNothing);
+      expect(find.text('Go to conversation'), findsNothing);
       final button = find.byWidgetPredicate(
         (w) => w is Button && w.label == label,
       );
@@ -252,6 +254,45 @@ void main() {
       expect(find.text(label), findsNothing);
     });
   }
+
+  testWidgets("the card's row: the line at its start, Let it sleep filled, "
+      'then Keep it awake, last at the trailing edge', (tester) async {
+    final harness = Harness(
+      _workspace(KeepAwake(available: true, laptop: true, ask: true)),
+    );
+    await harness.show(tester, size: const Size(1200, 900));
+    await settle(tester);
+    harness.page.value = AppPage.inbox;
+    await settle(tester);
+    await tester.tap(find.text("Keep your agents working while you're away?"));
+    await settle(tester);
+    Finder button(String label) =>
+        find.byWidgetPredicate((w) => w is Button && w.label == label);
+    final sleep = tester.getRect(button('Let it sleep'));
+    final awake = tester.getRect(button('Keep it awake'));
+    final card = tester.getRect(find.byType(KeepAwakeCard));
+    expect(tester.widget<Button>(button('Let it sleep')).filled, isTrue);
+    expect(sleep.right, lessThan(awake.left));
+    expect(awake.right, moreOrLessEquals(card.right, epsilon: 1));
+    expect(
+      tester.getRect(find.byType(SettingsLink)).left,
+      moreOrLessEquals(card.left, epsilon: 1),
+    );
+    // Settings → General in the link colour, as links on cards are.
+    final words = tester.widget<RichText>(
+      find.descendant(
+        of: find.byType(SettingsLink),
+        matching: find.byType(RichText),
+      ),
+    );
+    TextSpan? link;
+    words.text.visitChildren((span) {
+      if (span is TextSpan && span.text == 'Settings → General') link = span;
+      return link == null;
+    });
+    final palette = Palette.of(tester.element(find.byType(KeepAwakeCard)));
+    expect(link!.style!.color, palette.link);
+  });
 
   testWidgets("the card's Settings → General is a link to General's Sleep, "
       'glowing (Settings spec §5)', (tester) async {

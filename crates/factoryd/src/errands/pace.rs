@@ -184,8 +184,8 @@ fn strokes(rng: &mut Rng, from: Point, to: Point, width: f64, took: f64) -> Vec<
     let width = width.max(8.0);
     let (dx, dy) = (to.0 - from.0, to.1 - from.1);
     let distance = dx.hypot(dy);
-    let bound = (0.12 * distance).min(30.0);
-    let bend = rng.truncated(0.0, 0.04 * distance, -bound, bound);
+    let bound = (0.18 * distance).min(45.0);
+    let bend = rng.truncated(0.0, 0.07 * distance, -bound, bound);
     let sigma = |rng: &mut Rng| rng.between(SIGMA.0, SIGMA.1);
     let overshoots = distance > OVERSHOOT_PAST && rng.unit() < rng.between(OVERSHOOT_CHANCE.0, OVERSHOOT_CHANCE.1);
     let covers = if overshoots { rng.between(OVERSHOOT_COVERS.0, OVERSHOOT_COVERS.1) } else { rng.between(PRIMARY_COVERS.0, PRIMARY_COVERS.1) };
@@ -305,14 +305,33 @@ pub(crate) fn hold(rng: &mut Rng) -> Duration {
     ms(rng.truncated(85.0, 25.0, 40.0, 180.0))
 }
 
+/// Whether the hand slips while the button is down, as a hand on a mouse
+/// often does: in about a quarter of presses, by a pixel or two, some way
+/// into the `held` press. When, and by how much (x, y).
+pub(crate) fn slip(rng: &mut Rng, held: Duration) -> Option<(Duration, Point)> {
+    if rng.unit() >= 0.25 {
+        return None;
+    }
+    let mut by = (0.0, 0.0);
+    while by == (0.0, 0.0) {
+        by = (f64::from(rng.whole(0, 4)) - 2.0, f64::from(rng.whole(0, 4)) - 2.0);
+    }
+    Some((held.mul_f64(rng.between(0.3, 0.7)), by))
+}
+
 /// After a click, before the next thing.
 pub(crate) fn settle(rng: &mut Rng) -> Duration {
     ms(rng.log_normal(650.0, 0.4).clamp(300.0, 1800.0))
 }
 
-/// A key held down.
-pub(crate) fn key_hold(rng: &mut Rng) -> Duration {
-    ms(rng.truncated(70.0, 18.0, 35.0, 120.0))
+/// A key held down: log-normal around the person's own hold, which is
+/// longer the slower they type, from about 130 ms at 30 wpm to 100 ms at
+/// 75. Typists hold a key 116 ms on average (SD 24), and even fast ones
+/// rarely under 80; a hold much shorter than the typing speed suggests
+/// reads as a machine's.
+pub(crate) fn key_hold(rng: &mut Rng, person: &Person) -> Duration {
+    let slow = ((75.0 - person.typing_wpm) / 45.0).clamp(0.0, 1.0);
+    ms(rng.log_normal(100.0 + 30.0 * slow, 0.2).clamp(55.0, 240.0))
 }
 
 /// The typist of one fill: when each key goes down after the one before.
@@ -376,17 +395,31 @@ pub(crate) fn between_bouts(rng: &mut Rng) -> Duration {
     ms(rng.between(250.0, 700.0))
 }
 
+/// Whether the hand on the mouse shifts in a `pause` between two bouts of
+/// the wheel, as a finger lifting off and finding the wheel again does: in
+/// about two pauses of three, 1–6 px, over 100–300 ms, within the pause.
+pub(crate) fn shift(rng: &mut Rng, pause: Duration) -> Option<Drift> {
+    if rng.unit() >= 0.65 {
+        return None;
+    }
+    let pause = pause.as_secs_f64() * 1000.0;
+    let took = rng.between(100.0, 300.0).min(pause);
+    let after = rng.unit() * (pause - took);
+    let (reach, angle) = (rng.between(1.0, 6.0), rng.between(0.0, std::f64::consts::TAU));
+    Some(Drift { after: ms(after), by: (reach * angle.cos(), reach * angle.sin()), took: ms(took) })
+}
+
 /// The most words of a page's new text read before its next change: an
 /// agent reads all of what it's given, a person about to click glances at
 /// the few labels around what they click, which Claktory can't tell apart.
-/// So a page's change waits at most about 12 s after a read (25 words at the
-/// slowest reading rate, and the longest look), never the minute a whole
-/// page would take.
-pub(crate) const READ_AT_MOST: usize = 25;
+/// So a page's change waits at most about 5 s after a read (10 words at the
+/// slowest reading rate, and the longest look), most of which the model's
+/// own time already takes, never the minute a whole page would.
+pub(crate) const READ_AT_MOST: usize = 10;
 
 /// The time a person takes to look over `words` new words of a page.
 pub(crate) fn reading(rng: &mut Rng, person: &Person, words: usize) -> Duration {
-    let orientation = rng.truncated(1.5, 0.4, 0.8, 3.0);
+    let orientation = rng.truncated(1.0, 0.25, 0.5, 1.5);
     Duration::from_secs_f64(orientation + 60.0 * words.min(READ_AT_MOST) as f64 / person.reading_wpm)
 }
 
@@ -498,6 +531,59 @@ mod tests {
     }
 
     #[test]
+    fn short_ways_bend_a_little_as_a_hands_do() {
+        let mut rng = Rng::seeded(17);
+        let straightness = |points: &[(Point, Duration)], from: Point| {
+            let (mut at, mut length) = (from, 0.0);
+            for (point, _) in points {
+                length += (point.0 - at.0).hypot(point.1 - at.1);
+                at = *point;
+            }
+            (at.0 - from.0).hypot(at.1 - from.1) / length
+        };
+        for distance in [100.0, 240.0] {
+            let mut scores: Vec<f64> = (0..400)
+                .map(|_| {
+                    let from = (200.0, 300.0);
+                    let points = path(&mut rng, from, (200.0 + distance, 300.0), 400.0, (1280.0, 720.0), Duration::from_millis(500));
+                    straightness(&points, from)
+                })
+                .collect();
+            scores.sort_by(f64::total_cmp);
+            let (median, lowest) = (scores[200], scores[0]);
+            assert!(median < 0.995, "a {distance} px way is too straight: median {median}");
+            assert!(lowest > 0.8, "a {distance} px way bends too far: {lowest}");
+            let bent = scores.iter().filter(|score| **score < 0.98).count();
+            assert!(bent >= 60, "a {distance} px way should bend visibly now and then: {bent} of 400");
+        }
+    }
+
+    #[test]
+    fn the_hand_slips_a_pixel_or_two_in_some_presses() {
+        let mut rng = Rng::seeded(19);
+        let held = Duration::from_millis(100);
+        let slips: Vec<(Duration, Point)> = (0..2000).filter_map(|_| slip(&mut rng, held)).collect();
+        assert!((400..=600).contains(&slips.len()), "{}", slips.len());
+        for (after, by) in &slips {
+            assert!((Duration::from_millis(30)..=Duration::from_millis(70)).contains(after), "{after:?}");
+            assert!(*by != (0.0, 0.0) && by.0.abs() <= 2.0 && by.1.abs() <= 2.0, "{by:?}");
+        }
+    }
+
+    #[test]
+    fn the_hand_shifts_a_little_between_most_bouts_of_the_wheel() {
+        let mut rng = Rng::seeded(3);
+        let pauses: Vec<Duration> = (0..2000).map(|_| between_bouts(&mut rng)).collect();
+        let shifts: Vec<(Duration, Drift)> = pauses.iter().filter_map(|pause| Some((*pause, shift(&mut rng, *pause)?))).collect();
+        assert!((1100..=1500).contains(&shifts.len()), "{}", shifts.len());
+        for (pause, shift) in &shifts {
+            assert!(shift.after + shift.took <= *pause + Duration::from_millis(1), "{shift:?} in {pause:?}");
+            assert!((1.0..=6.0).contains(&shift.by.0.hypot(shift.by.1)), "{shift:?}");
+            assert!((Duration::from_millis(100)..=Duration::from_millis(300)).contains(&shift.took), "{shift:?}");
+        }
+    }
+
+    #[test]
     fn the_mouse_drifts_in_some_long_reading_pauses_only() {
         let mut rng = Rng::seeded(21);
         assert!((0..500).all(|_| drift(&mut rng, Duration::from_secs(4)).is_none()));
@@ -519,13 +605,30 @@ mod tests {
         let text = "Copium Labs makes tools for people who build things, and ships them weekly";
         let mut total = Duration::ZERO;
         for c in text.chars() {
-            let held = key_hold(&mut rng);
+            let held = key_hold(&mut rng, &person);
             let gap = typist.gap(&mut rng, &c.to_string(), held);
             assert!(gap >= held + Duration::from_millis(8));
             total += gap;
         }
         // 75 characters at 50 wpm is 18 s before pauses; with them, a little more.
         assert!((Duration::from_secs(14)..Duration::from_secs(40)).contains(&total), "{total:?}");
+    }
+
+    #[test]
+    fn keys_are_held_as_long_as_a_typists_and_longer_by_a_slower_one() {
+        let mut rng = Rng::seeded(13);
+        let median = |rng: &mut Rng, wpm: f64| {
+            let person = Person { typing_wpm: wpm, reading_wpm: 238.0 };
+            let mut holds: Vec<f64> = (0..2001).map(|_| key_hold(rng, &person).as_secs_f64() * 1000.0).collect();
+            holds.sort_by(f64::total_cmp);
+            assert!(holds[0] >= 55.0 && holds[2000] <= 240.0, "{} {}", holds[0], holds[2000]);
+            let below_80 = holds.iter().filter(|hold| **hold < 80.0).count();
+            assert!(below_80 * 100 < 2001 * 15, "{below_80} of 2001 under 80 ms at {wpm} wpm");
+            holds[1000]
+        };
+        let (slow, usual, fast) = (median(&mut rng, 30.0), median(&mut rng, 50.0), median(&mut rng, 75.0));
+        assert!((95.0..=130.0).contains(&usual), "{usual}");
+        assert!(slow > usual && usual > fast && fast >= 90.0, "{slow} {usual} {fast}");
     }
 
     #[test]
@@ -549,12 +652,12 @@ mod tests {
     fn reading_takes_a_persons_time_up_to_its_cap() {
         let mut rng = Rng::seeded(9);
         let person = Person { typing_wpm: 50.0, reading_wpm: 238.0 };
-        let some = reading(&mut rng, &person, 20);
-        assert!((Duration::from_millis(5_040 + 800)..Duration::from_millis(5_050 + 3000)).contains(&some), "{some:?}");
+        let some = reading(&mut rng, &person, 8);
+        assert!((Duration::from_millis(2_016 + 500)..=Duration::from_millis(2_018 + 1500)).contains(&some), "{some:?}");
         let slowest = Person { typing_wpm: 50.0, reading_wpm: 175.0 };
-        for words in [25, 150, 5000] {
+        for words in [10, 150, 5000] {
             let capped = reading(&mut rng, &slowest, words);
-            assert!(capped <= Duration::from_millis(8_572 + 3000), "a page's worth waits about 12 s at most: {capped:?}");
+            assert!(capped <= Duration::from_millis(3_429 + 1500), "a page's worth waits about 5 s at most: {capped:?}");
         }
         assert_eq!(words("Sign up — it's free! 123"), 5);
     }

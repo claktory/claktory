@@ -45,6 +45,35 @@ void main() {
     expect(find.byType(NameStep), findsNothing);
   });
 
+  testWidgets('the name guessed from the email keeps its place once words '
+      'are typed, so Continue stays under the pointer', (tester) async {
+    final harness = Harness(
+      snapshot()..account = ClaktoryAccount(email: 'alex.k@example.com'),
+      named: false,
+    );
+    await harness.show(tester);
+    await pumpFrames(tester);
+    expect(find.text('Alex?'), findsOneWidget);
+    final continueButton = find.descendant(
+      of: find.byType(NameStep),
+      matching: find.text('Continue'),
+    );
+    final before = tester.getRect(continueButton);
+    await tester.enterText(
+      find.descendant(
+        of: find.byType(NameStep),
+        matching: find.byType(EditableText),
+      ),
+      'Al',
+    );
+    await pumpFrames(tester);
+    expect(find.text('Alex?').hitTestable(), findsNothing);
+    expect(tester.getRect(continueButton), before);
+    await tester.tap(continueButton);
+    await pumpFrames(tester);
+    expect(harness.last.updateSettings.userName, 'Al');
+  });
+
   testWidgets('nothing is asked before the backend answers, or with a name', (
     tester,
   ) async {

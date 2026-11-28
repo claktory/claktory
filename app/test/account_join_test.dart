@@ -15,13 +15,18 @@ import 'package:factory_app/device_account.dart'
         AccountClaktory,
         AccountServiceError,
         AccountServiceUnreachable,
-        DeviceAccount;
+        DeviceAccount,
+        DeviceAccountIdentity,
+        DeviceAccountService,
+        DeviceSignInStarted;
 import 'package:factory_app/device_approval.dart';
 import 'package:factory_app/inbox.dart'
     show NeedsYouKind, needsYouCount, needsYouItems;
+import 'package:factory_app/people/people_view.dart' show PeopleView;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/scope.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -82,10 +87,17 @@ class _FakeJoins implements JoinApprovals {
   /// Held until completed, when set: the service answering late.
   Completer<void>? gate;
 
+  /// How many looks the service turns away first.
+  var failLooks = 0;
+
   @override
   Future<List<JoinRequest>> requests() async {
     looked++;
     await gate?.future;
+    if (failLooks > 0) {
+      failLooks--;
+      throw const AccountServiceUnreachable('down');
+    }
     return [for (final json in listed) JoinRequest.fromJson(json)];
   }
 
@@ -100,6 +112,86 @@ class _FakeJoins implements JoinApprovals {
     listedClaktories++;
     return decided.isEmpty ? claktoriesBefore : claktoriesAfter;
   }
+}
+
+/// The account service as a Mac its own Claktory signed in sees it: vouched
+/// for until an emailed code signs the same key in by email; [removed] once
+/// another device removed it.
+class MacAccountService extends DeviceAccountService {
+  MacAccountService() : super(accountKey: 'k' * 64);
+
+  var vouched = true;
+  var removed = false;
+  final startedWith = <String>[];
+  List<Map<String, Object?>> authorizations = [];
+  final decided = <String>[];
+
+  static const _removed = AccountServiceError(403, 'device_removed', '');
+
+  @override
+  Future<DeviceAccountIdentity?> me() async {
+    if (removed) throw _removed;
+    return (
+      accountId: 'acct',
+      email: 'matt@example.com',
+      name: "Matt's Mac",
+      vouched: vouched,
+    );
+  }
+
+  @override
+  Future<DeviceSignInStarted> start({
+    required String email,
+    required String name,
+    required String platform,
+    required String version,
+  }) async {
+    startedWith.add(accountKey);
+    return (
+      requestId: 'r1',
+      expiresIn: const Duration(minutes: 15),
+      codeFrom: '',
+    );
+  }
+
+  @override
+  Future<({String accountId, String email, bool vouched})> verify({
+    required String requestId,
+    required String code,
+  }) async {
+    if (code != '123456') {
+      throw const AccountServiceError(400, 'wrong_code', '');
+    }
+    vouched = false;
+    return (accountId: 'acct', email: 'matt@example.com', vouched: false);
+  }
+
+  @override
+  Future<List<AccountClaktory>> claktories() async => [];
+
+  @override
+  Future<Map<String, Object?>> signed(
+    String method,
+    String path, [
+    Map<String, Object?>? body,
+  ]) async {
+    if (removed) throw _removed;
+    if (method == 'GET') return {'authorizations': authorizations};
+    decided.add(path);
+    return {};
+  }
+}
+
+/// A Mac signed in through its own Claktory, its key in the keychain, as
+/// [service] says.
+Future<DeviceAccount> vouchedMac(MacAccountService service) async {
+  final account = DeviceAccount.kept(
+    {'key_in': 'keychain', 'email': 'matt@example.com'},
+    vaulted: 'k' * 64,
+    open: (_, _) => service,
+  );
+  await account.check();
+  return account;
 }
 
 class _FakeApprover implements DeviceApprover {
@@ -152,10 +244,11 @@ void main() {
 
   Future<Harness> show(
     WidgetTester tester,
-    _FakeJoins joins, {
+    JoinApprovals joins, {
     Workspace? workspace,
+    DeviceAccount? account,
   }) async {
-    final harness = Harness(workspace ?? _workspace())
+    final harness = Harness(workspace ?? _workspace(), account: account)
       ..backend.allowedWord = 'word.sig';
     approver.harness = harness;
     await harness.show(
@@ -305,7 +398,22 @@ void main() {
     approver.refuse = OwnerAuthFailure.unavailable;
     await tester.tap(_button('Approve'));
     await settle(tester);
-    expect(find.textContaining('set up a passcode'), findsOneWidget);
+    // Android has no passcode or Touch ID: its screen lock.
+    expect(
+      find.text('To approve here, set up a screen lock on this device first.'),
+      findsOneWidget,
+    );
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    await tester.tap(_button('Approve'));
+    await settle(tester);
+    expect(
+      find.text(
+        'To approve here, set up a passcode, Touch ID or a login password on '
+        'this device first.',
+      ),
+      findsOneWidget,
+    );
     expect(joins.decided, isEmpty);
   });
 
@@ -332,6 +440,85 @@ void main() {
     expect(find.byType(Toggle), findsNothing);
     expect(_button('Decline'), findsOneWidget);
     expect(find.byKey(const ValueKey('join-why-not')), findsOneWidget);
+  });
+
+  testWidgets("a Mac signed in through its own Claktory is told to sign in "
+      'with its email, and offered it: the same key signs in, and then it '
+      'approves, its owner asked first', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final service = MacAccountService();
+    final account = await vouchedMac(service);
+    expect(account.vouched, isTrue);
+    final joins = _FakeJoins([_json(mayApprove: false)]);
+    await show(tester, joins, account: account);
+    expect(
+      find.text('To approve it on this Mac, sign in with your email first.'),
+      findsOneWidget,
+    );
+    expect(_button('Approve'), findsNothing);
+    expect(_button('Decline'), findsOneWidget);
+
+    await tester.tap(_button('Sign in with email…'));
+    await settle(tester);
+    expect(
+      tester
+          .widget<Text>(find.byKey(const ValueKey('device-email-fixed')))
+          .data,
+      'matt@example.com',
+      reason: 'the same account, never typed',
+    );
+    // The Mac's name comes from a real command, outside the test's clock.
+    await tester.runAsync(() async {
+      await tester.tap(_button('Send code'));
+      while (account.awaitingCode == null) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+    });
+    await pumpFrames(tester);
+    // Signed in by email, the service lets it approve.
+    joins.listed = [_json()];
+    await tester.enterText(find.byKey(const ValueKey('device-code')), '123456');
+    await pumpFrames(tester);
+    expect(service.startedWith, ['k' * 64], reason: 'its own key, no other');
+    expect(account.key, 'k' * 64);
+    expect(account.vouched, isFalse);
+    expect(find.byKey(const ValueKey('device-code')), findsNothing);
+    expect(find.byKey(const ValueKey('join-why-not')), findsNothing);
+    expect(_button('Sign in with email…'), findsNothing);
+
+    await tester.tap(_button('Approve'));
+    await settle(tester);
+    expect(approver.reasons, hasLength(1));
+    expect(joins.decided.single.$2['approve'], isTrue);
+  });
+
+  testWidgets('a Mac another device removed is refused, and signed out here: '
+      'the card asks it to sign in, never offers Approve again', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final service = MacAccountService()
+      ..vouched = false
+      ..authorizations = [_json()];
+    final account = await vouchedMac(service);
+    await show(tester, DeviceJoinApprovals(account), account: account);
+    expect(_button('Approve'), findsOneWidget);
+    service.removed = true;
+    await tester.tap(_button('Approve'));
+    await settle(tester);
+    expect(approver.reasons, hasLength(1), reason: 'its owner first');
+    expect(service.decided, isEmpty);
+    expect(account.signedIn, isFalse);
+    expect(account.removed, isTrue);
+    expect(
+      find.text(
+        'To answer it, sign in on this device, in Settings → This Mac.',
+      ),
+      findsOneWidget,
+    );
+    expect(_button('Approve'), findsNothing);
   });
 
   testWidgets("this Claktory says this device can't approve "
@@ -475,6 +662,54 @@ void main() {
     expect(find.text('Expired before anyone approved it'), findsOneWidget);
   });
 
+  testWidgets("a device the account's Messages don't list yet says how to "
+      'add it, and opens People for its code; another answer clears it', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final joins = _FakeJoins([_json()])
+      ..refuse = const AccountServiceError(403, 'not_on_messages_devices', '');
+    await show(
+      tester,
+      joins,
+      workspace: _workspace()
+        ..extensions.add(Extension(id: 'dm', name: 'Direct messages')),
+    );
+    await tester.tap(_button('Approve'));
+    await settle(tester);
+    expect(
+      find.text(
+        'First add this Mac to Your devices in People: on a device already '
+        'there, choose Add a device… in People. Then approve this again.',
+      ),
+      findsOneWidget,
+    );
+    expect(find.textContaining("This device can't approve it."), findsNothing);
+    expect(_button('Open People'), findsOneWidget);
+    await tester.tap(_button('Open People'));
+    await pumpFrames(tester);
+    expect(find.byType(PeopleView), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await pumpFrames(tester);
+
+    joins.refuse = const AccountServiceError(409, 'fingerprint_changed', '');
+    await tester.tap(_button('Approve'));
+    await settle(tester);
+    expect(_button('Open People'), findsNothing);
+    debugDefaultTargetPlatformOverride = null;
+  });
+
+  testWidgets('without People here, the words alone', (tester) async {
+    final joins = _FakeJoins([_json()])
+      ..refuse = const AccountServiceError(403, 'not_on_messages_devices', '');
+    await show(tester, joins);
+    await tester.tap(_button('Approve'));
+    await settle(tester);
+    expect(find.textContaining('First add this'), findsOneWidget);
+    expect(_button('Open People'), findsNothing);
+  });
+
   testWidgets('what the computer calls itself shows hidden characters by '
       'code', (tester) async {
     await show(tester, _FakeJoins([_json(name: 'box\u202Eevil')]));
@@ -569,6 +804,31 @@ void main() {
     await settle(tester);
     // How it ended, said once.
     expect(find.text('nixos joined your account'), findsOneWidget);
+  });
+
+  testWidgets('in Needs you, a row answered on another device says so by '
+      'itself while the bell still rings, and one the service turned away '
+      'is fetched again', (tester) async {
+    final joins = _FakeJoins([_json()])..failLooks = 1;
+    final harness = Harness(_workspace());
+    JoinWatch.of(harness.backend).watchWith(joins);
+    await harness.show(tester);
+    await settle(tester);
+    harness.page.value = AppPage.inbox;
+    await settle(tester);
+    expect(find.text('Waiting for your answer'), findsWidgets);
+    await tester.pump(const Duration(seconds: 10));
+    await tester.pump();
+    expect(find.text('8 min left'), findsWidgets);
+
+    // Declined on the iPhone; this Claktory hasn't heard, so it rings on.
+    joins.listed = [_json(state: 'declined', answeredBy: 'iPhone')];
+    await tester.pump(const Duration(seconds: 10));
+    await tester.pump();
+    expect(find.text('Declined on iPhone'), findsWidgets);
+    final looked = joins.looked;
+    await tester.pump(const Duration(seconds: 30));
+    expect(joins.looked, looked, reason: 'answered: nothing more to ask');
   });
 
   testWidgets('on an iPhone: the same card, the switch a 44-point row, '

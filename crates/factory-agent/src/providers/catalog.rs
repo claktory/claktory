@@ -7,6 +7,7 @@ const OPENAI_CODEX: &str = include_str!("data/openai-codex.json");
 const OPENROUTER: &str = include_str!("data/openrouter.json");
 const ANTHROPIC: &str = include_str!("data/anthropic.json");
 const GROK: &str = include_str!("data/grok.json");
+const GEMINI: &str = include_str!("data/gemini.json");
 
 /// Model data is grouped by API in one file per provider.
 pub fn models(provider: &str) -> Vec<Model> {
@@ -16,6 +17,7 @@ pub fn models(provider: &str) -> Vec<Model> {
         "openrouter" => OPENROUTER,
         "anthropic" => ANTHROPIC,
         "grok" => GROK,
+        "gemini" => GEMINI,
         _ => return Vec::new(),
     };
     let groups: Value = serde_json::from_str(text).unwrap_or(Value::Null);

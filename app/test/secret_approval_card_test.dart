@@ -1,6 +1,7 @@
 // The card a held secret use waits on (SecretApproval): under who asks, a
 // line per pipe the command may come from (P1's taint), the agent's own
 // read or heard through others.
+import 'package:factory_app/controls.dart' show Button;
 import 'package:factory_app/decision.dart';
 import 'package:factory_app/pipes.dart' show SecretApprovalCard;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
@@ -186,8 +187,8 @@ void main() {
     expect(find.textContaining('keeps running'), findsNothing);
   });
 
-  testWidgets("a comment typed is one Submit, which doesn't allow it "
-      '(#370); decided, the card shows the comment', (tester) async {
+  testWidgets("a comment typed: Allow once is off, and Reply sends it, "
+      "allowing nothing; decided, the card shows the comment", (tester) async {
     final harness = await _card(tester, _approval());
     final field = find.descendant(
       of: find.byType(DecisionComment),
@@ -195,20 +196,22 @@ void main() {
     );
     await tester.enterText(field, 'Use the staging bucket.');
     await tester.pump();
-    expect(find.text("Don't allow"), findsNothing);
-    expect(find.text('Allow once'), findsNothing);
+    Button allow() =>
+        tester.widget<Button>(find.widgetWithText(Button, 'Allow once'));
+    expect(find.text("Don't allow"), findsOneWidget);
+    expect(allow().onPressed, isNull);
     expect(
-      find.text('Submit sends your words instead of allowing.'),
+      find.text("Allow once can't take words here. Reply sends them."),
       findsOneWidget,
     );
-    await tester.tap(find.text('Submit'));
+    await tester.tap(find.text('Reply'));
     await settle(tester);
     var decided = harness.last.decideSecretApproval;
     expect(decided.reply, isTrue);
     expect(decided.allow, isFalse);
     expect(decided.comment, 'Use the staging bucket.');
 
-    // Return is Submit too; cleared, the choices are back.
+    // Return is Reply too; cleared, Allow once is back.
     final before = harness.backend.sent.length;
     await tester.enterText(field, 'Try again tomorrow.');
     await tester.pump();
@@ -222,7 +225,7 @@ void main() {
     expect(decided.allow, isFalse);
     await tester.enterText(field, '');
     await tester.pump();
-    expect(find.text('Allow once'), findsOneWidget);
+    expect(allow().onPressed, isNotNull);
 
     // Not allowed, with the comment.
     harness.backend.transcript.load(

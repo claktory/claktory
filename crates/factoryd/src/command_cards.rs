@@ -87,6 +87,11 @@ pub(crate) struct Command {
     pub timeout_seconds: u32,
     #[serde(default)]
     pub warnings: Vec<Warning>,
+    /// The agent whose browser this command sets up: once it exits 0, its
+    /// browser is turned on (`crate::errands::turn_on`). Only that tool's
+    /// fixed commands have one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<crate::errands::turn_on::Whose>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,6 +294,7 @@ pub(crate) fn prepare(command: &str, cwd: &Path, timeout: Option<u32>) -> Result
         warnings: warnings(command, &machine, touch_id_for_sudo(Path::new(PAM))),
         machine,
         timeout_seconds,
+        browser: None,
     })
 }
 
@@ -656,6 +662,10 @@ pub(crate) fn start(factory: &Arc<Factory>, agent: &str, ask: i64, command: Comm
         tracing::info!(%agent, ask, state = run.state.name(), exit_code = run.exit_code, duration = run.duration, "a card's command ended");
         crate::extensions::ask::show(&factory, &agent, ask, true);
         tell(&factory, &agent, &command, &run);
+        if let Some(browser) = &command.browser {
+            let worked = run.state == State::Exited && run.exit_code == 0;
+            crate::errands::turn_on::after_setup(&factory, &agent, browser, worked).await;
+        }
     });
 }
 

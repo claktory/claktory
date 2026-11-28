@@ -987,12 +987,14 @@ pub fn grok(base_url: String, auth: RequestAuth) -> BoxFuture<'static, Result<Ac
 }
 
 /// The meter's `config`: `creditUsagePercent` of the `currentPeriod`
-/// (`type` USAGE_PERIOD_TYPE_WEEKLY, say), which resets at its `end`. No
-/// limits when it says no percent.
+/// (`type` USAGE_PERIOD_TYPE_WEEKLY, say), which resets at its `end`. The
+/// meter is proto3 JSON, which leaves a zero out, so a period with no
+/// percent is 0% used; no limits when there's no period with an end either.
 pub fn parse_grok(usage: &Value) -> Vec<UsageLimit> {
     let config = &usage["config"];
-    let Some(used) = config["creditUsagePercent"].as_f64() else { return Vec::new() };
     let period = &config["currentPeriod"];
+    let ends = period["end"].as_str().and_then(parse_iso_ms);
+    let Some(used) = config["creditUsagePercent"].as_f64().or_else(|| ends.map(|_| 0.0)) else { return Vec::new() };
     let kind = period["type"].as_str().unwrap_or_default().trim_start_matches("USAGE_PERIOD_TYPE_").to_ascii_lowercase();
     let (id, label) = match kind.as_str() {
         "daily" => ("daily", "Daily"),
@@ -1000,6 +1002,5 @@ pub fn parse_grok(usage: &Value) -> Vec<UsageLimit> {
         "monthly" => ("monthly", "Monthly"),
         _ => ("usage", "Usage"),
     };
-    let resets_at = period["end"].as_str().and_then(parse_iso_ms).unwrap_or(0);
-    vec![limit(id, label, used, resets_at)]
+    vec![limit(id, label, used, ends.unwrap_or(0))]
 }

@@ -65,7 +65,7 @@ void main() {
       findsOneWidget,
     );
     expect(_inNeedsYou(find.text('Rivet started this move.')), findsOneWidget);
-    expect(_inNeedsYou(find.text('Open conversation')), findsNothing);
+    expect(_inNeedsYou(find.text('Go to conversation')), findsNothing);
 
     await tester.tap(_inNeedsYou(find.text('Confirm')));
     await settle(tester);

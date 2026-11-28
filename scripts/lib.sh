@@ -612,7 +612,7 @@ add_browser_host() {
   local app="$1" flavor="$2" profile="$3" root features=() build=()
   root="${SRC_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
   [[ "$flavor" == dev ]] && features=(--features dev)
-  [[ "$profile" == release ]] && build=(--release)
+  [[ "$profile" == release ]] && build=(--release --locked)
   [[ "$profile" == release ]] && release_rustflags
   cargo build --manifest-path "$root/Cargo.toml" ${build[@]+"${build[@]}"} -p claktory-browser-host ${features[@]+"${features[@]}"}
   mkdir -p "$app/Contents/Helpers"
@@ -790,8 +790,62 @@ x86_room() { # MEM_GB CPUS DISK_GB
   done
 }
 
+# The one folder this Mac's container VM shares (podman machine init
+# --volume, nothing else): $HOME/Library/Caches/claktory-podman, 0700 and
+# the user's own. podman_share_run makes a run's own folder in it, after
+# checking the folder is still that, and prints its path.
+PODMAN_SHARE="$HOME/Library/Caches/claktory-podman"
+podman_share_run() {
+  local owner mode
+  [[ -e "$PODMAN_SHARE" || -L "$PODMAN_SHARE" ]] || (umask 077 && mkdir -p "$PODMAN_SHARE")
+  [[ -d "$PODMAN_SHARE" && ! -L "$PODMAN_SHARE" ]] || { echo "$PODMAN_SHARE isn't a plain folder; nothing is shared with the container VM" >&2; return 1; }
+  read -r owner mode < <(stat -f '%u %Lp' "$PODMAN_SHARE")
+  [[ "$owner" == "$(id -u)" && "$mode" == 700 ]] || { echo "$PODMAN_SHARE must be yours and 0700 (owner $owner, mode $mode); nothing is shared with the container VM" >&2; return 1; }
+  find "$PODMAN_SHARE" -mindepth 1 -maxdepth 1 -name 'run.*' -mtime +1 -exec rm -rf {} + 2>/dev/null || true
+  mktemp -d "$PODMAN_SHARE/run.XXXXXX"
+}
+
+# On a Mac, a container's host folders go through the shared folder, as on
+# the x86_64 host: a read-only one is copied into the run's folder (without
+# target/, app/ and .git at its top), a writable one starts empty there and
+# what the container wrote is copied back; the run's folder is removed.
+engine_local() {
+  if [[ "$(uname -s)" != Darwin || "$1" != run ]]; then "$ENGINE" "$@"; return; fi
+  local run
+  run="$(podman_share_run)" || return 1
+  (
+    trap 'rm -rf "$run"' EXIT
+    args=() n=0 writable=()
+    while (($#)); do
+      arg="$1"; shift
+      if [[ "$arg" == -v && $# -gt 0 && "$1" == /* ]]; then
+        spec="$1"; shift
+        path="${spec%%:*}" inside="${spec#*:}" mode=""
+        [[ "$inside" == *:* ]] && mode="${inside##*:}" inside="${inside%%:*}"
+        n=$((n + 1)); mkdir "$run/m$n"
+        if [[ "$mode" == ro ]]; then
+          (cd "$path" && find . -mindepth 1 -maxdepth 1 ! -name target ! -name app ! -name .git -print0 |
+            COPYFILE_DISABLE=1 tar --no-xattrs --null -T - -cf -) | tar -xf - -C "$run/m$n" || exit 1
+          args+=(-v "$run/m$n:$inside:ro")
+        else
+          args+=(-v "$run/m$n:$inside")
+          writable+=("$n:$path")
+        fi
+      else
+        args+=("$arg")
+      fi
+    done
+    code=0
+    "$ENGINE" "${args[@]}" || code=$?
+    for spec in ${writable[@]+"${writable[@]}"}; do
+      (cd "$run/m${spec%%:*}" && tar -cf - .) | tar -xf - -C "${spec#*:}" || code=1
+    done
+    exit "$code"
+  )
+}
+
 engine() {
-  if [[ -z "${X86_REMOTE:-}" ]]; then "$ENGINE" "$@"; return; fi
+  if [[ -z "${X86_REMOTE:-}" ]]; then engine_local "$@"; return; fi
   local dir args=() arg spec path inside mode n=0 code=0 writable=() name mem="${FACTORY_X86_MEM_GB:-16}"
   # A container starts only when the host has room for it, before anything is copied there.
   [[ "$1" != run ]] || x86_room "$mem" "${FACTORY_X86_CPUS:-8}" "${FACTORY_X86_DISK_GB:-20}" || return 1

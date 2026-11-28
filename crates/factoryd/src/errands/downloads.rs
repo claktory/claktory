@@ -240,6 +240,12 @@ pub(crate) fn size(bytes: u64) -> String {
     }
 }
 
+/// Where an agent's downloads from browsing session `session` land: its
+/// own folder in Claktory's, beside its uploads.
+pub(crate) fn folder(root: &Path, agent: &str, session: &str) -> std::path::PathBuf {
+    root.join("agents").join(agent).join("downloads").join(session)
+}
+
 /// A file tool (read_file, read_image, the edit tools, show) used `path`
 /// (relative to `folder`, `agent`'s): if it's a file Claktory's browser
 /// downloaded, `agent` has read something from outside, as a web page read

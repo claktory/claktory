@@ -636,6 +636,12 @@ impl Extension for Memory {
         &MANIFEST
     }
 
+    /// Admin agents remember what the person turns down, such as an alert
+    /// they don't want, without changing their own settings first.
+    fn admin_default(&self) -> bool {
+        true
+    }
+
     fn prompt(&self, factory: &Factory, _inner: &Inner, agent: &AgentConfig) -> Vec<PromptSection> {
         let own = enabled(agent, ID);
         let mut sections = Vec::new();
@@ -892,23 +898,145 @@ fn read_manual(factory: &Factory, note: Option<&str>, q: Option<&str>) -> Result
     let Some(q) = q else {
         return Ok(ToolResult::text(manual_index("Claktory manual notes:\n"), json!({"instance": FACTORY.name, "notes": notes.len()})));
     };
-    let lower = q.to_lowercase();
-    let mentions = |text: &str| text.to_lowercase().contains(&lower);
-    let mut hits = Vec::new();
+    let words = search_words(q);
+    let mut found: Vec<(Ranked, Vec<String>)> = Vec::new();
     for note in notes {
-        if mentions(&note.slug) || mentions(&note.summary) {
-            hits.push(format!("{}: {}", note.slug, note.summary));
-        }
         // As it reads: this Factory's paths, the user's name.
         let body = crate::manual::render(&note.body, &factory.home, user.as_deref());
-        for (number, line) in body.lines().enumerate() {
-            if mentions(line) {
-                hits.push(format!("{}:{}: {}", note.slug, number + 1, around(line.trim(), &lower, 200)));
+        let heading = format!("{} {}", note.slug, note.summary);
+        let Some((ranked, lines)) = ranked(q, &words, &heading, &body) else { continue };
+        let mut hits = Vec::new();
+        if ranked.heading {
+            hits.push(format!("{}: {}", note.slug, note.summary));
+        }
+        let shown = lines.len().min(NOTE_LINES);
+        for (number, line) in &lines[..shown] {
+            hits.push(format!("{}:{}: {}", note.slug, number + 1, around(line.trim(), &focus(line, q, &words), 200)));
+        }
+        if lines.len() > shown {
+            hits.push(format!("+{} more lines in {}; read it with note: \"{}\".", lines.len() - shown, note.slug, note.slug));
+        }
+        found.push((ranked, hits));
+    }
+    found.sort_by(|(a, _), (b, _)| b.cmp(a));
+    let hits: Vec<String> = found.into_iter().flat_map(|(_, hits)| hits).collect();
+    let details = json!({"instance": FACTORY.name, "query": q, "hits": hits.len()});
+    if hits.is_empty() {
+        let text = match words.as_slice() {
+            [_, _, ..] => format!(
+                "No note in the Claktory manual has all of \"{}\". Try fewer words, or one at a time.",
+                q.split_whitespace().collect::<Vec<_>>().join(" ")
+            ),
+            _ => format!("No note in the Claktory manual mentions \"{}\". Try another word for it, or leave q out for the list of notes.", q.trim()),
+        };
+        return Ok(ToolResult::text(text, details));
+    }
+    Ok(ToolResult::text(search_text(&hits, q, "the Claktory manual"), details))
+}
+
+/// The most lines a manual search shows of one note, best first.
+const NOTE_LINES: usize = 6;
+
+/// A query's words as searched: lowercase, without the endings that make
+/// "messaging", "messages" and "message" differ ("messag"), each once.
+fn search_words(q: &str) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    for word in q.split_whitespace() {
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+        if word.is_empty() {
+            continue;
+        }
+        let mut stem = word.as_str();
+        for ending in ["ings", "ing", "ions", "ion", "ed", "es", "s"] {
+            if let Some(rest) = stem.strip_suffix(ending)
+                && rest.chars().count() >= 4
+            {
+                stem = rest;
+                break;
             }
         }
+        if let Some(rest) = stem.strip_suffix('e')
+            && rest.chars().count() >= 4
+        {
+            stem = rest;
+        }
+        if !words.iter().any(|known| known == stem) {
+            words.push(stem.to_owned());
+        }
     }
-    let details = json!({"instance": FACTORY.name, "query": q, "hits": hits.len()});
-    Ok(ToolResult::text(search_text(&hits, q, "the Claktory manual"), details))
+    words
+}
+
+/// How well a note answers a search, best first: more lines with the
+/// query as it was typed, then a summary naming every word, then more
+/// lines holding every word, then more holding any.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Ranked {
+    phrase: usize,
+    heading_every: bool,
+    every: usize,
+    any: usize,
+    heading: bool,
+}
+
+/// Whether a note (its `heading`, slug and summary, and `body`) holds every
+/// one of `words` somewhere, and if so how well it ranks and its lines that
+/// hold any, those holding the most first.
+fn ranked<'a>(q: &str, words: &[String], heading: &str, body: &'a str) -> Option<(Ranked, Vec<(usize, &'a str)>)> {
+    if words.is_empty() {
+        return None;
+    }
+    let phrase = q.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let held = |text: &str| {
+        let lower = text.to_lowercase();
+        words.iter().map(|word| starts_a_word(&lower, word)).collect::<Vec<bool>>()
+    };
+    let mut anywhere = held(heading);
+    let heading_hit = anywhere.iter().any(|&hit| hit);
+    let heading_every = anywhere.iter().all(|&hit| hit);
+    let mut lines: Vec<(usize, usize, &str)> = Vec::new();
+    let (mut every, mut phrases) = (0, 0);
+    for (number, line) in body.lines().enumerate() {
+        let hits = held(line);
+        let count = hits.iter().filter(|&&hit| hit).count();
+        if count == 0 {
+            continue;
+        }
+        anywhere.iter_mut().zip(&hits).for_each(|(seen, &hit)| *seen |= hit);
+        if count == words.len() {
+            every += 1;
+            phrases += usize::from(words.len() > 1 && line.to_lowercase().contains(&phrase));
+        }
+        lines.push((count, number, line));
+    }
+    if !anywhere.iter().all(|&seen| seen) {
+        return None;
+    }
+    lines.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let ranked = Ranked { phrase: phrases, heading_every, every, any: lines.len(), heading: heading_hit };
+    Some((ranked, lines.into_iter().map(|(_, number, line)| (number, line)).collect()))
+}
+
+/// Whether `word` starts a word somewhere in `text` (both lowercase), so
+/// "6" isn't found in "93063", nor "can" in "scan".
+fn starts_a_word(text: &str, word: &str) -> bool {
+    word_at(text, word).is_some()
+}
+
+/// Where `word` first starts a word in `text` (both lowercase).
+fn word_at(text: &str, word: &str) -> Option<usize> {
+    text.match_indices(word).map(|(at, _)| at).find(|&at| text[..at].chars().next_back().is_none_or(|before| !before.is_alphanumeric()))
+}
+
+/// What a hit's words are shown around: the whole query where the line has
+/// it, else the first of its words the line holds.
+fn focus(line: &str, q: &str, words: &[String]) -> String {
+    let lower = line.to_lowercase();
+    let whole = q.trim().to_lowercase();
+    if !whole.is_empty() && lower.contains(&whole) {
+        return whole;
+    }
+    words.iter().filter_map(|word| word_at(&lower, word).map(|at| (at, word))).min().map(|(_, word)| word.clone()).unwrap_or(whole)
 }
 
 /// Lines that mention `q`, ignoring case: "pref #3: …", "note deploy: …"
@@ -973,6 +1101,22 @@ fn clip(text: &str, chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fresh admin agent (Rivet) has its own memory, so it can keep what
+    /// the person turns down; another agent doesn't until it's turned on,
+    /// and an admin agent the person turned it off for stays off.
+    #[test]
+    fn a_fresh_admin_agent_remembers_and_others_only_when_turned_on() {
+        let config = crate::config::Config::default();
+        let rivet = config.agents[0].clone();
+        assert!(crate::extensions::enabled(&rivet, super::ID) && crate::extensions::enabled(&rivet, super::FACTORY.key));
+        let mut other = rivet.clone();
+        other.extensions.remove("agents");
+        assert!(!crate::extensions::enabled(&other, super::ID));
+        let mut off = rivet.clone();
+        off.extensions.insert(super::ID.to_owned(), serde_json::Map::from_iter([("enabled".to_owned(), serde_json::Value::Bool(false))]));
+        assert!(!crate::extensions::enabled(&off, super::ID));
+    }
 
     #[test]
     fn a_search_shows_the_words_around_a_late_match() {
@@ -1143,3 +1287,4 @@ mod tests {
         assert_eq!((shown.kind(), shown.note_slug.as_str(), shown.text.as_str()), (v1::MemoryChangeKind::NoteRemoved, "auth", "Sign-in"));
     }
 }
+

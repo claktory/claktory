@@ -755,8 +755,72 @@ class _Controls extends StatelessWidget {
 bool _hasProjects(HistoryController controller) =>
     controller.scene?.projects.isNotEmpty ?? false;
 
-/// The one project History shows, or all of them (Bruno 44372): to watch,
-/// scrub and share one project's history.
+/// The projects History's menu offers, by id: two of the same name each
+/// with as much of its folder's path after it as tells them apart
+/// ("site", else "one/site"; its id once it's gone), so they don't read
+/// the same.
+List<({String id, String label})> _choices(
+  BuildContext context,
+  HistoryController controller,
+) {
+  final projects = controller.scene?.projects ?? const [];
+  final workspace = AppScope.of(context).workspace.workspace;
+  List<String> parts(String id) {
+    final path = workspace.projects
+        .where((project) => project.id == id)
+        .firstOrNull
+        ?.path;
+    final parts = [
+      for (final part in (path ?? '').split('/'))
+        if (part.isNotEmpty) part,
+    ];
+    return parts.isEmpty ? [id] : parts;
+  }
+
+  final byName = <String, List<String>>{};
+  for (final project in projects) {
+    byName.putIfAbsent(project.label, () => []).add(project.id);
+  }
+  final folders = <String, String>{};
+  for (final ids in byName.values) {
+    if (ids.length < 2) continue;
+    folders.addAll(distinctSuffixes({for (final id in ids) id: parts(id)}));
+  }
+  return [
+    for (final project in projects)
+      (
+        id: project.id,
+        label: switch (folders[project.id]) {
+          final folder? => '${project.label} · $folder',
+          null => project.label,
+        },
+      ),
+  ];
+}
+
+/// For each of [paths] (by key, a path's parts), its shortest ending that
+/// no other's ending of that length matches ("site", else "one/site"), or
+/// the whole path where even that's shared.
+Map<String, String> distinctSuffixes(Map<String, List<String>> paths) {
+  String ending(List<String> parts, int n) =>
+      parts.sublist(parts.length - math.min(n, parts.length)).join('/');
+  return {
+    for (final MapEntry(:key, value: parts) in paths.entries)
+      key: () {
+        for (var n = 1; n <= parts.length; n++) {
+          final mine = ending(parts, n);
+          final shared = paths.entries.any(
+            (other) => other.key != key && ending(other.value, n) == mine,
+          );
+          if (!shared) return mine;
+        }
+        return parts.join('/');
+      }(),
+  };
+}
+
+/// The one project History shows, or all of them: to watch, scrub and
+/// share one project's history.
 class _ProjectSelect extends StatelessWidget {
   const _ProjectSelect({required this.controller});
 
@@ -768,7 +832,7 @@ class _ProjectSelect extends StatelessWidget {
     title: 'Project',
     options: [
       const SelectOption('', 'All projects'),
-      for (final project in controller.scene?.projects ?? const [])
+      for (final project in _choices(context, controller))
         SelectOption(project.id, project.label),
     ],
     onChanged: (id) => controller.showProject(id.isEmpty ? null : id),
@@ -797,7 +861,7 @@ class _ProjectButton extends StatelessWidget {
         title: 'Project',
         actions: [
           SheetAction('All projects', '', glyph: mark('')),
-          for (final project in controller.scene?.projects ?? const [])
+          for (final project in _choices(context, controller))
             SheetAction(project.label, project.id, glyph: mark(project.id)),
         ],
       );
@@ -839,8 +903,10 @@ class _PlayButton extends StatelessWidget {
 }
 
 /// When the playhead is, and the chapter it's in: on a line, wrapping to
-/// at most [lines], or on a phone ([stacked]) the chapter under the time,
-/// each in at most [lines].
+/// at most [lines], or on a phone ([stacked]) the time on a line and the
+/// chapter under it in at most [lines]. Always as tall as its most lines,
+/// so the controls keep their height as a replay runs and the words
+/// change.
 class _When extends StatelessWidget {
   const _When({required this.controller, this.stacked = false, this.lines = 1});
 
@@ -926,35 +992,77 @@ class _When extends StatelessWidget {
               style: type.caption.copyWith(color: palette.textMuted),
             ),
         ];
+        // Room for the most lines each can take.
+        String blank(int n) => List.filled(n, ' ').join('\n');
         if (stacked) {
-          return Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text.rich(when, maxLines: lines, overflow: TextOverflow.ellipsis),
-              if (about.isNotEmpty)
-                Text.rich(
-                  TextSpan(children: about),
-                  maxLines: lines,
-                  overflow: TextOverflow.ellipsis,
-                ),
-            ],
+          return _Room(
+            // The time stays put under the scrubber.
+            alignment: AlignmentDirectional.topStart,
+            room: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(blank(1), style: when.style),
+                Text(blank(lines), style: type.caption),
+              ],
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text.rich(when, maxLines: 1, overflow: TextOverflow.ellipsis),
+                if (about.isNotEmpty)
+                  Text.rich(
+                    TextSpan(children: about),
+                    maxLines: lines,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+              ],
+            ),
           );
         }
-        return Text.rich(
-          TextSpan(
-            children: [
-              when,
-              if (about.isNotEmpty) const TextSpan(text: '  '),
-              ...about,
-            ],
+        // Level with play and the speed, whether it takes a line or two.
+        return _Room(
+          alignment: AlignmentDirectional.centerStart,
+          room: Text(blank(lines), style: when.style),
+          child: Text.rich(
+            TextSpan(
+              children: [
+                when,
+                if (about.isNotEmpty) const TextSpan(text: '  '),
+                ...about,
+              ],
+            ),
+            maxLines: lines,
+            overflow: TextOverflow.ellipsis,
           ),
-          maxLines: lines,
-          overflow: TextOverflow.ellipsis,
         );
       },
     );
   }
+}
+
+/// [child] in a box as tall as [room], unseen, whatever its words, at
+/// [alignment] in it.
+class _Room extends StatelessWidget {
+  const _Room({
+    required this.alignment,
+    required this.room,
+    required this.child,
+  });
+
+  final AlignmentDirectional alignment;
+  final Widget room;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Stack(
+    alignment: alignment,
+    children: [
+      ExcludeSemantics(child: Opacity(opacity: 0, child: room)),
+      child,
+    ],
+  );
 }
 
 /// While it follows what happens now, a live dot and "Now"; else a button
@@ -1068,7 +1176,11 @@ class _PhoneBar extends StatelessWidget {
                   phone: true,
                 ),
                 if (stacked) ...[
-                  _When(controller: controller, stacked: true, lines: 3),
+                  _When(
+                    controller: controller,
+                    stacked: true,
+                    lines: large ? 3 : 2,
+                  ),
                   const SizedBox(height: Space.xs),
                   Row(
                     children: [

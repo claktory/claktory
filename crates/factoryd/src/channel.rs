@@ -60,8 +60,12 @@ pub fn url() -> Option<String> {
 
 /// The first check, a little after the backend starts.
 const FIRST_CHECK: Duration = Duration::from_secs(10);
-/// Between checks.
-const EVERY: Duration = Duration::from_secs(30 * 60);
+/// Between checks, by the clock.
+pub(crate) const EVERY: Duration = Duration::from_secs(15 * 60);
+/// How often the schedule looks at the clock. tokio's timers stop while a
+/// Mac sleeps, so a single 15-minute sleep would check 15 awake minutes
+/// after a wake; looking every minute checks within a minute of it.
+const TICK: Duration = Duration::from_secs(60);
 const MANIFEST_TIMEOUT_SECONDS: &str = "20";
 const MANIFEST_MAX_BYTES: &str = "65536";
 const SIGNATURE_MAX_BYTES: &str = "4096";
@@ -266,6 +270,12 @@ pub struct Manifest {
     /// with this machine's clock.
     #[serde(default)]
     pub issued_ms: Option<u64>,
+    /// Codex's latest release ("0.180.1") as it was when this was
+    /// published: the version Codex's model list is asked for as, so its
+    /// newest models are listed without waiting for a Claktory update.
+    /// Left out by manifests from before it.
+    #[serde(default)]
+    pub codex_client_version: Option<String>,
 }
 
 /// A release's tarball for one platform.
@@ -562,6 +572,9 @@ impl Channel {
         self.check_signature(&bytes).await?;
         let manifest = Manifest::parse(&bytes)?;
         self.admit(&manifest, &bytes)?;
+        if let Some(version) = &manifest.codex_client_version {
+            crate::catalog::take_codex_version(&self.home, version).await;
+        }
         self.withdraw(&manifest.version, manifest.issued_ms, VERSION).await;
         let here = latest(&self.home).await.version;
         // With no release here yet, or only older ones (a newer one was
@@ -847,15 +860,16 @@ impl Channel {
     }
 }
 
-/// Checks the channel shortly after start and every half hour after, while
-/// the backend runs. A failed check is tried again at the next one; the
-/// person sees nothing until a release is complete, unless they asked
-/// (`Factory::check_for_updates`), whose answer it keeps current.
+/// Checks the channel shortly after start, then whenever 15 minutes by the
+/// clock have passed since the last check (`Factory::check_if_stale`),
+/// sleep included, so a Mac that wakes checks within a minute. A failed
+/// check is tried again at the next one.
 pub async fn poll(factory: std::sync::Arc<crate::factory::Factory>) {
     tokio::time::sleep(FIRST_CHECK).await;
+    factory.check_on_schedule().await;
     loop {
-        factory.check_on_schedule().await;
-        tokio::time::sleep(EVERY).await;
+        tokio::time::sleep(TICK).await;
+        factory.check_if_stale();
     }
 }
 

@@ -7,7 +7,15 @@
   if (globalThis.__claktoryReader) return;
   globalThis.__claktoryReader = true;
 
+  // Which reader this is, fixed in its source: the extension's own copy says
+  // false, and Claktory's errand reader is built from it with true. Never
+  // taken from the page or a global, which a page could name.
+  const ERRAND = false;
+
   const ELEMENTS_LIMIT = 200;
+  // An errand's pictures: how many are listed, and the smallest side of one.
+  const IMAGES_LISTED = 20;
+  const IMAGE_SMALLEST = 48;
   const NAME_LIMIT = 200;
   const PATH_LIMIT = 300;
   const TIME_LIMIT_MS = 1500; // a page too big to read in this is read in part
@@ -87,6 +95,16 @@
     return (r.width <= 0 || r.height <= 0) && style.overflowX === 'visible' && style.overflowY === 'visible';
   }
 
+  // Where a control shows: a checkbox or radio button the page hides (at
+  // opacity 0, say) and draws through its label shows as that label,
+  // which is what a person sees and clicks; anything else, as itself.
+  function face(el) {
+    if (el instanceof HTMLInputElement && ['checkbox', 'radio'].includes(el.type) && el.labels && !visible(el)) {
+      for (const label of el.labels) if (visible(label)) return label;
+    }
+    return el;
+  }
+
   function fileLabel(el) {
     return el.tagName === 'LABEL' && el.control instanceof HTMLInputElement && el.control.type === 'file';
   }
@@ -156,10 +174,8 @@
     const kept = withheldWhy(el);
     if (kept) return kept;
     if (fileLabel(el)) return 'file picker';
-    // A download link is the person's, except in an errand (#435 R9),
-    // whose reader sets __claktoryDownloads in its own isolated world: a
-    // page's script can't reach that world's globalThis, so can't set it.
-    if (el.tagName === 'A' && el.hasAttribute('download') && !globalThis.__claktoryDownloads) return 'download';
+    // A download link is the person's, except in an errand.
+    if (el.tagName === 'A' && el.hasAttribute('download') && !ERRAND) return 'download';
     if (el instanceof HTMLInputElement) {
       const type = (el.type || 'text').toLowerCase();
       if (['password', 'hidden', 'file'].includes(type)) return type;
@@ -335,19 +351,27 @@
   }
 
   // Controls whose handler may ask Chrome for a permission (notifications,
-  // location, camera, microphone), read or write the clipboard, or open a
-  // window (Abbacchio's B1 audit). A page's handlers can't be seen from here,
-  // so these are known by their words, or by an inline handler's code when
-  // there is one: a heuristic, with the person's review of each click as the
-  // real gate.
-  const PERMISSION_WORDS = /notification|\balerts?\b|\blocation\b|\blocate\b|near me|\bgps\b|camera|webcam|\bscan|\bqr\b|barcode|microphone|\bmic\b|\brecord(ing)?\b|screen ?shar|share (your |my )?screen|clipboard|\bpaste\b|\bcopy\b|pop-?up|\bwindow\b|full ?screen|bluetooth|\busb\b|\binstall\b/i;
-  const PERMISSION_CODE = /Notification|requestPermission|geolocation|getUserMedia|getDisplayMedia|mediaDevices|clipboard|execCommand\(\s*['"](copy|cut|paste)|\bopen\(|requestFullscreen|show(Open|Save|Directory)\w*Picker|bluetooth|\.usb\b|\.serial\b|\.hid\b|navigator\.share/;
+  // location, camera, microphone), open one of its choosers (a screen to
+  // share, a file, a device), read or write the clipboard, or open a window.
+  // A page's handlers can't be seen from here, so these are known by their
+  // words, or by an inline handler's code when there is one: a heuristic,
+  // with the person's review of each click as the real gate. An errand's
+  // Chrome refuses every permission prompt by itself,
+  // with nothing shown, so there only the choosers, the clipboard and
+  // windows are the person's.
+  const PROMPT_WORDS = /notification|\balerts?\b|\blocation\b|\blocate\b|near me|\bgps\b|camera|webcam|\bscan|\bqr\b|barcode|microphone|\bmic\b|\brecord(ing)?\b/i;
+  const CHOOSER_WORDS = /screen ?shar|share (your |my )?screen|clipboard|\bpaste\b|\bcopy\b|pop-?up|\bwindow\b|full ?screen|bluetooth|\busb\b|\binstall\b/i;
+  const PROMPT_CODE = /Notification|requestPermission|geolocation|getUserMedia|mediaDevices/;
+  const CHOOSER_CODE = /getDisplayMedia|clipboard|execCommand\(\s*['"](copy|cut|paste)|\bopen\(|requestFullscreen|show(Open|Save|Directory)\w*Picker|bluetooth|\.usb\b|\.serial\b|\.hid\b|navigator\.share/;
+  const asks = (patterns, text) => patterns.some((p) => p.test(text));
+  const PERMISSION_WORDS = ERRAND ? [CHOOSER_WORDS] : [PROMPT_WORDS, CHOOSER_WORDS];
+  const PERMISSION_CODE = ERRAND ? [CHOOSER_CODE] : [PROMPT_CODE, CHOOSER_CODE];
   function asksPermission(el) {
     const words = rawName(el) + ' ' + (shownText(el) || '') + ' ' + (el.getAttribute('title') || '');
-    if (PERMISSION_WORDS.test(words)) return 'it may ask for a permission, use the clipboard or open a window: the person does this';
+    if (asks(PERMISSION_WORDS, words)) return (ERRAND ? 'it may open a chooser, use the clipboard or open a window' : 'it may ask for a permission, use the clipboard or open a window') + ': the person does this';
     for (let e = el; e && e !== document.documentElement; e = e.parentElement) {
       const code = ['onclick', 'onmousedown', 'onmouseup', 'onpointerdown', 'onpointerup'].map((a) => e.getAttribute(a) || '').join(' ');
-      if (PERMISSION_CODE.test(code)) return 'its handler asks for a permission, the clipboard or a window: the person does this';
+      if (asks(PERMISSION_CODE, code)) return (ERRAND ? 'its handler opens a chooser, the clipboard or a window' : 'its handler asks for a permission, the clipboard or a window') + ': the person does this';
     }
     return null;
   }
@@ -377,10 +401,9 @@
   }
 
   // ---- Errands: past what covers the page (Fugo 40527) ----
-  // Claktory's errand reader sets __claktoryErrand in its own isolated
-  // world: there the reader reaches into open shadow roots, lists what
+  // Claktory's errand reader reaches into open shadow roots, lists what
   // covers the page first and can clear it. The extension never does.
-  const errand = () => globalThis.__claktoryErrand === true;
+  const errand = () => ERRAND;
 
   // The element at (x, y), through open shadow roots.
   function deepFromPoint(x, y) {
@@ -539,13 +562,13 @@
       const rank = (el) => {
         const over = covering.findIndex((o) => inside(o.root, el));
         if (over >= 0) return over;
-        return inViewport(el.getBoundingClientRect()) ? 100 : 200;
+        return inViewport(face(el).getBoundingClientRect()) ? 100 : 200;
       };
       candidates = deepQuery(INTERACTIVE).map((el, at) => [rank(el), at, el]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map((entry) => entry[2]);
     }
     for (const el of candidates) {
       if (elements.length && elements.length % 50 === 0 && overdue()) break;
-      if (!visible(el)) continue;
+      if (!visible(face(el))) continue;
       // Inside recovery codes: not offered at all, so no name of it is read.
       if (withheldWhy(el) || otpauth(el) || pastCutoff(el) || (errand() && unreadShadow(el))) continue;
       const r = role(el);
@@ -561,7 +584,7 @@
       if (s) item.sensitive = s;
       const out = leaves(el);
       if (out) item.leaves = out;
-      if (!inViewport(el.getBoundingClientRect())) item.offscreen = true;
+      if (!inViewport(face(el).getBoundingClientRect())) item.offscreen = true;
       const over = errand() && overlayOf(el, covering);
       if (over) item.overlay = over.kind;
       if (el.disabled || el.getAttribute('aria-disabled') === 'true') item.disabled = true;
@@ -584,6 +607,31 @@
       elementBytes += size;
       refs.set(id, {el: new WeakRef(el), fp: fingerprint(el)});
       elements.push(item);
+    }
+    // An errand also lists the page's pictures, so browser_download can save
+    // one: those a person would see as one, on screen first.
+    if (errand()) {
+      const pictures = deepQuery('img').filter((el) => {
+        if (!visible(el) || withheldWhy(el) || pastCutoff(el) || unreadShadow(el)) return false;
+        const r = el.getBoundingClientRect();
+        return r.width >= IMAGE_SMALLEST && r.height >= IMAGE_SMALLEST;
+      });
+      pictures.sort((a, b) => Number(!inViewport(a.getBoundingClientRect())) - Number(!inViewport(b.getBoundingClientRect())));
+      for (const el of pictures.slice(0, IMAGES_LISTED)) {
+        if (elements.length >= ELEMENTS_LIMIT) { notListed++; continue; }
+        const id = ref();
+        const alt = el.getAttribute('alt') || el.getAttribute('title') || '';
+        const item = {ref: id, role: 'image', name: oneLine(alt, NAME_LIMIT)};
+        const m = marks(alt);
+        if (m.length) item.marks = m;
+        if (!inViewport(el.getBoundingClientRect())) item.offscreen = true;
+        const size = utf8(JSON.stringify(item)) + 1;
+        if (elementBytes + size > elementBudget) { notListed++; continue; }
+        elementBytes += size;
+        refs.set(id, {el: new WeakRef(el), fp: fingerprint(el)});
+        elements.push(item);
+      }
+      notListed += Math.max(pictures.length - IMAGES_LISTED, 0);
     }
 
     const answer = {
@@ -703,14 +751,22 @@
 
   /** Visible, enabled, on screen and not covered: where the person sees it. */
   function placed(el, kept) {
-    if (!visible(el)) return {error: 'stale_target', why: 'hidden'};
+    const shown = face(el);
+    if (!visible(shown)) return {error: 'stale_target', why: 'hidden'};
     if (el.disabled || el.getAttribute('aria-disabled') === 'true') return {error: 'stale_target', why: 'disabled'};
-    const r = el.getBoundingClientRect();
+    const r = shown.getBoundingClientRect();
     if (!inViewport(r)) return {error: 'stale_target', why: 'offscreen: scroll, read, then act'};
     const x = Math.min(Math.max(r.left + r.width / 2, 0), innerWidth - 1), y = Math.min(Math.max(r.top + r.height / 2, 0), innerHeight - 1);
     const top = fromPoint(x, y);
-    if (!top || (top !== el && !inside(el, top) && !(el.tagName === 'LABEL' && el.control === top))) return {error: 'stale_target', why: coveredBy(top)};
+    if (!onTop(el, top)) return {error: 'stale_target', why: coveredBy(top)};
     return {el, kept};
+  }
+
+  // Whether `top`, what's at a point, is `el` where it shows: it, inside
+  // it, or the control of the label it is.
+  function onTop(el, top) {
+    const shown = face(el);
+    return !!top && (top === el || top === shown || inside(shown, top) || (shown.tagName === 'LABEL' && shown.control === top));
   }
 
   const TEXT_TYPES = ['text', 'search', 'email', 'url', 'tel', 'number', 'date', 'time', 'datetime-local', 'month', 'week'];
@@ -730,7 +786,7 @@
     if (kind === 'click') {
       if (el instanceof HTMLSelectElement || el.tagName === 'OPTION') return {error: 'unsupported_target', why: 'choosing from a list isn\'t supported: the person picks it'};
       if (fillable(el) && !(el instanceof HTMLInputElement && BUTTON_TYPES.includes(el.type))) return {error: 'unsupported_target', why: 'a text field is filled, not clicked'};
-      if (leaves(el) === 'new_tab') return {error: 'sensitive_action', why: 'it opens a new tab or window: the person takes over there'};
+      if (leaves(el) === 'new_tab' && !(ERRAND && tabLink(el))) return {error: 'sensitive_action', why: ERRAND ? 'it sends the form to a new tab, which Claktory\'s browser doesn\'t open' : 'it opens a new tab or window: the person takes over there'};
       const a = el.closest('a[href]');
       if (a && !/^https?:/i.test(a.href) && !(a.getAttribute('href') || '').startsWith('#')) return {error: 'sensitive_action', why: 'it opens another app or runs the page\'s own link code: the person does this'};
       const p = asksPermission(el);
@@ -838,9 +894,8 @@
   }
 
   // ---- Errands only (agent-browser-r11.md) ----
-  // Claktory's errand reader, in its own isolated world, sets
-  // __claktoryErrand: the browser's own input clicks, types and scrolls
-  // there, paced as a person's, and these only check and measure. The
+  // In Claktory's errand reader the browser's own input clicks, types and
+  // scrolls, paced as a person's, and these only check and measure. The
   // extension never has them.
 
   // A target still the one read, where it's acted on: its box and the
@@ -849,7 +904,7 @@
   function aim(id) {
     const t = check(id);
     if (t.error) return t;
-    const r = t.el.getBoundingClientRect();
+    const r = face(t.el).getBoundingClientRect();
     const answer = {left: r.left, top: r.top, width: r.width, height: r.height, view_width: innerWidth, view_height: innerHeight};
     if (fillable(t.el)) {
       t.kept.before = valueOf(t.el) || '';
@@ -866,8 +921,7 @@
     if (t.error) return t;
     if (!(x >= 0 && y >= 0 && x < innerWidth && y < innerHeight)) return {error: 'stale_target', why: 'offscreen: scroll, read, then act'};
     const top = fromPoint(x, y);
-    const el = t.el;
-    if (!top || (top !== el && !inside(el, top) && !(el.tagName === 'LABEL' && el.control === top))) return {error: 'stale_target', why: coveredBy(top)};
+    if (!onTop(t.el, top)) return {error: 'stale_target', why: coveredBy(top)};
     return {};
   }
 
@@ -907,12 +961,54 @@
     }
     return true;
   }
-  function wheelable(x, y) {
+  // Whether the wheel may turn at (x, y), and turns `box` there (the
+  // page's own scroll when there's none).
+  function wheelable(x, y, box) {
     if (!(x >= 0 && y >= 0 && x < innerWidth && y < innerHeight)) return false;
     const top = deepFromPoint(x, y);
     const active = document.activeElement;
     const onFocused = !!active && active !== document.body && active !== document.documentElement && (active === top || active.contains(top));
-    return !!top && !top.closest(UNWHEELED) && !onFocused && pageScrolls(top);
+    return !!top && !top.closest(UNWHEELED) && !onFocused && (box ? scroller(top) === box : pageScrolls(top));
+  }
+
+  // A box that scrolls on its own, up and down.
+  function scrollsItself(e) {
+    return /(auto|scroll|overlay)/.test(getComputedStyle(e).overflowY) && e.scrollHeight > e.clientHeight + 1;
+  }
+  // The box around `el` that scrolls it, if not the page.
+  function scroller(el) {
+    for (let e = parentOf(el); e && e !== document.body && e !== document.documentElement; e = parentOf(e)) if (scrollsItself(e)) return e;
+    return null;
+  }
+  const DIALOGS = '[role=dialog],[role=alertdialog],[aria-modal=true],dialog[open]';
+  // What a person's wheel turns instead of the page: with a dialog open,
+  // or the page kept from scrolling, the box that scrolls most of what
+  // shows (a dialog's form, say). None when the page's own scroll is it.
+  function turnsInstead() {
+    const dialog = deepQuery(DIALOGS).some(visible);
+    if (!dialog && !scrollBlocked()) return null;
+    const hits = new Map();
+    for (let i = 1; i < 8; i++) {
+      for (let j = 1; j < 8; j++) {
+        const top = deepFromPoint(innerWidth * i / 8, innerHeight * j / 8);
+        const box = top && scroller(top);
+        if (box && (!dialog || box.closest(DIALOGS) || (box.matches && box.matches(DIALOGS)))) hits.set(box, (hits.get(box) || 0) + 1);
+      }
+    }
+    return [...hits].sort((a, b) => b[1] - a[1]).map((hit) => hit[0])[0] || null;
+  }
+  // A place in `box` (or the page) where the wheel may turn, near (x, y)
+  // when that still may.
+  function spotIn(box, x, y) {
+    if (Number.isFinite(x) && Number.isFinite(y) && wheelable(x, y, box)) return {x, y};
+    const r = box ? box.getBoundingClientRect() : {left: 0, top: 0, width: innerWidth, height: innerHeight};
+    for (const fy of [0.5, 0.35, 0.65, 0.2, 0.8, 0.1, 0.9]) {
+      for (const fx of [0.5, 0.3, 0.7, 0.15, 0.85]) {
+        const px = Math.round(r.left + r.width * fx), py = Math.round(r.top + r.height * fy);
+        if (wheelable(px, py, box)) return {x: px, y: py};
+      }
+    }
+    return null;
   }
 
   // Where the wheel turns: (x, y) if it still may, or another such place;
@@ -923,25 +1019,32 @@
   function clearSpot(id) {
     const t = known(id);
     if (t.error) return t;
-    if (!visible(t.el)) return {error: 'stale_target', why: 'hidden'};
-    const r = t.el.getBoundingClientRect();
-    const x = Math.min(Math.max(r.left + r.width / 2, 0), innerWidth - 1), y = r.top + r.height / 2;
-    if (inViewport(r) && y >= 0 && y < innerHeight) {
-      const top = fromPoint(x, y);
-      if (top && (top === t.el || inside(t.el, top))) return {by: 0};
+    const shown = face(t.el);
+    if (!visible(shown)) return {error: 'stale_target', why: 'hidden'};
+    const r = shown.getBoundingClientRect();
+    // Below what its own box (a dialog's form) shows: that box turns,
+    // under the wheel there.
+    const box = scroller(shown);
+    if (box) {
+      const b = box.getBoundingClientRect();
+      const middle = r.top + r.height / 2;
+      if (middle < Math.max(b.top, 0) || middle > Math.min(b.bottom, innerHeight)) {
+        const spot = spotIn(box);
+        if (spot) return {by: Math.round(middle - (Math.max(b.top, 0) + Math.min(b.bottom, innerHeight)) / 2), x: spot.x, y: spot.y};
+      }
     }
+    const x = Math.min(Math.max(r.left + r.width / 2, 0), innerWidth - 1), y = r.top + r.height / 2;
+    if (inViewport(r) && y >= 0 && y < innerHeight && onTop(t.el, fromPoint(x, y))) return {by: 0};
     return {by: Math.round(y - innerHeight / 2)};
   }
 
   function wheelSpot(x, y) {
-    const where = {scroll_y: Math.round(scrollY), scroll_max: Math.max(0, Math.round(document.documentElement.scrollHeight - innerHeight)), view_width: innerWidth, view_height: innerHeight};
-    if (Number.isFinite(x) && Number.isFinite(y) && wheelable(x, y)) return Object.assign(where, {x, y});
-    for (const fy of [0.5, 0.35, 0.65, 0.2, 0.8]) {
-      for (const fx of [0.5, 0.3, 0.7, 0.15, 0.85]) {
-        const px = Math.round(innerWidth * fx), py = Math.round(innerHeight * fy);
-        if (wheelable(px, py)) return Object.assign(where, {x: px, y: py});
-      }
-    }
+    const box = turnsInstead();
+    const where = box
+      ? {scroll_y: Math.round(box.scrollTop), scroll_max: Math.max(0, Math.round(box.scrollHeight - box.clientHeight)), view_width: innerWidth, view_height: innerHeight}
+      : {scroll_y: Math.round(scrollY), scroll_max: Math.max(0, Math.round(document.documentElement.scrollHeight - innerHeight)), view_width: innerWidth, view_height: innerHeight};
+    const spot = spotIn(box, x, y);
+    if (spot) return Object.assign(where, spot);
     return {error: 'unsupported_target', why: 'nowhere on the page turns its own scroll without touching a field, a list or a frame: the person scrolls it'};
   }
 
@@ -1009,7 +1112,65 @@
     return {cookies, personal: personal(root), buttons: buttonsIn(root), switches: switchesIn(root)};
   }
 
+  // The picture an element shows: an image, or the largest one inside it.
+  function imageOf(el) {
+    if (el instanceof HTMLImageElement) return el;
+    let largest = null, area = 0;
+    for (const img of el.querySelectorAll('img')) {
+      if (!visible(img)) continue;
+      const r = img.getBoundingClientRect();
+      if (r.width * r.height > area) { largest = img; area = r.width * r.height; }
+    }
+    return largest;
+  }
+
+  // Where a picture comes from: the web (its address, for Claktory to fetch
+  // as any file), or the page itself (a blob: of this top page's own origin,
+  // or a data: image), which `save` saves; never anything else.
+  function pictureSource(id) {
+    const t = known(id);
+    if (t.error) return t;
+    const img = imageOf(t.el);
+    if (!img) return {kind: 'none'};
+    if (!visible(img)) return {error: 'stale_target', why: 'hidden'};
+    const src = img.currentSrc || img.src || '';
+    let url;
+    try { url = new URL(src); } catch { return {kind: 'other'}; }
+    if (url.protocol === 'https:' || url.protocol === 'http:') return {kind: 'web', src: url.href};
+    if (url.protocol === 'data:' && /^data:image\//i.test(src)) return {kind: 'made', src};
+    if (url.protocol === 'blob:' && window === window.top && url.origin === location.origin) return {kind: 'made', src};
+    return {kind: 'other'};
+  }
+
+  // Saves a picture the page made, as a person's Save Image does: a link
+  // made in this isolated world and clicked at once, never added to the
+  // page's document, so the page never sees it or changes where it goes.
+  // Clicked by its event: an errand's click() only notes where an element
+  // is, for the browser's own input.
+  function savePicture(id) {
+    const source = pictureSource(id);
+    if (source.error) return source;
+    if (source.kind !== 'made') return {error: 'unsupported_target', why: 'that image can\'t be saved from the page: see it with browser_screenshot'};
+    const a = document.createElement('a');
+    a.href = source.src;
+    a.download = '';
+    a.dispatchEvent(new MouseEvent('click'));
+    return {};
+  }
+
+  // A link that opens a new tab: its address, which an errand opens in the
+  // tab it drives instead, since Claktory's browser keeps to that one.
+  function tabLink(el) {
+    const a = el.closest('a[href]');
+    return a && a.target && a.target !== '_self' && /^https?:$/.test(a.protocol) ? a.href : null;
+  }
+
   function errandOp(cmd) {
+    if (cmd.op === 'image' && typeof cmd.target === 'string') {
+      const source = pictureSource(cmd.target);
+      return source.kind === 'made' ? {kind: 'made'} : source;
+    }
+    if (cmd.op === 'save' && typeof cmd.target === 'string') return savePicture(cmd.target);
     if (cmd.op === 'covers') return covers();
     if (cmd.op === 'frame_buttons') return frameButtons();
     if (cmd.op === 'aim' && typeof cmd.target === 'string') return aim(cmd.target);
@@ -1018,12 +1179,16 @@
     if (cmd.op === 'typed' && typeof cmd.target === 'string' && typeof cmd.text === 'string') return typed(cmd.target, cmd.text);
     if (cmd.op === 'wheel_spot') return wheelSpot(cmd.x, cmd.y);
     if (cmd.op === 'clear_spot' && typeof cmd.target === 'string') return clearSpot(cmd.target);
+    if (cmd.op === 'tab_link' && typeof cmd.target === 'string') {
+      const found = known(cmd.target);
+      return found.error ? found : {href: tabLink(found.el)};
+    }
     return null;
   }
 
   function run(cmd) {
     if (!cmd || typeof cmd !== 'object') return {error: 'bad_command'};
-    if (globalThis.__claktoryErrand) {
+    if (ERRAND) {
       const answer = errandOp(cmd);
       if (answer) return answer;
     }
@@ -1037,9 +1202,8 @@
     if (cmd.op === 'act' && kind && typeof cmd.target === 'string') return act(cmd.target, kind, text);
     // An errand's fill from the vault (#435 W6): the target, still the one
     // read and where the person would see it, held for Claktory to fill by
-    // node. Only in an errand's own isolated world, which sets
-    // __claktoryFills; the page can't reach that world's globalThis.
-    if (cmd.op === 'element' && globalThis.__claktoryFills && typeof cmd.target === 'string') {
+    // node. Only in an errand's reader.
+    if (cmd.op === 'element' && ERRAND && typeof cmd.target === 'string') {
       const t = check(cmd.target);
       if (t.error) return t;
       globalThis.__claktoryElement = t.el;

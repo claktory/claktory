@@ -183,6 +183,16 @@ class _AppZoomState extends State<AppZoom> {
       // The View menu's Focus on Needs You (⇧⌘N), on the Claktory shown.
       case 'focusMode':
         setFocusMode(zoom.backend, !focusModeOf(zoom.backend).value);
+      // The app menu's Check for Updates…: the Claktory shown checks, and
+      // Settings opens at its Version row, where the answer shows.
+      case 'checkForUpdates':
+        unawaited(zoom.backend.checkForUpdates().catchError((Object _) {}));
+        if (focusModeOf(zoom.backend).value) {
+          setFocusMode(zoom.backend, false);
+        }
+        if (mounted) {
+          AppScope.openSettingsAt(context, 'general', setting: 'version');
+        }
     }
   }
 

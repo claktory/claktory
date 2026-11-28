@@ -576,6 +576,7 @@ class SettingsLink extends StatefulWidget {
     this.setting = '',
     required this.style,
     this.onOpen,
+    this.inCard = false,
   });
 
   final String before;
@@ -585,6 +586,10 @@ class SettingsLink extends StatefulWidget {
   final String setting;
   final TextStyle style;
   final VoidCallback? onOpen;
+
+  /// In a request's card, where links are in the link colour, underlined
+  /// faintly at rest and fully under the pointer, and not at all on touch.
+  final bool inCard;
 
   @override
   State<SettingsLink> createState() => _SettingsLinkState();
@@ -610,7 +615,18 @@ class _SettingsLinkState extends State<SettingsLink> {
     final palette = Palette.of(context);
     // Underlined at rest, as the app's other quiet links, so it reads as
     // one where there's no pointer to find it.
-    final color = _hovered ? palette.text : palette.textMuted;
+    final color = widget.inCard
+        ? palette.link
+        : _hovered
+        ? palette.text
+        : palette.textMuted;
+    final underline = !widget.inCard
+        ? color
+        : touchFirst(context)
+        ? null
+        : _hovered
+        ? palette.link
+        : palette.link.withValues(alpha: 0.4);
     return Text.rich(
       TextSpan(
         style: widget.style,
@@ -625,8 +641,10 @@ class _SettingsLinkState extends State<SettingsLink> {
             style: TextStyle(
               color: color,
               fontWeight: FontWeight.w500,
-              decoration: TextDecoration.underline,
-              decorationColor: color,
+              decoration: underline == null
+                  ? TextDecoration.none
+                  : TextDecoration.underline,
+              decorationColor: underline,
             ),
           ),
           if (widget.after.isNotEmpty) TextSpan(text: widget.after),

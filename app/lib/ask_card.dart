@@ -13,20 +13,26 @@ import 'card_answer.dart';
 import 'card_files.dart';
 import 'characters/character.dart';
 import 'command_card.dart';
+import 'review_tile.dart' show ReviewFileTile;
 import 'controls.dart';
 import 'errands/tab_screens.dart' show showCheckView;
 import 'decision.dart';
 import 'devices.dart' show thisDeviceKind;
 import 'dictation.dart';
-import 'explorer.dart' show shortPath;
+import 'highlights.dart' show Glow;
 import 'extensions.dart' show logTime;
 import 'identity.dart';
+import 'ipad/link_drag.dart' show LinkDrag;
 import 'ipad/workbench.dart' show WorkbenchScope;
 import 'layout.dart' show layoutOf, open;
+import 'loopback_forward.dart' show openLink;
 import 'markdown.dart';
 import 'message_time.dart' show clockTime;
+import 'mobile/drawer.dart' show largeText;
 import 'mobile/haptics.dart' show Haptics;
+import 'mobile/header.dart' show phoneTitleTextScale;
 import 'mobile/lines.dart';
+import 'mobile/device.dart' show hardwareKeyboard;
 import 'mobile/metrics.dart';
 import 'outbox.dart' show connectionLost, decisionWaiting;
 import 'people/messages_setup.dart' show secretClipboard;
@@ -40,6 +46,7 @@ import 'pipes.dart'
         pipePeerClaktory,
         pipesLimiting;
 import 'mobile/navigation.dart' show PhoneRoutes;
+import 'mobile/needs_you_phone.dart' show phoneThumbRow;
 import 'mobile/presentation.dart' show SheetAction, showActions;
 import 'protocol/factory/v1/factory.pb.dart';
 import 'review_answer.dart' show rememberReviewReturn, rememberReviewTalk;
@@ -47,7 +54,7 @@ import 'scope.dart';
 import 'selection.dart' show SelectableArea;
 import 'taint_label.dart';
 import 'visible_codes.dart' show proseCodes;
-import 'needs_you_focus.dart' show focusModeOf, setFocusMode;
+import 'needs_you_focus.dart' show openOverStage;
 
 /// Why an answer waits, under its card.
 const askWaiting = decisionWaiting;
@@ -153,6 +160,9 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
 
   /// A procedure's finished steps are listed, not only counted.
   var _showSteps = false;
+
+  /// The step a procedure showed last, to know one reached by Done.
+  int? _stepShown;
 
   /// An Execute card with warnings: Execute was tapped once, and asks
   /// again (#494).
@@ -406,6 +416,12 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
   /// they answer again.
   String? _setAside;
 
+  /// The card's version the person has in front of them: under review in
+  /// focus mode, the one whose file the stage has shown ([ReviewShownRevision]),
+  /// so an answer made on the file as it was is refused once it changed.
+  int get _shownRevision =>
+      (mounted ? ReviewShownRevision.of(context) : null) ?? widget.ask.revision;
+
   /// [revision]: the card's version the person answered (#428), and
   /// [talkSeen], how much of its talk it showed them (#492), kept for a
   /// send again once the connection is back, so a card changed or replied
@@ -419,6 +435,7 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
     bool confirmed = false,
     String? reason,
   }) async {
+    if (!await _wordsIn()) return;
     // A no's reason from focus mode's dock goes with what's typed. Execute
     // never takes words: it runs exactly what it shows (Fugo, #533 D2).
     // Nor does an errand step's Done: words go only with Can't do this,
@@ -443,7 +460,7 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
       if (_dock) throw const AnswerNotSent();
       return;
     }
-    final seen = revision ?? widget.ask.revision;
+    final seen = revision ?? _shownRevision;
     final talk = talkSeen ?? widget.ask.thread.length;
     await _send(
       (backend) async => backend.answerAsk(
@@ -493,29 +510,63 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
     int? revision,
     int? talkSeen,
   }) async {
+    if (!await _wordsIn()) return;
     final text = _text.text.trim();
     // Words, or files alone (#511).
     if (_busy || (text.isEmpty && !_holdsFiles)) {
       if (_dock) throw const AnswerNotSent();
       return;
     }
-    final seen = revision ?? widget.ask.revision;
+    final seen = revision ?? _shownRevision;
     final talk = talkSeen ?? widget.ask.thread.length;
-    await _send(
-      (backend) async => backend.answerAsk(
-        widget.agentId,
-        widget.seq,
-        text: text,
-        attachments: await _files(backend),
-        reply: true,
-        revision: seen,
-        talkSeen: talk,
-        from: widget.from,
-      ),
-      () => _reply(again: true, revision: seen, talkSeen: talk),
-      again: again,
-      said: text.isEmpty ? 'Reply' : text,
-    );
+    _replying = text;
+    try {
+      await _send(
+        (backend) async => backend.answerAsk(
+          widget.agentId,
+          widget.seq,
+          text: text,
+          attachments: await _files(backend),
+          reply: true,
+          revision: seen,
+          talkSeen: talk,
+          from: widget.from,
+        ),
+        () => _reply(again: true, revision: seen, talkSeen: talk),
+        again: again,
+        said: text.isEmpty ? 'Reply' : text,
+      );
+    } finally {
+      _replying = null;
+    }
+  }
+
+  /// The words of a reply on its way.
+  String? _replying;
+
+  /// Standing alone in a dock (focus mode), the person's reply as the
+  /// talk's newest turn, with how it stands: on its way, or sent and
+  /// waiting on its agent's answer. Null otherwise.
+  ({AskThreadMessage turn, String status})? get _replyTurn {
+    final ask = widget.ask;
+    if (!bareInDock || ask.steps.isNotEmpty || ask.withdrawn) return null;
+    final replying = _replying;
+    if (_busy && replying != null && replying.isNotEmpty) {
+      return (turn: AskThreadMessage(text: replying), status: 'Sending…');
+    }
+    if (ask.state == AskPersonState.ASK_PERSON_STATE_ANSWERED &&
+        ask.replied &&
+        ask.awaitsAgent) {
+      return (
+        turn: AskThreadMessage(
+          text: ask.answer,
+          atMs: ask.decidedMs,
+          attachments: ask.answerAttachments,
+        ),
+        status: 'Sent',
+      );
+    }
+    return null;
   }
 
   /// Ends a card with a thread, deciding nothing: what's typed goes as
@@ -525,9 +576,9 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
     int? revision,
     int? talkSeen,
   }) async {
-    if (_busy) return;
+    if (_busy || !await _wordsIn()) return;
     final text = _text.text.trim();
-    final seen = revision ?? widget.ask.revision;
+    final seen = revision ?? _shownRevision;
     final talk = talkSeen ?? widget.ask.thread.length;
     await _send(
       (backend) async => backend.answerAsk(
@@ -545,6 +596,11 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
       said: text.isNotEmpty ? text : 'Resolve',
     );
   }
+
+  /// What's being said into the field goes in first, as the person's
+  /// words with the answer; false when nothing is to be sent (the card
+  /// gone meanwhile, or a press before this one waiting on those words).
+  Future<bool> _wordsIn() => cardWordsIn(this, _text, rethrowing: _dock);
 
   /// What was being sent when the connection dropped, to send again (as
   /// it's typed then) once it's back; null when nothing waits.
@@ -673,13 +729,13 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
   }
 
   /// A question answered in a dock (focus mode's): its field, yes and no
-  /// drawn there, not on the card. Not Execute, a procedure or a pipe's
-  /// card, whose controls stay their own.
+  /// drawn there, not on the card; a procedure's step stays on the card
+  /// above them. Not Execute or a pipe's card, whose controls stay their
+  /// own.
   bool get _docked {
     final ask = widget.ask;
     return inDock &&
         !ask.hasCommand() &&
-        ask.steps.isEmpty &&
         !ask.hasPipeTrust() &&
         !ask.hasPipeApproval() &&
         // An errand's cards keep their own buttons (#435).
@@ -702,22 +758,53 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
     if (ask.steps.isNotEmpty) {
       final at = currentStep(ask);
       if (at == null) return null;
+      final name =
+          _backend?.workspace.agent(widget.agentId)?.name ?? 'the agent';
+      final tap = mounted && touchFirst(context);
+      final words = _typed || _holdsFiles;
       return CardAnswer(
         key: key,
-        docked: false,
+        docked: true,
+        field: _text,
+        placeholder: _cantAsked ? "What's in the way?" : replyPlaceholder(name),
         yes: 'Done',
         no: "Can't do this",
         busy: busy,
         error: _waiting ? null : _error,
         status: _waiting ? _error : null,
+        filesKey: _filesKey,
+        line: words
+            ? stepWordsLine(tap: tap)
+            : _cantAsked
+            ? cantAskedLine(tap: tap)
+            : at + 1 < ask.steps.length
+            ? 'The next step shows once this one is done.'
+            : '$name carries on once this is done.',
         onYes: busy
             ? null
-            : () => _fromDock(() => _answer(dismiss: false, step: at)),
+            : () => _fromDock(() async {
+                await _answer(dismiss: false, step: at);
+                // As the card's own Done: by touch the keyboard goes down,
+                // so the next step shows, and is read out.
+                if (tap && !hardwareKeyboard.value && _error == null) {
+                  FocusManager.instance.primaryFocus?.unfocus();
+                }
+              }),
+        // As the card's own: with nothing typed, the first press asks
+        // what's in the way, and the second stops there.
         onNo: busy
             ? null
-            : (reason) => _fromDock(
-                () => _answer(dismiss: true, step: at, reason: reason),
-              ),
+            : (reason) => _fromDock(() async {
+                if (reason == null && !words && !_cantAsked) {
+                  setState(() => _cantAsked = true);
+                  throw const AnswerNotSent();
+                }
+                await _answer(dismiss: true, step: at, reason: reason);
+              }),
+        onReply: busy ? null : () => _fromDock(_reply),
+        onResolve: busy || ask.thread.isEmpty
+            ? null
+            : () => _fromDock(_resolve),
       );
     }
     // A recovery-codes card has only its own two answers, no no (Fugo
@@ -821,7 +908,7 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
       key: key,
       docked: true,
       field: _text,
-      placeholder: wantsText ? 'Your answer' : replyPlaceholder(name),
+      placeholder: wantsText ? 'Your answer to $name' : replyPlaceholder(name),
       wantsText: wantsText,
       yes: wantsText ? 'Answer' : 'Approve',
       no: 'Dismiss',
@@ -837,6 +924,10 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
           : () => _fromDock(() => _answer(dismiss: false)),
       onSubmit: busy ? null : () => _fromDock(_reply),
       onNo: dismiss,
+      onReply: busy ? null : () => _fromDock(_reply),
+      onResolve: busy || ask.thread.isEmpty ? null : () => _fromDock(_resolve),
+      talkedWith: ask.approveFollowsTalk ? name : '',
+      wordsTakeYes: _wordsTakeYes,
     );
   }
 
@@ -879,85 +970,92 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
         ask.state == AskPersonState.ASK_PERSON_STATE_UNSPECIFIED;
     final dismissed = ask.state == AskPersonState.ASK_PERSON_STATE_DISMISSED;
     final decided = ask.decidedMs.toInt();
+    // Alone on focus mode's stage, under a header that says whose it is:
+    // no frame, and a question's title read first.
+    final bare = bareInDock;
+    final replyTurn = _replyTurn;
     final card = Container(
-      padding: const EdgeInsets.all(Space.l),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.06),
-        border: Border.all(
-          color: color.withValues(alpha: pending ? 0.55 : 0.25),
-        ),
-        borderRadius: BorderRadius.circular(Radii.panel),
-      ),
+      padding: bare ? EdgeInsets.zero : const EdgeInsets.all(Space.l),
+      decoration: bare
+          ? null
+          : BoxDecoration(
+              color: color.withValues(alpha: 0.06),
+              border: Border.all(
+                color: color.withValues(alpha: pending ? 0.55 : 0.25),
+              ),
+              borderRadius: BorderRadius.circular(Radii.panel),
+            ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Row(
-            children: [
-              if (agent != null) ...[
-                AgentCharacter(agent: agent, size: 20),
-                const SizedBox(width: Space.xs + 2),
+          if (!(bare && _docked))
+            Row(
+              children: [
+                if (agent != null) ...[
+                  AgentCharacter(agent: agent, size: 20),
+                  const SizedBox(width: Space.xs + 2),
+                ],
+                // The site is Claktory's reading of the page, never the
+                // agent's words.
+                if (isPayment(ask))
+                  Flexible(
+                    child: Text.rich(
+                      TextSpan(
+                        children: [
+                          TextSpan(text: '$name asks you to pay on '),
+                          TextSpan(
+                            text: paymentSite(ask),
+                            style: const TextStyle(fontWeight: FontWeight.w600),
+                          ),
+                        ],
+                      ),
+                      style: type.emphasis.copyWith(
+                        color: dismissed || ask.withdrawn
+                            ? palette.textMuted
+                            : palette.text,
+                      ),
+                    ),
+                  )
+                else
+                  Flexible(
+                    child: Text(
+                      // Answered, dismissed or taken back, it needs
+                      // nothing.
+                      ask.code
+                          ? (ask.withdrawn || !pending
+                                ? '$name needed a code'
+                                : '$name needs a code')
+                          // Whether or not two-step was asked for: the site
+                          // showed them.
+                          : isRecoveryCodes(ask)
+                          ? "$name's browser saved recovery codes"
+                          // Not an OK: the person does it themselves.
+                          : isCheck(ask)
+                          ? (ask.withdrawn || !pending
+                                ? '$name needed your help'
+                                : '$name needs your help')
+                          : ask.hasHandoff()
+                          ? (ask.withdrawn || !pending
+                                ? '$name needed your OK'
+                                : '$name needs your OK')
+                          : ask.withdrawn || !pending
+                          ? '$name asked'
+                          : ask.hasCommand()
+                          ? '$name asks to run a command'
+                          : ask.steps.isEmpty
+                          ? '$name needs your answer'
+                          : '$name needs you to do something',
+                      style: type.caption.copyWith(
+                        color: ask.withdrawn ? palette.textMuted : color,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
               ],
-              // The site is Claktory's reading of the page, never the
-              // agent's words.
-              if (isPayment(ask))
-                Flexible(
-                  child: Text.rich(
-                    TextSpan(
-                      children: [
-                        TextSpan(text: '$name asks you to pay on '),
-                        TextSpan(
-                          text: paymentSite(ask),
-                          style: const TextStyle(fontWeight: FontWeight.w600),
-                        ),
-                      ],
-                    ),
-                    style: type.emphasis.copyWith(
-                      color: dismissed || ask.withdrawn
-                          ? palette.textMuted
-                          : palette.text,
-                    ),
-                  ),
-                )
-              else
-                Flexible(
-                  child: Text(
-                    // Answered, dismissed or taken back, it needs
-                    // nothing.
-                    ask.code
-                        ? (ask.withdrawn || !pending
-                              ? '$name needed a code'
-                              : '$name needs a code')
-                        // Whether or not two-step was asked for: the site
-                        // showed them.
-                        : isRecoveryCodes(ask)
-                        ? "$name's browser saved recovery codes"
-                        // Not an OK: the person does it themselves.
-                        : isCheck(ask)
-                        ? (ask.withdrawn || !pending
-                              ? '$name needed your help'
-                              : '$name needs your help')
-                        : ask.hasHandoff()
-                        ? (ask.withdrawn || !pending
-                              ? '$name needed your OK'
-                              : '$name needs your OK')
-                        : ask.withdrawn || !pending
-                        ? '$name asked'
-                        : ask.hasCommand()
-                        ? '$name asks to run a command'
-                        : ask.steps.isEmpty
-                        ? '$name needs your answer'
-                        : '$name needs you to do something',
-                    style: type.caption.copyWith(
-                      color: ask.withdrawn ? palette.textMuted : color,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-            ],
-          ),
+            ),
           // Where the question may come from, when its agent read a pipe.
           TaintLabel(taint: ask.taint, agent: name),
-          const SizedBox(height: Space.s),
+          if (!(bare && _docked)) const SizedBox(height: Space.s),
           // A command to run (#494): Claktory's heading and the command,
           // the agent's title and body under them as its reason.
           if (ask.hasCommand())
@@ -1055,11 +1153,16 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
             ],
           ] else
             // What the agent wrote, to decide on: what reorders text shows
-            // by its code (proseCodes, Fugo).
-            Text(
-              proseCodes(ask.title),
-              style: type.emphasis.copyWith(
-                color: dismissed ? palette.textMuted : palette.text,
+            // by its code (proseCodes). Standing alone, a title grows
+            // only as far as a phone header's title, so a long word still
+            // fits a narrow column at the largest sizes.
+            MediaQuery.withClampedTextScaling(
+              maxScaleFactor: bare ? phoneTitleTextScale : double.infinity,
+              child: Text(
+                proseCodes(ask.title),
+                style: (bare ? type.title : type.emphasis).copyWith(
+                  color: dismissed ? palette.textMuted : palette.text,
+                ),
               ),
             ),
           // An admin agent's action card (#423): what Approve does, in
@@ -1141,11 +1244,13 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
             else
               ..._recoveryCodes(palette, type),
           ],
-          // A document it asks the person to review, with Review.
-          if (ask.reviewPath.isNotEmpty) ...[
+          // A document it asks the person to review, with Review; not
+          // where it's open already.
+          if (ask.reviewPath.isNotEmpty && !reviewOpenInDock) ...[
             const SizedBox(height: Space.s),
-            _ReviewFile(
+            ReviewFileTile(
               path: ask.reviewPath,
+              changed: ask.hasReviewSince(),
               // Nothing to review once its agent took it back (#407).
               onReview: ask.withdrawn
                   ? null
@@ -1184,17 +1289,24 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
           // The talk on it so far, oldest first: the person's words and
           // its agent's replies, above the card's buttons; a procedure's
           // waiting step has it just above the step (#533).
-          if (ask.thread.isNotEmpty &&
+          if ((ask.thread.isNotEmpty || replyTurn != null) &&
               !(ask.steps.isNotEmpty &&
                   !ask.withdrawn &&
                   currentStep(ask) != null)) ...[
             const SizedBox(height: Space.m),
             AskThread(
-              thread: ask.thread,
+              thread: [...ask.thread, ?replyTurn?.turn],
               agent: agent,
               name: name,
               // A procedure's: each turn about a step says which (#533).
               step: ask.steps.isEmpty ? null : 0,
+              lastStatus: replyTurn?.status,
+              newLast:
+                  replyTurn == null &&
+                      answerNewInDock &&
+                      (ask.thread.lastOrNull?.fromAgent ?? false)
+                  ? 'talk:${widget.agentId}/${widget.seq}/${ask.thread.length}'
+                  : null,
             ),
           ],
           const SizedBox(height: Space.m),
@@ -1223,7 +1335,8 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
             ...(approvesElsewhere ? const <Widget>[] : _recoveryRow(palette))
           else if (pending)
             ..._pending(palette, type, name)
-          else ...[
+          // A reply sent is the talk's newest turn already.
+          else if (replyTurn == null) ...[
             ..._decided(palette, type, color, name, dismissed, decided),
             // What it did, on the card only (never in History).
             if (ask.hasCommand() && ask.command.hasRun()) ...[
@@ -1450,6 +1563,7 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
       ),
       quiet: [
         Button(
+          filled: true,
           label: 'I saved them',
           onPressed: _busy ? null : () => _answer(dismiss: false),
         ),
@@ -1531,6 +1645,7 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
                 quiet: [
                   Builder(
                     builder: (context) => Button(
+                      filled: true,
                       label: "Can't do this…",
                       onPressed: _busy
                           ? null
@@ -1574,6 +1689,7 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
           },
           quiet: [
             Button(
+              filled: true,
               label: 'Back',
               onPressed: _busy ? null : () => setState(() => _ownWords = false),
             ),
@@ -1610,12 +1726,14 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
         quiet: [
           Builder(
             builder: (context) => Button(
+              filled: true,
               label: "Can't do this…",
               onPressed: _busy ? null : () => unawaited(_cantPay(context)),
             ),
           ),
           if (opened && page != null)
             Button(
+              filled: true,
               label: 'Open again',
               onPressed: _busy
                   ? null
@@ -1680,6 +1798,7 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
             quiet: [
               if (_confirming)
                 Button(
+                  filled: true,
                   label: 'Cancel',
                   onPressed: _busy
                       ? null
@@ -1687,6 +1806,7 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
                 )
               else
                 Button(
+                  filled: true,
                   label: 'Dismiss',
                   onPressed: _busy ? null : () => _answer(dismiss: true),
                 ),
@@ -1750,6 +1870,7 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
         quiet: [
           if (words.isNotEmpty)
             Button(
+              filled: true,
               label: _copied == null ? 'Copy' : 'Copied',
               onPressed: () => _copyUnsent(words),
             ),
@@ -1838,26 +1959,25 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
         if (widget.ask.thread.isNotEmpty) ..._talk(type, reply: false),
       ];
     }
-    // In focus mode's dock (#514): the field, yes and no are the dock's;
-    // the card keeps what Approve means after a talk, how it's going, and
-    // the files waiting.
+    // In focus mode's dock: the field, Reply, Resolve, the yes and
+    // no, and what Approve means after a talk are the dock's; the card
+    // keeps how it's going and the files waiting.
     if (_docked) {
       return [
-        ..._afterTalk(palette, type, name, below: false),
         if (_error case final error?)
           Text(
             error,
             style: type.caption.copyWith(color: _statusColor(palette)),
           ),
         _chips(),
-        if (widget.ask.thread.isNotEmpty) ..._talk(type, reply: wantsText),
       ];
     }
     // An errand's agreement or two-step card (#435 W8b): its own words on
     // the buttons and the line; a two-step one takes no reply, its words
     // going only with Can't do this.
     final errand = _errandButtons(name);
-    final reply = errand?.reply ?? true;
+    if (errand == null) return _plain(palette, type, name);
+    final reply = errand.reply;
     return [
       // The field, open from the start (Lucy's rule 4): a written answer's
       // answer, or words that turn an approval's buttons into Submit
@@ -1896,34 +2016,29 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
             final line =
                 _status ??
                 (submit
-                    ? insteadLine(errand?.verbing ?? 'approving')
+                    ? insteadLine(errand.verbing)
                     : typed && !reply
                     ? "Your words go only with Can't do this."
-                    : _afterTalkLine(name) ??
-                          errand?.line ??
-                          (widget.ask.reviewPath.isNotEmpty && !wantsText
-                              ? 'Your comments on it go to $name.'
-                              : null));
+                    : _afterTalkLine(name) ?? errand.line);
             return CardRow(
-              line: line == null
-                  ? null
-                  : CardLine(
-                      line,
-                      color: _status == null && !submit
-                          ? palette.textMuted
-                          : _statusColor(palette),
-                    ),
+              line: CardLine(
+                line,
+                color: _status == null && !submit
+                    ? palette.textMuted
+                    : _statusColor(palette),
+              ),
               quiet: [
                 if (!submit)
                   Button(
-                    label: errand?.no ?? 'Dismiss',
+                    filled: true,
+                    label: errand.no,
                     onPressed: _busy ? null : () => _answer(dismiss: true),
                   ),
               ],
               primary: submit
                   ? SubmitButton(onPressed: _busy ? null : _reply)
                   : Button(
-                      label: errand?.yes ?? (wantsText ? 'Answer' : 'Approve'),
+                      label: errand.yes,
                       primary: true,
                       onPressed: _busy || (wantsText && !typed)
                           ? null
@@ -1938,6 +2053,122 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
       if (widget.ask.thread.isNotEmpty) ..._talk(type, reply: wantsText),
     ];
   }
+
+  /// A plain request's answer: the field with Reply beside it, which sends
+  /// what's typed deciding nothing (Return too, from a keyboard); then
+  /// Resolve once there's been a talk, the line, Dismiss and the yes, which
+  /// take what's typed as the person's comment. A request that does only
+  /// what it shows (an action card) takes no words with its yes: Reply
+  /// sends them.
+  List<Widget> _plain(Palette palette, TypeScale type, String name) {
+    final ask = widget.ask;
+    final wantsText = ask.wantsText;
+    final yes = wantsText ? 'Answer' : 'Approve';
+    final takes = _wordsTakeYes;
+    Widget reply({Widget? attach}) => ReplyButton(
+      controller: _text,
+      onReply: _busy ? null : _reply,
+      holdsFiles: _holdsFiles,
+      attach: attach,
+    );
+    // A phone at the largest text has no room beside the field: Reply
+    // joins the row.
+    final replyInRow = isPhoneLayout(context) && largeText(context);
+    return [
+      CardAnswerBlock(
+        focus: _focus,
+        field: (_) => _dropping(
+          name,
+          DecisionComment(
+            controller: _text,
+            agent: name,
+            enabled: !_busy,
+            focusNode: _focus,
+            placeholder: wantsText ? 'Your answer' : null,
+            onSubmit: _reply,
+            above: _changedLine(name),
+            keep: _keep(name),
+            attach: replyInRow ? _attach() : reply(attach: _attach()),
+            files: _chips(),
+            holdsFiles: _holdsFiles,
+          ),
+        ),
+        row: CommentTyped(
+          controller: _text,
+          builder: (context, typed) {
+            final words = typed && !wantsText;
+            final line =
+                _status ??
+                (words
+                    ? takes
+                          ? wordsGoLine(
+                              yes,
+                              'Dismiss',
+                              tap: touchFirst(context),
+                            )
+                          : wordsCantGoLine(yes)
+                    : typed
+                    ? null
+                    : _afterTalkLine(name) ??
+                          (ask.reviewPath.isNotEmpty && !wantsText
+                              ? 'Your comments on it go to $name.'
+                              : null));
+            final phone = isPhoneLayout(context);
+            final resolve = ask.thread.isEmpty
+                ? null
+                : HoverCard(
+                    card: (context) => const Text('Close without deciding'),
+                    child: Button(
+                      filled: true,
+                      label: 'Resolve',
+                      semanticLabel: 'Resolve: close without deciding',
+                      onPressed: _busy ? null : _resolve,
+                    ),
+                  );
+            final row = CardRow(
+              line: line == null
+                  ? null
+                  : CardLine(
+                      line,
+                      color: _status == null
+                          ? palette.textMuted
+                          : _statusColor(palette),
+                    ),
+              quiet: [
+                Button(
+                  filled: true,
+                  label: 'Dismiss',
+                  onPressed: _busy ? null : () => _answer(dismiss: true),
+                ),
+                if (replyInRow) reply(),
+                if (phone) ?resolve,
+              ],
+              primary: Button(
+                label: yes,
+                primary: true,
+                onPressed: _busy || (wantsText && !typed) || (words && !takes)
+                    ? null
+                    : () => _answer(dismiss: false),
+              ),
+            );
+            if (resolve == null || phone) return row;
+            // Resolve leads the row, apart from the answer's buttons.
+            return Row(
+              children: [
+                resolve,
+                const SizedBox(width: Space.m),
+                Expanded(child: row),
+              ],
+            );
+          },
+        ),
+      ),
+    ];
+  }
+
+  /// Whether what's typed goes with the yes: not on a request that does
+  /// exactly what it shows (an action card).
+  bool get _wordsTakeYes => widget.ask.actionDescription.isEmpty;
 
   /// What answering means after a talk on the card (#492): agreeing with
   /// where it ended, when the agent's reply came after the card's words
@@ -1972,7 +2203,7 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
     if (ask.approveFollowsTalk) {
       return ask.wantsText
           ? "Your answer follows $name's last reply."
-          : "Approve means you agree with $name's last reply.";
+          : agreesLine('Approve', name);
     }
     if (ask.thread.isNotEmpty &&
         (ask.actionDescription.isNotEmpty ||
@@ -2027,12 +2258,63 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
     ];
     if (pending && at != null) {
       final step = steps[at];
+      // Reached by Done here, the step glows once where the last one was.
+      final arrived = _stepShown != null && at > _stepShown!;
+      _stepShown = at;
+      final address = stepAddress(step.text);
+      final keyboard = !touchFirst(context) || hardwareKeyboard.value;
+      final stepWords = Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            'Step ${at + 1} of ${steps.length}',
+            style: type.caption.copyWith(
+              color: color,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: Space.xs),
+          for (final (i, part) in askBodyParts(step.text).indexed) ...[
+            if (i > 0) const SizedBox(height: Space.s),
+            part.command
+                ? CommandBlock(part.text)
+                : Markdown(proseCodes(part.text), color: palette.text),
+          ],
+          if (address != null) ...[
+            const SizedBox(height: Space.s),
+            _StepAddress(address: address),
+          ],
+        ],
+      );
+      Future<void> done() async {
+        await _answer(dismiss: false, step: at);
+        if (!mounted) return;
+        // Felt, as an approval is.
+        if (isPhoneLayout(context) && _error == null) {
+          unawaited(Haptics.success());
+        }
+        // With a keyboard the next step's note can be typed at once; by
+        // touch the keyboard goes down and the next step is read out.
+        if (keyboard) {
+          _focus.requestFocus();
+        } else {
+          _focus.unfocus();
+        }
+      }
+
+      Widget reply({Widget? attach}) => ReplyButton(
+        controller: _text,
+        onReply: _busy ? null : _reply,
+        holdsFiles: _holdsFiles,
+        attach: attach,
+      );
+      final replyInRow = isPhoneLayout(context) && largeText(context);
       return [
         if (finished.isNotEmpty) ...[
           _StepsToggle(
             label: finished.length == 1
-                ? '1 step done'
-                : '${finished.length} steps done',
+                ? '✓ 1 step done'
+                : '✓ ${finished.length} steps done',
             open: _showSteps,
             onTap: () => setState(() => _showSteps = !_showSteps),
           ),
@@ -2051,87 +2333,89 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
           ),
           const SizedBox(height: Space.m),
         ],
-        Text(
-          'Step ${at + 1} of ${steps.length}',
-          style: type.caption.copyWith(
+        if (arrived)
+          _NewTurn(
+            key: ValueKey(at),
+            highlight: 'step:${widget.agentId}/${widget.seq}/$at',
             color: color,
-            fontWeight: FontWeight.w600,
-          ),
-        ),
-        const SizedBox(height: Space.xs),
-        for (final (i, part) in askBodyParts(step.text).indexed) ...[
-          if (i > 0) const SizedBox(height: Space.s),
-          part.command
-              ? CommandBlock(part.text)
-              : Markdown(proseCodes(part.text), color: palette.text),
-        ],
-        const SizedBox(height: Space.m),
-        // The field, open from the start (Lucy's rule 4). Return in it is
-        // Send, once something is typed: never Done (#533 N1).
-        CardAnswerBlock(
-          focus: _focus,
-          field: (_) => _dropping(
-            name,
-            DecisionComment(
+            child: Semantics(liveRegion: !keyboard, child: stepWords),
+          )
+        else
+          stepWords,
+        // In focus mode's dock, the field and the row are the dock's.
+        if (_docked) ...[
+          if (_error case final error?) ...[
+            const SizedBox(height: Space.s),
+            Text(
+              error,
+              style: type.caption.copyWith(color: _statusColor(palette)),
+            ),
+          ],
+          _chips(),
+        ] else ...[
+          const SizedBox(height: Space.m),
+          // The field, open from the start. Return in it replies, leaving
+          // the step open: never Done, which can't be taken back.
+          CardAnswerBlock(
+            focus: _focus,
+            field: (_) => _dropping(
+              name,
+              DecisionComment(
+                controller: _text,
+                agent: name,
+                enabled: !_busy,
+                focusNode: _focus,
+                onSubmit: _reply,
+                // Can't do this pressed with nothing typed: what it asks.
+                placeholder: _cantAsked ? "What's in the way?" : null,
+                above: _changedLine(name),
+                keep: _keep(name),
+                attach: replyInRow ? _attach() : reply(attach: _attach()),
+                files: _chips(),
+                holdsFiles: _holdsFiles,
+              ),
+            ),
+            row: CommentTyped(
               controller: _text,
-              agent: name,
-              enabled: !_busy,
-              focusNode: _focus,
-              onSubmit: _reply,
-              // Can't do this pressed with nothing typed: what it asks.
-              placeholder: _cantAsked ? "What's in the way?" : null,
-              above: _changedLine(name),
-              keep: _keep(name),
-              attach: _attach(),
-              files: _chips(),
-              holdsFiles: _holdsFiles,
+              builder: (context, typed) {
+                final words = typed || _holdsFiles;
+                final tap = touchFirst(context);
+                return CardRow(
+                  // "The next step shows once…" only: a hint, quieter than a status.
+                  quietLine: _status == null && !words && !_cantAsked,
+                  line: CardLine(
+                    _status ??
+                        (words
+                            ? stepWordsLine(tap: tap)
+                            : _cantAsked
+                            ? cantAskedLine(tap: tap)
+                            : at + 1 < steps.length
+                            ? 'The next step shows once this one is done.'
+                            : '$name carries on once this is done.'),
+                    color: _status == null
+                        ? palette.textMuted
+                        : _statusColor(palette),
+                  ),
+                  quiet: [
+                    Button(
+                      label: "Can't do this",
+                      filled: true,
+                      onPressed: _busy ? null : () => _cant(at),
+                    ),
+                    if (replyInRow) reply(),
+                  ],
+                  primary: Button(
+                    label: 'Done',
+                    primary: true,
+                    onPressed: _busy ? null : () => unawaited(done()),
+                  ),
+                );
+              },
             ),
           ),
-          row: CommentTyped(
-            controller: _text,
-            builder: (context, typed) {
-              final send = typed || _holdsFiles;
-              final done = Button(
-                label: 'Done',
-                primary: !send,
-                onPressed: _busy
-                    ? null
-                    : () => _answer(dismiss: false, step: at),
-              );
-              return CardRow(
-                // "The next step shows once…" only: a hint (Lucy 45566).
-                quietLine: _status == null && !send,
-                line: CardLine(
-                  _status ??
-                      (send
-                          ? 'Send gives $name your '
-                                '${typed ? 'words' : 'files'}. Step ${at + 1} '
-                                "waits for $name's answer."
-                          : at + 1 < steps.length
-                          ? 'The next step shows once this one is done.'
-                          : '$name carries on once this is done.'),
-                  color: _statusColor(palette),
-                ),
-                quiet: [
-                  Button(
-                    label: "Can't do this",
-                    onPressed: _busy ? null : () => _cant(at),
-                  ),
-                  if (send) done,
-                ],
-                primary: send
-                    ? Button(
-                        label: 'Send',
-                        primary: true,
-                        onPressed: _busy ? null : _reply,
-                      )
-                    : done,
-              );
-            },
-          ),
-        ),
-        // Send replies, so only Resolve, once there's a talk.
-        if (ask.thread.isNotEmpty) ..._talk(type, reply: false),
+          // Reply is beside the field, so only Resolve, once there's a talk.
+          if (ask.thread.isNotEmpty) ..._talk(type, reply: false),
+        ],
       ];
     }
     // Decided: every step done, stopped at one, or left to the agent.
@@ -2331,9 +2615,19 @@ class AskThread extends StatelessWidget {
     required this.agent,
     required this.name,
     this.step,
+    this.lastStatus,
+    this.newLast,
   });
 
   final List<AskThreadMessage> thread;
+
+  /// How the last turn, the person's, stands: "Sending…", "Sent".
+  final String? lastStatus;
+
+  /// Set when the last turn is its agent's answer, come since the person
+  /// last answered: marked New in its color, it glows once under this
+  /// highlight key.
+  final String? newLast;
 
   /// On a procedure (#533), the step it waits at (1-based), or 0 once it
   /// doesn't: a turn about another step says which, "On step 1". Null on
@@ -2348,7 +2642,6 @@ class AskThread extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
     final type = TypeScale.of(context);
-    final agent = this.agent;
     return Container(
       padding: const EdgeInsets.only(top: Space.s),
       decoration: BoxDecoration(
@@ -2360,66 +2653,136 @@ class AskThread extends StatelessWidget {
           for (final (i, message) in thread.indexed)
             Padding(
               padding: EdgeInsets.only(top: i == 0 ? 0 : Space.s),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.only(top: 1),
-                    child: message.fromAgent && agent != null
-                        ? AgentCharacter(agent: agent, size: 16)
-                        : message.fromAgent
-                        ? const SizedBox.square(dimension: 16)
-                        : const PersonAvatar(size: 16),
-                  ),
-                  const SizedBox(width: Space.xs + 2),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Text.rich(
-                          TextSpan(
-                            children: [
-                              TextSpan(
-                                text: message.fromAgent ? name : 'You',
-                                style: TextStyle(
-                                  color: palette.textMuted,
-                                  fontWeight: FontWeight.w500,
-                                ),
-                              ),
-                              if (message.atMs > 0)
-                                TextSpan(
-                                  text:
-                                      ' · ${cardTime(context, message.atMs.toInt())}',
-                                  style: TextStyle(color: palette.textFaint),
-                                ),
-                              if (step != null &&
-                                  message.step > 0 &&
-                                  message.step != step)
-                                TextSpan(
-                                  text: ' · On step ${message.step}',
-                                  style: TextStyle(color: palette.textFaint),
-                                ),
-                            ],
-                          ),
-                          style: type.caption,
-                        ),
-                        if (message.text.isNotEmpty)
-                          Markdown(
-                            proseCodes(message.text),
-                            color: palette.text,
-                          ),
-                        // The person's files on that turn (#511).
-                        CardSentFiles(message.attachments),
-                      ],
-                    ),
-                  ),
-                ],
+              child: _turn(
+                context,
+                message,
+                last: i == thread.length - 1,
+                palette: palette,
+                type: type,
               ),
             ),
         ],
       ),
     );
   }
+
+  Widget _turn(
+    BuildContext context,
+    AskThreadMessage message, {
+    required bool last,
+    required Palette palette,
+    required TypeScale type,
+  }) {
+    final agent = this.agent;
+    final status = last && !message.fromAgent ? lastStatus : null;
+    final fresh = last && message.fromAgent ? newLast : null;
+    final color = agentColor(agent?.color ?? 'slate');
+    final turn = Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(top: 1),
+          child: message.fromAgent && agent != null
+              ? AgentCharacter(agent: agent, size: 16)
+              : message.fromAgent
+              ? const SizedBox.square(dimension: 16)
+              : const PersonAvatar(size: 16),
+        ),
+        const SizedBox(width: Space.xs + 2),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text.rich(
+                TextSpan(
+                  children: [
+                    TextSpan(
+                      text: message.fromAgent ? name : 'You',
+                      style: TextStyle(
+                        color: palette.textMuted,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                    if (message.atMs > 0)
+                      TextSpan(
+                        text: ' · ${cardTime(context, message.atMs.toInt())}',
+                        style: TextStyle(color: palette.textFaint),
+                      ),
+                    if (step != null &&
+                        message.step > 0 &&
+                        message.step != step)
+                      TextSpan(
+                        text: ' · On step ${message.step}',
+                        style: TextStyle(color: palette.textFaint),
+                      ),
+                    if (status != null)
+                      TextSpan(
+                        text: ' · $status',
+                        style: TextStyle(color: palette.textFaint),
+                      ),
+                    if (fresh != null)
+                      TextSpan(
+                        text: ' · New',
+                        style: TextStyle(
+                          color: color,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                  ],
+                ),
+                style: type.caption,
+              ),
+              if (message.text.isNotEmpty)
+                Markdown(proseCodes(message.text), color: palette.text),
+              // The person's files on that turn.
+              CardSentFiles(message.attachments),
+            ],
+          ),
+        ),
+      ],
+    );
+    if (fresh == null) return turn;
+    return _NewTurn(highlight: fresh, color: color, child: turn);
+  }
+}
+
+/// An agent's answer that came since the person last answered: it glows
+/// once, the first time it's shown under [highlight] while the app runs.
+class _NewTurn extends StatefulWidget {
+  const _NewTurn({
+    super.key,
+    required this.highlight,
+    required this.color,
+    required this.child,
+  });
+
+  final String highlight;
+  final Color color;
+  final Widget child;
+
+  /// The answers that glowed already.
+  static final _glowed = <String>{};
+
+  @override
+  State<_NewTurn> createState() => _NewTurnState();
+}
+
+class _NewTurnState extends State<_NewTurn> {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_NewTurn._glowed.add(widget.highlight)) return;
+      AppScope.of(context).highlights.glow(widget.highlight, [widget.color]);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => Glow(
+    store: AppScope.of(context).highlights,
+    matches: (key) => key == widget.highlight,
+    child: widget.child,
+  );
 }
 
 /// A card its agent took back once it no longer applied (#407): "Withdrawn
@@ -2868,9 +3231,15 @@ void openReview(
   ({int seq, int talkSeen})? card,
 }) {
   if (card != null) rememberReviewTalk(agentId, card.seq, card.talkSeen);
-  // From focus mode's stage: the conversation, where the file opens.
-  final claktory = AppScope.of(context);
-  if (focusModeOf(claktory).value) setFocusMode(claktory, false);
+  // In focus mode, over its stage, answering its request.
+  if (openOverStage(
+    context,
+    path,
+    agentId: agentId,
+    review: card == null ? null : (agentId: agentId, seq: card.seq),
+  )) {
+    return;
+  }
   // On a phone, a page over what shows (Needs you stays under it, for
   // Back), with the review's bar at its foot.
   if (PhoneRoutes.of(context)?.showFile(agentId, path) ?? false) return;
@@ -2896,67 +3265,6 @@ void openReview(
     if (agent.layoutFocus == opened.paneId) return;
     await backend.setLayout(agentId, opened.root, focus: opened.paneId);
   }());
-}
-
-/// The file a review ask is about: its glyph, name and folder, and Review,
-/// which opens it beside the asking agent's conversation, expanded.
-class _ReviewFile extends StatelessWidget {
-  const _ReviewFile({required this.path, required this.onReview});
-
-  final String path;
-
-  /// Null where there's nothing to review: the file only, no Review.
-  final VoidCallback? onReview;
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = Palette.of(context);
-    final type = TypeScale.of(context);
-    final slash = path.lastIndexOf('/');
-    final name = slash < 0 ? path : path.substring(slash + 1);
-    final folder = slash <= 0 ? '' : shortPath(path.substring(0, slash));
-    final onReview = this.onReview;
-    final lead = Row(
-      children: [
-        FileGlyph(color: palette.textMuted),
-        const SizedBox(width: Space.s),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                name,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: type.label.copyWith(color: palette.text),
-              ),
-              if (folder.isNotEmpty)
-                Text(
-                  folder,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: type.caption.copyWith(color: palette.textFaint),
-                ),
-            ],
-          ),
-        ),
-      ],
-    );
-    return Container(
-      padding: const EdgeInsets.fromLTRB(Space.m, Space.s, Space.s, Space.s),
-      decoration: BoxDecoration(
-        color: palette.canvas,
-        border: Border.all(color: palette.hairline),
-        borderRadius: BorderRadius.circular(Radii.control),
-      ),
-      child: onReview == null
-          ? lead
-          : ActionLine(
-              lead: lead,
-              action: Button(label: 'Review', onPressed: onReview),
-            ),
-    );
-  }
 }
 
 /// Shows or hides a procedure's steps: [label], and whether they show.
@@ -2989,25 +3297,33 @@ class _StepsToggle extends StatelessWidget {
               minHeight: touchFirst(context) ? Metrics.of(context).target : 0,
             ),
             alignment: AlignmentDirectional.centerStart,
-            // One text, so it wraps at the largest sizes.
+            // One text, so it wraps at the largest sizes: the count, then
+            // Show or Hide as a link, since it acts on the text.
             child: Text.rich(
               TextSpan(
                 children: [
                   TextSpan(
                     text: label,
                     style: TextStyle(
-                      color: hovered ? palette.text : palette.textMuted,
+                      color: palette.textMuted,
                       fontWeight: FontWeight.w500,
-                      // A link at rest too, not only on hover (Illuso).
-                      decoration: TextDecoration.underline,
-                      decorationColor: hovered
-                          ? palette.text
-                          : palette.textMuted,
                     ),
                   ),
                   TextSpan(
-                    text: open ? '  Hide' : '  Show',
+                    text: ' · ',
                     style: TextStyle(color: palette.textFaint),
+                  ),
+                  TextSpan(
+                    text: open ? 'Hide' : 'Show',
+                    style: TextStyle(
+                      color: palette.link,
+                      decoration: touchFirst(context)
+                          ? null
+                          : TextDecoration.underline,
+                      decorationColor: hovered
+                          ? palette.link
+                          : palette.link.withValues(alpha: 0.4),
+                    ),
                   ),
                 ],
               ),
@@ -3016,6 +3332,106 @@ class _StepsToggle extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// The line once words are typed on a step: they go with either button,
+/// and Reply sends them on their own.
+String stepWordsLine({required bool tap}) => tap
+    ? "Your words go with Done or Can't do this, or tap Reply to send them "
+          'and leave the step open.'
+    : "Your words go with Done or Can't do this. ↩ replies and leaves the "
+          'step open.';
+
+/// The line after Can't do this was pressed with nothing typed.
+String cantAskedLine({required bool tap}) =>
+    "Say what's in the way, or ${tap ? 'tap' : 'click'} Can't do this again "
+    'to stop without saying why.';
+
+/// The first web address in a step's text, bare or a Markdown link's, and
+/// its button's label: the link's words as the agent wrote them when
+/// they're short and on one line, else "Open" and the address's host.
+({Uri address, String label})? stepAddress(String text) {
+  final link = RegExp(r'\[([^\]\n]+)\]\((https://[^)\s]+)\)').firstMatch(text);
+  final bare = RegExp(r'https://[^\s<>()\[\]"\x27`]+').firstMatch(text);
+  final linked = link != null && (bare == null || link.start <= bare.start);
+  var written = linked ? link.group(2)! : bare?.group(0);
+  if (written == null) return null;
+  while (written!.isNotEmpty &&
+      '.,:;!?'.contains(written[written.length - 1])) {
+    written = written.substring(0, written.length - 1);
+  }
+  final address = Uri.tryParse(written);
+  if (address == null || address.host.isEmpty) return null;
+  final words = linked ? link.group(1)!.trim() : '';
+  final host = address.host.startsWith('www.')
+      ? address.host.substring(4)
+      : address.host;
+  return (
+    address: address,
+    label: words.isNotEmpty && words.length <= 40 && words != written
+        ? words
+        : 'Open $host',
+  );
+}
+
+/// A step's address as a filled ↗ button under its words: never the
+/// primary, since opening the page doesn't do the step. The whole address
+/// shows on hover, or a long press.
+class _StepAddress extends StatelessWidget {
+  const _StepAddress({required this.address});
+
+  final ({Uri address, String label}) address;
+
+  @override
+  Widget build(BuildContext context) {
+    final whole = address.address.toString();
+    // Full width on a phone and in a narrow pane, a thumb's reach; as wide
+    // as its words elsewhere, never stretched across a wide stage.
+    return LayoutBuilder(
+      builder: (context, box) {
+        final wide = !isPhoneLayout(context) && box.maxWidth >= 500;
+        final button = HoverCard(
+          holdToShow: true,
+          card: (context) => Text(
+            whole,
+            style: TypeScale.of(context).caption
+                .copyWith(color: Palette.of(context).textMuted),
+          ),
+          child: LinkDrag(
+            url: address.address,
+            label: address.label,
+            child: Button(
+              label: address.label,
+              filled: true,
+              semanticLabel: '${address.label}, opens $whole',
+              glyph: (color) => ExtensionGlyph(
+                icon: 'arrow-up-right',
+                name: '',
+                color: color,
+                size: 14,
+              ),
+              onPressed: () => unawaited(openLink(context, address.address)),
+            ),
+          ),
+        );
+        if (wide) {
+          return Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: button,
+          );
+        }
+        // On a phone, as tall as the thumb row under it, or as its words
+        // at the largest sizes.
+        return SizedBox(
+          width: double.infinity,
+          height: isPhoneLayout(context) && !largeText(context)
+              ? phoneThumbRow
+              : null,
+          child: button,
+        );
+      },
     );
   }
 }
@@ -3162,4 +3578,24 @@ class SiteWords extends StatelessWidget {
       ),
     );
   }
+}
+
+/// The version of a review card whose file is on screen beside it, for its
+/// answer to name ([AnswerAsk.revision]): the card can turn over (its file
+/// changed) a moment before its file is read again.
+class ReviewShownRevision extends InheritedWidget {
+  const ReviewShownRevision({
+    super.key,
+    required this.revision,
+    required super.child,
+  });
+
+  final int revision;
+
+  static int? of(BuildContext context) =>
+      context.getInheritedWidgetOfExactType<ReviewShownRevision>()?.revision;
+
+  @override
+  bool updateShouldNotify(ReviewShownRevision oldWidget) =>
+      oldWidget.revision != revision;
 }

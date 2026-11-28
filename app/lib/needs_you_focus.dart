@@ -13,23 +13,46 @@ import 'dart:math' as math;
 
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter/foundation.dart'
-    show ValueListenable, TargetPlatform, defaultTargetPlatform;
+    show TargetPlatform, defaultTargetPlatform;
+import 'package:flutter/gestures.dart'
+    show
+        GestureBinding,
+        PointerScrollEvent,
+        PointerSignalEvent,
+        kBackMouseButton;
+import 'package:flutter/scheduler.dart' show SchedulerBinding;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
-import 'ask_card.dart' show askOutcome;
+import 'annotations.dart' show CommentsTo;
+import 'ask_card.dart' show AskThread, ReviewShownRevision, askOutcome;
 import 'backend.dart';
 import 'characters/character.dart';
 import 'chats.dart' show ChatMessageTarget, ChatScope, chatColor;
 import 'claktory_identity.dart' show claktoryName, claktoryNameInText;
 import 'command_card.dart' show commandSummary;
 import 'controls.dart';
-import 'dictation.dart' show Dictation, DictationFor, DictationHold;
+import 'focus_layout.dart';
+import 'focus_mode.dart'
+    show
+        focusSessionOf,
+        leaveFocusModeForConversation,
+        leaveFocusModeForRecord,
+        setFocusMode;
+import 'dictation.dart'
+    show
+        Dictation,
+        DictationFor,
+        DictationHold,
+        addingWords,
+        sayingInto,
+        wordsBeforeAnswer;
+import 'decision.dart' show QuietLink;
 import 'identity.dart';
+import 'markdown.dart' show Markdown, markdownToPlain;
 import 'inbox.dart';
-import 'ipad/workbench.dart' show WorkbenchScope;
 import 'name_role_line.dart';
-import 'layout.dart' show viewerKindFor;
+import 'layout.dart' show viewerKindFor, viewerLeaf;
 import 'message_box.dart' show AgentMessageTarget, MessageBox, MessageTarget;
 import 'card_answer.dart';
 import 'card_files.dart' show CardAttachButton, CardDropArea, CardFileDrop;
@@ -43,62 +66,62 @@ import 'needs_you_history.dart'
         historyEnded,
         historyPage,
         historyWhere,
-        historyWho,
-        openHistoryRecord;
+        historyWho;
 import 'needs_you_hold.dart' show HeldBox, NewAbovePill;
 import 'mobile/metrics.dart';
+import 'pane_chrome.dart' show PaneChrome;
+import 'primary_key.dart' show primaryKey;
 import 'pipes.dart' show PipeMessageView;
 import 'protocol/factory/v1/factory.pb.dart';
 import 'review_answer.dart' show ReviewAnswering, rememberReviewTalk;
+import 'review_changes.dart'
+    show ChangedSinceLine, ReviewChanges, ReviewChangesScope;
 import 'rail.dart' show Claktories, ClaktoriesScope, Claktory;
 import 'scope.dart';
 import 'secrets.dart' show secretOutcome;
 import 'state.dart' show PipeChat;
+import 'taint_label.dart' show TaintLabel;
 import 'transcript.dart' show AgentTints, TimelineItem, TranscriptView;
 import 'usage.dart' show formatAge;
-import 'viewers/registry.dart' show viewerBody;
+import 'viewers/file_cache.dart'
+    show FileCache, originalVariant, previewVariant;
+import 'viewers/previews.dart' show previewScreen, touchDevice;
+import 'viewers/registry.dart'
+    show FileShownScope, viewerBody, viewerIcon, viewerTitle;
+import 'viewers/text.dart' show TextWheel;
 import 'usage_wait.dart' show atWork;
-import 'visible_codes.dart' show visibleCodes;
+import 'visible_codes.dart' show proseCodes, visibleCodes;
 import 'voice_session.dart' show activeVoice;
 import 'waiting.dart' show NeedsYouMark;
+import 'zoom.dart' show ZoomScope;
+import 'ipad/workbench.dart' show keyboardOverWindow;
 
-/// The no's quick reasons, in this order everywhere (Trish's words, §5.4):
-/// the Mac's numbered chips, a phone's action sheet.
-const focusDismissReasons = [
-  'Do it yourself',
-  'Not now',
-  'Too long, say it shorter',
-  'Not at a computer',
-  'Unclear',
-];
-
-/// The no without a reason, after the reasons.
-const focusDismissWithoutReason = 'Dismiss without a reason';
+export 'focus_mode.dart';
 
 /// How long a card changed by its agent takes no yes or no (§8).
 const focusChangeGuard = Duration(seconds: 1);
+
+/// How long a card just come onto the stage takes no click on its answer:
+/// a second click meant for the card before never answers it unseen.
+const focusArriveGuard = Duration(milliseconds: 500);
 
 /// How long the first ⌘↩ on a card that runs something waits for the
 /// second (§5.6, Execute).
 const focusPressAgainWithin = Duration(seconds: 3);
 
-/// How long the no's reasons wait for a choice before the no is taken
-/// back (§5.1).
-const focusReasonsFor = Duration(seconds: 3);
-
 /// How long the receipt of an accepted answer shows (§5.3).
 const focusReceiptFor = Duration(seconds: 2);
 
 /// What the stage's button that opens [item]'s conversation says, as
-/// History's does: Open chat, Open pipe or Open conversation.
+/// History's does: Go to chat, Go to pipe or Go to conversation.
 String focusOpenLabel(NeedsYouItem item) =>
     item.kind == NeedsYouKind.chat || item.kind == NeedsYouKind.dmSend
-    ? 'Open chat'
+    ? 'Go to chat'
     : item.pipeId.isNotEmpty
-    ? 'Open pipe'
-    : 'Open conversation';
+    ? 'Go to pipe'
+    : 'Go to conversation';
 
-/// Whether [item] has a conversation for Open conversation to open
+/// Whether [item] has a conversation for Go to conversation to open
 /// ([openNeedsYouItem]): signing in again, the secrets, the recovery key,
 /// a device, Claktory's own alerts and this computer's own questions have
 /// none.
@@ -148,7 +171,12 @@ enum FocusOutcomeState {
 /// How an item of the sitting ended, or that its answer is on its way.
 @immutable
 class FocusOutcome {
-  const FocusOutcome(this.state, this.words, {this.here = false});
+  const FocusOutcome(
+    this.state,
+    this.words, {
+    this.here = false,
+    this.replied = false,
+  });
 
   final FocusOutcomeState state;
 
@@ -158,6 +186,11 @@ class FocusOutcome {
 
   /// Answered on this device: the sitting moves on from it.
   final bool here;
+
+  /// Replied to here, rather than answered: it stays on the stage, its
+  /// agent's answer coming under the reply, until the person moves on or
+  /// it's resolved.
+  final bool replied;
 }
 
 /// One sitting in focus mode: the queue's order, the card showing, how
@@ -209,6 +242,10 @@ class FocusSession extends ChangeNotifier {
   /// reply): a card that stops waiting soon after was answered here.
   final _acted = <String, DateTime>{};
 
+  /// Whether what the dock sent each card was a reply (words in place of
+  /// its yes and no) rather than an answer.
+  final _replies = <String, bool>{};
+
   /// How a card read the last time it was seen, to tell a change by its
   /// agent (§8).
   final _shapes = <String, String>{};
@@ -216,6 +253,7 @@ class FocusSession extends ChangeNotifier {
   String? _current;
   DateTime? _changedAt;
   Timer? _guardTimer;
+  Timer? _arriveTimer;
   Timer? _receiptTimer;
   var _answered = 0;
   var _disposed = false;
@@ -224,6 +262,7 @@ class FocusSession extends ChangeNotifier {
   /// [focusReceiptFor].
   String? get receipt => _receipt;
   String? _receipt;
+  String? _receiptKey;
 
   /// The queue shows History, what the person already decided, in place
   /// of what waits: its tabs.
@@ -244,7 +283,39 @@ class FocusSession extends ChangeNotifier {
   set record(NeedsYouRecord? value) {
     if (value == _record) return;
     _record = value;
+    _over.clear();
     notifyListeners();
+  }
+
+  /// The files opened over the stage, the one showing last: each closes
+  /// back to the one under it, and the last to the card as it was.
+  List<OverStage> get overStage => List.unmodifiable(_over);
+  final _over = <OverStage>[];
+
+  /// Opens [over] over the stage, on whatever shows there.
+  void openOver(OverStage over) {
+    _settled = true;
+    _over.add(over);
+    notifyListeners();
+  }
+
+  /// Closes the file showing over the stage; false with none open.
+  bool closeOver() {
+    if (_over.isEmpty) return false;
+    _over.removeLast();
+    notifyListeners();
+    return true;
+  }
+
+  /// The card's answer goes under the file over the stage, rather than
+  /// under the card: a file it asks to have reviewed is showing.
+  bool get answersOverStage {
+    final item = current;
+    if (item == null || _record != null) return false;
+    return _over.any(
+      (over) =>
+          over.review?.agentId == item.agentId && over.review?.seq == item.seq,
+    );
   }
 
   /// The queue's find (⌘F): shown under its tabs, and its words, which
@@ -262,7 +333,88 @@ class FocusSession extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Context, beside the stage or over it.
+  /// Words came into the stage's answer field, or it emptied: what the
+  /// menu offers changes ([focusFieldHasWords]).
+  void wordsChanged() {
+    if (!_disposed) notifyListeners();
+  }
+
+  /// This device's focus layout (Settings.focus_layouts): whether the
+  /// list shows, and the conversation beside reviews and beside the rest.
+  FocusLayout get layout =>
+      focusLayoutOf(backend.workspace.workspace, backend.focusDeviceId);
+
+  /// The list at the left (⌃⌘S), as this device keeps it.
+  bool get listShown => layout.showList;
+
+  /// Shows or hides the list, for every sitting on this device.
+  void toggleList() =>
+      unawaited(_layout(() => backend.setFocusLayout(showList: !listShown)));
+
+  /// The card on the stage asks for a file's review: the conversation
+  /// beside it follows the reviews' setting.
+  bool get reviewing {
+    final item = current;
+    final entry = item == null ? null : entries.entryOf(item);
+    return entry != null &&
+        entry.hasAskPerson() &&
+        entry.askPerson.reviewPath.isNotEmpty;
+  }
+
+  /// The conversation beside the stage (⇧⌘C), as this device keeps it for
+  /// this kind of request.
+  bool get conversationShown =>
+      reviewing ? layout.showReviewConversation : layout.showConversation;
+
+  /// Shows or hides the conversation beside this kind of request (reviews,
+  /// or the rest), for every sitting on this device.
+  void toggleConversation() {
+    final shown = !conversationShown;
+    unawaited(
+      _layout(
+        () => reviewing
+            ? backend.setFocusLayout(showReviewConversation: shown)
+            : backend.setFocusLayout(showConversation: shown),
+      ),
+    );
+  }
+
+  /// A layout change that didn't go leaves the layout as it was, as the
+  /// Workspace still says.
+  Future<void> _layout(Future<void> Function() change) async {
+    try {
+      await change();
+    } on RequestFailure {
+      return;
+    }
+  }
+
+  /// The conversation has room beside the stage, where it follows this
+  /// device's setting ([conversationShown]); without, it floats over the
+  /// stage, opened for the moment ([contextOpen]), the setting left alone.
+  bool get conversationBeside => _conversationBeside;
+  var _conversationBeside = false;
+  set conversationBeside(bool value) {
+    if (value == _conversationBeside) return;
+    _conversationBeside = value;
+    notifyListeners();
+  }
+
+  /// Whether the conversation shows now, beside the stage or over it.
+  bool get conversationOpen =>
+      _conversationBeside ? conversationShown : _contextOpen;
+
+  /// The Conversation toggle and ⇧⌘C: beside the stage, the setting for
+  /// this kind of request; over it, for now.
+  void toggleConversationOpen() {
+    if (_conversationBeside) {
+      toggleConversation();
+    } else {
+      contextOpen = !contextOpen;
+    }
+  }
+
+  /// Context, over the stage, opened for the moment.
   bool get contextOpen => _contextOpen;
   var _contextOpen = true;
   set contextOpen(bool value) {
@@ -270,24 +422,6 @@ class FocusSession extends ChangeNotifier {
     _contextOpen = value;
     notifyListeners();
   }
-
-  /// The no's reasons, showing (§5.4): for [focusReasonsFor], then the
-  /// no is taken back.
-  bool get reasonsShowing => _reasonsShowing;
-  var _reasonsShowing = false;
-  set reasonsShowing(bool value) {
-    _reasonsTimer?.cancel();
-    if (value) {
-      _reasonsTimer = Timer(focusReasonsFor, () {
-        if (!_disposed) reasonsShowing = false;
-      });
-    }
-    if (value == _reasonsShowing) return;
-    _reasonsShowing = value;
-    notifyListeners();
-  }
-
-  Timer? _reasonsTimer;
 
   /// The card on the stage's answer, as it publishes it under the stage's
   /// [AnswerDock]: what ⌘↩, ⌘⌫ and the answer bar do.
@@ -321,10 +455,41 @@ class FocusSession extends ChangeNotifier {
         _record == null &&
         _waiting.contains(key) &&
         _armed &&
-        !guarded;
+        !guarded &&
+        addingWords == null;
   }
 
-  /// ⌘↩: the card's main action, or its Submit with words typed.
+  /// The answer pressed while words were said into the stage's field
+  /// ([FocusAnswer.yes] or [FocusAnswer.no]): it waits for them to go in,
+  /// as the person's comment, and its button says so meanwhile.
+  FocusAnswer? addingWords;
+
+  /// What's said into [answer]'s field goes in first; false when nothing
+  /// is to be sent after all (a press already waiting on those words).
+  Future<bool> _wordsFirst(CardAnswer answer, FocusAnswer which) async {
+    final field = answer.field;
+    if (field == null || !sayingInto(field)) return true;
+    addingWords = which;
+    notifyListeners();
+    try {
+      return await wordsBeforeAnswer(field);
+    } finally {
+      addingWords = null;
+      if (!_disposed) notifyListeners();
+    }
+  }
+
+  /// What ⌘↩ and the yes run now: the card's yes, its words going with it;
+  /// on a card that takes no reply of its own ([CardAnswer.onReply]), its
+  /// Submit once words are typed; nothing while words are typed on one
+  /// whose yes takes none ([CardAnswer.wordsTakeYes]).
+  static Future<void> Function()? yesOf(CardAnswer answer) {
+    if (answer.typed && answer.onReply == null) return answer.onSubmit;
+    if (answer.typed && !answer.wordsTakeYes) return null;
+    return answer.onYes;
+  }
+
+  /// ⌘↩: the card's yes, with what's typed or said as the comment.
   ///
   /// [byKey]: from ⌘↩ (or a menu), not a click. Running a command on this
   /// computer is never one key away: on a card that asks for it
@@ -334,8 +499,13 @@ class FocusSession extends ChangeNotifier {
     final key = _current;
     final answer = this.answer.value;
     if (key == null || answer == null || !answerable) return;
-    final run = answer.typed ? answer.onSubmit : answer.onYes;
+    final run = yesOf(answer);
     if (run == null) return;
+    if (!await _wordsFirst(answer, FocusAnswer.yes) ||
+        _disposed ||
+        _current != key) {
+      return;
+    }
     if (byKey && answer.pressTwice && !pressAgain) {
       _pressAgainTimer?.cancel();
       _pressAgainTimer = Timer(focusPressAgainWithin, () {
@@ -348,6 +518,53 @@ class FocusSession extends ChangeNotifier {
     _pressAgainTimer?.cancel();
     _pressAgainTimer = null;
     _saidNo.remove(key);
+    _resolvedHere.remove(key);
+    // A legacy Submit: words in place of the yes, unless it is the yes
+    // itself, taking them as its comment.
+    _replies[key] =
+        answer.onReply == null &&
+        answer.typed &&
+        !answer.wantsText &&
+        run != answer.onYes;
+    await _send(key, run);
+  }
+
+  /// Reply (the field's pill, Return, ⌘R): what's typed or said goes as
+  /// the person's words, deciding nothing; the card stays for its agent's
+  /// answer.
+  Future<void> reply() async {
+    final key = _current;
+    final answer = this.answer.value;
+    if (key == null || answer == null || !answerable) return;
+    final run = answer.onReply;
+    if (run == null) return;
+    if (!await _wordsFirst(answer, FocusAnswer.reply) ||
+        _disposed ||
+        _current != key) {
+      return;
+    }
+    _saidNo.remove(key);
+    _resolvedHere.remove(key);
+    _replies[key] = true;
+    await _send(key, run);
+  }
+
+  /// Resolve (⇧⌘R): ends the card without deciding, what's typed as the
+  /// person's last words on it; the sitting goes on to the next.
+  Future<void> resolve() async {
+    final key = _current;
+    final answer = this.answer.value;
+    if (key == null || answer == null || !answerable) return;
+    final run = answer.onResolve;
+    if (run == null) return;
+    if (!await _wordsFirst(answer, FocusAnswer.resolve) ||
+        _disposed ||
+        _current != key) {
+      return;
+    }
+    _saidNo.remove(key);
+    _resolvedHere.add(key);
+    _replies[key] = false;
     await _send(key, run);
   }
 
@@ -356,32 +573,36 @@ class FocusSession extends ChangeNotifier {
   bool get pressAgain => _pressAgainTimer != null;
   Timer? _pressAgainTimer;
 
-  /// ⌘⌫: the card's no. With nothing typed on a card that takes words, the
-  /// quick reasons first; then a reason, or ⌘⌫ again for none (§5.4).
-  /// [askWhy] false sends it at once, with [reason] or none ("Dismiss
-  /// without a reason" from a phone's sheet).
-  Future<void> no({String? reason, bool askWhy = true}) async {
+  /// ⌘⌫: the card's no, at once, with what's typed or said in its field
+  /// as the person's comment.
+  Future<void> no() async {
     final key = _current;
     final answer = this.answer.value;
     if (key == null || answer == null || !answerable) return;
     final run = answer.onNo;
     if (run == null) return;
-    if (askWhy &&
-        reason == null &&
-        answer.docked &&
-        !answer.typed &&
-        !_reasonsShowing) {
-      reasonsShowing = true;
+    if (!await _wordsFirst(answer, FocusAnswer.no) ||
+        _disposed ||
+        _current != key) {
       return;
     }
-    reasonsShowing = false;
     _saidNo.add(key);
-    await _send(key, () => run(reason));
+    _resolvedHere.remove(key);
+    _replies[key] = false;
+    await _send(key, () => run(null));
   }
 
   /// The cards whose no went from here: their receipt says Dismissed, since
   /// the card held reads as it was before the answer (Zucchero row 650).
   final _saidNo = <String>{};
+
+  /// The cards Resolve closed from here: their receipt says Resolved, as
+  /// [_saidNo]'s say Dismissed.
+  final _resolvedHere = <String>{};
+
+  /// Cards answered here whose outcome was worded from the card as it read
+  /// before the answer came back: worded again once it does.
+  final _staleEnded = <String>{};
 
   /// [run], marking [key] as sent from here: it moves on once the card
   /// stops waiting; refused, it stays.
@@ -423,6 +644,72 @@ class FocusSession extends ChangeNotifier {
 
   bool isWaiting(String key) => _waiting.contains(key);
 
+  /// The requests the person replied on whose agents haven't answered
+  /// yet, oldest reply first: the queue's Replied, under what waits.
+  List<NeedsYouItem> get replied =>
+      repliedNeedsYouItems(backend.workspace.workspace);
+
+  /// [key] is among [replied]: its agent has the person's reply and owes
+  /// an answer on it.
+  bool isReplied(String key) => replied.any((item) => item.key == key);
+
+  /// What the stage's foot says in place of [item]'s answer: whose answer
+  /// it awaits, once replied on ("Waiting for June's answer."); how it
+  /// ended, taken back or answered elsewhere or here; null while it's the
+  /// person's to answer.
+  String? footOf(NeedsYouItem item) {
+    if (_waiting.contains(item.key)) return null;
+    if (isReplied(item.key)) {
+      final line = repliedRowLine(backend.workspace.workspace, item);
+      return line.endsWith('…') ? line : '$line.';
+    }
+    final outcome = outcomeOf(item.key);
+    return outcome?.state == FocusOutcomeState.ended ? outcome!.words : null;
+  }
+
+  /// [item]'s agent is at work on the person's reply to it.
+  bool answeringNow(NeedsYouItem item) =>
+      isReplied(item.key) &&
+      backend.workspace.agent(item.agentId)?.status ==
+          AgentStatus.AGENT_STATUS_WORKING;
+
+  /// Shows [item], one of [replied], on the stage with its talk. It
+  /// leaves the sitting again once the person moves on, unless its agent
+  /// answered on it meanwhile and it waits again.
+  void showReplied(NeedsYouItem item) {
+    if (!_items.containsKey(item.key)) {
+      _items[item.key] = item;
+      entries.hold(item);
+      _place(item.key, needsYouRank(backend.workspace.workspace, item));
+      _lookedAt = item.key;
+    }
+    select(item.key);
+  }
+
+  /// The Replied row brought into the sitting to be looked at.
+  String? _lookedAt;
+
+  /// [replied] as of the last change: a key in it waiting again is its
+  /// agent's answer.
+  var _replied = <String>{};
+
+  /// Back from Replied with its agent's answer, not opened since: its
+  /// row says so.
+  final _answeredBack = <String>{};
+
+  /// Waiting again after the person's reply, with its agent's answer on
+  /// it, not left since.
+  final _newAnswer = <String>{};
+
+  /// [key]'s agent answered on it since the person replied: its answer is
+  /// marked New on the card until the person moves on.
+  bool answerIsNew(String key) =>
+      _newAnswer.contains(key) && _waiting.contains(key);
+
+  /// [key] came back from Replied with its agent's answer and hasn't been
+  /// opened since.
+  bool answeredBack(String key) => _answeredBack.contains(key);
+
   /// How [key] ended, or that its answer is on its way; null while it
   /// waits untouched.
   FocusOutcome? outcomeOf(String key) {
@@ -448,6 +735,7 @@ class FocusSession extends ChangeNotifier {
         device: on.deviceName,
       ),
       here: outcome.here,
+      replied: outcome.replied,
     );
   }
 
@@ -470,6 +758,10 @@ class FocusSession extends ChangeNotifier {
   /// no take nothing (§8), and the yes reads "Updated".
   /// Ended (focus mode left): nothing may be set on it any more.
   bool get disposed => _disposed;
+
+  /// The current card came onto the stage in the last [focusArriveGuard]:
+  /// its buttons take no click yet.
+  bool get arriving => _arriveTimer != null;
 
   bool get guarded {
     final at = _changedAt;
@@ -500,7 +792,16 @@ class FocusSession extends ChangeNotifier {
 
   void _step(int by) {
     final waiting = this.waiting;
-    if (waiting.isEmpty) return;
+    if (waiting.isEmpty) {
+      // On from the last card, answered or replied on: nothing left.
+      if (_current != null && !_waiting.contains(_current)) {
+        _record = null;
+        _settled = true;
+        _setCurrent(null);
+        notifyListeners();
+      }
+      return;
+    }
     _record = null;
     _settled = true;
     final keys = [for (final item in waiting) item.key];
@@ -547,6 +848,8 @@ class FocusSession extends ChangeNotifier {
   void notSent(String key) {
     _acted.remove(key);
     _saidNo.remove(key);
+    _resolvedHere.remove(key);
+    _replies.remove(key);
     if (_outcomes[key]?.state == FocusOutcomeState.sending) {
       _outcomes.remove(key);
       notifyListeners();
@@ -555,7 +858,12 @@ class FocusSession extends ChangeNotifier {
 
   void _setCurrent(String? key) {
     if (key == _current) return;
+    final before = _current;
     _current = key;
+    _answeredBack.remove(key);
+    _newAnswer.remove(before);
+    if (before != null) _forget(before);
+    _over.clear();
     _pressAgainTimer?.cancel();
     _pressAgainTimer = null;
     // The card before's answer goes with it (one that publishes nothing
@@ -564,10 +872,36 @@ class FocusSession extends ChangeNotifier {
       this.answer.value = null;
     }
     _changedAt = null;
-    _reasonsShowing = false;
-    _reasonsTimer?.cancel();
     _armed = HardwareKeyboard.instance.logicalKeysPressed.isEmpty;
-    if (key != null) _shapes[key] = _shape(key);
+    _arriveTimer?.cancel();
+    _arriveTimer = null;
+    if (key != null) {
+      _arriveTimer = Timer(focusArriveGuard, () {
+        _arriveTimer = null;
+        if (!_disposed) notifyListeners();
+      });
+      _shapes[key] = _shape(key);
+      unawaited(_fetchNext());
+    }
+  }
+
+  /// While a request is read, the file the next one asks to have reviewed
+  /// is fetched onto this device ([fetchAhead]), after the frame that
+  /// starts reading the request's own, so moving on doesn't wait.
+  Future<void> _fetchNext() async {
+    await SchedulerBinding.instance.endOfFrame;
+    final current = _current;
+    if (_disposed || current == null) return;
+    final place = _order.indexOf(current);
+    final next = [
+      ..._order.skip(place + 1),
+      ..._order.take(math.max(place, 0)),
+    ].where((key) => key != current && _waiting.contains(key)).firstOrNull;
+    final item = next == null ? null : _items[next];
+    final entry = item == null ? null : entries.entryOf(item);
+    if (entry == null || !entry.hasAskPerson()) return;
+    final path = entry.askPerson.reviewPath;
+    if (path.isNotEmpty) await fetchAhead(backend, path);
   }
 
   /// What waits changed, or a card came in: new ones join the order, ones
@@ -602,42 +936,109 @@ class FocusSession extends ChangeNotifier {
         who: focusWho(workspace, item),
         alert: item.isAlert,
         saidNo: _saidNo.remove(key),
+        resolved: _resolvedHere.remove(key),
       );
-      _outcomes[key] = FocusOutcome(FocusOutcomeState.ended, ended, here: here);
+      final pressed = _replies.remove(key);
+      final replied =
+          here && (pressed ?? focusRepliedTo(entries.entryOf(item)));
+      _outcomes[key] = FocusOutcome(
+        FocusOutcomeState.ended,
+        // The card held may still read as it was before the reply.
+        replied && !item.isAlert ? 'Replied' : ended,
+        here: here,
+        replied: replied,
+      );
       if (here) {
         _answered++;
         _showReceipt(key);
+        if (_stillOpen(entries.entryOf(item))) _staleEnded.add(key);
       }
       // A card with something to show once answered (a pipe invite's
-      // code) stays until the person moves on.
+      // code) stays until the person moves on, and so does one replied
+      // to, for its agent's answer.
       final keep = answer.value?.keep ?? false;
-      if (key == _current && here && !keep) {
-        // On to the next waiting card, after its place.
-        _waiting = keys;
-        final place = _order.indexOf(key);
-        final after = [
-          for (final next in _order.skip(place + 1))
-            if (keys.contains(next)) next,
-          for (final next in _order.take(place))
-            if (keys.contains(next)) next,
-        ];
-        _setCurrent(after.firstOrNull);
+      if (key == _current && here && !keep && !replied) {
+        _moveOn(key, keys);
       }
     }
-    // Waiting again (its agent replied on it, #370): its row waits where it
-    // is, with what changed marked by the card.
+    // Its card come back as answered: how it ended, in its own words now,
+    // in place of what the card read before the answer.
+    for (final key in [..._staleEnded]) {
+      final item = _items[key];
+      final outcome = _outcomes[key];
+      final entry = item == null ? null : entries.entryOf(item);
+      if (item == null || outcome == null || keys.contains(key)) {
+        _staleEnded.remove(key);
+        continue;
+      }
+      if (_stillOpen(entry)) continue;
+      _staleEnded.remove(key);
+      if (outcome.replied) continue;
+      final words = focusEnded(
+        entry,
+        here: true,
+        who: focusWho(workspace, item),
+        alert: item.isAlert,
+      );
+      if (words == outcome.words) continue;
+      _outcomes[key] = FocusOutcome(FocusOutcomeState.ended, words, here: true);
+      if (_receiptKey == key && _receipt != null) _showReceipt(key);
+    }
+    // Held for its agent's answer, and closed since without one to come
+    // (resolved by its agent as the talk settled it, or its card, fetched
+    // again, says it wasn't a reply after all): on to the next.
+    final held = _current;
+    if (held != null && !keys.contains(held)) {
+      final outcome = _outcomes[held];
+      final entry = entries.entryOf(_items[held]!);
+      if (outcome != null &&
+          outcome.replied &&
+          entry != null &&
+          entry.hasAskPerson() &&
+          _closed(entry.askPerson) &&
+          !focusRepliedTo(entry)) {
+        _outcomes[held] = FocusOutcome(
+          FocusOutcomeState.ended,
+          focusEnded(
+            entry,
+            here: true,
+            who: focusWho(workspace, _items[held]!),
+          ),
+          here: true,
+        );
+        _moveOn(held, keys);
+      }
+    }
+    // Waiting again, its agent's answer on it: back from Replied, it
+    // rises to the top of its kind as one that came in, marked until it's
+    // opened; the one showing stays put.
     for (final key in keys.difference(_waiting)) {
+      if (_replied.contains(key) || (_outcomes[key]?.replied ?? false)) {
+        _newAnswer.add(key);
+      }
       if (_outcomes.containsKey(key) &&
           _outcomes[key]!.state == FocusOutcomeState.ended) {
         _outcomes.remove(key);
         _acted.remove(key);
       }
+      if (_replied.contains(key) && key != _current) {
+        _answeredBack.add(key);
+        if (_settled && _order.remove(key)) {
+          _place(key, needsYouRank(workspace, _items[key]!));
+        }
+      }
     }
+    _replied = {for (final item in replied) item.key};
     _waiting = keys;
     // A card dropped from the order once it's no longer anything's (its
     // agent deleted): nothing to show of it.
     _order.removeWhere((key) {
-      final gone = !keys.contains(key) && !_outcomes.containsKey(key);
+      // A Replied row showing stays while it's looked at, even once its
+      // agent's run ends without an answer.
+      final gone =
+          !keys.contains(key) &&
+          !_outcomes.containsKey(key) &&
+          !(key == _current && key == _lookedAt);
       if (gone) {
         _items.remove(key);
         entries.release(key);
@@ -690,6 +1091,31 @@ class FocusSession extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// [key] off the stage: the Replied row looked at leaves the order
+  /// again, unless it waits again or was answered here meanwhile.
+  void _forget(String key) {
+    if (key != _lookedAt) return;
+    _lookedAt = null;
+    if (_waiting.contains(key) || _outcomes.containsKey(key)) return;
+    if (_order.remove(key)) {
+      _items.remove(key);
+      entries.release(key);
+    }
+  }
+
+  /// On from [key] to the next of [keys] waiting, after its place.
+  void _moveOn(String key, Set<String> keys) {
+    _waiting = keys;
+    final place = _order.indexOf(key);
+    final after = [
+      for (final next in _order.skip(place + 1))
+        if (keys.contains(next)) next,
+      for (final next in _order.take(place))
+        if (keys.contains(next)) next,
+    ];
+    _setCurrent(after.firstOrNull);
+  }
+
   /// A new item's place: at the top of its kind ([needsYouRank]), as the
   /// newest; the rest hold still for the sitting.
   void _place(String key, int rank) {
@@ -735,6 +1161,7 @@ class FocusSession extends ChangeNotifier {
   }
 
   void _showReceipt(String key) {
+    _receiptKey = key;
     final item = _items[key];
     final words = _outcomes[key]?.words ?? '';
     final who = item == null ? '' : focusWho(backend.workspace.workspace, item);
@@ -752,12 +1179,12 @@ class FocusSession extends ChangeNotifier {
     _disposed = true;
     HardwareKeyboard.instance.removeHandler(_keyEvent);
     backend.needsYouCard.removeListener(_sync);
-    _reasonsTimer?.cancel();
     _pressAgainTimer?.cancel();
     answer.dispose();
     findWords.dispose();
     findFocus.dispose();
     _guardTimer?.cancel();
+    _arriveTimer?.cancel();
     _receiptTimer?.cancel();
     backend.workspace.removeListener(_sync);
     entries.removeListener(_sync);
@@ -766,6 +1193,43 @@ class FocusSession extends ChangeNotifier {
     }
     super.dispose();
   }
+}
+
+/// [entry] closed as a reply rather than an answer: words said in place
+/// of its yes and no. One still waiting (read before the reply came in)
+/// isn't.
+bool focusRepliedTo(Entry? entry) {
+  if (entry == null) return false;
+  if (entry.hasAskPerson()) {
+    final ask = entry.askPerson;
+    return _closed(ask) && ask.replied && !ask.resolved;
+  }
+  if (entry.hasProposal()) return entry.proposal.replied;
+  if (entry.hasSecretRequest()) return entry.secretRequest.replied;
+  if (entry.hasConnectProposal()) return entry.connectProposal.replied;
+  if (entry.hasSecretApproval()) return entry.secretApproval.replied;
+  if (entry.hasAppGrant()) return entry.appGrant.replied;
+  if (entry.hasAppAccess()) return entry.appAccess.replied;
+  return false;
+}
+
+bool _closed(AskPerson ask) =>
+    ask.state == AskPersonState.ASK_PERSON_STATE_ANSWERED ||
+    ask.state == AskPersonState.ASK_PERSON_STATE_DISMISSED;
+
+/// A file opened over focus mode's stage ([openOverStage]).
+@immutable
+class OverStage {
+  const OverStage(this.path, {this.agentId, this.review});
+
+  final String path;
+
+  /// Whose file it is; null for the agent of the request on the stage.
+  final String? agentId;
+
+  /// The request it's under review for: its comments go with that
+  /// request's answer, which shows under it.
+  final ({String agentId, int seq})? review;
 }
 
 /// Who asks: the agent's name ("June"), the chat's, the pipe's, or what a
@@ -795,10 +1259,12 @@ String focusEnded(
   String device = '',
   bool alert = false,
   bool saidNo = false,
+  bool resolved = false,
 }) {
   // An alert is read, as History says, not answered.
   if (alert) return here ? 'Read' : 'Read on another device';
   if (here && saidNo && entry != null) entry = _declined(entry);
+  if (here && resolved && entry != null) entry = _resolvedCopy(entry);
   final ask = entry?.hasAskPerson() == true ? entry!.askPerson : null;
   final proposal = entry?.hasProposal() == true ? entry!.proposal : null;
   if (ask?.withdrawn == true || proposal?.withdrawn == true) {
@@ -812,6 +1278,7 @@ String focusEnded(
   final agent = who.isEmpty ? 'the agent' : who;
   // In the card's own words: "Paid", "Couldn't pay", "Replied"…
   if (ask != null) return askOutcome(ask, agent: agent, short: true);
+  if (focusRepliedTo(entry)) return 'Replied';
   if (entry?.hasSecretRequest() == true) {
     return secretOutcome(entry!.secretRequest, agent: agent);
   }
@@ -829,6 +1296,28 @@ String focusEnded(
         : 'Approved';
   }
   return saidNo && here ? 'Dismissed' : 'Answered';
+}
+
+/// [entry] as its card reads once resolved here, unless its agent took it
+/// back first.
+Entry _resolvedCopy(Entry entry) {
+  final resolved = entry.deepCopy();
+  if (resolved.hasAskPerson() && !resolved.askPerson.withdrawn) {
+    resolved.askPerson
+      ..resolved = true
+      ..state = AskPersonState.ASK_PERSON_STATE_ANSWERED;
+  }
+  return resolved;
+}
+
+/// Whether [entry], a request, still reads as waiting: held from before
+/// its answer came back.
+bool _stillOpen(Entry? entry) {
+  if (entry == null || !entry.hasAskPerson()) return false;
+  final ask = entry.askPerson;
+  return !ask.withdrawn &&
+      (ask.state == AskPersonState.ASK_PERSON_STATE_PENDING ||
+          ask.state == AskPersonState.ASK_PERSON_STATE_UNSPECIFIED);
 }
 
 /// [entry] as its card reads once declined, unless its agent took it back
@@ -904,7 +1393,9 @@ class _NeedsYouFocusState extends State<NeedsYouFocus> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       setState(() => _pending = false);
-      widget.session.contextOpen = wide;
+      widget.session
+        ..conversationBeside = wide
+        ..contextOpen = false;
     });
   }
 
@@ -934,7 +1425,8 @@ class _NeedsYouFocusState extends State<NeedsYouFocus> {
               builder: (context, _) => Row(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  FocusQueue(session: session, leave: leave),
+                  if (session.listShown)
+                    FocusQueue(session: session, leave: leave),
                   Expanded(
                     child: Stack(
                       children: [
@@ -942,7 +1434,11 @@ class _NeedsYouFocusState extends State<NeedsYouFocus> {
                           child: FocusStage(
                             session: session,
                             leave: leave,
-                            showContextButton: !wide,
+                            showContextButton: true,
+                            listToggle: true,
+                            // The queue's Done goes with it.
+                            done: !session.listShown,
+                            steps: true,
                           ),
                         ),
                         // Folded: over the stage's right side, as the
@@ -972,7 +1468,7 @@ class _NeedsYouFocusState extends State<NeedsYouFocus> {
                       ],
                     ),
                   ),
-                  if (wide && session.contextOpen && !_pending)
+                  if (wide && session.conversationShown && !_pending)
                     Container(
                       width: contextWidth,
                       decoration: BoxDecoration(
@@ -1271,19 +1767,28 @@ class _QueueWaitingState extends State<_QueueWaiting> {
     final backend = session.backend;
     final workspace = backend.workspace.workspace;
     final words = session.findWords.text;
+    bool shown(NeedsYouItem item) =>
+        words.trim().isEmpty ||
+        _found(words, () {
+          final said = needsYouWords(
+            backend,
+            workspace,
+            item,
+            entry: item.isEntry ? session.entries.entryOf(item) : null,
+            message: session.entries.messageOf(item),
+          );
+          return '${said.who}\n${said.what}';
+        }());
+    // Replied on and not waiting again: under Replied, not among these.
+    final replied = [
+      for (final item in session.replied)
+        if (!session.isWaiting(item.key) && shown(item)) item,
+    ];
+    final repliedKeys = {for (final item in session.replied) item.key};
     final items = [
       for (final item in session.items)
-        if (words.trim().isEmpty ||
-            _found(words, () {
-              final said = needsYouWords(
-                backend,
-                workspace,
-                item,
-                entry: item.isEntry ? session.entries.entryOf(item) : null,
-                message: session.entries.messageOf(item),
-              );
-              return '${said.who}\n${said.what}';
-            }()))
+        if ((session.isWaiting(item.key) || !repliedKeys.contains(item.key)) &&
+            shown(item))
           item,
     ];
     final keys = {for (final item in items) item.key};
@@ -1331,7 +1836,49 @@ class _QueueWaitingState extends State<_QueueWaiting> {
                           onPicked: widget.onPicked,
                         ),
                       ),
-                    if (items.isEmpty && words.trim().isNotEmpty)
+                    if (replied.isNotEmpty) ...[
+                      Container(
+                        key: const ValueKey('focus-replied'),
+                        margin: EdgeInsets.only(
+                          top: items.isEmpty ? 0 : Space.m,
+                        ),
+                        padding: const EdgeInsets.fromLTRB(
+                          Space.m,
+                          Space.m,
+                          Space.m,
+                          Space.xs,
+                        ),
+                        decoration: items.isEmpty
+                            ? null
+                            : BoxDecoration(
+                                border: Border(
+                                  top: BorderSide(
+                                    color: Palette.of(context).hairline,
+                                  ),
+                                ),
+                              ),
+                        child: Semantics(
+                          header: true,
+                          child: Text(
+                            repliedHeading,
+                            style: TypeScale.of(context).caption.copyWith(
+                              color: Palette.of(context).textFaint,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                      ),
+                      for (final item in replied)
+                        _RepliedQueueRow(
+                          key: ValueKey('replied/${item.key}'),
+                          session: session,
+                          item: item,
+                          onPicked: widget.onPicked,
+                        ),
+                    ],
+                    if (items.isEmpty &&
+                        replied.isEmpty &&
+                        words.trim().isNotEmpty)
                       Padding(
                         padding: const EdgeInsets.all(Space.l),
                         child: Text(
@@ -1779,10 +2326,12 @@ class _QueueRow extends StatelessWidget {
     final agent = workspace.agents
         .where((agent) => agent.id == item.agentId)
         .firstOrNull;
+    // Back from Replied with its agent's answer: said in its wait's place.
+    final back = waiting && session.answeredBack(item.key);
     return Semantics(
       button: true,
       selected: current,
-      label: '$who, $what',
+      label: back ? '$who, replied, $what' : '$who, $what',
       onTap: () {
         session.select(item.key);
         onPicked?.call();
@@ -1843,9 +2392,9 @@ class _QueueRow extends StatelessWidget {
                     // ("Answered on Matt's iPad Pro").
                     LayoutBuilder(
                       builder: (context, box) => Ticking(
-                        active: outcome == null && time > 0,
+                        active: outcome == null && time > 0 && !back,
                         builder: (context, now) {
-                          final age = outcome == null && time > 0
+                          final age = outcome == null && time > 0 && !back
                               ? formatAge(time, now)
                               : '';
                           final ageStyle = type.caption.copyWith(
@@ -1893,6 +2442,13 @@ class _QueueRow extends StatelessWidget {
                                       after: [
                                         if (named.after.isNotEmpty)
                                           TextSpan(text: named.after),
+                                        if (back)
+                                          TextSpan(
+                                            text: ' · replied',
+                                            style: TextStyle(
+                                              color: palette.signal,
+                                            ),
+                                          ),
                                       ],
                                       style: type.label.copyWith(
                                         color: waiting
@@ -1960,6 +2516,135 @@ class _QueueRow extends StatelessWidget {
   };
 }
 
+/// A row under Replied: who asked and what, dimmed, and whether its agent
+/// is at work on the reply ([repliedRowLine]). A click shows it on the
+/// stage with its talk ([FocusSession.showReplied]).
+class _RepliedQueueRow extends StatelessWidget {
+  const _RepliedQueueRow({
+    super.key,
+    required this.session,
+    required this.item,
+    this.onPicked,
+  });
+
+  final FocusSession session;
+  final NeedsYouItem item;
+  final VoidCallback? onPicked;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final type = TypeScale.of(context);
+    final backend = session.backend;
+    final workspace = backend.workspace.workspace;
+    final entries = session.entries;
+    final (:who, :what) = needsYouWords(
+      backend,
+      workspace,
+      item,
+      entry: entries.entryOf(item),
+    );
+    final line = repliedRowLine(workspace, item);
+    final current = session.current?.key == item.key;
+    final agent = workspace.agents
+        .where((agent) => agent.id == item.agentId)
+        .firstOrNull;
+    final working = agent?.status == AgentStatus.AGENT_STATUS_WORKING;
+    void pick() {
+      session.showReplied(item);
+      onPicked?.call();
+    }
+
+    return Semantics(
+      button: true,
+      selected: current,
+      label: [who, what, line].where((part) => part.isNotEmpty).join(', '),
+      onTap: pick,
+      excludeSemantics: true,
+      child: Pressable(
+        onTap: pick,
+        builder: (context, hovered) => Container(
+          constraints: const BoxConstraints(minHeight: focusRowHeight),
+          decoration: BoxDecoration(
+            color: current
+                ? palette.selected
+                : hovered
+                ? palette.hover
+                : null,
+            border: Border(
+              left: BorderSide(
+                color: current ? palette.signal : const Color(0x00000000),
+                width: 2,
+              ),
+            ),
+          ),
+          padding: const EdgeInsets.fromLTRB(
+            Space.m - 2,
+            Space.xs + 2,
+            Space.m,
+            Space.xs + 2,
+          ),
+          child: Row(
+            children: [
+              SizedBox.square(
+                dimension: 24,
+                child: Center(
+                  child: agent == null
+                      ? null
+                      : AgentCharacter(agent: agent, size: 24),
+                ),
+              ),
+              const SizedBox(width: Space.s + 2),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      who,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: type.label.copyWith(
+                        color: palette.textMuted,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    if (what.isNotEmpty)
+                      Text(
+                        what,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: type.body.copyWith(color: palette.textFaint),
+                      ),
+                    Row(
+                      children: [
+                        if (working) ...[
+                          const LiveDot(),
+                          const SizedBox(width: Space.xs + 2),
+                        ],
+                        Flexible(
+                          child: Text(
+                            line,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: type.caption.copyWith(
+                              color: palette.textFaint,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// The stage (§4.2): the card on it, as large as it reads well, with whose
 /// it is above and how long it waited; nothing left, what was done.
 class FocusStage extends StatelessWidget {
@@ -1971,12 +2656,27 @@ class FocusStage extends StatelessWidget {
     this.trailing = const [],
     this.reviewBody,
     this.done = false,
+    this.steps = false,
+    this.listToggle = false,
+    this.list,
   });
 
   final FocusSession session;
   final VoidCallback leave;
 
-  /// Context is folded: its button in the header opens it.
+  /// The list's toggle at the header's leading edge (⌃⌘S), the Mac's.
+  final bool listToggle;
+
+  /// The list's toggle showing and toggling a list of the platform's own
+  /// (the iPad's popover, where there's no column) rather than this
+  /// device's setting.
+  final ({bool shown, VoidCallback toggle})? list;
+
+  /// "2 of 5" with ˄ ˅ in the header, the Mac's: the queue beside it says
+  /// the rest. The iPad brings its own in [trailing].
+  final bool steps;
+
+  /// The Conversation toggle at the header's end.
   final bool showContextButton;
 
   /// More in the header's right (the iPad's "3 of 7" ‹ ›).
@@ -1998,6 +2698,34 @@ class FocusStage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final over = session.overStage;
+    final covered = over.isNotEmpty;
+    // What's under a file over the stage stays as it was, scrolled where
+    // it was, out of reach until the file closes.
+    Widget under(bool covered, Widget child) => ExcludeFocus(
+      excluding: covered,
+      child: IgnorePointer(ignoring: covered, child: child),
+    );
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        under(covered, _stage(context)),
+        for (final (index, file) in over.indexed)
+          under(
+            index < over.length - 1,
+            StageViewer(
+              key: ValueKey('over-stage/$index/${file.path}'),
+              session: session,
+              path: file.path,
+              agentId: file.agentId,
+              review: file.review,
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _stage(BuildContext context) {
     // A History row chosen: its card as it ended, read only.
     if (session.record case final record?) {
       return _HistoryStage(
@@ -2015,42 +2743,286 @@ class FocusStage extends StatelessWidget {
       );
     }
     final item = session.current;
-    return Column(
+    // Above the on-screen keyboard (the window's, which focus mode fills
+    // to its foot): the answer pinned at the stage's foot stays in sight
+    // while it's typed into.
+    return Padding(
+      padding: EdgeInsets.only(bottom: keyboardOverWindow(context)),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _StageHeader(
+            session: session,
+            leave: leave,
+            showContextButton: showContextButton && item != null,
+            listToggle: listToggle || list != null,
+            list: list,
+            steps: steps,
+            trailing: [
+              ...trailing,
+              if (done) Button(label: 'Done', onPressed: leave),
+            ],
+          ),
+          // The next card fades up as the last goes (§5.3); with Reduce
+          // Motion it simply swaps. Only one card is ever built, so only
+          // one answers the keys.
+          Expanded(
+            child: item == null
+                ? _NothingLeft(session: session, leave: leave)
+                : TweenAnimationBuilder<double>(
+                    key: ValueKey(item.key),
+                    tween: Tween(begin: 0, end: 1),
+                    duration: MediaQuery.disableAnimationsOf(context)
+                        ? Duration.zero
+                        : Motion.base,
+                    curve: Curves.easeOut,
+                    builder: (context, shown, child) =>
+                        Opacity(opacity: shown, child: child),
+                    child: _StageCard(
+                      session: session,
+                      item: item,
+                      reviewBody: reviewBody,
+                    ),
+                  ),
+          ),
+          _Receipt(session: session),
+        ],
+      ),
+    );
+  }
+}
+
+/// Opens [path] over focus mode's stage, where focus mode shows on
+/// [context]'s Claktory, so nothing opened from it ever leaves it; false
+/// elsewhere, where the caller opens it as it always has. [agentId]: whose
+/// file it is (null: the agent of the request on the stage). [review]: the
+/// request it's under review for, whose answer shows under it and takes
+/// its comments.
+bool openOverStage(
+  BuildContext context,
+  String path, {
+  String? agentId,
+  ({String agentId, int seq})? review,
+}) {
+  final session = focusSessionOf(AppScope.of(context));
+  if (session == null || session.disposed) return false;
+  session.openOver(OverStage(path, agentId: agentId, review: review));
+  return true;
+}
+
+/// A file over focus mode's stage ([openOverStage]): the viewer a pane
+/// shows, filling the stage, with its name and × at its top. ×, Esc, Back
+/// (⌘[ or the mouse's) and, by touch, a swipe down close it, back to what
+/// was under it as it was.
+class StageViewer extends StatefulWidget {
+  const StageViewer({
+    super.key,
+    required this.session,
+    required this.path,
+    this.agentId,
+    this.review,
+  });
+
+  final FocusSession session;
+  final String path;
+  final String? agentId;
+  final ({String agentId, int seq})? review;
+
+  @override
+  State<StageViewer> createState() => _StageViewerState();
+}
+
+class _StageViewerState extends State<StageViewer> {
+  final _focus = FocusNode(debugLabel: 'Over the stage');
+
+  @override
+  void initState() {
+    super.initState();
+    // The keys come here, from the field under it or wherever they were.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _focus.requestFocus();
+    });
+  }
+
+  @override
+  void dispose() {
+    _focus.dispose();
+    super.dispose();
+  }
+
+  FocusSession get session => widget.session;
+
+  /// Under review for the request on the stage: its answer shows here.
+  bool get _answers {
+    final review = widget.review;
+    final item = session.current;
+    return review != null &&
+        session.record == null &&
+        item != null &&
+        item.agentId == review.agentId &&
+        item.seq == review.seq;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final leaf = viewerLeaf(widget.path).leaf;
+    void close() => session.closeOver();
+    final item = session.current;
+    final answers = _answers && item != null;
+    Widget viewer = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _StageHeader(
-          session: session,
-          leave: leave,
-          showContextButton: showContextButton && item != null,
-          trailing: [
-            ...trailing,
-            if (done) Button(label: 'Done', onPressed: leave),
+        Expanded(
+          child: PaneChrome(
+            header: (details, controls, {pinned = const []}) => _StageViewerBar(
+              leaf: leaf,
+              details: details,
+              controls: [...controls, ...pinned],
+              close: close,
+            ),
+            child: CommentsTo(
+              agentId: item?.agentId ?? '',
+              child: ReviewAnswering(
+                answering: answers,
+                child: Builder(builder: (context) => viewerBody(context, leaf)),
+              ),
+            ),
+          ),
+        ),
+        if (answers)
+          AnswerDock(
+            answer: session.answer,
+            draft: null,
+            itemKey: item.key,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(
+                Space.xl,
+                Space.s,
+                Space.xl,
+                Space.m,
+              ),
+              child: _AnswerBar(session: session, item: item, overStage: true),
+            ),
+          ),
+      ],
+    );
+    if (touchFirst(context)) {
+      viewer = GestureDetector(
+        onVerticalDragEnd: (details) {
+          if ((details.primaryVelocity ?? 0) > _swipeToClose) close();
+        },
+        child: viewer,
+      );
+    }
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.escape): close,
+        primaryKey(LogicalKeyboardKey.bracketLeft): close,
+      },
+      child: Focus(
+        focusNode: _focus,
+        child: Listener(
+          behavior: HitTestBehavior.translucent,
+          onPointerDown: (event) {
+            if (event.buttons & kBackMouseButton != 0) close();
+          },
+          child: ColoredBox(color: palette.canvas, child: viewer),
+        ),
+      ),
+    );
+  }
+}
+
+/// How fast a swipe down, in logical pixels a second, closes a file over
+/// the stage.
+const _swipeToClose = 700.0;
+
+/// A file over the stage's top: its glyph, name and details, the viewer's
+/// controls, and ×.
+class _StageViewerBar extends StatelessWidget {
+  const _StageViewerBar({
+    required this.leaf,
+    required this.details,
+    required this.controls,
+    required this.close,
+  });
+
+  final ViewLeaf leaf;
+  final String details;
+  final List<Widget> controls;
+  final VoidCallback close;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    return Container(
+      constraints: const BoxConstraints(minHeight: titleBarHeight),
+      padding: const EdgeInsets.symmetric(horizontal: Space.m),
+      decoration: BoxDecoration(
+        color: palette.canvas,
+        border: Border(bottom: BorderSide(color: palette.hairline)),
+      ),
+      child: LayoutBuilder(
+        builder: (context, box) => Row(
+          children: [
+            SizedBox(
+              width: 14,
+              child: Center(child: viewerIcon(leaf, palette.textMuted)),
+            ),
+            const SizedBox(width: Space.s),
+            Expanded(
+              child: Row(
+                children: [
+                  Flexible(
+                    child: Text(
+                      viewerTitle(leaf),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TypeScale.of(context).label.copyWith(
+                        color: palette.text,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  if (details.isNotEmpty) ...[
+                    const SizedBox(width: Space.s),
+                    Flexible(
+                      child: Text(
+                        details,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyles.caption.copyWith(
+                          color: palette.textFaint,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            // A narrow stage cuts the viewer's controls from their end,
+            // never ×.
+            ConstrainedBox(
+              constraints: BoxConstraints(
+                maxWidth: (box.maxWidth / 2).clamp(0, double.infinity),
+              ),
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                physics: const NeverScrollableScrollPhysics(),
+                child: Row(mainAxisSize: MainAxisSize.min, children: controls),
+              ),
+            ),
+            const SizedBox(width: Space.xs),
+            GlyphButton(
+              label: 'Close',
+              active: false,
+              onTap: close,
+              glyph: (color) => CloseGlyph(color: color),
+            ),
           ],
         ),
-        // The next card fades up as the last goes (§5.3); with Reduce
-        // Motion it simply swaps. Only one card is ever built, so only
-        // one answers the keys.
-        Expanded(
-          child: item == null
-              ? _NothingLeft(session: session, leave: leave)
-              : TweenAnimationBuilder<double>(
-                  key: ValueKey(item.key),
-                  tween: Tween(begin: 0, end: 1),
-                  duration: MediaQuery.disableAnimationsOf(context)
-                      ? Duration.zero
-                      : Motion.base,
-                  curve: Curves.easeOut,
-                  builder: (context, shown, child) =>
-                      Opacity(opacity: shown, child: child),
-                  child: _StageCard(
-                    session: session,
-                    item: item,
-                    reviewBody: reviewBody,
-                  ),
-                ),
-        ),
-        _Receipt(session: session),
-      ],
+      ),
     );
   }
 }
@@ -2061,12 +3033,18 @@ class _StageHeader extends StatelessWidget {
     required this.leave,
     required this.showContextButton,
     required this.trailing,
+    this.steps = false,
+    this.listToggle = false,
+    this.list,
   });
 
   final FocusSession session;
   final VoidCallback leave;
   final bool showContextButton;
   final List<Widget> trailing;
+  final bool steps;
+  final bool listToggle;
+  final ({bool shown, VoidCallback toggle})? list;
 
   @override
   Widget build(BuildContext context) {
@@ -2109,6 +3087,17 @@ class _StageHeader extends StatelessWidget {
         ),
         child: Row(
           children: [
+            if (listToggle) ...[
+              // The list hidden, the header runs under the window's
+              // traffic lights, which don't zoom with the app.
+              if (!session.listShown &&
+                  defaultTargetPlatform == TargetPlatform.macOS)
+                SizedBox(
+                  width: 80 / (ZoomScope.of(context)?.level ?? 1) - Space.xl,
+                ),
+              _ListToggle(session: session, list: list),
+              const SizedBox(width: Space.m),
+            ],
             if (agent != null) ...[
               AgentCharacter(agent: agent, size: 32),
               const SizedBox(width: Space.m),
@@ -2120,20 +3109,36 @@ class _StageHeader extends StatelessWidget {
               child: LayoutBuilder(
                 builder: (context, box) {
                   final go = item != null && focusGoesSomewhere(item);
-                  void goThere() {
-                    leave();
-                    openNeedsYouItem(context, item!, closePage: false);
-                  }
+                  void goThere() =>
+                      leaveFocusModeForConversation(context, item!);
 
-                  void toggleContext() =>
-                      session.contextOpen = !session.contextOpen;
+                  final open = session.conversationOpen;
+                  final whose = agent == null
+                      ? 'conversation'
+                      : "${agent.name}'s conversation";
+                  final conversationTip =
+                      '${open ? 'Hide' : 'Show'} $whose · ⇧⌘C';
                   final labels = [
                     if (go) focusOpenLabel(item),
-                    if (showContextButton) 'Context',
+                    if (showContextButton) 'Conversation',
                   ];
-                  final words =
-                      box.maxWidth - _buttonsWidth(context, labels) >=
-                      _whoAtLeast;
+                  // ˄ ˅ always; "2 of 5" only while it fits too.
+                  final (at, of) = session.position;
+                  final stepping = steps && of > 0;
+                  final room =
+                      box.maxWidth -
+                      _buttonsWidth(context, labels) -
+                      // The Conversation toggle's glyph.
+                      0 -
+                      (stepping ? 2 * Metrics.of(context).target + Space.s : 0);
+                  final words = room >= _whoAtLeast;
+                  final count =
+                      stepping &&
+                      at > 0 &&
+                      room -
+                              Space.xs -
+                              _textWidth(context, '$at of $of', type.caption) >=
+                          _whoAtLeast;
                   return Row(
                     children: [
                       if (item != null)
@@ -2191,6 +3196,10 @@ class _StageHeader extends StatelessWidget {
                       else
                         const Spacer(),
                       const SizedBox(width: Space.s),
+                      if (stepping) ...[
+                        _Steps(session: session, count: count),
+                        const SizedBox(width: Space.s),
+                      ],
                       if (go)
                         words
                             ? Button(
@@ -2208,26 +3217,34 @@ class _StageHeader extends StatelessWidget {
                                 ),
                               ),
                       if (showContextButton)
-                        words
-                            // On while its pane is open: it folds it.
-                            ? Semantics(
-                                selected: session.contextOpen,
-                                child: Button(
-                                  label: 'Context',
-                                  selected: session.contextOpen,
-                                  onPressed: toggleContext,
+                        focusTip(
+                          conversationTip,
+                          words
+                              // On while it shows: it hides it.
+                              ? Semantics(
+                                  selected: open,
+                                  child: Button(
+                                    label: 'Conversation',
+                                    selected: open,
+                                    glyph: (color) => ExtensionGlyph(
+                                      icon: 'panel-right',
+                                      name: '',
+                                      color: color,
+                                    ),
+                                    onPressed: session.toggleConversationOpen,
+                                  ),
+                                )
+                              : GlyphButton(
+                                  label: 'Conversation',
+                                  active: open,
+                                  onTap: session.toggleConversationOpen,
+                                  glyph: (color) => ExtensionGlyph(
+                                    icon: 'panel-right',
+                                    name: '',
+                                    color: color,
+                                  ),
                                 ),
-                              )
-                            : GlyphButton(
-                                label: 'Context',
-                                active: session.contextOpen,
-                                onTap: toggleContext,
-                                glyph: (color) => ExtensionGlyph(
-                                  icon: 'scroll-text',
-                                  name: '',
-                                  color: color,
-                                ),
-                              ),
+                        ),
                     ],
                   );
                 },
@@ -2237,6 +3254,93 @@ class _StageHeader extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+/// The list's toggle (⌃⌘S): on while the list shows at the left, as this
+/// device keeps it.
+class _ListToggle extends StatelessWidget {
+  const _ListToggle({required this.session, this.list});
+
+  final FocusSession session;
+  final ({bool shown, VoidCallback toggle})? list;
+
+  @override
+  Widget build(BuildContext context) {
+    final shown = list?.shown ?? session.listShown;
+    return focusTip(
+      '${shown ? 'Hide' : 'Show'} list · ⌃⌘S',
+      Semantics(
+        selected: shown,
+        child: GlyphButton(
+          label: shown ? 'Hide list' : 'Show list',
+          active: shown,
+          onTap: list?.toggle ?? session.toggleList,
+          glyph: (color) =>
+              ExtensionGlyph(icon: 'panel-left', name: '', color: color),
+        ),
+      ),
+    );
+  }
+}
+
+/// [child] with [tip] floating by it while the pointer rests on it: what it
+/// does and its key, which focus mode never prints beside its buttons.
+Widget focusTip(String tip, Widget child) =>
+    HoverCard(card: (context) => Text(tip), child: child);
+
+/// Where the request on the stage is in the queue, "2 of 5", and ˄ ˅ to
+/// the one before and after it, as Mail moves between messages (K and J,
+/// ⌥⌘↑ and ⌥⌘↓ too).
+class _Steps extends StatelessWidget {
+  const _Steps({required this.session, required this.count});
+
+  final FocusSession session;
+
+  /// "2 of 5" before ˄ ˅, where there's room for it.
+  final bool count;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final type = TypeScale.of(context);
+    final (at, of) = session.position;
+    if (of == 0) return const SizedBox.shrink();
+    final many = of > 1 || at == 0;
+    Widget step(String label, String tip, String icon, VoidCallback go) =>
+        focusTip(
+          tip,
+          Opacity(
+            opacity: many ? 1 : 0.4,
+            child: GlyphButton(
+              label: label,
+              active: false,
+              onTap: many ? go : () {},
+              glyph: (color) =>
+                  ExtensionGlyph(icon: icon, name: '', color: color),
+            ),
+          ),
+        );
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (count && at > 0)
+          Padding(
+            padding: const EdgeInsets.only(right: Space.xs),
+            child: Text(
+              '$at of $of',
+              style: type.caption.copyWith(color: palette.textMuted),
+            ),
+          ),
+        step(
+          'Previous request, K',
+          'Previous · K',
+          'chevron-up',
+          session.previous,
+        ),
+        step('Next request, J', 'Next · J', 'chevron-down', session.next),
+      ],
     );
   }
 }
@@ -2377,9 +3481,7 @@ class _HistoryStageState extends State<_HistoryStage> {
                         Ticking(
                           active: true,
                           builder: (context, now) => Text(
-                            historyByAgent(record)
-                                ? formatAge(decided, now)
-                                : 'Decided ${formatAge(decided, now)}',
+                            focusHistoryWhen(record, formatAge(decided, now)),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: type.caption.copyWith(
@@ -2393,10 +3495,7 @@ class _HistoryStageState extends State<_HistoryStage> {
                 const SizedBox(width: Space.s),
                 Button(
                   label: where,
-                  onPressed: () {
-                    widget.leave();
-                    openHistoryRecord(context, record);
-                  },
+                  onPressed: () => leaveFocusModeForRecord(context, record),
                 ),
                 ...widget.trailing,
               ],
@@ -2464,47 +3563,323 @@ class _HistoryStageState extends State<_HistoryStage> {
 
 /// What a platform shows for a review on the stage ([FocusStage.reviewBody]):
 /// its [body] (the iPad's document host), and whether that [answers] the
-/// card itself. Answering, it takes everything under the header, the card
-/// and the stage's bar aren't built, and it puts the card's [CardAnswer]
-/// in the stage's [AnswerDock] itself (docked false: the stage draws no
-/// bar, only the keys go to it).
+/// card itself. Answering, it takes everything under the header, under
+/// the request's strip ([strip]), the card and the stage's bar aren't
+/// built, and it puts the card's [CardAnswer] in the stage's [AnswerDock]
+/// itself (docked false: the stage draws no bar, only the keys go to it).
 @immutable
 class FocusReviewBody {
-  const FocusReviewBody(this.body, {this.answers = false});
+  const FocusReviewBody(this.body, {this.answers = false, this.strip = true});
 
   final Widget body;
   final bool answers;
+
+  /// Answering, the request's strip above [body], fixed: its title, a
+  /// line, and Show all opening the rest over the file.
+  final bool strip;
 }
 
-/// The file a card asks to have reviewed takes this much of the stage's
-/// height above the card, and never less than [focusReviewLeast].
-const focusReviewShare = 0.6;
-const focusReviewLeast = 320.0;
+/// Reads [path] into the copies this device keeps of its Claktory's files
+/// ([FileCache]), or checks the copy kept is still it, so its viewer
+/// shows it at once: text whole, a picture as the preview made for this
+/// screen on a phone or tablet. Nothing on the Claktory's own machine,
+/// which keeps nothing, nor for PDFs and videos, read a range at a time
+/// as they're shown. Never throws.
+Future<void> fetchAhead(Backend backend, String path) async {
+  final cache = FileCache.of(backend);
+  final kind = viewerKindFor(path);
+  if (cache == null || (kind != 'text' && kind != 'image')) return;
+  final preview = kind == 'image' && touchDevice ? previewScreen() : null;
+  final variant = preview == null ? originalVariant : previewVariant(preview);
+  try {
+    final kept = await cache.find(path, variant);
+    final read = await backend.readFile(
+      path,
+      preview: preview,
+      unlessSha256: kept?.sha256 ?? '',
+    );
+    if (read.unchanged || read.error.isNotEmpty || read.truncated) return;
+    await cache.keepRead(path, variant, read);
+  } on RequestFailure {
+    // Offline, or gone: its viewer says so when it's opened.
+  }
+}
 
-/// The file a card asks to have reviewed, on the stage above it: the
-/// viewer as a pane shows it, with what answers the review left to the
-/// card (no Comment on media meanwhile); the iPad's own ([body]) for its
-/// PDFs and pictures. Opening it notes the talk the card showed, as the
-/// card's Review does (#492).
-class _StageReview extends StatefulWidget {
-  const _StageReview({
+/// The most of the stage the answer pinned at its foot takes.
+const focusDockShare = 0.6;
+
+/// The least height a review's file keeps on the stage: a video's
+/// timeline at the largest text, with a strip of its frame.
+const focusFileLeast = 120.0;
+
+/// The measure a review's text reads at (§8): the request above the file,
+/// its text and the answer under it share this column.
+const focusReadingWidth = 760.0;
+
+/// How many of the person's comments on [path], to [agentId], since its
+/// review was asked ([askedMs]): what goes with the answer, sent or not.
+int reviewCommentsOf(
+  Backend backend,
+  String agentId,
+  String path,
+  int askedMs,
+) {
+  var count = 0;
+  for (final thread in backend.threads.of(path)?.threads ?? const <Thread>[]) {
+    if (thread.agentId != agentId) continue;
+    for (final comment in thread.comments) {
+      if (comment.authorAgentId.isEmpty && comment.createdMs >= askedMs) {
+        count++;
+      }
+    }
+  }
+  return count;
+}
+
+/// A platform's own review of [card]'s file, which answers it: opening it
+/// notes the talk the card showed, as the card's Review does.
+class _ReviewOpened extends StatefulWidget {
+  const _ReviewOpened({
     super.key,
+    required this.item,
+    required this.card,
+    required this.child,
+  });
+
+  final NeedsYouItem item;
+  final Entry card;
+  final Widget child;
+
+  @override
+  State<_ReviewOpened> createState() => _ReviewOpenedState();
+}
+
+class _ReviewOpenedState extends State<_ReviewOpened> {
+  @override
+  void initState() {
+    super.initState();
+    rememberReviewTalk(
+      widget.item.agentId,
+      widget.item.seq,
+      widget.card.askPerson.thread.length,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
+
+/// A platform's own review that answers its request ([FocusReviewBody]):
+/// the request's strip fixed above it, and Show all opening the request
+/// over the file, read only, its answer being the platform's. A tap
+/// outside it closes it; closed, nothing lies over the file.
+class _ReviewOver extends StatefulWidget {
+  const _ReviewOver({
+    required this.session,
+    required this.item,
+    required this.card,
+    required this.body,
+  });
+
+  final FocusSession session;
+  final NeedsYouItem item;
+  final Entry card;
+  final Widget body;
+
+  @override
+  State<_ReviewOver> createState() => _ReviewOverState();
+}
+
+class _ReviewOverState extends State<_ReviewOver> {
+  var _all = false;
+
+  void _toggle() => setState(() => _all = !_all);
+
+  @override
+  Widget build(BuildContext context) {
+    final backend = widget.session.backend;
+    final palette = Palette.of(context);
+    final type = TypeScale.of(context);
+    final item = widget.item;
+    final ask = widget.card.askPerson;
+    final path = ask.reviewPath;
+    final workspace = backend.workspace.workspace;
+    final who = focusWho(workspace, item);
+    final agent = backend.workspace.agent(item.agentId);
+    const column = BoxConstraints(maxWidth: focusReadingWidth);
+    return ListenableBuilder(
+      listenable: backend.threads,
+      builder: (context, _) => LayoutBuilder(
+        builder: (context, box) => Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _ReviewStrip(
+              ask: ask,
+              agent: who,
+              file: viewerTitle(
+                ViewLeaf(kind: viewerKindFor(path), path: path),
+              ),
+              comments: reviewCommentsOf(
+                backend,
+                item.agentId,
+                path,
+                widget.card.timestampMs.toInt(),
+              ),
+              all: false,
+              onAll: _toggle,
+              column: column,
+              maxHeight: box.maxHeight * 0.25,
+              card: const SizedBox.shrink(),
+            ),
+            Expanded(
+              child: Stack(
+                children: [
+                  Positioned.fill(child: widget.body),
+                  if (_all) ...[
+                    // A tap beside it closes it, and takes no stroke
+                    // meant for the page.
+                    Positioned.fill(
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: _toggle,
+                        child: const SizedBox.expand(),
+                      ),
+                    ),
+                    Positioned(
+                      top: Space.s,
+                      left: Space.xl,
+                      right: Space.xl,
+                      child: Center(
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(
+                            maxWidth: focusReadingWidth,
+                            maxHeight: box.maxHeight / 2,
+                          ),
+                          child: Container(
+                            decoration: BoxDecoration(
+                              color: palette.sidebar,
+                              border: Border.all(color: palette.hairline),
+                              borderRadius: BorderRadius.circular(Radii.panel),
+                              boxShadow: floatingShadow,
+                            ),
+                            child: SingleChildScrollView(
+                              padding: const EdgeInsets.all(Space.l),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  // The agent's words: what reorders text
+                                  // shows by its code (proseCodes).
+                                  Text(
+                                    proseCodes(ask.title),
+                                    style: type.title.copyWith(
+                                      color: palette.text,
+                                    ),
+                                  ),
+                                  TaintLabel(taint: ask.taint, agent: who),
+                                  if (ask.body.isNotEmpty) ...[
+                                    const SizedBox(height: Space.s),
+                                    Markdown(
+                                      proseCodes(ask.body),
+                                      color: palette.text,
+                                    ),
+                                  ],
+                                  if (ask.thread.isNotEmpty) ...[
+                                    const SizedBox(height: Space.m),
+                                    AskThread(
+                                      thread: ask.thread,
+                                      agent: agent,
+                                      name: who,
+                                    ),
+                                  ],
+                                  const SizedBox(height: Space.s),
+                                  QuietLink(label: 'Show less', onTap: _toggle),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// A request to review a file, on the stage (§8): the request as a strip
+/// at the top (its title, a line of what it says with Show all, the file's
+/// name and the comments on it), the file in the rest of the stage with
+/// its own scroll, and the answer pinned at the foot. Text reads at
+/// [focusReadingWidth]; pictures, videos and PDFs take the whole width. The
+/// card is built all along, out of sight until Show all, so its answer is
+/// the dock's. Opening it notes the talk the card showed, as the card's
+/// Review does.
+class _ReviewRoom extends StatefulWidget {
+  const _ReviewRoom({
+    super.key,
+    required this.session,
     required this.item,
     required this.card,
     this.own,
   });
 
+  final FocusSession session;
   final NeedsYouItem item;
   final Entry card;
 
-  /// The platform's own body for it ([FocusStage.reviewBody]).
+  /// The platform's own body for the file ([FocusStage.reviewBody]).
   final FocusReviewBody? own;
 
   @override
-  State<_StageReview> createState() => _StageReviewState();
+  State<_ReviewRoom> createState() => _ReviewRoomState();
 }
 
-class _StageReviewState extends State<_StageReview> {
+class _ReviewRoomState extends State<_ReviewRoom> {
+  /// Show all: the whole card in place of the strip's line.
+  var _all = false;
+
+  /// What changed in the file since the person last answered on it.
+  ReviewChanges? _changes;
+
+  /// The text viewer's scroll, for a wheel turned in the margins beside
+  /// its column. Never disposed: the viewer under it may let go of it
+  /// after this goes, and it holds nothing but the controller.
+  final _wheel = ValueNotifier<ScrollController?>(null);
+
+  /// A wheel turned beside the text's column scrolls the text, as one over
+  /// it does; over the column, the viewer's own scroll takes it first.
+  void _wheelBeside(PointerSignalEvent event) {
+    if (event is! PointerScrollEvent) return;
+    final controller = _wheel.value;
+    if (controller == null || !controller.hasClients) return;
+    GestureBinding.instance.pointerSignalResolver.register(
+      event,
+      (event) => controller.position.pointerScroll(
+        (event as PointerScrollEvent).scrollDelta.dy,
+      ),
+    );
+  }
+
+  /// The card's version whose file the stage has shown: its answer names
+  /// it, so one made on the file as it was is refused once it changed,
+  /// in the moment before the stage reads it again.
+  late int _rendered = widget.card.askPerson.revision;
+
+  /// The viewer read [shownPath] as it is now, under the card's [revision].
+  void _shown(String shownPath, String path, int revision) {
+    if (shownPath != path || revision <= _rendered) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && revision > _rendered) {
+        setState(() => _rendered = revision);
+      }
+    });
+  }
+
   @override
   void initState() {
     super.initState();
@@ -2513,39 +3888,379 @@ class _StageReviewState extends State<_StageReview> {
   }
 
   @override
+  void dispose() {
+    _changes?.dispose();
+    super.dispose();
+  }
+
+  /// [_changes] for the card as it is: made again for another last look.
+  ReviewChanges? _changesFor(Backend backend, AskPerson ask) {
+    if (!ask.hasReviewSince()) {
+      _dropChanges();
+      return null;
+    }
+    final kept = _changes;
+    if (kept != null && kept.since.seenSha256 == ask.reviewSince.seenSha256) {
+      return kept;
+    }
+    _dropChanges();
+    final agent = backend.workspace.agent(widget.item.agentId);
+    return _changes = ReviewChanges(
+      backend,
+      agentId: widget.item.agentId,
+      seq: Int64(widget.item.seq),
+      since: ask.reviewSince,
+      color: agentColor(agent?.color ?? 'slate'),
+    );
+  }
+
+  void _dropChanges() {
+    final old = _changes;
+    _changes = null;
+    if (old != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => old.dispose());
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final session = widget.session;
+    final backend = session.backend;
     final palette = Palette.of(context);
-    final path = widget.card.askPerson.reviewPath;
-    final own = widget.own;
-    // It answers the card itself: all of the stage, unframed.
-    if (own != null && own.answers) return own.body;
-    return Container(
-      clipBehavior: Clip.antiAlias,
-      decoration: BoxDecoration(
-        color: palette.canvas,
-        border: Border.all(color: palette.hairline),
-        borderRadius: BorderRadius.circular(Radii.panel),
-      ),
-      child:
-          own?.body ??
-          ReviewAnswering(
-            answering: true,
-            child: viewerBody(
-              context,
-              ViewLeaf(
-                kind: viewerKindFor(path),
-                path: path,
-                title:
-                    path
-                        .split('/')
-                        .where((part) => part.isNotEmpty)
-                        .lastOrNull ??
-                    path,
+    final item = widget.item;
+    final ask = widget.card.askPerson;
+    final path = ask.reviewPath;
+    final revision = ask.revision;
+    final kind = viewerKindFor(path);
+    final changes = _changesFor(backend, ask);
+    final leaf = ViewLeaf(
+      kind: kind,
+      path: path,
+      title:
+          path.split('/').where((part) => part.isNotEmpty).lastOrNull ?? path,
+    );
+    Widget file =
+        widget.own?.body ??
+        ReviewAnswering(
+          answering: true,
+          // Read afresh each time the card turns over: the file it shows
+          // changed (Claktory marks the card so), and the stage shows the
+          // text its Approve now means. Meanwhile its yes waits (§8).
+          child: KeyedSubtree(
+            key: ValueKey(('review-file', ask.revision)),
+            child: FileShownScope(
+              onShown: (shownPath, _) => _shown(shownPath, path, revision),
+              child: viewerBody(context, leaf),
+            ),
+          ),
+        );
+    if (changes != null) {
+      file = ReviewChangesScope(changes: changes, child: file);
+    }
+    // Its comments go to the agent asking, whoever is selected.
+    file = CommentsTo(agentId: item.agentId, child: file);
+    // Text at a readable measure, its comments in the margin beside it;
+    // anything else across the stage.
+    if (kind == 'text') {
+      file = Listener(
+        behavior: HitTestBehavior.opaque,
+        onPointerSignal: _wheelBeside,
+        child: TextWheel(
+          scroll: _wheel,
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(
+                maxWidth: focusReadingWidth + 2 * Space.l,
+              ),
+              child: file,
+            ),
+          ),
+        ),
+      );
+    }
+    const column = BoxConstraints(maxWidth: focusReadingWidth);
+    return ListenableBuilder(
+      listenable: backend.threads,
+      builder: (context, _) {
+        final comments = reviewCommentsOf(
+          backend,
+          item.agentId,
+          path,
+          widget.card.timestampMs.toInt(),
+        );
+        final card = ReviewShownRevision(
+          // A platform's own body shows the file its own way: the card's.
+          revision: widget.own == null ? _rendered : revision,
+          child: AnswerDock(
+            answer: session.answer,
+            draft: null,
+            itemKey: item.key,
+            bare: true,
+            reviewOpen: true,
+            answerNew: session.answerIsNew(item.key),
+            // Changed by its agent a moment ago: its buttons take nothing
+            // until it's been seen (§8).
+            child: _ClickGuard(
+              session: session,
+              child: NeedsYouCard(
+                item: item,
+                entry: widget.card,
+                message: session.entries.messageOf(item),
+                failed: session.entries.failedOf(item),
+                workspace: backend.workspace.workspace,
               ),
             ),
           ),
+        );
+        return LayoutBuilder(
+          builder: (context, box) => Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _ReviewStrip(
+                ask: ask,
+                agent: focusWho(backend.workspace.workspace, item),
+                file: viewerTitle(leaf),
+                comments: comments,
+                all: _all,
+                onAll: () => setState(() => _all = !_all),
+                column: column,
+                // A line or two, and the whole card under Show all, in at
+                // most this much of the stage, scrolling: the file and the
+                // answer stay in sight at the largest text, above the
+                // on-screen keyboard too.
+                maxHeight: box.maxHeight * (_all ? 0.5 : 0.25),
+                card: card,
+              ),
+              if (changes != null) ChangedSinceLine(changes: changes),
+              Expanded(
+                child: ColoredBox(
+                  color: palette.canvas,
+                  // Squeezed by the largest text and the keyboard, the
+                  // file keeps a height its controls fit in and scrolls
+                  // in its space; built the same either way, so a video
+                  // keeps playing as the keyboard comes and goes.
+                  child: LayoutBuilder(
+                    builder: (context, room) => SingleChildScrollView(
+                      primary: false,
+                      child: SizedBox(
+                        height: math.max(room.maxHeight, focusFileLeast),
+                        child: file,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              if (session.footOf(item) case final words?)
+                _EndedFoot(
+                  session: session,
+                  item: item,
+                  words: words,
+                  column: column,
+                )
+              else
+                _AnswerBar(
+                  session: session,
+                  item: item,
+                  column: column,
+                  comments: comments,
+                  maxHeight: box.maxHeight * focusDockShare,
+                ),
+            ],
+          ),
+        );
+      },
     );
   }
+}
+
+/// A review's request above its file: its title, then the agent's last
+/// word in the talk on it or the first line of what it says, with Show
+/// all; at the end, the file's name and how many comments of the
+/// person's go with the answer. Show all puts the whole [card] there
+/// instead, with Show less. The card is built either way, out of sight
+/// while folded, so its answer stays the dock's.
+class _ReviewStrip extends StatelessWidget {
+  const _ReviewStrip({
+    required this.ask,
+    required this.agent,
+    required this.file,
+    required this.comments,
+    required this.all,
+    required this.onAll,
+    required this.column,
+    required this.maxHeight,
+    required this.card,
+  });
+
+  final AskPerson ask;
+
+  /// The most of the stage it takes; past it, it scrolls.
+  final double maxHeight;
+
+  /// Who asks: "Mista".
+  final String agent;
+
+  /// The file's name.
+  final String file;
+  final int comments;
+  final bool all;
+  final VoidCallback onAll;
+  final BoxConstraints column;
+  final Widget card;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final type = TypeScale.of(context);
+    final last = ask.thread.lastOrNull;
+    final said = last != null && last.fromAgent
+        ? '$agent: ${_firstLine(last.text)}'
+        : _firstLine(ask.body);
+    final more =
+        ask.body.trim().isNotEmpty ||
+        ask.thread.isNotEmpty ||
+        ask.updatedMs > 0;
+    final fileLabel = ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 280),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          FileGlyph(color: palette.textMuted),
+          const SizedBox(width: Space.xs),
+          Flexible(
+            child: Text(
+              comments == 0
+                  ? file
+                  : '$file · $comments comment${comments == 1 ? '' : 's'}',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: type.caption.copyWith(color: palette.textMuted),
+            ),
+          ),
+        ],
+      ),
+    );
+    return Container(
+      decoration: BoxDecoration(
+        color: palette.canvas,
+        border: Border(bottom: BorderSide(color: palette.hairline)),
+      ),
+      constraints: BoxConstraints(maxHeight: math.max(maxHeight, 0)),
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(
+          Space.xl,
+          Space.m,
+          Space.xl,
+          Space.m,
+        ),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: column,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (!all)
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            // The agent's words: what reorders text shows by
+                            // its code (proseCodes).
+                            Text(
+                              proseCodes(ask.title),
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: type.title.copyWith(color: palette.text),
+                            ),
+                            // Where the question may come from, when its
+                            // agent read a page.
+                            TaintLabel(taint: ask.taint, agent: agent),
+                            if (said.isNotEmpty || more)
+                              Row(
+                                children: [
+                                  Flexible(
+                                    child: Text(
+                                      proseCodes(said),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: type.body.copyWith(
+                                        color: palette.textMuted,
+                                      ),
+                                    ),
+                                  ),
+                                  if (more) ...[
+                                    const SizedBox(width: Space.s),
+                                    QuietLink(label: 'Show all', onTap: onAll),
+                                  ],
+                                ],
+                              ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: Space.l),
+                      fileLabel,
+                    ],
+                  ),
+                // Out of sight while folded, and out of the keys' way.
+                Offstage(
+                  key: const ValueKey('review-card'),
+                  offstage: !all,
+                  child: ExcludeFocus(
+                    excluding: !all,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        card,
+                        Row(
+                          children: [
+                            QuietLink(label: 'Show less', onTap: onAll),
+                            const Spacer(),
+                            fileLabel,
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// The first line of [markdown] as it reads.
+  static String _firstLine(String markdown) =>
+      markdownToPlain(markdown)
+          .split('\n')
+          .map((line) => line.trim())
+          .firstWhere((line) => line.isNotEmpty, orElse: () => '');
+}
+
+/// When a History record ended, [age] ago, as the header above it says:
+/// "Decided 2h ago" for the person's decision, what happened for an
+/// ending no one chose ("Expired 2h ago", "Withdrawn 2h ago"), and the age
+/// alone for what an agent did by itself.
+String focusHistoryWhen(NeedsYouRecord record, String age) {
+  if (historyByAgent(record)) return age;
+  if (record.outcome == NeedsYouOutcome.NEEDS_YOU_OUTCOME_WITHDRAWN) {
+    return 'Withdrawn $age';
+  }
+  if (record.kind == NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_SERVER_JOIN) {
+    switch (record.serverJoin.ended) {
+      case ServerJoinEnded.SERVER_JOIN_ENDED_EXPIRED:
+        return 'Expired $age';
+      case ServerJoinEnded.SERVER_JOIN_ENDED_TWO_AT_ONCE ||
+          ServerJoinEnded.SERVER_JOIN_ENDED_STOPPED:
+        return 'Ended $age';
+      default:
+    }
+  }
+  return 'Decided $age';
 }
 
 /// Who asks keeps at least this much of the stage's header beside its
@@ -2630,7 +4345,7 @@ class _StageCard extends StatelessWidget {
     final type = TypeScale.of(context);
     final entries = session.entries;
     final card = item.isEntry ? entries.entryOf(item) : null;
-    // A file it asks to have reviewed is the card's body, read here (§10).
+    // A file it asks to have reviewed fills the stage (§8).
     final review =
         card != null &&
             card.hasAskPerson() &&
@@ -2652,8 +4367,33 @@ class _StageCard extends StatelessWidget {
           answer: session.answer,
           draft: null,
           itemKey: item.key,
-          child: _StageReview(
+          child: _ReviewOpened(
             key: ValueKey(review.askPerson.reviewPath),
+            item: item,
+            card: review,
+            child: CommentsTo(
+              agentId: item.agentId,
+              child: own.strip
+                  ? _ReviewOver(
+                      session: session,
+                      item: item,
+                      card: review,
+                      body: own.body,
+                    )
+                  : own.body,
+            ),
+          ),
+        ),
+      );
+    }
+    if (review != null) {
+      return Listener(
+        onPointerDown: (_) => session.touched(item.key),
+        // Files dropped anywhere on the request go to its answer.
+        child: CardDropArea(
+          child: _ReviewRoom(
+            key: ValueKey(review.askPerson.reviewPath),
+            session: session,
             item: item,
             card: review,
             own: own,
@@ -2661,82 +4401,47 @@ class _StageCard extends StatelessWidget {
         ),
       );
     }
+    const column = BoxConstraints(maxWidth: focusStageMaxWidth);
     return Listener(
       onPointerDown: (_) => session.touched(item.key),
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(
-          Space.xl,
-          Space.xxl,
-          Space.xl,
-          Space.xxl,
-        ),
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: focusStageMaxWidth),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (review != null) ...[
-                  SizedBox(
-                    height: math.max(
-                      focusReviewLeast,
-                      box.maxHeight * focusReviewShare,
-                    ),
-                    child: _StageReview(
-                      key: ValueKey(review.askPerson.reviewPath),
-                      item: item,
-                      card: review,
-                      own: own,
-                    ),
-                  ),
-                  const SizedBox(height: Space.l),
-                ],
-                // How it ended, while it's still on the stage: taken
-                // back, or answered on another device. It never moves on
-                // by itself (§8).
-                if (outcome != null &&
-                    outcome.state == FocusOutcomeState.ended) ...[
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          outcome.words,
-                          style: type.label.copyWith(color: palette.textMuted),
-                        ),
-                      ),
-                      Button(
-                        label: 'Next',
-                        primary: true,
-                        onPressed: session.waiting.isEmpty
-                            ? null
-                            : session.next,
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: Space.l),
-                ],
-                AnswerDock(
-                  answer: session.answer,
-                  draft: null,
-                  itemKey: item.key,
-                  // Files dropped anywhere on the request go to its answer.
-                  child: CardDropArea(
+      // Files dropped anywhere on the request go to its answer.
+      child: CardDropArea(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Expanded(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(
+                  Space.xl,
+                  Space.xxl,
+                  Space.xl,
+                  Space.xl,
+                ),
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: column,
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        // Changed by its agent a moment ago: its buttons
-                        // take nothing until it's been seen (§8).
-                        AbsorbPointer(
-                          absorbing: session.guarded,
-                          child: NeedsYouCard(
-                            item: item,
-                            entry: item.isEntry ? entries.entryOf(item) : null,
-                            message: entries.messageOf(item),
-                            failed: entries.failedOf(item),
-                            workspace: session.backend.workspace.workspace,
+                        AnswerDock(
+                          answer: session.answer,
+                          draft: null,
+                          itemKey: item.key,
+                          bare: true,
+                          answerNew: session.answerIsNew(item.key),
+                          // Changed by its agent a moment ago: its buttons
+                          // take nothing until it's been seen (§8).
+                          child: _ClickGuard(
+                            session: session,
+                            child: NeedsYouCard(
+                              item: item,
+                              entry: card,
+                              message: entries.messageOf(item),
+                              failed: entries.failedOf(item),
+                              workspace: session.backend.workspace.workspace,
+                            ),
                           ),
                         ),
-                        _AnswerBar(session: session, item: item),
                         // Signing in again, unlocking the secrets, saving
                         // the recovery key: no card of their own, so what
                         // waits and the way on.
@@ -2763,24 +4468,165 @@ class _StageCard extends StatelessWidget {
                     ),
                   ),
                 ),
-              ],
+              ),
             ),
-          ),
+            // The answer, pinned at the stage's foot: however long the
+            // card, its field and buttons never scroll away. Once it's
+            // no longer the person's to answer, how it ended or whose
+            // answer it waits for, and Next; it never moves on by itself
+            // (§8).
+            if (session.footOf(item) case final words?)
+              _EndedFoot(
+                session: session,
+                item: item,
+                words: words,
+                column: column,
+              )
+            else
+              _AnswerBar(
+                session: session,
+                item: item,
+                column: column,
+                maxHeight: box.maxHeight * focusDockShare,
+              ),
+          ],
         ),
       ),
     );
   }
 }
 
+/// The stage's foot once its card is no longer the person's to answer:
+/// [words], with the working dots while its agent answers, and Next.
+class _EndedFoot extends StatelessWidget {
+  const _EndedFoot({
+    required this.session,
+    required this.item,
+    required this.words,
+    required this.column,
+  });
+
+  final FocusSession session;
+  final NeedsYouItem item;
+  final String words;
+  final BoxConstraints column;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final type = TypeScale.of(context);
+    final touch = touchFirst(context);
+    final next = Button(
+      label: 'Next',
+      primary: true,
+      onPressed: session.current == null ? null : session.next,
+    );
+    return _pinned(
+      context,
+      key: const ValueKey('focus-ended'),
+      column: column,
+      child: Row(
+        children: [
+          if (session.answeringNow(item)) ...[
+            const LiveDot(),
+            const SizedBox(width: Space.xs + 2),
+          ],
+          Expanded(
+            child: Text(
+              words,
+              style: type.label.copyWith(color: palette.textMuted),
+            ),
+          ),
+          const SizedBox(width: Space.m),
+          touch ? next : focusTip('Next · J', next),
+        ],
+      ),
+    );
+  }
+}
+
+/// Pinned at the stage's foot, across it: a hairline above, and [child]
+/// in the stage's [column], as wide as the card's, at most [maxHeight]
+/// tall.
+Widget _pinned(
+  BuildContext context, {
+  required Key key,
+  required BoxConstraints column,
+  required Widget child,
+  double? maxHeight,
+}) {
+  final palette = Palette.of(context);
+  return Container(
+    key: key,
+    constraints: maxHeight == null
+        ? null
+        : BoxConstraints(maxHeight: math.max(maxHeight, 0)),
+    decoration: BoxDecoration(
+      color: palette.canvas,
+      border: Border(top: BorderSide(color: palette.hairline)),
+    ),
+    padding: const EdgeInsets.fromLTRB(Space.xl, Space.m, Space.xl, Space.l),
+    // As tall as what it holds, up to [maxHeight]: never stretched to it,
+    // which would lift its controls off the stage's foot.
+    child: Center(
+      heightFactor: 1,
+      child: ConstrainedBox(constraints: column, child: child),
+    ),
+  );
+}
+
 /// The answer bar under a card that leaves its field and its yes and no
 /// to the stage ([CardAnswer.docked]: questions and reviews): the field,
 /// with the mic and hold-to-say, then the no and the yes with their keys;
 /// after ⌘⌫ with nothing typed, the no's numbered reasons (§5.4).
+/// The current card's buttons, taking no click while it's only just come
+/// onto the stage, or changed by its agent a moment ago (§8).
+class _ClickGuard extends StatelessWidget {
+  const _ClickGuard({required this.session, required this.child});
+
+  final FocusSession session;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: session,
+    builder: (context, child) => AbsorbPointer(
+      absorbing: session.arriving || session.guarded,
+      child: child,
+    ),
+    child: child,
+  );
+}
+
 class _AnswerBar extends StatefulWidget {
-  const _AnswerBar({required this.session, required this.item});
+  const _AnswerBar({
+    required this.session,
+    required this.item,
+    this.overStage = false,
+    this.column,
+    this.comments = 0,
+    this.maxHeight,
+  });
 
   final FocusSession session;
   final NeedsYouItem item;
+
+  /// The most of the stage it takes, pinned ([column]): past it, what's
+  /// above its buttons scrolls, so they stay in reach at the largest
+  /// text with the on-screen keyboard up.
+  final double? maxHeight;
+
+  /// The person's comments on the file under review, which go with the
+  /// answer: its line says so.
+  final int comments;
+
+  /// Pinned at the stage's foot, across it: a hairline above, and what it
+  /// holds in the stage's column, as wide as the card's.
+  final BoxConstraints? column;
+
+  /// Under a file over the stage ([FocusSession.answersOverStage]): the
+  /// card's own bar gives way to it meanwhile.
+  final bool overStage;
 
   @override
   State<_AnswerBar> createState() => _AnswerBarState();
@@ -2814,6 +4660,7 @@ class _AnswerBarState extends State<_AnswerBar> {
 
   @override
   void dispose() {
+    _followed?.removeListener(_typed);
     _session.answer.removeListener(_changed);
     if (_session.intoField == _focus.requestFocus) _session.intoField = null;
     if (identical(_session.say, _dictation.currentState)) _session.say = null;
@@ -2825,12 +4672,36 @@ class _AnswerBarState extends State<_AnswerBar> {
     if (mounted) setState(() {});
   }
 
+  /// The field shown, followed for when words come into it or it empties:
+  /// the menu's arrows and ⇧⌘C are the field's only while it has words.
+  TextEditingController? _followed;
+  var _words = false;
+
+  void _follow(TextEditingController? field) {
+    if (identical(field, _followed)) return;
+    _followed?.removeListener(_typed);
+    _followed = field?..addListener(_typed);
+    // Read as it comes, in a build: told only of what changes after.
+    _words = field?.text.trim().isNotEmpty ?? false;
+  }
+
+  void _typed() {
+    final words = _followed?.text.trim().isNotEmpty ?? false;
+    if (words == _words) return;
+    _words = words;
+    _session.wordsChanged();
+  }
+
   /// Return in the field sends what's typed: Submit, or on a card that
   /// asks for words, its yes (the words are its answer). On an
   /// empty field it does nothing, so a stray Return never approves (Q12).
   void _return() {
     final answer = _session.answer.value;
     if (answer == null) return;
+    if (answer.onReply != null) {
+      if (focusCanReply(answer)) unawaited(_session.reply());
+      return;
+    }
     final written =
         answer.wantsText && (answer.field?.text.trim().isNotEmpty ?? false);
     if (answer.typed || written) unawaited(_session.yes(byKey: true));
@@ -2855,101 +4726,232 @@ class _AnswerBarState extends State<_AnswerBar> {
   Widget build(BuildContext context) {
     final answer = _session.answer.value;
     final field = answer?.field;
-    if (answer == null || !answer.docked || field == null) {
+    _follow(field);
+    if (!widget.overStage && _session.answersOverStage) {
+      return const SizedBox.shrink();
+    }
+    // A card that keeps its own field (or has none) and leaves only its
+    // row to the stage's foot.
+    final rowOnly =
+        answer != null &&
+        !answer.docked &&
+        answer.rowDocked &&
+        widget.column != null;
+    if (answer == null || !rowOnly && (!answer.docked || field == null)) {
       _session.say = null;
       return const SizedBox.shrink();
     }
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      final state = _dictation.currentState;
-      _session.say = state is DictationHold ? state as DictationHold : null;
-    });
+    if (rowOnly) {
+      _session.say = null;
+    } else {
+      _session.intoField = _focus.requestFocus;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final state = _dictation.currentState;
+        _session.say = state is DictationHold ? state as DictationHold : null;
+      });
+    }
     final palette = Palette.of(context);
     final type = TypeScale.of(context);
     final session = _session;
     final workspace = session.backend.workspace.workspace;
     final who = focusWho(workspace, widget.item);
-    final mac = defaultTargetPlatform == TargetPlatform.macOS;
     final placeholder = answer.placeholder.isNotEmpty
         ? answer.placeholder
         : who.isEmpty
         ? 'Your answer'
         : 'Your answer to $who';
-    Widget keyed(Widget button, String keys) => !mac
-        ? button
-        : Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              button,
-              const SizedBox(width: Space.xs),
-              Text(
-                keys,
-                style: type.caption.copyWith(color: palette.textFaint),
-              ),
-            ],
-          );
     final answerable = session.answerable;
-    Widget buttons(BuildContext context) {
+    final touch = touchFirst(context);
+    String? adding(FocusAnswer which) =>
+        session.addingWords == which ? addingWords : null;
+    Widget row(BuildContext context, BoxConstraints box) {
+      final words = field?.text.trim().isNotEmpty ?? false;
       final typed = answer.typed;
-      final yes = typed ? answer.onSubmit : answer.onYes;
-      return session.reasonsShowing
-          ? Wrap(
-              spacing: Space.s,
-              runSpacing: Space.xs,
-              alignment: WrapAlignment.end,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                for (final (index, reason) in focusDismissReasons.indexed)
-                  keyed(
-                    Button(
-                      label: reason,
-                      onPressed: () => unawaited(session.no(reason: reason)),
-                    ),
-                    '${index + 1}',
-                  ),
-                keyed(
-                  Button(
-                    label: focusDismissWithoutReason,
-                    onPressed: () => unawaited(session.no(askWhy: false)),
-                  ),
-                  '⌘⌫',
-                ),
-              ],
-            )
-          : Wrap(
-              spacing: Space.m,
-              runSpacing: Space.xs,
-              alignment: WrapAlignment.end,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                if (!typed)
-                  keyed(
-                    Button(
-                      label: answer.no,
-                      onPressed: answerable && answer.onNo != null
-                          ? () => unawaited(session.no())
-                          : null,
-                    ),
-                    '⌘⌫',
-                  ),
-                keyed(
-                  Button(
-                    // Changed a moment ago: it says so, and waits (§8).
-                    label: session.guarded
-                        ? 'Updated'
-                        : typed
-                        ? 'Submit'
-                        : answer.yes,
-                    primary: true,
-                    onPressed: answerable && yes != null
-                        ? () => unawaited(session.yes())
-                        : null,
-                  ),
-                  '⌘↩',
-                ),
-              ],
+      final yes = FocusSession.yesOf(answer);
+      final legacy = answer.onReply == null;
+      final line = focusDockLine(
+        answer,
+        words: words,
+        tap: touch,
+        comments: widget.comments,
+      );
+      final yesLabel =
+          adding(FocusAnswer.yes) ??
+          // Changed a moment ago: it says so, and waits (§8).
+          (session.guarded
+              ? 'Updated'
+              : legacy && typed
+              ? 'Submit'
+              : answer.yes);
+      // Each with its key in its tooltip: never printed beside it.
+      final leading = <(Button, String?)>[
+        if (answer.onResolve != null)
+          (
+            Button(
+              filled: true,
+              label: adding(FocusAnswer.resolve) ?? 'Resolve',
+              semanticLabel: 'Resolve: close without deciding',
+              onPressed: answerable ? () => unawaited(session.resolve()) : null,
+            ),
+            'Close without deciding · ⇧⌘R',
+          )
+        else if (answer.leading case final action?)
+          (
+            Button(
+              filled: true,
+              label: action.label,
+              onPressed: answerable && !answer.busy ? action.run : null,
+            ),
+            null,
+          ),
+      ];
+      final trailing = <(Button, String?)>[
+        if (!(legacy && typed) && answer.no.isNotEmpty)
+          (
+            Button(
+              filled: true,
+              label: adding(FocusAnswer.no) ?? answer.no,
+              onPressed: answerable && answer.onNo != null
+                  ? () => unawaited(session.no())
+                  : null,
+            ),
+            '${answer.no} · ⌘⌫',
+          ),
+        // A card with no yes of its own shows none.
+        if (yesLabel.isNotEmpty)
+          (
+            Button(
+              label: yesLabel,
+              primary: true,
+              onPressed: answerable && yes != null
+                  ? () => unawaited(session.yes())
+                  : null,
+            ),
+            '$yesLabel · ⌘↩',
+          ),
+      ];
+      final labels = [
+        for (final (button, _) in [...leading, ...trailing]) button.label,
+      ];
+      List<Widget> tipped(List<(Button, String?)> buttons) => [
+        for (final (button, tip) in buttons)
+          tip == null || touch ? button : focusTip(tip, button),
+      ];
+      final lineText = line == null
+          ? null
+          : Text(
+              line,
+              textAlign: TextAlign.end,
+              style: type.caption.copyWith(color: palette.textMuted),
             );
+      // The line beside the buttons while it fits, else above them; the
+      // buttons wrap, the yes last, rather than cut a label.
+      final room =
+          box.maxWidth -
+          _buttonsWidth(context, labels) -
+          Space.m * (labels.length + 1);
+      final beside =
+          line == null ||
+          room >= _textWidth(context, line, type.caption) + Space.m;
+      final buttons = Wrap(
+        spacing: Space.m,
+        runSpacing: Space.xs,
+        alignment: WrapAlignment.end,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: tipped(trailing),
+      );
+      return _ClickGuard(
+        session: session,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (!beside && lineText != null) ...[
+              if (box.hasBoundedHeight)
+                Flexible(child: SingleChildScrollView(child: lineText))
+              else
+                lineText,
+              const SizedBox(height: Space.xs),
+            ],
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                ...tipped(leading),
+                if (leading.isNotEmpty) const SizedBox(width: Space.m),
+                Expanded(
+                  child: beside && lineText != null
+                      ? Padding(
+                          padding: const EdgeInsets.only(right: Space.m),
+                          child: lineText,
+                        )
+                      : const SizedBox.shrink(),
+                ),
+                Flexible(flex: 0, child: buttons),
+              ],
+            ),
+          ],
+        ),
+      );
     }
+
+    // The pressAgain line, then the row, under the card's own field.
+    Widget pinned(Widget dock) {
+      final column = widget.column;
+      if (column == null) {
+        return Padding(
+          padding: const EdgeInsets.only(top: Space.l),
+          child: dock,
+        );
+      }
+      return _pinned(
+        context,
+        key: const ValueKey('focus-dock'),
+        column: column,
+        maxHeight: widget.maxHeight,
+        child: dock,
+      );
+    }
+
+    Widget pressAgain() => Padding(
+      padding: const EdgeInsets.only(bottom: Space.xs),
+      child: Text(
+        'Press ⌘↩ again to run',
+        style: type.caption.copyWith(color: palette.signal),
+      ),
+    );
+
+    if (rowOnly) {
+      return pinned(
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (session.pressAgain) pressAgain(),
+            LayoutBuilder(builder: row),
+          ],
+        ),
+      );
+    }
+    final typing = field!;
+    Widget replyPill() => ListenableBuilder(
+      listenable: typing,
+      builder: (context, _) {
+        final reply = answer.onReply;
+        final can = answerable && reply != null && focusCanReply(answer);
+        return Padding(
+          padding: const EdgeInsets.only(left: Space.xs),
+          child: focusTip(
+            'Reply · ↩',
+            Button(
+              label: adding(FocusAnswer.reply) ?? 'Reply',
+              semanticLabel: touch ? 'Reply' : 'Reply, Return',
+              onPressed: can ? () => unawaited(session.reply()) : null,
+            ),
+          ),
+        );
+      },
+    );
 
     // Files to go with the answer, as the card in its conversation takes
     // them (#511; Zucchero's row 666): the paperclip beside the field, and
@@ -2963,7 +4965,7 @@ class _AnswerBarState extends State<_AnswerBar> {
     final filesOpen = answerable && !answer.busy;
     Widget dictation = Dictation(
       key: _dictation,
-      controller: field,
+      controller: typing,
       focusNode: _focus,
       keep: DictationFor(
         'focus/${widget.item.key}',
@@ -2975,10 +4977,10 @@ class _AnswerBarState extends State<_AnswerBar> {
           const SingleActivator(LogicalKeyboardKey.numpadEnter): _return,
           // A new line, typed here: the field's action is Send.
           const SingleActivator(LogicalKeyboardKey.enter, shift: true): () =>
-              _newLine(field),
+              _newLine(typing),
         },
         child: TextField(
-          controller: field,
+          controller: typing,
           focusNode: _focus,
           placeholder: placeholder,
           minLines: 1,
@@ -3001,63 +5003,92 @@ class _AnswerBarState extends State<_AnswerBar> {
         child: dictation,
       );
     }
-    return Padding(
-      padding: const EdgeInsets.only(top: Space.l),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
+    final above = <Widget>[
+      Row(
+        crossAxisAlignment: CrossAxisAlignment.end,
         children: [
-          if (files != null)
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                Expanded(child: dictation),
-                const SizedBox(width: Space.xs),
-                CardAttachButton(
-                  card: files,
-                  enabled: filesOpen,
-                  onNote: noted,
-                ),
-              ],
-            )
-          else
-            dictation,
-          if (files != null && _filesNote != null) ...[
-            const SizedBox(height: Space.xs),
-            Text(
-              _filesNote!,
-              style: type.caption.copyWith(color: palette.danger),
-            ),
+          Expanded(child: dictation),
+          if (answer.onReply != null) replyPill(),
+          if (files != null) ...[
+            const SizedBox(width: Space.xs),
+            CardAttachButton(card: files, enabled: filesOpen, onNote: noted),
           ],
-          // The card's own word on its answer ("Not sent yet…").
-          if (answer.status case final status? when status.isNotEmpty) ...[
-            const SizedBox(height: Space.xs),
-            Text(
-              status,
-              style: TypeScale.of(context).caption
-                  .copyWith(color: Palette.of(context).textMuted),
-            ),
-          ],
-          if (session.pressAgain) ...[
-            const SizedBox(height: Space.xs),
-            Text(
-              'Press ⌘↩ again to run',
-              style: TypeScale.of(context).caption
-                  .copyWith(color: Palette.of(context).signal),
-            ),
-          ],
-          const SizedBox(height: Space.s),
-          // Typed or not, as the words change: Submit, or the no and yes.
-          Align(
-            alignment: Alignment.centerRight,
-            child: ListenableBuilder(
-              listenable: field,
-              builder: (context, _) => buttons(context),
-            ),
-          ),
         ],
       ),
+      if (files != null && _filesNote != null) ...[
+        const SizedBox(height: Space.xs),
+        Text(_filesNote!, style: type.caption.copyWith(color: palette.danger)),
+      ],
+      // The card's own word on its answer ("Not sent yet…").
+      if (answer.status case final status? when status.isNotEmpty) ...[
+        const SizedBox(height: Space.xs),
+        Text(
+          status,
+          style: TypeScale.of(context).caption
+              .copyWith(color: Palette.of(context).textMuted),
+        ),
+      ],
+      if (session.pressAgain) ...[
+        const SizedBox(height: Space.xs),
+        Text(
+          'Press ⌘↩ again to run',
+          style: TypeScale.of(context).caption
+              .copyWith(color: Palette.of(context).signal),
+        ),
+      ],
+      const SizedBox(height: Space.s),
+    ];
+    // As the words change: the line, and the yes taking them or not.
+    final buttons = ListenableBuilder(
+      listenable: typing,
+      builder: (context, _) => LayoutBuilder(builder: row),
     );
+    final dock = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: widget.maxHeight == null || widget.column == null
+          ? [...above, buttons]
+          : [
+              // Held to its share of the stage: the field and what's said
+              // under it scroll, the buttons keep their place.
+              Flexible(
+                flex: 3,
+                child: SingleChildScrollView(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    mainAxisSize: MainAxisSize.min,
+                    children: above,
+                  ),
+                ),
+              ),
+              Flexible(flex: 2, child: buttons),
+            ],
+    );
+    return pinned(dock);
   }
+}
+
+/// The line in a dock's row: what pressing does now, for [answer] with
+/// [words] in its field; [tap] where there's no Return to press; else
+/// that the person's [comments] on a file under review go too. Null when
+/// the buttons say it all.
+String? focusDockLine(
+  CardAnswer answer, {
+  required bool words,
+  required bool tap,
+  int comments = 0,
+}) {
+  if (answer.line case final line?) return line;
+  if (answer.onReply == null) return null;
+  if (words && !answer.wordsTakeYes) return wordsCantGoLine(answer.yes);
+  if (words && !answer.wantsText) {
+    return wordsGoLine(answer.yes, answer.no, tap: tap);
+  }
+  if (!words && answer.talkedWith.isNotEmpty && !answer.wantsText) {
+    return agreesLine(answer.yes, answer.talkedWith);
+  }
+  if (comments > 0) return commentsGoLine(comments);
+  return null;
 }
 
 /// The receipt of an accepted answer at the stage's foot, for two seconds:
@@ -3088,6 +5119,27 @@ class _Receipt extends StatelessWidget {
             ),
     );
   }
+}
+
+/// Whose answers the person's replies wait for, under "Nothing needs
+/// you.": "Waiting for Mista and June to answer.", the first two by name
+/// past three ("Mista, June and 2 others"); null with none.
+String? focusWaitingFor(Workspace workspace) {
+  final names = <String>[];
+  for (final item in repliedNeedsYouItems(workspace)) {
+    final agent = workspace.agents
+        .where((agent) => agent.id == item.agentId)
+        .firstOrNull;
+    if (agent != null && !names.contains(agent.name)) names.add(agent.name);
+  }
+  if (names.isEmpty) return null;
+  final who = switch (names) {
+    [final one] => one,
+    [final one, final two] => '$one and $two',
+    [final one, final two, final three] => '$one, $two and $three',
+    _ => '${names[0]}, ${names[1]} and ${names.length - 2} others',
+  };
+  return 'Waiting for $who to answer.';
 }
 
 /// Nothing left (§4.2): "Nothing needs you.", what the person did this
@@ -3131,6 +5183,14 @@ class _NothingLeft extends StatelessWidget {
             if (others) ...[
               const SizedBox(height: Space.l),
               const _OtherClaktories(centered: true),
+            ],
+            if (focusWaitingFor(workspace) case final waiting?) ...[
+              const SizedBox(height: Space.s),
+              Text(
+                waiting,
+                textAlign: TextAlign.center,
+                style: type.body.copyWith(color: palette.textMuted),
+              ),
             ],
             if (answered > 0) ...[
               const SizedBox(height: Space.s),
@@ -3412,6 +5472,18 @@ bool get focusFieldHasKeys {
       focused.findAncestorWidgetOfExactType<EditableText>() != null;
 }
 
+/// A field has the keys and words in it to move through (or is being
+/// spoken into): the arrows and ⇧⌘C are its, not focus mode's.
+bool get focusFieldHasWords {
+  if (activeVoice.value != null) return true;
+  final focused = FocusManager.instance.primaryFocus?.context;
+  if (focused == null) return false;
+  final field = focused.widget is EditableText
+      ? focused.widget as EditableText
+      : focused.findAncestorWidgetOfExactType<EditableText>();
+  return field != null && field.controller.text.trim().isNotEmpty;
+}
+
 /// One of focus mode's commands, for a native menu (the iPad's
 /// CommandMenu): its id, its title as the menu shows it, its keys, and
 /// what it does; [run] null while it can't (§6.3).
@@ -3448,7 +5520,14 @@ List<FocusCommand> focusCommands(
   final field = focusFieldHasKeys;
   final item = session.current;
   final answerable = session.answerable && answer != null;
-  final waiting = session.waiting.isNotEmpty;
+  // On from a card no longer waiting leads to nothing left, if nothing
+  // else waits.
+  final onward =
+      session.waiting.isNotEmpty ||
+      item != null && !session.isWaiting(item.key);
+  // ⌥⌘↑ ⌥⌘↓ and ⇧⌘C stand down only while the field has the keys and
+  // words to move through; an empty one (just replied from) lets them go.
+  final typing = focusFieldHasWords;
   return [
     FocusCommand(
       id: 'focus.toggle',
@@ -3460,12 +5539,28 @@ List<FocusCommand> focusCommands(
       id: 'focus.yes',
       title: answer == null || answer.yes.isEmpty
           ? 'Approve'
-          : answer.typed
+          : answer.typed && answer.onReply == null
           ? 'Submit'
           : answer.yes,
       activator: const SingleActivator(LogicalKeyboardKey.enter, meta: true),
-      run: answerable && (answer.typed ? answer.onSubmit : answer.onYes) != null
+      run: answerable && FocusSession.yesOf(answer) != null
           ? () => unawaited(session.yes(byKey: true))
+          : null,
+    ),
+    FocusCommand(
+      id: 'focus.reply',
+      title: 'Reply',
+      activator: focusReplyKey,
+      run: answerable && answer.onReply != null && focusCanReply(answer)
+          ? () => unawaited(session.reply())
+          : null,
+    ),
+    FocusCommand(
+      id: 'focus.resolve',
+      title: 'Resolve',
+      activator: focusResolveKey,
+      run: answerable && answer.onResolve != null
+          ? () => unawaited(session.resolve())
           : null,
     ),
     FocusCommand(
@@ -3487,7 +5582,7 @@ List<FocusCommand> focusCommands(
         meta: true,
         alt: true,
       ),
-      run: waiting && !field ? session.next : null,
+      run: onward && !typing ? session.next : null,
     ),
     FocusCommand(
       id: 'focus.previous',
@@ -3497,17 +5592,21 @@ List<FocusCommand> focusCommands(
         meta: true,
         alt: true,
       ),
-      run: waiting && !field ? session.previous : null,
+      run: onward && !typing ? session.previous : null,
     ),
     FocusCommand(
       id: 'focus.context',
-      title: session.contextOpen ? 'Hide Context' : 'Show Context',
-      activator: const SingleActivator(
-        LogicalKeyboardKey.keyC,
-        meta: true,
-        shift: true,
-      ),
-      run: field ? null : () => session.contextOpen = !session.contextOpen,
+      title: session.conversationOpen
+          ? 'Hide Conversation'
+          : 'Show Conversation',
+      activator: focusConversationKey,
+      run: typing ? null : session.toggleConversationOpen,
+    ),
+    FocusCommand(
+      id: 'focus.list',
+      title: session.listShown ? 'Hide List' : 'Show List',
+      activator: focusListKey,
+      run: session.toggleList,
     ),
     FocusCommand(
       id: 'focus.go',
@@ -3519,13 +5618,39 @@ List<FocusCommand> focusCommands(
       ),
       run: item == null || item.kind == NeedsYouKind.signIn
           ? null
-          : () {
-              leave();
-              openNeedsYouItem(context, item, closePage: false);
-            },
+          : () => leaveFocusModeForConversation(context, item),
     ),
   ];
 }
+
+/// ⌘R: Reply, from anywhere in focus mode, as in Mail.
+const focusReplyKey = SingleActivator(LogicalKeyboardKey.keyR, meta: true);
+
+/// ⌃⌘S: the list's toggle, as a Mac app's sidebar.
+const focusListKey = SingleActivator(
+  LogicalKeyboardKey.keyS,
+  meta: true,
+  control: true,
+);
+
+/// ⇧⌘C: the conversation's toggle, while the field has no words to
+/// select through ([focusFieldHasWords]).
+const focusConversationKey = SingleActivator(
+  LogicalKeyboardKey.keyC,
+  meta: true,
+  shift: true,
+);
+
+/// ⇧⌘R: Resolve.
+const focusResolveKey = SingleActivator(
+  LogicalKeyboardKey.keyR,
+  meta: true,
+  shift: true,
+);
+
+/// Whether [answer]'s field has words or files to reply with.
+bool focusCanReply(CardAnswer answer) =>
+    (answer.field?.text.trim().isNotEmpty ?? false) || answer.typed;
 
 /// How long ⌘↩ or ⌘⌫ is held before it records instead (§5.2).
 const focusHoldToSay = Duration(milliseconds: 300);
@@ -3540,11 +5665,16 @@ class FocusKeys extends StatefulWidget {
     required this.leave,
     required this.child,
     this.nativeIds = const {},
+    this.onList,
   });
 
   final FocusSession session;
   final VoidCallback leave;
   final Widget child;
+
+  /// What ⌃⌘S does: shows or hides the list as this device keeps it, unless
+  /// the platform has a list of its own (the iPad's popover).
+  final VoidCallback? onList;
 
   /// Commands a native menu binds itself ([focusCommands]' ids): left
   /// unbound here, so a key never runs twice.
@@ -3605,8 +5735,9 @@ class _FocusKeysState extends State<FocusKeys> {
     if (widget.nativeIds.contains(yes ? 'focus.yes' : 'focus.no')) {
       return KeyEventResult.ignored;
     }
-    // In a field, ⌘⌫ deletes to the line's start, as everywhere on a Mac.
-    if (no && focusFieldHasKeys) return KeyEventResult.ignored;
+    // In a field with words, ⌘⌫ deletes to the line's start, as everywhere
+    // on a Mac; in an empty one it has nothing to delete, so it's the no.
+    if (no && focusFieldHasWords) return KeyEventResult.ignored;
     if (!_session.answerable) return KeyEventResult.handled;
     _down = key;
     _holdTimer?.cancel();
@@ -3622,8 +5753,8 @@ class _FocusKeysState extends State<FocusKeys> {
   }
 
   void _escape() {
-    if (_session.reasonsShowing) {
-      _session.reasonsShowing = false;
+    if (_session.closeOver()) {
+      _focus.requestFocus();
     } else if (_session.finding) {
       // The queue's find, cleared and gone; the next Esc leaves.
       _session.finding = false;
@@ -3639,15 +5770,9 @@ class _FocusKeysState extends State<FocusKeys> {
 
   final _focus = FocusNode(debugLabel: 'Focus mode');
 
-  /// 1–9: while the no's reasons show, a reason, sent with the no; on a
-  /// card with choices (which secret), that choice, sending nothing (§5.1).
+  /// 1–9: on a card with choices (which secret), that choice, sending
+  /// nothing (§5.1).
   void _digit(int index) {
-    if (_session.reasonsShowing) {
-      if (index < focusDismissReasons.length) {
-        unawaited(_session.no(reason: focusDismissReasons[index]));
-      }
-      return;
-    }
     final choices = _session.answer.value?.choices ?? const [];
     if (index < choices.length) choices[index].choose();
   }
@@ -3658,8 +5783,7 @@ class _FocusKeysState extends State<FocusKeys> {
     void go() {
       final item = session.current;
       if (item == null) return;
-      widget.leave();
-      openNeedsYouItem(context, item, closePage: false);
+      leaveFocusModeForConversation(context, item);
     }
 
     const digits = [
@@ -3684,6 +5808,27 @@ class _FocusKeysState extends State<FocusKeys> {
             session.finding = true;
             session.findFocus.requestFocus();
           },
+          focusReplyKey: () => unawaited(session.reply()),
+          focusListKey: widget.onList ?? session.toggleList,
+          focusConversationKey: () {
+            if (!focusFieldHasWords) session.toggleConversationOpen();
+          },
+          focusResolveKey: () => unawaited(session.resolve()),
+          const SingleActivator(
+            LogicalKeyboardKey.arrowDown,
+            meta: true,
+            alt: true,
+          ): session.next,
+          const SingleActivator(
+            LogicalKeyboardKey.arrowUp,
+            meta: true,
+            alt: true,
+          ): session.previous,
+          const SingleActivator(
+            LogicalKeyboardKey.keyG,
+            meta: true,
+            shift: true,
+          ): go,
         },
         child: ViewerKeys(
           bindings: {
@@ -3691,8 +5836,8 @@ class _FocusKeysState extends State<FocusKeys> {
             const SingleActivator(LogicalKeyboardKey.arrowDown): session.next,
             const SingleActivator(LogicalKeyboardKey.keyK): session.previous,
             const SingleActivator(LogicalKeyboardKey.arrowUp): session.previous,
-            const SingleActivator(LogicalKeyboardKey.keyC): () =>
-                session.contextOpen = !session.contextOpen,
+            const SingleActivator(LogicalKeyboardKey.keyC):
+                session.toggleConversationOpen,
             const SingleActivator(LogicalKeyboardKey.keyG): go,
             const SingleActivator(LogicalKeyboardKey.keyR): () =>
                 session.intoField?.call(),
@@ -3706,277 +5851,5 @@ class _FocusKeysState extends State<FocusKeys> {
   }
 }
 
-/// Whether this device is in focus mode on a Claktory: the backend's
-/// (Settings.focus_mode, §9.1), each device its own. A change shows at
-/// once, before the backend says so; a Claktory too old to keep it keeps
-/// it for this run. Every run starts out of it (#599, Squalo's F1): the
-/// first time this run hears from the Claktory, a device it still lists
-/// (quit in focus mode, or put there from another Claktory's queue) is
-/// taken out, so the app never opens into it.
-class _FocusMode extends ChangeNotifier implements ValueListenable<bool> {
-  _FocusMode(this._backend) {
-    _backend.workspace.addListener(_changed);
-    _kept = _keptOn;
-    _startOut();
-  }
-
-  final Backend _backend;
-  late bool _kept;
-
-  /// Whether this run has heard from the Claktory yet.
-  var _started = false;
-
-  /// Out of focus mode at the start of the run, once the Claktory's
-  /// settings are known: never shown on, the backend told.
-  void _startOut() {
-    if (_started || !_backend.workspace.received) return;
-    _started = true;
-    if (_kept && _asked == null) set(false);
-  }
-
-  /// Set here and not yet said back.
-  bool? _asked;
-
-  bool get _keptOn => _backend.workspace.workspace.settings.focusMode.contains(
-    _backend.focusDeviceId,
-  );
-
-  @override
-  bool get value => _asked ?? _kept;
-
-  void _changed() {
-    if (!_started) {
-      _kept = _keptOn;
-      _startOut();
-      if (!_started) return;
-    }
-    final was = value;
-    final kept = _keptOn;
-    if (kept != _kept) {
-      _kept = kept;
-      // Said back, or changed since (on another device's say).
-      _asked = null;
-    } else if (_asked == kept) {
-      _asked = null;
-    }
-    if (value != was) notifyListeners();
-  }
-
-  void set(bool on) {
-    if (on == value) return;
-    _asked = on;
-    notifyListeners();
-    _backend.setFocusMode(on).catchError((Object error) {
-      // An older Claktory: this run keeps it.
-      if (error is! RequestFailure) throw error;
-    });
-  }
-
-  /// The sitting while focus mode is on, kept here rather than by the
-  /// layer showing it: an iPad's window crossing into the phone's layout
-  /// and back builds a new window, and a new layer, and the sitting and
-  /// its card go on in it (Sale's row 182).
-  FocusSession? _session;
-
-  /// The layers showing [_session].
-  var _holders = 0;
-
-  /// [_session] for a layer that shows it, made when there's none.
-  FocusSession _hold() {
-    _holders++;
-    return _session ??= FocusSession(_backend);
-  }
-
-  /// A layer stopped showing [_session]: once none does after this frame
-  /// (focus mode left, another Claktory shown, the window gone), the
-  /// sitting ends; a layer built in its place in the same frame keeps it.
-  void _release() {
-    _holders--;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      final session = _session;
-      if (_holders > 0 || session == null) return;
-      _session = null;
-      session.dispose();
-    });
-  }
-}
-
-final _focusModes = Expando<_FocusMode>();
-
-_FocusMode _focusModeOf(Backend backend) =>
-    _focusModes[backend] ??= _FocusMode(backend);
-
-/// Whether this device is in focus mode on [backend]'s Claktory.
-ValueListenable<bool> focusModeOf(Backend backend) => _focusModeOf(backend);
-
-/// Focus mode on or off on this device.
-void setFocusMode(Backend backend, bool on) => _focusModeOf(backend).set(on);
-
-/// Something opens from focus mode in the window it hides (a file, a
-/// picture, a page beside a conversation): focus mode leaves first, so
-/// nothing ever opens out of sight, and the window shows the conversation
-/// it opens beside, [agentId]'s or that of the request on the stage. That
-/// agent; null outside focus mode, where nothing changes.
-String? leaveFocusModeToOpen(BuildContext context, {String? agentId}) {
-  final backend = AppScope.of(context);
-  final mode = _focusModeOf(backend);
-  if (!mode.value) return null;
-  final item = mode._session?.current;
-  final to =
-      agentId ??
-      (item != null && item.kind == NeedsYouKind.entry ? item.agentId : null);
-  setFocusMode(backend, false);
-  if (to == null || backend.workspace.agent(to) == null) return null;
-  if (backend.workspace.workspace.selectedAgentId != to) {
-    fireAndLog(backend.selectAgent(to));
-  }
-  return to;
-}
-
-/// Into focus mode, from the sidebar's Needs you, the chip, the page's
-/// Focus mode, the View menu or ⌘⇧N; [at], with that request on the
-/// stage (the chip's: its conversation's own).
-void openFocusMode(BuildContext context, {String? at}) {
-  final backend = AppScope.of(context);
-  if (at != null) backend.needsYouCard.value = at;
-  // An iPad's sidebar over the window goes, as for anything chosen there.
-  WorkbenchScope.maybeOf(context)?.closeOverlay();
-  setFocusMode(backend, true);
-}
-
-/// Whether Needs you is focus mode here: on a
-/// computer and in an iPad's window at its wide tiers, the sidebar's Needs
-/// you and the conversation's chip open it at once. A phone's layout (an
-/// iPhone, an iPad in Slide Over or a narrow split) and Android keep the
-/// Needs you page.
-bool needsYouIsFocusMode(BuildContext context) =>
-    defaultTargetPlatform != TargetPlatform.android && !isPhoneLayout(context);
-
-/// The window, or focus mode over it (§3): the window stays as it was
-/// underneath, out of sight and still, so leaving comes back to exactly
-/// where the person was. ⌘⇧N turns it on and off anywhere in the window.
-class FocusModeLayer extends StatefulWidget {
-  const FocusModeLayer({super.key, required this.child, this.focus});
-
-  final Widget child;
-
-  /// Focus mode as this device lays it out (the iPad's tiers); null for
-  /// the Mac's [NeedsYouFocus].
-  final Widget Function(FocusSession session, VoidCallback leave)? focus;
-
-  @override
-  State<FocusModeLayer> createState() => _FocusModeLayerState();
-}
-
-class _FocusModeLayerState extends State<FocusModeLayer> {
-  Backend? _backend;
-  FocusSession? _session;
-
-  @override
-  void initState() {
-    super.initState();
-    // ⌘⇧N wherever the keys are, a field's or nothing's: the keyboard's
-    // own handler, so nothing focused (or a field) can keep it.
-    HardwareKeyboard.instance.addHandler(_key);
-  }
-
-  bool _key(KeyEvent event) {
-    if (!focusModeKey.accepts(event, HardwareKeyboard.instance)) return false;
-    // Not under a dialog or a page opened over the window.
-    if (!mounted || ModalRoute.of(context)?.isCurrent == false) return false;
-    final backend = _backend;
-    if (backend == null) return false;
-    setFocusMode(backend, _session == null);
-    return true;
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    final backend = AppScope.of(context);
-    if (identical(backend, _backend)) return;
-    final old = _backend;
-    if (old != null) focusModeOf(old).removeListener(_changed);
-    _backend = backend;
-    focusModeOf(backend).addListener(_changed);
-    _changed();
-  }
-
-  void _changed() {
-    final backend = _backend!;
-    final mode = _focusModeOf(backend);
-    final on = mode.value;
-    final old = _session;
-    // Off, or another Claktory now: this layer lets the sitting go, and it
-    // ends after the frame that no longer shows it, unless another layer
-    // shows it by then; on, it takes the sitting there is, or a new one.
-    if (old != null && (!on || !identical(old.backend, backend))) {
-      _session = null;
-      _focusModeOf(old.backend)._release();
-    }
-    if (on && _session == null) _session = mode._hold();
-    if (mounted) setState(() {});
-  }
-
-  @override
-  void dispose() {
-    HardwareKeyboard.instance.removeHandler(_key);
-    final backend = _backend;
-    if (backend != null) focusModeOf(backend).removeListener(_changed);
-    // A window built in this one's place (a resize across the phone's
-    // layout) takes the sitting on; else it ends after this frame.
-    if (_session case final session?) _focusModeOf(session.backend)._release();
-    _session = null;
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final backend = _backend!;
-    final session = _session;
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        Offstage(
-          offstage: session != null,
-          child: TickerMode(
-            enabled: session == null,
-            child: ExcludeFocus(
-              excluding: session != null,
-              child: _BehindFocusMode(
-                behind: session != null,
-                child: widget.child,
-              ),
-            ),
-          ),
-        ),
-        if (session != null)
-          widget.focus?.call(session, () => setFocusMode(backend, false)) ??
-              NeedsYouFocus(
-                session: session,
-                leave: () => setFocusMode(backend, false),
-              ),
-      ],
-    );
-  }
-}
-
-/// Whether the window [FocusModeLayer] holds is out of sight behind focus
-/// mode.
-class _BehindFocusMode extends InheritedWidget {
-  const _BehindFocusMode({required this.behind, required super.child});
-
-  final bool behind;
-
-  @override
-  bool updateShouldNotify(_BehindFocusMode old) => behind != old.behind;
-}
-
-/// Whether [context] is in the window focus mode hides. What it floats
-/// over the window from there (an expanded pane, in the window's overlay)
-/// is hidden too: drawn by the overlay, it would cover focus mode, and
-/// with the window's animations stopped it would never fade in, an
-/// unseen pane taking every click.
-bool behindFocusMode(BuildContext context) =>
-    context.dependOnInheritedWidgetOfExactType<_BehindFocusMode>()?.behind ??
-    false;
+/// Which of a card's answers was pressed.
+enum FocusAnswer { yes, no, reply, resolve }

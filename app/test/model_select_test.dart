@@ -63,6 +63,33 @@ Future<void> _open(WidgetTester tester) async {
 void main() {
   _typedIds();
 
+  testWidgets('opening the list has stale model lists read again, each time', (
+    tester,
+  ) async {
+    final workspace = _workspace();
+    final harness = Harness(workspace);
+    await harness.show(
+      tester,
+      home: ModelSelect(
+        workspace: workspace,
+        value: 'anthropic/claude-opus-5',
+        onChanged: (_) {},
+      ),
+    );
+    await pumpFrames(tester);
+    int shown() =>
+        harness.backend.sent.where((m) => m.hasProvidersShown()).length;
+    expect(shown(), 0);
+    await _open(tester);
+    expect(shown(), 1);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await pumpFrames(tester);
+    expect(find.text('Search models or providers'), findsNothing);
+    expect(shown(), 1);
+    await _open(tester);
+    expect(shown(), 2);
+  });
+
   testWidgets('the field names the provider beside the model', (tester) async {
     await _show(tester);
     expect(

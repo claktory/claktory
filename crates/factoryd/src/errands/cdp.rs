@@ -336,7 +336,12 @@ impl Local {
                 "--password-store=basic",
             ])
             .arg(format!("--user-data-dir={}", profile.display()))
-            .args(more)
+            .args(more);
+        // Unit tests run inside agents' own sandbox, where Chrome can't
+        // start its own; no build that ships has this.
+        #[cfg(test)]
+        command.arg("--no-sandbox");
+        command
             .arg("about:blank")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())

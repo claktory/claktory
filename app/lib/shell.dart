@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
@@ -46,7 +45,8 @@ import 'forms.dart';
 import 'identity.dart';
 import 'ipad/pair_step.dart';
 import 'ipad/focus.dart' show IPadFocus;
-import 'ipad/workbench.dart' show WindowKeyboard, Workbench, workbenchRailWidth;
+import 'ipad/workbench.dart'
+    show WindowKeyboard, Workbench, workbenchRailWidth, workbenchSidebarPinned;
 import 'protected_places.dart' show ProtectedPlacesAtLaunch;
 import 'protocol/factory/v1/factory.pb.dart';
 import 'rail.dart' show railWidth;
@@ -62,7 +62,8 @@ import 'inbox.dart' show InboxView;
 import 'usage_view.dart';
 import 'your_claktories.dart'
     show DeviceBanners, OtherAccountView, SignInRequiredView;
-import 'primary_key.dart';
+import 'shortcuts.dart';
+import 'window_places.dart';
 
 /// The window: the sidebar on the left, the selected agent in the middle under
 /// the update banner, and its open extension panel on the right. Hosts the
@@ -338,16 +339,6 @@ class _ShellState extends State<Shell> {
                         width: panelAt,
                       )
                     : null;
-                // Back and forward through the agents followed from messages,
-                // as in a browser: ⌘[ and ⌘], or the mouse's side buttons.
-                void back() {
-                  if (agent != null) scope.history.goBack(agent.id);
-                }
-
-                void forward() {
-                  if (agent != null) scope.history.goForward(agent.id);
-                }
-
                 // Each part on its own layer: anything that rebuilds under
                 // this LayoutBuilder (a hover's fade, say) lays it out again,
                 // which would otherwise repaint the whole window each frame.
@@ -366,12 +357,23 @@ class _ShellState extends State<Shell> {
                 final note =
                     !offered &&
                     appBehind(workspace, scope.appBuild.version) != null;
+                // The update offered shows in the sidebar's foot where the
+                // sidebar is in sight: always beside a computer's window, on
+                // an iPad while it's pinned. Elsewhere, and over the
+                // questions, which dim the sidebar, along the top; its place
+                // kept while the sidebar shows, so what's under it keeps its
+                // state as the sidebar comes and goes.
+                final strip =
+                    bannerOnTop ||
+                    (_workbench(context) && !workbenchSidebarPinned(context));
                 final content = offered || note
                     ? Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
                           note
                               ? const AppBehindNote()
+                              : !strip
+                              ? const SizedBox.shrink()
                               : bannerOnTop
                               ? const _LiftedBanner()
                               : const UpdateBanner(),
@@ -399,27 +401,23 @@ class _ShellState extends State<Shell> {
                     panelMinWidth,
                     panelMaxWidth,
                   );
-                  return _History(
-                    back: back,
-                    forward: forward,
-                    child: Workbench(
-                      rail: railView,
-                      sidebar: (width) => behind(Sidebar(width: width)),
-                      sidebarWidth: sidebar,
-                      content: content,
-                      panel: panel != null && agent != null
-                          ? behind(
-                              ExtensionPanel(
-                                key: ValueKey('${panel.id}/${agent.id}'),
-                                extension: panel,
-                                agent: agent,
-                                width: kept,
-                              ),
-                            )
-                          : null,
-                      panelWidth: kept,
-                      agent: agent,
-                    ),
+                  return Workbench(
+                    rail: railView,
+                    sidebar: (width) => behind(Sidebar(width: width)),
+                    sidebarWidth: sidebar,
+                    content: content,
+                    panel: panel != null && agent != null
+                        ? behind(
+                            ExtensionPanel(
+                              key: ValueKey('${panel.id}/${agent.id}'),
+                              extension: panel,
+                              agent: agent,
+                              width: kept,
+                            ),
+                          )
+                        : null,
+                    panelWidth: kept,
+                    agent: agent,
                   );
                 }
                 // An on-screen keyboard (an Android tablet's) covers the
@@ -459,126 +457,118 @@ class _ShellState extends State<Shell> {
                     ),
                   ),
                 );
-                return _History(
-                  back: back,
-                  forward: forward,
-                  child: _ClearOfSystemBars(
-                    child: Stack(
-                      children: [
-                        Positioned.fill(child: row),
+                return _ClearOfSystemBars(
+                  child: Stack(
+                    children: [
+                      Positioned.fill(child: row),
+                      Positioned(
+                        left:
+                            rail + sidebar - ResizeHandle.widthOf(context) / 2,
+                        top: 0,
+                        bottom: 0,
+                        child: ResizeHandle(
+                          key: const ValueKey('sidebar-edge'),
+                          onDragStart: () {
+                            _stopSettling(_sidebarDrag);
+                            _dragFrom = sidebar;
+                          },
+                          onDrag: (dx) => _sidebarDrag.value = (_dragFrom + dx)
+                              .clamp(sidebarMinWidth, sidebarMaxWidth)
+                              .roundToDouble(),
+                          onDragEnd: () {
+                            final width = _sidebarDrag.value;
+                            if (width == null) return;
+                            _keep(
+                              _sidebarDrag,
+                              UpdateSettings(sidebarWidth: width),
+                              (settings) => settings.sidebarWidth,
+                            );
+                          },
+                          onReset: () {
+                            _sidebarDrag.value = sidebarWidth;
+                            _keep(
+                              _sidebarDrag,
+                              UpdateSettings(sidebarWidth: 0),
+                              (settings) => settings.sidebarWidth,
+                            );
+                          },
+                        ),
+                      ),
+                      if (panelShown)
                         Positioned(
-                          left:
-                              rail +
-                              sidebar -
-                              ResizeHandle.widthOf(context) / 2,
+                          right: panelAt - ResizeHandle.widthOf(context) / 2,
                           top: 0,
                           bottom: 0,
                           child: ResizeHandle(
-                            key: const ValueKey('sidebar-edge'),
+                            key: const ValueKey('panel-edge'),
                             onDragStart: () {
-                              _stopSettling(_sidebarDrag);
-                              _dragFrom = sidebar;
+                              _stopSettling(_panelDrag);
+                              _dragFrom = panelAt;
                             },
-                            onDrag: (dx) =>
-                                _sidebarDrag.value = (_dragFrom + dx)
-                                    .clamp(sidebarMinWidth, sidebarMaxWidth)
-                                    .roundToDouble(),
+                            onDrag: (dx) => _panelDrag.value = (_dragFrom - dx)
+                                .clamp(
+                                  panelMinWidth,
+                                  math.max(panelMinWidth, panelRoom),
+                                )
+                                .roundToDouble(),
                             onDragEnd: () {
-                              final width = _sidebarDrag.value;
+                              final width = _panelDrag.value;
                               if (width == null) return;
                               _keep(
-                                _sidebarDrag,
-                                UpdateSettings(sidebarWidth: width),
-                                (settings) => settings.sidebarWidth,
+                                _panelDrag,
+                                UpdateSettings(panelWidth: width),
+                                (settings) => settings.panelWidth,
                               );
                             },
                             onReset: () {
-                              _sidebarDrag.value = sidebarWidth;
+                              _panelDrag.value = panelWidth;
                               _keep(
-                                _sidebarDrag,
-                                UpdateSettings(sidebarWidth: 0),
-                                (settings) => settings.sidebarWidth,
+                                _panelDrag,
+                                UpdateSettings(panelWidth: 0),
+                                (settings) => settings.panelWidth,
                               );
                             },
                           ),
                         ),
-                        if (panelShown)
-                          Positioned(
-                            right: panelAt - ResizeHandle.widthOf(context) / 2,
-                            top: 0,
-                            bottom: 0,
-                            child: ResizeHandle(
-                              key: const ValueKey('panel-edge'),
-                              onDragStart: () {
-                                _stopSettling(_panelDrag);
-                                _dragFrom = panelAt;
-                              },
-                              onDrag: (dx) =>
-                                  _panelDrag.value = (_dragFrom - dx)
-                                      .clamp(
-                                        panelMinWidth,
-                                        math.max(panelMinWidth, panelRoom),
-                                      )
-                                      .roundToDouble(),
-                              onDragEnd: () {
-                                final width = _panelDrag.value;
-                                if (width == null) return;
-                                _keep(
-                                  _panelDrag,
-                                  UpdateSettings(panelWidth: width),
-                                  (settings) => settings.panelWidth,
-                                );
-                              },
-                              onReset: () {
-                                _panelDrag.value = panelWidth;
-                                _keep(
-                                  _panelDrag,
-                                  UpdateSettings(panelWidth: 0),
-                                  (settings) => settings.panelWidth,
-                                );
-                              },
-                            ),
-                          ),
-                        // No room beside the conversation: over it, from the
-                        // right edge, as an iPad's
-                        // workbench shows it.
-                        if (panel != null && agent != null && !panelShown)
-                          Positioned(
-                            key: const ValueKey('panel-over'),
-                            right: 0,
-                            top: 0,
-                            bottom: keyboard,
-                            child: part(
-                              behind(
-                                DecoratedBox(
-                                  decoration: const BoxDecoration(
-                                    boxShadow: floatingShadow,
-                                  ),
-                                  child: EscClosesPanel(
+                      // No room beside the conversation: over it, from the
+                      // right edge, as an iPad's
+                      // workbench shows it.
+                      if (panel != null && agent != null && !panelShown)
+                        Positioned(
+                          key: const ValueKey('panel-over'),
+                          right: 0,
+                          top: 0,
+                          bottom: keyboard,
+                          child: part(
+                            behind(
+                              DecoratedBox(
+                                decoration: const BoxDecoration(
+                                  boxShadow: floatingShadow,
+                                ),
+                                child: EscClosesPanel(
+                                  agent: agent,
+                                  child: ExtensionPanel(
+                                    key: ValueKey('${panel.id}/${agent.id}'),
+                                    extension: panel,
                                     agent: agent,
-                                    child: ExtensionPanel(
-                                      key: ValueKey('${panel.id}/${agent.id}'),
-                                      extension: panel,
-                                      agent: agent,
-                                      // At most 85% of the window, as on an
-                                      // iPad.
-                                      width: math.min(
-                                        keptWidth(
-                                          settings.panelWidth,
-                                          panelWidth,
-                                          panelMinWidth,
-                                          panelMaxWidth,
-                                        ),
-                                        constraints.maxWidth * 0.85,
+                                    // At most 85% of the window, as on an
+                                    // iPad.
+                                    width: math.min(
+                                      keptWidth(
+                                        settings.panelWidth,
+                                        panelWidth,
+                                        panelMinWidth,
+                                        panelMaxWidth,
                                       ),
+                                      constraints.maxWidth * 0.85,
                                     ),
                                   ),
                                 ),
                               ),
                             ),
                           ),
-                      ],
-                    ),
+                        ),
+                    ],
                   ),
                 );
               },
@@ -608,7 +598,11 @@ class _ShellState extends State<Shell> {
         child: MoveGate(
           source: BackendMove(AppScope.of(context)),
           rail: isPhoneLayout(context) ? null : widget.rail,
-          child: _WindowOverlay(builder: _buildSteps),
+          child: _BackAndForward(
+            child: UpdateCheckOnReturn(
+              child: _WindowOverlay(builder: _buildSteps),
+            ),
+          ),
         ),
       );
 }
@@ -631,7 +625,10 @@ class _WindowOverlayState extends State<_WindowOverlay> {
       // A Mac's places macOS protects, never checked: the sheet once.
       child: ProtectedPlacesAtLaunch(
         // An app's view open as the phone's layout went opens again here.
-        child: AppHandOver(child: Builder(builder: widget.builder)),
+        child: AppHandOver(
+          // Where the window is, for Back and Forward.
+          child: WindowPlacesHost(child: Builder(builder: widget.builder)),
+        ),
       ),
     ),
   );
@@ -1030,38 +1027,87 @@ class _Scrolls extends StatelessWidget {
   }
 }
 
-/// Back and forward through the agents followed from messages, as in a
-/// browser: ⌘[ and ⌘], or the mouse's side buttons.
-class _History extends StatelessWidget {
-  const _History({
-    required this.back,
-    required this.forward,
-    required this.child,
-  });
+/// Back and Forward through the places the window showed, as in a
+/// browser, by the Claktory's shortcuts ([bindingsIn]): ⌘[ and ⌘] (Ctrl
+/// elsewhere), Alt+← and Alt+→ on Windows and Linux, and the mouse's side
+/// buttons, unless the person changed them. Over the window's overlay, so
+/// they work over an app's view filling it and focus mode too; never with
+/// a dialog open over it, nor in a phone's layout, which has its own Back.
+class _BackAndForward extends StatefulWidget {
+  const _BackAndForward({required this.child});
 
-  final VoidCallback back;
-  final VoidCallback forward;
   final Widget child;
 
   @override
-  Widget build(BuildContext context) => CallbackShortcuts(
-    bindings: {
-      primaryKey(LogicalKeyboardKey.bracketLeft): back,
-      primaryKey(LogicalKeyboardKey.bracketRight): forward,
-      // Windows' and Linux's own Back and Forward, as their browsers have.
-      if (!primaryIsMeta) ...{
-        const SingleActivator(LogicalKeyboardKey.arrowLeft, alt: true): back,
-        const SingleActivator(LogicalKeyboardKey.arrowRight, alt: true):
-            forward,
-      },
-    },
+  State<_BackAndForward> createState() => _BackAndForwardState();
+}
+
+class _BackAndForwardState extends State<_BackAndForward> {
+  final _node = FocusNode(
+    debugLabel: 'Back and Forward',
+    canRequestFocus: false,
+    skipTraversal: true,
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    HardwareKeyboard.instance.addHandler(_unfocused);
+  }
+
+  @override
+  void dispose() {
+    HardwareKeyboard.instance.removeHandler(_unfocused);
+    _node.dispose();
+    super.dispose();
+  }
+
+  /// Whether they apply now: not under a dialog, nor in a phone's layout.
+  bool get _here => mounted && !modalOpen && !isPhoneLayout(context);
+
+  /// The action [matches] picks, run; whether there was one.
+  bool _run(bool Function(KeyBinding binding) matches) {
+    final scope = AppScope.scope(context);
+    final workspace = scope.backend.workspace.workspace;
+    for (final action in ShortcutAction.values) {
+      if (!bindingsIn(workspace, action).any(matches)) continue;
+      switch (action) {
+        case ShortcutAction.back:
+          scope.history.goBack();
+        case ShortcutAction.forward:
+          scope.history.goForward();
+      }
+      return true;
+    }
+    return false;
+  }
+
+  bool _key(KeyEvent event) =>
+      _here &&
+      _run((binding) => matchesKey(binding, event, HardwareKeyboard.instance));
+
+  /// Keys while nothing in the window has the focus (after a click on its
+  /// background, say), which never reach [_node].
+  bool _unfocused(KeyEvent event) {
+    final focus = FocusManager.instance.primaryFocus;
+    if (focus != null && (focus == _node || focus.ancestors.contains(_node))) {
+      return false;
+    }
+    if (focus != null && focus is! FocusScopeNode) return false;
+    return _key(event);
+  }
+
+  @override
+  Widget build(BuildContext context) => Focus(
+    focusNode: _node,
+    onKeyEvent: (node, event) =>
+        _key(event) ? KeyEventResult.handled : KeyEventResult.ignored,
     child: Listener(
       behavior: HitTestBehavior.translucent,
       onPointerDown: (event) {
-        if (event.buttons & kBackMouseButton != 0) back();
-        if (event.buttons & kForwardMouseButton != 0) forward();
+        if (_here) _run((binding) => matchesMouse(binding, event.buttons));
       },
-      child: child,
+      child: widget.child,
     ),
   );
 }

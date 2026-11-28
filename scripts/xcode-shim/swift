@@ -1,0 +1,11 @@
+#!/bin/bash
+# swift with Swift packages' own sandbox off for the commands that start one
+# (use.sh says when and why); anything else as it is.
+case "${1:-}" in
+  build | test | run | package)
+    command=$1
+    shift
+    exec /usr/bin/swift "$command" --disable-sandbox "$@"
+    ;;
+esac
+exec /usr/bin/swift "$@"

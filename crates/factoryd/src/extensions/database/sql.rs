@@ -94,6 +94,8 @@ fn private(table: &str) -> bool {
         || table == "presentations"
         || table.starts_with("presentation_")
         || table.starts_with("map_history")
+        || table.starts_with("device_activity")
+        || table.starts_with("device_session")
 }
 
 /// What `target`'s statements may do. Writes to factory.db are already

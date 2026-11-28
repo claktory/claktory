@@ -61,6 +61,8 @@ const SHIPPED_RIVET_PROMPTS: &[&str] = &[
     "99b17df7a53525dc507dcd12c697581a3ebd25ad082ebc77d2caac41a693ed73",
     // Letting an agent use the browser (browser-simple).
     "54e3b85ea81f1187fdee1343feba7f65314ff6c2839f108f9556ed4dd72e8311",
+    // The machine's alerts only when they matter to Claktory; what the person turns down is remembered.
+    "f9a254694df4feb6d9648230afffbbbaacb0c8b408abf1b91ecf04adb444faf9",
 ];
 /// Rivet is interactive, so it gets medium effort, the Opus 5.5 default.
 const RIVET_EFFORT: &str = "medium";
@@ -172,6 +174,10 @@ pub struct Config {
     /// once there's one, so Rivet can pin when asked.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pinned_agents: Vec<String>,
+    /// The app's shortcuts the person changed, by action
+    /// (`crate::shortcuts`); the rest keep their defaults.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub shortcuts: crate::shortcuts::Shortcuts,
     /// Settings this version doesn't know, kept and written back as they
     /// were (`Unknown`).
     #[serde(flatten)]
@@ -770,6 +776,7 @@ impl Default for Config {
             browser: BrowserConfig::default(),
             default_fallback_model: String::new(),
             pinned_agents: Vec::new(),
+            shortcuts: Default::default(),
             other: Default::default(),
         }
     }
@@ -813,6 +820,8 @@ pub enum Invalid {
     BadResources(String),
     #[error("display: {0}")]
     BadDisplay(String),
+    #[error("{0}")]
+    BadShortcuts(String),
     #[error("vault: unlock_minutes must be 1 to 60")]
     BadVault,
     #[error("account: service \"{0}\" must be an https:// address (http:// only on this computer)")]
@@ -877,6 +886,35 @@ impl Config {
             }
         }
         dropped
+    }
+
+    /// After a reload from `before`, the settings in effect: an agent the
+    /// file turns the browser on for that hadn't it on (one the file adds
+    /// too) has it turned off, since only the person turns it on, in the
+    /// app, which changes memory and the file together. The agents it was
+    /// turned off for.
+    pub(crate) fn keep_browsers_off(&mut self, before: &Config) -> Vec<String> {
+        let mut off = Vec::new();
+        for agent in &mut self.agents {
+            if browser_on(agent) && !before.agent(&agent.id).is_some_and(browser_on) {
+                browser_off(agent);
+                tracing::warn!(agent = %agent.id, "kept the browser off: only the person turns it on");
+                off.push(agent.id.clone());
+            }
+        }
+        off
+    }
+
+    /// After a reload from `before`: the browser's time zone stays as it
+    /// was, since browser hours follow it and only the person sets them
+    /// (Settings → Claktory's browser). Whether the file had another.
+    pub(crate) fn keep_browser_zone(&mut self, before: &Config) -> bool {
+        if self.browser.time_zone == before.browser.time_zone {
+            return false;
+        }
+        tracing::warn!("kept the browser's time zone: only the person changes it");
+        self.browser.time_zone.clone_from(&before.browser.time_zone);
+        true
     }
 
     /// After an edit from `before`: an agent made admin while it had the
@@ -1033,6 +1071,7 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), Invalid> {
+        crate::shortcuts::validate(&self.shortcuts)?;
         if self.compact_at_tokens == 0 {
             return Err(Invalid::ZeroCompaction);
         }

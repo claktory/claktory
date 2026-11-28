@@ -12,6 +12,8 @@ import 'backend.dart';
 import 'claktory_identity.dart' show claktoryName;
 import 'connections.dart';
 import 'controls.dart';
+import 'settings_shell.dart' show SettingAnchor;
+import 'device_activity.dart' show deviceActivityAvailable, openDeviceActivity;
 import 'forms.dart';
 import 'identity.dart';
 import 'links.dart'
@@ -91,26 +93,49 @@ class _DevicesSettingsState extends State<DevicesSettings>
                 .copyWith(color: palette.textFaint),
           ),
         for (final device in remote.devices)
-          _DeviceRow(
-            device: device,
-            thisDevice: device.id == backend.deviceId,
-            machine: remote.machine,
-            now: now,
+          SettingAnchor(
+            key: ValueKey(device.id),
+            id: 'device:${device.id}',
+            child: _DeviceRow(
+              device: device,
+              thisDevice: device.id == backend.deviceId,
+              machine: remote.machine,
+              now: now,
+            ),
           ),
         failureLine(palette),
         const SizedBox(height: Space.m),
         // A device joins through a phone or Mac (approve_elsewhere.dart).
-        if (approvesElsewhere)
-          const ApproveElsewhere(text: addDeviceElsewhereText)
-        else
+        if (approvesElsewhere) ...[
+          const ApproveElsewhere(text: addDeviceElsewhereText),
+          if (deviceActivityAvailable(widget.workspace))
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Button(
+                label: 'All activity',
+                onPressed: () => openDeviceActivity(context),
+              ),
+            ),
+        ] else
           Align(
             alignment: Alignment.centerLeft,
-            child: Button(
-              label: 'Add a device…',
-              onPressed: () => showModal(
-                context,
-                (context, close) => PairDeviceForm(close: close),
-              ),
+            child: Wrap(
+              spacing: Space.s,
+              runSpacing: Space.s,
+              children: [
+                Button(
+                  label: 'Add a device…',
+                  onPressed: () => showModal(
+                    context,
+                    (context, close) => PairDeviceForm(close: close),
+                  ),
+                ),
+                if (deviceActivityAvailable(widget.workspace))
+                  Button(
+                    label: 'All activity',
+                    onPressed: () => openDeviceActivity(context),
+                  ),
+              ],
             ),
           ),
         // macOS 15 asks before letting the backend take connections from
@@ -165,30 +190,13 @@ class _DeviceRow extends StatefulWidget {
 }
 
 class _DeviceRowState extends State<_DeviceRow> with SettingRequests {
-  void _unpair() {
-    final device = widget.device;
-    void unpair() => run(() => AppScope.of(context).unpairDevice(device.id));
-    if (!widget.thisDevice) return unpair();
-    // Unpairing the device in hand cuts this app off at once.
-    final machine = widget.machine.isEmpty ? 'this Claktory' : widget.machine;
-    showModal(
-      context,
-      (context, close) => FormFrame(
-        title: 'Remove this device?',
-        body:
-            'This app disconnects from $machine right away. To use it '
-            'again, add it again on $machine.',
-        fields: const [],
-        error: null,
-        submitLabel: 'Remove',
-        onSubmit: () {
-          close();
-          unpair();
-        },
-        onCancel: close,
-      ),
-    );
-  }
+  void _unpair() => removeDevice(
+    context,
+    widget.device.id,
+    thisDevice: widget.thisDevice,
+    machine: widget.machine,
+    run: run,
+  );
 
   @override
   Widget build(BuildContext context) {
@@ -199,10 +207,7 @@ class _DeviceRowState extends State<_DeviceRow> with SettingRequests {
         : device.lastSeenMs == 0
         ? 'Never connected'
         : 'Last connected ${formatAge(device.lastSeenMs.toInt(), widget.now)}';
-    final details = [
-      seen,
-      'Added ${pairedOn(device.pairedMs.toInt(), widget.now)}',
-    ].join(' · ');
+    final details = [seen, deviceAdded(device, widget.now)].join(' · ');
     // Not shown to be the owner's yet: by when it has to be, or that it's
     // past that and turned away. Before it connected with an app that can
     // confirm, it isn't asked to.
@@ -230,6 +235,11 @@ class _DeviceRowState extends State<_DeviceRow> with SettingRequests {
         ),
       // Removing a device could leave the person no phone or Mac to approve
       // with: done there, never on Windows.
+      if (deviceActivityAvailable(AppScope.of(context).workspace.workspace))
+        Button(
+          label: 'Activity',
+          onPressed: () => openDeviceActivity(context, device: device.id),
+        ),
       if (!approvesElsewhere) Button(label: 'Remove', onPressed: _unpair),
     ];
     return Container(
@@ -320,6 +330,53 @@ class _DeviceRowState extends State<_DeviceRow> with SettingRequests {
       ),
     );
   }
+}
+
+/// Removes the paired device [id], as Settings → Devices' Remove does:
+/// at once, or, for [thisDevice], which it cuts off, once the person says
+/// so. [run] sends it and says why, should it fail.
+void removeDevice(
+  BuildContext context,
+  String id, {
+  required bool thisDevice,
+  required String machine,
+  required Future<void> Function(Future<void> Function() request) run,
+}) {
+  final backend = AppScope.of(context);
+  void unpair() => unawaited(run(() => backend.unpairDevice(id)));
+  if (!thisDevice) return unpair();
+  // Unpairing the device in hand cuts this app off at once.
+  final where = machine.isEmpty ? 'this Claktory' : machine;
+  showModal(
+    context,
+    (context, close) => FormFrame(
+      title: 'Remove this device?',
+      body:
+          'This app disconnects from $where right away. To use it '
+          'again, add it again on $where.',
+      fields: const [],
+      error: null,
+      submitLabel: 'Remove',
+      onSubmit: () {
+        close();
+        unpair();
+      },
+      onCancel: close,
+    ),
+  );
+}
+
+/// How [device] came to be on this Claktory, for its details: "Allowed
+/// yesterday from Matt's iPhone" when another device let it in (its name
+/// then, as that device named itself, kept from turning the words around
+/// it), else "Added 2 Oct".
+String deviceAdded(PairedDevice device, DateTime now) {
+  if (device.allowedBy == 'device' && device.allowedByName.isNotEmpty) {
+    final ms = device.allowedMs > 0 ? device.allowedMs : device.pairedMs;
+    return 'Allowed ${pairedOn(ms.toInt(), now)} from '
+        '${nameInText(device.allowedByName)}';
+  }
+  return 'Added ${pairedOn(device.pairedMs.toInt(), now)}';
 }
 
 /// When a device was added: "today", "yesterday", "12 Nov".

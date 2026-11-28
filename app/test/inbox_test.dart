@@ -1,7 +1,9 @@
 import 'package:factory_app/ask_card.dart';
-import 'package:factory_app/controls.dart' show Pressable;
+import 'package:factory_app/controls.dart' show Button, CloseGlyph, Pressable;
 import 'package:factory_app/identity.dart' show Palette;
 import 'package:factory_app/inbox.dart';
+import 'package:factory_app/message_box.dart' show MessageBox;
+import 'package:factory_app/name_role_line.dart';
 import 'package:factory_app/needs_you_history.dart' show NeedsYouHistoryList;
 import 'package:factory_app/selection.dart' show CopyMenu;
 import 'package:factory_app/pipes.dart';
@@ -11,6 +13,8 @@ import 'package:factory_app/transcript.dart' show ProposalCard;
 import 'package:factory_app/update.dart';
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
+import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -104,6 +108,173 @@ void main() {
     expect(find.text('Needs you'), findsNothing);
   });
 
+  test("a proposal's line is its first sentence", () {
+    expect(
+      proposalHeadline(
+        Proposal(
+          text:
+              'Matt asked Mariah to plan the shop. Please add a bookkeeper.\n'
+              'More here.',
+        ),
+      ),
+      'Matt asked Mariah to plan the shop.',
+    );
+    expect(
+      proposalHeadline(Proposal(text: 'Use v2.1 for the build')),
+      'Use v2.1 for the build',
+    );
+  });
+
+  for (final phone in [false, true]) {
+    testWidgets("a proposal's row: To Rivet and its title, Dismiss filled "
+        'beside it, also an action for VoiceOver; under the title at the '
+        'largest text${phone ? ', on a phone' : ''}', (tester) async {
+      if (phone) {
+        debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+        tester.platformDispatcher.textScaleFactorTestValue = 53 / 17;
+      }
+      addTearDown(() {
+        debugDefaultTargetPlatformOverride = null;
+        tester.platformDispatcher.clearTextScaleFactorTestValue();
+      });
+      final harness = Harness(_workspace(omar: [2]));
+      harness.backend.entriesById['omar/2'] = _proposal(2)
+        ..proposal.text = 'Add a bookkeeper agent to Bakery. Mariah asked.';
+      await harness.show(
+        tester,
+        size: phone ? const Size(393, 852) : const Size(1200, 900),
+      );
+      await settle(tester);
+      harness.page.value = AppPage.inbox;
+      await pumpFrames(tester);
+      await settle(tester);
+      final title = find.text('To Rivet: Add a bookkeeper agent to Bakery.');
+      expect(title, findsOneWidget);
+      final dismiss = find.widgetWithText(Button, 'Dismiss');
+      expect(tester.widget<Button>(dismiss).filled, isTrue);
+      if (phone) {
+        // Under the title, at its start.
+        expect(
+          tester.getTopLeft(dismiss).dy,
+          greaterThan(tester.getBottomLeft(title).dy),
+        );
+        expect(tester.getTopLeft(dismiss).dx, tester.getTopLeft(title).dx);
+        expect(tester.getSize(dismiss).height, greaterThanOrEqualTo(44));
+      } else {
+        expect(
+          tester.getTopLeft(dismiss).dx,
+          greaterThan(tester.getTopRight(title).dx),
+        );
+      }
+      final semantics = tester.getSemantics(
+        find.ancestor(of: title, matching: find.byType(Semantics)).first,
+      );
+      expect(semantics.getSemanticsData().customSemanticsActionIds, isNotEmpty);
+      await tester.ensureVisible(dismiss);
+      await pumpFrames(tester);
+      await tester.tap(dismiss);
+      await settle(tester);
+      final decided = harness.backend.sent
+          .where((m) => m.hasDecideProposal())
+          .single
+          .decideProposal;
+      expect((decided.proposalId, decided.approve), ('prop2', false));
+    });
+  }
+
+  for (final (how, size, scale) in [
+    ('on a Mac', const Size(1200, 900), 1.0),
+    ('on an iPad at the largest text', const Size(1180, 820), 53 / 17),
+  ]) {
+    testWidgets("a pipe's item asks as the pipe, beside the other side, and "
+        'opened goes to it from its head, with no link under the card '
+        '($how)', (tester) async {
+      final semantics = tester.ensureSemantics();
+      final large = scale > 1;
+      debugDefaultTargetPlatformOverride = large
+          ? TargetPlatform.iOS
+          : TargetPlatform.macOS;
+      tester.platformDispatcher.textScaleFactorTestValue = scale;
+      addTearDown(() {
+        debugDefaultTargetPlatformOverride = null;
+        tester.platformDispatcher.clearTextScaleFactorTestValue();
+      });
+      final harness = Harness(
+        _workspace(
+          pipes: [
+            Pipe(
+              id: 'pipe1',
+              name: 'Acme launch',
+              projectId: 'p1',
+              state: PipeState.PIPE_STATE_PAUSED,
+              paused: PipePause.PIPE_PAUSE_LOOP,
+              // Paused 12 minutes ago.
+              stateSinceMs: Int64(
+                DateTime.now().millisecondsSinceEpoch - 12 * 60000,
+              ),
+              peer: PipePeer(ownerName: 'Ana', claktoryName: "Ana's Claktory"),
+            ),
+          ],
+        ),
+      );
+      await harness.show(tester, size: size);
+      await settle(tester);
+      harness.page.value = AppPage.inbox;
+      await pumpFrames(tester);
+      await settle(tester);
+      // The other side in the role's place.
+      final name = find.byWidgetPredicate(
+        (widget) =>
+            widget is NameRoleLine &&
+            widget.name == 'Acme launch' &&
+            widget.role == "Ana's Claktory",
+      );
+      expect(name, findsOneWidget);
+      expect(find.textContaining('12 min', findRichText: true), findsOneWidget);
+      final goTo = find.byKey(const ValueKey('needs-you-go-to-pipe'));
+      expect(goTo, findsNothing, reason: 'only once opened');
+
+      await tester.tap(name);
+      await pumpFrames(tester);
+      await settle(tester);
+      expect(find.byType(PipeLoopCard), findsOneWidget);
+      expect(goTo, findsOneWidget);
+      // Its head's, never also a link under the card.
+      expect(find.bySemanticsLabel('Go to pipe'), findsOneWidget);
+      expect(
+        tester.getBottomLeft(goTo).dy,
+        lessThanOrEqualTo(tester.getTopLeft(find.byType(PipeLoopCard)).dy),
+      );
+      expect(tester.widget<Button>(goTo).filled, isTrue);
+      if (large) {
+        // Under the name, at its start, rather than squeezing it; a
+        // finger's target.
+        expect(
+          tester.getTopLeft(goTo).dy,
+          greaterThanOrEqualTo(tester.getBottomLeft(name).dy),
+        );
+        expect(tester.getTopLeft(goTo).dx, tester.getTopLeft(name).dx);
+        expect(tester.getSize(goTo).height, greaterThanOrEqualTo(44));
+      } else {
+        // Beside it, before the chevron.
+        expect(
+          tester.getTopLeft(goTo).dy,
+          lessThan(tester.getBottomLeft(name).dy),
+        );
+        expect(
+          tester.getTopLeft(goTo).dx,
+          greaterThan(tester.getCenter(name).dx),
+        );
+      }
+      await tester.ensureVisible(goTo);
+      await pumpFrames(tester);
+      await tester.tap(goTo);
+      await settle(tester);
+      expect(harness.last.selectPipe.pipeId, 'pipe1');
+      semantics.dispose();
+    });
+  }
+
   testWidgets('the page lists each card, fetched, and opens one to answer '
       "it there: an agent's question", (tester) async {
     final harness = await show(tester, _workspace(june: [7], omar: [2]));
@@ -127,10 +298,7 @@ void main() {
       find.text('Which region should the bucket live in?'),
       findsOneWidget,
     );
-    expect(
-      find.text('Proposes to Rivet: Add a designer agent'),
-      findsOneWidget,
-    );
+    expect(find.text('To Rivet: Add a designer agent'), findsOneWidget);
     // Folded: no card yet.
     expect(find.byType(AskPersonCard), findsNothing);
 
@@ -173,6 +341,100 @@ void main() {
     expect(find.text('eu-west-1'), findsOneWidget);
   });
 
+  for (final how in ['click', 'keyboard', 'VoiceOver']) {
+    testWidgets('a request answered here has an x that clears it from the '
+        'list at once ($how); one still waiting has none', (tester) async {
+      final semantics = tester.ensureSemantics();
+      final harness = await show(tester, _workspace(june: [7], omar: [2]));
+      harness.backend.entriesById['june/7'] = _ask(7);
+      harness.backend.entriesById['omar/2'] = _proposal(2);
+      await tester.tap(find.text('Needs you'));
+      await settle(tester);
+      await settle(tester);
+      expect(find.byType(CloseGlyph), findsNothing);
+      await tester.tap(find.text('Which region should the bucket live in?'));
+      await settle(tester);
+      await tester.enterText(
+        find.descendant(
+          of: find.byType(AskPersonCard),
+          matching: find.byType(EditableText),
+        ),
+        'eu-west-1',
+      );
+      await tester.pump();
+      await tester.tap(find.text('Answer'));
+      await settle(tester);
+      harness.backend.entriesById['june/7'] = _ask(
+        7,
+        state: AskPersonState.ASK_PERSON_STATE_ANSWERED,
+        answer: 'eu-west-1',
+      );
+      await harness.apply(tester, _workspace(omar: [2]));
+      await settle(tester);
+      // Answered, it stays, with its x; Omar's, waiting, has none.
+      final question = find.text('Which region should the bucket live in?');
+      expect(question, findsWidgets);
+      expect(find.byType(CloseGlyph), findsOneWidget);
+      final x = find.semantics.byLabel("Clear June's request");
+      expect(x, findsOneWidget);
+      final sent = harness.backend.sent.length;
+      switch (how) {
+        case 'click':
+          await tester.tap(find.byType(CloseGlyph));
+        case 'keyboard':
+          Focus.of(tester.element(find.byType(CloseGlyph))).requestFocus();
+          await tester.pump();
+          await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        default:
+          tester.semantics.tap(x);
+      }
+      // Gone at once, not faded where it was.
+      await tester.pump();
+      expect(question, findsNothing);
+      expect(find.byType(CloseGlyph), findsNothing);
+      expect(find.text('To Rivet: Add a designer agent'), findsOneWidget);
+      // Nothing asked of the backend: it was answered already.
+      expect(harness.backend.sent.length, sent);
+      semantics.dispose();
+    });
+  }
+
+  testWidgets("the chip's drop-down: an answered request's x clears it, and "
+      'the drop-down stays open', (tester) async {
+    final harness = Harness(_workspace(june: [7], omar: [2], selected: 'omar'));
+    harness.backend.entriesById['june/7'] = _ask(7);
+    harness.backend.entriesById['omar/2'] = _proposal(2);
+    await harness.show(tester);
+    await settle(tester);
+    await tester.tap(find.text('2 need you'));
+    await settle(tester);
+    await settle(tester);
+    await tester.tap(find.text('Which region should the bucket live in?'));
+    await settle(tester);
+    harness.backend.entriesById['june/7'] = _ask(
+      7,
+      state: AskPersonState.ASK_PERSON_STATE_ANSWERED,
+      answer: 'eu-west-1',
+    );
+    await harness.apply(tester, _workspace(omar: [2], selected: 'omar'));
+    await settle(tester);
+    final inChip = find.descendant(
+      of: find.byType(NeedsYouChip),
+      matching: find.byType(CloseGlyph),
+    );
+    expect(inChip, findsOneWidget);
+    await tester.tap(inChip);
+    await tester.pump();
+    expect(find.text('Which region should the bucket live in?'), findsNothing);
+    expect(
+      find.descendant(
+        of: find.byType(NeedsYouChip),
+        matching: find.byType(NeedsYouList),
+      ),
+      findsOneWidget,
+    );
+  });
+
   testWidgets("a proposal answered from Needs you is its agent's, not the "
       'selected one', (tester) async {
     final harness = await show(tester, _workspace(omar: [2]));
@@ -181,7 +443,7 @@ void main() {
     await settle(tester);
     // The cards, fetched.
     await settle(tester);
-    await tester.tap(find.text('Proposes to Rivet: Add a designer agent'));
+    await tester.tap(find.text('To Rivet: Add a designer agent'));
     await settle(tester);
     await tester.ensureVisible(find.text('Dismiss'));
     await settle(tester);
@@ -204,16 +466,13 @@ void main() {
     // Folded, its line; open, the card's own words. (Nested shapes join
     // the selection a frame or two later.)
     await pumpFrames(tester);
-    await rightClick(
-      tester,
-      find.text('Proposes to Rivet: Add a designer agent'),
-    );
+    await rightClick(tester, find.text('To Rivet: Add a designer agent'));
     expect(find.byType(CopyMenu), findsOneWidget);
     await tester.tap(copyItem);
     await tester.pump();
     expect(copied, hasLength(1));
-    expect('Proposes to Rivet: Add a designer agent', contains(copied.single));
-    await tester.tap(find.text('Proposes to Rivet: Add a designer agent'));
+    expect('To Rivet: Add a designer agent', contains(copied.single));
+    await tester.tap(find.text('To Rivet: Add a designer agent'));
     await settle(tester);
     expect(
       find.ancestor(
@@ -257,7 +516,7 @@ void main() {
     await tester.pump();
     // As ⌘C does.
     Actions.invoke(
-      tester.element(find.textContaining('Proposes to Rivet')),
+      tester.element(find.textContaining('To Rivet: ')),
       CopySelectionTextIntent.copy,
     );
     await tester.pump();
@@ -384,10 +643,7 @@ void main() {
       ),
       findsOneWidget,
     );
-    expect(
-      find.text('Proposes to Rivet: Add a designer agent'),
-      findsOneWidget,
-    );
+    expect(find.text('To Rivet: Add a designer agent'), findsOneWidget);
 
     // Dismissed in one click, folded: the chat's, not an agent's.
     await tester.tap(find.text('Dismiss'));
@@ -399,21 +655,21 @@ void main() {
     expect(decided.approve, isFalse);
 
     // Opened, its card's own buttons are the chat's too.
-    await tester.tap(find.text('Proposes to Rivet: Add a designer agent'));
+    await tester.tap(find.text('To Rivet: Add a designer agent'));
     await settle(tester);
-    await tester.ensureVisible(find.text('Open chat'));
+    await tester.ensureVisible(find.text('Go to chat'));
     await settle(tester);
     expect(find.byType(ProposalCard), findsOneWidget);
     // It reads as a link at rest, before the pointer finds it: underlined,
     // in the muted text color.
-    final palette = Palette.of(tester.element(find.text('Open chat')));
-    final link = tester.widget<Text>(find.text('Open chat')).style!;
+    final palette = Palette.of(tester.element(find.text('Go to chat')));
+    final link = tester.widget<Text>(find.text('Go to chat')).style!;
     expect(link.decoration, TextDecoration.underline);
     expect(link.color, palette.textMuted);
     expect(link.decorationColor, palette.textMuted);
     expect(link.fontWeight, FontWeight.w500);
 
-    await tester.tap(find.text('Open chat'));
+    await tester.tap(find.text('Go to chat'));
     await settle(tester);
     expect(harness.last.selectChat.chatId, 'chat1');
     expect(find.byType(InboxView), findsNothing);
@@ -430,9 +686,9 @@ void main() {
     await settle(tester);
     await openNeedsYouPage(tester);
     await settle(tester);
-    await tester.tap(find.text('Proposes to Rivet: Add a designer agent'));
+    await tester.tap(find.text('To Rivet: Add a designer agent'));
     await settle(tester);
-    final open = find.text('Open chat');
+    final open = find.text('Go to chat');
     await tester.ensureVisible(open);
     await settle(tester);
     final link = tester.widget<Text>(open).style!;
@@ -516,6 +772,16 @@ void main() {
       find.text('Which region should the bucket live in?'),
       findsOneWidget,
     );
+    // Open, it stays opaque over the conversation under it.
+    final chip = tester.widget<AnimatedContainer>(
+      find
+          .descendant(
+            of: find.byType(NeedsYouChip),
+            matching: find.byType(AnimatedContainer),
+          )
+          .first,
+    );
+    expect((chip.decoration! as BoxDecoration).color!.a, 1);
     // The conversation stays where it was.
     expect(tester.getRect(find.text('Line 40 of the conversation')), before);
 
@@ -536,6 +802,96 @@ void main() {
     await settle(tester);
     expect(find.byType(NeedsYouChip), findsOneWidget);
     expect(find.textContaining('need'), findsNothing);
+  });
+
+  testWidgets("a request coming in while the chip's drop-down is open: it "
+      'grows by that row alone, never past it, frame by frame', (tester) async {
+    final harness = Harness(_workspace(omar: [2], selected: 'june'));
+    harness.backend.entriesById['omar/2'] = _proposal(2);
+    harness.backend.entriesById['omar/3'] = _ask(3);
+    harness.backend.transcript.load(Transcript(agentId: 'june'));
+    await harness.show(tester);
+    await settle(tester);
+    await tester.tap(find.text('1 needs you'));
+    await settle(tester);
+    final list = find.byType(NeedsYouList);
+    final before = tester.getSize(list).height;
+    harness.backend.workspace.apply(_workspace(omar: [2, 3], selected: 'june'));
+    final heights = <double>[];
+    for (var i = 0; i < 60; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+      heights.add(tester.getSize(list).height);
+    }
+    final after = heights.last;
+    expect(
+      find.text('Which region should the bucket live in?'),
+      findsOneWidget,
+    );
+    expect(after, greaterThan(before));
+    expect(after, lessThan(tester.view.physicalSize.height / 2));
+    for (final height in heights) {
+      expect(height, lessThanOrEqualTo(after + 0.5));
+    }
+  });
+
+  testWidgets("Esc folds the chip's drop-down as soon as it opens, and the "
+      'message box has the keys again', (tester) async {
+    final harness = Harness(_workspace(omar: [2, 3], selected: 'june'));
+    harness.backend.entriesById['omar/2'] = _proposal(2);
+    harness.backend.entriesById['omar/3'] = _ask(3);
+    harness.backend.transcript.load(Transcript(agentId: 'june'));
+    await harness.show(tester);
+    await settle(tester);
+    final box = find.descendant(
+      of: find.byType(MessageBox),
+      matching: find.byType(EditableText),
+    );
+    await tester.tap(box);
+    await tester.pump();
+    bool boxHasKeys() => tester.widget<EditableText>(box).focusNode.hasFocus;
+    expect(boxHasKeys(), isTrue);
+    await tester.tap(find.text('2 need you'));
+    await settle(tester);
+    expect(find.byType(NeedsYouList), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await settle(tester);
+    expect(find.byType(NeedsYouList), findsNothing);
+    expect(boxHasKeys(), isTrue);
+    // With nothing focused before, Esc folds it all the same.
+    FocusManager.instance.primaryFocus?.unfocus();
+    await tester.pump();
+    await tester.tap(find.text('2 need you'));
+    await settle(tester);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await settle(tester);
+    expect(find.byType(NeedsYouList), findsNothing);
+  });
+
+  testWidgets("on a Mac, a click on the chip takes the keys from the "
+      "message box, and Esc gives them back to it", (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final harness = Harness(_workspace(omar: [2, 3], selected: 'june'));
+    harness.backend.entriesById['omar/2'] = _proposal(2);
+    harness.backend.entriesById['omar/3'] = _ask(3);
+    harness.backend.transcript.load(Transcript(agentId: 'june'));
+    await harness.show(tester);
+    await settle(tester);
+    final box = find.descendant(
+      of: find.byType(MessageBox),
+      matching: find.byType(EditableText),
+    );
+    await tester.tap(box, kind: PointerDeviceKind.mouse);
+    await tester.pump();
+    bool boxHasKeys() => tester.widget<EditableText>(box).focusNode.hasFocus;
+    expect(boxHasKeys(), isTrue);
+    await tester.tap(find.text('2 need you'), kind: PointerDeviceKind.mouse);
+    await settle(tester);
+    expect(find.byType(NeedsYouList), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await settle(tester);
+    expect(find.byType(NeedsYouList), findsNothing);
+    expect(boxHasKeys(), isTrue);
   });
 
   testWidgets("a question fits an iPhone SE at the largest text: its "

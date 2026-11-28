@@ -75,8 +75,9 @@ class Sight {
 /// Stops everything below that moves by itself while no one can see the
 /// window ([TickerMode], which the working waves, the characters, the caret
 /// and every animation follow), and passes the Mac's Reduce motion on as
-/// [MediaQueryData.disableAnimations]. The pointer moving over the window
-/// counts as seen ([Sight.pointed]).
+/// [MediaQueryData.disableAnimations], and iOS's too, which Flutter tells
+/// only as [MediaQueryData.reduceMotion]. The pointer moving over the
+/// window counts as seen ([Sight.pointed]).
 class SightScope extends StatelessWidget {
   const SightScope({super.key, required this.child});
 
@@ -92,7 +93,9 @@ class SightScope extends StatelessWidget {
         child: MediaQuery(
           data: media.copyWith(
             disableAnimations:
-                media.disableAnimations || Sight.reduceMotion.value,
+                media.disableAnimations ||
+                media.reduceMotion ||
+                Sight.reduceMotion.value,
           ),
           child: child!,
         ),

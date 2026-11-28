@@ -1,3 +1,4 @@
+import 'back_to_needs_you.dart' show BackToNeedsYou;
 import 'dart:async';
 import 'dart:math' as math;
 
@@ -450,6 +451,7 @@ class _ChatViewState extends State<ChatView> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          BackToNeedsYou(chatId: chat.id),
           // Waiting out its provider's usage, it isn't replying: no wave.
           _phone
               ? _PhoneChatHeader(

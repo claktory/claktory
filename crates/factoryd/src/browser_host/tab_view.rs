@@ -100,6 +100,10 @@ pub(super) struct View {
     input: Option<mpsc::Sender<Vec<Intent>>>,
     input_window: (i64, u32),
     stop: CancellationToken,
+    /// The connection watching, for Device activity, and the site its row
+    /// named last (empty before the first).
+    actor: crate::activity::Actor,
+    noted: String,
 }
 
 /// An agent's browser's views and open checks.
@@ -194,36 +198,68 @@ fn closed_line(seq: u64) -> &'static str {
     if seq == 0 { "You stopped watching its browser" } else { "The check closed on your device" }
 }
 
+/// Device activity's row for a view: on its watching device's log alone,
+/// naming the agent and the site (punycode, hidden characters as codes).
+fn note(factory: &Factory, agent: &str, actor: &crate::activity::Actor, key: &str, line: impl FnOnce(&str) -> String, site: &str) {
+    let name = factory.lock().config.agent(agent).map_or_else(|| agent.to_owned(), |found| found.name.clone());
+    let entry = crate::activity::Entry::new(format!("{key}:{agent}:{site}"), line(&name))
+        .bold([name, site.to_owned()])
+        .at(crate::activity::Place::new(v1::ActivityPlaceKind::Conversation, agent));
+    crate::activity::record(factory, actor, &entry, v1::ActivityOutcome::Done);
+}
+
+/// A view on `site` now, where its last row named another (or none).
+fn note_site(factory: &Factory, agent: &str, actor: &crate::activity::Actor, seq: u64, site: &str) {
+    if seq == 0 {
+        note(factory, agent, actor, "browser-tab-watch", |name| format!("Watched {name}'s browser on {site}"), site);
+    } else {
+        note(factory, agent, actor, "browser-check-open", |name| format!("Opened {name}'s check on {site}"), site);
+    }
+}
+
+/// A view closed: its row, when one named its site.
+fn note_closed(factory: &Factory, agent: &str, view: &View) {
+    if view.noted.is_empty() {
+        return;
+    }
+    let site = view.noted.as_str();
+    if view.seq == 0 {
+        note(factory, agent, &view.actor, "browser-tab-unwatch", |name| format!("Stopped watching {name}'s browser on {site}"), site);
+    } else {
+        note(factory, agent, &view.actor, "browser-check-close", |name| format!("Closed {name}'s check on {site}"), site);
+    }
+}
+
 /// Ends view `id` of `one` from Claktory's side: the device is told why.
 fn finish(factory: &Factory, one: &One, id: u64, reason: End, message: String) {
-    let (errand, origin, seq) = {
+    let (errand, view) = {
         let mut inner = one.inner();
         let Some(at) = inner.views.views.iter().position(|view| view.id == id) else { return };
         let view = inner.views.views.remove(at);
         let _ = view.sender.try_send(ended(&one.agent, view.seq, reason, message, ""));
         let_go(&mut inner, &view);
-        (inner.errand.clone(), view.origin, view.seq)
+        (inner.errand.clone(), view)
     };
-    log(factory, &one.agent, &errand, &origin, closed_line(seq));
+    log(factory, &one.agent, &errand, &view.origin, closed_line(view.seq));
+    note_closed(factory, &one.agent, &view);
 }
 
 /// Ends every view of connection `port`, with nothing said to it (it asked,
 /// or it's gone).
 pub(super) fn stop_port(factory: &Factory, port: u64) {
     for one in factory.agent_browser.all() {
-        let gone: Vec<(String, String, u64)> = {
+        let (errand, gone) = {
             let mut inner = one.inner();
             let (mine, others): (Vec<View>, Vec<View>) = std::mem::take(&mut inner.views.views).into_iter().partition(|view| view.port == port);
             inner.views.views = others;
-            mine.iter()
-                .map(|view| {
-                    let_go(&mut inner, view);
-                    (inner.errand.clone(), view.origin.clone(), view.seq)
-                })
-                .collect()
+            for view in &mine {
+                let_go(&mut inner, view);
+            }
+            (inner.errand.clone(), mine)
         };
-        for (errand, origin, seq) in gone {
-            log(factory, &one.agent, &errand, &origin, closed_line(seq));
+        for view in gone {
+            log(factory, &one.agent, &errand, &view.origin, closed_line(view.seq));
+            note_closed(factory, &one.agent, &view);
         }
     }
 }
@@ -235,10 +271,10 @@ pub(super) fn watch(factory: &Arc<Factory>, port: u64, request: &v1::WatchAgentT
         return Ok(());
     }
     let host = &factory.agent_browser;
-    let (device, sender) = host
+    let (device, sender, actor) = host
         .ports()
         .get(&port)
-        .map(|slot| (slot.device.clone(), slot.sender.clone()))
+        .map(|slot| (slot.device.clone(), slot.sender.clone(), slot.actor.clone()))
         .ok_or_else(|| refused("This connection is closing."))?;
     let agent = request.agent_id.as_str();
     let seq = request.request_seq;
@@ -262,14 +298,15 @@ pub(super) fn watch(factory: &Arc<Factory>, port: u64, request: &v1::WatchAgentT
     };
     stop_port(factory, port);
     let max_width = if request.max_width == 0 { DEFAULT_WIDTH } else { request.max_width.clamp(160, MAX_WIDTH) };
-    let (id, errand) = {
+    let (id, errand, moved) = {
         let mut inner = one.inner();
-        if let Some(at) = inner.views.views.iter().position(|view| view.seq == seq) {
+        let moved = inner.views.views.iter().position(|view| view.seq == seq).map(|at| {
             let before = inner.views.views.remove(at);
             let moved = format!("It opened on {device}.");
             let _ = before.sender.try_send(ended(agent, seq, End::Moved, moved, &device));
             let_go(&mut inner, &before);
-        }
+            before
+        });
         inner.views.next += 1;
         let id = inner.views.next;
         let input = (seq != 0).then(|| {
@@ -296,9 +333,14 @@ pub(super) fn watch(factory: &Arc<Factory>, port: u64, request: &v1::WatchAgentT
             input,
             input_window: (0, 0),
             stop: CancellationToken::new(),
+            actor,
+            noted: String::new(),
         });
-        (id, inner.errand.clone())
+        (id, inner.errand.clone(), moved)
     };
+    if let Some(before) = moved {
+        note_closed(factory, agent, &before);
+    }
     log(factory, agent, &errand, "", if seq == 0 { "You watched its browser" } else { "The check opened on your device" });
     tokio::spawn(run(Arc::downgrade(factory), one, id));
     Ok(())
@@ -314,7 +356,7 @@ async fn run(factory: Weak<Factory>, one: Arc<One>, id: u64) {
             _ = every.tick() => {}
         }
         let Some(factory) = factory.upgrade() else { return };
-        if let Err((reason, message)) = look(&one, id).await {
+        if let Err((reason, message)) = look(&factory, &one, id).await {
             if reason == End::LeftSite {
                 left(&one, id, &message);
             }
@@ -325,7 +367,7 @@ async fn run(factory: Weak<Factory>, one: Arc<One>, id: u64) {
 }
 
 /// What a check's site, and a view's tab, are now: Err ends the view.
-async fn look(one: &One, id: u64) -> Result<(), (End, String)> {
+async fn look(factory: &Factory, one: &One, id: u64) -> Result<(), (End, String)> {
     let (seq, mut target, session, check) = {
         let mut inner = one.inner();
         if inner.runner.is_none() || matches!(inner.state, State::Off | State::Stopping) {
@@ -361,14 +403,21 @@ async fn look(one: &One, id: u64) -> Result<(), (End, String)> {
         return Err((End::LeftSite, format!("The page left {domain}, so the view stopped.")));
     }
     let title = view::cleaned(info["title"].as_str().unwrap_or_default(), 200);
-    let attach = {
+    let (attach, newly) = {
         let mut inner = one.inner();
         let Some(view) = inner.views.view(id) else { return Ok(()) };
+        let newly = (!site.is_empty() && view.noted != site).then(|| {
+            view.noted.clone_from(&site);
+            (view.actor.clone(), view.seq, site.clone())
+        });
         view.site = site;
         view.origin = origin_of(url);
         view.title = title;
-        session.is_none() || view.target != target
+        (session.is_none() || view.target != target, newly)
     };
+    if let Some((actor, seq, site)) = newly {
+        note_site(factory, &one.agent, &actor, seq, &site);
+    }
     if attach {
         on_tab(one, id, &target).await;
     }
@@ -1090,6 +1139,8 @@ mod tests {
             input: None,
             input_window: (0, 0),
             stop: CancellationToken::new(),
+            actor: crate::activity::Actor { device_id: "ipad".into(), device_name: "iPad".into(), session_id: 1 },
+            noted: String::new(),
         }
     }
 

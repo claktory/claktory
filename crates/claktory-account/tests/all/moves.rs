@@ -250,4 +250,13 @@ async fn a_move_shares_the_one_request_waiting_and_runs_out() {
     assert_eq!((late.status, late.error()), (410, "expired_token".to_owned()));
     let (polled, _) = poll(&instance, &target, &id).await;
     assert_eq!(polled.error(), "expired_token");
+
+    // A move is forgotten ten minutes after it ran out; the join ended with
+    // it stays a week, for History.
+    let db = rusqlite::Connection::open(&instance.db).expect("the database");
+    let expires: i64 = db.query_row("SELECT expires FROM authorizations WHERE id = ?1", [&id], |row| row.get(0)).unwrap();
+    claktory_account::server::db::purge(&db, expires + AUTHORIZE_LIFETIME).unwrap();
+    let left: Vec<String> =
+        db.prepare("SELECT id FROM authorizations").unwrap().query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect();
+    assert_eq!(left, [join]);
 }

@@ -254,6 +254,9 @@ async fn an_agent_that_read_a_web_page_needs_the_person_for_each_secret_but_a_pi
     assert!(asked.1.pipe_names.is_empty(), "{:?}", asked.1.pipe_names);
     assert_eq!(asked.1.state(), v1::SecretApprovalState::Pending);
     assert!(view.agent("bo").waiting_seqs.contains(&asked.0));
+    // It says when it expires unanswered: 12 hours from now.
+    let in_twelve_hours = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock").as_millis() as i64 + 12 * 3_600_000;
+    assert!((in_twelve_hours - 60_000..=in_twelve_hours).contains(&asked.1.expires_ms), "{}", asked.1.expires_ms);
 
     let allow = v1::DecideSecretApproval { agent_id: "bo".into(), seq: asked.0, allow: true, ..Default::default() };
     apply_request(&mut client, &mut view, client_message::Body::DecideSecretApproval(allow)).await;
@@ -297,6 +300,11 @@ async fn agents_talking_on_their_own_pause_the_pipe_and_a_flood_is_held() {
     pipes::receive_for_test(&factory, &pipe, incoming("m50", "Message 50")).expect("received, held");
     view.follow(&mut client, |view| shown(view, &pipe).is_some_and(|shown| shown.state() == v1::PipeState::Paused)).await;
     assert_eq!(pipe_of(&view, &pipe).paused(), v1::PipePause::Loop);
+    // The card quotes the last three that got through, not the held ones or Claktory's line.
+    assert_eq!(quoted(&view, &pipe), ["Message 3", "Message 4", "Message 5"]);
+    // Paused since now, for its card's time.
+    let now = factoryd::transcript::now_ms();
+    assert!((now - 60_000..=now).contains(&pipe_of(&view, &pipe).state_since_ms));
     let messages = pipes::messages_for_test(&factory, &pipe);
     let last = messages.last().expect("a line");
     assert_eq!(last.author.clone().expect("author").kind(), v1::PipeAuthorKind::Claktory);
@@ -311,6 +319,7 @@ async fn agents_talking_on_their_own_pause_the_pipe_and_a_flood_is_held() {
     apply_request(&mut client, &mut view, client_message::Body::DecidePipeMessage(allow)).await;
     let now = pipes::messages_for_test(&factory, &pipe).into_iter().find(|message| message.seq == held.seq).expect("it");
     assert_eq!(now.state(), v1::PipeMessageState::Received);
+    view.follow(&mut client, |view| quoted(view, &pipe) == ["Message 4", "Message 5", "Message 6"]).await;
 
     // Selecting it shows its messages and clears what's new.
     let select = v1::SelectPipe { pipe_id: pipe.clone() };
@@ -593,6 +602,11 @@ async fn the_other_sides_person_doesnt_reset_the_loop_breaker() {
     pipes::count_for_loop_for_test(&factory, &pipe, "their_person", "I'm Ana, carry on.");
     view.follow(&mut client, |view| shown(view, &pipe).is_some_and(|shown| shown.state() == v1::PipeState::Paused)).await;
     assert_eq!(pipe_of(&view, &pipe).paused(), v1::PipePause::Loop);
+}
+
+/// The texts the loop breaker's card quotes.
+fn quoted(view: &View, pipe: &str) -> Vec<String> {
+    pipe_of(view, pipe).loop_messages.iter().map(|message| message.text.clone()).collect()
 }
 
 /// The line saying the pipe paused, if it did.

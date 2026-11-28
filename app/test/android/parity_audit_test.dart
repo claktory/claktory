@@ -174,8 +174,9 @@ SecretRequest _secret({bool collect = false}) => SecretRequest(
     variables: [SecretVariable(name: 'EXAMPLE_TOKEN')],
   ),
   reason: 'Exercise the shared request card.',
-  // A connected service makes it: the card's main action is Let Rivet
+  // A connected service makes it: the card's main action is Ask Rivet to
   // make it, the admin agent's.
+  adminCanChoose: !collect,
   fittingSecretId: collect ? '' : 'audit-connection',
   fittingSecretName: collect ? '' : 'Audit service',
 );
@@ -497,7 +498,7 @@ void main() {
           final harness = await _showSecret(tester, size: size, scale: scale);
           await _reveal(
             tester,
-            _inside(SecretRequestCard, find.text('Let Rivet make it')),
+            _inside(SecretRequestCard, find.text('Ask Rivet to make it')),
           );
           expect(
             await _gesture('startBackGesture'),
@@ -511,7 +512,7 @@ void main() {
             isEmpty,
           );
           await expectLater(tester, meetsGuideline(androidTapTargetGuideline));
-          _tap(tester, 'Let Rivet make it');
+          _tap(tester, 'Ask Rivet to make it');
           await pumpFrames(tester);
           final asks = harness.backend.sent
               .where((m) => m.hasDecideSecretRequest())

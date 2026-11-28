@@ -8,7 +8,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
-const PORT: u16 = 7420;
+pub(crate) const PORT: u16 = 7420;
 const DEV_PORT: u16 = 7421;
 
 #[derive(Clone, Debug)]
@@ -114,6 +114,40 @@ pub fn instance_root(dev: bool) -> Option<PathBuf> {
     {
         Some(std::env::home_dir()?.join(if dev { ".factory-dev" } else { ".factory" }))
     }
+}
+
+/// This computer's Claktory's folder and the dev one's, of the user this
+/// runs as, whatever HOME says (a QA sandbox sets its own): by the user
+/// database on Unix, as `instance_root` elsewhere.
+#[cfg(feature = "qa-person")]
+pub(crate) fn account_instance_roots() -> (Option<PathBuf>, Option<PathBuf>) {
+    #[cfg(unix)]
+    {
+        let home = account_home();
+        (home.as_ref().map(|home| home.join(".factory")), home.map(|home| home.join(".factory-dev")))
+    }
+    #[cfg(not(unix))]
+    {
+        (instance_root(false), instance_root(true))
+    }
+}
+
+/// This user's home folder, as the user database names it.
+#[cfg(all(unix, feature = "qa-person"))]
+fn account_home() -> Option<PathBuf> {
+    let mut buffer = vec![0_u8; 16 * 1024];
+    // SAFETY: zeroed is a valid passwd (null pointers, zero ids).
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: the buffer outlives the entry read from it, and found is
+    // either null or points at entry.
+    let result = unsafe { libc::getpwuid_r(libc::getuid(), &raw mut entry, buffer.as_mut_ptr().cast(), buffer.len(), &raw mut found) };
+    if result != 0 || found.is_null() || entry.pw_dir.is_null() {
+        return None;
+    }
+    // SAFETY: pw_dir points into buffer, a C string.
+    let dir = unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) }.to_string_lossy().into_owned();
+    Some(PathBuf::from(dir)).filter(|dir| !dir.as_os_str().is_empty())
 }
 
 /// The Factory whose files are at `root`, on the real or the dev port.

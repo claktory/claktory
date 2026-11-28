@@ -571,6 +571,18 @@ async fn an_agents_system_prompt_and_tools_hold_still_and_changes_are_appended()
     assert_eq!(talk(&mut client, &mut view, "and now?").await.len(), 2, "told once");
     let added = talk(&mut client, &mut view, r#"call extension_call {"tool": "checklist_add", "args": {"items": ["Ship it"]}}"#).await;
     assert!(added.iter().any(|line| line.contains("Added #1.")), "{added:?}");
+    // Settings' tool is only for admin agents: on for another, it promises none.
+    ack(apply_request(&mut client, &mut view, turn("lead", "settings", true)).await);
+    let said = talk(&mut client, &mut view, "settings?").await;
+    assert!(
+        said[0].starts_with(
+            "event from Claktory: Your settings changed: the Settings extension is now on, but it gives you no tools as you're set up now."
+        ),
+        "{said:?}"
+    );
+    assert!(!said[0].contains("extension_call"), "{said:?}");
+    ack(apply_request(&mut client, &mut view, turn("lead", "settings", false)).await);
+    talk(&mut client, &mut view, "settings off").await;
     let first = sent();
     // A default that comes with other settings is news too: an admin agent
     // has the Factory manual.

@@ -36,13 +36,8 @@ import '../markdown.dart' show Markdown;
 import '../mobile/lines.dart' show ActionLine, ControlsLine;
 import '../mobile/metrics.dart' show Metrics, TypeScale;
 import '../protocol/factory/v1/factory.pb.dart';
-import '../dictation.dart' show Dictation, DictationHold;
-import '../needs_you_focus.dart'
-    show
-        FocusOutcomeState,
-        FocusSession,
-        focusDismissReasons,
-        focusDismissWithoutReason;
+import '../dictation.dart' show Dictation, DictationHold, cardWordsIn;
+import '../needs_you_focus.dart' show FocusOutcomeState, FocusSession;
 import '../outbox.dart' show decisionWaiting;
 import '../review_answer.dart'
     show
@@ -343,8 +338,8 @@ class _DocumentReviewBarState extends State<DocumentReviewBar> {
     final wantsText = ask.ask.wantsText;
     final next = CardAnswer(
       key: itemKey,
-      // The bar is the stage's: it draws the field and the buttons, and the
-      // quick reasons of a no (FocusReviewBody answers).
+      // The bar is the stage's: it draws the field and the buttons
+      // (FocusReviewBody answers).
       docked: true,
       field: _comment,
       placeholder: placeholder,
@@ -495,6 +490,9 @@ class _DocumentReviewBarState extends State<DocumentReviewBar> {
   }) async {
     final backend = widget.watch.backend;
     if (_busy || backend == null || !widget.watch.waits(ask)) return false;
+    if (!await cardWordsIn(this, _comment) || !widget.watch.waits(ask)) {
+      return false;
+    }
     setState(() {
       _busy = true;
       _error = null;
@@ -713,7 +711,9 @@ class _DocumentReviewBarState extends State<DocumentReviewBar> {
               const SizedBox(height: Space.xs),
               ReviewMovedOn(name: agent.name),
             ],
-            if (ask.ask.title.isNotEmpty || ask.ask.body.isNotEmpty) ...[
+            // In focus mode the strip above the document says what's asked.
+            if (session == null &&
+                (ask.ask.title.isNotEmpty || ask.ask.body.isNotEmpty)) ...[
               const SizedBox(height: Space.xs),
               // The question; a long one scrolls in its own little room,
               // as on the Mac (review_answer.dart).
@@ -809,28 +809,9 @@ class _DocumentReviewBarState extends State<DocumentReviewBar> {
                   style: type.caption.copyWith(color: lineColor),
                 ),
               ),
-              action: _rowOf(
-                reasons: session != null && session.reasonsShowing,
-                [
-                  // Focus mode's no, asked why first: the quick
-                  // reasons, or none.
-                  if (session != null && session.reasonsShowing) ...[
-                    for (final (index, reason) in focusDismissReasons.indexed)
-                      Button(
-                        key: ValueKey('review-reason-$index'),
-                        label: reason,
-                        onPressed: off
-                            ? null
-                            : () => unawaited(session.no(reason: reason)),
-                      ),
-                    Button(
-                      key: const ValueKey('review-no-reason'),
-                      label: focusDismissWithoutReason,
-                      onPressed: off
-                          ? null
-                          : () => unawaited(session.no(askWhy: false)),
-                    ),
-                  ] else if (replying)
+              action: ControlsLine(
+                children: [
+                  if (replying)
                     SubmitButton(
                       key: const ValueKey('review-send'),
                       onPressed: off ? null : yes,
@@ -871,17 +852,6 @@ class _DocumentReviewBarState extends State<DocumentReviewBar> {
 extension on String {
   String? get emptyAsNull => isEmpty ? null : this;
 }
-
-/// The row's buttons: in a line while they fit, stacked as on a phone when
-/// they don't; focus mode's quick [reasons] wrap instead.
-Widget _rowOf(List<Widget> buttons, {required bool reasons}) => reasons
-    ? Wrap(
-        alignment: WrapAlignment.end,
-        spacing: Space.s,
-        runSpacing: Space.s,
-        children: buttons,
-      )
-    : ControlsLine(children: buttons);
 
 extension on _DocumentReviewBarState {
   /// Focus mode's card that ended elsewhere: [words], and Next.

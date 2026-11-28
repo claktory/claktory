@@ -19,7 +19,7 @@ import 'mobile/navigation.dart' show PhoneRoutes;
 import 'pane_chrome.dart';
 import 'panes.dart' show filesPane, withFiles;
 import 'protocol/factory/v1/factory.pb.dart';
-import 'needs_you_focus.dart' show leaveFocusModeToOpen;
+import 'needs_you_focus.dart' show openOverStage;
 import 'scope.dart';
 import 'share_files.dart' show ShareHold, showInFinder;
 import 'tell_rivet.dart';
@@ -904,18 +904,16 @@ String _join(String base, String path) {
   return base.endsWith(r'\') ? '$base$relative' : '$base\\$relative';
 }
 
-/// Opens [path] in a viewer beside the selected agent's conversation (from
-/// focus mode, the request's, focus mode left first), as an agent's `show`
-/// does, or makes its pane glow when it's open already. From
-/// a Files pane ([beside]), the first viewer goes right of it. On a phone,
-/// a page over the conversation.
+/// Opens [path] in a viewer beside the selected agent's conversation, as
+/// an agent's `show` does, or makes its pane glow when it's open already;
+/// in focus mode, over its stage, focus mode staying. From a Files pane
+/// ([beside]), the first viewer goes right of it. On a phone, a page over
+/// the conversation.
 void openFile(BuildContext context, String path, {String? beside}) {
-  final fromFocusMode = leaveFocusModeToOpen(context);
+  if (openOverStage(context, path)) return;
   final scope = AppScope.scope(context);
   final backend = scope.backend;
-  final agent = fromFocusMode == null
-      ? backend.workspace.selectedAgent
-      : backend.workspace.agent(fromFocusMode);
+  final agent = backend.workspace.selectedAgent;
   if (agent == null) return;
   if (beside == null &&
       (PhoneRoutes.of(context)?.showFile(agent.id, path) ?? false)) {

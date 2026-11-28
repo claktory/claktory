@@ -393,72 +393,98 @@ String updateFailureText(Exception failure) => switch (failure) {
   _ => '$failure',
 };
 
-/// Says a new release is ready and installs it. Shown while the backend or
-/// this app is older than the latest release; it can't be dismissed.
-class UpdateBanner extends StatefulWidget {
-  const UpdateBanner({super.key});
+/// The update on offer's title, wherever it shows: the sidebar's box, the
+/// strip, a phone's drawer.
+String updateReadyText(String release) => 'Claktory $release is ready';
 
-  @override
-  State<UpdateBanner> createState() => _UpdateBannerState();
-}
+/// What becomes of the agents at work when the update installs, said under
+/// [updateReadyText]; null when there's nothing to say (none at work, and
+/// the Claktory restarts).
+String? updateCarriesOnText({required int working, required bool restarts}) =>
+    !restarts
+    ? 'Only the app restarts; agents keep working.'
+    : switch (working) {
+        0 => null,
+        1 => '1 agent is working and will carry on after the update.',
+        _ => "$working agents are working. They'll carry on after the update.",
+      };
 
-class _UpdateBannerState extends State<UpdateBanner> {
-  var _updating = false;
+/// What Update is doing for one Claktory, shared by every place that
+/// offers it (the strip, the sidebar's box, Settings' Version row), so
+/// Update in one shows as under way in all of them.
+class UpdateRun extends ChangeNotifier {
+  UpdateRun._(this._connected) {
+    _connected.addListener(_reconnected);
+  }
+
+  static final _runs = Expando<UpdateRun>();
+
+  /// [backend]'s.
+  static UpdateRun of(Backend backend) =>
+      _runs[backend] ??= UpdateRun._(backend.connected);
+
+  final ValueNotifier<bool> _connected;
+
+  bool _updating = false;
+
+  /// Update was pressed and isn't done: installing, or waiting for the
+  /// Claktory to come back from its restart.
+  bool get updating => _updating;
+
   String? _failure;
 
-  /// How far fetching the app from a Factory on another machine is.
+  /// Why the last Update didn't work, for the person; null when it did, or
+  /// hasn't been pressed.
+  String? get failure => _failure;
+
   UpdateProgress? _progress;
-  ValueNotifier<bool>? _connected;
 
-  /// Re-enables Update if a backend that should restart doesn't.
-  Timer? _restartTimeout;
+  /// How far fetching the app from a Claktory on another machine is.
+  UpdateProgress? get progress => _progress;
 
-  /// Update is under way: the Claktory updating, and on another machine
-  /// this app's download after it.
+  /// The install itself is under way (a download carries on over the
+  /// Claktory's restart).
   var _installing = false;
 
-  @override
-  void initState() {
-    super.initState();
-    // Made again while an update is under way: it shows that one.
-    if (updateUnderWay) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && !_updating) {
-          _update(AppScope.scope(context).backend.workspace.workspace);
-        }
-      });
-    }
+  /// Lets Update be pressed again if a Claktory that should restart doesn't.
+  Timer? _restartTimeout;
+
+  /// How many places show it: once none does, nothing waits on a timer.
+  var _shown = 0;
+
+  void _set(void Function() change) {
+    change();
+    notifyListeners();
   }
 
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    final connected = AppScope.of(context).connected;
-    if (connected == _connected) return;
-    _connected?.removeListener(_reconnected);
-    _connected = connected..addListener(_reconnected);
+  /// A place that offers Update came into the window: while an update
+  /// started by another is under way in this app ([updateUnderWay]), it
+  /// shows that one.
+  void shown(AppScope scope, Workspace workspace) {
+    _shown++;
+    if (updateUnderWay && !_updating) unawaited(update(scope, workspace));
   }
 
-  @override
-  void dispose() {
-    _connected?.removeListener(_reconnected);
+  void hidden() {
+    if (--_shown > 0) return;
     _restartTimeout?.cancel();
-    super.dispose();
+    _restartTimeout = null;
+    if (!_installing) _updating = false;
   }
 
-  /// The restarted backend is back. If it still needs updating, offer it
-  /// again.
+  /// The restarted Claktory is back: if it still needs updating, Update is
+  /// offered again.
   void _reconnected() {
-    // A download that carries on over the restart isn't done yet.
-    if (_connected?.value == true && _updating && !_installing) {
-      setState(() => _updating = false);
+    if (_connected.value && _updating && !_installing) {
+      _set(() => _updating = false);
     }
   }
 
-  Future<void> _update(Workspace workspace) async {
-    final scope = AppScope.scope(context);
+  /// Installs the latest release ([installLatest]), quitting this app when
+  /// it's being replaced.
+  Future<void> update(AppScope scope, Workspace workspace) async {
     final restarts = restartsBackend(workspace);
-    setState(() {
+    _set(() {
       _updating = true;
       _failure = null;
       _progress = null;
@@ -472,13 +498,10 @@ class _UpdateBannerState extends State<UpdateBanner> {
         // An iPhone's or iPad's app comes from its store: Update updates
         // only the Claktory there.
         app: replacesItself,
-        onProgress: (progress) {
-          if (mounted) setState(() => _progress = progress);
-        },
+        onProgress: (progress) => _set(() => _progress = progress),
       );
     } on Exception catch (failure) {
-      if (!mounted) return;
-      setState(() {
+      _set(() {
         _updating = false;
         _progress = null;
         _failure = updateFailureText(failure);
@@ -492,72 +515,81 @@ class _UpdateBannerState extends State<UpdateBanner> {
       // backend on this Mac, or by the swap it just started.
       scope.appBuild.quit();
     } else if (!restarts) {
-      if (mounted) setState(() => _updating = false);
-    } else {
-      // The backend restarts: the connection drops and comes back, and the
-      // banner goes once the versions match.
+      _set(() => _updating = false);
+    } else if (_shown > 0) {
+      // The Claktory restarts: the connection drops and comes back, and the
+      // offer goes once the versions match.
       _restartTimeout?.cancel();
       _restartTimeout = Timer(const Duration(seconds: 15), () {
-        if (mounted && _connected?.value == true) {
-          setState(() => _updating = false);
-        }
+        _restartTimeout = null;
+        if (_connected.value) _set(() => _updating = false);
       });
     }
   }
-
-  @override
-  Widget build(BuildContext context) {
-    final scope = AppScope.scope(context);
-    final store = scope.backend.workspace;
-    return ListenableBuilder(
-      listenable: store,
-      builder: (context, _) {
-        final workspace = store.workspace;
-        final latest = workspace.latestRelease;
-        if (!updateOffered(workspace, scope.appBuild.version)) {
-          return const SizedBox.shrink();
-        }
-        var working = 0;
-        for (final agent in workspace.agents) {
-          // One waiting out its usage limits isn't busy: it waits again
-          // after the restart, as it would have.
-          if (atWork(agent)) working++;
-        }
-        final thisDevice = scope.backend.deviceId;
-        return _Strip(
-          release: latest,
-          behind: leftBehindText(leftBehind(workspace, thisDevice)),
-          appFirst:
-              cantFollowUpdate(
-                workspace,
-                thisDevice: thisDevice,
-                appVersion: scope.appBuild.version,
-                replacesApp: replacesItself,
-              )
-              ? updateAppFirstText(claktoryName(scope.backend), latest)
-              : null,
-          working: working,
-          restarts: restartsBackend(workspace),
-          undone: workspace.updateError,
-          updating: _updating,
-          failure: _failure,
-          progress: _progress,
-          machine: workspace.remote.machine.isNotEmpty
-              ? workspace.remote.machine
-              : scope.backend.target?.label ?? '',
-          onUpdate: _updating ? null : () => _update(workspace),
-          news: newVersions(
-            workspace,
-            scope.appBuild.version,
-          ).any((version) => version.items.isNotEmpty),
-        );
-      },
-    );
-  }
 }
 
-class _Strip extends StatelessWidget {
-  const _Strip({
+/// How long the app is away before coming back to the front asks for a
+/// check ([UpdateCheckOnReturn]): the Claktory's own checks' interval.
+const updateCheckAway = Duration(minutes: 15);
+
+/// Asks the Claktory shown to check for updates when the app comes back to
+/// the front after [updateCheckAway] or more away (a Mac's window active
+/// again, a phone's or tablet's app in the foreground), so a release
+/// published meanwhile shows at once. The Claktory checks only when its
+/// last check is that old too.
+class UpdateCheckOnReturn extends StatefulWidget {
+  const UpdateCheckOnReturn({super.key, required this.child, this.now});
+
+  final Widget child;
+
+  /// The time, in tests.
+  final DateTime Function()? now;
+
+  @override
+  State<UpdateCheckOnReturn> createState() => _UpdateCheckOnReturnState();
+}
+
+class _UpdateCheckOnReturnState extends State<UpdateCheckOnReturn> {
+  late final AppLifecycleListener _lifecycle;
+
+  /// When the app last left the front; null while it's there.
+  DateTime? _left;
+
+  DateTime _now() => widget.now?.call() ?? DateTime.now();
+
+  @override
+  void initState() {
+    super.initState();
+    _lifecycle = AppLifecycleListener(
+      onResume: _back,
+      onInactive: () => _left ??= _now(),
+      onHide: () => _left ??= _now(),
+    );
+  }
+
+  void _back() {
+    final left = _left;
+    _left = null;
+    if (left == null || !mounted) return;
+    if (_now().difference(left) < updateCheckAway) return;
+    final backend = AppScope.scope(context).backend;
+    if (!backend.connected.value) return;
+    unawaited(backend.checkForUpdates(ifStale: true).catchError((Object _) {}));
+  }
+
+  @override
+  void dispose() {
+    _lifecycle.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
+
+/// The update on offer as every place shows it ([UpdateOffer]).
+class UpdateOfferView {
+  const UpdateOfferView({
     required this.release,
     required this.working,
     required this.restarts,
@@ -572,13 +604,21 @@ class _Strip extends StatelessWidget {
     this.appFirst,
   });
 
-  /// The paired devices the update would leave behind, said before Update
-  /// ([leftBehindText]); null when none.
-  final String? behind;
+  final String release;
 
-  /// This device can't follow the update (its app is from its store): what
-  /// to do first, said in place of the offer, with no Update.
-  final String? appFirst;
+  /// How many agents are at work.
+  final int working;
+
+  /// Updating restarts the Claktory (not just the app).
+  final bool restarts;
+
+  /// Why the last update was undone; empty when it wasn't.
+  final String undone;
+  final bool updating;
+  final String? failure;
+
+  /// Update; null while it's under way.
+  final VoidCallback? onUpdate;
 
   /// How far fetching the app from the other machine is, while it is.
   final UpdateProgress? progress;
@@ -589,28 +629,198 @@ class _Strip extends StatelessWidget {
   /// The changelog says what the update brings, so What's new can show it.
   final bool news;
 
-  final String release;
-  final int working;
+  /// The paired devices the update would leave behind ([leftBehindText]);
+  /// null when none.
+  final String? behind;
 
-  /// Updating restarts the backend (not just the app).
-  final bool restarts;
+  /// This device can't follow the update (its app is from its store): what
+  /// to do first, said in place of the offer, with no Update.
+  final String? appFirst;
 
-  /// Why the last update was undone; empty when it wasn't.
-  final String undone;
-  final bool updating;
-  final String? failure;
-  final VoidCallback? onUpdate;
+  /// The offer's title: [updateReadyText], or what to do first.
+  String get title => appFirst ?? updateReadyText(release);
+
+  /// What becomes of the working agents ([updateCarriesOnText]).
+  String? get carriesOn => appFirst != null
+      ? null
+      : updateCarriesOnText(working: working, restarts: restarts);
+
+  /// Update's words as it stands.
+  String get action => updating
+      ? 'Updating…'
+      : undone.isNotEmpty || failure != null
+      ? 'Try again'
+      : 'Update';
+
+  /// Something went wrong: the last Update, or the update itself undone.
+  String? get error => failure ?? (undone.isEmpty ? null : undone);
+}
+
+/// The update on offer, built by [builder] where it shows, while one is
+/// offered here ([updateOffered]); nothing otherwise. Each place reads the
+/// same [UpdateRun].
+class UpdateOffer extends StatefulWidget {
+  const UpdateOffer({super.key, required this.builder});
+
+  final Widget Function(BuildContext context, UpdateOfferView offer) builder;
+
+  @override
+  State<UpdateOffer> createState() => _UpdateOfferState();
+}
+
+class _UpdateOfferState extends State<UpdateOffer> {
+  UpdateRun? _run;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final scope = AppScope.scope(context);
+    final run = UpdateRun.of(scope.backend);
+    if (run == _run) return;
+    _run?.hidden();
+    _run = run;
+    run.shown(scope, scope.backend.workspace.workspace);
+  }
+
+  @override
+  void dispose() {
+    _run?.hidden();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scope = AppScope.scope(context);
+    final store = scope.backend.workspace;
+    final run = _run!;
+    return ListenableBuilder(
+      listenable: Listenable.merge([store, run]),
+      builder: (context, _) {
+        final workspace = store.workspace;
+        final latest = workspace.latestRelease;
+        if (!updateOffered(workspace, scope.appBuild.version)) {
+          return const SizedBox.shrink();
+        }
+        var working = 0;
+        for (final agent in workspace.agents) {
+          // One waiting out its usage limits isn't busy: it waits again
+          // after the restart, as it would have.
+          if (atWork(agent)) working++;
+        }
+        final thisDevice = scope.backend.deviceId;
+        return widget.builder(
+          context,
+          UpdateOfferView(
+            release: latest,
+            behind: leftBehindText(leftBehind(workspace, thisDevice)),
+            appFirst:
+                cantFollowUpdate(
+                  workspace,
+                  thisDevice: thisDevice,
+                  appVersion: scope.appBuild.version,
+                  replacesApp: replacesItself,
+                )
+                ? updateAppFirstText(claktoryName(scope.backend), latest)
+                : null,
+            working: working,
+            restarts: restartsBackend(workspace),
+            undone: workspace.updateError,
+            updating: run.updating,
+            failure: run.failure,
+            progress: run.progress,
+            machine: workspace.remote.machine.isNotEmpty
+                ? workspace.remote.machine
+                : scope.backend.target?.label ?? '',
+            onUpdate: run.updating
+                ? null
+                : () => unawaited(run.update(scope, workspace)),
+            news: newVersions(
+              workspace,
+              scope.appBuild.version,
+            ).any((version) => version.items.isNotEmpty),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// Says a new release is ready and installs it, along the top of the
+/// window: where the sidebar, and its [UpdateFootBox], is out of sight. It
+/// can't be dismissed.
+class UpdateBanner extends StatelessWidget {
+  const UpdateBanner({super.key});
+
+  @override
+  Widget build(BuildContext context) =>
+      UpdateOffer(builder: (context, offer) => _Strip(offer: offer));
+}
+
+/// Says a new release is ready and installs it, in the sidebar's foot,
+/// beside the version, where Claktory shows its own state: until it's
+/// installed.
+class UpdateFootBox extends StatelessWidget {
+  const UpdateFootBox({super.key, this.padding = EdgeInsets.zero});
+
+  /// Around it while it shows.
+  final EdgeInsetsGeometry padding;
+
+  @override
+  Widget build(BuildContext context) => UpdateOffer(
+    builder: (context, offer) => Padding(
+      padding: padding,
+      child: _FootBox(offer: offer),
+    ),
+  );
+}
+
+/// The offer's buttons: Tell Rivet after a failure, What's new, Update.
+List<Widget> _offerButtons(BuildContext context, UpdateOfferView offer) => [
+  if (!offer.updating && offer.error != null)
+    TellRivet(
+      error: offer.error!,
+      about: offer.failure != null
+          ? "Updating to Claktory ${offer.release} didn't work."
+          : 'Updating to Claktory ${offer.release} was undone.',
+    ),
+  if (offer.news)
+    Button(
+      label: "What's new",
+      onPressed: () => AppScope.openChangelog(context),
+    ),
+  if (offer.appFirst == null)
+    Button(label: offer.action, onPressed: offer.onUpdate, primary: true),
+];
+
+/// The offer's lines under its title: who'd be left behind, why it was
+/// undone or failed, how far the download is.
+List<Widget> _offerNotes(
+  UpdateOfferView offer,
+  Palette palette,
+  TextStyle caption,
+) => [
+  if (offer.behind case final behind? when offer.appFirst == null)
+    Text(behind, style: caption.copyWith(color: palette.textMuted)),
+  if (offer.undone.isNotEmpty)
+    Text(offer.undone, style: caption.copyWith(color: palette.danger)),
+  if (offer.progress case final progress?)
+    _Progress(progress: progress, machine: offer.machine),
+  if (offer.failure case final failure?)
+    Text(
+      "Couldn't update: $failure",
+      style: caption.copyWith(color: palette.danger),
+    ),
+];
+
+class _Strip extends StatelessWidget {
+  const _Strip({required this.offer});
+
+  final UpdateOfferView offer;
 
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
-    final stops = !restarts
-        ? 'Only the app restarts; agents keep working.'
-        : switch (working) {
-            0 => null,
-            1 => 'The working agent picks up where it left off.',
-            _ => 'Working agents pick up where they left off.',
-          };
+    final carriesOn = offer.carriesOn;
     // The top of the window, so it drags it like a title bar.
     return WindowDrag(
       child: Container(
@@ -626,7 +836,9 @@ class _Strip extends StatelessWidget {
               width: Space.l,
               child: Align(
                 alignment: Alignment.centerLeft,
-                child: updating ? const LiveDot() : Dot(color: palette.signal),
+                child: offer.updating
+                    ? const LiveDot()
+                    : Dot(color: palette.signal),
               ),
             ),
             Expanded(
@@ -638,12 +850,12 @@ class _Strip extends StatelessWidget {
                     TextSpan(
                       children: [
                         TextSpan(
-                          text: appFirst ?? 'Claktory $release is ready.',
+                          text: offer.appFirst ?? '${offer.title}.',
                           style: TextStyles.label.copyWith(color: palette.text),
                         ),
-                        if (stops != null && appFirst == null)
+                        if (carriesOn != null)
                           TextSpan(
-                            text: ' $stops',
+                            text: ' $carriesOn',
                             style: TextStyles.body.copyWith(
                               color: palette.textMuted,
                             ),
@@ -651,56 +863,97 @@ class _Strip extends StatelessWidget {
                       ],
                     ),
                   ),
-                  if (behind case final behind? when appFirst == null)
-                    Text(
-                      behind,
-                      style: TextStyles.caption.copyWith(
-                        color: palette.textMuted,
-                      ),
-                    ),
-                  if (undone.isNotEmpty)
-                    Text(
-                      undone,
-                      style: TextStyles.caption.copyWith(color: palette.danger),
-                    ),
-                  if (progress case final progress?)
-                    _Progress(progress: progress, machine: machine),
-                  if (failure != null)
-                    Text(
-                      "Couldn't update: $failure",
-                      style: TextStyles.caption.copyWith(color: palette.danger),
-                    ),
+                  ..._offerNotes(offer, palette, TextStyles.caption),
                 ],
               ),
             ),
             const SizedBox(width: Space.m),
-            if (!updating && (failure != null || undone.isNotEmpty)) ...[
-              TellRivet(
-                error: failure ?? undone,
-                about: failure != null
-                    ? "Updating to Claktory $release didn't work."
-                    : 'Updating to Claktory $release was undone.',
-              ),
-              const SizedBox(width: Space.xs),
+            for (final (index, button) in _offerButtons(
+              context,
+              offer,
+            ).indexed) ...[
+              if (index > 0) const SizedBox(width: Space.xs),
+              button,
             ],
-            if (news) ...[
-              Button(
-                label: "What's new",
-                onPressed: () => AppScope.openChangelog(context),
-              ),
-              const SizedBox(width: Space.xs),
-            ],
-            if (appFirst == null)
-              Button(
-                label: updating
-                    ? 'Updating…'
-                    : undone.isNotEmpty || failure != null
-                    ? 'Try again'
-                    : 'Update',
-                onPressed: onUpdate,
-                primary: true,
-              ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+/// The offer in the sidebar's foot: a box with a dot and the title, what
+/// becomes of the working agents, and its buttons under them, wrapping
+/// where the sidebar is narrow or the text large.
+class _FootBox extends StatelessWidget {
+  const _FootBox({required this.offer});
+
+  final UpdateOfferView offer;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final type = TypeScale.of(context);
+    final carriesOn = offer.carriesOn;
+    final buttons = _offerButtons(context, offer);
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 2,
+      child: Semantics(
+        container: true,
+        child: Container(
+          key: const ValueKey('update-foot-box'),
+          padding: const EdgeInsets.all(Space.m),
+          decoration: BoxDecoration(
+            color: Color.alphaBlend(
+              palette.signal.withValues(alpha: 0.08),
+              palette.sidebar,
+            ),
+            borderRadius: BorderRadius.circular(Radii.panel),
+            border: Border.all(color: palette.signal.withValues(alpha: 0.24)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // The dot on the title's first line, however it wraps.
+              Text.rich(
+                TextSpan(
+                  children: [
+                    WidgetSpan(
+                      alignment: PlaceholderAlignment.middle,
+                      child: Padding(
+                        padding: const EdgeInsets.only(right: Space.s),
+                        child: offer.updating
+                            ? const LiveDot()
+                            : Dot(color: palette.signal),
+                      ),
+                    ),
+                    TextSpan(text: offer.title),
+                  ],
+                ),
+                style: type.label.copyWith(
+                  color: palette.text,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              if (carriesOn != null) ...[
+                const SizedBox(height: Space.xs),
+                Text(
+                  carriesOn,
+                  style: type.caption.copyWith(color: palette.textMuted),
+                ),
+              ],
+              ..._offerNotes(offer, palette, type.caption),
+              if (buttons.isNotEmpty) ...[
+                const SizedBox(height: Space.s),
+                Wrap(
+                  alignment: WrapAlignment.end,
+                  spacing: Space.xs,
+                  runSpacing: Space.xs,
+                  children: buttons,
+                ),
+              ],
+            ],
+          ),
         ),
       ),
     );

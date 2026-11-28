@@ -25,6 +25,8 @@ struct Versions {
     read: AtomicU64,
     /// More models it lists, by id.
     more: std::sync::Mutex<Vec<String>>,
+    /// How many times its list was read.
+    fetches: AtomicU64,
 }
 
 impl Versions {
@@ -39,6 +41,7 @@ impl Versions {
             newest: AtomicU64::new(newest),
             read: AtomicU64::new(read),
             more: std::sync::Mutex::default(),
+            fetches: AtomicU64::new(0),
         })
     }
 }
@@ -95,6 +98,7 @@ impl Models for Versions {
 
     fn fetch_models<'a>(&'a self, _provider: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, factory_agent::Error>> {
         let newest = self.newest.load(Ordering::Relaxed);
+        self.fetches.fetch_add(1, Ordering::Relaxed);
         Box::pin(async move { Ok(Some(newest.to_string().into_bytes())) })
     }
 
@@ -283,4 +287,65 @@ async fn a_new_claktory_has_nothing_to_catch_up_on() {
     let db = rusqlite::Connection::open(dir.join("home/factory.db")).expect("factory.db");
     let due: i64 = db.query_row("SELECT COUNT(*) FROM models_catch_up", [], |row| row.get(0)).expect("count");
     assert_eq!(due, 0);
+}
+
+/// A list another version of Claktory kept is read again as this one
+/// starts, however fresh, since an update may ask the provider for more;
+/// one this version read waits for its time.
+#[tokio::test]
+async fn a_list_an_earlier_version_kept_is_read_again_at_start() {
+    let dir = temp_dir();
+    let home = crate::common::home(&dir);
+    std::fs::create_dir_all(home.root()).expect("home");
+    std::fs::write(home.root().join("scripted-models.json"), "1").expect("a fresh list from before the update");
+    let models = Versions::new(2);
+    let (_client, _view, factory) = start(&dir, models.clone()).await;
+    let kept = async {
+        while !home.root().join("scripted-models.read-by").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), kept).await.expect("read again at start, and kept");
+    assert_eq!(models.fetches.load(Ordering::Relaxed), 1);
+    drop(factory);
+
+    let again = Versions::new(2);
+    let (_client, _view, _factory) = start(&dir, again.clone()).await;
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(again.fetches.load(Ordering::Relaxed), 0, "this version read it, and it's fresh");
+}
+
+/// An agent on a model Claktory came with for OpenAI Codex that Codex's
+/// list no longer has is moved to the newest of its tier Codex lists, its
+/// effort kept where the new model takes it; one on a model Codex lists
+/// stays.
+#[tokio::test]
+async fn an_agent_on_a_codex_model_codex_dropped_moves_to_the_closest_it_lists() {
+    let dir = temp_dir();
+    let models = Versions::new(1);
+    let codex = ["openai-codex/gpt-5.5", "openai-codex/gpt-5.6-sol", "openai-codex/gpt-6.2-sol"];
+    models.more.lock().expect("lock").extend(codex.map(str::to_owned));
+    let (mut client, mut view, _factory) = start(&dir, models.clone()).await;
+    read_list(&mut client, &mut view).await;
+    for (name, model) in [("Mike", "openai-codex/gpt-5.5"), ("Ana", "openai-codex/gpt-5.6-sol")] {
+        apply_request(&mut client, &mut view, create_agent("", name, "Builds things.")).await;
+        let set = Request::UpdateAgent(v1::UpdateAgent {
+            agent_id: name.to_lowercase(),
+            model: Some(model.into()),
+            effort: Some("off".into()),
+            ..Default::default()
+        });
+        assert!(matches!(apply_request(&mut client, &mut view, set).await, Body::Ack(_)));
+    }
+
+    // Codex's list is read, without GPT-5.5.
+    models.more.lock().expect("lock").retain(|id| id != "openai-codex/gpt-5.5");
+    models.newest.store(2, Ordering::Relaxed);
+    read_list(&mut client, &mut view).await;
+    let on = |view: &View, agent: &str| {
+        view.workspace.agents.iter().find(|known| known.id == agent).map(|known| (known.model.clone(), known.effort.clone()))
+    };
+    view.follow(&mut client, |view| on(view, "mike").is_some_and(|(model, _)| model != "openai-codex/gpt-5.5")).await;
+    assert_eq!(on(&view, "mike"), Some(("openai-codex/gpt-6.2-sol".to_owned(), "off".to_owned())));
+    assert_eq!(on(&view, "ana"), Some(("openai-codex/gpt-5.6-sol".to_owned(), "off".to_owned())), "Codex still lists it");
 }

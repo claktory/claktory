@@ -119,7 +119,9 @@ fn text_of(result: &ToolResult) -> String {
 /// The protected place bash's `output` was refused in, by its words.
 pub fn refused_in(output: &str, cwd: &Path, root_of: impl Fn(&Path) -> Option<PathBuf>) -> Option<PathBuf> {
     let mut in_cwd = None;
-    for line in output.lines().filter(|line| line.to_ascii_lowercase().contains("operation not permitted")) {
+    // A program refused its own sandbox inside one (`nested_sandbox`): not the place.
+    let about_a_place = |line: &&str| line.to_ascii_lowercase().contains("operation not permitted") && !super::nested_sandbox::refused(line);
+    for line in output.lines().filter(about_a_place) {
         // A line naming a place elsewhere isn't about where it ran.
         let mut elsewhere = false;
         for word in line.split_whitespace() {

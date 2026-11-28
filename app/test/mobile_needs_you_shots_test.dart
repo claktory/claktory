@@ -71,6 +71,9 @@ void main() {
             ],
             projects: [Project(id: 'p', name: 'Claktory')],
             selectedAgentId: 'june',
+            speechModel: SpeechModel(
+              state: SpeechModelState.SPEECH_MODEL_STATE_READY,
+            ),
           ),
         );
         harness.backend.entriesById['june/1'] = Entry(
@@ -130,6 +133,35 @@ void main() {
         await tester.pump(const Duration(seconds: 2));
         expect(tester.takeException(), isNull);
         await _shot(tester, '$phone-$scale-dock');
+
+        // Today's answer: Reply in the mic's place once there are words,
+        // the line saying where they go; Resolve in the header's ⋯.
+        AnswerDock.of(tester.element(find.byType(NeedsYouCard)))!
+            .answer
+            .value = CardAnswer(
+          docked: true,
+          field: field,
+          placeholder: 'Reply to June',
+          yes: 'Approve',
+          no: 'Dismiss',
+          talkedWith: 'June',
+          onYes: () async {},
+          onNo: (_) async {},
+          onReply: () async {},
+          onResolve: () async {},
+        );
+        await pumpFrames(tester);
+        await tester.pump(const Duration(seconds: 2));
+        expect(tester.takeException(), isNull);
+        await _shot(tester, '$phone-$scale-talk');
+        field.text = 'Keep the shop open while it moves.';
+        await pumpFrames(tester);
+        expect(tester.takeException(), isNull);
+        await _shot(tester, '$phone-$scale-words');
+        await tester.tap(find.bySemanticsLabel('More for this request'));
+        await pumpFrames(tester);
+        expect(tester.takeException(), isNull);
+        await _shot(tester, '$phone-$scale-more');
       });
     }
   }

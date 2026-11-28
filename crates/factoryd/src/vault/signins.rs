@@ -19,7 +19,7 @@
 //!   among those that ran with this, `sign-ins-backends`); then it's
 //!   emptied, and stays so.
 //! - Some providers' sign-ins are kept only in the vault
-//!   (`credentials::VAULT_ONLY`: Grok): never in `auth.json`, not in
+//!   (`credentials::VAULT_ONLY`: Grok, Gemini): never in `auth.json`, not in
 //!   its copy for an older backend (which doesn't know them), and signing
 //!   in to them while the vault is locked is refused.
 

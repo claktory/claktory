@@ -1,11 +1,16 @@
 import 'dart:io';
 
+import 'package:factory_app/annotations.dart' show CommentPick, Commented;
 import 'package:factory_app/attachments.dart' show FileDrop;
 import 'package:factory_app/card_files.dart' show cardFilesKey;
 import 'package:factory_app/connections.dart';
 import 'package:factory_app/controls.dart' show Button, GlyphButton;
 import 'package:factory_app/recovery_key.dart' show SaveRecoveryKeyForm;
-import 'package:factory_app/dictation.dart' show DictationHold;
+import 'package:factory_app/dictation.dart'
+    show DictationHold, addingWords, transcribeRecording;
+import 'package:factory_app/recorder.dart' show deviceRecorder;
+import 'package:factory_app/voice.dart' show voiceMessagesOn;
+import 'package:factory_app/voice_session.dart' show activeVoice;
 import 'package:factory_app/drafts.dart';
 import 'package:factory_app/main.dart' show FactoryApp;
 import 'package:factory_app/message_box.dart' show MessageBox;
@@ -13,7 +18,7 @@ import 'package:factory_app/rail.dart' show DeviceDrafts;
 import 'package:factory_app/review_answer.dart'
     show ReviewAnswering, forgetReviewChoices, reviewChosen;
 import 'package:factory_app/card_answer.dart';
-import 'package:factory_app/identity.dart' show Palette, agentColors;
+import 'package:factory_app/identity.dart' show Palette, Space, agentColors;
 import 'package:factory_app/layout.dart' show layoutOf, open;
 import 'package:factory_app/inbox.dart'
     show InboxView, NeedsYouCard, NeedsYouChip, NeedsYouList;
@@ -21,6 +26,9 @@ import 'package:factory_app/transcript.dart' show AgentTints;
 import 'package:factory_app/needs_you_alerts.dart' show aboutThisDevice;
 import 'package:factory_app/needs_you_entries.dart';
 import 'package:factory_app/needs_you_focus.dart';
+import 'package:factory_app/viewers/text.dart' show TextViewer;
+import 'package:factory_app/viewers/file_cache.dart'
+    show FileCache, fileCacheFolder, keepsFilesOf;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:fixnum/fixnum.dart';
 
@@ -34,7 +42,9 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'attachments_test.dart' show fromWindow;
+import 'viewers_test.dart' show png;
 import 'harness.dart' hide settle;
+import 'voice_test.dart' show FakeRecorder, io;
 import 'harness.dart' as harness show settle;
 
 /// The harness's settle, then a frame more: a card publishes its answer
@@ -148,6 +158,157 @@ void main() {
     expect(session.current?.key, 'agent:june/2');
   });
 
+  test('a Replied row looked at stays on the stage while its agent works on '
+      'it, leaves the sitting once the person moves on, and joins it if its '
+      'agent answers meanwhile', () async {
+    Workspace replied({List<int> mista = const []}) {
+      final workspace = _waiting(june: [1], mista: mista);
+      if (mista.isEmpty) workspace.agents.last.repliedSeqs.add(Int64(7));
+      return workspace;
+    }
+
+    final session = await start(replied());
+    expect(keys(session), ['agent:june/1']);
+    final item = session.replied.single;
+    session.showReplied(item);
+    expect(session.current?.key, 'agent:mista/7');
+    expect(session.footOf(item), "Waiting for Mista's answer.");
+    backend.workspace.apply(
+      replied()..agents.last.status = AgentStatus.AGENT_STATUS_WORKING,
+    );
+    await pumpEventQueue();
+    expect(session.current?.key, 'agent:mista/7');
+    expect(session.footOf(item), 'Mista is answering…');
+    session.next();
+    expect(session.current?.key, 'agent:june/1');
+    expect(keys(session), ['agent:june/1']);
+
+    // Looked at again, and answered on while it shows: it waits, in the
+    // sitting, and stays once the person moves on.
+    session.showReplied(item);
+    backend.workspace.apply(replied(mista: [7]));
+    await pumpEventQueue();
+    expect(session.footOf(item), isNull);
+    session.next();
+    expect(keys(session), containsAll(['agent:june/1', 'agent:mista/7']));
+  });
+
+  test('back from Replied with its agent\'s answer, it rises to the top of '
+      'what waits, marked until opened', () async {
+    final session = await start(
+      _waiting(june: [1, 2])..agents.last.repliedSeqs.add(Int64(7)),
+    );
+    session.next();
+    expect(keys(session), ['agent:june/1', 'agent:june/2']);
+    backend.entriesById['mista/7'] = _ask(7, 500);
+    backend.workspace.apply(_waiting(june: [1, 2], mista: [7]));
+    await pumpEventQueue();
+    expect(keys(session).first, 'agent:mista/7');
+    expect(session.answeredBack('agent:mista/7'), isTrue);
+    session.select('agent:mista/7');
+    expect(session.answeredBack('agent:mista/7'), isFalse);
+  });
+
+  test("its agent's answer after a reply is new until the person moves "
+      'on', () async {
+    final session = await start(
+      _waiting(june: [1, 2])..agents.last.repliedSeqs.add(Int64(7)),
+    );
+    expect(session.answerIsNew('agent:mista/7'), isFalse);
+    backend.entriesById['mista/7'] = _ask(7, 500);
+    backend.workspace.apply(_waiting(june: [1, 2], mista: [7]));
+    await pumpEventQueue();
+    expect(session.answerIsNew('agent:mista/7'), isTrue);
+    expect(session.answerIsNew('agent:june/1'), isFalse);
+    session.select('agent:mista/7');
+    expect(session.answerIsNew('agent:mista/7'), isTrue);
+    session.next();
+    expect(session.answerIsNew('agent:mista/7'), isFalse);
+  });
+
+  test("History's header says how a record ended: decided, or what "
+      'happened when no one chose', () {
+    NeedsYouRecord join(ServerJoinEnded ended, NeedsYouOutcome outcome) =>
+        NeedsYouRecord(
+          kind: NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_SERVER_JOIN,
+          outcome: outcome,
+          serverJoin: ServerJoinRecord(ended: ended),
+        );
+    String when(NeedsYouRecord record) => focusHistoryWhen(record, '2h ago');
+    expect(
+      when(
+        join(
+          ServerJoinEnded.SERVER_JOIN_ENDED_APPROVED,
+          NeedsYouOutcome.NEEDS_YOU_OUTCOME_APPROVED,
+        ),
+      ),
+      'Decided 2h ago',
+    );
+    expect(
+      when(
+        join(
+          ServerJoinEnded.SERVER_JOIN_ENDED_EXPIRED,
+          NeedsYouOutcome.NEEDS_YOU_OUTCOME_UNSPECIFIED,
+        ),
+      ),
+      'Expired 2h ago',
+    );
+    for (final ended in [
+      ServerJoinEnded.SERVER_JOIN_ENDED_TWO_AT_ONCE,
+      ServerJoinEnded.SERVER_JOIN_ENDED_STOPPED,
+    ]) {
+      expect(
+        when(join(ended, NeedsYouOutcome.NEEDS_YOU_OUTCOME_UNSPECIFIED)),
+        'Ended 2h ago',
+      );
+    }
+    expect(
+      when(
+        NeedsYouRecord(
+          kind: NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_QUESTION,
+          outcome: NeedsYouOutcome.NEEDS_YOU_OUTCOME_WITHDRAWN,
+        ),
+      ),
+      'Withdrawn 2h ago',
+    );
+    expect(
+      when(
+        NeedsYouRecord(kind: NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_SEALED),
+      ),
+      '2h ago',
+    );
+  });
+
+  test('who the replies wait for, under nothing left', () {
+    String? waitingFor(List<String> names) => focusWaitingFor(
+      Workspace(
+        agents: [
+          // Two replies to the first: it's named once.
+          for (final (index, name) in names.indexed)
+            Agent(
+              id: 'a$index',
+              name: name,
+              repliedSeqs: [Int64(1), if (index == 0) Int64(2)],
+            ),
+        ],
+      ),
+    );
+    expect(waitingFor([]), isNull);
+    expect(waitingFor(['Mista']), 'Waiting for Mista to answer.');
+    expect(
+      waitingFor(['Mista', 'June']),
+      'Waiting for Mista and June to answer.',
+    );
+    expect(
+      waitingFor(['Mista', 'June', 'Ana']),
+      'Waiting for Mista, June and Ana to answer.',
+    );
+    expect(
+      waitingFor(['Mista', 'June', 'Ana', 'Kai']),
+      'Waiting for Mista, June and 2 others to answer.',
+    );
+  });
+
   test('answered here: how it ended, a receipt, and on to the next', () async {
     final session = await start(_waiting(june: [1, 2], mista: [7]));
     session.sending('agent:mista/7');
@@ -182,7 +343,7 @@ void main() {
           if (refuse) throw const AnswerNotSent();
         },
       );
-      await session.no(reason: 'Unclear', askWhy: false);
+      await session.no();
       expect(session.outcomeOf('agent:mista/7'), isNull, reason: 'refused');
       await session.yes();
       backend.workspace.apply(_waiting(june: [1, 2]));
@@ -199,13 +360,46 @@ void main() {
         onNo: (_) async {},
       );
       expect(session.current?.key, 'agent:june/1');
-      await session.no(reason: 'Unclear', askWhy: false);
+      await session.no();
       backend.workspace.apply(_waiting(june: [2]));
       await pumpEventQueue();
       expect(session.outcomeOf('agent:june/1')?.words, 'Dismissed');
       expect(session.receipt, 'Dismissed · June');
     },
   );
+
+  test("resolved here: the receipt says Resolved, not Approved", () async {
+    final session = await start(_waiting(june: [1, 2], mista: [7]));
+    expect(session.current?.key, 'agent:mista/7');
+    session.answer.value = CardAnswer(
+      key: 'agent:mista/7',
+      docked: true,
+      yes: 'Approve',
+      no: 'Dismiss',
+      onYes: () async {},
+      onNo: (_) async {},
+      onResolve: () async {},
+    );
+    await session.resolve();
+    backend.workspace.apply(_waiting(june: [1, 2]));
+    await pumpEventQueue();
+    expect(session.outcomeOf('agent:mista/7')?.words, 'Resolved');
+    expect(session.receipt, 'Resolved · Mista');
+  });
+
+  test("answered by the card's own button: once the card comes back "
+      'answered, the receipt says how, in its words', () async {
+    final session = await start(_waiting(june: [1, 2], mista: [7]));
+    session.touched('agent:mista/7');
+    // The card as the backend now has it: dismissed. What the session held
+    // read as it was before.
+    backend.entriesById['mista/7'] = _ask(7, 5)
+      ..askPerson.state = AskPersonState.ASK_PERSON_STATE_DISMISSED;
+    backend.workspace.apply(_waiting(june: [1, 2]));
+    await pumpEventQueue();
+    expect(session.outcomeOf('agent:mista/7')?.words, 'Dismissed');
+    expect(session.receipt, 'Dismissed · Mista');
+  });
 
   test(
     "an errand's or a secret's card ends in its own words: Paid, "
@@ -262,7 +456,7 @@ void main() {
           onYes: () async {},
           onNo: (_) async {},
         );
-        await session.no(reason: 'Not now', askWhy: false);
+        await session.no();
       }
 
       session.sending('agent:june/1');
@@ -496,6 +690,57 @@ void main() {
     Finder onStage(String text) =>
         find.descendant(of: find.byType(FocusStage), matching: find.text(text));
 
+    testWidgets("a step's field and row are the dock's: Can't do this and "
+        'Done, the words going with either and Return replying; ⌘↩ is '
+        'Done', (tester) async {
+      final harness = await show(tester);
+      harness.backend.entriesById['mista/7'] = _ask(7, 5)
+        ..askPerson.steps.addAll([
+          AskStep(
+            text: 'Open System Settings',
+            state: AskStepState.ASK_STEP_STATE_DONE,
+          ),
+          AskStep(text: 'Choose Login Items'),
+        ]);
+      await focusKey(tester);
+      final dock = find.byKey(const ValueKey('focus-dock'));
+      Finder inDock(String text) =>
+          find.descendant(of: dock, matching: find.text(text));
+      expect(onStage('Choose Login Items'), findsOneWidget);
+      expect(inDock('Done'), findsOneWidget);
+      expect(inDock("Can't do this"), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(FocusStage),
+          matching: find.byType(EditableText),
+        ),
+        findsOneWidget,
+        reason: "the dock's field only",
+      );
+      await tester.enterText(
+        find.descendant(of: dock, matching: find.byType(EditableText)),
+        'Found it under General',
+      );
+      await settle(tester);
+      expect(
+        inDock(
+          "Your words go with Done or Can't do this. ↩ replies and leaves "
+          'the step open.',
+        ),
+        findsOneWidget,
+      );
+      expect(inDock('Submit'), findsNothing);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+      await settle(tester);
+      final done = harness.backend.sent
+          .lastWhere((m) => m.hasAnswerAsk())
+          .answerAsk;
+      expect((done.seq.toInt(), done.step, done.dismiss), (7, 1, false));
+      expect(done.text, 'Found it under General');
+    });
+
     testWidgets('⌘⇧N: the queue and the oldest card, and back', (tester) async {
       await show(tester);
       expect(find.byType(NeedsYouFocus), findsNothing);
@@ -673,7 +918,7 @@ void main() {
         ),
         findsOneWidget,
       );
-      expect(find.text('Open conversation'), findsNothing);
+      expect(find.text('Go to conversation'), findsNothing);
       await tester.tap(find.widgetWithText(Button, 'Save recovery key…'));
       await settle(tester);
       expect(find.byType(SaveRecoveryKeyForm), findsOneWidget);
@@ -711,9 +956,9 @@ void main() {
       }
 
       await choose('Allow a new device');
-      expect(find.text('Open conversation'), findsNothing);
+      expect(find.bySemanticsLabel('Go to conversation'), findsNothing);
       await choose('The build broke');
-      await tester.tap(find.text('Open conversation'));
+      await tester.tap(find.bySemanticsLabel('Go to conversation'));
       await settle(tester);
       expect(harness.backend.sent.last.selectAgent.agentId, 'june');
     }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
@@ -755,6 +1000,42 @@ void main() {
         TargetPlatform.iOS,
       }),
     );
+
+    testWidgets("focus mode leaves the window's own keys to the Mac: ⌘M "
+        'minimizes, ⌘H hides, ⌘W closes, ⌘Q quits, wherever the keys are', (
+      tester,
+    ) async {
+      await show(tester);
+      await focusKey(tester);
+      expect(find.byType(NeedsYouFocus), findsOneWidget);
+      Future<bool> command(LogicalKeyboardKey key) async {
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+        final handled = await tester.sendKeyEvent(key);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+        return handled;
+      }
+
+      final keys = [
+        LogicalKeyboardKey.keyM,
+        LogicalKeyboardKey.keyH,
+        LogicalKeyboardKey.keyW,
+        LogicalKeyboardKey.keyQ,
+      ];
+      for (final key in keys) {
+        expect(await command(key), isFalse, reason: key.keyLabel);
+      }
+      // Its own commands it takes: ⌘F finds in the queue.
+      expect(await command(LogicalKeyboardKey.keyF), isTrue);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await settle(tester);
+      // In the answer's field too.
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyR);
+      await settle(tester);
+      for (final key in keys) {
+        expect(await command(key), isFalse, reason: key.keyLabel);
+      }
+      expect(find.byType(NeedsYouFocus), findsOneWidget);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
     testWidgets("the View menu's Focus on Needs You goes in and out", (
       tester,
@@ -1103,6 +1384,40 @@ void main() {
       expect(waiting.of('mista'), isEmpty);
     }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
+    testWidgets('a second click on Approve 200 ms after the first, landing on '
+        'the request come up next, answers nothing: a card just come takes no '
+        'click for a moment', (tester) async {
+      final harness = await show(tester);
+      await focusKey(tester);
+      await tester.pump(focusArriveGuard);
+      List<int> answered() => [
+        for (final m in harness.backend.sent)
+          if (m.hasAnswerAsk()) m.answerAsk.seq.toInt(),
+      ];
+      final approve = tester.getCenter(find.text('Approve'));
+      await tester.tapAt(approve);
+      await tester.pump();
+      expect(answered(), [7]);
+      harness.backend.workspace.apply(
+        _waiting(june: [1, 2])
+          ..projects.add(Project(id: 'p1', name: 'Factory'))
+          ..agents.first.projectId = 'p1',
+      );
+      await tester.pump();
+      await tester.pump();
+      expect(onStage('Question 1'), findsOneWidget);
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(tester.getCenter(find.text('Approve')), approve);
+      await tester.tapAt(approve);
+      await settle(tester);
+      expect(answered(), [7]);
+      await tester.pump(focusArriveGuard);
+      await tester.pump();
+      await tester.tapAt(approve);
+      await settle(tester);
+      expect(answered(), [7, 1]);
+    });
+
     testWidgets('answered with its own button, the next card comes up', (
       tester,
     ) async {
@@ -1211,9 +1526,11 @@ void main() {
       await focusKey(tester);
       final ack = Completer<void>();
       final (did, _) = await publish(tester, accepted: ack.future);
-      // The bar under the card, with its keys.
-      expect(find.text('⌘↩'), findsOneWidget);
-      expect(find.text('⌘⌫'), findsOneWidget);
+      // The dock at the stage's foot: its keys are in the Focus menu, never
+      // printed beside its buttons.
+      expect(find.byKey(const ValueKey('focus-dock')), findsOneWidget);
+      expect(find.text('⌘↩'), findsNothing);
+      expect(find.text('⌘⌫'), findsNothing);
       await cmd(tester, LogicalKeyboardKey.enter);
       expect(did, ['yes']);
       expect(find.text('Sending…'), findsOneWidget);
@@ -1392,28 +1709,112 @@ void main() {
       expect(session.answer.value?.key, isNot(before));
     });
 
-    testWidgets('⌘⌫ with nothing typed offers the reasons: a number sends '
-        'one, ⌘⌫ again none, and they go by themselves', (tester) async {
+    testWidgets("⌘⌫ on a step, its field empty and focused or not, asks "
+        "what's in the way, then says Can't do this", (tester) async {
       debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final harness = await show(tester);
+      harness.backend.entriesById['mista/7'] = _ask(7, 5)
+        ..askPerson.steps.addAll([
+          AskStep(text: 'Open System Settings'),
+          AskStep(text: 'Choose Login Items'),
+        ]);
+      await focusKey(tester);
+      final field = find.descendant(
+        of: find.byKey(const ValueKey('focus-dock')),
+        matching: find.byType(EditableText),
+      );
+      await tester.tap(field);
+      await settle(tester);
+      await cmd(tester, LogicalKeyboardKey.backspace);
+      await settle(tester);
+      expect(find.textContaining("Say what's in the way"), findsOneWidget);
+      expect(harness.backend.sent.where((m) => m.hasAnswerAsk()), isEmpty);
+      // Clicked away from the field, it's the same.
+      await tester.tapAt(tester.getCenter(onStage('Open System Settings')));
+      await settle(tester);
+      await cmd(tester, LogicalKeyboardKey.backspace);
+      await settle(tester);
+      final stopped = harness.backend.sent
+          .lastWhere((m) => m.hasAnswerAsk())
+          .answerAsk;
+      expect(
+        (stopped.seq.toInt(), stopped.step, stopped.dismiss),
+        (7, 0, true),
+      );
+    });
+
+    testWidgets("a short request's answer sits at the stage's foot, as tall "
+        'as its field and buttons, as it does once replied', (tester) async {
       await show(tester);
       await focusKey(tester);
-      final (did, _) = await publish(tester);
-      await cmd(tester, LogicalKeyboardKey.backspace);
-      expect(did, isEmpty);
-      expect(find.text('Not now'), findsOneWidget);
-      await tester.sendKeyEvent(LogicalKeyboardKey.digit2);
-      await tester.pump();
-      expect(did, ['no Not now']);
-      await cmd(tester, LogicalKeyboardKey.backspace);
-      await cmd(tester, LogicalKeyboardKey.backspace);
-      expect(did, ['no Not now', 'no null']);
-      await cmd(tester, LogicalKeyboardKey.backspace);
-      expect(find.text('Not now'), findsOneWidget);
-      await tester.pump(focusReasonsFor);
-      expect(find.text('Not now'), findsNothing);
-      await tester.sendKeyEvent(LogicalKeyboardKey.digit1);
-      expect(did, hasLength(2));
+      expect(onStage('Question 7'), findsOneWidget);
+      final dock = tester.getRect(find.byKey(const ValueKey('focus-dock')));
+      final stage = tester.getRect(find.byType(FocusStage));
+      expect(stage.bottom - dock.bottom, lessThanOrEqualTo(Space.xl));
+      final field = tester.getRect(
+        find.descendant(
+          of: find.byKey(const ValueKey('focus-dock')),
+          matching: find.byType(EditableText),
+        ),
+      );
+      final approve = tester.getRect(
+        find.descendant(
+          of: find.byKey(const ValueKey('focus-dock')),
+          matching: find.text('Approve'),
+        ),
+      );
+      // Nothing but its padding under the buttons, nothing over the field.
+      expect(dock.bottom - approve.bottom, lessThan(Space.xl + 16));
+      expect(field.top - dock.top, lessThan(Space.xl + 8));
+    });
+
+    testWidgets('⌘⌫ dismisses at once, asking nothing; what\'s typed goes '
+        "with it as the person's comment", (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      try {
+        final harness = await show(tester);
+        await focusKey(tester);
+        expect(onStage('Question 7'), findsOneWidget);
+        await cmd(tester, LogicalKeyboardKey.backspace);
+        await settle(tester);
+        final plain = harness.backend.sent
+            .lastWhere((m) => m.hasAnswerAsk())
+            .answerAsk;
+        expect(plain.seq.toInt(), 7);
+        expect(plain.dismiss, isTrue);
+        expect(plain.text, isEmpty);
+        await harness.apply(
+          tester,
+          _waiting(june: [1, 2])
+            ..projects.add(Project(id: 'p1', name: 'Factory'))
+            ..agents.first.projectId = 'p1',
+        );
+        await settle(tester);
+        expect(onStage('Question 1'), findsOneWidget);
+        await tester.pump(focusChangeGuard);
+        await tester.enterText(
+          find.descendant(
+            of: find.byType(FocusStage),
+            matching: find.byType(EditableText),
+          ),
+          'Not this week.',
+        );
+        await settle(tester);
+        // Out of the field, its words kept.
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pump();
+        await cmd(tester, LogicalKeyboardKey.backspace);
+        await settle(tester);
+        final said = harness.backend.sent
+            .lastWhere((m) => m.hasAnswerAsk())
+            .answerAsk;
+        expect(said.seq.toInt(), 1);
+        expect(said.dismiss, isTrue);
+        expect(said.text, 'Not this week.');
+      } finally {
+        debugDefaultTargetPlatformOverride = null;
+      }
     });
 
     testWidgets('typed: ⌘↩ and Return submit the words; Return on an empty '
@@ -1685,7 +2086,7 @@ void main() {
       await tester.tap(
         find.descendant(
           of: find.byType(FocusStage),
-          matching: find.text('Context'),
+          matching: find.text('Conversation'),
         ),
       );
       await settle(tester);
@@ -1727,9 +2128,6 @@ void main() {
               .ancestor(of: inQueue(age), matching: find.byType(LayoutBuilder))
               .first,
         );
-        debugPrint(
-          'UNDER $age ${tester.getRect(inQueue(age))} $lines ${tester.getRect(find.byType(FocusQueue))}',
-        );
         return tester.getRect(inQueue(age)).top > lines.center.dy;
       }
 
@@ -1745,25 +2143,779 @@ void main() {
       expect(under('2 days ago'), isTrue);
     });
 
+    /// Focus mode at Mista's question, with the mic offered and what's
+    /// said into it heard as [words] once [heard] completes.
+    Future<(Harness, FakeRecorder)> sayingOnStage(
+      WidgetTester tester,
+      Completer<String> heard,
+    ) async {
+      voiceMessagesOn = true;
+      final was = deviceRecorder;
+      final recorder = FakeRecorder();
+      deviceRecorder = recorder;
+      addTearDown(() => deviceRecorder = was);
+      final wasTranscribe = transcribeRecording;
+      transcribeRecording = (backend, recording) => heard.future;
+      addTearDown(() => transcribeRecording = wasTranscribe);
+      final harness = await show(tester);
+      await harness.apply(
+        tester,
+        harness.backend.workspace.workspace.deepCopy()
+          ..speechModel = SpeechModel(
+            state: SpeechModelState.SPEECH_MODEL_STATE_READY,
+          ),
+      );
+      await focusKey(tester);
+      expect(onStage('Question 7'), findsOneWidget);
+      await tester.tap(
+        find.descendant(
+          of: find.byType(FocusStage),
+          matching: find.byKey(const ValueKey('dictate')),
+        ),
+      );
+      await io(tester);
+      expect(recorder.recordingInto, isNotNull);
+      return (harness, recorder);
+    }
+
+    testWidgets('Approve pressed while recording stops it, and its words go '
+        "with the answer as the person's comment", (tester) async {
+      final heard = Completer<String>();
+      final (harness, recorder) = await sayingOnStage(tester, heard);
+      await tester.tap(
+        find.descendant(
+          of: find.byType(FocusStage),
+          matching: find.text('Approve'),
+        ),
+      );
+      await io(tester);
+      expect(recorder.recordingInto, isNull, reason: 'stopped at once');
+      expect(find.text(addingWords), findsWidgets);
+      expect(harness.backend.sent.where((m) => m.hasAnswerAsk()), isEmpty);
+      heard.complete('Ship it after lunch.');
+      await io(tester);
+      await settle(tester);
+      final answer = harness.backend.sent
+          .lastWhere((m) => m.hasAnswerAsk())
+          .answerAsk;
+      expect(answer.seq.toInt(), 7);
+      expect(answer.text, 'Ship it after lunch.');
+      expect(answer.dismiss, isFalse);
+      expect(activeVoice.value, isNull, reason: 'nothing left recording');
+    });
+
+    testWidgets('leaving the card while recording stops it and keeps what '
+        'was said for that card, never still recording', (tester) async {
+      final heard = Completer<String>();
+      final (harness, recorder) = await sayingOnStage(tester, heard);
+      // Next.
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyJ);
+      await io(tester);
+      await settle(tester);
+      expect(onStage('Question 7'), findsNothing);
+      expect(recorder.recordingInto, isNull);
+      expect(activeVoice.value, isNull);
+      expect(harness.backend.sent.where((m) => m.hasAnswerAsk()), isEmpty);
+      heard.complete('Not before Friday.');
+      // Back at it, its words are in its field.
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyK);
+      await io(tester);
+      await settle(tester);
+      expect(onStage('Question 7'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(FocusStage),
+          matching: find.text('Not before Friday.'),
+        ),
+        findsOneWidget,
+      );
+    });
+
+    group('a file over the stage', () {
+      Finder viewerOf(String path) => find.byWidgetPredicate(
+        (widget) => widget is StageViewer && widget.path == path,
+      );
+      final close = find.byWidgetPredicate(
+        (widget) => widget is GlyphButton && widget.label == 'Close',
+      );
+
+      bool openOver(
+        WidgetTester tester,
+        String path, {
+        ({String agentId, int seq})? review,
+      }) => openOverStage(
+        tester.element(find.byType(NeedsYouFocus)),
+        path,
+        review: review,
+      );
+
+      testWidgets('opens over the stage, and Esc, × or Back close it back to '
+          'the same card, as it was, still in focus mode', (tester) async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+        addTearDown(() => debugDefaultTargetPlatformOverride = null);
+        await show(tester);
+        await focusKey(tester);
+        expect(onStage('Question 7'), findsOneWidget);
+        final field = find.descendant(
+          of: find.byType(FocusStage),
+          matching: find.byType(EditableText),
+        );
+        await tester.enterText(field, 'Half a thought');
+        await settle(tester);
+        final closers = <Future<void> Function()>[
+          () => tester.sendKeyEvent(LogicalKeyboardKey.escape),
+          () => tester.tap(close),
+          () => cmd(tester, LogicalKeyboardKey.bracketLeft),
+        ];
+        for (final closeIt in closers) {
+          expect(openOver(tester, '/work/notes.md'), isTrue);
+          await settle(tester);
+          expect(viewerOf('/work/notes.md'), findsOneWidget);
+          expect(find.text('notes.md'), findsOneWidget);
+          await closeIt();
+          await settle(tester);
+          expect(viewerOf('/work/notes.md'), findsNothing);
+          expect(find.byType(NeedsYouFocus), findsOneWidget);
+          expect(onStage('Question 7'), findsOneWidget);
+          expect(
+            tester.widget<EditableText>(field).controller.text,
+            'Half a thought',
+          );
+        }
+      });
+
+      testWidgets('a picture opened from a file over the stage goes on top, '
+          'and Esc closes only it', (tester) async {
+        await show(tester);
+        await focusKey(tester);
+        openOver(tester, '/work/notes.md');
+        await settle(tester);
+        openOver(tester, '/work/shot.png');
+        await settle(tester);
+        expect(viewerOf('/work/shot.png'), findsOneWidget);
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await settle(tester);
+        expect(viewerOf('/work/shot.png'), findsNothing);
+        expect(viewerOf('/work/notes.md'), findsOneWidget);
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await settle(tester);
+        expect(viewerOf('/work/notes.md'), findsNothing);
+        expect(onStage('Question 7'), findsOneWidget);
+      });
+
+      testWidgets('moving to another card closes what was over the stage', (
+        tester,
+      ) async {
+        await show(tester);
+        await focusKey(tester);
+        openOver(tester, '/work/notes.md');
+        await settle(tester);
+        final session = tester
+            .widget<FocusStage>(find.byType(FocusStage))
+            .session;
+        session.next();
+        await settle(tester);
+        expect(viewerOf('/work/notes.md'), findsNothing);
+        expect(onStage('Question 1'), findsOneWidget);
+      });
+
+      testWidgets("a file under review shows its request's answer under it, "
+          'which answers that request', (tester) async {
+        final harness = await show(tester);
+        await focusKey(tester);
+        openOver(tester, '/work/plan.md', review: (agentId: 'mista', seq: 7));
+        await settle(tester);
+        final approve = find.descendant(
+          of: viewerOf('/work/plan.md'),
+          matching: find.text('Approve'),
+        );
+        expect(approve, findsOneWidget);
+        await tester.tap(approve);
+        await settle(tester);
+        final answer = harness.backend.sent
+            .lastWhere((m) => m.hasAnswerAsk())
+            .answerAsk;
+        expect(answer.seq.toInt(), 7);
+        expect(answer.dismiss, isFalse);
+      });
+
+      testWidgets('outside focus mode nothing opens over a stage', (
+        tester,
+      ) async {
+        await show(tester);
+        expect(
+          openOverStage(tester.element(find.byType(FocusModeLayer)), '/w/a.md'),
+          isFalse,
+        );
+      });
+    });
+
+    testWidgets("a reply keeps the card on the stage, its agent's answer "
+        'coming under it, answerable again', (tester) async {
+      final harness = await show(tester);
+      await focusKey(tester);
+      expect(onStage('Question 7'), findsOneWidget);
+      await tester.enterText(
+        find.descendant(
+          of: find.byType(FocusStage),
+          matching: find.byType(EditableText),
+        ),
+        'Which branch?',
+      );
+      await settle(tester);
+      // The words don't turn Approve into anything else: Reply is the
+      // field's own button.
+      expect(
+        find.descendant(
+          of: find.byType(FocusStage),
+          matching: find.text('Submit'),
+        ),
+        findsNothing,
+      );
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const ValueKey('focus-dock')),
+          matching: find.text('Reply'),
+        ),
+      );
+      await settle(tester);
+      final reply = harness.backend.sent
+          .lastWhere((m) => m.hasAnswerAsk())
+          .answerAsk;
+      expect(reply.seq.toInt(), 7);
+      expect(reply.reply, isTrue);
+      // Accepted: the question closed as a reply, its agent's turn.
+      harness.backend.entriesById['mista/7'] = _ask(7, 5)
+        ..askPerson.state = AskPersonState.ASK_PERSON_STATE_ANSWERED
+        ..askPerson.replied = true
+        ..askPerson.answer = 'Which branch?';
+      await harness.apply(
+        tester,
+        _waiting(june: [1, 2])
+          ..projects.add(Project(id: 'p1', name: 'Factory'))
+          ..agents.first.projectId = 'p1',
+      );
+      await settle(tester);
+      expect(onStage('Question 7'), findsOneWidget);
+      expect(onStage('Replied'), findsWidgets);
+      // Its agent answers: it waits again, where the person is.
+      harness.backend.entriesById['mista/7'] = _ask(7, 5, revision: 1)
+        ..askPerson.thread.addAll([
+          AskThreadMessage(text: 'Which branch?'),
+          AskThreadMessage(text: 'main.', fromAgent: true),
+        ]);
+      await harness.apply(
+        tester,
+        _waiting(june: [1, 2], mista: [7])
+          ..projects.add(Project(id: 'p1', name: 'Factory'))
+          ..agents.first.projectId = 'p1'
+          ..agents.last.waitingVersions[Int64(7)] = Int64(2),
+      );
+      await settle(tester);
+      expect(onStage('Question 7'), findsOneWidget);
+      expect(onStage('main.'), findsOneWidget);
+      expect(onStage('Replied'), findsNothing);
+      await tester.pump(focusChangeGuard);
+      await tester.tap(
+        find.descendant(
+          of: find.byType(FocusStage),
+          matching: find.text('Approve'),
+        ),
+      );
+      await settle(tester);
+      final approved = harness.backend.sent
+          .lastWhere((m) => m.hasAnswerAsk())
+          .answerAsk;
+      expect(approved.seq.toInt(), 7);
+      expect(approved.reply, isFalse);
+    });
+
+    testWidgets("after a reply the stage's foot says whose answer it waits "
+        'for, with Next; Next puts it under Replied at the queue\'s foot, '
+        'which shows it again; with nothing left, who is still to answer', (
+      tester,
+    ) async {
+      final harness = await show(tester);
+      await focusKey(tester);
+      expect(onStage('Question 7'), findsOneWidget);
+      await tester.enterText(
+        find.descendant(
+          of: find.byType(FocusStage),
+          matching: find.byType(EditableText),
+        ),
+        'Which branch?',
+      );
+      await settle(tester);
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const ValueKey('focus-dock')),
+          matching: find.text('Reply'),
+        ),
+      );
+      await settle(tester);
+      harness.backend.entriesById['mista/7'] = _ask(7, 5)
+        ..askPerson.state = AskPersonState.ASK_PERSON_STATE_ANSWERED
+        ..askPerson.replied = true
+        ..askPerson.awaitsAgent = true
+        ..askPerson.answer = 'Which branch?';
+      Workspace replied({List<int> june = const [1, 2], bool working = false}) {
+        final workspace = _waiting(june: june)
+          ..projects.add(Project(id: 'p1', name: 'Factory'))
+          ..agents.first.projectId = 'p1';
+        workspace.agents.last
+          ..repliedSeqs.add(Int64(7))
+          ..status = working
+              ? AgentStatus.AGENT_STATUS_WORKING
+              : AgentStatus.AGENT_STATUS_IDLE;
+        return workspace;
+      }
+
+      await harness.apply(tester, replied());
+      await settle(tester);
+      final foot = find.byKey(const ValueKey('focus-ended'));
+      Finder inFoot(String text) =>
+          find.descendant(of: foot, matching: find.text(text));
+      expect(onStage('Question 7'), findsOneWidget);
+      expect(inFoot("Waiting for Mista's answer."), findsOneWidget);
+      expect(find.byKey(const ValueKey('focus-dock')), findsNothing);
+      // In the queue, under Replied rather than among what waits.
+      final queue = find.byType(FocusQueue);
+      final row = find.descendant(
+        of: queue,
+        matching: find.byKey(const ValueKey('replied/agent:mista/7')),
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('focus-replied')),
+          matching: find.text('Replied'),
+        ),
+        findsOneWidget,
+      );
+      expect(row, findsOneWidget);
+      expect(
+        find.descendant(
+          of: row,
+          matching: find.text("Waiting for Mista's answer"),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: queue,
+          matching: find.byKey(const ValueKey('agent:mista/7')),
+        ),
+        findsNothing,
+      );
+      expect(
+        tester.getTopLeft(row).dy,
+        greaterThan(
+          tester
+              .getTopLeft(
+                find.descendant(
+                  of: queue,
+                  matching: find.byKey(const ValueKey('agent:june/1')),
+                ),
+              )
+              .dy,
+        ),
+      );
+
+      // Next: on to what waits; it stays under Replied.
+      await tester.tap(inFoot('Next'));
+      await settle(tester);
+      expect(onStage('Question 7'), findsNothing);
+      expect(row, findsOneWidget);
+
+      // A click shows it again, with its agent now at work on the reply.
+      await tester.tap(row);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      await harness.apply(tester, replied(working: true));
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(onStage('Question 7'), findsOneWidget);
+      expect(inFoot('Mista is answering…'), findsOneWidget);
+
+      // Nothing else waits: Next leaves nothing, which says who is still
+      // to answer.
+      await harness.apply(tester, replied(june: const []));
+      await tester.pump();
+      await tester.tap(inFoot('Next'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(onStage('Nothing needs you.'), findsOneWidget);
+      expect(onStage('Waiting for Mista to answer.'), findsOneWidget);
+    });
+
+    testWidgets("a card that keeps its own field leaves its row to the "
+        "stage's foot: Keep it awake answers from there, drawn once", (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final harness = Harness(
+        _waiting()
+          ..keepAwake = KeepAwake(available: true, laptop: true, ask: true),
+      );
+      await harness.show(tester);
+      await settle(tester);
+      await focusKey(tester);
+      final dock = find.byKey(const ValueKey('focus-dock'));
+      expect(
+        find.descendant(of: dock, matching: find.text('Let it sleep')),
+        findsOneWidget,
+      );
+      expect(onStage('Keep it awake'), findsOneWidget, reason: 'only docked');
+      await tester.tap(
+        find.descendant(of: dock, matching: find.text('Keep it awake')),
+      );
+      await settle(tester);
+      expect(harness.last.setKeepAwake.on, isTrue);
+    });
+
+    testWidgets('an app access proposal on the stage: its comment in the '
+        "dock, Approve off while words are typed, and Reply sends them", (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final harness = Harness(
+        Workspace(
+          agents: [
+            Agent(
+              id: 'rivet',
+              name: 'Rivet',
+              role: 'Admin',
+              color: 'blue',
+              waitingSeqs: [Int64(3)],
+            ),
+          ],
+          apps: [
+            AppInfo(
+              id: 'charts',
+              name: 'Charts',
+              tier: AppTier.APP_TIER_CLAKTORY,
+              publisher: 'claktory',
+            ),
+          ],
+          appsAvailable: true,
+        ),
+      );
+      harness.backend.entriesById['rivet/3'] = Entry(
+        seq: Int64(3),
+        timestampMs: Int64(_base.millisecondsSinceEpoch),
+        appAccess: AppAccessProposal(
+          id: 'x1',
+          appId: 'charts',
+          appName: 'Charts',
+          sources: [
+            AppDataSource(
+              id: 'activity',
+              label: 'Activity',
+              kind: AppDataKind.APP_DATA_KIND_ACTIVITY,
+            ),
+          ],
+          reason: 'You asked for a chart.',
+          state: AppGrantState.APP_GRANT_STATE_PENDING,
+          digest: 'd-1',
+          publisher: 'claktory',
+          tier: AppTier.APP_TIER_CLAKTORY,
+        ),
+      );
+      await harness.show(tester);
+      await settle(tester);
+      await focusKey(tester);
+      final dock = find.byKey(const ValueKey('focus-dock'));
+      Finder inDock(String text) =>
+          find.descendant(of: dock, matching: find.text(text));
+      expect(inDock('Approve'), findsOneWidget);
+      expect(onStage('Approve'), findsOneWidget, reason: 'only docked');
+      await tester.enterText(
+        find.descendant(of: dock, matching: find.byType(EditableText)),
+        'Only this week.',
+      );
+      await settle(tester);
+      expect(
+        tester
+            .widget<Button>(
+              find.descendant(
+                of: dock,
+                matching: find.widgetWithText(Button, 'Approve'),
+              ),
+            )
+            .onPressed,
+        isNull,
+      );
+      expect(
+        inDock("Approve can't take words here. Reply sends them."),
+        findsOneWidget,
+      );
+      await tester.tap(inDock('Reply'));
+      await settle(tester);
+      final decide = harness.last.decideAppAccess;
+      expect(decide.reply, isTrue);
+      expect(decide.approve, isFalse);
+      expect(decide.comment, 'Only this week.');
+    });
+
+    testWidgets('the request stands alone on the stage, its answer pinned at '
+        "the stage's foot however long it is", (tester) async {
+      final harness = await show(tester);
+      // A long talk on it: the card runs well past the stage.
+      harness.backend.entriesById['mista/7'] = _ask(7, 5)
+        ..askPerson.thread.addAll([
+          for (var i = 0; i < 40; i++)
+            AskThreadMessage(text: 'Turn $i', fromAgent: i.isOdd),
+        ]);
+      await focusKey(tester);
+      expect(onStage('Question 7'), findsOneWidget);
+      // The header says whose it is: no frame's line saying it again.
+      expect(onStage('Mista needs your answer'), findsNothing);
+      final dock = find.byKey(const ValueKey('focus-dock'));
+      final approve = find.descendant(of: dock, matching: find.text('Approve'));
+      final window = tester.view.physicalSize / tester.view.devicePixelRatio;
+      final at = tester.getCenter(approve);
+      expect(at.dy, lessThan(window.height));
+      await tester.drag(onStage('Question 7'), const Offset(0, -2000));
+      await settle(tester);
+      expect(
+        tester.getTopLeft(onStage('Question 7')).dy,
+        lessThan(0),
+        reason: 'scrolled away',
+      );
+      expect(tester.getCenter(approve), at);
+      await tester.tap(approve);
+      await settle(tester);
+      expect(harness.last.answerAsk.seq.toInt(), 7);
+    });
+
+    testWidgets('the header says where the request is, "1 of 3", and ˄ ˅ move '
+        'to the one before and after, a tooltip naming each and its key', (
+      tester,
+    ) async {
+      await show(tester);
+      await focusKey(tester);
+      // Room for the test font's broad letters: the conversation hidden.
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyC);
+      await settle(tester);
+      expect(onStage('1 of 3'), findsOneWidget);
+      expect(onStage('Question 7'), findsOneWidget);
+      final next = find.bySemanticsLabel('Next request, J');
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      addTearDown(mouse.removePointer);
+      await mouse.addPointer(location: tester.getCenter(next));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('Next · J'), findsOneWidget);
+      await tester.tap(next);
+      await settle(tester);
+      expect(onStage('2 of 3'), findsOneWidget);
+      expect(onStage('Question 1'), findsOneWidget);
+      await tester.tap(find.bySemanticsLabel('Previous request, K'));
+      await settle(tester);
+      expect(onStage('Question 7'), findsOneWidget);
+    });
+
     testWidgets("the header's actions turn to glyphs when the words don't fit "
         'beside who asks', (tester) async {
       await show(tester);
       await focusKey(tester);
-      expect(find.text('Open conversation'), findsOneWidget);
+      // Room for the test font's broad letters: the conversation hidden.
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyC);
+      await settle(tester);
+      expect(find.text('Go to conversation'), findsOneWidget);
       // A narrow window at a large text size: glyphs, named to VoiceOver.
       tester.view.physicalSize = const Size(820, 900);
       tester.platformDispatcher.textScaleFactorTestValue = 1.6;
       addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
       await settle(tester);
       expect(tester.takeException(), isNull);
-      expect(find.text('Open conversation'), findsNothing);
-      expect(find.bySemanticsLabel('Open conversation'), findsOneWidget);
-      expect(find.bySemanticsLabel('Context'), findsOneWidget);
+      expect(find.text('Go to conversation'), findsNothing);
+      expect(find.bySemanticsLabel('Go to conversation'), findsOneWidget);
+      expect(find.bySemanticsLabel('Conversation'), findsOneWidget);
       expect(find.text('Done'), findsOneWidget);
     });
 
-    testWidgets('a file it asks to have reviewed is read on the stage, above '
-        'the card', (tester) async {
+    testWidgets('the list and the conversation are toggles this device keeps: '
+        'the list glyph or ⌃⌘S hides the list, its Done moving to the header; '
+        "the conversation follows its setting for each kind, reviews' apart", (
+      tester,
+    ) async {
+      final harness = await show(tester);
+      harness.backend.entriesById['june/1'] = _ask(1, 30)
+        ..askPerson.reviewPath = '/w/plan.md';
+      await focusKey(tester);
+      final queue = find.byType(FocusQueue);
+      final conversation = find.byType(FocusContext);
+      SetFocusLayout sent() => harness.backend.sent
+          .lastWhere((m) => m.hasSetFocusLayout())
+          .setFocusLayout;
+
+      expect(queue, findsOneWidget);
+      expect(onStage('Question 7'), findsOneWidget);
+      expect(conversation, findsOneWidget);
+      await tester.tap(find.bySemanticsLabel('Hide list'));
+      await settle(tester);
+      expect(sent().showList, isFalse);
+      expect(sent().hasShowConversation(), isFalse);
+      expect(queue, findsNothing);
+      expect(onStage('Done'), findsOneWidget, reason: "the queue's way out");
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyS);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await settle(tester);
+      expect(sent().showList, isTrue);
+      expect(queue, findsOneWidget);
+
+      // The Conversation toggle, its tooltip naming whose.
+      final toggle = find.descendant(
+        of: find.byType(FocusStage),
+        matching: find.bySemanticsLabel('Conversation'),
+      );
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      addTearDown(mouse.removePointer);
+      await mouse.addPointer(location: tester.getCenter(toggle));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text("Hide Mista's conversation · ⇧⌘C"), findsOneWidget);
+      await tester.tap(toggle);
+      await settle(tester);
+      expect(sent().showConversation, isFalse);
+      expect(sent().hasShowReviewConversation(), isFalse);
+      expect(conversation, findsNothing);
+
+      // A review: hidden until asked for, and asking changes only reviews'.
+      await tester.tap(
+        find.descendant(of: queue, matching: find.text('Question 1')).first,
+      );
+      await settle(tester);
+      expect(conversation, findsNothing);
+      await tester.tap(toggle);
+      await settle(tester);
+      expect(sent().showReviewConversation, isTrue);
+      expect(sent().hasShowConversation(), isFalse);
+      expect(conversation, findsOneWidget);
+      // Back on a request that isn't a review: still hidden.
+      await tester.tap(
+        find.descendant(of: queue, matching: find.text('Question 7')).first,
+      );
+      await settle(tester);
+      expect(conversation, findsNothing);
+      // ⇧⌘C, as its tooltip says.
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyC);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+      await settle(tester);
+      expect(sent().showConversation, isTrue);
+      expect(conversation, findsOneWidget);
+    });
+
+    testWidgets("the next request's file under review is fetched onto a "
+        'device that keeps copies while the one before is read', (
+      tester,
+    ) async {
+      final folder = Directory.systemTemp.createTempSync('kept-files');
+      keepsFilesOf = (_) => true;
+      fileCacheFolder = () async => folder.path;
+      addTearDown(() {
+        keepsFilesOf = (backend) => backend.target != null;
+        FileCache.forgetAllInMemory();
+        folder.deleteSync(recursive: true);
+      });
+      final harness = await show(tester);
+      const path = '/w/plan.md';
+      final text = '# Plan\n'.codeUnits;
+      harness.backend
+        ..files[path] = FileContent(
+          path: path,
+          mime: 'text/markdown',
+          size: Int64(text.length),
+          data: text,
+          sha256: 'v1',
+        )
+        ..entriesById['june/1'] = (_ask(1, 30)..askPerson.reviewPath = path);
+      await focusKey(tester);
+      expect(onStage('Question 7'), findsOneWidget);
+      bool kept() => folder
+          .listSync(recursive: true)
+          .any((file) => file is File && !file.path.endsWith('.part'));
+      for (var i = 0; i < 20 && !kept(); i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+      expect(
+        harness.backend.sent
+            .where((m) => m.hasReadFile())
+            .map((m) => m.readFile.path),
+        contains(path),
+      );
+      expect(kept(), isTrue);
+    });
+
+    testWidgets("a comment on the file under review goes to the agent who "
+        "asked, not to the one selected behind the stage", (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final harness = Harness(_waiting(mista: [7])..selectedAgentId = 'june');
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      addTearDown(forgetReviewChoices);
+      const path = '/w/plan.png';
+      final data = await png(tester, 400, 200);
+      harness.backend
+        ..files[path] = FileContent(
+          path: path,
+          mime: 'image/png',
+          size: Int64(data.length),
+          data: data,
+          sha256: 'v1',
+        )
+        ..entriesById['mista/7'] = (_ask(7, 5)..askPerson.reviewPath = path);
+      await harness.show(tester);
+      await settle(tester);
+      await focusKey(tester);
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 300)),
+      );
+      await settle(tester);
+      final stage = find.byType(FocusStage);
+      final image = find.descendant(of: stage, matching: find.byType(RawImage));
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      addTearDown(mouse.removePointer);
+      await mouse.addPointer(location: tester.getRect(image).center);
+      await tester.pump();
+      await tester.tap(
+        find.descendant(
+          of: find.byType(CommentPick),
+          matching: find.text('Comment'),
+        ),
+      );
+      await settle(tester);
+      await tester.tapAt(tester.getRect(image).center);
+      await settle(tester);
+      await tester.enterText(
+        find.descendant(
+          of: find.byType(Commented),
+          matching: find.byType(EditableText),
+        ),
+        'The second one is cut off.',
+      );
+      await tester.pump();
+      await tester.tap(find.text('Comment').last);
+      await settle(tester);
+      final made = harness.backend.sent.lastWhere((m) => m.hasCreateThread());
+      expect(made.createThread.agentId, 'mista');
+      expect(made.createThread.path, path);
+    });
+
+    testWidgets('a picture it asks to have reviewed fills the stage, across '
+        'it', (tester) async {
       final harness = Harness(
         _waiting(june: [1], mista: [7])
           ..projects.add(Project(id: 'p1', name: 'Factory'))
@@ -1782,9 +2934,15 @@ void main() {
       await settle(tester);
       await focusKey(tester);
       final stage = find.byType(FocusStage);
+      final file = find.descendant(
+        of: stage,
+        matching: find.byType(ReviewAnswering),
+      );
+      expect(file, findsOneWidget);
       expect(
-        find.descendant(of: stage, matching: find.byType(ReviewAnswering)),
-        findsOneWidget,
+        tester.getSize(file).width,
+        tester.getSize(stage).width,
+        reason: 'a picture takes the whole width',
       );
       // As the card's Review does: the talk it showed, for the answer.
       expect(reviewChosen('mista'), 7);
@@ -1796,48 +2954,284 @@ void main() {
       );
     });
 
-    testWidgets("the card's Review on the stage leaves focus mode for the "
-        'file, expanded beside its conversation, and the window takes '
-        'clicks', (tester) async {
+    testWidgets('the wheel turned anywhere beside a document under '
+        'review scrolls its text, as it does over the text', (tester) async {
       debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
-      final harness = Harness(
-        _waiting(june: [1], mista: [7])
-          ..projects.add(Project(id: 'p1', name: 'Factory'))
-          ..agents.first.projectId = 'p1'
-          ..selectedAgentId = 'mista',
-      );
-      harness.backend.appliesLayouts = true;
+      final harness = Harness(_waiting(mista: [7]));
       tester.view.physicalSize = const Size(1440, 900);
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
       addTearDown(forgetReviewChoices);
-      harness.backend.entriesById
-        ..['june/1'] = _ask(1, 30)
-        ..['mista/7'] = (_ask(7, 5)..askPerson.reviewPath = '/w/round6.png');
+      const path = '/w/plan.md';
+      final text = [
+        '# Plan',
+        for (var i = 0; i < 120; i++) '\nPart $i of the order.',
+      ].join('\n').codeUnits;
+      harness.backend
+        ..files[path] = FileContent(
+          path: path,
+          mime: 'text/markdown',
+          size: Int64(text.length),
+          data: text,
+          sha256: 'v1',
+        )
+        ..entriesById['mista/7'] = (_ask(7, 5)..askPerson.reviewPath = path);
       await harness.show(tester);
       await settle(tester);
       await focusKey(tester);
-      await tester.tap(
+      final stage = find.byType(FocusStage);
+      final scrollable = find
+          .descendant(
+            of: find.descendant(of: stage, matching: find.byType(TextViewer)),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      double scrolled() =>
+          tester.state<ScrollableState>(scrollable).position.pixels;
+      expect(scrolled(), 0);
+      final column = tester.getRect(scrollable);
+      final pointer = TestPointer(1, PointerDeviceKind.mouse);
+      for (final at in [
+        Offset(tester.getRect(stage).right - Space.l, column.center.dy),
+        Offset(tester.getRect(stage).left + Space.l, column.center.dy),
+      ]) {
+        final before = scrolled();
+        await tester.sendEventToBinding(pointer.hover(at));
+        await tester.sendEventToBinding(pointer.scroll(const Offset(0, 120)));
+        await settle(tester);
+        expect(scrolled(), greaterThan(before), reason: '$at');
+      }
+      // Over the text, its own scroll takes it, once.
+      final before = scrolled();
+      await tester.sendEventToBinding(pointer.hover(column.center));
+      await tester.sendEventToBinding(pointer.scroll(const Offset(0, 120)));
+      await settle(tester);
+      expect(scrolled(), before + 120);
+    });
+
+    Finder inStage(String text) => find.descendant(
+      of: find.byType(FocusStage),
+      matching: find.textContaining(text),
+    );
+
+    /// Mista's review of plan.md open in focus mode, reading "Leek and
+    /// potato."; then the file rewritten to "Tomato basil." and its card
+    /// marked so (revision 2), its re-read held by [holdRead].
+    Future<Harness> reviewChanging(
+      WidgetTester tester, {
+      Future<void> Function(ReadFile request)? holdRead,
+    }) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final harness = Harness(_waiting(mista: [7]));
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      addTearDown(forgetReviewChoices);
+      const path = '/w/plan.md';
+      FileContent version(String words, String sha) {
+        final text = '# Plan\n\n$words\n'.codeUnits;
+        return FileContent(
+          path: path,
+          mime: 'text/markdown',
+          size: Int64(text.length),
+          data: text,
+          sha256: sha,
+        );
+      }
+
+      harness.backend.files[path] = version('Leek and potato.', 'v1');
+      final ask = _ask(7, 5)
+        ..askPerson.reviewPath = path
+        ..askPerson.revision = 1;
+      harness.backend.entriesById['mista/7'] = ask;
+      await harness.show(tester);
+      await settle(tester);
+      await focusKey(tester);
+      expect(inStage('Leek and potato.'), findsOneWidget);
+
+      // The agent rewrites it; Claktory marks the card updated.
+      harness.backend
+        ..holdRead = holdRead
+        ..files[path] = version('Tomato basil.', 'v2')
+        ..entriesById['mista/7'] = (ask.deepCopy()..askPerson.revision = 2);
+      final marked = _waiting(mista: [7]);
+      marked.agents
+          .firstWhere((agent) => agent.id == 'mista')
+          .waitingVersions[Int64(7)] = Int64(
+        2,
+      );
+      await harness.apply(tester, marked);
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('Updated'), findsOneWidget);
+      await settle(tester);
+      await tester.pump(focusChangeGuard);
+      await settle(tester);
+      return harness;
+    }
+
+    int approved(Harness harness) => harness.backend.sent
+        .lastWhere((m) => m.hasAnswerAsk())
+        .answerAsk
+        .revision;
+
+    testWidgets('a document under review that changes, its card marked so, '
+        'is read again on the stage, its yes waiting a moment; Approve then '
+        'names the new version', (tester) async {
+      final harness = await reviewChanging(tester);
+      expect(inStage('Tomato basil.'), findsOneWidget);
+      expect(inStage('Leek and potato.'), findsNothing);
+      await cmd(tester, LogicalKeyboardKey.enter);
+      await settle(tester);
+      expect(approved(harness), 2);
+    });
+
+    testWidgets('until the changed file is read again, Approve names the '
+        'version last shown, which Claktory refuses as changed', (
+      tester,
+    ) async {
+      final gate = Completer<void>();
+      final harness = await reviewChanging(
+        tester,
+        holdRead: (request) =>
+            request.path == '/w/plan.md' ? gate.future : Future.value(),
+      );
+      expect(inStage('Tomato basil.'), findsNothing);
+      await cmd(tester, LogicalKeyboardKey.enter);
+      await settle(tester);
+      expect(approved(harness), 1);
+      gate.complete();
+      await settle(tester);
+    });
+
+    testWidgets('a document to review fills the stage: the request a strip '
+        'above it, its text at a reading measure, no Review; Show all opens '
+        "the card, the person's comments counted in the strip and the dock, "
+        'and ⌘↩ answers it folded', (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final harness = Harness(_waiting(mista: [7]));
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      addTearDown(forgetReviewChoices);
+      const path = '/w/plan.md';
+      final text = '# Plan\n\nFirst the order.\n'.codeUnits;
+      harness.backend.files[path] = FileContent(
+        path: path,
+        mime: 'text/markdown',
+        size: Int64(text.length),
+        data: text,
+        sha256: 'v1',
+      );
+      final ask = _ask(7, 5)
+        ..askPerson.reviewPath = path
+        ..askPerson.body = 'About 300 words up top.\n\nMock-ups in each part.';
+      harness.backend.entriesById['mista/7'] = ask;
+      await harness.show(tester);
+      await settle(tester);
+      await focusKey(tester);
+      final stage = find.byType(FocusStage);
+      Finder inStage(Finder finder) =>
+          find.descendant(of: stage, matching: finder);
+      expect(inStage(find.text('Question 7')).hitTestable(), findsOneWidget);
+      expect(
+        inStage(find.text('About 300 words up top.')).hitTestable(),
+        findsOneWidget,
+      );
+      expect(inStage(find.text('Mock-ups in each part.')), findsNothing);
+      expect(inStage(find.text('plan.md')), findsOneWidget);
+      // The file's open: the card has no Review, folded or not.
+      expect(
         find.descendant(
-          of: find.byType(FocusStage),
-          matching: find.widgetWithText(Button, 'Review'),
+          of: stage,
+          matching: find.text('Review', skipOffstage: false),
+          skipOffstage: false,
+        ),
+        findsNothing,
+      );
+      expect(
+        tester.getSize(inStage(find.byType(ReviewAnswering))).width,
+        focusReadingWidth + 2 * Space.l,
+      );
+
+      // The person's comments to Mista since it asked: the agent's and
+      // another agent's don't count.
+      final since = ask.timestampMs + 1000;
+      harness.backend.threads.apply(
+        ThreadList(
+          path: path,
+          versionSha256: 'v1',
+          threads: [
+            Thread(
+              id: 't-1',
+              agentId: 'mista',
+              path: path,
+              comments: [
+                ThreadComment(id: 'c-1', body: 'Move this', createdMs: since),
+                ThreadComment(
+                  id: 'c-2',
+                  authorAgentId: 'mista',
+                  body: 'Moved',
+                  createdMs: since,
+                ),
+                ThreadComment(
+                  id: 'c-3',
+                  body: 'Thanks',
+                  createdMs: since,
+                  draft: true,
+                ),
+              ],
+            ),
+            Thread(
+              id: 't-2',
+              agentId: 'june',
+              path: path,
+              comments: [
+                ThreadComment(id: 'c-4', body: 'Yours?', createdMs: since),
+              ],
+            ),
+            Thread(
+              id: 't-3',
+              agentId: 'mista',
+              path: path,
+              comments: [
+                ThreadComment(
+                  id: 'c-5',
+                  body: 'Before it asked',
+                  createdMs: ask.timestampMs - 1000,
+                ),
+              ],
+            ),
+          ],
         ),
       );
       await settle(tester);
-      await tester.pump(const Duration(seconds: 1));
-      expect(find.byType(NeedsYouFocus), findsNothing);
-      // The file, expanded, in sight: nothing see-through over the window.
-      final back = find.text('Back to Mista');
-      expect(back.hitTestable(), findsOneWidget);
-      for (final opacity in tester.widgetList<Opacity>(
-        find.ancestor(of: back, matching: find.byType(Opacity)),
-      )) {
-        expect(opacity.opacity, 1);
-      }
-      await tester.tap(back);
+      expect(inStage(find.text('plan.md · 2 comments')), findsOneWidget);
+      expect(
+        inStage(find.text('Your 2 comments on the file go too.')),
+        findsOneWidget,
+      );
+
+      await tester.tap(inStage(find.text('Show all')));
       await settle(tester);
-      expect(back, findsNothing);
+      expect(
+        inStage(find.text('Mock-ups in each part.')).hitTestable(),
+        findsOneWidget,
+      );
+      await tester.tap(inStage(find.text('Show less')));
+      await settle(tester);
+      expect(inStage(find.text('Mock-ups in each part.')), findsNothing);
+
+      await cmd(tester, LogicalKeyboardKey.enter);
+      await settle(tester);
+      final sent = harness.backend.sent
+          .lastWhere((m) => m.hasAnswerAsk())
+          .answerAsk;
+      expect(sent.seq.toInt(), 7);
+      expect(sent.dismiss, isFalse);
     });
 
     testWidgets('a file its agent opens expanded while focus mode is on '
@@ -1876,15 +3270,18 @@ void main() {
       expect(find.text('Back to Mista').hitTestable(), findsOneWidget);
     });
 
-    testWidgets("a platform's review that answers the card takes the stage: "
-        "no card, no second bar, and ⌘↩ is its answer", (tester) async {
+    testWidgets("a platform's review that answers the card takes the stage "
+        "under the request's strip: no card, no second bar, and ⌘↩ is its "
+        'answer; Show all opens the request over the page, a tap beside it '
+        'closing it without reaching the page', (tester) async {
       final harness = Harness(_waiting(mista: [7]));
       tester.view.physicalSize = const Size(1200, 900);
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
       addTearDown(forgetReviewChoices);
       harness.backend.entriesById['mista/7'] = _ask(7, 5)
-        ..askPerson.reviewPath = '/w/plan.pdf';
+        ..askPerson.reviewPath = '/w/plan.pdf'
+        ..askPerson.body = 'Pages 2 and 3.\n\nMark what to cut.';
       final session = FocusSession(harness.backend);
       addTearDown(session.dispose);
       final did = <String>[];
@@ -1907,7 +3304,11 @@ void main() {
                     onYes: () async => did.add('yes with drawings'),
                     onNo: (reason) async => did.add('no $reason'),
                   );
-                  return const Text('Document host');
+                  return GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () => did.add('page'),
+                    child: const Center(child: Text('Document host')),
+                  );
                 },
               ),
               answers: true,
@@ -1919,8 +3320,24 @@ void main() {
       expect(find.text('Document host'), findsOneWidget);
       expect(find.byType(NeedsYouCard), findsNothing);
       expect(find.text('⌘↩'), findsNothing, reason: 'the stage draws no bar');
+      expect(find.text('Question 7'), findsOneWidget);
+      expect(find.text('Pages 2 and 3.'), findsOneWidget);
+      expect(find.text('plan.pdf'), findsOneWidget);
+      expect(find.text('Mark what to cut.'), findsNothing);
+
+      await tester.tap(find.text('Show all'));
+      await settle(tester);
+      expect(find.text('Mark what to cut.').hitTestable(), findsOneWidget);
+      final page = tester.getRect(find.byType(Stack).last);
+      await tester.tapAt(page.bottomCenter - const Offset(0, 40));
+      await settle(tester);
+      expect(find.text('Mark what to cut.'), findsNothing);
+      expect(did, isEmpty, reason: 'the tap closed it, and only that');
+      await tester.tapAt(page.bottomCenter - const Offset(0, 40));
+      expect(did, ['page']);
+
       await cmd(tester, LogicalKeyboardKey.enter);
-      expect(did, ['yes with drawings']);
+      expect(did, ['page', 'yes with drawings']);
     });
 
     testWidgets('a card changed by its agent takes no ⌘↩ for a moment, and '

@@ -595,9 +595,11 @@ that only at verify, so that a public key alone never tells which account
 it's in.
 
 #### `POST /v1/devices/sign-in/verify` (device signed, by the key that started it)
-`{"request_id", "code"}` → `200 {"account_id", "email", "name"}`, with
+`{"request_id", "code"}` → `200 {"account_id", "email", "name", "vouched"}`, with
 the emailed code, or a Claktory's vouch's (`/v1/devices/vouch`). Makes the
-account if it's new and binds the account key to it. The service keeps the
+account if it's new and binds the account key to it. `vouched` is true when
+it was a vouch's code; an emailed code verified by a key a Claktory vouched
+for makes it the person's own (`vouched` false), and only that clears it. The service keeps the
 account each key last signed in to, past its sign-out, until the account is
 deleted (in Download My Data as `device_keys`). Errors: `400 wrong_code`,
 `410 code_expired`, `401 unauthorized` (another key, which spends none of
@@ -635,7 +637,10 @@ as ever, and `410 code_expired` also when the Claktory is no longer the
 account's.
 
 #### `GET /v1/devices/me` (device signed)
-`200 {"account_id", "email", "name"}`, `401 unauthorized` when the key isn't
+`200 {"account_id", "email", "name", "vouched"}` (`vouched`: signed in
+through a Claktory's vouch, so it may decline a computer's request but not
+approve one until it signs in by email; absent from services before it,
+read as false), `401 unauthorized` when the key isn't
 bound (never signed in, or signed out), or `403 device_removed` when it was
 removed (at claktory.com/account or by another device). Every device-signed
 call answers so: the signature, its time and the key's limits are checked
@@ -705,7 +710,8 @@ one a Claktory vouched for, `/v1/devices/vouch`) that is, today, an allowed
 device of one of the account's Claktories (its word, above, sent with the
 approval); and, once the account has a DM identity set up before the request
 by a device that wasn't vouched for, a device on the account's current
-signed DM device list too. Approving takes the device owner's own
+signed DM device list too. An identity whose maker the service never
+learned (set up before it kept who did) doesn't restrict this. Approving takes the device owner's own
 authentication on the device (Face ID, Touch ID, the passcode or the login
 password), never a notification, a link or the Claktory: the app's part.
 
@@ -739,7 +745,8 @@ device that approved, the only one the new Claktory lets in at once (for 30
 minutes; not the generic first-device window). Spent then: polled again,
 `410 expired_token`. Errors: `401` (another key), `403 access_denied` (the
 person declined), `409 two_at_once` (cancelled: another computer asked at
-the same time), `410 expired_token` (10 minutes passed, or spent), and
+the same time), `410 expired_token` (10 minutes passed, or spent; an
+approved request not polled within 10 minutes of its expiry too), and
 sign-in verify's `409 claktory_taken`, `403 too_many_claktories`, `409
 backend_key_retired`, and `403 review_account` (a review email's request
 under a key other than the review box's: ended, never registered).
@@ -778,16 +785,31 @@ with an account).
 `{"approve": true, "fingerprint", "allowed": "<a Claktory's word>"}`, or
 `{"approve": false, "fingerprint"}` to decline (any device of the account
 may decline). `200 {}`. Errors: `401`, `403 not_allowed_to_approve`
-(vouched for, no Claktory's word or a wrong one, or not on the DM list),
+(vouched for, or no Claktory's word or a wrong one), `403
+not_on_messages_devices` (a device with a Claktory's word that isn't on
+the account's DM device list, once the person's devices set up its DM
+identity before the request: one that signed in by email again has a new
+account key, so it's off the list until a device on it adds it in People),
 `404 not_found` (not this account's), `409 fingerprint_changed` (not the
 computer the card showed), `410 expired_token` (no longer waiting), `503
 unavailable` (the DM list couldn't be read: nothing was decided).
 
 #### `GET /v1/claktories/authorizations` (signed)
-`200 {"waiting": ["<id>"]}`: the account's request waiting, by id only, for
-a Claktory to ring the bell on the person's devices. It never carries the
-request or its answer. The check-in's answer carries the same list, as
-`authorizations_waiting`.
+`200 {"waiting": ["<id>"], "ended": [...]}`: the account's request waiting,
+by id only, for a Claktory to ring the bell on the person's devices. The
+check-in's answer carries the same list, as `authorizations_waiting`.
+
+`ended` lists the account's requests to join (never a move, nor the asking
+Claktory's own) that stopped in the last 7 days, oldest first, for the Claktory's History: `{"id", "how",
+"seen": {"ip", "network", "place"}, "says": {"name", "platform", "version"},
+"started", "ended", "answered_by"}`, as the card showed them. `how` is
+`approved`, `declined`, `expired` (also one still waiting past its time) or
+`two_at_once`; `ended` is when it stopped (unix seconds; for one that ran
+out, its expiry, whenever its computer polled); `answered_by` is the name of
+the device that approved or declined it, empty otherwise or once that device
+is gone. A service from before it sends no `ended`. The service forgets a
+request to join, the whole of it, 7 days after it ended (answered or run
+out); a move 10 minutes after its expiry.
 
 ### Moves with an account (#546 moves)
 

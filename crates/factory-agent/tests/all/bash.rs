@@ -628,3 +628,19 @@ async fn detaching_moves_a_running_command_to_the_background_so_a_message_can_re
     assert_eq!(shown(&quick.expect("ran")), "hi\n\n[exit 0]");
     assert_eq!(watched.started.lock().len(), 1);
 }
+
+/// macOS refuses a program its own sandbox inside one (two sandbox-execs,
+/// as SwiftPM's step inside an agent's wrapped command): the result says
+/// why and what to pass instead.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_sandbox_refused_inside_a_sandbox_is_explained() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = "/usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true";
+    let result = run(dir.path(), json!({"command": nested})).await.unwrap();
+    let output = text(&result);
+    assert!(output.contains("sandbox_apply: Operation not permitted"), "{output}");
+    assert!(output.ends_with(factory_agent::tools::nested_sandbox::LINE), "{output}");
+    assert!(output.contains("--disable-sandbox"));
+    assert_eq!(result.details[factory_agent::tools::nested_sandbox::DETAILS_KEY], true);
+}

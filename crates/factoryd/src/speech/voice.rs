@@ -201,7 +201,21 @@ pub(crate) fn send(
     // Sent again after a lost answer: delivered once, and its recording,
     // already moved to the agent's uploads, isn't asked for again
     // (`crate::repeats`).
-    crate::repeats::once(factory, agent, client_id, || send_once(factory, agent, text, sent_from, client_id, attached))
+    send_from(factory, agent, text, sent_from, client_id, attached, None)
+}
+
+/// `send`, from a device whose voice message asks for work
+/// (`crate::activity::origin`).
+pub(crate) fn send_from(
+    factory: &Arc<Factory>,
+    agent: &str,
+    text: &str,
+    sent_from: Option<factory_agent::SentFrom>,
+    client_id: &str,
+    attached: &[v1::Attachment],
+    origin: Option<crate::activity::origin::Origin>,
+) -> Result<(), RequestError> {
+    crate::repeats::once(factory, agent, client_id, || send_once(factory, agent, text, sent_from, client_id, attached, origin))
 }
 
 fn send_once(
@@ -211,6 +225,7 @@ fn send_once(
     sent_from: Option<factory_agent::SentFrom>,
     client_id: &str,
     attached: &[v1::Attachment],
+    origin: Option<crate::activity::origin::Origin>,
 ) -> Result<(), RequestError> {
     // A chat takes no files but the recording; an agent takes others with
     // it, as in any message.
@@ -226,7 +241,8 @@ fn send_once(
     let typed = text.trim();
     let typed = if redactor.is_empty() { typed.to_owned() } else { redactor.redact(typed).into_owned() };
     let voice = Voice { typed: typed.clone(), ..Voice::pending() };
-    let queued = Queued { client_id: client_id.to_owned(), attachments, voice: Some(voice), ..Queued::from_person(typed, sent_from) };
+    let queued =
+        Queued { client_id: client_id.to_owned(), attachments, voice: Some(voice), origin, ..Queued::from_person(typed, sent_from) };
     factory.enqueue(&mut factory.lock(), agent, queued)?;
     factory.voices.kick();
     Ok(())

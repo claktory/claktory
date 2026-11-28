@@ -592,6 +592,20 @@ pub struct DmProcessed {
     /// away. Their list is fetched and it's taken again; one still unnamed
     /// then is refused as before.
     pub unlisted: bool,
+    /// The friends' keys the person's Claktory said it pins differently
+    /// ([claktory_dm_crypto::content::kind::CLAKTORY_PINS]), as this device
+    /// took them.
+    pub claktory_pins: Vec<DmClaktoryPin>,
+}
+
+/// A friend's key the person's Claktory pins differently from this device,
+/// kept here as one they had before: [flagged] when the friend's key now
+/// shows as changed from it, the person not having verified the key pinned
+/// here; otherwise the pins go to the Claktory again, which moves it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DmClaktoryPin {
+    pub account: String,
+    pub flagged: bool,
 }
 
 impl DmProcessed {
@@ -605,6 +619,7 @@ impl DmProcessed {
             replaced: false,
             behind: false,
             unlisted: false,
+            claktory_pins: Vec::new(),
         }
     }
 
@@ -2272,9 +2287,19 @@ impl DmDevice {
                             members: None,
                             departed: false,
                         };
+                        let mut claktory_pins = Vec::new();
                         if kind.kind == DmGroupType::SelfGroup && message.content.kind == ROTATION_KIND {
                             let name = from.certificate.leaf.name.clone();
                             self.keep_rotation(tx, state, &group, &message, &name)?;
+                        } else if kind.kind == DmGroupType::Channel && message.content.kind == claktory_dm_crypto::content::kind::CLAKTORY_PINS {
+                            // Only from the person's own Claktory, the one in
+                            // this channel, and never from a leaf taken out:
+                            // anything else is history and never touches the
+                            // pins.
+                            if from.kind() == LeafKind::Claktory && message.from_account == state.account_id && !message.departed {
+                                claktory_pins = self.take_claktory_pins(tx, state, &message)?;
+                            }
+                            self.keep(tx, &group_id, &message)?;
                         } else if kind.kind == DmGroupType::Channel
                             && matches!(
                                 message.content.kind.as_str(),
@@ -2288,7 +2313,7 @@ impl DmDevice {
                         } else {
                             self.take(tx, state, &kind, &group_id, &message)?;
                         }
-                        DmProcessed::message(message)
+                        DmProcessed { claktory_pins, ..DmProcessed::message(message) }
                     }
                     // Decrypted, but not a content this reads: the ratchet
                     // moved, so it's kept moved; the message is dropped.
@@ -2784,6 +2809,30 @@ impl DmDevice {
             return self.save_pins(tx, &state.account_id, &before, &state.pins);
         }
         self.apply_view(tx, content, &extra)
+    }
+
+    /// The friends' keys [message] (the person's Claktory's, in its channel)
+    /// says it pins differently from this device, each kept as one they had
+    /// before; one whose device list isn't that key's is passed over.
+    fn take_claktory_pins(&self, tx: &Transaction<'_>, state: &mut State, message: &DmMessage) -> Result<Vec<DmClaktoryPin>, Error> {
+        let extra: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&message.content.extra_json).unwrap_or_default();
+        let Some(held) = extra.get("pins") else { return Ok(Vec::new()) };
+        let Ok(held) = serde_json::from_value::<Vec<claktory_dm_crypto::validation::HeldPin>>(held.clone()) else { return Ok(Vec::new()) };
+        let own = state.account_id.clone();
+        let before = state.pins.clone();
+        let mut taken = Vec::new();
+        for each in &held {
+            let flagged = match state.pins.claktory_pinned(each, &own) {
+                Ok(claktory_dm_crypto::validation::Claktory::Flagged) => true,
+                Ok(claktory_dm_crypto::validation::Claktory::Recorded) => false,
+                Ok(claktory_dm_crypto::validation::Claktory::Same) | Err(_) => continue,
+            };
+            taken.push(DmClaktoryPin { account: each.account.clone(), flagged });
+        }
+        if !taken.is_empty() {
+            self.save_pins(tx, &own, &before, &state.pins)?;
+        }
+        Ok(taken)
     }
 
     /// A draft, read position or deletion for a conversation, from the self
@@ -4699,6 +4748,143 @@ mod tests {
             assert_eq!(device.process(id.clone(), 2, granted.commit.clone(), 2).unwrap().outcome, DmOutcome::Committed);
         }
         (phone, ipad, mini, me, id, granted.welcome.unwrap())
+    }
+
+    #[test]
+    fn a_claktorys_pins_are_taken_only_from_its_own_leaf_in_its_channel() {
+        // Stale friend pins: the person's Claktory says which
+        // friends' keys it pins differently from a device; the device keeps
+        // that as a key they had, and shows the change. Only from that
+        // Claktory's leaf in its channel: from one of the person's devices
+        // there, or anyone in a conversation, it's history and nothing more.
+        use claktory_dm_crypto::certificate::claktory_leaf_id;
+        use openmls::prelude::tls_codec::Serialize as _;
+        let dir = folder();
+        let (phone, ipad) = two(&dir);
+        // Ana's key from before she started over, with its signed list:
+        // what Matt's Claktory still pins.
+        let before = device(&dir, "ana-before")
+            .set_up_first(dm_new_secret().unwrap(), "ana".into(), "old-ipad".into(), "iPad".into(), 1)
+            .unwrap();
+        let held = |device_list: Vec<u8>| DmContent {
+            kind: claktory_dm_crypto::content::kind::CLAKTORY_PINS.into(),
+            client_message_id: "c1".into(),
+            text: None,
+            by_agent: None,
+            extra_json: serde_json::json!({"pins": [{
+                "account": "ana",
+                "identity": before.identity_public.clone(),
+                "device_list": device_list,
+            }]})
+            .to_string(),
+        };
+
+        // Matt's channel with his Claktory, its leaf certified and listed.
+        let mini = device(&dir, "mini");
+        let key = LeafKey::generate().unwrap();
+        let leaf_id = claktory_leaf_id("mini", 1);
+        let certificate = phone.issue_certificate(DmLeafKind::Claktory, leaf_id.clone(), key.public().to_vec(), "mini".into(), 1).unwrap();
+        let me = Me::new(key, LeafCertificate::from_bytes(&certificate).unwrap()).unwrap();
+        // And Matt's tablet.
+        let tablet = device(&dir, "tablet");
+        let handoff = tablet.start_handoff(TABLET.into(), "iPad".into(), "iPadOS".into(), vec![7; 32]).unwrap();
+        let sealed = phone.seal_handoff(handoff.qr()).unwrap();
+        tablet.finish_handoff(&handoff, sealed.sealed, 5).unwrap();
+        let leaves = vec![
+            DmListed { kind: DmLeafKind::Device, leaf_id: "phone".into(), signature_key: phone.status().leaf_public },
+            DmListed { kind: DmLeafKind::Device, leaf_id: TABLET.into(), signature_key: tablet.status().leaf_public },
+            DmListed { kind: DmLeafKind::Claktory, leaf_id, signature_key: me.key.public().to_vec() },
+        ];
+        let list = phone.sign_device_list(2, 2, leaves).unwrap();
+        phone.accept_list("matt".into(), list.clone()).unwrap();
+        tablet.accept_list("matt".into(), list).unwrap();
+        let id = b"channel-mini".to_vec();
+        let channel = DmGroupKind { kind: DmGroupType::Channel, accounts: vec!["matt".into()], claktory_id: "mini".into() };
+        phone.create_group(id.clone(), channel.clone()).unwrap();
+        let package = mini.store().with_tx(|provider, _| me.key_package(provider)).unwrap();
+        let granted = phone
+            .add_members(id.clone(), vec![wrap(package), tablet.key_packages(1).unwrap().remove(0)])
+            .unwrap()
+            .expect("something to add");
+        assert_eq!(phone.process(id.clone(), 1, granted.commit, 1).unwrap().outcome, DmOutcome::Committed);
+        tablet.join_group(id.clone(), channel, granted.welcome.clone().unwrap(), 1).unwrap();
+        let welcome = granted.welcome.unwrap();
+        let group_id = mini.store().with_tx(|provider, _| Ok::<_, claktory_dm_crypto::Error>(joined(provider, &welcome).group_id().clone())).unwrap();
+        let from_claktory = |content: DmContent| -> String {
+            use openmls::prelude::OpenMlsProvider as _;
+            let content = content.to_content().unwrap().encode().unwrap();
+            wrap(
+                mini.store()
+                    .with_tx(|provider, _| -> Result<Vec<u8>, claktory_dm_crypto::Error> {
+                        let mut group = openmls::prelude::MlsGroup::load(provider.storage(), &group_id).unwrap().unwrap();
+                        Ok(group.create_message(provider, &me.key, &content).unwrap().tls_serialize_detached().unwrap())
+                    })
+                    .unwrap(),
+            )
+        };
+        let ana_now = phone.pin("ana".into()).unwrap().identity_public;
+
+        // From Matt's tablet in the channel: one of his devices, not his
+        // Claktory. History, the pins untouched.
+        let said = tablet.send(id.clone(), held(before.device_list.clone()), 2, vec![]).unwrap();
+        let processed = phone.process(id.clone(), 2, said, 2).unwrap();
+        assert_eq!(processed.outcome, DmOutcome::Message);
+        assert!(processed.claktory_pins.is_empty());
+        assert!(!phone.pin("ana".into()).unwrap().changed_unseen);
+
+        // A list another key signed: passed over, nothing changes.
+        let other = device(&dir, "ana-other")
+            .set_up_first(dm_new_secret().unwrap(), "ana".into(), "other".into(), "iPad".into(), 1)
+            .unwrap();
+        let forged = from_claktory(held(other.device_list.clone()));
+        let processed = phone.process(id.clone(), 3, forged, 3).unwrap();
+        assert_eq!(processed.outcome, DmOutcome::Message);
+        assert!(processed.claktory_pins.is_empty());
+        assert!(!phone.pin("ana".into()).unwrap().changed_unseen);
+
+        // From its Claktory: flagged, the change shown from that key.
+        let said = from_claktory(held(before.device_list.clone()));
+        let processed = phone.process(id.clone(), 4, said, 4).unwrap();
+        assert_eq!(processed.claktory_pins, vec![DmClaktoryPin { account: "ana".into(), flagged: true }]);
+        let pin = phone.pin("ana".into()).unwrap();
+        assert_eq!(
+            (pin.identity_public, pin.changed_unseen, pin.changed_from, pin.can_send),
+            (ana_now.clone(), true, Some(before.identity_public.clone()), false)
+        );
+
+        // The same from Ana's iPad in a conversation with Matt: kept as said,
+        // the pins untouched.
+        let chat_id = b"conversation-1".to_vec();
+        ipad.create_group(chat_id.clone(), chat()).unwrap();
+        let added = ipad.add_members(chat_id.clone(), phone.key_packages(1).unwrap()).unwrap().expect("something to add");
+        ipad.process(chat_id.clone(), 1, added.commit, 1).unwrap();
+        phone.join_group(chat_id.clone(), chat(), added.welcome.unwrap(), 1).unwrap();
+        phone.seen("ana".into()).unwrap();
+        let mut from_friend = held(other.device_list.clone());
+        from_friend.extra_json = from_friend.extra_json.replace(
+            &serde_json::to_string(&before.identity_public).unwrap(),
+            &serde_json::to_string(&other.identity_public).unwrap(),
+        );
+        let said = ipad.send(chat_id.clone(), from_friend, 2, vec![]).unwrap();
+        let processed = phone.process(chat_id.clone(), 2, said, 2).unwrap();
+        assert_eq!(processed.outcome, DmOutcome::Message);
+        assert!(processed.claktory_pins.is_empty());
+        assert!(!phone.pin("ana".into()).unwrap().changed_unseen);
+
+        // Verified here: kept as a key before, without a notice.
+        let again = device(&dir, "ana-again")
+            .set_up_first(dm_new_secret().unwrap(), "ana".into(), "again".into(), "iPad".into(), 1)
+            .unwrap();
+        phone.verify("ana".into()).unwrap();
+        let mut recorded = held(again.device_list.clone());
+        recorded.extra_json = recorded.extra_json.replace(
+            &serde_json::to_string(&before.identity_public).unwrap(),
+            &serde_json::to_string(&again.identity_public).unwrap(),
+        );
+        let processed = phone.process(id.clone(), 5, from_claktory(recorded), 5).unwrap();
+        assert_eq!(processed.claktory_pins, vec![DmClaktoryPin { account: "ana".into(), flagged: false }]);
+        assert!(!phone.pin("ana".into()).unwrap().changed_unseen);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

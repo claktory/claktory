@@ -4,6 +4,7 @@
 mod ai_reports;
 mod analytics;
 mod authorize;
+mod delete_account;
 mod devices;
 mod files;
 mod limits;

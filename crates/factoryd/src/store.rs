@@ -88,7 +88,7 @@ CREATE TABLE show_all (project TEXT PRIMARY KEY);
 /// Changes to the schema since `SCHEMA`, in order: database version n+1 has
 /// the first n+1 of them. Older backends (after a rollback) ignore tables they
 /// don't know.
-const MIGRATIONS: [&str; 137] = [
+const MIGRATIONS: [&str; 146] = [
     "
 -- Agents with a run that finished or failed since the person last opened them.
 CREATE TABLE unseen (agent TEXT PRIMARY KEY);
@@ -307,7 +307,39 @@ ALTER TABLE tasks ADD COLUMN folder TEXT;
     crate::seals::SCHEMA,
     crate::seals::DELETED,
     crate::notify::alerts::DEVICE_ID,
+    crate::activity::SCHEMA,
+    crate::activity::origin::SCHEMA,
+    crate::extensions::resources::TOLD,
+    crate::extensions::ask::AWAITS,
+    crate::focus_layout::SCHEMA,
+    crate::review_since::SCHEMA,
+    crate::account::joins::SCHEMA,
+    crate::browser_hours::SCHEMA,
+    crate::pipes::identity::CHANGE_SEEN,
 ];
+
+/// The database held (`Store::db`).
+pub(crate) struct Db<'a>(MutexGuard<'a, Connection>);
+
+impl std::ops::Deref for Db<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Db<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.0
+    }
+}
+
+impl Drop for Db<'_> {
+    fn drop(&mut self) {
+        crate::locking::order::database_released();
+    }
+}
 
 /// Migrations from this one on add no index to a table that grows with
 /// every message or run (`no_migration_indexes_a_growing_table`).
@@ -362,6 +394,14 @@ impl TaskRow {
 
 /// By agent: when its latest run started, and when its latest run ended.
 pub(crate) type RunTimes = std::collections::HashMap<String, (Option<i64>, Option<i64>)>;
+
+/// A run Claktory stopped in the middle of: the version that ran it, when
+/// it started, and where its work was asked from.
+pub(crate) struct Interrupted {
+    pub version: String,
+    pub started: i64,
+    pub origin: Option<crate::activity::origin::Origin>,
+}
 
 /// How a message reached the agent, or didn't.
 pub(crate) enum Outcome {
@@ -447,8 +487,13 @@ impl Store {
         Ok(Store { db: Mutex::new(db), run_times: Mutex::new(None), calls: crate::calls::Calls::default() })
     }
 
-    pub(crate) fn db(&self) -> MutexGuard<'_, Connection> {
-        self.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// The database, held until the guard goes: take the workspace
+    /// (`Factory::lock`) before it, never while holding it
+    /// (`crate::locking::order`).
+    pub(crate) fn db(&self) -> Db<'_> {
+        let guard = self.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::locking::order::database_taken();
+        Db(guard)
     }
 
     /// Builds the LATE_INDEXES not there yet, one at a time, on the store's
@@ -496,10 +541,11 @@ impl Store {
         let intent = provenance.map(|provenance| provenance.intent.as_str());
         // Sent quietly (`extensions::agents::quiet`): NULL when not.
         let quiet = provenance.is_some_and(|provenance| provenance.quiet).then_some(1);
+        let origin = queued.origin.as_ref().map(crate::activity::origin::Origin::to_json);
         let db = self.db();
         db.execute(
-            "INSERT INTO messages (agent, source, sender, sender_id, summary, text, created, sent_from, client_id, attachments, voice, send_id, sender_run, reply_to, intent, taint, quiet, checklist_item)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            "INSERT INTO messages (agent, source, sender, sender_id, summary, text, created, sent_from, client_id, attachments, voice, send_id, sender_run, reply_to, intent, taint, quiet, checklist_item, origin)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             params![
                 agent,
                 source,
@@ -519,6 +565,7 @@ impl Store {
                 sent.map(|sent| sent.taint.as_str()),
                 quiet,
                 checklist_item,
+                origin,
             ],
         )?;
         Ok(db.last_insert_rowid())
@@ -551,7 +598,7 @@ impl Store {
     pub(crate) fn waiting(&self) -> Result<BTreeMap<String, Vec<Queued>>, rusqlite::Error> {
         let db = self.db();
         let mut statement = db.prepare(
-            "SELECT id, agent, source, sender, sender_id, summary, text, created, sent_from, client_id, attachments, voice, reply_to, intent, quiet, checklist_item FROM messages WHERE delivered IS NULL AND dropped IS NULL ORDER BY id",
+            "SELECT id, agent, source, sender, sender_id, summary, text, created, sent_from, client_id, attachments, voice, reply_to, intent, quiet, checklist_item, origin FROM messages WHERE delivered IS NULL AND dropped IS NULL ORDER BY id",
         )?;
         let mut rows = statement.query([])?;
         let mut waiting: BTreeMap<String, Vec<Queued>> = BTreeMap::new();
@@ -598,6 +645,7 @@ impl Store {
                 checklist_item: row.get::<_, Option<String>>(15)?.and_then(|item| serde_json::from_str(&item).ok()),
                 sent: None,
                 held: false,
+                origin: crate::activity::origin::Origin::from_json(row.get::<_, Option<String>>(16)?.as_deref()),
             });
         }
         Ok(waiting)
@@ -646,15 +694,16 @@ impl Store {
     /// that was running them. Marks them interrupted.
     /// Runs the last Factory left unfinished, ended now as interrupted: for
     /// each agent, the version that ran it and when it started.
-    pub(crate) fn interrupted_runs(&self) -> Result<BTreeMap<String, (String, i64)>, rusqlite::Error> {
+    pub(crate) fn interrupted_runs(&self) -> Result<BTreeMap<String, Interrupted>, rusqlite::Error> {
         let mut db = self.db();
         let transaction = db.transaction()?;
-        let mut runs: BTreeMap<String, (String, i64)> = BTreeMap::new();
+        let mut runs: BTreeMap<String, Interrupted> = BTreeMap::new();
         {
-            let mut statement = transaction.prepare("SELECT agent, version, started FROM runs WHERE ended IS NULL ORDER BY id")?;
+            let mut statement = transaction.prepare("SELECT agent, version, started, origin FROM runs WHERE ended IS NULL ORDER BY id")?;
             let mut rows = statement.query([])?;
             while let Some(row) = rows.next()? {
-                runs.insert(row.get(0)?, (row.get(1)?, row.get(2)?));
+                let origin = crate::activity::origin::Origin::from_json(row.get::<_, Option<String>>(3)?.as_deref());
+                runs.insert(row.get(0)?, Interrupted { version: row.get(1)?, started: row.get(2)?, origin });
             }
         }
         let now = now_ms();
@@ -667,12 +716,40 @@ impl Store {
         Ok(runs)
     }
 
-    pub(crate) fn start_task(&self, agent: &str, task: &Task) -> Result<(), rusqlite::Error> {
+    pub(crate) fn start_task(&self, agent: &str, task: &Task, origin: Option<&crate::activity::origin::Origin>) -> Result<(), rusqlite::Error> {
         self.db().execute(
-            "INSERT INTO tasks (agent, task, command, pid, log, started, folder) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![agent, task.id, task.command, task.pid, task.log.to_string_lossy(), now_ms(), task.folder.to_string_lossy()],
+            "INSERT INTO tasks (agent, task, command, pid, log, started, folder, origin) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                agent,
+                task.id,
+                task.command,
+                task.pid,
+                task.log.to_string_lossy(),
+                now_ms(),
+                task.folder.to_string_lossy(),
+                origin.map(crate::activity::origin::Origin::to_json)
+            ],
         )?;
         Ok(())
+    }
+
+    /// The device the run that started `agent`'s task was asked from.
+    pub(crate) fn task_origin(&self, agent: &str, task: &str) -> Option<crate::activity::origin::Origin> {
+        let stored: Option<Option<String>> = self
+            .db()
+            .query_row("SELECT origin FROM tasks WHERE agent = ?1 AND task = ?2 ORDER BY id DESC LIMIT 1", [agent, task], |row| row.get(0))
+            .optional()
+            .ok()
+            .flatten();
+        crate::activity::origin::Origin::from_json(stored.flatten().as_deref())
+    }
+
+    /// The run's origin changed (`crate::activity::origin`), kept so a
+    /// restart carries it on.
+    pub(crate) fn set_run_origin(&self, run: i64, origin: &crate::activity::origin::Origin) {
+        if let Err(error) = self.db().execute("UPDATE runs SET origin = ?2 WHERE id = ?1", params![run, origin.to_json()]) {
+            tracing::error!(run, %error, "could not record where a run's work was asked from");
+        }
     }
 
     pub(crate) fn end_task(&self, agent: &str, finished: &Finished) -> Result<(), rusqlite::Error> {

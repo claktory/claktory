@@ -160,6 +160,26 @@ async fn a_newer_published_release_is_downloaded_and_offered() {
     assert_eq!(channel.check().await.expect("check"), Checked::UpToDate);
 }
 
+/// A manifest names Codex's latest release as it was when it was
+/// published: Codex's model list is asked for as that one from then on, and
+/// kept for the next start; one that isn't a version, or is older, changes
+/// nothing.
+#[tokio::test]
+async fn a_manifest_says_which_codex_the_model_list_is_asked_for_as() {
+    use factory_agent::providers::listing;
+    let dir = temp_dir();
+    let kept = home(&dir).root().join("codex-client-version");
+    let url = publish(&dir, "v0.1.10", &tarball(&dir, "v0.1.10"), None);
+    let mut manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(url_path(&url)).expect("manifest")).expect("json");
+    for (published, asked_as) in [("0.999.0", "0.999.0"), ("not a version", "0.999.0"), ("0.998.5", "0.999.0"), ("0.999.1", "0.999.1")] {
+        manifest["codex_client_version"] = published.into();
+        write_manifest(&dir, &manifest);
+        Channel::new(home(&dir), url.clone()).find().await.expect("read");
+        assert_eq!(listing::codex_client_version(), asked_as, "{published}");
+        assert_eq!(std::fs::read_to_string(&kept).expect("kept"), asked_as, "{published}");
+    }
+}
+
 #[tokio::test]
 async fn an_older_release_than_the_one_here_is_left_alone() {
     let dir = temp_dir();
@@ -683,6 +703,43 @@ async fn check_for_updates_says_why_it_couldnt() {
     assert_eq!(done.version, "v0.1.10");
 }
 
+/// Claktory's own checks say when they last found what's there, and an app
+/// back at the front asks for one only if 15 minutes by the clock have
+/// passed since the last, which it never shows as "Checking…".
+#[tokio::test]
+async fn claktorys_own_checks_say_when_and_a_stale_check_runs_only_when_due() {
+    let channel = temp_dir();
+    let url = publish(&channel, "v0.1.10", &tarball(&channel, "v0.1.10"), None);
+    let dir = temp_dir();
+    let (addr, factory) = start(&dir).await;
+    factory.use_channel(&url);
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    assert_eq!(workspace.update_check.unwrap_or_default().state(), UpdateCheckState::None);
+
+    factory.check_on_schedule().await;
+    let (_, first) = check_until(&mut client, |check| check.state() == UpdateCheckState::Ready).await;
+    assert!(first.checked_ms > 0, "{first:?}");
+
+    // Five minutes on: not due, so nothing is checked.
+    factory.checked_minutes_ago_for_test(5);
+    let stale = v1::client_message::Body::CheckForUpdates(v1::CheckForUpdates { if_stale: true });
+    let mut replies = client.ok(stale.clone()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    replies.extend(client.ok(stale.clone()).await);
+    let changed = replies.iter().any(|reply| match &reply.body {
+        Some(Body::Workspace(workspace)) => workspace.update_check.as_ref().is_some_and(|check| check.checked_ms != first.checked_ms),
+        _ => false,
+    });
+    assert!(!changed, "{replies:?}");
+
+    // Sixteen minutes on (a Mac asleep meanwhile): checked again, quietly.
+    factory.checked_minutes_ago_for_test(16);
+    client.ok(stale).await;
+    let (seen, again) = check_until(&mut client, |check| check.checked_ms > first.checked_ms).await;
+    assert_eq!(again.state(), UpdateCheckState::Ready);
+    assert!(!seen.contains(&UpdateCheckState::Checking), "{seen:?}");
+}
+
 fn check() -> v1::client_message::Body {
-    v1::client_message::Body::CheckForUpdates(v1::CheckForUpdates {})
+    v1::client_message::Body::CheckForUpdates(v1::CheckForUpdates::default())
 }

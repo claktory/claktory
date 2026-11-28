@@ -4130,6 +4130,7 @@ class E2ee extends ChangeNotifier {
             unawaited(_sendHistory(message.fromLeaf));
           }
         }
+        await _claktoryPinsTaken(processed.claktoryPins);
         _moved(group.groupId);
       }
       if (!page.hasMore || page.items.isEmpty) return;
@@ -4669,6 +4670,8 @@ class E2ee extends ChangeNotifier {
           DmSendResult.DM_SEND_RESULT_HELD:
         // Taken: it shows as sent once it comes back from the home.
         sending[id] = DmSending(DmSendState.sent, group: group);
+        _notListedSince.remove(id);
+        _notListedTries.remove(id);
         if (homeState case final home?) _takenBy[id] = dmB64(home.endpointId);
       case DmSendResult.DM_SEND_RESULT_TOO_OLD when _resealed.add(id):
         // This device's epoch is too far behind the home's: caught up, it's
@@ -4700,13 +4703,59 @@ class E2ee extends ChangeNotifier {
         waits('rateLimited', receipt!.retryAfterMs.toInt());
       case DmSendResult.DM_SEND_RESULT_NOT_HOME:
         waits('notHome');
+      case DmSendResult.DM_SEND_RESULT_CONFLICT
+          when unsent.content.kind == 'text':
+        // The home has this id under other bytes: an earlier seal of the
+        // person's message, stored without this device hearing so. It
+        // comes back in the feed; another id would show it twice. Anything
+        // else (a new key's message) only counts once it's read back.
+        await device.dropUnsent(groupId: unsent.groupId, clientMessageId: id);
+        sending[id] = DmSending(DmSendState.sent, group: group);
+      case DmSendResult.DM_SEND_RESULT_REMOVED_DEVICE_IN_GROUP:
+        // Those bytes are sealed where a removed device can read them:
+        // never posted again. Once the device is out, the person sends it
+        // again, sealed afresh; what holds the chat is read again
+        // meanwhile.
+        await device.dropUnsent(groupId: unsent.groupId, clientMessageId: id);
+        refused('removedDevice');
+        unawaited(_refreshAllKeys().then((_) => sync()));
+      case DmSendResult.DM_SEND_RESULT_NOT_LISTED:
+        // The home hasn't read the person's new list of devices yet, or
+        // this one was removed: the same bytes again, less and less often,
+        // until it's plain which.
+        final since = _notListedSince.putIfAbsent(id, _nowMs);
+        if (_nowMs() - since < notListedFor.inMilliseconds) {
+          final tries = _notListedTries[id] = (_notListedTries[id] ?? 0) + 1;
+          unawaited(refreshKeys(accountId).catchError((_) => null));
+          waits(
+            'notListed',
+            min(
+              (retryAfter * (1 << min(tries - 1, 4))).inMilliseconds,
+              const Duration(minutes: 1).inMilliseconds,
+            ),
+          );
+        } else {
+          _notListedSince.remove(id);
+          _notListedTries.remove(id);
+          await device.dropUnsent(groupId: unsent.groupId, clientMessageId: id);
+          refused('notListed');
+        }
       default:
-        // CONFLICT, or an answer this app doesn't know: it won't go.
+        // CONFLICT on anything but a message, or an answer this app
+        // doesn't know: it won't go.
         await device.dropUnsent(groupId: unsent.groupId, clientMessageId: id);
         refused(receipt!.result.name);
     }
     _moved(group);
   }
+
+  /// How long a message waits for the person's home to list this device.
+  static const notListedFor = Duration(minutes: 2);
+
+  /// Messages the home said came from a device not on the person's list:
+  /// since when ([_nowMs]), and how many tries.
+  final _notListedSince = <String, int>{};
+  final _notListedTries = <String, int>{};
 
   /// Messages sent again under a new retry id (after 409 epoch): old → new.
   final _replaced = <String, String>{};
@@ -4933,6 +4982,25 @@ class E2ee extends ChangeNotifier {
     await _device?.verify(account: account);
     await _sharePins();
     _notify();
+  }
+
+  /// The friends' keys the person's Claktory pins differently from this
+  /// device, as it took them: one flagged shows as their key having
+  /// changed, and nothing goes to them until the person has seen it (then
+  /// [seen] shares the pins, which moves the Claktory); one the person had
+  /// verified here moves the Claktory at once, the pins shared again.
+  Future<void> _claktoryPinsTaken(List<DmClaktoryPin> pins) async {
+    if (pins.isEmpty) return;
+    if (pins.any((pin) => !pin.flagged)) await _sharePins(channels: true);
+    final flagged = [
+      for (final pin in pins)
+        if (pin.flagged) pin.account,
+    ];
+    if (flagged.isEmpty) return;
+    _notify();
+    for (final account in flagged) {
+      _keyStateMoved(account);
+    }
   }
 
   /// Whether the next sync shares the pins ([_sharePins]): once a launch,

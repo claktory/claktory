@@ -7,15 +7,10 @@ import 'backend.dart';
 import 'characters/character.dart';
 import 'controls.dart';
 import 'card_answer.dart'
-    show CardAnswer, PublishesAnswer, insteadLine, noComment;
+    show CardAnswer, PublishesAnswer, ReplyButton, noComment, wordsCantGoLine;
 import 'decision.dart'
-    show
-        CardAnswerBlock,
-        CardLine,
-        CardRow,
-        CommentTyped,
-        DecisionComment,
-        SubmitButton;
+    show CardAnswerBlock, CardRow, CommentTyped, DecisionComment;
+import 'dictation.dart' show cardWordsIn;
 import 'extensions.dart' show dayLabel, logTime;
 import 'forms.dart' show rivetIn;
 import 'identity.dart';
@@ -229,6 +224,7 @@ class _AppGrantCardState extends State<AppGrantCard> with PublishesAnswer {
   }) async {
     if (_approving != null || (approve && !_known)) return;
     final backend = AppScope.of(context);
+    if (!await cardWordsIn(this, _comment, rethrowing: rethrowing)) return;
     setState(() {
       _approving = approve;
       _error = null;
@@ -259,12 +255,20 @@ class _AppGrantCardState extends State<AppGrantCard> with PublishesAnswer {
       return null;
     }
     final busy = _approving != null;
+    final docked = bareInDock;
     return CardAnswer(
       key: 'agent:${widget.agentId}/${widget.seq}',
-      docked: false,
+      // On focus mode's stage, its field and buttons are the stage's foot.
+      docked: docked,
+      field: docked ? _comment : null,
       yes: 'Approve',
       no: 'Decline',
       typed: _comment.text.trim().isNotEmpty,
+      // It gives exactly what it shows: words go only with Reply.
+      wordsTakeYes: false,
+      onReply: busy
+          ? null
+          : () => _decide(approve: false, reply: true, rethrowing: true),
       busy: busy,
       error: _error,
       onYes: busy || !_known
@@ -481,9 +485,25 @@ class _AppGrantCardState extends State<AppGrantCard> with PublishesAnswer {
     final busy = _approving != null;
     final loading = _reachesConversations && _friends == null;
     final unknown = !loading && !_known;
+    // On focus mode's stage the field, Decline and Approve are its foot's:
+    // what Approve does, and Try again, stay here.
+    if (bareInDock) {
+      return [
+        _buttons(
+          palette,
+          type,
+          name,
+          busy: busy,
+          unknown: unknown,
+          typed: false,
+          answers: false,
+        ),
+      ];
+    }
     return [
-      // The field, open from the start, above the row. Once something's
-      // typed, one Submit: a reply, giving nothing; Return too.
+      // The field, open from the start, above the row, with Reply beside
+      // it (Return too): the words as a reply, giving nothing. Approve
+      // takes none, so it's off while there are some; Decline takes them.
       CardAnswerBlock(
         field: (focus) => DecisionComment(
           controller: _comment,
@@ -491,35 +511,43 @@ class _AppGrantCardState extends State<AppGrantCard> with PublishesAnswer {
           agent: rivetName,
           enabled: !busy,
           onSubmit: _submit,
+          attach: ReplyButton(
+            controller: _comment,
+            onReply: busy ? null : _submit,
+          ),
         ),
         row: CommentTyped(
           controller: _comment,
-          builder: (context, typed) => typed
-              ? CardRow(
-                  line: CardLine(
-                    _error ?? insteadLine('approving'),
-                    color: _error == null ? null : palette.danger,
-                  ),
-                  primary: SubmitButton(onPressed: busy ? null : _submit),
-                )
-              : _buttons(palette, type, name, busy: busy, unknown: unknown),
+          builder: (context, typed) => _buttons(
+            palette,
+            type,
+            name,
+            busy: busy,
+            unknown: unknown,
+            typed: typed,
+          ),
         ),
       ),
     ];
   }
 
-  /// Decline and Approve, while no comment is typed.
+  /// Decline and Approve, Approve off while words are typed; with
+  /// [answers] off, only the line and Try again.
   Widget _buttons(
     Palette palette,
     TypeScale type,
     String name, {
     required bool busy,
     required bool unknown,
+    required bool typed,
+    bool answers = true,
   }) {
     return CardRow(
       line: Text(
         _error ??
-            (_approving == true
+            (typed
+                ? wordsCantGoLine('Approve')
+                : _approving == true
                 ? 'Giving $name access…'
                 : _friendsFailed
                 ? "Can't check these conversations right now, so you "
@@ -536,22 +564,27 @@ class _AppGrantCardState extends State<AppGrantCard> with PublishesAnswer {
         ),
       ),
       quiet: [
-        Button(
-          label: 'Decline',
-          onPressed: busy ? null : () => _decide(approve: false),
-        ),
+        if (answers)
+          Button(
+            label: 'Decline',
+            onPressed: busy ? null : () => _decide(approve: false),
+          ),
         if (_friendsFailed)
           Button(
             label: 'Try again',
             onPressed: busy ? null : () => unawaited(_loadFriends()),
           ),
       ],
-      primary: Button(
-        label: 'Approve',
-        primary: true,
-        // Only once every conversation it reaches is known here.
-        onPressed: busy || !_known ? null : () => _decide(approve: true),
-      ),
+      primary: answers
+          ? Button(
+              label: 'Approve',
+              primary: true,
+              // Only once every conversation it reaches is known here.
+              onPressed: busy || typed || !_known
+                  ? null
+                  : () => _decide(approve: true),
+            )
+          : null,
     );
   }
 

@@ -71,6 +71,33 @@ pub fn openrouter(base_url: String, auth: RequestAuth) -> BoxFuture<'static, Key
     bearer(base_url, auth, "key")
 }
 
+/// Gemini: one model of its list, the key only in its header, following no
+/// redirect. Google says a key it doesn't take with a 400 or 403 naming it
+/// (`API_KEY_INVALID`), not a 401.
+pub fn gemini(base_url: String, auth: RequestAuth) -> BoxFuture<'static, KeyCheck> {
+    use crate::providers::gemini;
+    Box::pin(async move {
+        let Some(key) = auth.api_key.clone() else { return KeyCheck::Unchecked("no key".into()) };
+        let base = base_url.trim_end_matches('/');
+        if !gemini::allowed(base) {
+            return KeyCheck::Unchecked(gemini::not_allowed(base).to_string());
+        }
+        let request = gemini::client().get(format!("{base}/models?pageSize=1")).header(gemini::KEY_HEADER, &key);
+        let response = match tokio::time::timeout(CHECK_WAIT, with_headers(request, &auth).send()).await {
+            Err(_) => return KeyCheck::Unchecked(format!("no answer within {} s", CHECK_WAIT.as_secs())),
+            Ok(Err(error)) => return KeyCheck::Unchecked(error.to_string()),
+            Ok(Ok(response)) => response,
+        };
+        let status = response.status();
+        if status.is_success() {
+            return KeyCheck::Accepted;
+        }
+        let body = tokio::time::timeout(CHECK_WAIT, bounded_text(response)).await.unwrap_or_default();
+        let detail = format!("{}{}", status.as_u16(), said(&body, &key));
+        if gemini::refused(status.as_u16(), &gemini::said(&body)) { KeyCheck::Refused(detail) } else { KeyCheck::Unchecked(detail) }
+    })
+}
+
 /// OpenRouter: the key's limit, what's left of it and today's spend, from
 /// GET /key. The key goes only in the Authorization header, and nothing of
 /// the answer is kept but the numbers.

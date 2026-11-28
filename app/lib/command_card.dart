@@ -5,7 +5,7 @@
 //   agent's title;
 // - the command whole, as code with every hidden character by its code,
 //   never Markdown, so nothing in it can pass for something else; with
-//   Copy;
+//   its copy button;
 // - where it runs and when it's stopped;
 // - Claktory's warnings, in `danger`;
 // - then the agent's reason, named as its.
@@ -13,13 +13,12 @@
 // and its output, on the card only (never in History).
 import 'dart:async';
 
-import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import 'controls.dart';
+import 'copy_button.dart';
 import 'identity.dart';
 import 'markdown.dart';
-import 'mobile/lines.dart';
 import 'mobile/metrics.dart';
 import 'protocol/factory/v1/factory.pb.dart';
 import 'scope.dart';
@@ -43,32 +42,37 @@ String commandLimit(int seconds) {
   return minutes == 0 ? '$hours h' : '$hours h $minutes min';
 }
 
-/// A command as code, with Copy beside it: every hidden character shown by
-/// its code; Copy copies it as it is.
-class CommandBlock extends StatefulWidget {
-  const CommandBlock(this.command, {super.key});
+/// A command as code, with a copy button in its corner, always shown (a
+/// request asks you to use it): every hidden character shown by its code;
+/// the button copies it as it is.
+class CommandBlock extends StatelessWidget {
+  const CommandBlock(this.command, {super.key, this.label = 'Copy code'});
 
   final String command;
 
-  @override
-  State<CommandBlock> createState() => _CommandBlockState();
-}
-
-class _CommandBlockState extends State<CommandBlock> {
-  var _copied = false;
+  /// What VoiceOver and TalkBack call its button: "Copy command" for
+  /// Execute's, "Copy code" for a block in a request's words, which may be
+  /// anything.
+  final String label;
 
   @override
-  Widget build(BuildContext context) => ActionLine(
+  Widget build(BuildContext context) => CopyCorner(
+    text: command,
+    label: label,
+    always: true,
     // Wrapped, never scrolled sideways: all of it in sight, a long line's
     // end too (what runs is what's shown). Each of its lines numbered, so a
-    // line wrapped on a narrow screen never reads as two.
-    lead: MonoBlock(visibleCodes(widget.command), numbered: true),
-    action: Button(
-      label: _copied ? 'Copied' : 'Copy',
-      onPressed: () {
-        Clipboard.setData(ClipboardData(text: widget.command));
-        setState(() => _copied = true);
-      },
+    // line wrapped on a narrow screen never reads as two, and each kept
+    // clear of the button.
+    child: ConstrainedBox(
+      constraints: BoxConstraints(
+        minHeight: touchFirst(context) ? Metrics.of(context).target : 0,
+      ),
+      child: MonoBlock(
+        visibleCodes(command),
+        numbered: true,
+        end: Space.s + copyGutter(context),
+      ),
     ),
   );
 }
@@ -106,7 +110,7 @@ class CommandFacts extends StatelessWidget {
           ),
         ),
         const SizedBox(height: Space.s),
-        CommandBlock(command.command),
+        CommandBlock(command.command, label: 'Copy command'),
         const SizedBox(height: Space.xs),
         Text(
           [
@@ -344,10 +348,14 @@ class MonoBlock extends StatelessWidget {
     super.key,
     this.maxHeight,
     this.numbered = false,
+    this.end = Space.m,
   });
 
   final String text;
   final double? maxHeight;
+
+  /// The room on its right, past its lines.
+  final double end;
 
   /// Each line numbered in a faint gutter: where one ends shows, however
   /// it wraps.
@@ -360,10 +368,7 @@ class MonoBlock extends StatelessWidget {
     final lines = text.split('\n');
     final gutter = '${lines.length}'.length;
     final body = Padding(
-      padding: const EdgeInsets.symmetric(
-        horizontal: Space.m,
-        vertical: Space.s + 2,
-      ),
+      padding: EdgeInsets.fromLTRB(Space.m, Space.s + 2, end, Space.s + 2),
       child: !numbered
           ? Text(text, style: style)
           : Column(

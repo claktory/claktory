@@ -324,13 +324,12 @@ class _PhoneScreensState extends State<_PhoneScreens> implements PhonePages {
       AppPage.map => const MapView(),
       AppPage.usage => const UsageView(),
       AppPage.monitors => const MonitorsOverview(),
-      // The list of what waits first, as everywhere; on an iPhone
-      // (and a narrow iPad) a request tapped opens alone on its own screen,
-      // where its answer rides the keyboard. Android opens it in place.
+      // The list of what waits first, as everywhere; on a phone (and a
+      // narrow iPad) a request tapped opens alone on its own screen, where
+      // its answer rides the keyboard. A computer's narrow window opens it
+      // in place.
       AppPage.inbox => InboxView(
-        onOpen: defaultTargetPlatform == TargetPlatform.iOS
-            ? (item) => _openRequest(item.key)
-            : null,
+        onOpen: _requestsAlone ? (item) => _openRequest(item.key) : null,
       ),
       // A wider window's Files page, narrowed to a phone's (an iPad's).
       AppPage.files => FilesPage(
@@ -345,6 +344,13 @@ class _PhoneScreensState extends State<_PhoneScreens> implements PhonePages {
   Backend? _needsYouOf;
 
   static const _requestRoute = 'needs-you:request';
+
+  /// Whether a request opens alone on its own screen: on an iPhone, an
+  /// iPad and Android.
+  static bool get _requestsAlone => switch (defaultTargetPlatform) {
+    TargetPlatform.iOS || TargetPlatform.android => true,
+    _ => false,
+  };
 
   /// The request showing alone ([_openRequest]), by its key.
   String? _request;
@@ -369,7 +375,7 @@ class _PhoneScreensState extends State<_PhoneScreens> implements PhonePages {
     final backend = _needsYouOf;
     final key = backend?.needsYouCard.value;
     if (backend == null || key == null || key == _request) return;
-    if (defaultTargetPlatform != TargetPlatform.iOS) return;
+    if (!_requestsAlone) return;
     _soon(() {
       if (backend.needsYouCard.value != key) return;
       final waiting = needsYouItems(backend.workspace.workspace);
@@ -380,27 +386,26 @@ class _PhoneScreensState extends State<_PhoneScreens> implements PhonePages {
       }
       // As it is now, as one tapped in the list is.
       NeedsYouEntries.of(backend).fetch(item);
-      _openRequest(key);
+      unawaited(_openRequest(key));
     });
   }
 
   /// The request at [key] alone, over what shows (the list): Back, or its
   /// answer accepted, comes back there.
-  void _openRequest(String key) {
+  /// Completes once it has gone.
+  Future<void> _openRequest(String key) {
     _request = key;
-    unawaited(
-      push<void>(
-        PhoneRoute(
-          id: _requestRoute,
-          builder: (context) => PhoneNeedsYou(
-            only: key,
-            onClose: () => _removePage('route:$_requestRoute'),
-          ),
+    return push<void>(
+      PhoneRoute(
+        id: _requestRoute,
+        builder: (context) => PhoneNeedsYou(
+          only: key,
+          onClose: () => _removePage('route:$_requestRoute'),
         ),
-      ).then((_) {
-        if (_request == key) _request = null;
-      }),
-    );
+      ),
+    ).then((_) {
+      if (_request == key) _request = null;
+    });
   }
 
   /// Takes the page [id] off the stack, wherever it is.

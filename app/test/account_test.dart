@@ -18,6 +18,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'app_test.dart' show workspace;
+import 'account_join_test.dart' as join show MacAccountService;
 import 'device_confirm_test.dart' as confirm show FakeAccountApi, signedIn;
 import 'harness.dart';
 
@@ -31,6 +32,7 @@ const signedOut = ClaktoryAccountState.CLAKTORY_ACCOUNT_STATE_SIGNED_OUT;
 const awaiting = ClaktoryAccountState.CLAKTORY_ACCOUNT_STATE_AWAITING_CODE;
 const signedIn = ClaktoryAccountState.CLAKTORY_ACCOUNT_STATE_SIGNED_IN;
 const revoked = ClaktoryAccountState.CLAKTORY_ACCOUNT_STATE_REVOKED;
+const approving = ClaktoryAccountState.CLAKTORY_ACCOUNT_STATE_AWAITING_APPROVAL;
 
 Int64 ago(Duration duration) =>
     Int64(DateTime.now().subtract(duration).millisecondsSinceEpoch);
@@ -177,7 +179,7 @@ void main() {
     await tester.tap(find.text('Matt?'));
     await tester.pump();
     expect(name.controller.text, 'Matt');
-    expect(find.text('Matt?'), findsNothing);
+    expect(find.text('Matt?').hitTestable(), findsNothing);
     await tester.tap(find.text('Continue'));
     await tester.pump();
     expect(harness.last.updateSettings.userName, 'Matt');
@@ -679,6 +681,133 @@ void main() {
     expect(find.byType(SwitchAccountForm), findsNothing);
   });
 
+  testWidgets('a Claktory waiting for a device to approve it joining the '
+      'account says so, with the minutes left, and offers nothing a '
+      'signed-in one does until then; Cancel sign-in drops it', (tester) async {
+    final snapshot = withAccount(signedOut);
+    snapshot.account
+      ..state = approving
+      ..email = 'matt@example.com'
+      ..approvalExpiresMs = Int64(
+        DateTime.now().add(const Duration(minutes: 9)).millisecondsSinceEpoch,
+      );
+    final harness = Harness(snapshot);
+    await harness.show(tester, size: const Size(1200, 900));
+    await pumpFrames(tester);
+    // Not the sign-in step: the code was right, and it waits.
+    expect(find.byType(SignInStep), findsNothing);
+    await openSettings(tester, harness);
+    await reveal(tester, find.text('Cancel sign-in'));
+    expect(
+      find.text(
+        'To finish signing in, approve this Claktory on one of your devices. '
+        '9 min left.',
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('Sign out…'), findsNothing);
+    expect(find.text('Show recovery key…'), findsNothing);
+    expect(find.text('Make a new recovery key…'), findsNothing);
+    expect(find.text('Switch account…'), findsNothing);
+    await tester.tap(find.text('Cancel sign-in'));
+    await pumpFrames(tester);
+    expect(harness.last.hasAccountSignInCancel(), isTrue);
+  });
+
+  testWidgets("a phone's list of sections says the account waits for "
+      'approval, not the email as if signed in', (tester) async {
+    final snapshot = withAccount(signedOut);
+    snapshot.account
+      ..state = approving
+      ..email = 'matt@example.com'
+      ..approvalExpiresMs = Int64(
+        DateTime.now().add(const Duration(minutes: 9)).millisecondsSinceEpoch,
+      );
+    final harness = Harness(snapshot);
+    await harness.show(tester, size: const Size(375, 667));
+    await pumpFrames(tester);
+    await openSettings(tester, harness);
+    expect(find.text('Waiting for approval'), findsOneWidget);
+    expect(find.text('matt@example.com'), findsNothing);
+  });
+
+  test('the minutes left count up to the next whole minute, then less than '
+      'a minute, then nothing', () {
+    final now = DateTime(2026, 11, 28, 15);
+    int at(Duration after) => now.add(after).millisecondsSinceEpoch;
+    expect(
+      approvalTimeLeft(at(const Duration(minutes: 8, seconds: 1)), now),
+      '9 min left.',
+    );
+    expect(
+      approvalTimeLeft(at(const Duration(seconds: 59)), now),
+      'Less than a minute left.',
+    );
+    expect(approvalTimeLeft(at(Duration.zero), now), isNull);
+    expect(approvalTimeLeft(0, now), isNull);
+  });
+
+  testWidgets('a switch whose code a device must approve: still signed in '
+      'as before, saying what it waits for; the form closes, and Cancel '
+      'switch drops it', (tester) async {
+    final harness = await showAccount(tester, signedIn);
+    await openSettings(tester, harness);
+    await reveal(tester, find.text('Switch account…'));
+    await tester.tap(find.text('Switch account…'));
+    await pumpFrames(tester);
+    final pending = harness.backend.workspace.workspace.deepCopy();
+    pending.account.switchingTo = 'new@example.com';
+    await harness.apply(tester, pending);
+    await pumpFrames(tester);
+    expect(find.text('Check your email'), findsOneWidget);
+    final approval = harness.backend.workspace.workspace.deepCopy();
+    approval.account
+      ..state = approving
+      ..approvalExpiresMs = Int64(
+        DateTime.now().add(const Duration(minutes: 10)).millisecondsSinceEpoch,
+      );
+    await harness.apply(tester, approval);
+    await pumpFrames(tester);
+    expect(find.byType(SwitchAccountForm), findsNothing);
+    expect(find.text('matt@example.com'), findsWidgets);
+    expect(
+      find.text(
+        'To switch to new@example.com, approve this Claktory on one of your '
+        'devices. 10 min left.',
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('Switch account…'), findsNothing);
+    expect(find.text('Sign out…'), findsOneWidget);
+    await tester.tap(find.text('Cancel switch'));
+    await pumpFrames(tester);
+    expect(harness.last.hasAccountSignInCancel(), isTrue);
+  });
+
+  testWidgets('Switch account… names the account it stays signed in as, '
+      'even once the backend names the address the code went to', (
+    tester,
+  ) async {
+    final harness = await showAccount(tester, signedIn);
+    await openSettings(tester, harness);
+    await reveal(tester, find.text('Switch account…'));
+    await tester.tap(find.text('Switch account…'));
+    await pumpFrames(tester);
+    // Not signed in to switch from after all: the backend names the
+    // address the code went to.
+    final moved = harness.backend.workspace.workspace.deepCopy();
+    moved.account
+      ..state = awaiting
+      ..email = 'new@example.com';
+    await harness.apply(tester, moved);
+    await pumpFrames(tester);
+    expect(
+      find.textContaining('stays signed in as matt@example.com until'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('stays signed in as new@'), findsNothing);
+  });
+
   testWidgets('switching a Claktory this device reached through the '
       'account warns it may stop letting it in (#529, V6)', (tester) async {
     final harness = await showAccount(tester, signedIn);
@@ -809,12 +938,69 @@ void main() {
     debugDefaultTargetPlatformOverride = null;
   });
 
-  testWidgets("a Mac with its own Claktory says nothing of this device's "
-      'sign-in: it signs in with its Claktory (area 2, §6)', (tester) async {
+  testWidgets("a Windows computer with its own Claktory says nothing of this "
+      "device's sign-in: it signs in with its Claktory", (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
     final harness = await showAccount(tester, signedIn);
     await openSettings(tester, harness);
-    await reveal(tester, find.text('Sign out…'));
+    harness.backend.settingsSection.value = 'device';
+    await pumpFrames(tester);
+    expect(
+      find.byKey(const ValueKey('settings-section:device')),
+      findsOneWidget,
+    );
     expect(find.byType(DeviceAccountRow), findsNothing);
+  });
+
+  testWidgets("a Mac with its own Claktory shows its own sign-in: signed in "
+      "through its Claktory, it says so and offers its email, which signs "
+      'the same key in; then it reads as any signed-in device', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final service = join.MacAccountService();
+    final account = DeviceAccount.kept(
+      {'key_in': 'keychain', 'email': 'matt@example.com'},
+      vaulted: 'k' * 64,
+      open: (_, _) => service,
+    );
+    expect(account.vouched, isNull, reason: 'the service says, not the app');
+    final harness = Harness(
+      withAccount(signedIn),
+      localBackend: true,
+      account: account,
+    );
+    await harness.show(tester, size: const Size(1200, 900));
+    await pumpFrames(tester);
+    await openSettings(tester, harness);
+    final row = find.byType(DeviceAccountRow);
+    await reveal(tester, row);
+    await pumpFrames(tester);
+    Finder inRow(String text) =>
+        find.descendant(of: row, matching: find.text(text));
+    expect(
+      inRow("Signed in as matt@example.com through this Mac's Claktory."),
+      findsOneWidget,
+    );
+    expect(inRow('Sign out…'), findsNothing);
+
+    await tester.tap(inRow('Sign in with email…'));
+    await pumpFrames(tester);
+    expect(find.text('Sign in with your email'), findsOneWidget);
+    await tester.runAsync(() async {
+      await tester.tap(find.text('Send code'));
+      while (account.awaitingCode == null) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+    });
+    await pumpFrames(tester);
+    await tester.enterText(find.byKey(const ValueKey('device-code')), '123456');
+    await pumpFrames(tester);
+    expect(service.startedWith, ['k' * 64]);
+    expect(find.text('Sign in with your email'), findsNothing);
+    expect(inRow('Signed in as matt@example.com.'), findsOneWidget);
+    expect(inRow('Sign out…'), findsOneWidget);
+    expect(inRow('Sign in with email…'), findsNothing);
   });
 
   testWidgets('a self-hosted account service is named as itself, never '

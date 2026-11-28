@@ -3,6 +3,7 @@ import 'package:flutter/widgets.dart';
 import '../controls.dart';
 import '../identity.dart';
 import '../selection.dart' show Unselectable;
+import 'device.dart' show Idiom, deviceCapabilities;
 import 'metrics.dart';
 import 'page_find.dart' show phonePageSearch;
 import 'platform_policy.dart';
@@ -12,7 +13,7 @@ const phoneTitleTextScale = 1.6;
 
 /// A phone screen's header (docs/IDENTITY.md, "Phone"): at most one action
 /// at its start (Menu or Back), its title, and up to two at its end (More,
-/// Close), each a 44pt target. At least 44pt tall, and taller as the
+/// Close; three on an iPad), each a 44pt target. At least 44pt tall, and taller as the
 /// system's text grows (its title up to [phoneTitleTextScale]), rather
 /// than cutting its title off.
 class PhoneHeader extends StatelessWidget {
@@ -29,7 +30,7 @@ class PhoneHeader extends StatelessWidget {
     this.bottom,
     this.hairline = true,
     this.search = true,
-  }) : assert(trailing.length <= 2, 'at most two actions at the end');
+  }) : assert(trailing.length <= 3, 'at most three actions at the end');
 
   /// Menu or Back ([HeaderButton.menu], [HeaderButton.back]).
   final Widget? leading;
@@ -71,6 +72,11 @@ class PhoneHeader extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // A narrow iPad's focus mode has ⋯ ˄ ˅: a phone's bar has room for two.
+    assert(
+      trailing.length <= 2 || deviceCapabilities.idiom == Idiom.pad,
+      'at most two actions at the end on a phone',
+    );
     final palette = Palette.of(context);
     final searching = search && trailing.isEmpty
         ? phonePageSearch(context)

@@ -475,10 +475,12 @@ fn stale_text(factory: &Factory, mine: &[Stale], theirs: &[Stale], free: &[Strin
     let line = |item: &Stale, whose: bool| {
         let owner = if item.owner.is_empty() { "no owner".to_owned() } else { format!("owner {}", checklist::name_of(factory, &item.owner)) };
         let on = if whose { format!("{}'s ", checklist::name_of(factory, &item.agent)) } else { String::new() };
+        // Another agent's item is named, never quoted: its text is that
+        // agent's words, which the lead reads from the item itself.
+        let text = if whose { String::new() } else { format!(" {}", clip(&item.text, 60)) };
         format!(
-            "{on}#{} {} ({}, {}, {owner})",
+            "{on}#{}{text} ({}, {}, {owner})",
             item.id,
-            clip(&item.text, 60),
             item.status.name().replace('_', " "),
             age((now - item.updated) / minute.max(1)),
         )
@@ -504,7 +506,7 @@ fn stale_text(factory: &Factory, mine: &[Stale], theirs: &[Stale], free: &[Strin
     }
     if !theirs.is_empty() {
         parts.push(format!(
-            "On the checklists of agents you lead, {} {} untouched for longer still: {}. Settle with each agent what happens next.",
+            "On the checklists of agents you lead, {} {} untouched for longer still: {}. Read each with checklist_item (agent and id), and settle with each agent what happens next.",
             theirs.len(),
             plural(theirs.len()),
             list(theirs, true),

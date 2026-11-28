@@ -482,7 +482,7 @@ void main() {
         .performAction(tester.getSemantics(finder).id, SemanticsAction.tap);
     press(find.bySemanticsLabel('Next week'));
     await tester.pump();
-    expect(_moves(transport), [(DateTime(2026, 12, 10), 'week')]);
+    expect(_moves(transport), [(DateTime(2026, 12, 10, 12), 'week')]);
     press(_entry('Production logs').last);
     await tester.pumpAndSettle();
     expect(find.text('Open monitor'), findsOneWidget);
@@ -536,11 +536,11 @@ void main() {
     await tester.tap(find.bySemanticsLabel('Agenda'));
     await tester.pump();
     expect(_moves(transport), [
-      (DateTime(2026, 12, 10), 'week'),
-      (DateTime(2026, 11, 26), 'week'),
-      (DateTime(2026, 12, 3), 'week'),
-      (DateTime(2026, 12, 3), 'day'),
-      (DateTime(2026, 12, 3), 'agenda'),
+      (DateTime(2026, 12, 10, 12), 'week'),
+      (DateTime(2026, 11, 26, 12), 'week'),
+      (DateTime(2026, 12, 3, 12), 'week'),
+      (DateTime(2026, 12, 3, 12), 'day'),
+      (DateTime(2026, 12, 3, 12), 'agenda'),
     ]);
     transport.actions.clear();
     // The keys, once the calendar has focus.
@@ -557,12 +557,12 @@ void main() {
       await tester.sendKeyEvent(key);
     }
     expect(_moves(transport), [
-      (DateTime(2026, 12, 10), 'week'),
-      (DateTime(2026, 11, 26), 'week'),
-      (DateTime(2026, 12, 3), 'week'),
-      (DateTime(2026, 12, 3), 'day'),
-      (DateTime(2026, 12, 3), 'agenda'),
-      (DateTime(2026, 12, 3), 'week'),
+      (DateTime(2026, 12, 10, 12), 'week'),
+      (DateTime(2026, 11, 26, 12), 'week'),
+      (DateTime(2026, 12, 3, 12), 'week'),
+      (DateTime(2026, 12, 3, 12), 'day'),
+      (DateTime(2026, 12, 3, 12), 'agenda'),
+      (DateTime(2026, 12, 3, 12), 'week'),
     ]);
     transport.actions.clear();
     // A swipe to the left: the next week.
@@ -572,7 +572,7 @@ void main() {
       1000,
     );
     await tester.pumpAndSettle();
-    expect(_moves(transport), [(DateTime(2026, 12, 10), 'week')]);
+    expect(_moves(transport), [(DateTime(2026, 12, 10, 12), 'week')]);
   });
 
   testWidgets("an entry's details beside it on a Mac: what, when, who, where "
@@ -704,7 +704,7 @@ void main() {
     expect((_opened.single as OpenItem).item, 18);
     // Day, from the switch.
     await tester.tap(find.bySemanticsLabel('Day'));
-    expect(_moves(transport).last, (DateTime(2026, 12, 3), 'day'));
+    expect(_moves(transport).last, (DateTime(2026, 12, 3, 12), 'day'));
   });
 
   testWidgets("a phone's day: the week's days over it, today in signal; a "
@@ -724,22 +724,61 @@ void main() {
     expect(_entry('QA: focus mode on Mac'), findsOneWidget);
     expect(_entry('Release build'), findsNothing, reason: 'Wednesday');
     await tester.tap(find.text('5'));
-    expect(_moves(transport).last, (DateTime(2026, 12, 5), 'day'));
+    expect(_moves(transport).last, (DateTime(2026, 12, 5, 12), 'day'));
+  });
+
+  testWidgets("the day moved to comes back as that day after the device's "
+      'time zone moves by up to 12 hours either way', (tester) async {
+    final transport = await _show(
+      tester,
+      calendarView(view: 'day'),
+      size: const Size(390, 844),
+    );
+    await tester.tap(find.text('5'));
+    final (sent, _) = _moves(transport).last;
+    // What the app hands back, read in a zone up to 11:59 behind or ahead.
+    for (final shift in [-719, 0, 719]) {
+      await tester.pumpWidget(const SizedBox());
+      await _show(
+        tester,
+        calendarView(
+          view: 'day',
+          more: {
+            'anchor': sent.add(Duration(minutes: shift)).millisecondsSinceEpoch,
+          },
+        ),
+        size: const Size(390, 844),
+      );
+      expect(
+        find.text('Saturday 5 December'),
+        findsOneWidget,
+        reason: '$shift',
+      );
+    }
   });
 
   testWidgets("where the device's time isn't the Mac's, the bar says so", (
     tester,
   ) async {
     final mine = DateTime(2026, 12, 3).timeZoneOffset.inMinutes;
+    // A real zone 6 hours from the device's, whatever the device's is:
+    // behind, unless that would be west of UTC-12.
+    final behind = mine - 360 >= -720;
+    final mac = behind ? mine - 360 : mine + 360;
     await _show(
       tester,
       calendarView(
         more: {
-          'macZone': {'start': mine - 360, 'end': mine - 360},
+          'macZone': {'start': mac, 'end': mac},
         },
       ),
     );
-    expect(find.text('Your time · Claktory is 6 hours behind'), findsOneWidget);
+    expect(
+      find.text(
+        'Your time · Claktory is 6 hours ${behind ? 'behind' : 'ahead'}',
+      ),
+      findsOneWidget,
+    );
     await tester.pumpWidget(const SizedBox());
     await _show(
       tester,

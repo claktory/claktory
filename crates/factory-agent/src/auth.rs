@@ -124,21 +124,61 @@ impl ApiKeyAuth for EnvApiKeyAuth {
     }
 
     fn resolve(&self, env: &Env, credential: Option<&Credential>) -> Result<Option<AuthResult>, Error> {
-        let base_url = self.base_url_var.and_then(|name| env(name));
-        if let Some(Credential::ApiKey { key, .. }) = credential
-            && !key.is_empty()
-        {
-            let auth = RequestAuth { api_key: Some(key.clone()), base_url, ..RequestAuth::default() };
-            return Ok(Some(AuthResult { auth, source: "stored credential".into() }));
-        }
-        for name in self.env_vars {
-            if let Some(value) = env(name) {
-                let auth = RequestAuth { api_key: Some(value), base_url, ..RequestAuth::default() };
-                return Ok(Some(AuthResult { auth, source: (*name).to_owned() }));
-            }
-        }
-        Ok(None)
+        let stored = match credential {
+            Some(Credential::ApiKey { key, .. }) if !key.is_empty() => Some((key.clone(), "stored credential".to_owned())),
+            _ => None,
+        };
+        let found = stored.or_else(|| self.env_vars.iter().find_map(|name| env(name).map(|value| (value, (*name).to_owned()))));
+        let Some((key, source)) = found else { return Ok(None) };
+        let base_url = match self.base_url_var.and_then(|var| env(var).map(|url| (var, url))) {
+            Some((var, url)) => Some(address_for_key(var, self.name, url)?),
+            None => None,
+        };
+        let auth = RequestAuth { api_key: Some(key), base_url, ..RequestAuth::default() };
+        Ok(Some(AuthResult { auth, source }))
     }
+}
+
+/// Whether a key may be sent to `url`: over https, or over plain http only
+/// to an IP address on this computer or a private network, so it never
+/// crosses the internet in the clear; never with a username or password in
+/// the address.
+pub fn key_may_go_to(url: &url::Url) -> bool {
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    match (url.scheme(), url.host()) {
+        ("https", Some(_)) => true,
+        ("http", Some(url::Host::Ipv4(ip))) => private_v4(ip),
+        ("http", Some(url::Host::Ipv6(ip))) => match ip.to_ipv4_mapped() {
+            Some(v4) => private_v4(v4),
+            None => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+        },
+        _ => false,
+    }
+}
+
+fn private_v4(ip: std::net::Ipv4Addr) -> bool {
+    ip.is_loopback() || ip.is_private() || ip.is_link_local()
+}
+
+fn address_for_key(var: &str, key: &str, url: String) -> Result<String, Error> {
+    let Ok(parsed) = url::Url::parse(&url) else {
+        return Err(Error::Other(format!("{var} isn't a web address, so Claktory doesn't send the {key} to it.")));
+    };
+    if key_may_go_to(&parsed) {
+        return Ok(url);
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(Error::Other(format!(
+            "{var} has a username or password in it, so Claktory doesn't send the {key} to it. Leave them out of the address."
+        )));
+    }
+    let host = parsed.host_str().unwrap_or_default();
+    Err(Error::Other(format!(
+        "{var} would send the {key} unencrypted to {}://{host}. Claktory sends it only over https, or over http to an IP address on this computer or your private network.",
+        parsed.scheme()
+    )))
 }
 
 /// Whether a token endpoint's error answer refuses the refresh token itself

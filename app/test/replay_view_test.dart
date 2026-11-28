@@ -6,6 +6,7 @@ import 'package:factory_app/history/board.dart';
 import 'package:factory_app/history/scrubber.dart' show HistoryScrubber;
 import 'package:factory_app/history/view.dart';
 import 'package:factory_app/map.dart';
+import 'package:factory_app/protocol/factory/v1/factory.pb.dart' show Project;
 import 'package:factory_app/scope.dart';
 import 'package:flutter/rendering.dart' show OffsetLayer, RenderParagraph;
 import 'package:flutter/services.dart';
@@ -227,6 +228,71 @@ void main() {
     final board = tester.getTopLeft(find.byType(HistoryBoard));
     expect(clip()!.size, drawn.size);
     expect(clip()!.topLeft + board, drawn.topLeft);
+  });
+
+  testWidgets('two projects of the same name each say their folder in the '
+      'menu, and one with no agents shows its box', (tester) async {
+    final harness = Harness(
+      claktoryWorkspace()
+        ..projects.addAll([
+          Project(id: 'alpha', name: 'Alpha', path: '/Users/me/work/alpha'),
+          Project(id: 'alpha-2', name: 'Alpha', path: '/Users/me/work/alpha-2'),
+        ]),
+    );
+    harness.backend
+      ..historyReply = fixtureWithAlphas()
+      ..historyPages = [fixtureEvents()];
+    await harness.show(tester, size: const Size(1440, 900));
+    harness.page.value = AppPage.map;
+    await pumpFrames(tester);
+    await tester.tap(mode('History'));
+    await pumpFrames(tester);
+    final controller = tester
+        .widget<HistoryBoard>(find.byType(HistoryBoard))
+        .controller;
+
+    await tester.tap(find.text('All projects'));
+    await pumpFrames(tester);
+    expect(find.text('App'), findsWidgets, reason: 'a name of its own');
+    expect(find.text('Alpha'), findsNothing);
+    expect(find.text('Alpha · alpha'), findsOneWidget);
+    await tester.tap(find.text('Alpha · alpha-2'));
+    await pumpFrames(tester);
+    expect(controller.project, 'alpha-2');
+    controller
+      ..pause()
+      ..seek((day1 + 42 * hour).toDouble());
+    await pumpFrames(tester);
+
+    final box = controller.scene!.projectBox('alpha-2');
+    final fade = find.descendant(
+      of: find.byKey(ValueKey('box:$box:project:alpha-2')),
+      matching: find.byType(AnimatedOpacity),
+    );
+    expect(
+      tester.widget<AnimatedOpacity>(fade).opacity,
+      1,
+      reason: 'its box, though no agent was ever in it',
+    );
+  });
+
+  test('same-named projects are told apart by the shortest ending of their '
+      'folder no other shares', () {
+    expect(
+      distinctSuffixes({
+        'a': ['p', 'one', 'site'],
+        'b': ['p', 'two', 'site'],
+        'c': ['x', 'other'],
+      }),
+      {'a': 'one/site', 'b': 'two/site', 'c': 'other'},
+    );
+    expect(
+      distinctSuffixes({
+        'a': ['site'],
+        'b': ['p', 'site'],
+      }),
+      {'a': 'site', 'b': 'p/site'},
+    );
   });
 
   testWidgets('going ahead of what is loaded says so, and loads there '
@@ -455,6 +521,63 @@ void main() {
           findsOneWidget,
         );
         readsWhole(tester);
+      });
+    }
+  });
+
+  group('as a replay plays', () {
+    setUpAll(loadGeist);
+    const xxxLarge = 23 / 17;
+    for (final (label, size, scale, iPad) in [
+      ('an iPhone', const Size(390, 844), 1.0, false),
+      ('a small iPhone at the largest text', const Size(375, 667), 3.12, false),
+      ('an iPhone at a large text size', const Size(390, 844), xxxLarge, false),
+      ("an iPad's narrowest window", const Size(321, 1024), 1.0, true),
+      (
+        "an iPad's narrow window at a large text size",
+        const Size(487, 1024),
+        xxxLarge,
+        true,
+      ),
+    ]) {
+      testWidgets('on $label, the controls at the foot keep their height as '
+          'the time, the counts and the chapter change', (tester) async {
+        if (iPad) asIPad();
+        tester.platformDispatcher.textScaleFactorTestValue = scale;
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        await showHistory(tester, size: size);
+        await tester.tap(find.bySemanticsLabel('History'));
+        await pumpFrames(tester);
+        await tester.tap(find.bySemanticsLabel('Chapters'));
+        await pumpFrames(tester);
+        await tester.tap(find.text('App started').last);
+        await pumpFrames(tester);
+        await tester.tap(find.bySemanticsLabel('Play'));
+        final bar = find
+            .ancestor(
+              of: find.byType(HistoryScrubber),
+              matching: find.byType(Column),
+            )
+            .first;
+        final heights = <double>{};
+        final words = <String>{};
+        for (var i = 0; i < 300; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+          heights.add(tester.getSize(bar).height);
+          words.add(
+            find
+                .descendant(of: bar, matching: find.byType(RichText))
+                .evaluate()
+                .map(
+                  (e) =>
+                      (e.renderObject! as RenderParagraph).text.toPlainText(),
+                )
+                .join('|'),
+          );
+        }
+        expect(tester.takeException(), isNull);
+        expect(words.length, greaterThan(10), reason: 'its words changed');
+        expect(heights, hasLength(1), reason: '$words');
       });
     }
   });

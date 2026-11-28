@@ -241,11 +241,6 @@ void main() {
     debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
     tester.platformDispatcher.textScaleFactorTestValue = 3.1;
-    final was = FlutterError.onError;
-    FlutterError.onError = (d) {
-      debugPrint('DBG ${d.toString()}');
-      was!(d);
-    };
     addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
     final claude = _claude(96, [_fiveHour()]);
     claude.accounts.single.usage.extraUsage = ExtraUsage(

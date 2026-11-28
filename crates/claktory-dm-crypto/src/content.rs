@@ -56,6 +56,12 @@ pub mod kind {
     /// The person's pins for their friends, from their devices to a
     /// Claktory, in its channel (a Claktory pins only what they give it).
     pub const PINS: &str = "pins";
+    /// The pins a Claktory holds for friends that differ from what one of
+    /// the person's devices shared (`Pins::differing`), from the Claktory to
+    /// their devices, in its channel: `pins` in `extra`, a list of
+    /// `HeldPin`. A device takes them only as key changes to show
+    /// (`Pins::claktory_pinned`), never as pins to trust.
+    pub const CLAKTORY_PINS: &str = "claktory_pins";
     /// A new device asking the person's device that added it to send its
     /// history again (E8, "Try again"), in the self group: the asking
     /// device is the sender's leaf, and nothing else is in it.

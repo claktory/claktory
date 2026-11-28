@@ -495,6 +495,8 @@ async fn a_join_that_cannot_reach_the_inviter_keeps_trying_until_it_can() {
     .expect("the retried join should connect once the way is open");
     let pipe = view.workspace.pipes.first().expect("the pipe");
     assert!(pipe.offline_reason.is_empty() && pipe.offline_since_ms == 0, "connected, the reason clears: {pipe:?}");
+    // Waiting for approval since it connected, not since the join began.
+    assert!(pipe.state_since_ms >= pipe.created_ms + 4000, "{} {}", pipe.state_since_ms, pipe.created_ms);
     wait_for(&a, |event| matches!(event, Event::Knocked { pipe, .. } if pipe == "p-a").then_some(())).await;
 }
 

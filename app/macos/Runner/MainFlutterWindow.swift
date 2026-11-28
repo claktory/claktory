@@ -591,6 +591,23 @@ class MainFlutterWindow: NSWindow {
     view.insertItem(.separator(), at: items.count + 2)
   }
 
+  /// Check for Updates… under About in the app's menu, as in every Mac app
+  /// (added by AppDelegate once the menu is loaded): the app runs the
+  /// Claktory's check and opens Settings at its Version row.
+  static func addUpdateItem() {
+    guard
+      let app = NSApp.mainMenu?.items.first?.submenu,
+      app.item(withTitle: "Check for Updates…") == nil
+    else { return }
+    let item = NSMenuItem(
+      title: "Check for Updates…", action: #selector(checkForUpdates(_:)), keyEquivalent: "")
+    app.insertItem(item, at: min(1, app.items.count))
+  }
+
+  @objc func checkForUpdates(_ sender: Any?) {
+    menuChannel?.invokeMethod("checkForUpdates", arguments: nil)
+  }
+
   @objc func actualSize(_ sender: Any?) { menuChannel?.invokeMethod("actualSize", arguments: nil) }
   @objc func zoomIn(_ sender: Any?) { menuChannel?.invokeMethod("zoomIn", arguments: nil) }
   @objc func zoomOut(_ sender: Any?) { menuChannel?.invokeMethod("zoomOut", arguments: nil) }
@@ -907,7 +924,7 @@ class MainFlutterWindow: NSWindow {
 /// default browser's sign-ins. It answers the address the service sent back
 /// to, nil when the person closed it, or an error.
 /// The share menu for files on this Mac (`shareFiles` on factory/device):
-/// `paths`, pointing at `rect` (the Share button or row, in the Flutter
+/// `paths`, with `text` when given, pointing at `rect` (the Share button or row, in the Flutter
 /// view's points from its top left). Answers true once a service shared
 /// them, false if the person closed the menu or the service failed (the
 /// app deletes the files then), and an "unavailable" error when the menu
@@ -916,6 +933,8 @@ final class ShareFiles: NSObject, NSSharingServicePickerDelegate, NSSharingServi
   /// The share showing now, kept until it answers.
   private static var current: ShareFiles?
   private var result: FlutterResult?
+  private var urls: [URL] = []
+  private var hasText = false
 
   static func show(_ args: [String: Any], in view: NSView, _ result: @escaping FlutterResult) {
     let urls = (args["paths"] as? [String] ?? []).map { URL(fileURLWithPath: $0) }
@@ -934,13 +953,21 @@ final class ShareFiles: NSObject, NSSharingServicePickerDelegate, NSSharingServi
     current?.answer(false)
     let share = ShareFiles()
     share.result = result
+    share.urls = urls
     current = share
     var rect = CGRect(x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1)
     if let r = args["rect"] as? [Double], r.count == 4 {
       let y = view.isFlipped ? r[1] : view.bounds.height - r[1] - r[3]
       rect = CGRect(x: r[0], y: y, width: max(r[2], 1), height: max(r[3], 1))
     }
-    let picker = NSSharingServicePicker(items: urls)
+    // `text`, words to go with the file (History's video): a post or a
+    // message gets them ready to send.
+    var items: [Any] = urls
+    if let text = args["text"] as? String, !text.isEmpty {
+      items.append(text)
+      share.hasText = true
+    }
+    let picker = NSSharingServicePicker(items: items)
     picker.delegate = share
     picker.show(relativeTo: rect, of: view, preferredEdge: .minY)
   }
@@ -954,6 +981,27 @@ final class ShareFiles: NSObject, NSSharingServicePickerDelegate, NSSharingServi
   func sharingServicePicker(
     _ picker: NSSharingServicePicker, delegateFor service: NSSharingService
   ) -> NSSharingServiceDelegate? { self }
+
+  /// With words, the menu offers only what takes both: what takes only
+  /// the files (Add to Photos) is offered too, given the files alone.
+  func sharingServicePicker(
+    _ picker: NSSharingServicePicker, sharingServicesForItems items: [Any],
+    proposedSharingServices proposed: [NSSharingService]
+  ) -> [NSSharingService] {
+    guard hasText else { return proposed }
+    let offered = Set(proposed.map(\.title))
+    let urls = self.urls
+    let filesOnly = NSSharingService.sharingServices(forItems: urls)
+      .filter { !offered.contains($0.title) }
+      .map { service -> NSSharingService in
+        service.delegate = self
+        return NSSharingService(
+          title: service.title, image: service.image,
+          alternateImage: service.alternateImage
+        ) { service.perform(withItems: urls) }
+      }
+    return proposed + filesOnly
+  }
 
   func sharingServicePicker(
     _ picker: NSSharingServicePicker, didChoose service: NSSharingService?

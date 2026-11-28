@@ -3,8 +3,8 @@
 // question and the answer's field. Return sends what's typed (an empty
 // field never approves by itself), Approve or Send and Dismiss beside it;
 // answered, the pane closes and the person is back where they pressed
-// Review. On media nothing else is offered meanwhile; on text, line
-// comments go with the answer.
+// Review. Comments on the file, on text, a picture or a video, go with the
+// answer.
 import 'dart:io';
 
 import 'package:factory_app/backend.dart' show RequestFailure;
@@ -16,6 +16,8 @@ import 'package:factory_app/outbox.dart' show decisionWaiting;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/recorder.dart' show deviceRecorder;
 import 'package:factory_app/review_answer.dart';
+import 'package:factory_app/annotations.dart' show CommentPick, Commented;
+import 'package:factory_app/viewers/video.dart' show newVideoPlayback;
 import 'package:factory_app/scope.dart';
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter/services.dart';
@@ -23,6 +25,8 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'harness.dart';
+import 'video_test.dart' show FakePlayback;
+import 'viewers_test.dart' show png;
 import 'voice_test.dart' show FakeRecorder, io;
 
 const _text = '/Users/me/factory/docs/plan.md';
@@ -88,6 +92,7 @@ Future<Harness> _showing(
   bool wantsText = false,
   bool expanded = true,
   bool voice = false,
+  List<int>? data,
 }) async {
   final workspace = _workspace(
     _fugo(layout: _open(path, kind), expanded: expanded),
@@ -101,8 +106,13 @@ Future<Harness> _showing(
   harness.backend.entriesById['fugo/7'] = _ask(path, wantsText: wantsText);
   harness.backend.files[path] = FileContent(
     path: path,
-    data: kind == 'text' ? 'The plan.\n'.codeUnits : const [],
-    size: Int64(10),
+    data: data ?? (kind == 'text' ? 'The plan.\n'.codeUnits : const []),
+    size: Int64(data?.length ?? 10),
+    mime: switch (kind) {
+      'image' => 'image/png',
+      'video' => 'video/mp4',
+      _ => '',
+    },
     sha256: 'abc',
   );
   await harness.show(tester, size: const Size(1400, 900));
@@ -115,6 +125,15 @@ Finder get _field => find.descendant(
   of: find.byType(ReviewBar),
   matching: find.byType(EditableText),
 );
+
+/// A comment being written on the file's field.
+Finder get _commentField => find.descendant(
+  of: find.byType(Commented),
+  matching: find.byType(EditableText),
+);
+
+Finder _pick(String label) =>
+    find.descendant(of: find.byType(CommentPick), matching: find.text(label));
 
 /// What a held bar says.
 Finder get _held => find.descendant(
@@ -151,7 +170,7 @@ void main() {
     expect(find.text('Which option is better?'), findsOneWidget);
     expect(find.text('Your answer to Fugo'), findsOneWidget);
     expect(
-      find.text('Your comments on lines go to Fugo with your answer.'),
+      find.text('Your comments on the file go to Fugo with your answer.'),
       findsOneWidget,
     );
     expect(find.text('Approve'), findsOneWidget);
@@ -402,18 +421,89 @@ void main() {
     expect(harness.backend.sent.where((m) => m.hasSetLayout()), isEmpty);
   });
 
-  testWidgets('on media the field is all there is: no Comment meanwhile', (
-    tester,
-  ) async {
-    await _showing(tester, _video, 'video');
-    expect(find.byType(ReviewBar), findsOneWidget);
-    expect(find.text('Comment'), findsNothing);
-    expect(
-      find.text('Your comments on lines go to Fugo with your answer.'),
-      findsNothing,
+  testWidgets('a picture under review keeps Comment: a spot marked and '
+      'commented on is sent at once, and the answer follows', (tester) async {
+    final data = await png(tester, 400, 200);
+    final harness = await _showing(tester, _image, 'image', data: data);
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 300)),
     );
-    expect(reviewHasLineComments(_image), isFalse);
-    expect(reviewHasLineComments(_text), isTrue);
+    await settle(tester);
+    expect(find.byType(ReviewBar), findsOneWidget);
+    expect(
+      find.text('Your comments on the file go to Fugo with your answer.'),
+      findsOneWidget,
+    );
+    await tester.tap(_pick('Comment'));
+    await settle(tester);
+    await tester.tapAt(tester.getRect(find.byType(RawImage)).center);
+    await settle(tester);
+    await tester.enterText(_commentField, 'The second one is cut off.');
+    await tester.pump();
+    await tester.tap(find.text('Comment').last);
+    await settle(tester);
+    final made = harness.backend.sent.lastWhere((m) => m.hasCreateThread());
+    expect(made.createThread.agentId, 'fugo');
+    expect(made.createThread.path, _image);
+    expect(made.createThread.kind, 'image');
+    expect(made.createThread.body, 'The second one is cut off.');
+    expect(made.createThread.sendNow, isTrue);
+
+    await tester.tap(
+      find.descendant(
+        of: find.byType(ReviewBar),
+        matching: find.widgetWithText(Button, 'Approve'),
+      ),
+    );
+    await settle(tester);
+    final answer = harness.backend.sent.lastWhere((m) => m.hasAnswerAsk());
+    expect(answer.answerAsk.dismiss, isFalse);
+    expect(answer.answerAsk.text, isEmpty);
+  });
+
+  testWidgets('a video under review keeps Comment: a comment on a moment is '
+      'sent at once', (tester) async {
+    final played = newVideoPlayback;
+    newVideoPlayback = FakePlayback.new;
+    addTearDown(() {
+      newVideoPlayback = played;
+      FakePlayback.made.clear();
+    });
+    final harness = await _showing(
+      tester,
+      _video,
+      'video',
+      data: List<int>.filled(1024, 7),
+    );
+    for (var i = 0; i < 6 || (FakePlayback.made.isEmpty && i < 30); i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 100)),
+      );
+      await tester.pump();
+    }
+    await settle(tester);
+    expect(find.byType(ReviewBar), findsOneWidget);
+    await tester.tap(_pick('Comment'));
+    await settle(tester);
+    await tester.tap(find.text('Comment').last);
+    await settle(tester);
+    await tester.enterText(_commentField, 'Hold this shot longer.');
+    await tester.pump();
+    await tester.tap(find.text('Comment').last);
+    await settle(tester);
+    final made = harness.backend.sent.lastWhere((m) => m.hasCreateThread());
+    expect(made.createThread.kind, 'video');
+    expect(made.createThread.path, _video);
+    expect(made.createThread.sendNow, isTrue);
+  });
+
+  test('a PDF or an SVG takes no comments here, so the bar says nothing of '
+      'them', () {
+    expect(reviewTakesComments(_text), isTrue);
+    expect(reviewTakesComments(_image), isTrue);
+    expect(reviewTakesComments(_video), isTrue);
+    expect(reviewTakesComments('/Users/me/brief.PDF'), isFalse);
+    expect(reviewTakesComments('/Users/me/logo.svg'), isFalse);
   });
 
   testWidgets('nothing waits on the file: no bar', (tester) async {

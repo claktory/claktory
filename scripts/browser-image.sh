@@ -38,7 +38,7 @@ die() { echo "browser-image.sh: $*" >&2; exit 1; }
 (($# >= 1)) || die "usage: browser-image.sh base | archive VERSION RUNNER OUT_DIR [--dev]"
 
 build_base() {
-  "$ENGINE" build --platform linux/arm64 --pull=missing -f "$HERE/browser-image/Containerfile.base" -t localhost/claktory-browser:base "$HERE" >&2
+  "$ENGINE" build --platform linux/arm64 --pull=missing --build-arg FRESH_AT="$(date -u +%Y%m%dT%H%M%SZ)" -f "$HERE/browser-image/Containerfile.base" -t localhost/claktory-browser:base "$HERE" >&2
   local chrome
   chrome="$("$ENGINE" run --rm --platform linux/arm64 --entrypoint google-chrome-stable localhost/claktory-browser:base --version | grep -oE '[0-9]+(\.[0-9]+){3}')"
   [[ -n "$chrome" ]] || die "Chrome didn't answer --version in the base image"

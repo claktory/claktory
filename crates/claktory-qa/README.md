@@ -16,8 +16,10 @@ behind.
 claktory-qa refuses rather than reaching anything real:
 - **Folders:** it never uses the real Claktories' own files in `~/.factory` or
   `~/.factory-dev` (settings, data, binaries, releases). Agents' folders and
-  checkouts there are fine.
-- **Ports:** never 7420 or 7421.
+  checkouts there are fine. The one exception is `dev` (see "The person on a
+  test Claktory"): it reads Claktory Dev's test person's token, and nothing
+  else there.
+- **Ports:** never 7420. 7421 only as `dev`, as Claktory Dev's test person.
 - **Network:** never claktory.com. A sandbox's account service is its own, on
   this computer, and its tunnel's relays point nowhere, so pipes and devices
   between sandboxes connect directly. The driver refuses a service or relay
@@ -162,6 +164,14 @@ $Q down qa1                            # or: down --all (only yours)
   - **The environment:** the sandbox's factoryd runs it through
     `FACTORY_SPEECH`, kept by `restart` and printed by `env`.
   - **Not in the container:** `--container` refuses `--speech`.
+- **Claktory's browser:** `up --browser` turns it on for the sandbox's
+  agents (`FACTORY_AGENT_BROWSER=1`, kept by `restart`), with
+  `agent_browser` in its Workspace; a debug factoryd has it off otherwise.
+  It runs where this computer's browser setup lets it: on Linux with the
+  setup in `scripts/browser-setup-linux.md`; on a Mac it goes to Apple's
+  container tool, which an agent's commands can't reach, so a sandbox an
+  agent starts there shows the browser's setup state rather than a browser.
+  `--container` refuses it: the container has no network.
 - **A release's version:** `up --version v0.1.17` starts a Claktory whose
   factoryd says it's v0.1.17, as a release's does, so an app of another
   version meets the same compatibility checks it would on that release. A
@@ -171,6 +181,55 @@ $Q down qa1                            # or: down --all (only yours)
   - **Built once per commit and version,** into `bin/<commit>-<version>`, with
     the same check as the other binaries. Only `vX.Y.Z` is taken.
   - **Not in the container:** `--container` refuses `--version` for now.
+
+## The person on a test Claktory: `person`
+
+One command acts as the person on any test Claktory, the same way on each:
+a sandbox, or Claktory Dev (`dev`). It messages agents, answers what they
+ask, and sends any request.
+
+```sh
+Q=scripts/qa.sh
+$Q person dev send --to Lea "Summarize the new spec"           # message Lea; with --wait, wait for her reply
+$Q person qa1 send --to Lea "Run the tests" --wait --secs 120   # her entries and last reply
+$Q person dev cards                                             # what waits for the person, each as AGENT:SEQ
+$Q person dev answer lea:42 approve                             # or dismiss, or the words to answer with
+$Q person dev answer lea:43 "Use the staging server"            # a written answer, or a reply on a yes/no card
+$Q person dev answer lea:44 dismiss --comment "Not now"
+$Q person qa1 request CreateProject '{"name": "Site"}'          # any request, as send takes it
+```
+
+- **Who it is:** every answer names the `instance` and what it was let in
+  `as`. A sandbox lets it in as the `person`, with everything the person can
+  do, pairing and vault approvals included, since a sandbox holds nothing
+  real. Claktory Dev lets it in as its `test person`, which can message
+  agents, answer ordinary cards and change agents and settings, but can't
+  pair or allow devices, release a secret or a login, answer a browser
+  hand-off or a command card, touch the account, or reach other people
+  (pipes, friends, direct messages). Claktory Dev refuses those itself, and
+  `person` prints its words as they come.
+- **When Claktory Dev turns it away:** only a Claktory Dev backend built with
+  its test person has one (`scripts/dev.sh backend` builds it so); without
+  it, `person dev` says so. Claktory Dev also turns its test person away while
+  its vault holds any secret, or its browser may be signed in to a real site,
+  and says which. Your own browser in Claktory Dev counts as signed in
+  anywhere until its data is deleted, so a fresh Claktory Dev refuses until
+  you use "Delete all browser data" once, and again each time you open your
+  browser there.
+- **Never the real Claktory:** `dev` is found from factoryd's own rules for
+  Claktory Dev (`~/.factory-dev`, port 7421), never from anything on the
+  command line, and refused if that were ever the real Claktory's folder or
+  port. Only the named instance's own token is read: `home/qa-person-token`
+  in a sandbox, `~/.factory-dev/qa-person-token` on Claktory Dev.
+- **Cards:** `cards` lists every agent's cards waiting for the person, with
+  its `card` (AGENT:SEQ), `kind` and words. `answer` answers asks
+  (`ask_person`) and proposals: `approve`, `dismiss`, or the words to answer
+  with (on a yes/no card they're a reply). A procedure's current step takes
+  `approve` (Done) or `dismiss` (Can't do this). `--comment` goes with an
+  approval or a dismissal. Other cards take their own request, sent with
+  `person INSTANCE request`.
+- **The other driving commands** (`workspace`, `send`, `wait`, `watch`, `ask`,
+  `transcript`) take `dev` in place of a sandbox's name too.
 
 ## The person's input on Claktory's browser: `replay`
 

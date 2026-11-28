@@ -533,8 +533,8 @@ void main() {
             state: SpeechModelState.SPEECH_MODEL_STATE_READY,
           );
 
-    testWidgets('Done in the bar with the card gone: its words go in when '
-        'the card is back', (tester) async {
+    testWidgets('the card gone: the recording stops, kept for it, and its '
+        'words go in when the card is back', (tester) async {
       final harness = Harness(withAsk());
       harness.backend.transcript.load(
         Transcript(
@@ -565,17 +565,12 @@ void main() {
       harness.page.value = AppPage.settings;
       await io(tester);
       expect(find.byType(AskPersonCard), findsNothing);
-      expect(
-        _inBar(find.text('Your answer to June: Ship it?')),
-        findsOneWidget,
-      );
-      expect(_inBar(find.text('Done')), findsOneWidget);
-      await tester.tap(_barSend);
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 100)),
       );
       await io(tester);
-      expect(_inBar(find.text(keptForField)), findsOneWidget);
+      expect(recorder.recordingInto, isNull, reason: 'never outlives it');
+      expect(_inBar(find.text(stoppedForField)), findsOneWidget);
       expect(asked, 1, reason: 'its words asked for at once');
       expect(kept.listSync().whereType<Directory>(), hasLength(1));
 

@@ -9,6 +9,7 @@ import 'card_answer.dart' show CardAnswer, PublishesAnswer, noComment;
 import 'characters/character.dart';
 import 'controls.dart';
 import 'decision.dart';
+import 'dictation.dart' show cardWordsIn;
 import 'devices.dart' show QrCode;
 import 'extensions.dart' show logTime;
 import 'identity.dart';
@@ -172,14 +173,19 @@ class _PipeStartCardState extends State<PipeStartCard> with PublishesAnswer {
         );
       });
 
-  Future<void> _dismiss({String? reason, bool rethrowing = false}) => _run(
-    rethrowing: rethrowing,
-    (backend) => backend.dismissPipeStart(
-      start.agentId,
-      start.id,
-      comment: noComment(reason, _comment.text),
-    ),
-  );
+  Future<void> _dismiss({String? reason, bool rethrowing = false}) async {
+    if (_busy || !await cardWordsIn(this, _comment, rethrowing: rethrowing)) {
+      return;
+    }
+    await _run(
+      rethrowing: rethrowing,
+      (backend) => backend.dismissPipeStart(
+        start.agentId,
+        start.id,
+        comment: noComment(reason, _comment.text),
+      ),
+    );
+  }
 
   /// The step showing's own button for the dock's yes: Make invite,
   /// Continue with a code pasted, then Connect. An invite keeps the dock on

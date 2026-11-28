@@ -789,7 +789,8 @@ pub fn device_listed(db: &Connection, account: &str, account_key: &str) -> Resul
 }
 
 /// Gives a database from before them the columns saying when and by whom
-/// each account's identity key was set: NULL, not known, for those there.
+/// each account's identity key was set: NULL, not known, for those there,
+/// except where the row itself says it (`known_setters`).
 pub fn upgrade(db: &Connection) -> rusqlite::Result<()> {
     let has = |column: &str| -> rusqlite::Result<bool> {
         db.query_row("SELECT COUNT(*) > 0 FROM pragma_table_info('dm_identities') WHERE name = ?1", [column], |row| row.get(0))
@@ -799,6 +800,33 @@ pub fn upgrade(db: &Connection) -> rusqlite::Result<()> {
     }
     if !has("set_by")? {
         db.execute_batch("ALTER TABLE dm_identities ADD COLUMN set_by TEXT;")?;
+    }
+    known_setters(db)
+}
+
+/// An identity not known to be set by anyone, whose list is still the
+/// first (version 1, so never changed since it was set) and names one leaf
+/// alone, a device: that device set it, when the row was last written. A
+/// later list can't say who made the first one, so its row stays unknown.
+fn known_setters(db: &Connection) -> rusqlite::Result<()> {
+    let accounts: Vec<String> = db
+        .prepare("SELECT account_id FROM dm_identities WHERE set_by IS NULL AND version = 1")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut filled = 0;
+    for account in accounts {
+        let Ok(Some(keys)) = keys_of(db, &account) else { continue };
+        let [only] = keys.list.list.leaves.as_slice() else { continue };
+        if only.kind != LeafKind::Device || keys.list.list.version != 1 {
+            continue;
+        }
+        filled += db.execute(
+            "UPDATE dm_identities SET set_by = ?2, since = COALESCE(since, updated) WHERE account_id = ?1 AND set_by IS NULL AND version = 1",
+            params![account, only.leaf_id],
+        )?;
+    }
+    if filled > 0 {
+        tracing::info!(filled, "dms: identities from before their setter was kept, now known to be set by their only device");
     }
     Ok(())
 }
@@ -1082,6 +1110,51 @@ pub(super) mod tests {
             })
             .expect("kept");
         assert_eq!(row, (3, None, None));
+    }
+
+    #[test]
+    fn an_older_identity_on_its_first_list_of_one_device_learns_that_device_set_it() {
+        let world = World::new();
+        let kept = |account: &str, leaves: &[Caller], lists: u64, set_by: Option<&str>| {
+            let mut person = Person::new(account);
+            for leaf in leaves {
+                person.add(leaf.clone());
+            }
+            for _ in 0..lists {
+                person.list();
+            }
+            let list = person.signed.as_ref().expect("signed").to_bytes().expect("bytes");
+            world
+                .db
+                .execute(
+                    "INSERT INTO dm_identities (account_id, identity_key, device_list, version, updated, since, set_by)
+                     VALUES (?1, ?2, ?3, ?4, 1000, ?5, ?6)",
+                    params![account, person.identity.public().0.to_vec(), list, person.version as i64, set_by.map(|_| 5), set_by],
+                )
+                .expect("kept");
+        };
+        kept("ana", &[device("ana", "ana-phone")], 1, None);
+        kept("bo", &[device("bo", "bo-phone"), device("bo", "bo-tablet")], 1, None);
+        kept("cy", &[claktory("cy", "cy-mac")], 1, None);
+        kept("dee", &[device("dee", "dee-phone")], 2, None);
+        kept("eve", &[device("eve", "eve-phone")], 1, Some("eve-mac"));
+        world.db.execute("UPDATE dm_identities SET device_list = x'00' WHERE account_id = 'eve'", []).expect("unreadable");
+        kept("fay", &[device("fay", "fay-phone")], 1, None);
+        world.db.execute("UPDATE dm_identities SET device_list = x'00' WHERE account_id = 'fay'", []).expect("unreadable");
+
+        upgrade(&world.db).expect("upgraded");
+        upgrade(&world.db).expect("upgraded again");
+        let read = |account: &str| -> (Option<i64>, Option<String>) {
+            world
+                .db
+                .query_row("SELECT since, set_by FROM dm_identities WHERE account_id = ?1", [account], |row| Ok((row.get(0)?, row.get(1)?)))
+                .expect("read")
+        };
+        assert_eq!(read("ana"), (Some(1000), Some("ana-phone".into())));
+        for unknown in ["bo", "cy", "dee", "fay"] {
+            assert_eq!(read(unknown), (None, None), "{unknown}");
+        }
+        assert_eq!(read("eve"), (Some(5), Some("eve-mac".into())));
     }
 
     /// Ana with a device on her list, set up at the worker.

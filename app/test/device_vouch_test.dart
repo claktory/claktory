@@ -33,7 +33,7 @@ class _Service extends DeviceAccountService {
   static Object? Function(String key) verifies = (_) => null;
 
   @override
-  Future<({String accountId, String email})> verify({
+  Future<({String accountId, String email, bool vouched})> verify({
     required String requestId,
     required String code,
   }) async {
@@ -44,8 +44,32 @@ class _Service extends DeviceAccountService {
       code: code,
     ));
     if (verifies(accountKey) case final Object error) throw error;
-    return (accountId: 'acct', email: 'matt@example.com');
+    return (
+      accountId: 'acct',
+      email: 'matt@example.com',
+      vouched: requestId != _byEmail,
+    );
   }
+
+  /// The request an emailed code finishes.
+  static const _byEmail = 'emailed';
+
+  @override
+  Future<DeviceSignInStarted> start({
+    required String email,
+    required String name,
+    required String platform,
+    required String version,
+  }) async {
+    starts.add((key: accountKey, email: email));
+    return (
+      requestId: _byEmail,
+      expiresIn: const Duration(minutes: 15),
+      codeFrom: '',
+    );
+  }
+
+  static final starts = <({String key, String email})>[];
 
   @override
   Future<void> signOut() async {}
@@ -296,6 +320,39 @@ void main() {
     expect(account.signedIn, isFalse);
     expect(local.asked, hasLength(1));
     expect(vouch.offered, isTrue);
+    vouch.dispose();
+  });
+
+  test('signed in by email with the same key, it never vouches again while '
+      'that holds, its Claktory signing out and in or not', () async {
+    _Service.starts.clear();
+    local.signedIn(true);
+    final vouch = start();
+    await settle();
+    expect(account.vouched, isTrue);
+
+    await account.start(
+      email: 'matt@example.com',
+      name: "Matt's MacBook",
+      platform: 'macos-arm64',
+      version: 'v0.1.20',
+    );
+    expect(account.vouched, isTrue, reason: 'still, until the code');
+    await account.verify('654321');
+    expect(_Service.starts.single.key, '1' * 64, reason: 'the same key');
+    expect(calls.last.key, '1' * 64);
+    expect(account.vouched, isFalse);
+    expect(account.key, '1' * 64);
+    expect(kept['key_in'], 'keychain');
+
+    local.signedIn(false);
+    await settle();
+    local.signedIn(true);
+    changes.changed();
+    await settle();
+    expect(local.asked, hasLength(1), reason: 'a vouch would bind it back');
+    expect(account.vouched, isFalse);
+    expect(vouch.offered, isFalse);
     vouch.dispose();
   });
 

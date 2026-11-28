@@ -208,14 +208,21 @@ void main() {
     expect(tint(), agentColor('green').withValues(alpha: 0.04));
   });
 
-  testWidgets('picking an agent in the sidebar starts over', (tester) async {
+  testWidgets('picking an agent in the sidebar takes the chip away, and is '
+      'a step of its own: Back returns to the agent followed to', (
+    tester,
+  ) async {
     final harness = await showMessage(tester);
     await followWriter(tester, harness);
     await tester.tap(find.text('Builder').first);
     await settle(tester);
     expect(selected(harness), 'a1');
     expect(harness.history.back, isNull);
-    expect(harness.history.forward, isNull);
+    expect(backTo('Writer'), findsNothing);
+    harness.history.goBack();
+    await settle(tester);
+    expect(selected(harness), 'a2');
+    expect(backTo('Builder'), findsOneWidget, reason: 'followed there');
   });
 
   testWidgets('Settings opens beside the conversation, which keeps its way '
@@ -228,6 +235,10 @@ void main() {
     await tester.tap(find.bySemanticsLabel('Settings'));
     await settle(tester);
     expect(harness.history.back, back);
+    // The chip goes back to Builder, past Settings opened meanwhile.
+    await tester.tap(backTo('Builder'));
+    await settle(tester);
+    expect(selected(harness), 'a1');
   });
 
   testWidgets('an agent deleted meanwhile has no chip', (tester) async {

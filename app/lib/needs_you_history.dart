@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter/widgets.dart';
 
+import 'account_join.dart' show joinPlatform;
 import 'app_dock.dart' show openAppsTab;
 import 'apps.dart' show undoAppAccess;
 import 'ask_card.dart'
@@ -20,6 +21,7 @@ import 'chats.dart' show ChatGlyph, chatTitle, openChat;
 import 'command_card.dart' show commandRunLine, commandSummary;
 import 'controls.dart';
 import 'explorer.dart' show openFile;
+import 'needs_you_focus.dart' show openOverStage;
 import 'needs_you_alerts.dart' show withheldTitle;
 import 'find.dart' show FindScope;
 import 'forms.dart' show AgentSettingsForm;
@@ -363,8 +365,50 @@ String? _settingsPlace(NeedsYouRecord record) => switch (record.kind) {
     'secrets#recovery-key',
   NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_PROTECTED_PLACE =>
     'device#permissions',
+  // The account it asked to join.
+  NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_SERVER_JOIN => 'account',
   _ => null,
 };
+
+/// Whether [record] is a computer's request to join the account, once it
+/// stopped waiting: Claktory's sentence for how it ended, with where it
+/// asked from and what it called itself.
+bool _ofJoin(NeedsYouRecord record) =>
+    record.kind == NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_SERVER_JOIN;
+
+/// How a request to join was answered, as its card said it: "Approved on
+/// Matt's iPhone", "Declined"; null for one that ended unanswered, which
+/// its title says, and for every other record.
+String? _joinOutcome(NeedsYouRecord record) {
+  if (!_ofJoin(record)) return null;
+  final by = record.serverJoin.answeredBy.replaceAll(RegExp(r'\s+'), ' ');
+  final on = by.trim().isEmpty ? '' : ' on ${visibleCodes(by.trim())}';
+  return switch (record.outcome) {
+    NeedsYouOutcome.NEEDS_YOU_OUTCOME_APPROVED => 'Approved$on',
+    NeedsYouOutcome.NEEDS_YOU_OUTCOME_DENIED => 'Declined$on',
+    _ => '',
+  };
+}
+
+/// Where a request to join came from, as the account service saw it
+/// ("Hetzner · 203.0.113.7 · Falkenstein, Germany"), and what the computer
+/// called itself ("It calls itself “build-1” · Linux"): its own words, set
+/// apart, never a title. Empty where the service didn't say.
+({String seen, String says}) _joinFacts(NeedsYouRecord record) {
+  if (!_ofJoin(record)) return (seen: '', says: '');
+  final join = record.serverJoin;
+  String shown(String text) =>
+      visibleCodes(text.replaceAll(RegExp(r'\s+'), ' ').trim());
+  final seen = [
+    for (final part in [join.network, join.ip, join.place])
+      if (part.trim().isNotEmpty) shown(part),
+  ].join(' · ');
+  final said = [
+    if (join.name.trim().isNotEmpty) '“${shown(join.name)}”',
+    if (join.platform.trim().isNotEmpty) shown(joinPlatform(join.platform)),
+  ].join(' · ');
+  return (seen: seen, says: said.isEmpty ? '' : 'It calls itself $said');
+}
 
 /// The change Undo undoes: an app access change's or a model change's; ""
 /// for none (a declined card, another kind).
@@ -417,6 +461,7 @@ String historyOutcome(NeedsYouRecord record, {String? agent, String? subject}) {
     return words;
   }
   if (_commandOutcome(record) case final words?) return words;
+  if (_joinOutcome(record) case final words?) return words;
   return _outcome(record, agent: agent);
 }
 
@@ -557,6 +602,11 @@ String? _secretOutcome(
     NeedsYouSecretOutcome.NEEDS_YOU_SECRET_OUTCOME_GENERATED =>
       record.secretToNoOne ? 'Generated $given, $to' : 'Generated $given',
     NeedsYouSecretOutcome.NEEDS_YOU_SECRET_OUTCOME_IMPORTED => 'Imported, $to',
+    // It gave one: which; still with it, or ended otherwise, left
+    // to it.
+    NeedsYouSecretOutcome.NEEDS_YOU_SECRET_OUTCOME_ADMIN
+        when record.secretGivenName.isNotEmpty =>
+      '${subject ?? 'The admin agent'} gave ${record.secretGivenName}',
     NeedsYouSecretOutcome.NEEDS_YOU_SECRET_OUTCOME_ADMIN =>
       'Left to ${subject ?? 'the admin agent'}',
     _ => null,
@@ -695,6 +745,11 @@ class HistoryRow extends StatelessWidget {
             record.agentReason.isNotEmpty
         ? '${agentName ?? 'An agent'}: “${proseCodes(_shortened(record.agentReason, 300))}”'
         : '';
+    // Why the admin agent gave the secret it chose, in its words.
+    final why = record.secretGivenWhy.isEmpty
+        ? ''
+        : '${workspace.agents.where((agent) => agent.id == record.subjectAgentId).firstOrNull?.name ?? 'The admin agent'}: '
+              '“${proseCodes(_shortened(record.secretGivenWhy, 300))}”';
     final undo =
         _changeOf(record).isNotEmpty &&
             !record.undone &&
@@ -704,6 +759,7 @@ class HistoryRow extends StatelessWidget {
         : null;
     final decided = record.decidedMs.toInt();
     final where = historyWhere(record);
+    final join = _joinFacts(record);
     return Semantics(
       button: true,
       hint: where,
@@ -740,6 +796,12 @@ class HistoryRow extends StatelessWidget {
                                 .NEEDS_YOU_RECORD_KIND_RECOVERY_KEY_CHANGED
                       ? ExtensionGlyph(
                           icon: 'key-round',
+                          name: '',
+                          color: palette.textMuted,
+                        )
+                      : _ofJoin(record)
+                      ? ExtensionGlyph(
+                          icon: 'server',
                           name: '',
                           color: palette.textMuted,
                         )
@@ -852,6 +914,16 @@ class HistoryRow extends StatelessWidget {
                           color: palette.textMuted,
                         ),
                       ),
+                    for (final fact in [join.seen, join.says])
+                      if (fact.isNotEmpty)
+                        Text(
+                          fact,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyles.caption.copyWith(
+                            color: palette.textMuted,
+                          ),
+                        ),
                     if (excerpt.isNotEmpty)
                       Text(
                         '“$excerpt”',
@@ -883,6 +955,16 @@ class HistoryRow extends StatelessWidget {
                         style: TextStyles.caption.copyWith(
                           color: palette.textMuted,
                           fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    if (why.isNotEmpty)
+                      Text(
+                        why,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyles.caption.copyWith(
+                          color: palette.textMuted,
+                          fontStyle: FontStyle.italic,
                         ),
                       ),
                     if (failed.isNotEmpty)
@@ -955,10 +1037,13 @@ String historyWho(Workspace workspace, NeedsYouRecord record) {
           record.agentId.isEmpty) ||
       // A change to an app's access the person made, or an undo.
       (_ofApp(record) && record.agentId.isEmpty) ||
-      _settingsPlace(record) != null;
+      (_settingsPlace(record) != null && !_ofJoin(record));
   final alert = record.kind == NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_ALERT;
   return yours
       ? 'You'
+      // A computer's request to join: Claktory's own record.
+      : _ofJoin(record)
+      ? 'Claktory'
       // Claktory's own alert, by the name it was sent with.
       : alert && record.agentId.isEmpty
       ? (record.alert.fromName.isEmpty ? 'Claktory' : record.alert.fromName)
@@ -1004,18 +1089,18 @@ String historyEnded(Workspace workspace, NeedsYouRecord record) {
 /// Where opening [record] goes ([openHistoryRecord]), as its button or
 /// hint says it.
 String historyWhere(NeedsYouRecord record) => record.chatId.isNotEmpty
-    ? 'Open chat'
+    ? 'Go to chat'
     : record.kind == NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_REPORT_TYPE
     ? 'Show what crosses'
     : _opensApp(record)
     ? 'Show in Apps'
     : _ofPipe(record)
-    ? 'Open pipe'
+    ? 'Go to pipe'
     : _settingsPlace(record) != null
     ? 'Open Settings'
     : _ofSeal(record) && record.sealedPath.isNotEmpty
     ? 'Open file'
-    : 'Open conversation';
+    : 'Go to conversation';
 
 /// Opens the conversation [record]'s card is in, at the card when it's
 /// still there (seq 0: at its end), or the chat.
@@ -1112,10 +1197,11 @@ void openHistoryRecord(BuildContext context, NeedsYouRecord record) {
 }
 
 /// Opens the file [agentId] sealed ([path]) in a viewer beside that agent's
-/// conversation, which says how it stands against its seals; beside the
+/// conversation (in focus mode, over its stage), which says how it stands against its seals; beside the
 /// selected agent's once the sealing agent is gone. On a phone, a page over
 /// what shows, for Back.
 void _openSealed(BuildContext context, String agentId, String path) {
+  if (openOverStage(context, path, agentId: agentId)) return;
   final backend = AppScope.of(context);
   if (backend.workspace.agent(agentId) == null) {
     openFile(context, path);

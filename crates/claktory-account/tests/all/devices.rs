@@ -52,7 +52,7 @@ async fn a_device_signs_in_with_its_key_and_finds_the_accounts_claktories() {
     assert_eq!((answer.status, answer.error().as_str()), (401, "unauthorized"), "not signed in yet");
     let account: DeviceAccount = instance.device_signed(&phone, "POST", "/v1/devices/sign-in/verify", Some(&verify), None).await.json();
     let expected =
-        DeviceAccount { account_id: signed_in.account_id.clone(), email: "matt@example.com".into(), name: "Matt's iPhone".into() };
+        DeviceAccount { account_id: signed_in.account_id.clone(), email: "matt@example.com".into(), name: "Matt's iPhone".into(), vouched: false };
     assert_eq!(account, expected);
     instance.advance(1);
     assert_eq!(instance.device_signed(&phone, "GET", "/v1/devices/me", None, None).await.json::<DeviceAccount>(), expected);

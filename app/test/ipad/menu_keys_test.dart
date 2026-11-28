@@ -198,12 +198,14 @@ void main() {
       onNo: (reason) async {},
     );
     await settle(tester);
-    // In the card's field: ⌘⇧C is left to it, Context stays as it was.
-    await tester.tap(
+    // In the card's field, with words in it: ⌘⇧C is left to it, Context
+    // stays as it was.
+    await tester.enterText(
       find.descendant(
         of: find.byType(FocusStage),
         matching: find.byType(EditableText),
       ),
+      'Which one?',
     );
     await settle(tester);
     expect(_menu['focus.context'], isFalse);

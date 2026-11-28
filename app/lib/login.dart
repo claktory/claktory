@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:developer' as developer;
 
+import 'package:flutter/gestures.dart' show TapGestureRecognizer;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -591,6 +592,7 @@ class _ProviderCardState extends State<ProviderCard> {
     final product = switch (widget.provider.id) {
       'anthropic' => 'Claude ',
       'openai-codex' => 'ChatGPT ',
+      'grok' => 'Grok ',
       _ => '',
     };
     return 'Add another ${product}subscription';
@@ -770,6 +772,10 @@ class _ProviderCardState extends State<ProviderCard> {
             const SizedBox(height: Space.m),
             ProviderModels(provider: provider),
           ],
+          if (provider.id == 'gemini') ...[
+            const SizedBox(height: Space.m),
+            const _GeminiNotes(),
+          ],
           if (flow != null) ...[
             const SizedBox(height: Space.l),
             Container(height: 1, color: palette.hairline),
@@ -805,6 +811,75 @@ class _ProviderCardState extends State<ProviderCard> {
             ),
         ],
       ),
+    );
+  }
+}
+
+/// Where a Gemini key comes from, and what Google does with what agents send
+/// on its free tier.
+class _GeminiNotes extends StatefulWidget {
+  const _GeminiNotes();
+
+  static const keysUrl = 'https://aistudio.google.com/app/api-keys';
+
+  @override
+  State<_GeminiNotes> createState() => _GeminiNotesState();
+}
+
+class _GeminiNotesState extends State<_GeminiNotes> {
+  late final _tap = TapGestureRecognizer()
+    ..onTap = () => AppScope.scope(context).login.open(_GeminiNotes.keysUrl);
+  var _hovered = false;
+
+  @override
+  void dispose() {
+    _tap.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final caption = TypeScale.of(context).caption
+        .copyWith(color: palette.textMuted);
+    final link = _hovered ? palette.text : palette.textMuted;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text.rich(
+          TextSpan(
+            style: caption,
+            children: [
+              const TextSpan(text: 'Get a key in '),
+              TextSpan(
+                text: 'Google AI Studio',
+                recognizer: _tap,
+                mouseCursor: SystemMouseCursors.click,
+                onEnter: (_) => setState(() => _hovered = true),
+                onExit: (_) => setState(() => _hovered = false),
+                style: TextStyle(
+                  color: link,
+                  fontWeight: FontWeight.w500,
+                  decoration: TextDecoration.underline,
+                  decorationColor: link,
+                ),
+              ),
+              const TextSpan(
+                text:
+                    '. Google AI Pro and Ultra include monthly Google Cloud '
+                    'credits that pay for it.',
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: Space.xs),
+        Text(
+          "On Google's free tier, Google may use what your agents send to "
+          'improve its products, and people at Google may read it. On a '
+          "paid key, it doesn't.",
+          style: caption,
+        ),
+      ],
     );
   }
 }

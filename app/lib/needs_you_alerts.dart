@@ -479,7 +479,7 @@ class _AlertLine extends StatelessWidget {
               child: Align(
                 alignment: AlignmentDirectional.centerStart,
                 child: _QuietButton(
-                  label: 'Open conversation',
+                  label: 'Go to conversation',
                   onPressed: () => _open(context),
                 ),
               ),
@@ -559,7 +559,7 @@ class _AlertLine extends StatelessWidget {
     if (!opens) return row;
     return Semantics(
       button: true,
-      hint: 'Open conversation',
+      hint: 'Go to conversation',
       child: Pressable(
         onTap: () => _open(context),
         builder: (context, hovered) => DecoratedBox(

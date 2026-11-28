@@ -393,6 +393,12 @@ enum OutgoingState {
 
 /// A message written here that hasn't come back in the feed yet: kept
 /// encrypted on this device until it does.
+/// Refusals a person's message is sent again after, as a new one
+/// ([ChatThread.sendAgain]): a removed device was still in the chat, the
+/// home didn't list this device, or the friend's key changed and the
+/// person hadn't seen it yet.
+const sentAgainAfter = {'removedDevice', 'notListed', 'unencryptable'};
+
 class OutgoingMessage {
   OutgoingMessage({
     required this.clientId,
@@ -1008,6 +1014,14 @@ class ChatThread extends ChangeNotifier {
     _changed();
     await e2ee.retry(message.clientId);
     await _refresh();
+  }
+
+  /// Sends a refused [message] again as a new one, sealed afresh: what
+  /// stopped it ([sentAgainAfter]) is past once [canSend].
+  Future<void> sendAgain(OutgoingMessage message) async {
+    if (!outgoing.contains(message) || !canSend) return;
+    await discard(message);
+    await send(message.text);
   }
 
   /// Takes [message] out (it was refused, or the person gives up on it;

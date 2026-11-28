@@ -139,6 +139,8 @@ fn maker_and_name(model: &str) -> Option<(&str, &str)> {
         "openai-codex" => Some(("openai", id)),
         // The Grok subscription's models are xAI's, as OpenRouter names them.
         "grok" => Some(("x-ai", id)),
+        // Gemini's models are Google's, as OpenRouter names them.
+        "gemini" => Some(("google", id)),
         _ => Some((provider, id)),
     }
 }
@@ -781,6 +783,7 @@ mod tests {
         assert_eq!(kind("openai-codex/gpt-5.6-sol"), kind("openrouter/openai/gpt-5.6-sol"));
         assert_eq!(kind("openai-codex/gpt-5.6-sol"), kind("openai/gpt-5.6-sol"));
         assert_eq!(kind("grok/grok-4.7"), kind("openrouter/x-ai/grok-4.7"));
+        assert_eq!(kind("gemini/gemini-4-neon"), kind("openrouter/google/gemini-4-neon"));
         assert_ne!(kind("anthropic/claude-opus-4-7"), kind("openrouter/anthropic/claude-opus-4.7-fast"));
         assert_eq!(kind("openrouter/anthropic/claude-opus-4.7:batch"), None);
     }

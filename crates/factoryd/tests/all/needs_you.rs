@@ -351,7 +351,7 @@ async fn history_says_where_a_procedure_ended_and_how_a_secret_was_given() {
             false,
         ),
         ("Left to Rivet", "approved", "", "", true),
-        ("Rivet found it", "granted", "", "Cloudflare", true),
+        ("Rivet found it", "granted", r#"{"name":"Rivet found it","given_why":"The only Cloudflare token."}"#, "Cloudflare", true),
         ("Dismissed", "dismissed", "", "", false),
     ];
     for (at, (name, state, new_secret, given_name, passed)) in requests.iter().enumerate() {
@@ -397,7 +397,10 @@ async fn history_says_where_a_procedure_ended_and_how_a_secret_was_given() {
     assert_eq!(secret("Imported"), (Outcome::Approved, Secret::Imported, "Imported", "", false));
     assert_eq!(secret("Imported for no one"), (Outcome::Approved, Secret::Imported, "Imported for no one", "", true));
     assert_eq!(secret("Left to Rivet"), (Outcome::Approved, Secret::Admin, "", "rivet", false));
-    assert_eq!(secret("Rivet found it"), (Outcome::Approved, Secret::Admin, "", "rivet", false));
+    assert_eq!(secret("Rivet found it"), (Outcome::Approved, Secret::Admin, "Cloudflare", "rivet", false));
+    // Which secret Rivet gave, and its words on why; nothing while it's still with Rivet.
+    assert_eq!(record("Rivet found it").secret_given_why, "The only Cloudflare token.");
+    assert_eq!(record("Left to Rivet").secret_given_why, "");
     assert_eq!(secret("Dismissed"), (Outcome::Dismissed, Secret::Unspecified, "", "", false));
     // Every other card says nothing of steps or secrets.
     assert_eq!((record("Gave").step, record("All done").secret_outcome()), (0, Secret::Unspecified));

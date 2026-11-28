@@ -23,6 +23,126 @@ use tokio_tungstenite::tungstenite::Message as Frame;
 use crate::Failure;
 use crate::sandbox::Sandbox;
 
+/// What the driver talks to: one of claktory-qa's sandboxes, or Claktory
+/// Dev, as its test person. Never the real Claktory: no name reaches it.
+pub enum Target {
+    Sandbox(Box<Sandbox>),
+    Dev(Dev),
+}
+
+/// Claktory Dev, found from factoryd's own rules for where it lives and
+/// which port it answers on: nothing given on the command line decides it.
+pub struct Dev {
+    home: std::path::PathBuf,
+    port: u16,
+}
+
+/// The name that picks Claktory Dev.
+pub const DEV: &str = "dev";
+
+impl Target {
+    /// `dev`, or the sandbox called `name`.
+    pub fn find(name: &str) -> Result<Target, Failure> {
+        if name == DEV {
+            return Dev::find().map(Target::Dev);
+        }
+        crate::sandbox::find(name).map(|sandbox| Target::Sandbox(Box::new(sandbox)))
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            Target::Sandbox(sandbox) => &sandbox.name,
+            Target::Dev(_) => DEV,
+        }
+    }
+
+    /// How a sentence names it.
+    pub fn shown(&self) -> String {
+        match self {
+            Target::Sandbox(sandbox) => format!("The sandbox {}", sandbox.name),
+            Target::Dev(_) => "Claktory Dev".to_owned(),
+        }
+    }
+
+    fn port(&self) -> u16 {
+        match self {
+            Target::Sandbox(sandbox) => sandbox.port,
+            Target::Dev(dev) => dev.port,
+        }
+    }
+
+    /// The token that lets it in as the person: the test person's file in
+    /// its own home, which only a backend built with qa-person writes; a
+    /// sandbox from a commit before that, its machine's pairing code's.
+    fn token(&self) -> Result<String, Failure> {
+        let read = |path: std::path::PathBuf| std::fs::read_to_string(path).ok().map(|token| token.trim().to_owned());
+        match self {
+            Target::Sandbox(sandbox) => Ok(read(sandbox.home().join(PERSON_TOKEN))
+                .or_else(|| {
+                    let code = std::fs::read_to_string(sandbox.home().join("remote/local-pairing")).ok()?;
+                    code.trim().split(['?', '&']).find_map(|part| part.strip_prefix("t=").map(str::to_owned))
+                })
+                .unwrap_or_default()),
+            Target::Dev(dev) => read(dev.home.join(PERSON_TOKEN)).filter(|token| !token.is_empty()).ok_or_else(|| {
+                Failure::refused(
+                    "Claktory Dev has no test person: its backend wasn't built with one. scripts/dev.sh backend builds it with it.",
+                )
+            }),
+        }
+    }
+}
+
+/// The test person's token, in a Claktory's home.
+const PERSON_TOKEN: &str = "qa-person-token";
+
+impl Dev {
+    fn find() -> Result<Dev, Failure> {
+        let (Some(home), Some(real)) = (factoryd::home::instance_root(true), factoryd::home::instance_root(false)) else {
+            return Err(Failure::failed("Can't find your home folder: HOME isn't set."));
+        };
+        let port = factoryd::home::instance_in(true, home.clone()).addr.port();
+        let real_port = factoryd::home::instance_in(false, real.clone()).addr.port();
+        // $HOME can be set to anything: the account's own home counts too.
+        let reals: Vec<std::path::PathBuf> = std::iter::once(real).chain(account_home().map(|home| home.join(".factory"))).collect();
+        Dev::checked(home, port, &reals, real_port)
+    }
+
+    /// Claktory Dev at `home` on `port`, unless either is the real
+    /// Claktory's (one of `reals`, `real_port`).
+    fn checked(home: std::path::PathBuf, port: u16, reals: &[std::path::PathBuf], real_port: u16) -> Result<Dev, Failure> {
+        let canonical = |path: &std::path::Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        if reals.iter().any(|real| canonical(&home) == canonical(real)) || port == real_port {
+            return Err(Failure::refused("That's the real Claktory: claktory-qa never acts as the person there."));
+        }
+        Ok(Dev { home, port })
+    }
+}
+
+/// The account's home folder as the system has it, whatever $HOME says.
+#[cfg(unix)]
+fn account_home() -> Option<std::path::PathBuf> {
+    // SAFETY: getpwuid_r fills `entry` from `buffer`, both ours and big
+    // enough; its home is copied before either goes away.
+    unsafe {
+        let mut entry: libc::passwd = std::mem::zeroed();
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        let mut buffer = vec![0 as libc::c_char; 16 * 1024];
+        if libc::getpwuid_r(libc::getuid(), &mut entry, buffer.as_mut_ptr(), buffer.len(), &mut found) != 0
+            || found.is_null()
+            || entry.pw_dir.is_null()
+        {
+            return None;
+        }
+        let home = std::ffi::CStr::from_ptr(entry.pw_dir).to_str().ok()?;
+        Some(std::path::PathBuf::from(home))
+    }
+}
+
+#[cfg(not(unix))]
+fn account_home() -> Option<std::path::PathBuf> {
+    None
+}
+
 static POOL: LazyLock<DescriptorPool> = LazyLock::new(|| {
     DescriptorPool::decode(include_bytes!(concat!(env!("OUT_DIR"), "/factory.bin")).as_ref()).expect("the protocol's descriptors")
 });
@@ -175,30 +295,27 @@ pub struct Connection {
     held: std::collections::VecDeque<ServerMessage>,
     /// The Workspace as the backend last sent it.
     pub workspace: v1::Workspace,
+    /// Who the backend let it in as (Welcome.device_id).
+    pub connected_as: String,
 }
 
 /// How long to wait for an answer.
 const ANSWER_WAIT: Duration = Duration::from_secs(30);
 
 impl Connection {
-    pub async fn open(sandbox: &Sandbox) -> Result<Connection, Failure> {
-        let address = format!("127.0.0.1:{}", sandbox.port);
-        let down =
-            |why: String| Failure::unreachable(format!("The sandbox {} isn't running ({why}): `claktory-qa up` starts one.", sandbox.name));
+    pub async fn open(target: &Target) -> Result<Connection, Failure> {
+        let address = format!("127.0.0.1:{}", target.port());
+        let name = target.name();
+        let down = |why: String| match target {
+            Target::Sandbox(_) => Failure::unreachable(format!("The sandbox {name} isn't running ({why}): `claktory-qa up` starts one.")),
+            Target::Dev(_) => Failure::unreachable(format!("Claktory Dev isn't running ({why}): scripts/dev.sh backend starts it.")),
+        };
+        let token = target.token()?;
         let stream = TcpStream::connect(&address).await.map_err(|error| down(error.to_string()))?;
         let (socket, _) =
             tokio_tungstenite::client_async(format!("ws://{address}"), stream).await.map_err(|error| down(error.to_string()))?;
-        // The QA person's token (factoryd's qa-person feature), or,
-        // from a commit before it, this machine's pairing code's.
-        let token = std::fs::read_to_string(sandbox.home().join("qa-person-token"))
-            .ok()
-            .map(|token| token.trim().to_owned())
-            .or_else(|| {
-                let code = std::fs::read_to_string(sandbox.home().join("remote/local-pairing")).ok()?;
-                code.trim().split(['?', '&']).find_map(|part| part.strip_prefix("t=").map(str::to_owned))
-            })
-            .unwrap_or_default();
-        let mut connection = Connection { socket, next: 1, held: Default::default(), workspace: v1::Workspace::default() };
+        let mut connection =
+            Connection { socket, next: 1, held: Default::default(), workspace: v1::Workspace::default(), connected_as: String::new() };
         let hello = v1::Hello {
             protocol_version: factory_protocol::PROTOCOL_VERSION,
             client_version: format!("claktory-qa {}", env!("CARGO_PKG_VERSION")),
@@ -210,10 +327,13 @@ impl Connection {
         while !(welcomed && has_workspace) {
             let message = connection.receive(ANSWER_WAIT).await?.ok_or_else(|| down("it closed the connection".to_owned()))?;
             match message.body {
-                Some(Body::Welcome(_)) => welcomed = true,
+                Some(Body::Welcome(welcome)) => {
+                    connection.connected_as = welcome.device_id;
+                    welcomed = true;
+                }
                 Some(Body::Workspace(_)) => has_workspace = true,
                 Some(Body::Error(error)) => {
-                    return Err(Failure::refused(format!("The sandbox turned claktory-qa away: {}", error.message)));
+                    return Err(Failure::refused(format!("{} turned claktory-qa away: {}", target.shown(), error.message)));
                 }
                 _ => {}
             }
@@ -381,6 +501,30 @@ mod tests {
         }
         assert!(encode("SetAccountService", &json!({"url": "http://127.0.0.1:7600"}), 1).is_ok());
         assert!(encode("SetRemoteAccess", &json!({"relays": ["http://127.0.0.1:9/"], "set_relays": true}), 1).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dev_is_never_the_real_claktory() {
+        let dir = std::env::temp_dir().join(format!("claktory-qa-dev-{}", std::process::id()));
+        let (dev, real) = (dir.join(".factory-dev"), dir.join(".factory"));
+        std::fs::create_dir_all(&dev).expect("dev");
+        std::fs::create_dir_all(&real).expect("real");
+        assert!(account_home().is_some_and(|home| home.is_dir()), "the account's own home");
+        let refused = |result: Result<Dev, Failure>| result.err().map(|failure| failure.exit);
+        let reals = [dir.join("elsewhere/.factory"), real.clone()];
+        assert_eq!(refused(Dev::checked(real.clone(), 7421, &reals, 7420)), Some(3), "the real home");
+        assert_eq!(refused(Dev::checked(dir.join(".factory/../.factory"), 7421, &reals, 7420)), Some(3), "the real home, written otherwise");
+        let linked = dir.join("linked");
+        std::os::unix::fs::symlink(&real, &linked).expect("link");
+        assert_eq!(refused(Dev::checked(linked, 7421, &reals, 7420)), Some(3), "a link to the real home, from a $HOME made up");
+        assert_eq!(refused(Dev::checked(dev.clone(), 7420, &reals, 7420)), Some(3), "the real port");
+        let found = Dev::checked(dev.clone(), 7421, &reals, 7420).expect("dev");
+        let target = Target::Dev(found);
+        assert_eq!(target.token().err().map(|failure| failure.exit), Some(3), "no test person in its home: refused, never another token");
+        std::fs::write(dev.join(PERSON_TOKEN), "t0k\n").expect("token");
+        assert_eq!(target.token().ok().as_deref(), Some("t0k"));
+        std::fs::remove_dir_all(&dir).expect("clean up");
     }
 
     #[test]

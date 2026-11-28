@@ -4,6 +4,7 @@
 // or nothing, with the digest shown) and Decline (DecideAppAccess), and each
 // decided state.
 import 'package:factory_app/app_access_card.dart';
+import 'package:factory_app/controls.dart' show Button;
 import 'package:factory_app/inbox.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:fixnum/fixnum.dart';
@@ -276,18 +277,21 @@ void main() {
     expect(decide.reply, isFalse);
   });
 
-  testWidgets('a typed comment: one Submit, a reply that allows nothing '
-      '(#370)', (tester) async {
+  testWidgets('a typed comment: Approve is off, since it allows exactly what '
+      'it shows; Reply sends the words, allowing nothing', (tester) async {
     final harness = await _card(tester, _access());
     await tester.enterText(_comment, ' Only Activity, please. ');
     await settle(tester);
-    expect(find.text('Approve'), findsNothing);
-    expect(find.text('Decline'), findsNothing);
     expect(
-      find.text('Submit sends your words instead of approving.'),
+      tester.widget<Button>(find.widgetWithText(Button, 'Approve')).onPressed,
+      isNull,
+    );
+    expect(find.text('Decline'), findsOneWidget);
+    expect(
+      find.text("Approve can't take words here. Reply sends them."),
       findsOneWidget,
     );
-    await _tap(tester, 'Submit');
+    await _tap(tester, 'Reply');
     final decide = harness.last.decideAppAccess;
     expect(decide.reply, isTrue);
     // An older backend that ignores reply declines it.
@@ -296,7 +300,7 @@ void main() {
     expect(decide.comment, 'Only Activity, please.');
   });
 
-  testWidgets('Return in the comment is Submit, never Approve', (tester) async {
+  testWidgets('Return in the comment is Reply, never Approve', (tester) async {
     final harness = await _card(tester, _access());
     await tester.enterText(_comment, 'Not the conversations.');
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);

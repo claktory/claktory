@@ -9,7 +9,10 @@ import 'package:factory_app/device_account.dart'
     show AccountServiceError, AccountServiceUnreachable, DeviceAccount;
 import 'package:factory_app/device_approval.dart';
 import 'package:factory_app/move_approval.dart';
+import 'package:factory_app/people/people_view.dart' show PeopleView;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -135,9 +138,17 @@ void main() {
   });
   tearDown(() => deviceApprover = approver);
 
-  Future<Harness> show(WidgetTester tester, _FakeApprovals approvals) async {
-    final harness = Harness(Workspace(settings: Settings(name: 'Studio')))
-      ..backend.allowedWord = _word;
+  Future<Harness> show(
+    WidgetTester tester,
+    _FakeApprovals approvals, {
+    bool people = false,
+  }) async {
+    final harness = Harness(
+      Workspace(
+        settings: Settings(name: 'Studio'),
+        extensions: [if (people) Extension(id: 'dm', name: 'Direct messages')],
+      ),
+    )..backend.allowedWord = _word;
     await harness.show(
       tester,
       home: SingleChildScrollView(
@@ -377,6 +388,46 @@ void main() {
       find.text("Can't reach your account right now, so nothing was decided."),
       findsOneWidget,
     );
+  });
+
+  testWidgets("a device the account's Messages don't list yet says how to "
+      'add it, and opens People where People is; another answer clears it', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final approvals = _FakeApprovals([_json()])
+      ..refuse = const AccountServiceError(403, 'not_on_messages_devices', '');
+    await show(tester, approvals, people: true);
+    await tester.tap(_button('Approve move…'));
+    await settle(tester);
+    expect(
+      find.text(
+        'First add this Mac to Your devices in People: on a device already '
+        'there, choose Add a device… in People. Then approve this again.',
+      ),
+      findsOneWidget,
+    );
+    await tester.tap(_button('Open People'));
+    await pumpFrames(tester);
+    expect(find.byType(PeopleView), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await pumpFrames(tester);
+    approvals.refuse = const AccountServiceError(503, 'unavailable', '');
+    await tester.tap(_button('Approve move…'));
+    await settle(tester);
+    expect(_button('Open People'), findsNothing);
+    debugDefaultTargetPlatformOverride = null;
+  });
+
+  testWidgets('without People here, the words alone', (tester) async {
+    final approvals = _FakeApprovals([_json()])
+      ..refuse = const AccountServiceError(403, 'not_on_messages_devices', '');
+    await show(tester, approvals);
+    await tester.tap(_button('Approve move…'));
+    await settle(tester);
+    expect(find.textContaining('First add this'), findsOneWidget);
+    expect(_button('Open People'), findsNothing);
   });
 
   testWidgets('what the computer calls itself shows hidden characters by '

@@ -279,6 +279,7 @@ async fn serve_via<S: Stream>(stream: S, factory: Arc<Factory>, via: Via) -> Res
     let workspace_revision;
     let held_transcript: (String, String);
     let (platform, app_version);
+    let device_locale: (String, Vec<String>);
     let hello_id = loop {
         let frame = socket.next().await;
         let message = match read(&mut socket, frame).await? {
@@ -298,6 +299,7 @@ async fn serve_via<S: Stream>(stream: S, factory: Arc<Factory>, via: Via) -> Res
         workspace_revision = hello.workspace_revision.chars().take(64).collect::<String>();
         held_transcript = (hello.transcript_agent_id.chars().take(128).collect(), hello.transcript_revision.chars().take(64).collect());
         (platform, app_version) = (hello.platform.clone(), hello.client_version.clone());
+        device_locale = (hello.device_time_zone.clone(), hello.device_languages.clone());
         let knock = crate::remote::Knock {
             token: &hello.token,
             assertion: &hello.assertion,
@@ -330,6 +332,9 @@ async fn serve_via<S: Stream>(stream: S, factory: Arc<Factory>, via: Via) -> Res
                 }
                 Authorized::Refused => {
                     crate::diagnostics::turned_away(&factory, via_name, "unpaired");
+                    if crate::remote::device_removed(&factory.home, &peer.endpoint_id) {
+                        crate::activity::removed_knocked(&Arc::downgrade(&factory), &peer.endpoint_id);
+                    }
                     let reason = "This device is no longer allowed to connect. Add it again in Settings → Devices on the computer that runs Claktory.";
                     return reject(socket, message.id, ErrorCode::Unauthorized, reason).await;
                 }
@@ -363,7 +368,9 @@ async fn serve_via<S: Stream>(stream: S, factory: Arc<Factory>, via: Via) -> Res
             // The loopback port, which any user of this machine can reach:
             // the tool token (which only this user can read) lets an
             // agent's command in, held to Tool authority.
-            tracing::info!(client_version = %hello.client_version, "a command connected with the tool token");
+            if !crate::cli::is_probe(&hello.client_version) {
+                tracing::info!(client_version = %hello.client_version, "a command connected with the tool token");
+            }
             device = crate::remote::tool_session();
             authority = crate::authority::Authority::Tool;
         } else if factory.is_app_token(&hello.token) {
@@ -379,6 +386,16 @@ async fn serve_via<S: Stream>(stream: S, factory: Arc<Factory>, via: Via) -> Res
             };
             tracing::info!(client_version = %hello.client_version, kind = ?kind, "the Windows app connected with its token");
             authority = crate::authority::Authority::LocalUncontained;
+        } else if let Some(let_in) = crate::authority::test_person(&factory.home, &hello.token) {
+            // QA builds on the dev Claktory: an agent's command as the test
+            // person, while the dev Claktory holds nothing real.
+            if let Err(reason) = let_in {
+                tracing::info!(client_version = %hello.client_version, %reason, "turned the test person away");
+                return reject(socket, message.id, ErrorCode::Unauthorized, reason).await;
+            }
+            tracing::info!(client_version = %hello.client_version, "the test person connected");
+            device = crate::remote::test_person_session();
+            authority = crate::authority::Authority::TestPerson;
         } else if crate::authority::is_person_token(&factory.home, &hello.token) {
             // Test and QA builds only: their client as this computer's app.
             device = match factory.connect_local(&knock) {
@@ -407,13 +424,17 @@ async fn serve_via<S: Stream>(stream: S, factory: Arc<Factory>, via: Via) -> Res
     };
     let person = authority == crate::authority::Authority::Person;
     // The person's app, or the Windows app (which is theirs, held to less).
-    let app = authority != crate::authority::Authority::Tool;
+    let app = matches!(authority, crate::authority::Authority::Person | crate::authority::Authority::LocalUncontained);
     // Only an app let in counts as an app trying an updated backend: one
     // turned away (another user's, say), or an agent's command, can't make
     // an update roll back.
     if app {
         factory.health.connecting();
         crate::account::analytics::device_connected(&factory.store.db(), &device.device.id);
+        // The person's own device: its time zone and languages become the
+        // browser's while those aren't set, so a server's browser doesn't
+        // start in the server's own.
+        crate::browser_host::locale::offer(&factory, &device_locale.0, &device_locale.1);
     }
     let claktory = factory.identity();
     let welcome = Welcome {
@@ -428,6 +449,7 @@ async fn serve_via<S: Stream>(stream: S, factory: Arc<Factory>, via: Via) -> Res
             crate::authority::Authority::Person => crate::account::cannot_approve(&factory, account_key.as_deref(), !device.device.local),
             crate::authority::Authority::LocalUncontained => crate::authority::not_on_windows().1.to_owned(),
             crate::authority::Authority::Tool => crate::authority::person_only().1.to_owned(),
+            crate::authority::Authority::TestPerson => crate::authority::test_person_cannot_approve().to_owned(),
         },
     };
     send(&mut socket, hello_id, Body::Welcome(welcome)).await?;
@@ -436,10 +458,48 @@ async fn serve_via<S: Stream>(stream: S, factory: Arc<Factory>, via: Via) -> Res
     let remote = person && !device.device.local;
     // Where the person's messages come from: a paired device by its name,
     // this computer's own app by the computer's.
-    let from = if remote { device.device.name.clone() } else { crate::remote::machine_name().to_owned() };
+    let from = if remote || authority == crate::authority::Authority::TestPerson {
+        device.device.name.clone()
+    } else {
+        crate::remote::machine_name().to_owned()
+    };
     let sent_from = crate::transcript::device(&from, kind);
     let files = crate::explorer::Watches::watch(&factory);
+    let activity = {
+        let device_id = crate::activity::device_id(&device.device.id);
+        let device_name = if device.device.local || authority == crate::authority::Authority::Tool {
+            crate::remote::machine_name().to_owned()
+        } else {
+            device.device.name.clone()
+        };
+        // An agent's commands each connect for a moment: their rows are
+        // kept without sessions.
+        let session_id = if authority == crate::authority::Authority::Tool {
+            0
+        } else {
+            let path = match &via {
+                Via::Port | Via::App(_) => v1::SessionPath::ThisComputer,
+                Via::Tunnel(peer) if peer.loopback => v1::SessionPath::ThisComputer,
+                Via::Tunnel(peer) if peer.address.is_some() => v1::SessionPath::Direct,
+                Via::Tunnel(peer) if peer.claktory_relay => v1::SessionPath::Claktory,
+                Via::Tunnel(_) => v1::SessionPath::OtherRelay,
+            };
+            let shown = v1::ActivityDevice {
+                id: device_id.clone(),
+                name: device_name.clone(),
+                kind: kind as i32,
+                platform: platform.clone(),
+                added_ms: device.device.allowed_ms.unwrap_or(device.device.created),
+                ..v1::ActivityDevice::default()
+            };
+            crate::activity::start_session(&factory, &shown, peer.as_ref().map(|peer| peer.endpoint_id.as_str()).unwrap_or_default(), path)
+        };
+        crate::activity::Actor { device_id, device_name, session_id }
+    };
+    let session_id = activity.session_id;
     let version: String = app_version.chars().take(40).map(|c| if c.is_whitespace() || c == '=' { '_' } else { c }).collect();
+    // The supervisor's check, every minute, leaves no trace.
+    let probe = authority == crate::authority::Authority::Tool && crate::cli::is_probe(&app_version);
     let connection = Connection {
         remote,
         device: device.device.name.clone(),
@@ -455,7 +515,7 @@ async fn serve_via<S: Stream>(stream: S, factory: Arc<Factory>, via: Via) -> Res
         files,
         views: crate::apps::Viewer::new(&factory, &device.device.id),
         browser: crate::browser::Port::new(&factory, &device.device.id),
-        agent_browser: crate::browser_host::Port::new(&factory, &from),
+        agent_browser: crate::browser_host::Port::new(&factory, &from, activity.clone()),
         // An agent's command never stands for the person using Claktory.
         presence: factory.notify.connect(&device.device.id, if app { &platform } else { "" }),
         presentation: crate::presentation::Port::new(&factory, &device.device.id),
@@ -463,16 +523,20 @@ async fn serve_via<S: Stream>(stream: S, factory: Arc<Factory>, via: Via) -> Res
         dms: crate::dm_device::Port::new(),
         history: crate::history::Watch::new(&factory),
         watch: crate::watch::Port::new(&factory),
+        activity,
+        activity_watch: crate::activity::Watch::new(&factory),
         diagnostics: crate::diagnostics::Source::device(&device.device.id, from, kind as i32, platform, app_version),
     };
     let (id, since) = (device.device.id.clone(), std::time::Instant::now());
-    crate::diagnostics::record(
-        &factory,
-        crate::diagnostics::CONNECTION_AREA,
-        "connected",
-        &format!("device={id} via={via_name} app={version}"),
-        0,
-    );
+    if !probe {
+        crate::diagnostics::record(
+            &factory,
+            crate::diagnostics::CONNECTION_AREA,
+            "connected",
+            &format!("device={id} via={via_name} app={version}"),
+            0,
+        );
+    }
     let mut sent = if person {
         Workspaces::resuming(connection.workspace_patches, factory.resumes.clone(), &connection.binding, &connection.workspace_revision)
     } else {
@@ -486,6 +550,10 @@ async fn serve_via<S: Stream>(stream: S, factory: Arc<Factory>, via: Via) -> Res
         sent = sent.paced(crate::patch::REMOTE_EVERY, crate::patch::REMOTE_TEXT_EVERY);
     }
     let ended = session(&mut socket, &factory, connection, &mut sent, device.closed.clone(), device.refusal.clone()).await;
+    crate::activity::end_session(&factory, session_id);
+    if probe {
+        return Ok(());
+    }
     let how = match &ended {
         Ok(()) => "closed".to_owned(),
         Err(ConnectionError::Io(error) | ConnectionError::WebSocket(tungstenite::Error::Io(error))) => {
@@ -568,6 +636,10 @@ struct Connection {
     /// The conversation it watches without selecting it (WatchTranscript,
     /// #514).
     watch: crate::watch::Port,
+    /// Who it is in Device activity, and its session there.
+    activity: crate::activity::Actor,
+    /// What's new in Device activity while it watches.
+    activity_watch: crate::activity::Watch,
 }
 
 /// Requests in, events out, until the client leaves. `unpaired` is the
@@ -622,6 +694,9 @@ async fn session<S: Stream>(
                 // An agent's command sends only what its allowlist names, and
                 // the Windows app what `local_may` allows; the rest is
                 // refused before it's handled (windows-constraints.md §14).
+                // What it is for Device activity, named as things are before
+                // it changes them.
+                let described = message.body.as_ref().map(|body| crate::activity::describe(factory, body));
                 let refused = match connection.authority {
                     crate::authority::Authority::Person => None,
                     crate::authority::Authority::Tool => {
@@ -632,10 +707,20 @@ async fn session<S: Stream>(
                         .as_ref()
                         .is_some_and(|body| !crate::authority::local_may(factory, body))
                         .then(crate::authority::not_on_windows),
+                    crate::authority::Authority::TestPerson => match &message.body {
+                        Some(body) => crate::authority::test_person_may(factory, body).await.err().map(|why| (ErrorCode::PersonOnly, why)),
+                        None => None,
+                    },
                 };
                 if let Some((code, reason)) = refused {
+                    if let Some(crate::activity::Described::Row(entry) | crate::activity::Described::Attempt(entry)) = &described {
+                        crate::activity::record(factory, &connection.activity, entry, v1::ActivityOutcome::NotAllowed);
+                    }
                     out(socket, sent, message.id, error(code, reason)).await?;
                     continue;
+                }
+                if let Some(crate::activity::Described::Opened(place, name)) = &described {
+                    crate::activity::opened(factory, connection.activity.session_id, place, name);
                 }
                 // A file is read on its own and answered when it's ready.
                 // It changes nothing, so nothing goes before its answer.
@@ -671,7 +756,15 @@ async fn session<S: Stream>(
                 let deciding = crate::answered_on::before(factory, body.as_ref());
                 let reconnect = connection.remote
                     && crate::dm_device::reconnect_signed_in(factory, &connection.endpoint_id, connection.account_key.as_deref(), body.as_ref());
+                let is_read_alerts = matches!(body, Some(client_message::Body::ReadAlerts(_)));
                 let reply = handle(factory, body, &connection, &mut vault_session).await;
+                match (&described, crate::activity::outcome(&reply, is_read_alerts)) {
+                    (Some(crate::activity::Described::Row(entry)), outcome) => crate::activity::record(factory, &connection.activity, entry, outcome),
+                    (Some(crate::activity::Described::Attempt(entry)), outcome) if outcome != v1::ActivityOutcome::Done => {
+                        crate::activity::record(factory, &connection.activity, entry, outcome);
+                    }
+                    _ => {}
+                }
                 crate::answered_on::after(factory, deciding, &connection.zoom_device, &connection.sent_from.device);
                 // Deliver what the request changed before answering it, so a
                 // client that sees the ack also sees the new state.
@@ -694,6 +787,7 @@ async fn session<S: Stream>(
             body = connection.dictations.next() => out(socket, sent, 0, body).await?,
             body = connection.dms.next() => out(socket, sent, 0, body).await?,
             body = connection.history.next() => out(socket, sent, 0, body).await?,
+            body = connection.activity_watch.next() => out(socket, sent, 0, body).await?,
             frames = connection.watch.next(factory) => {
                 for frame in frames {
                     forward(socket, sent, frame).await?;
@@ -863,13 +957,14 @@ async fn handle(
         Some(Request::SendMessage(request)) if request.voice && request.checklist_item != 0 => {
             Err(RequestError::Checklist("Type your reply. Voice messages can't be used here.".to_owned()))
         }
-        Some(Request::SendMessage(request)) if request.voice => crate::speech::voice::send(
+        Some(Request::SendMessage(request)) if request.voice => crate::speech::voice::send_from(
             factory,
             &request.agent_id,
             &request.text,
             Some(connection.sent_from.clone()),
             &request.client_id,
             &request.attachments,
+            Some(crate::activity::origin::Origin::of(&connection.activity)),
         ),
         Some(Request::SendMessage(request)) => factory.send_message_about(
             &request.agent_id,
@@ -878,6 +973,7 @@ async fn handle(
             &request.client_id,
             &request.attachments,
             (request.checklist_item != 0).then_some((request.checklist_agent_id.as_str(), request.checklist_item)),
+            Some(crate::activity::origin::Origin::of(&connection.activity)),
         ),
         Some(Request::StopAgent(request)) => factory.stop_agent(&request.agent_id),
         Some(Request::DeleteAgent(request)) => factory.delete_agent(&request.agent_id).await,
@@ -898,6 +994,10 @@ async fn handle(
         Some(Request::SetZoom(request)) => factory.set_zoom(&connection.zoom_device, request.zoom).await,
         Some(Request::ConfirmDevice(request)) => factory.confirm_device(&connection.zoom_device, &connection.endpoint_id, &request).await,
         Some(Request::RestoreSettings(_)) => factory.restore_settings().await,
+        Some(Request::CheckForUpdates(request)) if request.if_stale => {
+            factory.check_if_stale();
+            Ok(())
+        }
         Some(Request::CheckForUpdates(_)) => factory.check_for_updates(),
         Some(Request::SetDiagnostics(request)) => crate::diagnostics::set(factory, &request),
         Some(Request::SendDiagnostics(request)) => crate::diagnostics::receive(factory, &connection.diagnostics, request),
@@ -944,7 +1044,13 @@ async fn handle(
             return answer(crate::extensions::panel_of(factory, &request.agent_id, "checklist"), Body::ExtensionView);
         }
         Some(Request::ListTasks(request)) => return answer(crate::extensions::panel_of(factory, &request.agent_id, "tasks"), Body::ExtensionView),
-        Some(Request::ListDeviceActivity(_)) => return error(ErrorCode::InvalidRequest, "Device activity isn't in this version yet."),
+        Some(Request::ListDeviceActivity(request)) => {
+            connection.activity_watch.set(&request);
+            return match crate::activity::list(factory, &request) {
+                Ok(page) => Body::DeviceActivity(page),
+                Err(why) => error(ErrorCode::Internal, why),
+            };
+        }
         Some(Request::ArrangeAgent(request)) => {
             let v1::ArrangeAgent { agent_id, parent_id, before_id, project_id, folder_id, undoable } = request;
             if undoable {
@@ -977,6 +1083,7 @@ async fn handle(
         Some(Request::DeleteFolder(request)) => factory.delete_folder(&request.project_id, &request.folder_id).await,
         Some(Request::SetHighlights(request)) => factory.set_highlights(request.on).await,
         Some(Request::SetAttribution(request)) => factory.set_attribution(request.on).await,
+        Some(Request::SetShortcut(request)) => factory.set_shortcut(request).await,
         Some(Request::StopTask(request)) => factory.stop_task(&request.agent_id, &request.task_id),
         Some(Request::ChangeMonitor(request)) => factory.change_monitor(&request.agent_id, request.monitor_id, request.action()),
         Some(Request::SetFolderCollapsed(request)) => {
@@ -1114,6 +1221,12 @@ async fn handle(
         Some(Request::SendComments(request)) => factory.send_comments(&request),
         Some(Request::DecideSuggestion(request)) => factory.decide_suggestion(&request),
         Some(Request::WatchFiles(request)) => factory.watch_files(&connection.files, &request.project_id).await,
+        Some(Request::DiffReviewFile(request)) => {
+            return match crate::review_since::diff(factory, &request).await {
+                Ok(diff) => Body::ReviewFileDiff(diff),
+                Err(problem) => error(problem.code(), problem.to_string()),
+            };
+        }
         Some(Request::LoadEntries(request)) => {
             return match factory.load_entries(&request).await {
                 Ok(page) => Body::EntryPage(page),
@@ -1322,6 +1435,7 @@ async fn handle(
         Some(Request::SetFileCache(request)) => factory.set_file_cache(&connection.zoom_device, request.bytes).await,
         // This connection's own device, never one a request names (Fugo).
         Some(Request::SetFocusMode(request)) => crate::focus_mode::set(factory, &connection.zoom_device, request.on),
+        Some(Request::SetFocusLayout(request)) => crate::focus_layout::set(factory, &connection.zoom_device, &request),
         // The person read alerts kept in Needs you, on this connection's own
         // device (Bruno 44235; rivet_reach: Person).
         Some(Request::ReadAlerts(request)) => {
@@ -1365,6 +1479,7 @@ async fn handle(
         Some(Request::AgentTabInput(request)) => connection.agent_browser.tab_input(&request),
         Some(Request::DeleteAgentBrowserData(request)) => connection.agent_browser.delete_data(&request.agent_id),
         Some(Request::SetAgentBrowserLocale(request)) => crate::browser_host::locale::set(factory, &request).await,
+        Some(Request::SetBrowserHours(request)) => crate::browser_hours::set(factory, &request),
         Some(Request::SignOutAgentBrowserAccount(request)) => crate::errands::code::sign_out_request(factory, &request).await,
         Some(Request::ListTimeZones(_)) => return Body::TimeZones(crate::browser_host::locale::time_zones()),
         Some(Request::PreviewProjectFolder(request)) => {
@@ -1462,7 +1577,9 @@ async fn handle(
         Some(Request::DecideProposal(request)) => {
             // A chat's proposal names the chat instead of an agent.
             let from = if request.chat_id.is_empty() { &request.agent_id } else { &request.chat_id };
-            crate::proposals::decide(factory, from, &request.proposal_id, request.approve, request.reply, &request.comment, request.revision)
+            // The test person's decision reaches Rivet as its own, never as the person's.
+            let by = (connection.authority == crate::authority::Authority::TestPerson).then_some(&connection.sent_from);
+            crate::proposals::decide(factory, from, &request.proposal_id, request.approve, request.reply, &request.comment, request.revision, by)
         }
         Some(Request::ClearBuildCache(request)) => {
             crate::extensions::tree::caches::clear_on_request(factory, &request.path).map(|_| ()).map_err(RequestError::BuildCache)

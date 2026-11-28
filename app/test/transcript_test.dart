@@ -1277,10 +1277,10 @@ void main() {
             agentId: 'a',
             entries: [
               user(0),
-              call(1, 1, 'read_file'),
+              call(1, 1, 'glob'),
               call(2, 1, 'bash'),
               call(3, 1, 'grep'),
-              call(4, 4, 'write_file'),
+              call(4, 4, 'fetch'),
             ],
           ),
         );
@@ -1294,15 +1294,15 @@ void main() {
             ),
           )
           .block;
-      expect(blockOf('read_file'), const ToolBlock(first: true, last: false));
+      expect(blockOf('glob'), const ToolBlock(first: true, last: false));
       expect(blockOf('bash'), const ToolBlock(first: false, last: false));
       expect(blockOf('grep'), const ToolBlock(first: false, last: true));
-      expect(blockOf('write_file'), const ToolBlock(first: true, last: true));
+      expect(blockOf('fetch'), const ToolBlock(first: true, last: true));
       // One block's calls touch; the next reply's starts apart.
       double top(String name) => tester.getTopLeft(find.text(name)).dy;
       final step = top('grep') - top('bash');
-      expect(top('bash') - top('read_file'), step);
-      expect(top('write_file') - top('grep'), greaterThan(step));
+      expect(top('bash') - top('glob'), step);
+      expect(top('fetch') - top('grep'), greaterThan(step));
 
       // Each call still opens on its own.
       await tester.tap(find.text('bash'));
@@ -1311,10 +1311,10 @@ void main() {
       expect(find.text('out 1'), findsNothing);
 
       // A call arriving in the same reply joins its block.
-      store.update(EntryUpdate(agentId: 'a', entry: call(5, 4, 'edit_file')));
+      store.update(EntryUpdate(agentId: 'a', entry: call(5, 4, 'curl')));
       await tester.pumpAndSettle();
-      expect(blockOf('write_file'), const ToolBlock(first: true, last: false));
-      expect(blockOf('edit_file'), const ToolBlock(first: false, last: true));
+      expect(blockOf('fetch'), const ToolBlock(first: true, last: false));
+      expect(blockOf('curl'), const ToolBlock(first: false, last: true));
     });
 
     test('calls with no reply id stand alone', () {

@@ -421,7 +421,7 @@ class _DevicePairingCardState extends State<DevicePairingCard>
         false,
       ),
       DevicePairingState.DEVICE_PAIRING_STATE_EXPIRED => (
-        'The code expired before $device used it.',
+        'The code expired before $device was added.',
         false,
       ),
       _ => ('', false),

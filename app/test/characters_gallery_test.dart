@@ -11,7 +11,7 @@ import 'package:flutter_test/flutter_test.dart';
 const _sizes = [20.0, 24.0, 34.0, 64.0];
 const _cell = 72.0;
 
-Widget gallery(Brightness brightness) {
+Widget gallery(Brightness brightness, double ratio) {
   // The canvas each theme has.
   final palette = brightness == Brightness.dark
       ? const Color(0xFF0E0E10)
@@ -41,6 +41,10 @@ Widget gallery(Brightness brightness) {
                               color: colors[shape.index % colors.length],
                               seed: 0,
                             ),
+                            light: brightness == Brightness.dark
+                                ? CharacterLight.dark
+                                : CharacterLight.light,
+                            pixelRatio: ratio,
                             pose: () => stillPose(mood),
                           ),
                         ),
@@ -65,7 +69,7 @@ void main() {
             const Size(columns * _cell, rows * _cell) * ratio;
         tester.view.devicePixelRatio = ratio;
         addTearDown(tester.view.reset);
-        await tester.pumpWidget(gallery(brightness));
+        await tester.pumpWidget(gallery(brightness, ratio));
         await expectLater(
           find.byType(Column).first,
           matchesGoldenFile(

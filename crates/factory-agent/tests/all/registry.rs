@@ -139,16 +139,16 @@ fn catalog_luna() -> Model {
 }
 
 #[tokio::test]
-async fn the_registry_lists_the_five_providers_and_their_models() {
+async fn the_registry_lists_the_six_providers_and_their_models() {
     let dir = tempfile::tempdir().unwrap();
     let registry = registry(dir.path(), &[]);
     let ids: Vec<&str> = registry.providers().iter().map(|provider| provider.id).collect();
-    assert_eq!(ids, ["anthropic", "openai", "openai-codex", "openrouter", "grok"]);
+    assert_eq!(ids, ["anthropic", "openai", "openai-codex", "openrouter", "grok", "gemini"]);
     assert_eq!(registry.get_model("openai", "gpt-5.5").map(|model| model.max_tokens), Some(128_000));
     assert_eq!(registry.get_model("openai-codex", "gpt-5.6-luna"), Some(catalog_luna()));
     assert!(registry.get_model("openai", "nope").is_none());
     assert!(registry.get_models(Some("nope")).is_empty());
-    assert_eq!(registry.get_models(None).len(), 38 + 8 + 356 + 15 + 4);
+    assert_eq!(registry.get_models(None).len(), 38 + 8 + 356 + 15 + 4 + 7);
     let codex = registry.provider("openai-codex").unwrap();
     assert_eq!(codex.oauth.as_ref().map(|oauth| oauth.name()), Some("OpenAI (ChatGPT Plus/Pro)"));
     assert!(codex.api.is_some() && codex.api_key.is_none());
@@ -160,6 +160,9 @@ async fn the_registry_lists_the_five_providers_and_their_models() {
     let grok = registry.provider("grok").unwrap();
     assert_eq!(grok.oauth.as_ref().map(|oauth| oauth.name()), Some("Grok (your Grok subscription)"));
     assert!(grok.api_key.is_none(), "a subscription only");
+    let gemini = registry.provider("gemini").unwrap();
+    assert_eq!(gemini.api_key.as_ref().map(|key| key.name().to_owned()).as_deref(), Some("Gemini API key"));
+    assert!(gemini.oauth.is_none() && gemini.check_key.is_some(), "an API key only, checked when added");
     assert_eq!(anthropic.api_key.as_ref().map(|key| key.name().to_owned()).as_deref(), Some("Anthropic API key"));
     assert!(registry.providers().iter().all(|provider| provider.api.is_some()));
 }
@@ -451,4 +454,28 @@ async fn resolve_takes_provider_slash_model_and_model_ids_may_contain_slashes() 
     for unknown in ["claude-opus-5-5", "anthropic/nope", "nope/claude-opus-5-5", ""] {
         assert_eq!(registry.resolve(unknown), None, "{unknown}");
     }
+}
+
+#[tokio::test]
+async fn an_api_key_pointed_at_plain_http_on_the_internet_is_never_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = registry(
+        dir.path(),
+        &[
+            ("OPENAI_API_KEY", "sk-env"),
+            ("OPENAI_BASE_URL", "http://203.0.113.7/v1"),
+            ("OPENROUTER_API_KEY", "sk-or-env"),
+            ("OPENROUTER_BASE_URL", "http://127.0.0.1:7500/v1"),
+        ],
+    );
+    let openai = registry.get_model("openai", "gpt-5.5").unwrap();
+    let error = registry.get_auth(&openai).await.unwrap_err().to_string();
+    assert!(error.contains("OPENAI_BASE_URL would send the OpenAI API key unencrypted to http://203.0.113.7"), "{error}");
+    let context = LlmContext { system_prompt: None, messages: vec![Message::User(UserMessage::text("hi", 1))], tools: Vec::new() };
+    let message = registry.stream_fn()(&openai, context, StreamOptions::default()).expect("a stream").result().await.expect("a message");
+    assert_eq!(message.stop_reason, StopReason::Error);
+    assert!(registry.models().await.unwrap().iter().all(|model| !model.id.starts_with("openai/")), "OpenAI's models aren't offered");
+    let openrouter = registry.get_models(Some("openrouter")).into_iter().next().unwrap();
+    let local = registry.get_auth(&openrouter).await.unwrap().unwrap();
+    assert_eq!(local.auth.base_url.as_deref(), Some("http://127.0.0.1:7500/v1"));
 }

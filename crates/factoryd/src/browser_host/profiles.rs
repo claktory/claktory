@@ -24,12 +24,24 @@ fn path(home: &Path) -> PathBuf {
 
 /// The agents listed: none when there's no file or it doesn't read.
 pub(crate) fn list(home: &Path) -> Vec<String> {
-    let Ok(bytes) = std::fs::read(path(home)) else { return Vec::new() };
+    listed(home).unwrap_or_default()
+}
+
+/// The agents listed; None when the file is there and doesn't read.
+pub(crate) fn listed(home: &Path) -> Option<Vec<String>> {
+    let bytes = match std::fs::read(path(home)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(error) => {
+            tracing::warn!(%error, "the list of agents' browsers couldn't be read");
+            return None;
+        }
+    };
     match serde_json::from_slice::<Saved>(&bytes) {
-        Ok(saved) => saved.agents,
+        Ok(saved) => Some(saved.agents),
         Err(error) => {
             tracing::warn!(%error, "the list of agents' browsers didn't read");
-            Vec::new()
+            None
         }
     }
 }

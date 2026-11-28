@@ -174,7 +174,7 @@ async fn until(connection: &mut Connection, until: Instant, newest: &mut Option<
 /// the page; with `png`, the frame shown about a second after the last
 /// event is saved there.
 pub async fn run(sandbox: &Sandbox, steps: &[Step], toolbar: f64, png: Option<&Path>) -> Result<Value, Failure> {
-    let mut connection = Connection::open(sandbox).await?;
+    let mut connection = Connection::open(&crate::driver::Target::Sandbox(Box::new(sandbox.clone()))).await?;
     connection.request("WatchAgentBrowser", &json!({ "on": true, "max_width": 0 })).await?;
     connection.request("TakeOverAgentBrowser", &json!({})).await?;
     let mut newest = None;

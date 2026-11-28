@@ -25,12 +25,12 @@ impl Locator for Places {
     }
 }
 
-async fn start_located() -> Instance {
+pub(crate) async fn start_located() -> Instance {
     start_with(Config { trust_proxy: true, locator: Some(Arc::new(Places)), admins: vec!["ops@example.com".into()], ..Config::default() })
         .await
 }
 
-fn usage(model: &str, input: u64, output: u64) -> Usage {
+pub(crate) fn usage(model: &str, input: u64, output: u64) -> Usage {
     Usage {
         provider: "anthropic".into(),
         model: model.into(),
@@ -44,7 +44,7 @@ fn usage(model: &str, input: u64, output: u64) -> Usage {
 }
 
 /// A period of the hour before `now`.
-fn period(id: &str, now: i64, usage: Vec<Usage>) -> Period {
+pub(crate) fn period(id: &str, now: i64, usage: Vec<Usage>) -> Period {
     let hour = now - now.rem_euclid(3600) - 3600;
     Period {
         id: id.into(),
@@ -56,7 +56,7 @@ fn period(id: &str, now: i64, usage: Vec<Usage>) -> Period {
     }
 }
 
-fn check_in(periods: Vec<Period>) -> CheckIn {
+pub(crate) fn check_in(periods: Vec<Period>) -> CheckIn {
     CheckIn {
         version: "v0.1.9".into(),
         platform: "macos-arm64".into(),

@@ -24,6 +24,7 @@ Usage:
   claktory-account set-resend-key FILE      (the key on standard input)
   claktory-account relay-token-pubkey --secrets FILE
   claktory-account relay-token-account --secrets FILE --db FILE (--email ADDRESS | --account ID)
+  claktory-account delete-account --db FILE --email ADDRESS (--confirm ADDRESS | --dry-run)
 
 serve options:
   --listen ADDRESS        where to listen (127.0.0.1:8080)
@@ -102,6 +103,13 @@ json gives them as they were sent, for another program.
 backup writes a consistent copy of the database to DIR, while it's in use, and
 keeps the newest N copies (14).
 
+delete-account deletes the account with that email as its owner's Delete
+account does: its Claktories are signed out, its devices removed, its
+user-level apps queued to forget it, and only anonymous totals kept. It
+first prints how many accounts, Claktories and devices it deletes, never the
+email; --confirm must repeat the email exactly, and --dry-run prints the
+counts and changes nothing. An email no account has is refused.
+
 relay-token-pubkey prints the public half of the key relay tokens are signed
 with (64 hex), for the relays' key file. It's derived from k_share, so a new
 k_share makes a new one: give the relays both until the old tokens expire
@@ -129,6 +137,7 @@ fn main() -> ExitCode {
         "set-cloudflare-token" => set_cloudflare_token(&args),
         "relay-token-pubkey" => relay_token_pubkey(&args),
         "relay-token-account" => relay_token_account(&args),
+        "delete-account" => delete_account(&args),
         "help" => {
             print!("{USAGE}");
             Ok(())
@@ -493,6 +502,35 @@ fn relay_token_account(args: &[String]) -> Result<(), String> {
         _ => return Err("give --email or --account".to_owned()),
     };
     println!("{}", server::relay_token::Keys::derive(&secrets.k_share).account(&account));
+    Ok(())
+}
+
+fn delete_account(args: &[String]) -> Result<(), String> {
+    let options = Options(args.to_vec());
+    options.check(&["--db", "--email", "--confirm"], &["--dry-run"])?;
+    let path = PathBuf::from(options.required("--db")?);
+    let given = options.required("--email")?;
+    let dry_run = options.flag("--dry-run");
+    if !dry_run && options.value("--confirm")?.as_deref() != Some(given.as_str()) {
+        return Err("--confirm must repeat the email exactly (or give --dry-run)".to_owned());
+    }
+    let email = normalize_email(&given).ok_or("that isn't an email address")?;
+    let mut conn = server::db::open(&path).map_err(|error| format!("can't open {}: {error}", path.display()))?;
+    let account = server::db::account_by_email(&conn, &email)
+        .map_err(|error| error.to_string())?
+        .ok_or("no account has that email: nothing deleted")?;
+    let claktories = server::db::claktories(&conn, &account.id).map_err(|error| error.to_string())?.len();
+    let devices = server::db::devices(&conn, &account.id).map_err(|error| error.to_string())?.len();
+    println!("Accounts: 1\nClaktories: {claktories}\nDevices: {devices}");
+    if dry_run {
+        println!("Dry run: nothing deleted.");
+        return Ok(());
+    }
+    // The running service asks its user-apps worker within a minute, or
+    // leaves it queued when it runs none.
+    server::db::delete_account(&mut conn, &account, true, jiff::Timestamp::now().as_second()).map_err(|error| error.to_string())?;
+    tracing::info!(email = %server::db::email_key("deleted", &email), "deleted from the command line: account {}", account.id);
+    println!("Deleted. Its user-level apps are queued to forget it.");
     Ok(())
 }
 

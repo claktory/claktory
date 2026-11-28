@@ -27,7 +27,7 @@ import '../voice_session.dart' show activeVoice;
 import 'commands.dart';
 import 'document_host.dart'
     show DocumentHost, DocumentSurfaces, documentKind, imageKind;
-import 'columns.dart' show textFactorOf;
+import 'columns.dart' show WorkbenchTier, textFactorOf;
 import 'focus_columns.dart';
 import 'workbench.dart';
 
@@ -50,20 +50,41 @@ class _IPadFocusState extends State<IPadFocus> {
 
   FocusSession get _session => widget.session;
 
-  /// Whether Context had a column of its own when focus mode was last laid
-  /// out; null before the first time. It's shown by default only there
-  /// (Bruno's Q2): entering in a narrower window, or narrowing to one, it
-  /// closes rather than cover the card; opened over the card, it stays
-  /// open through a resize (spec §6.2). Closed so by narrowing, it opens
-  /// again as the window widens back.
-  bool? _contextBeside;
-  var _contextFolded = false;
+  /// Whether the conversation had a column of its own when focus mode was
+  /// last laid out; null before the first time. Beside the stage (the full
+  /// tier) it follows this device's setting for the kind of request; over
+  /// the stage (narrower) it never opens by itself, since it would cover
+  /// the card: the toggle opens it for the request shown, the setting left
+  /// alone (spec §9). A rotation or a resize across the line closes one
+  /// opened so.
+  bool? _beside;
+
+  /// The docked answer's field, heard so the menu's Reply follows what's
+  /// typed in it, and whether it could reply when last published.
+  TextEditingController? _field;
+  bool? _couldReply;
+
+  void _answerChanged() {
+    final field = _session.answer.value?.field;
+    if (!identical(field, _field)) {
+      _field?.removeListener(_typed);
+      _field = field?..addListener(_typed);
+    }
+    _changed();
+  }
+
+  void _typed() {
+    final answer = _session.answer.value;
+    if (!mounted || answer == null) return;
+    if (focusCanReply(answer) != _couldReply) _publish();
+  }
 
   @override
   void initState() {
     super.initState();
     _session.addListener(_changed);
-    _session.answer.addListener(_changed);
+    _session.answer.addListener(_answerChanged);
+    _field = _session.answer.value?.field?..addListener(_typed);
     // The menu's ⌘⌫, ⌥⌘↑/↓ and ⌘⇧C stand down while a field has the keys
     // or a recording is on, so their keys reach the field (§6.3 rule 3).
     FocusManager.instance.addListener(_changed);
@@ -76,15 +97,17 @@ class _IPadFocusState extends State<IPadFocus> {
     super.didUpdateWidget(old);
     if (identical(old.session, widget.session)) return;
     old.session.removeListener(_changed);
-    old.session.answer.removeListener(_changed);
+    old.session.answer.removeListener(_answerChanged);
     _session.addListener(_changed);
-    _session.answer.addListener(_changed);
+    _session.answer.addListener(_answerChanged);
+    _answerChanged();
   }
 
   @override
   void dispose() {
     _session.removeListener(_changed);
-    _session.answer.removeListener(_changed);
+    _session.answer.removeListener(_answerChanged);
+    _field?.removeListener(_typed);
     FocusManager.instance.removeListener(_changed);
     activeVoice.removeListener(_changed);
     windowControls.removeListener(_changed);
@@ -99,11 +122,14 @@ class _IPadFocusState extends State<IPadFocus> {
       WidgetsBinding.instance.addPostFrameCallback((_) => _changed());
       return;
     }
+    final current = _session.current?.key;
+    final moved = current != _shown;
     setState(() {
-      final current = _session.current?.key;
-      if (current != _shown) _queueOpen = false;
+      if (moved) _queueOpen = false;
       _shown = current;
     });
+    // Opened over the stage for one request: the next comes without it.
+    if (moved && !_session.conversationBeside) _session.contextOpen = false;
   }
 
   /// The card on the stage when last built: a row picked in the queue's
@@ -144,37 +170,65 @@ class _IPadFocusState extends State<IPadFocus> {
     return KeyEventResult.ignored;
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final focus = WorkbenchScope.of(context);
-    final menu = focus.menu;
-    // The system's menu lists them as they are now: titled with the
-    // card's own yes and no, disabled while they can't run. Read after
-    // the frame: whether a field has the keys asks the focused widget,
-    // which a window built in place of another (a resize across the
-    // phone's layout) may still find in the tree going away.
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      final commands = [
-        for (final command in focusCommands(
-          context,
-          _session,
-          leave: widget.leave,
-        ))
+  /// The system's menu lists them as they are now: titled with the card's
+  /// own yes and no, disabled while they can't run.
+  void _publish() {
+    final answer = _session.answer.value;
+    _couldReply = answer != null && focusCanReply(answer);
+    final tier = windowTier(context);
+    final commands = [
+      for (final command in focusCommands(
+        context,
+        _session,
+        leave: widget.leave,
+      ))
+        if (command.id == 'focus.list' && tier == WorkbenchTier.focused)
+          // The list is the popover from "2 of 5" here, not a column.
+          WorkbenchCommand(
+            id: command.id,
+            title: _queueOpen ? 'Hide List' : 'Show List',
+            keys: command.activator,
+            run: _toggleQueue,
+          )
+        else if (command.id == 'focus.list' && tier == WorkbenchTier.compact)
+          // The phone's screen: its list is the title's.
+          WorkbenchCommand(
+            id: command.id,
+            title: command.title,
+            keys: command.activator,
+            run: null,
+          )
+        else
           WorkbenchCommand(
             id: command.id,
             title: command.title,
             keys: command.activator,
             run: command.run,
           ),
-      ];
-      unawaited(menu.publish(commands));
+    ];
+    unawaited(WorkbenchScope.of(context).menu.publish(commands));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // Read after the frame: whether a field has the keys asks the focused
+    // widget, which a window built in place of another (a resize across
+    // the phone's layout) may still find in the tree going away.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _publish();
     });
     final palette = Palette.of(context);
     final tier = windowTier(context);
     final keys = FocusKeys(
       session: _session,
       leave: widget.leave,
+      // ⌃⌘S: the popover where the stage is alone; nothing on the phone's
+      // screen, whose list is its title's.
+      onList: switch (tier) {
+        WorkbenchTier.focused => _toggleQueue,
+        WorkbenchTier.compact => () {},
+        _ => null,
+      },
       // ⌘↩ and ⌘⌫ stay here, the system's menu or not (row 701).
       child: ColoredBox(
         color: palette.canvas,
@@ -210,41 +264,43 @@ class _IPadFocusState extends State<IPadFocus> {
     BoxConstraints constraints,
   ) {
     final palette = Palette.of(context);
-    var contextOpen = _session.contextOpen && _session.current != null;
-    final wasBeside = _contextBeside ?? true;
-    if (wasBeside != columns.contextBeside) {
-      _contextBeside = columns.contextBeside;
-      if (!columns.contextBeside && contextOpen) {
-        // Closed from this first frame on; the session hears it after.
-        contextOpen = false;
-        _contextFolded = true;
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) _session.contextOpen = false;
-        });
-      } else if (columns.contextBeside && _contextFolded) {
-        _contextFolded = false;
-        contextOpen = _session.current != null;
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) _session.contextOpen = true;
-        });
-      }
+    final beside = columns.contextBeside;
+    final crossed = beside != _beside;
+    if (crossed) {
+      _beside = beside;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _session
+          ..conversationBeside = beside
+          ..contextOpen = false;
+      });
     }
+    final contextOpen =
+        _session.current != null &&
+        (beside
+            ? _session.conversationShown
+            : !crossed && _session.contextOpen);
+    final list = _session.listShown;
     switch (columns.composition) {
       case FocusComposition.columns:
         return Row(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            FocusQueue(
-              session: _session,
-              width: columns.queue,
-              leave: widget.leave,
-            ),
+            if (list)
+              FocusQueue(
+                session: _session,
+                width: columns.queue,
+                leave: widget.leave,
+              ),
             Expanded(
               child: FocusStage(
                 session: _session,
                 leave: widget.leave,
                 // A finger has no C: the button shows and hides it.
                 showContextButton: true,
+                steps: true,
+                listToggle: true,
+                done: !list,
                 reviewBody: _reviewBody,
               ),
             ),
@@ -262,17 +318,21 @@ class _IPadFocusState extends State<IPadFocus> {
         return Row(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            FocusQueue(
-              session: _session,
-              width: columns.queue,
-              leave: widget.leave,
-            ),
+            if (list)
+              FocusQueue(
+                session: _session,
+                width: columns.queue,
+                leave: widget.leave,
+              ),
             Expanded(
               child: _OverStage(
                 stage: FocusStage(
                   session: _session,
                   leave: widget.leave,
                   showContextButton: true,
+                  steps: true,
+                  listToggle: true,
+                  done: !list,
                   reviewBody: _reviewBody,
                 ),
                 panel: contextOpen ? FocusContext(session: _session) : null,
@@ -280,7 +340,7 @@ class _IPadFocusState extends State<IPadFocus> {
                 // Under the stage's header: its Context and Go to
                 // conversation stay in reach.
                 panelTop: _stageHeader,
-                title: 'Context',
+                title: 'Conversation',
                 onDismiss: () => _session.contextOpen = false,
               ),
             ),
@@ -314,13 +374,13 @@ class _IPadFocusState extends State<IPadFocus> {
               stage: phone,
               panel: contextOpen ? FocusContext(session: _session) : null,
               panelWidth: columns.contextPanel,
-              title: 'Context',
+              title: 'Conversation',
               onDismiss: () => _session.contextOpen = false,
             ),
           ),
         );
       case FocusComposition.stageOnly:
-        // The stage alone ("3 of 7" and ‹ › in its header, the queue a
+        // The stage alone ("3 of 7" and ˄ ˅ in its header, the queue a
         // popover from the count).
         final controls = windowControls.value;
         final stage = FocusStage(
@@ -330,6 +390,7 @@ class _IPadFocusState extends State<IPadFocus> {
           reviewBody: _reviewBody,
           // No queue beside it: Done stays at the header's end.
           done: true,
+          list: (shown: _queueOpen, toggle: _toggleQueue),
           trailing: [
             _Position(session: _session, onTap: _toggleQueue),
             _Step(
@@ -371,7 +432,7 @@ class _IPadFocusState extends State<IPadFocus> {
             // The queue drops from the count, at the header's right; Context
             // slides over from the right edge, as wider.
             panelTop: _queueOpen ? titleBarHeight + Space.l : _stageHeader,
-            title: _queueOpen || !contextOpen ? null : 'Context',
+            title: _queueOpen || !contextOpen ? null : 'Conversation',
             onDismiss: () {
               if (_queueOpen) {
                 setState(() => _queueOpen = false);
@@ -513,7 +574,7 @@ class _OverStage extends StatelessWidget {
                                 ),
                               ),
                               _Step(
-                                label: 'Hide $title',
+                                label: 'Hide ${title.toLowerCase()}',
                                 icon: 'x',
                                 onTap: onDismiss,
                               ),

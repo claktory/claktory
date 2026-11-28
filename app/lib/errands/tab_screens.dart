@@ -22,6 +22,8 @@ import '../scope.dart';
 import '../state.dart' show WorkspaceStore;
 import '../visible_codes.dart' show runeCode, visibleCodes;
 import '../zoom.dart' show ZoomScope;
+import 'browser_agent.dart' show browserOf;
+import 'browser_settings.dart' show LookOnlyLine;
 import 'live_input.dart';
 import 'live_view.dart';
 import 'tab_view.dart';
@@ -110,6 +112,22 @@ class TabSiteLine extends StatelessWidget {
       },
     );
   }
+}
+
+/// "Can only look until 07:00" while [agentId]'s browser is outside its
+/// hours; nothing while it can act.
+class _LookOnly extends StatelessWidget {
+  const _LookOnly({required this.agentId});
+
+  final String agentId;
+
+  @override
+  Widget build(BuildContext context) => LookOnlyLine(
+    of: () => browserOf(AppScope.of(context).workspace.workspace, agentId),
+    textKey: const ValueKey('browser-look-only'),
+    style: TypeScale.of(context).caption
+        .copyWith(color: Palette.of(context).textMuted),
+  );
 }
 
 /// A line of words where the page would be: starting, ended, moved.
@@ -262,7 +280,15 @@ class _BrowserWatchState extends State<BrowserWatch> {
             decoration: BoxDecoration(
               border: Border(bottom: BorderSide(color: palette.hairline)),
             ),
-            child: TabSiteLine(name: name, view: view),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TabSiteLine(name: name, view: view),
+                // Outside its hours, it can only look at what's open.
+                _LookOnly(agentId: widget.agentId),
+              ],
+            ),
           ),
           Expanded(
             // A picture of the page: VoiceOver and TalkBack say what it is.
@@ -335,9 +361,11 @@ void watchBrowser(BuildContext context, Agent agent) {
   final root = layoutOf(agent);
   final shown = browserPane(root);
   if (shown != null) {
-    backend.highlights.glow('pane:${agent.id}:${shown.id}', [
-      agentColor(agent.color),
-    ]);
+    final key = 'pane:${agent.id}:${shown.id}';
+    // Brought forward even with highlights off (an iPad's hidden pane);
+    // it glows when they're on.
+    backend.highlights.pointedAt.value = (keys: [key], at: DateTime.now());
+    backend.highlights.glow(key, [agentColor(agent.color)]);
     return;
   }
   fireAndLog(

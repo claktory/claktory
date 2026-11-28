@@ -179,46 +179,53 @@ class _NameStepState extends State<NameStep> {
                 scrollPadding: stepFieldScrollPadding(context),
                 onSubmitted: (_) => _save(),
               ),
-              if (_suggestion case final suggestion?
-                  when _name.text.trim().isEmpty) ...[
+              // Its place kept once words are typed, so the card doesn't
+              // shrink under the pointer on its way to Continue.
+              if (_suggestion case final suggestion?) ...[
                 SizedBox(height: phone ? 0 : Space.s),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: Semantics(
-                    button: true,
-                    child: Pressable(
-                      onTap: () => _name.value = TextEditingValue(
-                        text: suggestion,
-                        selection: TextSelection.collapsed(
-                          offset: suggestion.length,
-                        ),
-                      ),
-                      builder: (context, hovered) {
-                        final text = Text(
-                          '$suggestion?',
-                          style: type.body.copyWith(
-                            color: hovered ? palette.text : palette.textMuted,
-                            decoration: TextDecoration.underline,
-                            decorationColor: hovered
-                                ? palette.text
-                                : palette.textMuted,
+                Visibility(
+                  visible: _name.text.trim().isEmpty,
+                  maintainSize: true,
+                  maintainAnimation: true,
+                  maintainState: true,
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Semantics(
+                      button: true,
+                      child: Pressable(
+                        onTap: () => _name.value = TextEditingValue(
+                          text: suggestion,
+                          selection: TextSelection.collapsed(
+                            offset: suggestion.length,
                           ),
-                        );
-                        // A finger's height on a phone.
-                        return phone
-                            ? ConstrainedBox(
-                                constraints: const BoxConstraints(
-                                  minHeight: Touch.target,
-                                  minWidth: Touch.target,
-                                ),
-                                child: Align(
-                                  alignment: Alignment.centerLeft,
-                                  widthFactor: 1,
-                                  child: text,
-                                ),
-                              )
-                            : text;
-                      },
+                        ),
+                        builder: (context, hovered) {
+                          final text = Text(
+                            '$suggestion?',
+                            style: type.body.copyWith(
+                              color: hovered ? palette.text : palette.textMuted,
+                              decoration: TextDecoration.underline,
+                              decorationColor: hovered
+                                  ? palette.text
+                                  : palette.textMuted,
+                            ),
+                          );
+                          // A finger's height on a phone.
+                          return phone
+                              ? ConstrainedBox(
+                                  constraints: const BoxConstraints(
+                                    minHeight: Touch.target,
+                                    minWidth: Touch.target,
+                                  ),
+                                  child: Align(
+                                    alignment: Alignment.centerLeft,
+                                    widthFactor: 1,
+                                    child: text,
+                                  ),
+                                )
+                              : text;
+                        },
+                      ),
                     ),
                   ),
                 ),

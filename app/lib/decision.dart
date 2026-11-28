@@ -9,6 +9,7 @@ import 'identity.dart';
 import 'mobile/lines.dart'
     show CardActions, CardFieldRoom, KeepInSight, cardFieldMaxLines;
 import 'mobile/metrics.dart' show Metrics, TypeScale;
+import 'voice_session.dart' show activeVoice;
 
 /// The most a comment may say, as the backend checks too.
 const decisionCommentLimit = 2000;
@@ -411,11 +412,12 @@ class QuietLink extends StatelessWidget {
 }
 
 /// Keeps the card around [child] while [controller] has something typed in
-/// it, so what the person wrote is still there when the card scrolls out
-/// of view and back: a conversation or Needs
-/// you otherwise builds it afresh. Nothing is kept anywhere else; it goes
-/// with the conversation, and once the field is empty or gone (the card
-/// answered) the card scrolls away like any entry.
+/// it, or said into it, so what the person wrote is still there when the
+/// card scrolls out of view and back, and a recording goes on: a
+/// conversation or Needs you otherwise builds it afresh, and a recording
+/// stops with its field. Nothing is kept anywhere else; it goes with the
+/// conversation, and once the field is empty or gone (the card answered)
+/// the card scrolls away like any entry.
 class KeepWhileTyped extends StatefulWidget {
   const KeepWhileTyped({
     super.key,
@@ -433,14 +435,16 @@ class KeepWhileTyped extends StatefulWidget {
 class _KeepWhileTypedState extends State<KeepWhileTyped>
     with AutomaticKeepAliveClientMixin {
   late var _typed = widget.controller.text.isNotEmpty;
+  late var _said = sayingInto(widget.controller);
 
   @override
-  bool get wantKeepAlive => _typed;
+  bool get wantKeepAlive => _typed || _said;
 
   @override
   void initState() {
     super.initState();
     widget.controller.addListener(_changed);
+    activeVoice.addListener(_changed);
   }
 
   @override
@@ -456,13 +460,16 @@ class _KeepWhileTypedState extends State<KeepWhileTyped>
   @override
   void dispose() {
     widget.controller.removeListener(_changed);
+    activeVoice.removeListener(_changed);
     super.dispose();
   }
 
   void _changed() {
     final typed = widget.controller.text.isNotEmpty;
-    if (typed == _typed) return;
+    final said = sayingInto(widget.controller);
+    if (typed == _typed && said == _said) return;
     _typed = typed;
+    _said = said;
     updateKeepAlive();
   }
 

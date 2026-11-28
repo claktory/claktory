@@ -10,6 +10,7 @@ import 'package:flutter/widgets.dart';
 
 import 'backend.dart';
 import 'controls.dart';
+import 'decision.dart' show CardRow;
 import 'identity.dart';
 import 'mobile/metrics.dart' show TypeScale;
 import 'outbox.dart' show connectionLost;
@@ -117,7 +118,7 @@ class _BackendServiceRestoreState extends State<BackendServiceRestore> {
         final type = TypeScale.of(context);
         final restarting = service.restoring || _restarting;
         return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           mainAxisSize: MainAxisSize.min,
           children: [
             if (widget.top > 0) SizedBox(height: widget.top),
@@ -144,13 +145,15 @@ class _BackendServiceRestoreState extends State<BackendServiceRestore> {
               ),
             ] else if (service.canRestore) ...[
               const SizedBox(height: Space.s),
-              Button(
-                key: const ValueKey('restore-backend-service'),
-                label: 'Restore',
-                primary: true,
-                onPressed: backend.connected.value
-                    ? () => _restore(backend)
-                    : null,
+              CardRow(
+                primary: Button(
+                  key: const ValueKey('restore-backend-service'),
+                  label: 'Restore',
+                  primary: true,
+                  onPressed: backend.connected.value
+                      ? () => _restore(backend)
+                      : null,
+                ),
               ),
             ],
             if (_failure case final failure? when !restarting) ...[

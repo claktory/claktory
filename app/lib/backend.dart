@@ -18,6 +18,7 @@ import 'mobile/share_browser.dart' show inAppShareBrowser;
 import 'diagnostics_record.dart';
 import 'device_account.dart'
     show AccountServiceError, AccountServiceUnreachable, DeviceAccount;
+import 'errands/browser_session.dart' show deviceLanguages, deviceTimeZone;
 import 'device_kind.dart'
     show thisDeviceKindForHello, thisDeviceNameForHello, thisPlatformForHello;
 import 'protocol/factory/v1/factory.pb.dart';
@@ -600,6 +601,7 @@ class Backend implements AppViewTransport {
         ClientMessage_Body.stopAgentBrowser,
         ClientMessage_Body.deleteAgentBrowserData,
         ClientMessage_Body.setAgentBrowserLocale,
+        ClientMessage_Body.setBrowserHours,
         ClientMessage_Body.signOutAgentBrowserAccount,
       }.contains(message.whichBody()),
     );
@@ -663,6 +665,48 @@ class Backend implements AppViewTransport {
       dmEnrollLeaf: DmEnrollLeaf(certificate: certificate, pins: pins),
     ),
   );
+
+  /// What's new or changed in Device activity while it's watched
+  /// (ListDeviceActivity.watch): DeviceActivity with `live`.
+  final _deviceActivity = StreamController<DeviceActivity>.broadcast();
+  Stream<DeviceActivity> get deviceActivityUpdates => _deviceActivity.stream;
+
+  /// [update] as if the backend had sent it while watched, in a test.
+  @visibleForTesting
+  void deviceActivityCame(DeviceActivity update) => _deviceActivity.add(update);
+
+  /// A page of Device activity, newest first: [deviceId]'s alone (empty
+  /// for every device), older than the row [beforeId] (0: the newest),
+  /// holding every word of [search], [limit] rows (0: the backend's 200).
+  /// With [watch], what's new or changed
+  /// comes after it on [deviceActivityUpdates], until asked again without.
+  Future<DeviceActivity> listDeviceActivity({
+    String deviceId = '',
+    int beforeId = 0,
+    String search = '',
+    bool watch = false,
+    int limit = 0,
+  }) async {
+    final reply = await _call(
+      ClientMessage(
+        listDeviceActivity: ListDeviceActivity(
+          deviceId: deviceId,
+          beforeId: Int64(beforeId),
+          search: search,
+          watch: watch,
+          limit: limit,
+        ),
+      ),
+    );
+    if (!reply.hasDeviceActivity()) {
+      throw const RequestFailure('Claktory sent no activity.');
+    }
+    return reply.deviceActivity;
+  }
+
+  /// The device Settings → Device activity shows next, from a device's
+  /// Activity or its allow alert; "" for every device.
+  final activityDevice = ValueNotifier('');
 
   /// What the home sends this connection about the person's direct
   /// messages (#451): DmFollow's pages, then each new entry and delivery as
@@ -1851,6 +1895,7 @@ class Backend implements AppViewTransport {
         final kind = await _orAbandoned(thisDeviceKindForHello());
         final name = await _orAbandoned(thisDeviceNameForHello());
         final platform = await _orAbandoned(thisPlatformForHello());
+        final timeZone = await _orAbandoned(deviceTimeZone());
         _helloId = _nextId++;
         _send(
           ClientMessage(
@@ -1865,6 +1910,10 @@ class Backend implements AppViewTransport {
               deviceKind: kind,
               deviceName: name,
               platform: platform,
+              // While Claktory's browser has none of its own, the first
+              // device's become its time zone and languages.
+              deviceTimeZone: timeZone,
+              deviceLanguages: deviceLanguages(),
               // Changes come as patches to the last Workspace, not whole.
               workspacePatches: askForPatches,
               // Back, it carries on from the Workspace it holds.
@@ -4110,6 +4159,22 @@ class Backend implements AppViewTransport {
   /// Pins [appId] to the app dock at [position] among the pinned apps (0
   /// first; -1, or past the end, last), moving it if it's there already;
   /// with [pinned] false, takes it off the dock (Workspace.pinned_apps).
+  /// Sets [action]'s shortcuts to [bindings] (none: all off), or back to
+  /// its defaults with [reset]. Refused with words saying why.
+  Future<void> setShortcut(
+    String action, {
+    List<ShortcutBinding> bindings = const [],
+    bool reset = false,
+  }) => _request(
+    ClientMessage(
+      setShortcut: SetShortcut(
+        action: action,
+        bindings: bindings,
+        reset: reset,
+      ),
+    ),
+  );
+
   Future<void> pinApp(String appId, {bool pinned = true, int position = -1}) =>
       _request(
         ClientMessage(
@@ -4269,9 +4334,11 @@ class Backend implements AppViewTransport {
       _request(ClientMessage(clearBuildCache: ClearBuildCache(path: path)));
 
   /// Checks for a newer release now (CheckForUpdates); what it finds
-  /// comes in Workspace.update_check.
-  Future<void> checkForUpdates() =>
-      _request(ClientMessage(checkForUpdates: CheckForUpdates()));
+  /// comes in Workspace.update_check. With [ifStale], only when the last
+  /// check is 15 minutes old or more, quietly: the app back at the front.
+  Future<void> checkForUpdates({bool ifStale = false}) => _request(
+    ClientMessage(checkForUpdates: CheckForUpdates(ifStale: ifStale)),
+  );
 
   /// Installs the latest release. With [appPath], the backend replaces the app
   /// bundle there too, once this app quits.
@@ -4348,6 +4415,36 @@ class Backend implements AppViewTransport {
   /// backend, in Settings.focus_mode by [focusDeviceId].
   Future<void> setFocusMode(bool on) =>
       _request(ClientMessage(setFocusMode: SetFocusMode(on: on)));
+
+  /// What changed in review card [seq]'s file since the person last
+  /// answered on it (AskPerson.review_since, when diffable).
+  Future<ReviewFileDiff> diffReviewFile(String agentId, Int64 seq) async {
+    final reply = await _call(
+      ClientMessage(
+        diffReviewFile: DiffReviewFile(agentId: agentId, seq: seq),
+      ),
+    );
+    if (!reply.hasReviewFileDiff()) {
+      throw const RequestFailure('Claktory sent no changes.');
+    }
+    return reply.reviewFileDiff;
+  }
+
+  /// Focus mode's layout for this device (Settings.focus_layouts): only
+  /// the parts given change.
+  Future<void> setFocusLayout({
+    bool? showList,
+    bool? showConversation,
+    bool? showReviewConversation,
+  }) {
+    final layout = SetFocusLayout();
+    if (showList != null) layout.showList = showList;
+    if (showConversation != null) layout.showConversation = showConversation;
+    if (showReviewConversation != null) {
+      layout.showReviewConversation = showReviewConversation;
+    }
+    return _request(ClientMessage(setFocusLayout: layout));
+  }
 
   /// This device in Settings.focus_mode: its paired id, or "local" for
   /// this computer's own app.
@@ -5897,11 +5994,10 @@ class Backend implements AppViewTransport {
       // A recovery-codes card's, to this connection only (#435 W8b): to
       // the card that asked, never kept here.
       case ServerMessage_Body.recoveryCodes:
-      // ListDeviceActivity's answer, to the asker (Settings → Device
-      // activity).
-      case ServerMessage_Body.deviceActivity:
       // RequestAddDevice's answer: `factoryd pair` asks it, never this app.
       case ServerMessage_Body.addDeviceRequested:
+      // DiffReviewFile's answer, to the asker (a reworked file under review).
+      case ServerMessage_Body.reviewFileDiff:
         _pending.remove(message.replyTo.toInt())?.complete(message);
       case ServerMessage_Body.deviceVouched:
         // VouchDevice's answer, to this app only (#529).
@@ -5910,6 +6006,13 @@ class Backend implements AppViewTransport {
         // DmSend's receipt, DmFollow's pages, or pushed as things come.
         _pending.remove(message.replyTo.toInt())?.complete(message);
         _dmFeeds.add(message.dmFeed);
+      case ServerMessage_Body.deviceActivity:
+        // ListDeviceActivity's answer, or, while watched, what's new.
+        if (message.deviceActivity.live) {
+          _deviceActivity.add(message.deviceActivity);
+        } else {
+          _pending.remove(message.replyTo.toInt())?.complete(message);
+        }
       case ServerMessage_Body.dmHome:
         _pending.remove(message.replyTo.toInt())?.complete(message);
         _dmHomes.add(message.dmHome);

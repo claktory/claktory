@@ -131,7 +131,7 @@ pub(crate) fn answer(factory: &Arc<Factory>, one: &super::One, payload: &[u8]) -
     }
     let Ok(message) = serde_json::from_str::<Value>(text) else { return false };
     let Some(id) = message["id"].as_u64().filter(|id| *id > HOST_IDS) else { return false };
-    let changed = {
+    let (changed, read) = {
         let mut inner = one.inner();
         if let Some(answer) = inner.waiting.remove(&id) {
             drop(inner);
@@ -144,18 +144,23 @@ pub(crate) fn answer(factory: &Arc<Factory>, one: &super::One, payload: &[u8]) -
             Call::Sites => {
                 inner.providers = super::signout::signed_in(result).iter().map(|provider| (*provider).to_owned()).collect();
                 let sites = signed_in(result);
+                let read = result["cookies"].is_array().then(|| sites.clone());
                 let changed = sites != inner.sites;
                 inner.sites = sites;
-                changed
+                (changed, Some(read))
             }
             Call::Page => {
                 let (origin, title) = page(result);
                 inner.origin = origin;
                 inner.title = title;
-                false
+                (false, None)
             }
         }
     };
+    // Kept for when it's closed: None when the read didn't say.
+    if let Some(read) = read {
+        super::kept::read_now(factory.home().root(), &one.agent, read.as_deref());
+    }
     if changed {
         super::changed(factory);
     }

@@ -205,15 +205,19 @@ async fn work_left_three_times_as_long_reaches_the_lead_with_the_agents_free() {
     view.follow(&mut client, |view| !stale(view).is_empty()).await;
     let told = stale(&view).remove(0);
     assert_eq!(told.summary, "Stale: 1 on your team");
+    // Worker's item is named for its lead, never quoted: its words are Worker's.
+    assert!(!told.text.contains("Fix login"), "{}", told.text);
     assert!(
         told.text.starts_with(
-            "On the checklists of agents you lead, 1 item untouched for longer still: Worker's #1 Fix login (open, 4 days"
+            "On the checklists of agents you lead, 1 item untouched for longer still: Worker's #1 (open, 4 days"
         ),
         "{}",
         told.text
     );
     assert!(
-        told.text.ends_with(", no owner). Settle with each agent what happens next.\n\nFree now, idle with nothing open: Spare."),
+        told.text.ends_with(
+            ", no owner). Read each with checklist_item (agent and id), and settle with each agent what happens next.\n\nFree now, idle with nothing open: Spare."
+        ),
         "{}",
         told.text
     );

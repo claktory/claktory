@@ -252,6 +252,16 @@ pub(crate) fn widens_a_pipe(db: &rusqlite::Connection, proposal: i64) -> bool {
     asked.iter().any(|asked| asks_pipe(asked))
 }
 
+/// The tools whose grants proposal `proposal` asks for; None when they
+/// can't all be read.
+pub(crate) fn tools_asked(db: &rusqlite::Connection, proposal: i64) -> Option<Vec<String>> {
+    let asked = db
+        .prepare("SELECT asked FROM proposal_grants WHERE proposal = ?1")
+        .and_then(|mut statement| statement.query_map([proposal], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<String>>>())
+        .ok()?;
+    asked.iter().map(|asked| serde_json::from_str::<Asked>(asked).ok().map(|asked| asked.tool)).collect()
+}
+
 /// Whether a grant as kept (`proposal_grants.asked`) changes a pipe's
 /// settings; one that can't be read counts as one.
 fn asks_pipe(asked: &str) -> bool {

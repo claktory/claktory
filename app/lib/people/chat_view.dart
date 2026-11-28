@@ -57,21 +57,24 @@ const chatDraftAfter = Duration(milliseconds: 800);
 /// Opens [conversation]: a page on a phone, a sheet elsewhere.
 Future<void> showChat(BuildContext context, DmConversation conversation) {
   final routes = PhoneRoutes.of(context);
-  if (routes != null) {
-    routes.closeDrawer();
-    // One chat at a time: a second replaces the first.
-    return routes.push<void>(
-      PhoneRoute(
-        id: 'people-chat:${conversation.id}',
-        builder: (_) => ChatView(conversation: conversation, close: routes.pop),
-      ),
-    );
-  }
+  if (routes != null) return pushChat(routes, conversation);
   return showModal(
     context,
     (context, close) => SizedBox(
       height: 560,
       child: ChatView(conversation: conversation, close: close),
+    ),
+  );
+}
+
+/// Opens [conversation] as a phone's page; one chat at a time, so a second
+/// replaces the first.
+Future<void> pushChat(PhoneRoutes routes, DmConversation conversation) {
+  routes.closeDrawer();
+  return routes.push<void>(
+    PhoneRoute(
+      id: 'people-chat:${conversation.id}',
+      builder: (_) => ChatView(conversation: conversation, close: routes.pop),
     ),
   );
 }
@@ -111,12 +114,20 @@ String outgoingLine(
     'unencryptable' =>
       'Not sent: ${_whose(friend)} security key changed. Read the note '
           'above, then send it again.',
+    'removedDevice' =>
+      "Not sent: this chat was being updated. Send it again once it's done.",
+    'notListed' =>
+      "Not sent: your Claktory doesn't know this device. If you just added "
+          'it, send it again.',
     _ => 'Not sent.',
   },
   OutgoingState.waiting => switch (message.problem) {
     'homeFull' => 'Waiting for room on your Claktory. It goes once there is.',
     'rateLimited' => 'Waiting: too many messages for now. It goes soon.',
     'behind' => 'Sending again in a moment…',
+    'notListed' =>
+      'Waiting for your Claktory to finish adding this device. It goes once '
+          "it's done.",
     'otherAccount' =>
       'Waiting: this Claktory is signed in to another account. It goes '
           'once you connect to one of yours.',
@@ -196,7 +207,11 @@ List<String> memberLines(
       return 'This device was removed from your account';
     }
     if (member.kind == dm.DmLeafKind.claktory) {
-      final whose = mine ? 'Your' : "$who's";
+      final whose = mine
+          ? 'Your'
+          : friend.isEmpty
+          ? 'Their'
+          : "$who's";
       return '$whose Claktory ${nameInText(member.name)} can '
           '${added ? 'now' : 'no longer'} read this chat';
     }
@@ -444,6 +459,16 @@ class _ChatViewState extends State<ChatView> {
                   message: message,
                   onRetry: () => _thread.retry(message),
                   onDiscard: () => _thread.discard(message),
+                  onSendAgain:
+                      message.state == OutgoingState.refused &&
+                          message.agentName.isEmpty &&
+                          sentAgainAfter.contains(message.problem)
+                      ? () => _thread.sendAgain(message)
+                      : null,
+                  canSendAgain:
+                      _thread.canSend &&
+                      !_thread.keyChanged &&
+                      !_thread.keyRefused,
                 ),
               for (final (i, message)
                   in _thread.messages.indexed.toList().reversed) ...[
@@ -905,19 +930,27 @@ class _Message extends StatelessWidget {
 }
 
 /// A message written here that the service hasn't confirmed: faded,
-/// with where it stands under it, and Try again or Remove.
+/// with where it stands under it, and Try again, Send again or Remove.
 class _Outgoing extends StatelessWidget {
   const _Outgoing({
     required this.friend,
     required this.message,
     required this.onRetry,
     required this.onDiscard,
+    this.onSendAgain,
+    this.canSendAgain = false,
   });
 
   final String friend;
   final OutgoingMessage message;
   final VoidCallback onRetry;
   final VoidCallback onDiscard;
+
+  /// Sends it again as a new message; null where that isn't offered.
+  final VoidCallback? onSendAgain;
+
+  /// Whether the chat can be sent to yet: Send again waits till then.
+  final bool canSendAgain;
 
   @override
   Widget build(BuildContext context) {
@@ -928,6 +961,13 @@ class _Outgoing extends StatelessWidget {
     final waiting = message.state == OutgoingState.waiting;
     final stuck = message.state != OutgoingState.sending && !waiting;
     final actions = stuck || waiting;
+    final sendAgain = switch (onSendAgain) {
+      final send? => Button(
+        label: 'Send again',
+        onPressed: canSendAgain ? send : null,
+      ),
+      null => null,
+    };
     return Padding(
       padding: const EdgeInsets.only(top: Space.s),
       child: Column(
@@ -977,6 +1017,7 @@ class _Outgoing extends StatelessWidget {
                         Button(label: 'Remove', onPressed: onDiscard),
                         if (message.state == OutgoingState.unknown)
                           Button(label: 'Try again', onPressed: onRetry),
+                        ?sendAgain,
                       ],
                     )
                   : Wrap(
@@ -984,6 +1025,7 @@ class _Outgoing extends StatelessWidget {
                       children: [
                         if (message.state == OutgoingState.unknown)
                           Button(label: 'Try again', onPressed: onRetry),
+                        ?sendAgain,
                         Button(label: 'Remove', onPressed: onDiscard),
                       ],
                     ),

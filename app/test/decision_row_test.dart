@@ -1,6 +1,7 @@
 // A question card's decision on a phone: the field, then the thumb row, Dismiss at
-// the left and Approve at the right, wider, stacked at the largest text; and a lone button (Copy, beside a command) at the end too, a
-// finger's size, at any text size.
+// the left and Approve at the right, wider, stacked at the largest text; and
+// a command's copy button in its corner, a finger's size, at any text size.
+import 'package:factory_app/command_card.dart' show CommandBlock;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter/foundation.dart';
@@ -105,26 +106,23 @@ void main() {
   });
 
   for (final scale in [1.0, 3.1]) {
-    testWidgets('a lone button stays at the end, at ${scale}x', (tester) async {
+    testWidgets("a command's copy button sits in its top-right corner, "
+        'clear of its words, at ${scale}x', (tester) async {
       await _card(tester, 320, scale: scale);
-      await tester.ensureVisible(find.text('Copy'));
+      final code = find.text(_command);
+      await tester.ensureVisible(code);
       await settle(tester);
       expect(tester.takeException(), isNull);
-      final copy = _button(tester, 'Copy');
-      final code = tester.getRect(find.text(_command));
-      // Beside the command while it leaves it room, else under it.
-      if (scale > 1) expect(copy.top, greaterThan(code.top));
-      expect(copy.height, greaterThanOrEqualTo(44));
-      expect(copy.right, lessThanOrEqualTo(320));
-      // At the end of the line (where the card's row ends), not its
-      // start.
-      await tester.ensureVisible(find.text('Approve'));
-      await settle(tester);
-      expect(
-        tester.getRect(find.text('Copy')).center.dx,
-        greaterThan(tester.getRect(find.text(_command)).left),
+      final copy = tester.getRect(find.bySemanticsLabel('Copy code'));
+      final block = tester.getRect(
+        find.ancestor(of: code, matching: find.byType(CommandBlock)),
       );
-      expect(copy.right, closeTo(_button(tester, 'Approve').right, 1));
+      expect(copy.height, greaterThanOrEqualTo(44));
+      expect(copy.width, greaterThanOrEqualTo(44));
+      expect(copy.topRight, block.topRight);
+      expect(copy.right, lessThanOrEqualTo(320));
+      // Every wrapped line of the command is kept clear of it.
+      expect(tester.getRect(code).right, lessThanOrEqualTo(copy.left));
     });
   }
 }

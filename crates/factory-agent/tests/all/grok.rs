@@ -310,6 +310,29 @@ async fn the_plan_meter_is_the_accounts_usage() {
     assert_eq!(factory_agent::limits::parse_grok(&json!({"config": {}})), Vec::new());
 }
 
+/// Just after a reset the meter leaves the percent out, as proto3 JSON
+/// leaves out zeros: the period is still there, 0% used.
+#[test]
+fn a_period_with_no_percent_is_none_used() {
+    let meter = json!({"config": {
+        "currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY", "start": "2026-11-27T10:00:00+00:00", "end": "2026-12-04T10:00:00+00:00"},
+    }});
+    let limits = factory_agent::limits::parse_grok(&meter);
+    assert_eq!(limits.len(), 1);
+    assert_eq!((limits[0].id.as_str(), limits[0].label.as_str(), limits[0].used_percent), ("weekly", "Weekly", 0.0));
+    assert_eq!(limits[0].resets_at, factory_agent::clock::parse_iso_ms("2026-12-04T10:00:00+00:00").expect("a time"));
+}
+
+/// A period with no end and no percent says nothing: no limit, rather than
+/// "Usage 0%" with no reset.
+#[test]
+fn an_empty_period_is_no_limit() {
+    for period in [json!({}), json!({"type": "USAGE_PERIOD_TYPE_WEEKLY"})] {
+        let meter = json!({"config": {"currentPeriod": period}});
+        assert!(factory_agent::limits::parse_grok(&meter).is_empty(), "{meter}");
+    }
+}
+
 /// Who a sign-in is, from its token: shown as Grok and the end of its user
 /// id (no email is asked for), and the plan its token names.
 #[test]

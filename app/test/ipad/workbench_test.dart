@@ -3,6 +3,7 @@ import 'dart:ui' show Tristate;
 import 'package:factory_app/ipad/columns.dart';
 import 'package:factory_app/ipad/workbench.dart';
 import 'package:factory_app/layout.dart' show chatKind, layoutOf;
+import 'package:factory_app/needs_you_focus.dart' show setFocusMode;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/services.dart';
@@ -160,6 +161,10 @@ void main() {
       );
       expect(tester.getSize(_key('content')).width, greaterThan(900));
 
+      bool pinned() =>
+          workbenchSidebarPinned(tester.element(find.byType(Workbench)));
+      expect(pinned(), isTrue);
+
       await tester.sendKeyDownEvent(LogicalKeyboardKey.control);
       await tester.sendKeyDownEvent(LogicalKeyboardKey.meta);
       await tester.sendKeyEvent(LogicalKeyboardKey.keyS);
@@ -167,11 +172,13 @@ void main() {
       await tester.sendKeyUpEvent(LogicalKeyboardKey.control);
       await tester.pump();
       expect(_key('sidebar'), findsNothing);
+      expect(pinned(), isFalse);
 
       await tester.tap(_key('workbench-sidebar'));
       await tester.pump();
       expect(_key('sidebar'), findsOneWidget);
       expect(_key('workbench-sidebar-over'), findsNothing);
+      expect(pinned(), isTrue);
     });
 
     testWidgets('keeps the panel beside the content when it fits', (
@@ -181,6 +188,37 @@ void main() {
       expect(_key('panel'), findsOneWidget);
       expect(_key('workbench-panel-over'), findsNothing);
     });
+  });
+
+  testWidgets('the sidebar is pinned only in the full tier, never in '
+      'focus mode', (tester) async {
+    final harness = Harness(Workspace());
+    asIPad();
+    final focus = WorkbenchFocus();
+    addTearDown(focus.dispose);
+    Future<bool> pinnedAt(Size size) async {
+      await harness.show(
+        tester,
+        size: size,
+        home: WorkbenchScope(
+          focus: focus,
+          child: Builder(
+            builder: (context) => Text(
+              workbenchSidebarPinned(context) ? 'pinned' : 'not',
+              textDirection: TextDirection.ltr,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      return find.text('pinned').evaluate().isNotEmpty;
+    }
+
+    expect(await pinnedAt(const Size(1366, 1024)), isTrue);
+    expect(await pinnedAt(const Size(1024, 1366)), isFalse);
+    expect(await pinnedAt(const Size(744, 1133)), isFalse);
+    setFocusMode(harness.backend, true);
+    expect(await pinnedAt(const Size(1366, 1024)), isFalse);
   });
 
   group('the paired tier', () {

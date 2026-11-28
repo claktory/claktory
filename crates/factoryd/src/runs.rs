@@ -21,6 +21,7 @@ impl Factory {
     /// The agent's current run, started now if it isn't in one.
     pub(crate) fn begin_run(&self, id: &str, runtime: &mut Runtime) -> Option<i64> {
         if runtime.run.is_none() {
+            runtime.origin = None;
             match self.store.start_run(id, VERSION) {
                 Ok(run) => {
                     runtime.run = Some(run);
@@ -30,6 +31,20 @@ impl Factory {
             }
         }
         runtime.run
+    }
+
+    /// Hands `prompts` to the agent's run `run`: they count as delivered
+    /// once saved, and one asked from a device gives the run its origin
+    /// (`crate::activity::origin`), the newest one's winning.
+    pub(crate) fn took(&self, runtime: &mut Runtime, prompts: &[Queued], run: Option<i64>) {
+        runtime.taken.extend(prompts.iter().map(|queued| (queued.clone(), run)));
+        let Some(origin) = prompts.iter().rev().find_map(|queued| queued.origin.clone()) else { return };
+        if let Some(run) = run
+            && runtime.origin.as_ref() != Some(&origin)
+        {
+            self.store.set_run_origin(run, &origin);
+        }
+        runtime.origin = Some(origin);
     }
 
     /// Marks messages handed to the agent delivered, once its saved
@@ -56,6 +71,8 @@ impl Factory {
         self.delivered(runtime, None);
         runtime.failed = false;
         runtime.used_ms = crate::transcript::now_ms();
+        runtime.origin = None;
+        runtime.traced_calls.clear();
         let Some(run) = runtime.run.take() else { return false };
         self.keep_awake.runs_changed();
         match self.store.end_run(run, outcome) {
@@ -87,7 +104,8 @@ impl Factory {
     }
 
     pub(crate) fn task_started(&self, agent: &str, task: &Task) {
-        if let Err(error) = self.store.start_task(agent, task) {
+        let origin = crate::activity::origin::of_run(self, agent);
+        if let Err(error) = self.store.start_task(agent, task, origin.as_ref()) {
             tracing::error!(agent, task = %task.id, %error, "could not record a background task");
         }
         crate::extensions::tasks::refresh_view(self);
@@ -104,6 +122,7 @@ impl Factory {
         if let Err(error) = self.store.end_task(agent, &done) {
             tracing::error!(agent, task = %done.id, %error, "could not record the end of a background task");
         }
+        let origin = self.store.task_origin(agent, &done.id);
         let event = factory_agent::Event {
             source: factory_agent::EventSource::Task,
             from: done.id.clone(),
@@ -113,7 +132,7 @@ impl Factory {
             pipe_seqs: Vec::new(),
             provenance: None,
         };
-        self.deliver_event(agent, done.text(), event);
+        self.deliver_event_from(agent, done.text(), event, origin);
         crate::extensions::tasks::refresh_view(self);
         self.broadcast_workspace(&self.lock());
     }
@@ -169,21 +188,22 @@ impl Factory {
             }
             let ended = lost.remove(&id);
             let note = match (interrupted.get(&id), ended) {
-                (Some((stopped_on, started)), ended) => {
-                    let rebooted = factory_agent::tools::bash::started_before_boot(u64::try_from(*started).unwrap_or(0));
-                    let (mut text, event) = resume_note(stopped_on, rebooted);
+                (Some(run), ended) => {
+                    let rebooted = factory_agent::tools::bash::started_before_boot(u64::try_from(run.started).unwrap_or(0));
+                    let (mut text, event) = resume_note(&run.version, rebooted);
                     if let Some(ended) = ended {
                         text.push_str("\n\n");
                         text.push_str(&lost_note(&ended));
                     }
-                    Some((text, event))
+                    Some((text, event, run.origin.clone()))
                 }
-                (None, Some(ended)) => Some((lost_note(&ended), host_event(lost_summary(&ended)))),
+                (None, Some(ended)) => Some((lost_note(&ended), host_event(lost_summary(&ended)), None)),
                 (None, None) => None,
             };
             let mut queue = Vec::with_capacity(messages.len() + 1);
-            if let Some((text, event)) = note {
-                let mut note = Queued::event(text, event);
+            if let Some((text, event, origin)) = note {
+                // The run carries on where its work was asked from.
+                let mut note = Queued { origin, ..Queued::event(text, event) };
                 note.id = self.store.add_message(&id, &note)?;
                 queue.push(note);
             }

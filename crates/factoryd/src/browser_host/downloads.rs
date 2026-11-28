@@ -4,8 +4,8 @@
 //! (`Control::DownloadRead`), counted and hashed here whatever the runner
 //! says, kept in a store by its SHA-256 (`<home>/browser-downloads`, 0600),
 //! named by Claktory (never the page's name as it is) and copied, inert,
-//! into the errand agent's folder (`<home>/errands/<agent>/downloads/
-//! <errand>/`): made afresh (create_new, O_NOFOLLOW), 0644, never through a
+//! into the agent's own folder (`<home>/agents/<agent>/downloads/
+//! <session>/`): made afresh (create_new, O_NOFOLLOW), 0644, never through a
 //! symlinked folder, quarantined on a Mac. A row in `browser_downloads`
 //! says what it is and where it came from, for `errand_file`.
 
@@ -117,8 +117,8 @@ pub(super) fn land(factory: Weak<Factory>, one: Arc<super::One>, download: Downl
 
 async fn landing(factory: &Arc<Factory>, one: &super::One, download: &Download) -> Result<Landed, String> {
     let guid = wire::guid_bytes(&download.guid).ok_or_else(|| "That isn't a download of Claktory's browser.".to_owned())?;
-    if !id_ok(&download.agent) || !download.errand.starts_with("errand-") || !id_ok(&download.errand) {
-        return Err("That isn't an errand's download.".to_owned());
+    if !id_ok(&download.agent) || !id_ok(&download.errand) {
+        return Err("That isn't a download of an agent's browser.".to_owned());
     }
     // The errand's own downloads so far, and the room left.
     let (files, bytes) = factory
@@ -171,7 +171,7 @@ async fn landing(factory: &Arc<Factory>, one: &super::One, download: &Download) 
     }
     let name = name_for(&download.suggested, &download.url);
     let flag = flag_for(&name, &head);
-    let folder = factory.home.root().join("errands").join(&download.agent).join("downloads").join(&download.errand);
+    let folder = crate::errands::downloads::folder(factory.home.root(), &download.agent, &download.errand);
     let path = copy_into(factory.home.root(), &kept, &folder, &name)?;
     let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or(name);
     let file_host = url::Url::parse(&download.url).ok().and_then(|url| url.host_str().map(str::to_owned)).unwrap_or_default();
@@ -489,6 +489,16 @@ fn quarantine(_path: &Path) {}
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_plain_id_names_a_downloads_folder() {
+        for id in ["browse-1795869517362", "errand-1", "browser-test", "qa_dev"] {
+            assert!(id_ok(id), "{id}");
+        }
+        for id in ["", ".", "..", "a/b", "/abs", "a\\b", "a\0b", "../x", "a.b", "x".repeat(65).as_str()] {
+            assert!(!id_ok(id), "{id:?}");
+        }
+    }
 
     #[test]
     fn a_download_is_named_by_claktory() {

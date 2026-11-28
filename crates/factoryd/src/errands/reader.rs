@@ -52,19 +52,20 @@ pub(crate) fn drivable(url: &str) -> bool {
     blank(url) || super::fence::check(url).is_ok()
 }
 
+/// Which reader it is, written into its source: the errand's copy says
+/// true, so nothing a page sets can change which rules it keeps.
+const EXTENSION_MODE: &str = "  const ERRAND = false;\n";
+const ERRAND_MODE: &str = "  const ERRAND = true;\n";
+
 /// What the reader gets in place of the extension's `chrome`: the listener
-/// it adds becomes `__claktoryAsk`, a promise of its answer as JSON; an
+/// it adds becomes `__claktoryAsk`, a promise of its answer as JSON; and an
 /// element's `click()`, in this world only, notes where the element is
-/// instead, for the browser to click there as a person would; and
-/// `__claktoryDownloads` lets it click a download link, which the
-/// extension leaves to the person (R9).
+/// instead, for the browser to click there as a person would.
 fn source() -> String {
+    let content = CONTENT.replacen(EXTENSION_MODE, ERRAND_MODE, 1);
     format!(
         "(() => {{\n\
          if (globalThis.__claktoryAsk) return;\n\
-         globalThis.__claktoryDownloads = true;\n\
-         globalThis.__claktoryFills = true;\n\
-         globalThis.__claktoryErrand = true;\n\
          HTMLElement.prototype.click = function () {{\n\
            const r = this.getBoundingClientRect();\n\
            globalThis.__claktoryClick = {{x: r.left + r.width / 2, y: r.top + r.height / 2}};\n\
@@ -74,7 +75,7 @@ fn source() -> String {
              if (listener(command, {{id: '{WORLD}'}}, reply) !== true) reply({{error: 'unsupported_page', why: 'the page couldn\\'t be read'}});\n\
            }}).then((answer) => JSON.stringify(answer));\n\
          }}}}}}}};\n\
-         {CONTENT}\n\
+         {content}\n\
          }})();"
     )
 }
@@ -293,6 +294,25 @@ impl Page {
         Ok(page)
     }
 
+    /// A blank tab Chrome opened has its address bar focused, not the
+    /// page, so a site loaded in it would read `document.hasFocus()` false
+    /// until the first click, as no person's tab does: their click, or
+    /// the address they typed and sent, gives the page the keyboard. One
+    /// click while the tab is still blank, before any site is in it, gives
+    /// it to the page, and it stays there as the errand's pages load.
+    /// Needs an input lease held: the runner lets no click through
+    /// without one.
+    pub(super) async fn focus_if_blank(&self) {
+        if !self.frame().await.is_ok_and(|frame| frame.url == "about:blank") {
+            return;
+        }
+        for kind in ["mousePressed", "mouseReleased"] {
+            if self.mouse(kind, (160.0, 120.0)).await.is_err() {
+                return;
+            }
+        }
+    }
+
     /// Whether the top frame is Chrome's own error page: a page that
     /// didn't load, one the fence stopped, or a site Safe Browsing flags,
     /// since the profile's policy lets no one past its warning. Asked at
@@ -502,7 +522,15 @@ impl Page {
         for (n, bout) in pace::bouts(hand.rng, view.1, pages.clamp(1, 3)).into_iter().enumerate() {
             if n > 0 {
                 let pause = pace::between_bouts(hand.rng);
-                hand.wait_until(Instant::now() + pause).await?;
+                let end = Instant::now() + pause;
+                if let Some(shift) = pace::shift(hand.rng, pause) {
+                    hand.wait_until(Instant::now() + shift.after).await?;
+                    let from = pace::pixel(at, view);
+                    let to = pace::pixel((from.0 + shift.by.0, from.1 + shift.by.1), view);
+                    self.glide(hand, from, to, DRIFT_WIDTH, view, shift.took).await?;
+                    at = to;
+                }
+                hand.wait_until(end).await?;
                 spot = self.errand_op(json!({"op": "wheel_spot", "x": at.0, "y": at.1})).await?;
                 let now = (number(&spot, "x")?, number(&spot, "y")?);
                 if now != at {
@@ -531,18 +559,25 @@ impl Page {
 
     /// Brings `target` of the page out from under what covers it (a sticky
     /// ad, a bar) or onto the screen, as a person does: the wheel turns
-    /// until it's near the screen's middle. At most twice; whatever covers
+    /// until it's near the middle of the screen, or of the box that scrolls
+    /// it. At most twice; whatever covers
     /// it then is the caller's to refuse.
     pub(crate) async fn bring_clear(&self, hand: &mut Hand<'_>, target: &str) -> Result<(), (String, String)> {
         for _ in 0..2 {
-            let by = number(&self.errand_op(json!({"op": "clear_spot", "target": target})).await?, "by")?;
+            let clear = self.errand_op(json!({"op": "clear_spot", "target": target})).await?;
+            let by = number(&clear, "by")?;
             let notches = (by.abs() / pace::NOTCH).round() as u32;
             if notches == 0 {
                 return Ok(());
             }
+            // In a box of its own (a dialog's form), the wheel turns over
+            // that box; else wherever the page's own scroll turns.
             let spot = self.errand_op(json!({"op": "wheel_spot"})).await?;
             let view = (number(&spot, "view_width")?, number(&spot, "view_height")?);
-            let at = (number(&spot, "x")?, number(&spot, "y")?);
+            let at = match (number(&clear, "x"), number(&clear, "y")) {
+                (Ok(x), Ok(y)) => (x, y),
+                _ => (number(&spot, "x")?, number(&spot, "y")?),
+            };
             self.move_to(hand, at, view, 200.0).await?;
             let mut next = Instant::now();
             for n in 0..notches.min(64) {
@@ -663,7 +698,15 @@ impl Page {
                     let _ = self.bring_clear(hand, target).await;
                 }
                 let place = self.validated(document, target, "click", "").await?;
-                self.click(hand, &place, target).await?;
+                let link = self.op_at(&place, json!({"op": "tab_link", "target": target})).await?;
+                match link["href"].as_str() {
+                    // Claktory's browser keeps to the tab it drives, where
+                    // the fence is: a link to a new tab opens there.
+                    Some(address) => {
+                        super::fence::go(self, address).await?;
+                    }
+                    None => self.click(hand, &place, target).await?,
+                }
                 schema::answer(op, r#"{"done":true}"#).map_err(|_| unreadable())
             }
             Op::Fill { document, target, text, .. } => self.fill(hand, op, document, target, text).await,
@@ -828,7 +871,7 @@ impl Page {
         let pause = pace::hover(hand.rng);
         hand.wait_until(Instant::now() + pause).await?;
         answer.escape = true;
-        self.press_key("Escape", "Escape", 27, pace::key_hold(hand.rng)).await.map_err(gone)?;
+        self.press_key("Escape", "Escape", 27, pace::key_hold(hand.rng, hand.person)).await.map_err(gone)?;
         tokio::time::sleep(pace::settle(hand.rng)).await;
         Ok(())
     }
@@ -886,18 +929,18 @@ impl Page {
             // Its text selected whole, to be typed over (or deleted).
             self.focus_held(&place, target).await?;
             self.select_all().await.map_err(|error| failed_after(gone(error), 0, of))?;
-            let held = pace::key_hold(hand.rng);
+            let held = pace::key_hold(hand.rng, hand.person);
             next = Instant::now() + typist.gap(hand.rng, "", held);
             if graphemes.is_empty() {
                 hand.wait_until(next).await?;
                 self.focus_held(&place, target).await?;
-                self.press_key("Backspace", "Backspace", 8, pace::key_hold(hand.rng)).await.map_err(|error| failed_after(gone(error), 0, of))?;
+                self.press_key("Backspace", "Backspace", 8, pace::key_hold(hand.rng, hand.person)).await.map_err(|error| failed_after(gone(error), 0, of))?;
             }
         }
         for (done, grapheme) in graphemes.iter().enumerate() {
             hand.wait_until(next).await.map_err(|failure| failed_after(failure, done, of))?;
             self.focus_held(&place, target).await.map_err(|failure| failed_after(failure, done, of))?;
-            let held = pace::key_hold(hand.rng);
+            let held = pace::key_hold(hand.rng, hand.person);
             let down = Instant::now();
             let lead = Duration::from_millis(u64::from(hand.rng.whole(25, 70)));
             let typed = if *grapheme == "\n" { self.line_break(held, lead).await } else { self.type_one(grapheme, held, lead).await };
@@ -964,7 +1007,7 @@ impl Page {
         if let Err(error) = self.mouse("mousePressed", at).await {
             return Err(("outcome_unknown".to_owned(), format!("the click didn't finish ({error})")));
         }
-        tokio::time::sleep(hold).await;
+        let at = self.held_down(hand, at, spot.view, hold).await;
         if let Err(error) = self.mouse("mouseReleased", at).await {
             return Err(("outcome_unknown".to_owned(), format!("the click may have happened: read the page ({error})")));
         }
@@ -1055,6 +1098,23 @@ impl Page {
     /// Events has a mouse's buttons), and up with a release.
     pub(super) async fn mouse(&self, kind: &str, at: Point) -> Result<Value, Error> {
         self.call("Input.dispatchMouseEvent", mouse_event(kind, at)).await
+    }
+
+    /// The button held down at `at` for `hold`, the hand now and then
+    /// slipping a pixel or two meanwhile (`pace::slip`), inside the `view`:
+    /// where the button is let go.
+    pub(super) async fn held_down(&self, hand: &mut Hand<'_>, at: Point, view: Point, hold: Duration) -> Point {
+        let Some((after, by)) = pace::slip(hand.rng, hold) else {
+            tokio::time::sleep(hold).await;
+            return at;
+        };
+        tokio::time::sleep(after).await;
+        let slipped = pace::pixel((at.0 + by.0, at.1 + by.1), view);
+        let moved = json!({"type": "mouseMoved", "x": slipped.0, "y": slipped.1, "button": "left", "buttons": 1, "pointerType": "mouse"});
+        let at = if slipped != at && self.call("Input.dispatchMouseEvent", moved).await.is_ok() { slipped } else { at };
+        *hand.pointer = Some(at);
+        tokio::time::sleep(hold.saturating_sub(after)).await;
+        at
     }
 
     /// A new line in a text area or an editor: Shift+Enter, as a person
@@ -1430,6 +1490,9 @@ fn gone(error: Error) -> (String, String) {
 #[path = "frames.rs"]
 mod frames;
 
+#[path = "images.rs"]
+mod images;
+
 #[cfg(test)]
 #[path = "reader_overlays.rs"]
 mod overlay_tests;
@@ -1541,6 +1604,20 @@ pub(crate) mod tests {
         let now = pages(&cdp).await;
         assert_eq!(now.len(), 2, "{now:?}");
         assert!(now.iter().any(|(id, url, attached)| *id == mail && url == MAIL && !*attached), "{now:?}");
+        drop(local);
+        let _ = std::fs::remove_dir_all(&profile);
+    }
+
+    /// A blank tab is given the keyboard in its page, not its address bar,
+    /// before any site loads in it.
+    #[tokio::test]
+    async fn a_blank_tab_is_given_the_focus() {
+        let Some((local, cdp, profile)) = chrome("shown-focus") else { return };
+        let page = Page::shown(cdp.clone(), None).await.unwrap();
+        assert_eq!(page.frame().await.unwrap().url, "about:blank");
+        assert_eq!(page.in_world("document.hasFocus()").await.unwrap(), json!(false), "its address bar has it");
+        page.focus_if_blank().await;
+        assert_eq!(page.in_world("document.hasFocus()").await.unwrap(), json!(true));
         drop(local);
         let _ = std::fs::remove_dir_all(&profile);
     }
@@ -1725,6 +1802,93 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&profile);
     }
 
+    /// A box the page hides and draws through its label is read as the
+    /// box, and clicked where it shows: on its label.
+    #[tokio::test]
+    async fn a_box_drawn_through_its_label_is_clicked_on_its_label() {
+        let html = r#"<!doctype html><title>Sign in</title><style>.box { opacity: 0; position: absolute; }</style>
+            <input type=checkbox class=box id=keep onchange="document.title = 'kept ' + this.checked">
+            <label for=keep>Keep me signed in</label>"#;
+        let Some((_local, page, profile)) = page_with(html).await else { return };
+        let mut hands = TestHand::new();
+        let Ok(Answer::Page(read)) = page.read(4096).await else { panic!("a page") };
+        let keep = element(&read, "Keep me signed in");
+        assert_eq!((keep.role.as_str(), keep.checked.as_deref()), ("checkbox", Some("false")), "{keep:?}");
+        let target = keep.reference.clone();
+        let clicked = page.act(&mut hands.hand(), &Op::on_element(&read.document, 0, &target, None).unwrap()).await;
+        assert!(matches!(clicked, Ok(Answer::Clicked(_))), "{clicked:?}");
+        assert_eq!(seen(&page, "document.title").await, "kept true");
+        let _ = std::fs::remove_dir_all(&profile);
+    }
+
+    /// LinkedIn's Edit contact info: a modal dialog over a page kept from
+    /// scrolling, its form in a box of its own, a field below what it shows.
+    const CONTACT: &str = r#"<!doctype html><title>Profile</title><style>body { overflow: hidden; margin: 0 }
+        .overlay { position: fixed; inset: 0; background: rgba(0,0,0,.6) }
+        .modal { position: fixed; top: 60px; left: 100px; width: 500px; background: white }
+        .content { max-height: 300px; overflow-y: auto; padding: 16px }
+        label { display: block; margin: 0 0 140px }</style>
+        <div style="height:3000px">Your profile</div>
+        <div class=overlay></div>
+        <div class=modal role=dialog aria-modal=true aria-labelledby=t><h2 id=t>Edit contact info</h2>
+          <div class=content id=content>
+            <label>Profile URL <input value="linkedin.com/in/someone"></label>
+            <label>Email <input type=email></label>
+            <label>Phone number <input type=tel></label>
+            <label>Address <textarea></textarea></label>
+            <label>Company website <input id=site type=url></label>
+          </div>
+          <button>Save</button>
+        </div>"#;
+
+    #[tokio::test]
+    async fn the_wheel_turns_a_dialogs_own_box_and_brings_its_fields_into_view() {
+        let Some((_local, page, profile)) = page_with(CONTACT).await else { return };
+        let mut hands = TestHand::new();
+        let scrolled = page.scroll(&mut hands.hand(), schema::Direction::Down, 1).await.unwrap();
+        let Answer::Scrolled(scrolled) = scrolled else { panic!("scrolled") };
+        assert!(scrolled.scroll_y > 50.0, "{scrolled:?}");
+        assert_eq!(seen(&page, "document.getElementById('content').scrollTop > 50 && scrollY == 0").await, true);
+        page.call("Runtime.evaluate", json!({"expression": "document.getElementById('content').scrollTop = 0"})).await.unwrap();
+
+        let Ok(Answer::Page(read)) = page.read(4096).await else { panic!("a page") };
+        let site = element(&read, "Company website").reference.clone();
+        let filled = page.act(&mut hands.hand(), &Op::on_element(&read.document, 0, &site, Some("https://copium.example")).unwrap()).await;
+        assert!(matches!(filled, Ok(Answer::Filled(schema::Filled { took: true, .. }))), "{filled:?}");
+        assert_eq!(seen(&page, "document.getElementById('site').value").await, "https://copium.example");
+        let _ = std::fs::remove_dir_all(&profile);
+    }
+
+    /// Chrome itself refuses an errand's permission prompts, with nothing
+    /// shown, so a button that may ask for one is the agent's to click;
+    /// choosers, the clipboard and windows stay the person's.
+    #[tokio::test]
+    async fn an_errand_clicks_what_only_asks_for_a_permission_but_not_a_chooser() {
+        let html = r#"<!doctype html><title>Shop</title><p>Filters</p>
+            <button onclick="document.title += ' location'">Location</button>
+            <button onclick="document.title += ' alerts'">Turn on alerts</button>
+            <button onclick="Notification.requestPermission(); document.title += ' reminded'">Remind me</button>
+            <button>Share your screen</button>
+            <button>Paste from clipboard</button>
+            <button onclick="navigator.mediaDevices.getDisplayMedia()">Present</button>"#;
+        let Some((_local, page, profile)) = page_with(html).await else { return };
+        let mut hands = TestHand::new();
+        for name in ["Location", "Turn on alerts", "Remind me"] {
+            let Ok(Answer::Page(read)) = page.read(4096).await else { panic!("a page") };
+            let target = element(&read, name).reference.clone();
+            let clicked = page.act(&mut hands.hand(), &Op::on_element(&read.document, 0, &target, None).unwrap()).await;
+            assert!(matches!(clicked, Ok(Answer::Clicked(_))), "{name}: {clicked:?}");
+        }
+        assert_eq!(seen(&page, "document.title").await, "Shop location alerts reminded");
+        for name in ["Share your screen", "Paste from clipboard", "Present"] {
+            let Ok(Answer::Page(read)) = page.read(4096).await else { panic!("a page") };
+            let target = element(&read, name).reference.clone();
+            let refused = page.act(&mut hands.hand(), &Op::on_element(&read.document, 0, &target, None).unwrap()).await.unwrap_err();
+            assert_eq!(refused.0, "sensitive_action", "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&profile);
+    }
+
     /// What the page saw of the input, as its own script records it.
     pub(crate) async fn seen(page: &Page, expression: &str) -> Value {
         page.call("Runtime.evaluate", json!({"expression": expression, "returnByValue": true})).await.unwrap()["result"]["value"].clone()
@@ -1813,6 +1977,12 @@ pub(crate) mod tests {
         assert!(wheels.as_u64().unwrap() >= 3, "{wheels}");
         let notches = seen(&page, "[...new Set(events.filter(e => e.kind == 'wheel').map(e => e.delta))]").await;
         assert_eq!(notches.as_array().map(|deltas| deltas.iter().map(Value::as_f64).collect()), Some(vec![Some(pace::NOTCH)]), "one notch a wheel event: {notches}");
+        // Between its bouts the hand on the wheel shifts a pixel or few.
+        seen(&page, "events.length = 0").await;
+        page.scroll(&mut hands.hand(), schema::Direction::Down, 3).await.unwrap();
+        let spots = seen(&page, "[...new Set(events.filter(e => e.kind == 'wheel').map(e => e.x + ',' + e.y))]").await;
+        let spots: Vec<(f64, f64)> = spots.as_array().unwrap().iter().map(|spot| spot.as_str().unwrap().split_once(',').map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap())).unwrap()).collect();
+        assert!(spots.len() > 1 && spots.iter().all(|at| (at.0 - spots[0].0).hypot(at.1 - spots[0].1) <= 18.0), "{spots:?}");
         let _ = std::fs::remove_dir_all(&profile);
     }
 
@@ -2127,5 +2297,14 @@ pub(crate) mod tests {
         let source = source();
         assert!(source.contains("chrome.runtime.onMessage.addListener"));
         assert!(source.contains("__claktoryReader"));
+    }
+
+    #[test]
+    fn the_errand_reader_is_built_in_errand_mode_and_the_extension_is_not() {
+        assert_eq!(CONTENT.matches(EXTENSION_MODE).count(), 1);
+        assert!(!CONTENT.contains(ERRAND_MODE));
+        let source = source();
+        assert_eq!(source.matches(ERRAND_MODE).count(), 1);
+        assert!(!source.contains(EXTENSION_MODE));
     }
 }

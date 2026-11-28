@@ -133,6 +133,30 @@ fn usage(command: Option<&str>) -> String {
 /// so the backend tells them from an app (`remote::Asker`).
 pub(crate) const CLIENT_NAME: &str = "factoryd-cli";
 
+/// What the supervisor's check that the backend answers (`answers`) calls
+/// itself: the backend leaves it out of its log.
+pub(crate) const PROBE_NAME: &str = "factoryd-cli supervisor-check";
+
+/// Whether the backend at `addr` answers within `within`: it takes a Hello
+/// with the tool token and sends the Workspace, built under its main locks,
+/// so a backend stuck on them doesn't. A backend that turns the Hello away
+/// answers all the same.
+pub async fn answers(home: &Home, addr: SocketAddr, within: Duration) -> Result<(), String> {
+    match tokio::time::timeout(within, Client::connect_as(home, addr, PROBE_NAME.to_owned())).await {
+        Ok(Ok(_)) => Ok(()),
+        // Turned away on purpose (moved to another computer, another
+        // protocol): it answers, just not with a Workspace.
+        Ok(Err(answer)) if answer.json["error"] != "unreachable" => Ok(()),
+        Ok(Err(answer)) => Err(answer.text),
+        Err(_) => Err(format!("no Workspace within {} s", within.as_secs_f32())),
+    }
+}
+
+/// Whether a Hello is the supervisor's check (`answers`).
+pub(crate) fn is_probe(client_version: &str) -> bool {
+    client_version == PROBE_NAME
+}
+
 /// Runs `args` (after `factoryd`, `--dev` included) if it's one of these
 /// commands; None for anything else, which the caller handles as before.
 pub fn dispatch(args: &[String]) -> Option<ExitCode> {
@@ -354,6 +378,10 @@ const ANSWER_WAIT: Duration = Duration::from_secs(30);
 
 impl Client {
     async fn connect(home: &Home, addr: SocketAddr) -> Result<Client, Answer> {
+        Client::connect_as(home, addr, format!("{CLIENT_NAME} {}", env!("CARGO_PKG_VERSION"))).await
+    }
+
+    async fn connect_as(home: &Home, addr: SocketAddr, client_version: String) -> Result<Client, Answer> {
         let unreachable = |why: String| {
             Answer::fail(
                 Exit::Unreachable,
@@ -369,7 +397,7 @@ impl Client {
         let token = local_token(home);
         let hello = v1::Hello {
             protocol_version: PROTOCOL_VERSION,
-            client_version: format!("{CLIENT_NAME} {}", env!("CARGO_PKG_VERSION")),
+            client_version,
             token: token.clone().unwrap_or_default(),
             ..Default::default()
         };
@@ -492,6 +520,8 @@ fn error_answer(error: &v1::Error) -> Answer {
         ErrorCode::UnsupportedProtocolVersion => (Exit::Refused, "version_mismatch"),
         // Only the person does it, on their devices or in the app.
         ErrorCode::PersonOnly => (Exit::Refused, "person_only"),
+        ErrorCode::NoApprover => (Exit::Refused, "no_approver"),
+        ErrorCode::TwoAtOnce => (Exit::Refused, "two_at_once"),
         _ => (Exit::Refused, "failed"),
     };
     Answer::fail(exit, code, error.message.clone())
@@ -655,23 +685,51 @@ async fn account_authorize(client: &mut Client, flags: &Flags) -> Answer {
                     None
                 }
                 _ if !waited => None,
-                _ => Some(Answer::refused(
-                    "not_approved",
-                    if account.problem.is_empty() { "This Claktory wasn't approved. Ask again.".to_owned() } else { account.problem },
-                )),
+                _ => Some(not_approved(&account)),
             }
         })
         .await;
     match ended {
         Some(answer) => answer,
+        // Not done: never "ok", whatever reads the line.
         None => {
-            let account = account(&client.workspace);
             let text = format!(
                 "Approve this Claktory on a device signed in to your Claktory account ({email}). The request shows where it came from. Still waiting: run this again to keep waiting."
             );
-            Answer::needs_human(Answer::ok(account, text))
+            let mut json = account(&client.workspace);
+            json["ok"] = Value::Bool(false);
+            json["message"] = Value::String(text.clone());
+            Answer { json, text, exit: Exit::NeedsHuman }
         }
     }
+}
+
+/// A request to join that stopped without signing in: why, as a code a
+/// script can tell apart, and what the person does next.
+fn not_approved(account: &v1::ClaktoryAccount) -> Answer {
+    use v1::ClaktoryApprovalEnded as Ended;
+    let (error, message) = match account.approval_ended() {
+        Ended::Declined => {
+            ("declined", "This Claktory was declined on one of your devices. If that was a mistake, run this command again and approve the new request.")
+        }
+        Ended::Expired => (
+            "expired",
+            "The request expired before it was approved. Run this command again, then approve it on one of your devices within 10 minutes.",
+        ),
+        Ended::TwoAtOnce => (
+            "two_at_once",
+            "Two computers asked to join your account at the same time, so neither was added. Run this command again, on one computer at a time.",
+        ),
+        Ended::KeyRetired => ("not_approved", "That request no longer works. Run this command again."),
+        Ended::OtherAccount => ("not_approved", "This Claktory was on another account before. Run this command again to join this one."),
+        Ended::Failed | Ended::Unspecified => ("not_approved", ""),
+    };
+    let message = match message {
+        "" if account.problem.is_empty() => "This Claktory wasn't approved. Run this command again.",
+        "" => account.problem.as_str(),
+        message => message,
+    };
+    Answer::refused(error, message)
 }
 
 async fn account_sign_in(client: &mut Client, flags: &Flags) -> Answer {

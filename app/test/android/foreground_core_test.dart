@@ -2,7 +2,6 @@
 // Native Android/IME dispatch and permission/security acceptance remain owed.
 import 'package:factory_app/agent_view.dart';
 import 'package:factory_app/android/back_host.dart';
-import 'package:factory_app/ask_card.dart';
 import 'package:factory_app/chats.dart' show ChatView;
 import 'package:factory_app/controls.dart'
     show Button, GlyphButton, TextField, ResizeHandle;
@@ -17,6 +16,8 @@ import 'package:factory_app/mobile/composer.dart' show SendButton;
 import 'package:factory_app/mobile/device.dart'
     show DeviceCapabilities, Idiom, debugDeviceCapabilities;
 import 'package:factory_app/mobile/navigation.dart';
+import 'package:factory_app/mobile/needs_you_phone.dart'
+    show PhoneNeedsYou, phoneThumbDockKey;
 import 'package:factory_app/mobile/presentation.dart' show PhoneSheet;
 import 'package:factory_app/mobile/platform_policy.dart'
     show PhonePlatformPolicy;
@@ -629,10 +630,9 @@ void main() {
       expect(find.text('Deploy staging?'), findsOneWidget);
       await tester.tap(find.text('Deploy staging?'));
       await pumpFrames(tester);
-      expect(find.byType(AskPersonCard), findsOneWidget);
-      expect(find.text('Mike needs your answer'), findsOneWidget);
+      expect(find.byType(PhoneNeedsYou), findsOneWidget);
       final approve = find.descendant(
-        of: find.byType(AskPersonCard),
+        of: find.byKey(phoneThumbDockKey),
         matching: find.text('Approve'),
       );
       await tester.ensureVisible(approve);
@@ -644,7 +644,7 @@ void main() {
       expect(await _gesture('startBackGesture'), isTrue);
       await _gesture('cancelBackGesture');
       await pumpFrames(tester);
-      expect(find.byType(AskPersonCard), findsOneWidget);
+      expect(find.byType(PhoneNeedsYou), findsOneWidget);
       expect(harness.backend.sent.where((m) => m.hasAnswerAsk()), isEmpty);
       await tester.tap(approve);
       await pumpFrames(tester);

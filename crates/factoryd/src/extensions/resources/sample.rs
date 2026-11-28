@@ -31,8 +31,20 @@ pub(crate) struct Known {
     pub full_core: f32,
 }
 
+/// Whose a busy process is.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Origin {
+    /// Not Claktory's, as far as it can tell.
+    Elsewhere,
+    /// One of Claktory's own: its service, supervisor or app.
+    Claktory(&'static str),
+    /// Left over from an agent's command: the id its environment names
+    /// (`FACTORY_AGENT_ID`), though nothing of Claktory's holds it now.
+    Agent(String),
+}
+
 /// A process busy in this sample (`BUSY` of a core or more) that no
-/// agent's task or watch, and no command running now, owns (Part 2 #4):
+/// agent's task or watch, and no command running now, owns:
 /// whether it's a stray is judged by its processor time over the hour.
 #[derive(Clone, Debug)]
 pub(crate) struct Busy {
@@ -45,6 +57,7 @@ pub(crate) struct Busy {
     pub cpu_percent: f32,
     /// Processor time it used since it started, all its threads, in ms.
     pub cpu_ms: u64,
+    pub origin: Origin,
 }
 
 /// The share of one core, in percent, a process uses on average over the
@@ -151,6 +164,14 @@ fn process_group(pid: u32) -> Option<u32> {
     u32::try_from(group).ok()
 }
 
+/// The agent whose command a process's environment says it came from.
+fn agent_of(environment: &[std::ffi::OsString]) -> Option<String> {
+    environment.iter().find_map(|variable| {
+        let id = variable.to_str()?.strip_prefix("FACTORY_AGENT_ID=")?;
+        (!id.is_empty()).then(|| id.to_owned())
+    })
+}
+
 /// The outermost app bundle a program is in ("Google Chrome" for
 /// ".../Google Chrome.app/.../Google Chrome Helper"), so an app's helpers add up.
 fn bundle(exe: &Path) -> Option<String> {
@@ -232,7 +253,16 @@ impl Sampler {
             {
                 let name = process.name().to_string_lossy().into_owned();
                 let (id, cpu_percent, cpu_ms) = ((pid, process.start_time()), process.cpu_usage(), process.accumulated_cpu_time());
-                busy.push(Busy { id, name, command: String::new(), cpu_percent, cpu_ms });
+                let origin = if pid == me {
+                    Origin::Claktory("service")
+                } else if supervisor == Some(pid) {
+                    Origin::Claktory("supervisor")
+                } else if process.exe().is_some_and(|exe| exe.to_string_lossy().contains(&app_dir)) {
+                    Origin::Claktory("app")
+                } else {
+                    Origin::Elsewhere
+                };
+                busy.push(Busy { id, name, command: String::new(), cpu_percent, cpu_ms, origin });
             }
             if pid == me {
                 add(&mut backend, process);
@@ -259,14 +289,20 @@ impl Sampler {
             add(others.entry(name.clone()).or_insert_with(|| entry(name, "other", "", pid)), process);
         }
         if !busy.is_empty() {
-            // Their command lines, read only for them.
+            // Their command lines and environments, read only for them; of
+            // an environment, only whether an agent's command left it.
             let pids: Vec<sysinfo::Pid> = busy.iter().map(|busy| sysinfo::Pid::from_u32(busy.id.0)).collect();
-            let kind = ProcessRefreshKind::nothing().with_cmd(UpdateKind::OnlyIfNotSet);
+            let kind = ProcessRefreshKind::nothing().with_cmd(UpdateKind::OnlyIfNotSet).with_environ(UpdateKind::OnlyIfNotSet);
             self.system.refresh_processes_specifics(ProcessesToUpdate::Some(&pids), false, kind);
             for busy in &mut busy {
                 if let Some(process) = self.system.process(sysinfo::Pid::from_u32(busy.id.0)) {
                     let command: Vec<String> = process.cmd().iter().map(|part| part.to_string_lossy().into_owned()).collect();
                     busy.command = command.join(" ");
+                    if busy.origin == Origin::Elsewhere
+                        && let Some(agent) = agent_of(process.environ())
+                    {
+                        busy.origin = Origin::Agent(agent);
+                    }
                 }
             }
         }

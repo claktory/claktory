@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:factory_app/connectors.dart';
+import 'package:factory_app/controls.dart' show Button;
 import 'package:factory_app/mobile/platform_policy.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/scope.dart';
@@ -710,16 +711,22 @@ void main() {
     await tester.pump();
     await tester.pump();
 
-    // A typed comment is a reply: one Submit, nothing connected.
+    // A typed comment: Connect takes none, so it's off; Reply sends the
+    // words, connecting nothing.
     await tester.enterText(find.byType(EditableText).last, 'Only DNS, please');
     await tester.pump();
-    expect(find.text('Connect Cloudflare'), findsNothing);
-    expect(find.text('Dismiss'), findsNothing);
     expect(
-      find.text('Submit sends your words instead of connecting.'),
+      tester
+          .widget<Button>(find.widgetWithText(Button, 'Connect Cloudflare'))
+          .onPressed,
+      isNull,
+    );
+    expect(find.text('Dismiss'), findsOneWidget);
+    expect(
+      find.text("Connect can't take words here. Reply sends them."),
       findsOneWidget,
     );
-    await tester.tap(find.text('Submit'));
+    await tester.tap(find.text('Reply'));
     await tester.pump();
     final reply = _sent(
       harness,
@@ -736,7 +743,7 @@ void main() {
   });
 
   testWidgets('Dismiss with no comment dismisses; Return in a comment is '
-      'Submit', (tester) async {
+      'Reply', (tester) async {
     final harness = Harness(_workspace(proposals: [_proposal()]));
     await _show(tester, harness, const SecretsSettings());
     await tester.tap(find.text('Dismiss'));

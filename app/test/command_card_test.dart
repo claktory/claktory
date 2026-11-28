@@ -72,7 +72,7 @@ void main() {
     expect(find.text('June asks to run a command'), findsOneWidget);
     expect(find.text("Run this command on Matt's Mac Studio?"), findsOneWidget);
     expect(find.text('ls -la'), findsOneWidget);
-    expect(find.text('Copy'), findsOneWidget);
+    expect(find.bySemanticsLabel('Copy command'), findsOneWidget);
     expect(
       find.text('In /Users/me/factory · Stops after 2 min'),
       findsOneWidget,

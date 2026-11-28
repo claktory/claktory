@@ -2,6 +2,7 @@
 // stage and Context laid out for the window's tier, a finger's way to
 // everything the keys do, and focus mode's ⌘-commands in the system's
 // menu while it's on (the workbench's, with ⌘⇧N to enter, while it's off).
+import 'package:factory_app/ipad/commands.dart' show CommandMenu;
 import 'package:factory_app/ipad/focus.dart';
 import 'package:factory_app/ipad/focus_columns.dart';
 import 'package:factory_app/mobile/header.dart' show HeaderButton;
@@ -9,14 +10,13 @@ import 'package:factory_app/mobile/needs_you_phone.dart' show PhoneNeedsYou;
 import 'package:factory_app/ipad/workbench.dart'
     show WorkbenchFocus, WorkbenchScope;
 import 'package:factory_app/card_answer.dart' show AnswerDock, CardAnswer;
-import 'package:factory_app/controls.dart' show Button;
+import 'package:factory_app/controls.dart' show Button, GlyphButton;
 import 'package:factory_app/identity.dart' show Palette;
 import 'package:factory_app/inbox.dart' show NeedsYouCard;
 import 'package:factory_app/needs_you_focus.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/shell.dart' show Shell;
 import 'package:fixnum/fixnum.dart';
-import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -53,7 +53,12 @@ const _channel = MethodChannel('factory/commands');
 /// What the system's menu was last given, by id: title and enabled.
 final _menu = <String, (String, bool)>{};
 
-Future<Harness> _show(WidgetTester tester, Size size) async {
+/// [talk]: Mista's card has a talk, so it can be resolved.
+Future<Harness> _show(
+  WidgetTester tester,
+  Size size, {
+  bool talk = false,
+}) async {
   asIPad();
   _menu.clear();
   final messenger =
@@ -76,6 +81,11 @@ Future<Harness> _show(WidgetTester tester, Size size) async {
     ..['june/1'] = _ask(1, 30)
     ..['june/2'] = _ask(2, 60)
     ..['mista/7'] = _ask(7, 5);
+  if (talk) {
+    harness.backend.entriesById['mista/7']!.askPerson.thread.add(
+      AskThreadMessage(fromAgent: true, text: 'Or Sunday?'),
+    );
+  }
   final focus = WorkbenchFocus();
   addTearDown(focus.dispose);
   // The window as main.dart builds it: the focus above the Shell, which
@@ -100,8 +110,11 @@ Future<void> _enter(WidgetTester tester, Harness harness) async {
 Finder _onStage(String text) =>
     find.descendant(of: find.byType(FocusStage), matching: find.text(text));
 
+// In words, or a glyph where the words don't fit beside who asks.
 final _contextButton = find.byWidgetPredicate(
-  (widget) => widget is Button && widget.label == 'Context',
+  (widget) =>
+      widget is Button && widget.label == 'Conversation' ||
+      widget is GlyphButton && widget.label == 'Conversation',
 );
 
 void main() {
@@ -124,15 +137,45 @@ void main() {
     }
 
     expect(on(), isTrue);
-    await tester.tap(find.bySemanticsLabel(RegExp(r'^Context$')).first);
+    await tester.tap(find.bySemanticsLabel(RegExp(r'^Conversation$')).first);
     await settle(tester);
     expect(find.byType(FocusContext), findsNothing);
     expect(on(), isFalse);
-    await tester.tap(find.bySemanticsLabel(RegExp(r'^Context$')).first);
+    await tester.tap(find.bySemanticsLabel(RegExp(r'^Conversation$')).first);
     await settle(tester);
     expect(find.byType(FocusContext), findsOneWidget);
     expect(on(), isTrue);
   });
+
+  for (final (name, size, scale) in [
+    ('13" landscape', const Size(1376, 1032), 1.0),
+    ('13" portrait', const Size(1032, 1376), 1.0),
+    ('13" portrait, larger text', const Size(1032, 1376), 1.5),
+  ]) {
+    testWidgets('$name: ˄ ˅ in the stage\'s header, a finger\'s targets, '
+        '˅ the next card', (tester) async {
+      tester.platformDispatcher.textScaleFactorTestValue = scale;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final harness = await _show(tester, size);
+      await _enter(tester, harness);
+      expect(find.byType(FocusQueue), findsOneWidget);
+      Finder step(String label) => find.descendant(
+        of: find.byType(FocusStage),
+        matching: find.byWidgetPredicate(
+          (widget) => widget is GlyphButton && widget.label == label,
+        ),
+      );
+      for (final label in ['Previous request, K', 'Next request, J']) {
+        expect(step(label), findsOneWidget);
+        expect(tester.getSize(step(label)).height, greaterThanOrEqualTo(44));
+        expect(tester.getSize(step(label)).width, greaterThanOrEqualTo(44));
+      }
+      expect(tester.takeException(), isNull);
+      await tester.tap(step('Next request, J'));
+      await settle(tester);
+      expect(_onStage('Question 1'), findsOneWidget);
+    });
+  }
 
   testWidgets('13" portrait: Context opens over the stage, and a tap '
       'beside it closes it', (tester) async {
@@ -146,7 +189,7 @@ void main() {
     session.contextOpen = false;
     await settle(tester);
     expect(find.byType(FocusContext), findsNothing);
-    await tester.tap(find.bySemanticsLabel(RegExp(r'^Context$')).first);
+    await tester.tap(find.bySemanticsLabel(RegExp(r'^Conversation$')).first);
     await settle(tester);
     expect(find.byType(FocusContext), findsOneWidget);
     // Over the stage, at its right; the card still shows at its left.
@@ -160,26 +203,31 @@ void main() {
 
     // Open, it leaves the stage's header in reach: its Context button
     // hides it again, and so does its own close.
-    await tester.tap(find.bySemanticsLabel(RegExp(r'^Context$')).first);
+    await tester.tap(find.bySemanticsLabel(RegExp(r'^Conversation$')).first);
     await settle(tester);
+    // In words or as a glyph, as the header has room.
     final header = find.descendant(
       of: find.byType(FocusStage),
-      matching: find.text('Open conversation'),
+      matching: find.byWidgetPredicate(
+        (widget) =>
+            widget is Button && widget.label == 'Go to conversation' ||
+            widget is GlyphButton && widget.label == 'Go to conversation',
+      ),
     );
     expect(tester.getRect(header).bottom, lessThan(panel.top));
     expect(
       tester
           .hitTestOnBinding(tester.getCenter(header))
           .path
-          .any((entry) => entry.target is RenderParagraph),
+          .any((entry) => entry.target == tester.renderObject(header)),
       isTrue,
     );
-    await tester.tap(find.bySemanticsLabel(RegExp(r'^Context$')).first);
+    await tester.tap(find.bySemanticsLabel(RegExp(r'^Conversation$')).first);
     await settle(tester);
     expect(find.byType(FocusContext), findsNothing);
-    await tester.tap(find.bySemanticsLabel(RegExp(r'^Context$')).first);
+    await tester.tap(find.bySemanticsLabel(RegExp(r'^Conversation$')).first);
     await settle(tester);
-    await tester.tap(find.bySemanticsLabel('Hide Context'));
+    await tester.tap(find.bySemanticsLabel('Hide conversation'));
     await settle(tester);
     expect(find.byType(FocusContext), findsNothing);
   });
@@ -336,6 +384,18 @@ void main() {
     );
     await settle(tester);
     expect(_menu['focus.no']?.$2, isFalse);
+    // An empty field (just replied from) lets ⌥⌘↓ and ⌘⇧C go; with words
+    // in it, they move through them.
+    expect(_menu['focus.next']?.$2, isTrue);
+    expect(_menu['focus.context']?.$2, isTrue);
+    await tester.enterText(
+      find.descendant(
+        of: find.byType(FocusStage),
+        matching: find.byType(EditableText),
+      ),
+      'Which one?',
+    );
+    await settle(tester);
     expect(_menu['focus.next']?.$2, isFalse);
     expect(_menu['focus.context']?.$2, isFalse);
 
@@ -346,4 +406,46 @@ void main() {
     expect(_menu['focus.toggle'], ('Focus on Needs You', true));
     expect(_menu.containsKey('sidebar'), isTrue);
   });
+
+  testWidgets('the menu has Reply and Resolve, Reply once words are typed', (
+    tester,
+  ) async {
+    final harness = await _show(tester, const Size(1376, 1032), talk: true);
+    await _enter(tester, harness);
+    // The card's answer comes up a frame after it, then the menu.
+    await settle(tester);
+    expect(_onStage('Question 7'), findsOneWidget);
+    expect(_menu['focus.reply'], ('Reply', false));
+    expect(_menu['focus.resolve'], ('Resolve', true));
+
+    await tester.enterText(
+      find.descendant(
+        of: find.byType(FocusStage),
+        matching: find.byType(EditableText),
+      ),
+      'Sunday at 2am instead',
+    );
+    await settle(tester);
+    expect(_menu['focus.reply'], ('Reply', true));
+    expect(_menu['focus.next']?.$2, isFalse);
+
+    await _run(tester, 'focus.reply');
+    final replies = [
+      for (final sent in harness.backend.sent)
+        if (sent.hasAnswerAsk() && sent.answerAsk.reply) sent.answerAsk.text,
+    ];
+    expect(replies, ['Sunday at 2am instead']);
+  });
+}
+
+Future<void> _run(WidgetTester tester, String id) async {
+  await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+      .handlePlatformMessage(
+        CommandMenu.channelName,
+        const StandardMethodCodec().encodeMethodCall(
+          MethodCall('run', {'id': id}),
+        ),
+        (_) {},
+      );
+  await settle(tester);
 }

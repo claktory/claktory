@@ -40,7 +40,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use factory_protocol::v1;
-use iroh::endpoint::{AfterHandshakeOutcome, BindOpts, Builder, Connection, EndpointHooks, presets};
+use iroh::endpoint::{AfterHandshakeOutcome, BindOpts, Builder, Connection, EndpointHooks, IncomingAddr, presets};
 use iroh::{Endpoint, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr, Watcher};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -406,7 +406,7 @@ pub fn removed_devices(home: &Home) -> Vec<RemovedDevice> {
     }
 }
 
-fn device_removed(home: &Home, endpoint_id: &str) -> bool {
+pub(crate) fn device_removed(home: &Home, endpoint_id: &str) -> bool {
     !endpoint_id.is_empty() && removed_devices(home).iter().any(|removed| removed.endpoint_id == endpoint_id)
 }
 
@@ -1122,8 +1122,6 @@ pub(crate) fn prepare_local(home: &Home) -> Result<(), RemoteError> {
     private_dir(&dir(home))?;
     secret_key(home)?;
     crate::authority::prepare_tool_token(home)?;
-    #[cfg(feature = "qa-person")]
-    crate::authority::prepare_qa_person(home);
     let _changing = devices_lock();
     let mut devices = devices(home)?;
     let local = devices.iter().position(|device| device.local);
@@ -1215,13 +1213,38 @@ fn chosen_machine_name(value: Option<std::ffi::OsString>) -> Option<String> {
 /// How a connection travels now, and the address it comes from when it
 /// comes directly.
 fn path_of(connection: &Connection) -> (v1::DevicePath, Option<SocketAddr>) {
-    let paths = connection.paths();
-    let path = paths.iter().find(|path| path.is_selected()).or_else(|| paths.iter().next());
-    match path.map(|path| path.remote_addr().clone()) {
+    match path_now(connection) {
         Some(TransportAddr::Ip(address)) => (v1::DevicePath::Direct, Some(address)),
         Some(TransportAddr::Relay(_)) => (v1::DevicePath::Relayed, None),
         Some(_) => (v1::DevicePath::Direct, None),
         None => (v1::DevicePath::None, None),
+    }
+}
+
+/// Where a connection travels now: its selected path, else its first;
+/// None while iroh has noted none yet.
+fn path_now(connection: &Connection) -> Option<TransportAddr> {
+    let paths = connection.paths();
+    let path = paths.iter().find(|path| path.is_selected()).or_else(|| paths.iter().next());
+    path.map(|path| path.remote_addr().clone())
+}
+
+/// Who's at the other end of a tunnel connection, from where it travels
+/// now (`path_now`), or, while iroh has noted no path yet (just after the
+/// handshake, on a busy computer), from where its handshake came: never a
+/// relay of someone else's for a device that came straight from here.
+fn peer_of(endpoint_id: String, path: Option<TransportAddr>, handshake: &IncomingAddr) -> Peer {
+    let (address, relay) = match (path, handshake) {
+        (Some(TransportAddr::Ip(address)), _) | (None, &IncomingAddr::Ip(address)) => (Some(address), None),
+        (Some(TransportAddr::Relay(url)), _) => (None, Some(url)),
+        (None, IncomingAddr::Relay { url, .. }) => (None, Some(url.clone())),
+        _ => (None, None),
+    };
+    Peer {
+        endpoint_id,
+        loopback: from_this_machine(address),
+        address,
+        claktory_relay: relay.is_some_and(|url| is_claktorys_relay(&url)),
     }
 }
 
@@ -1238,6 +1261,9 @@ pub(crate) struct Peer {
     pub loopback: bool,
     /// The address it connects from; None through a relay.
     pub address: Option<SocketAddr>,
+    /// It comes through Claktory's own relay (not n0's, nor one the person
+    /// set): Device activity's "through claktory.com".
+    pub claktory_relay: bool,
 }
 
 /// Turns away, right after the handshake, a key that isn't a paired
@@ -1257,6 +1283,8 @@ struct Gate {
     /// This Claktory is signed in: its account's devices prove themselves
     /// in their Hello, so unknown keys get past the handshake.
     open: Arc<AtomicBool>,
+    /// For Device activity: a removed device turned away here is a row.
+    factory: std::sync::Weak<Factory>,
 }
 
 impl Gate {
@@ -1297,6 +1325,10 @@ impl EndpointHooks for Gate {
         let admitted = self.admits(connection);
         if !admitted {
             tracing::warn!(endpoint = %connection.remote_id(), "turned away a device that isn't paired");
+            let id = connection.remote_id().to_string();
+            if device_removed(&self.home, &id) {
+                crate::activity::removed_knocked(&self.factory, &id);
+            }
         }
         async move {
             if admitted {
@@ -2363,6 +2395,18 @@ pub(crate) fn tool_session() -> Connected {
     Connected { device, closed: Arc::new(tokio::sync::Notify::new()), refusal: Arc::new(Mutex::new(None)), factory: Weak::new() }
 }
 
+/// The test person on the loopback port (`authority::test_person`): a
+/// session no device has, which Devices never shows, named so whatever it
+/// sends says who sent it.
+pub(crate) fn test_person_session() -> Connected {
+    let device = Device {
+        id: crate::authority::TEST_PERSON_DEVICE.to_owned(),
+        name: crate::authority::TEST_PERSON_NAME.to_owned(),
+        ..Device::default()
+    };
+    Connected { device, closed: Arc::new(tokio::sync::Notify::new()), refusal: Arc::new(Mutex::new(None)), factory: Weak::new() }
+}
+
 impl Factory {
     /// ConfirmDevice, from `asker` (its device id; `LOCAL_DEVICE` for this
     /// machine's app), connected with key `endpoint_id`: with an assertion,
@@ -3320,7 +3364,9 @@ impl Factory {
         }
         self.refresh_remote();
         // And focus mode (#514).
-        crate::focus_mode::forget(self, &removed.iter().map(|removed| removed.id.clone()).collect::<Vec<_>>());
+        let removed_ids: Vec<String> = removed.iter().map(|removed| removed.id.clone()).collect();
+        crate::focus_mode::forget(self, &removed_ids);
+        crate::focus_layout::forget(self, &removed_ids);
         // Their zoom and file cache go with them.
         let kept = {
             let display = &self.lock().config.display;
@@ -3518,7 +3564,7 @@ fn sync_tunnel(factory: &Arc<Factory>) -> std::pin::Pin<Box<dyn Future<Output = 
                         let map = relays.iter().cloned().collect::<RelayMap>();
                         let pipes = &factory.remote.pipes.admits;
                         start_remote(
-                            &factory.home,
+                            factory,
                             &wanted,
                             map,
                             network.as_ref(),
@@ -3619,7 +3665,8 @@ async fn start_local(factory: &Arc<Factory>) -> Result<Endpoint, RemoteError> {
     let dms = factory.dm_link.gate.clone();
     // Local connections are this machine's whoever is signed in.
     let closed = Arc::new(AtomicBool::new(false));
-    let endpoint = bind(&home, key, &Wanted { on: false, relays: Vec::new() }, RelayMap::empty(), None, 0, &pipes, &dms, &closed).await?;
+    let endpoint =
+        bind(factory, &home, key, &Wanted { on: false, relays: Vec::new() }, RelayMap::empty(), None, 0, &pipes, &dms, &closed).await?;
     #[cfg(feature = "test-hooks")]
     if let Some(port) = loopback_port(&endpoint) {
         let code = pairing_code("", &endpoint.id().to_string(), &[], &[SocketAddr::from((Ipv4Addr::LOCALHOST, port))], &identity(&home));
@@ -3631,7 +3678,7 @@ async fn start_local(factory: &Arc<Factory>) -> Result<Endpoint, RemoteError> {
 /// The endpoint for devices on other machines, on the port it had before
 /// when it's free, so the addresses in their codes stay right.
 async fn start_remote(
-    home: &Home,
+    factory: &Arc<Factory>,
     wanted: &Wanted,
     relays: RelayMap,
     network: Option<&Network>,
@@ -3639,13 +3686,14 @@ async fn start_remote(
     dms: &Arc<crate::dm_link::Admits>,
     open: &Arc<AtomicBool>,
 ) -> Result<Endpoint, RemoteError> {
+    let home = &factory.home;
     let key = {
         let home = home.clone();
         tokio::task::spawn_blocking(move || secret_key(&home)).await.map_err(std::io::Error::other)??
     };
     let path = dir(home).join("remote-port");
     let port = std::fs::read_to_string(&path).ok().and_then(|text| text.trim().parse().ok()).unwrap_or(0);
-    let endpoint = bind(home, key, wanted, relays, network, port, pipes, dms, open).await?;
+    let endpoint = bind(factory, home, key, wanted, relays, network, port, pipes, dms, open).await?;
     if let Some(bound) = loopback_port(&endpoint)
         && bound != port
         && let Err(error) = write_private(&path, format!("{bound}\n").as_bytes())
@@ -3674,6 +3722,7 @@ fn loopback_port(endpoint: &Endpoint) -> Option<u16> {
 // account's devices.
 #[allow(clippy::too_many_arguments)]
 async fn bind(
+    factory: &Arc<Factory>,
     home: &Home,
     key: SecretKey,
     wanted: &Wanted,
@@ -3707,7 +3756,7 @@ async fn bind(
                 crate::pipe_link::ALPN_PIPE.to_vec(),
                 crate::dm_link::ALPN_DM.to_vec(),
             ])
-            .hooks(Gate { home: home.clone(), pipes: pipes.clone(), dms: dms.clone(), open: open.clone() })
+            .hooks(Gate { home: home.clone(), pipes: pipes.clone(), dms: dms.clone(), open: open.clone(), factory: Arc::downgrade(factory) })
             .relay_mode(relay_mode)
             .transport_config(transport())
             .clear_ip_transports()
@@ -3831,9 +3880,10 @@ async fn pace_admitted(connection: Connection, factory: Weak<Factory>, endpoint_
 async fn accept(endpoint: Endpoint, factory: Weak<Factory>) {
     while let Some(incoming) = endpoint.accept().await {
         let factory = factory.clone();
+        let handshake = incoming.remote_addr();
         tokio::spawn(async move {
             match incoming.await {
-                Ok(connection) => serve_link(connection, factory).await,
+                Ok(connection) => serve_link(connection, factory, handshake).await,
                 Err(error) => tracing::debug!(%error, "a tunnel connection didn't open"),
             }
         });
@@ -3842,7 +3892,7 @@ async fn accept(endpoint: Endpoint, factory: Weak<Factory>) {
 
 /// One device's connection: each stream it opens is a client, served as
 /// the loopback port serves one, until the connection ends.
-async fn serve_link(connection: Connection, factory: Weak<Factory>) {
+async fn serve_link(connection: Connection, factory: Weak<Factory>, handshake: IncomingAddr) {
     let endpoint_id = connection.remote_id().to_string();
     let number = {
         let Some(strong) = factory.upgrade() else { return };
@@ -3874,8 +3924,7 @@ async fn serve_link(connection: Connection, factory: Weak<Factory>) {
     let dropped = Arc::new(AtomicBool::new(false));
     while let Ok((send, receive)) = connection.accept_bi().await {
         let Some(strong) = factory.upgrade() else { break };
-        let address = path_of(&connection).1;
-        let peer = Peer { endpoint_id: endpoint_id.clone(), loopback: from_this_machine(address), address };
+        let peer = peer_of(endpoint_id.clone(), path_now(&connection), &handshake);
         let (link, dropped) = (connection.clone(), dropped.clone());
         tokio::spawn(async move {
             let endpoint = peer.endpoint_id.clone();
@@ -4004,6 +4053,31 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A peer is known from where its connection travels now, or, while
+    /// iroh has noted no path yet, from where its handshake came: a device
+    /// on this computer is this computer's, never another relay's.
+    #[test]
+    fn a_peer_with_no_path_yet_is_known_by_its_handshake() {
+        let here: SocketAddr = "127.0.0.1:50000".parse().expect("address");
+        let lan: SocketAddr = "192.168.1.20:50000".parse().expect("address");
+        let ours: RelayUrl = DEFAULT_RELAY.parse().expect("Claktory's relay");
+        let theirs: RelayUrl = "https://relay.example.com/".parse().expect("a relay");
+        let key = SecretKey::from_bytes(&[7; 32]).public();
+        let through = |url: &RelayUrl| IncomingAddr::Relay { url: url.clone(), endpoint_id: key };
+
+        let fresh = peer_of("device".into(), None, &IncomingAddr::Ip(here));
+        assert!(fresh.loopback && fresh.address == Some(here) && !fresh.claktory_relay, "{fresh:?}");
+        let relayed = peer_of("device".into(), None, &through(&ours));
+        assert!(!relayed.loopback && relayed.address.is_none() && relayed.claktory_relay, "{relayed:?}");
+        assert!(!peer_of("device".into(), None, &through(&theirs)).claktory_relay);
+
+        // A path, once there, says where it travels now.
+        let moved = peer_of("device".into(), Some(TransportAddr::Ip(lan)), &IncomingAddr::Ip(here));
+        assert!(!moved.loopback && moved.address == Some(lan), "{moved:?}");
+        let up = peer_of("device".into(), Some(TransportAddr::Relay(ours)), &IncomingAddr::Ip(lan));
+        assert!(up.claktory_relay && up.address.is_none(), "{up:?}");
+    }
 
     /// Row 129: what this Claktory sends is paced by BBR3, and what a
     /// connection cost on the wire is in the log once it ends, its path's
@@ -4154,7 +4228,7 @@ mod tests {
     }
 
     fn tunnel(key: &str) -> Peer {
-        Peer { endpoint_id: key.to_owned(), loopback: false, address: None }
+        Peer { endpoint_id: key.to_owned(), loopback: false, address: None, claktory_relay: false }
     }
 
     fn owner(signed_in_ms: i64) -> Owner {
