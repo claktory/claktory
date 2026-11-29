@@ -854,6 +854,42 @@ void main() {
     expect(approve.left, greaterThan(dismiss.right));
   });
 
+  testWidgets('turned, at the largest text on a small phone, the bar is one '
+      "line of question over one row, leaving the picture most of the screen", (
+    tester,
+  ) async {
+    tester.platformDispatcher.textScaleFactorTestValue = 53 / 17;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    const chart = '/w/chart.png';
+    final harness = await phone(
+      tester,
+      layout: beside('image', chart),
+      size: const Size(667, 375),
+    );
+    tester.view.padding = const FakeViewPadding(bottom: 21);
+    final data = await png(tester, 400, 200);
+    harness.backend
+      ..files[chart] = FileContent(
+        path: chart,
+        mime: 'image/png',
+        size: Int64(data.length),
+        data: data,
+        sha256: 'v1',
+      )
+      ..entriesById['a1/7'] = _ask(path: chart);
+    _routes(tester).showFile('a1', chart);
+    await pumpFrames(tester);
+    expect(tester.takeException(), isNull);
+    final bar = tester.getRect(find.byKey(const ValueKey('phone-review-bar')));
+    expect(bar.height, lessThan(375 / 2));
+    // Dismiss and Approve beside the field, Approve last.
+    final field = tester.getRect(find.byType(EditableText).last);
+    final approve = tester.getRect(find.text('Approve'));
+    final dismiss = tester.getRect(find.text('Dismiss'));
+    expect(dismiss.left, greaterThan(field.right));
+    expect(approve.left, greaterThan(dismiss.right));
+  });
+
   group('answering by voice', () {
     late FakeRecorder recorder;
     late VoiceRecorder was;

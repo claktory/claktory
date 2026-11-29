@@ -184,7 +184,7 @@ impl When {
     }
 
     /// "every 24h", "check `gh run view` every 5m on match \"success\"".
-    pub(crate) fn describe(&self, now: i64) -> String {
+    pub(crate) fn describe(&self, redactor: &factory_agent::Redactor, now: i64) -> String {
         match self {
             When::At { at } => format!("at {}", local(*at, now)),
             When::Every { every } => format!("every {}", duration(*every)),
@@ -204,15 +204,15 @@ impl When {
                     [one] => format!(", with the secret {one}"),
                     many => format!(", with the secrets {}", many.join(", ")),
                 };
-                format!("check `{}` every {}, fires on {on}{again}{with}", short(command), duration(*every))
+                format!("check `{}` every {}, fires on {on}{again}{with}", short(redactor, command), duration(*every))
             }
             When::Files { paths, glob } => {
                 let only = glob.as_ref().map(|glob| format!(" ({glob})")).unwrap_or_default();
                 format!("files {}{only}", paths.join(", "))
             }
             When::Watch { command, pattern, .. } => match pattern {
-                Some(pattern) => format!("watch `{}` lines matching \"{pattern}\"", short(command)),
-                None => format!("watch `{}`", short(command)),
+                Some(pattern) => format!("watch `{}` lines matching \"{pattern}\"", short(redactor, command)),
+                None => format!("watch `{}`", short(redactor, command)),
             },
             When::Pipes { pipes, on } => {
                 let which = match pipes.as_slice() {
@@ -230,11 +230,12 @@ impl When {
     }
 }
 
-/// A command's first line, cut to 60 characters.
-fn short(command: &str) -> String {
+/// A command's first line, cut to 60 characters after the vault's values
+/// are hidden.
+fn short(redactor: &factory_agent::Redactor, command: &str) -> String {
     let first = command.lines().next().unwrap_or_default().trim();
-    let cut: String = first.chars().take(60).collect();
-    if cut.len() < command.trim().len() { format!("{cut}…") } else { cut }
+    let quoted = redactor.quote(first, factory_agent::Length::Chars(60));
+    if quoted.cut || first.len() < command.trim().len() { format!("{}…", quoted.text) } else { quoted.text }
 }
 
 /// Secrets a check may name at most.
@@ -641,6 +642,11 @@ fn field(text: &str, low: u32, high: u32, names: &[&str], what: &str) -> Result<
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_monitors_command_shows_no_piece_of_a_value_across_the_cut() {
+        crate::straddle::no_piece_across(60, super::short);
+    }
+
     use super::*;
 
     fn at(text: &str) -> i64 {
@@ -722,9 +728,9 @@ mod tests {
         let (check, _) = read(serde_json::json!({"check": "./export.sh", "secrets": [" Export ", "Export", "Grafana"]})).expect("check");
         let When::Check { secrets, .. } = &check else { panic!("a check") };
         assert_eq!(secrets, &["Export".to_owned(), "Grafana".to_owned()]);
-        assert_eq!(check.describe(0), "check `./export.sh` every 5m, fires on success, with the secrets Export, Grafana");
+        assert_eq!(check.describe(&factory_agent::Redactor::default(), 0), "check `./export.sh` every 5m, fires on success, with the secrets Export, Grafana");
         let (one, _) = read(serde_json::json!({"check": "x", "secrets": "Export"})).expect("one");
-        assert!(one.describe(0).ends_with("fires on success, with the secret Export"));
+        assert!(one.describe(&factory_agent::Redactor::default(), 0).ends_with("fires on success, with the secret Export"));
         // None named: kept as before, so an older Claktory reads it as it was.
         let (plain, _) = read(serde_json::json!({"check": "x", "secrets": []})).expect("plain");
         assert_eq!(serde_json::to_string(&plain).unwrap(), r#"{"kind":"check","command":"x","every":300000,"fire_on":"success","repeat":"once"}"#);
@@ -744,11 +750,11 @@ mod tests {
         let read = |json: Value| parse(&json, Path::new("/"), 0);
         let all = read(serde_json::json!({"pipes": "*"})).expect("all");
         assert_eq!(all, (When::Pipes { pipes: Vec::new(), on: Vec::new() }, None));
-        assert_eq!(all.0.describe(0), "pipes: any it can see");
+        assert_eq!(all.0.describe(&factory_agent::Redactor::default(), 0), "pipes: any it can see");
         assert_eq!(serde_json::to_string(&all.0).unwrap(), r#"{"kind":"pipes"}"#);
         let (some, _) = read(serde_json::json!({"pipes": ["Launch", " Launch ", "p2"], "on": ["offline", "opened", "opened"]})).expect("some");
         assert_eq!(some, When::Pipes { pipes: vec!["Launch".into(), "p2".into()], on: vec![PipeChange::Opened, PipeChange::Offline] });
-        assert_eq!(some.describe(0), "pipes Launch, p2, on opened, offline");
+        assert_eq!(some.describe(&factory_agent::Redactor::default(), 0), "pipes Launch, p2, on opened, offline");
         assert_eq!(serde_json::from_str::<When>(&serde_json::to_string(&some).unwrap()).unwrap(), some);
         // Every change named is the same as none.
         let (every, _) =

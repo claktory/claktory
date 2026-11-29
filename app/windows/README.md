@@ -100,6 +100,7 @@ Every file is written whole or not at all: a copy beside it, flushed, then moved
 | `factory/device` | qrCode | Not implemented on purpose: no code is shown or read under authority B |
 | `factory/device` | webAuth, cancelWebAuth | Not implemented: desktop sign-in uses the loopback receiver (`lib/web_auth.dart`) |
 | `factory/device` | cacheFolder, downloadsFolder, showFiles | Done: the viewers' cache (`Cache` in the app's folder), Save to Downloads and Show in Explorer |
+| `factory/device` | openVideo | Done: the video viewer's Open in another app, for a video on this PC's own Claktory. Only a video file (mp4, m4v, mov) on a local drive, never a folder or a symlink, opens (`core/media.cpp`, `video_opener.cpp`), in the person's default player |
 | `factory/device` | shareFiles, defaultBrowser | Not implemented: R1 saves to Downloads; only Safari needs defaultBrowser |
 | `factory/window` | drag, zoom, band, devMark, pickFolder, pickFiles, takeFiles; back: filesOver, filesDropped | Done (`window_channel.cpp`, `file_dialogs.cpp`, `drop_target.cpp`) |
 | `factory/notifications` | listen, post, permission, ask, openSettings; back: using, clicked | Done (`notifications_channel.cpp`, `toast_activator.cpp`): toasts, and their clicks, the app running or not |
@@ -110,7 +111,8 @@ Every file is written whole or not at all: a copy beside it, flushed, then moved
 | `factory/engine` | menu; back: menuChosen, quitting | Done (`engine_channel.cpp`): Stop or Start Claktory in the window's system menu, and closing the window asks quitting first |
 | `factory/secret-clipboard` | copy, clear, sweep | Later, if an allowed secret is copied |
 | `factory/recorder`, `factory/audio` | voice | Phase 5 |
-| `claktory/video`, `claktory/ink`, `claktory/replay-writer`, `factory/dm-keys`, `factory/browser`, `factory/setup-link` | | Not in R1 (windows.md section 5) |
+| `claktory/video` | | Not in R1 (windows.md section 5): the viewer says it can't play videos yet, with Open in another app (`openVideo`) |
+| `claktory/ink`, `claktory/replay-writer`, `factory/dm-keys`, `factory/browser`, `factory/setup-link` | | Not in R1 (windows.md section 5) |
 
 A channel or method with no handler answers "not implemented", and the Dart side takes
 its `MissingPluginException` path, the one it takes on any platform without the
@@ -175,7 +177,9 @@ cmake --build build\windows\x64 --config Debug --target windows_smoke
 
 (the cross build makes it with every debug build). On
 Windows, with no window, it checks the private folder (a new one, one already there made
-private, a junction refused), the store over real DPAPI and the drafts file. Over ssh with a
+private, a junction refused), the store over real DPAPI, the drafts file, and the
+videos Open in another app takes (a video file; never a folder, a program or a symlink named
+like a video, a row skipped where the account can't make symlinks). Over ssh with a
 key DPAPI isn't open (no password signed in: "Access is denied"), so the store's part says
 SKIPPED there; run it in the account's desktop session for that part.
 

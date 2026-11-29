@@ -543,7 +543,199 @@ message ClientMessage {
     // Which paths an agent wrote (in its words, or a card's text) are files,
     // to show them as links. Answered to the asker only with AgentPaths.
     ResolveAgentPaths resolve_agent_paths = 289;
+    // Agents on another computer: adds a computer this Claktory's agents
+    // can be placed on. Answered with ComputerJoin; the computer shows in
+    // Workspace.computers, JOINING until its worker joins. Person only.
+    AddComputer add_computer = 304;
+    // Removes a computer: its agents come home first (REMOVING), then it's
+    // forgotten and its key refused. Person only.
+    RemoveComputer remove_computer = 305;
+    // Places an agent on a computer, or home (empty computer_id). Answered
+    // with PlacementProgress; the agent's placement shows how it goes.
+    // Person only.
+    PlaceAgent place_agent = 306;
+    // Runs a computer's join line on it over ssh, to the target it was
+    // added with: Claktory uses the person's ssh keys and agent, never a
+    // password, and only a host key ssh already knows. Answered with Ack
+    // once ssh starts, or Error saying why it can't (it joined already,
+    // its code ran out, no ssh address, already joining); the computer's
+    // ssh_joining and ssh_error then show how it goes. Person only.
+    JoinComputerOverSsh join_computer_over_ssh = 307;
+    // The browser on the Mac itself (MacBrowser): the person's only, from
+    // their devices. Each answered with Ack, or Error saying why in words
+    // to show; the Workspace with its new state goes first.
+    SetUpMacBrowser set_up_mac_browser = 298;
+    CancelMacBrowserSetup cancel_mac_browser_setup = 299;
+    RemoveMacBrowser remove_mac_browser = 300;
+    TestMacBrowserAgain test_mac_browser_again = 301;
+    DismissMacBrowserOffer dismiss_mac_browser_offer = 302;
+    // Takes back an answer still held (Workspace.held_answers), by its
+    // AnswerHeld.id: it's never delivered, and its agent never hears of it.
+    // Answered with Ack, or Error ERROR_CODE_ALREADY_SENT once it was
+    // delivered (or is unknown, as after a restart).
+    UndoAnswer undo_answer = 290;
+    // This connection's app offers Undo: from now on its answers to
+    // requests are held this long before they're delivered, so the person
+    // can take one back (UndoAnswer). Sent once connected, and again when it
+    // changes (VoiceOver or TalkBack turned on or off). Answered with Ack.
+    SetAnswerHold set_answer_hold = 291;
+    // Project groups (Workspace.project_groups): named rows in the sidebar
+    // gathering projects, for arrangement only. Each answered with Ack, or
+    // Error saying why in words to show.
+    CreateProjectGroup create_project_group = 292;
+    RenameProjectGroup rename_project_group = 293;
+    DeleteProjectGroup delete_project_group = 294;
+    SetProjectGroup set_project_group = 295;
+    SetProjectGroupCollapsed set_project_group_collapsed = 296;
+    MoveProjectGroup move_project_group = 297;
+
+    // Organizations: 400–499.
+
+    // A request to another Claktory of the organization, signed by this
+    // device, for its own Claktory to carry. Answered to the asker only with
+    // LinkResponse, or Error when it can't be carried.
+    LinkRequest link_request = 400;
   }
+}
+
+// SetAnswerHold: in ms, 0 for 6000, at most 30000. Only answers to a
+// request are held (HeldAnswer lists which), answered with AnswerHeld
+// instead of Ack. A connection that never sent it (an older app) has its
+// answers delivered at once, as before.
+message SetAnswerHold {
+  uint32 hold_ms = 1;
+}
+
+// A new project group, first among the groups.
+message CreateProjectGroup {
+  // One line, at most 80 characters; unique among the groups, whatever the
+  // case.
+  string name = 1;
+  // A project to move into it at once (Move to group… → New group…);
+  // empty for none.
+  string project_id = 2;
+}
+
+message RenameProjectGroup {
+  string group_id = 1;
+  string name = 2;
+}
+
+// Deletes a project group: its projects stay, outside any group.
+message DeleteProjectGroup {
+  string group_id = 1;
+}
+
+// Moves a project into a group, or out of any (group_id empty). An archived
+// project keeps its group.
+message SetProjectGroup {
+  string project_id = 1;
+  string group_id = 2;
+}
+
+// Folds a project group away or opens it, the same on every device.
+message SetProjectGroupCollapsed {
+  string group_id = 1;
+  bool collapsed = 2;
+}
+
+// Puts a project group before another (before_id), or last (before_id
+// empty). A before_id that isn't a group (the list changed meanwhile) is
+// refused, and nothing moves.
+message MoveProjectGroup {
+  string group_id = 1;
+  string before_id = 2;
+}
+
+// A named row in the sidebar gathering projects (Workspace.project_groups;
+// Project.group_id says which). Arrangement only: a project in a group
+// works exactly as one outside any. The sidebar shows the groups in
+// position order, each with its projects in Workspace.projects order, then
+// the projects in no group.
+message ProjectGroup {
+  string id = 1;
+  string name = 2;
+  // Folded away, on every device.
+  bool collapsed = 3;
+  // Its place among the groups, 0 first.
+  uint32 position = 4;
+  // ms since 1970.
+  int64 created_ms = 5;
+}
+
+// UndoAnswer: the held answer's id.
+message UndoAnswer {
+  string id = 1;
+}
+
+// The reply to an answer that's held (SetAnswerHold): it goes at
+// deliver_at_ms unless taken back with UndoAnswer(id). Ack or an Error
+// means it wasn't held.
+message AnswerHeld {
+  string id = 1;
+  int64 deliver_at_ms = 2;
+}
+
+// An answer to a request, held until deliver_at_ms so the person can take
+// it back (UndoAnswer): nothing it does happens before then (the agent
+// told, a secret given, a pipe opened, a command run). Every final answer
+// from an app that offers Undo is held for as long as its connection asked
+// (SetAnswerHold, 6 s unless longer): AnswerAsk
+// (not a reply), DecideSecretApproval, DecidePipeMessage, ApprovePipe,
+// AcceptPipeIdentity, DecidePipeReports, DismissPipeStart, DecideProposal,
+// DecideSuggestion, DecideAppAccess, DecideAppGrant, DecideSecretRequest
+// (only without a secret's value or a vault proof), ApproveDevice and
+// DenyDevice. A reply, AnswerLogin, and a secret request answered with a
+// value or a proof go at once. Every device hides the request it answers
+// while it's listed; only the device that answered offers Undo (it has the
+// id from AnswerHeld). Kept across a restart, which delivers it.
+message HeldAnswer {
+  string id = 1;
+  // The held request's name: "AnswerAsk", "DecideSecretApproval", …
+  string request = 2;
+  // The card it answers in an agent's conversation, or a chat's, by its
+  // entry's seq.
+  string agent_id = 3;
+  string chat_id = 4;
+  // The card's entry; DecidePipeMessage: the message's seq in pipe_id.
+  uint64 seq = 5;
+  // DecidePipeMessage, ApprovePipe, AcceptPipeIdentity, DecidePipeReports.
+  string pipe_id = 6;
+  // The request's own id where it has one: DecideProposal's proposal_id,
+  // DecideSecretRequest's request_id, ApproveDevice's and DenyDevice's
+  // device_id, DecideSuggestion's thread_id, DismissPipeStart's start_id,
+  // ApprovePipe's and AcceptPipeIdentity's card_id.
+  string target_id = 7;
+  // When it was answered, and when it goes, in ms since 1970: count down
+  // to deliver_at_ms.
+  int64 held_ms = 8;
+  int64 deliver_at_ms = 9;
+  // Delivering it failed, saying why (another device answered the card
+  // first, say): it stays listed 10 s more for the device that answered to
+  // show, then goes; the request shows again as it is.
+  string error = 10;
+}
+
+// A request to another Claktory of the organization, signed by this device
+// with its tunnel key (a claktory-link/1 request frame: u32be(len H) ‖ H ‖
+// signature ‖ u32be(len B) ‖ B, with H and B JSON). The device's own
+// Claktory only carries it: it checks that the frame was signed with this
+// connection's tunnel key, so a device carries only its own requests, and
+// that `target` is one of the organization's Claktories it knows. Whether
+// the request may be done is the target's to decide. Through the tunnel
+// only: refused on the loopback port (INVALID_REQUEST). An unknown target is
+// NOT_FOUND, one that can't be reached UNREACHABLE.
+message LinkRequest {
+  // The target Claktory's endpoint id, 64 hex characters, as the frame
+  // names it.
+  string target = 1;
+  bytes frame = 2;
+}
+
+// LinkRequest's answer: the target Claktory's response frame, signed by
+// it, exactly as it came, for the device to check.
+message LinkResponse {
+  bytes frame = 1;
 }
 
 // Reads each place (ProtectedPlace.root; others are skipped) now, and keeps
@@ -1026,6 +1218,17 @@ message ServerMessage {
     ReviewFileDiff review_file_diff = 104;
     // The answer to ResolveAgentPaths.
     AgentPaths agent_paths = 105;
+    // AddComputer's answer, to the asker only.
+    ComputerJoin computer_join = 108;
+    // PlaceAgent's answer, to the asker only; Agent.placement is the state.
+    PlacementProgress placement_progress = 109;
+    // The reply to an answer held for Undo (SetAnswerHold).
+    AnswerHeld answer_held = 106;
+
+    // Organizations: 200–299.
+
+    // The answer to LinkRequest, to the asker only.
+    LinkResponse link_response = 200;
   }
   // Resuming the Workspace on reconnect (#378), only to an app whose Hello
   // has workspace_patches. On a message carrying a Workspace or a
@@ -1118,6 +1321,13 @@ message Hello {
   // become them. Never overwrites a set one.
   string device_time_zone = 13;
   repeated string device_languages = 14;
+
+  // Organizations: 100–119.
+
+  // On a Claktory in an organization: this device's pass from it, which
+  // lets it in as its person, with the grants the organization gives them
+  // there. Ignored on a personal Claktory.
+  string org_pass = 100;
 }
 
 enum DeviceKind {
@@ -1598,6 +1808,8 @@ message CreateAgent {
   // The agent it reports to (see Agent.lead_id); empty for none. Refused
   // (INVALID_REQUEST) unless it's in the same project or an admin agent.
   string lead_id = 9;
+  // The computer to place it on (Workspace.computers); empty for this one.
+  string computer_id = 10;
 }
 
 // Changes an agent's settings. Unset fields stay as they are. Takes effect
@@ -2244,11 +2456,18 @@ message DecideProposal {
   // for context"), and the proposer is told it was answered so. The
   // proposal closes APPROVED with Proposal.replied. `approve` is ignored.
   bool reply = 6;
-  // The proposal's version the person decided (Proposal.revision, #428),
+  // The proposal's version the person decided (Proposal.revision),
   // checked as AnswerAsk.revision is: another is refused with "This card
-  // changed. Look at it again."; left out, refused only within 30 seconds
-  // of a change.
+  // changed. Look at it again."; left out, it counts only for a proposal
+  // never changed (revision 1).
   optional uint32 revision = 7;
+  // The SHA-256 (hex) of what the app showed the person, computed by the
+  // app over the review payload it rendered (Proposal.review_payload's
+  // bytes, after "claktory review v1\n"), never copied from
+  // Proposal.review_digest. One that isn't the proposal's now is refused
+  // with "This card changed. Look at it again." and nothing is recorded;
+  // empty from an app that can't show the payload whole.
+  string reviewed_digest = 8;
 }
 
 enum MonitorAction {
@@ -2380,6 +2599,11 @@ message ReadFile {
   // now. Either way the answer has the whole file's sha256, even when
   // truncated.
   string unless_sha256 = 9;
+  // The computer the file is on (Computer.id), for a path from an agent on
+  // another computer (Agent.computer_id): read there by its worker, only
+  // from its agents' folders, without seals or previews. Empty: this
+  // Claktory's computer. While it's offline, `error` says so.
+  string computer_id = 10;
 }
 
 message FileContent {
@@ -3199,6 +3423,12 @@ enum ErrorCode {
   // AccountAuthorize: another computer asked to join the account at the
   // same time, so neither was added.
   ERROR_CODE_TWO_AT_ONCE = 20;
+  // UndoAnswer: the answer was already delivered (or isn't known, as
+  // after a restart, which delivers it): "Already sent".
+  ERROR_CODE_ALREADY_SENT = 21;
+  // Organizations (100–119). No grant lets the one asking do this here
+  // (grants: who may do what, where). Only while organizations are on.
+  ERROR_CODE_NO_GRANT = 100;
 }
 
 // Everything the sidebar and headers need. Sent in full after `welcome` and
@@ -3403,6 +3633,17 @@ message Workspace {
   // knows, in the order Settings lists them. Empty from a backend without
   // them: the app then keeps its own defaults.
   repeated Shortcut shortcuts = 58;
+  // The computers this Claktory's agents can be placed on (Settings →
+  // Computers), in the order they were added; this one isn't listed.
+  repeated Computer computers = 62;
+  // Claktory's browser on the Mac itself (MacBrowser). Unset when the
+  // Claktory computer isn't a Mac, or its version has no Claktory Browser.
+  MacBrowser mac_browser = 61;
+  // Answers held for Undo now (HeldAnswer). Never sent to an agent's
+  // command.
+  repeated HeldAnswer held_answers = 59;
+  // Project groups, in position order (ProjectGroup).
+  repeated ProjectGroup project_groups = 60;
 }
 
 // A place macOS protects (Workspace.protected_places). macOS has no way to
@@ -4096,6 +4337,15 @@ message ExtensionOption {
   repeated OptionChoice choices = 7;
   // CHOICE: the value in effect until someone chooses (one of `choices`).
   string default_choice = 8;
+  // AGENTS: only the agent's own project's agents can be chosen; offer only
+  // them. Another is refused, and one listed by hand doesn't count.
+  bool within_project = 9;
+  // AGENTS with includes_project: the id of a SWITCH option of the same
+  // extension. While it's on, the agent's own project's agents don't all
+  // count here: offer only other projects' agents (Messaging's "also",
+  // while "Message only chosen agents" is on). Empty: always as
+  // includes_project says.
+  string includes_project_unless = 10;
 }
 
 message OptionChoice {
@@ -5191,6 +5441,9 @@ message Project {
   // a short Claktory event. Empty: none, and nothing is added. Changed with
   // UpdateProject.brief.
   string brief = 8;
+  // The ProjectGroup it's in (Workspace.project_groups); empty for none.
+  // An archived project keeps it.
+  string group_id = 9;
 }
 
 // A folder that some of a project's agents work in. It only scopes where they
@@ -5430,6 +5683,24 @@ message Agent {
   // Its background tasks running now; 0 when the Tasks extension is off
   // for it. Both change in Workspace as items and tasks do.
   uint32 tasks_running = 54;
+  // The computer it's placed on (Workspace.computers); empty for this one.
+  string computer_id = 57;
+  // A placement under way, or one that failed; unset otherwise.
+  Placement placement = 58;
+  // It has something to do and the computer it's placed on (`computer_id`)
+  // is offline, so it waits for that computer: its run is held before it
+  // starts, or one of its tool calls there is held mid-run. Meanwhile
+  // `status` stays WORKING (its run is open; messages and events queue as
+  // usual, and Stop ends it) and its character sleeps (CHARACTER_MOOD_ASLEEP).
+  // It carries on by itself once the computer is back. False otherwise,
+  // and always for an agent on this computer.
+  bool waits_for_computer = 59;
+  // While a tool call is held mid-run (`waits_for_computer`), when it gives
+  // up, in ms since 1970: the call then fails saying the computer is offline,
+  // and the agent goes on from there. 0 while its run is held before it
+  // starts (that waits for as long as the computer is away), or when it
+  // isn't waiting.
+  int64 computer_wait_until_ms = 60;
 }
 
 // What an agent (or a chat) waiting on its provider's usage could continue
@@ -5962,6 +6233,22 @@ message Proposal {
   // each once, within a day, without a card of its own. Empty for most
   // proposals.
   repeated ProposalGrant grants = 13;
+  // What Rivet would do, in the agent's words: one line of at most 50
+  // characters, starting with a verb ("Add a bookkeeper agent to Bakery").
+  // The row's "To Rivet: <title>" and the card's bold title; Rivet reads it
+  // as the proposal's first line. Empty on proposals made before titles:
+  // show the text's first sentence instead.
+  string title = 14;
+  // While it's pending: what the person reviews, as JSON in one fixed
+  // encoding: its text with whose words it is, and what approving it does
+  // (each grant's tool and exact target). An app that shows it whole
+  // digests these bytes for DecideProposal.reviewed_digest. Empty once
+  // decided, or when Claktory can't say exactly what it does.
+  string review_payload = 15;
+  // The SHA-256 (hex) of "claktory review v1\n" followed by
+  // review_payload, for the app to check its own digest against; never
+  // sent back in its place.
+  string review_digest = 16;
 }
 
 // Something an agent's proposal asks Rivet to give (propose_to_rivet's
@@ -6635,6 +6922,11 @@ message ExplorerRoot {
   // ("factory/backend"). The path is where in the checkout the agent works.
   string agent_id = 5;
   string branch = 6;
+  // The computer the checkout is on (Computer.id), for an agent on another
+  // computer: listed by its worker, and its files read with
+  // ReadFile.computer_id. While it's offline, `error` says so. Empty: this
+  // Claktory's computer.
+  string computer_id = 7;
 }
 
 message FileEntry {
@@ -6989,6 +7281,11 @@ message DecideSecretRequest {
   // SecretRequest.replied; the agent is told the reply, and an item it's
   // about counts as answered (no asking again).
   bool reply = 17;
+  // With `approve`: the request's version the person read
+  // (SecretRequest.revision). Another is refused with "This card changed.
+  // Look at it again."; left out, it counts only for a request never
+  // changed (revision 1).
+  optional uint32 revision = 18;
 }
 
 // Who used a secret and when, newest first; `id` empty for every secret.
@@ -7277,6 +7574,31 @@ message SecretRequest {
   // and the card offers the person's own choice instead ("Choose this one
   // yourself"). Sent again whenever it changes.
   bool admin_can_choose = 39;
+  // A login (`login`) for an account the agent makes on the site
+  // (browser_sign_up): show the signup card ("<agent> asks to make an
+  // account on <login_site>"), with `signup_username` in a field the
+  // person may change, the password the vault makes from `password` (the
+  // length theirs to choose, as on a generate request), and that approving
+  // accepts the site's terms. Approve is DecideSecretRequest approved with
+  // one entry, USERNAME, and password_length; a PASSWORD entry, secret_id
+  // or approve_only is refused. Approved, the vault makes the password and
+  // saves the login (given_secret_*) before the agent sends the form.
+  // login_outcome reads: SIGNING_IN, signing up; SIGNED_IN, the account
+  // made; CODE_NEXT, the site asks for a code next; REFUSED, the site
+  // showed its form again with an error, and the request is PENDING again
+  // (approving replaces the same login's values).
+  bool signup = 40;
+  // The email or username the account is made with: the agent's, until
+  // the person approves it with their own. One line, at most 254
+  // characters.
+  string signup_username = 41;
+  // The page's field for it asks for an email address (Claktory checked
+  // the field itself): the card labels it Email, else Username.
+  bool signup_email = 42;
+  // Which version it is: 1 as asked, one more each time its agent changes
+  // it (secrets_request_update, at most 10 times). An approval names it
+  // (DecideSecretRequest.revision).
+  uint32 revision = 43;
 }
 
 enum SecretLoginOutcome {
@@ -9705,6 +10027,15 @@ message AskPerson {
   // it, or it reads the same; on cards that aren't reviews. Sent again
   // when it changes.
   ReviewSince review_since = 31;
+  // The answers the agent offered (ask_person's choices): 2 to 4 short
+  // labels, each at most 40 characters, such as "Ship Friday" and "Wait
+  // for QA". Show one button per choice, in this order, instead of
+  // Approve; Dismiss and Reply stay, and the comment field goes with the
+  // choice tapped (AnswerAsk.choice). Empty on every other card.
+  repeated string choices = 32;
+  // The choice the person answered with, once answered; '' before, and on
+  // a card without choices. Their comment, if any, is `answer`.
+  string choice = 33;
 }
 
 // What a review card's file was when the person last answered on it
@@ -9998,6 +10329,12 @@ message AnswerAsk {
   // without it is refused, so an older app that shows only the title and
   // body can't run a command the person never saw.
   bool confirmed = 12;
+  // Answering a card with choices (AskPerson.choices): the one tapped,
+  // exactly as offered; `text` is the person's optional comment and
+  // `dismiss` is false. Needed to approve such a card (an older app's
+  // Approve is refused, saying which choices there are); refused on a card
+  // without choices. Dismiss and Reply take none.
+  string choice = 13;
 }
 
 // A chat: a one-off conversation of the person's, beside their agents but
@@ -10689,6 +11026,10 @@ message NeedsYouRecord {
   // with a secret (secret_given_name): its words on why that secret fits
   // (SecretRequest.given_why), to show under the outcome. Empty otherwise.
   string secret_given_why = 43;
+  // QUESTION answered by picking one of its choices (AskPerson.choice):
+  // that choice, to show as how it ended ("Chose Ship on Friday"); `reply`
+  // keeps their comment, if any. Empty otherwise.
+  string choice = 44;
 }
 
 // A computer's request to join the account, as its card showed it, and how
@@ -12366,6 +12707,121 @@ message SetAgentBrowserLocale {
   repeated string languages = 2;
 }
 
+// Claktory's browser on the Mac itself: Chrome as a hidden user of its own,
+// on the Mac's own graphics, set up once through Claktory Browser, a
+// background item macOS asks the person to allow in System Settings. Until
+// it's READY, agents' browsers run as before. The app maps each state,
+// step and problem to its own words; only `detail` and
+// `removed.left_reason` carry the backend's.
+message MacBrowser {
+  MacBrowserState state = 1;
+  // SETTING_UP: the step it's on (the ones before are done).
+  MacBrowserStep step = 2;
+  // The CHROME step: Chrome's download so far and in all, in bytes; 0 when
+  // not known yet.
+  uint64 chrome_bytes = 3;
+  uint64 chrome_total = 4;
+  // SETTING_UP: about how long is left, in seconds; 0 when not known.
+  uint32 seconds_left = 5;
+  // FAILED: why, for its sentence and buttons.
+  MacBrowserProblem problem = 6;
+  // FAILED: what the safety test or Claktory Browser said, for Tell Rivet;
+  // not for the section itself.
+  string detail = 7;
+  // What sites see of the Mac's graphics ("Apple M2 Ultra"), Chrome's
+  // version ("143.0.7499.40") and whether that's Google's current stable.
+  string graphics = 8;
+  string chrome_version = 9;
+  bool chrome_current = 10;
+  // When the safety test last passed, ms since 1970.
+  int64 tested_ms = 11;
+  // The Mac's name, for other devices' "Finish on <name>".
+  string mac_name = 12;
+  // Show the one-time offer now: an agent started the browser while it
+  // isn't set up here. Cleared for good by SetUpMacBrowser or
+  // DismissMacBrowserOffer.
+  bool offer = 13;
+  // The agent that started it, for the offer's text; empty when none.
+  string offer_agent_id = 14;
+  // The last Remove's result, until the next SetUpMacBrowser.
+  MacBrowserRemoved removed = 15;
+  // When `state` was entered, ms since 1970: how long a wait has lasted,
+  // and a WAITING_FOR_APPROVAL from before a restart told from a fresh one.
+  int64 since_ms = 16;
+}
+
+enum MacBrowserState {
+  MAC_BROWSER_STATE_UNSPECIFIED = 0;
+  // Not set up, or removed.
+  MAC_BROWSER_STATE_NOT_SET_UP = 1;
+  // Registered: waiting for the person to turn Claktory Browser on in
+  // System Settings. The backend notices by itself and moves on.
+  MAC_BROWSER_STATE_WAITING_FOR_APPROVAL = 2;
+  // Allowed: Claktory Browser is setting it up (step, bytes).
+  MAC_BROWSER_STATE_SETTING_UP = 3;
+  // Tested, and agents' browsers run on it.
+  MAC_BROWSER_STATE_READY = 4;
+  // Not running: problem says why. Agents use the browser as before.
+  MAC_BROWSER_STATE_FAILED = 5;
+  // Allowed once, then turned off in System Settings.
+  MAC_BROWSER_STATE_TURNED_OFF = 6;
+  // Remove (or Cancel) under way.
+  MAC_BROWSER_STATE_REMOVING = 7;
+}
+
+enum MacBrowserStep {
+  MAC_BROWSER_STEP_UNSPECIFIED = 0;
+  // The hidden user and its network rules.
+  MAC_BROWSER_STEP_USER_AND_RULES = 1;
+  // Google's Chrome: downloaded, checked and installed.
+  MAC_BROWSER_STEP_CHROME = 2;
+  MAC_BROWSER_STEP_SAFETY_TEST = 3;
+}
+
+enum MacBrowserProblem {
+  MAC_BROWSER_PROBLEM_UNSPECIFIED = 0;
+  // The safety test found the browser could reach other devices on the
+  // network, the clipboard, the screen, the person's files, or that
+  // Chrome ignored Claktory's settings.
+  MAC_BROWSER_PROBLEM_NETWORK = 1;
+  MAC_BROWSER_PROBLEM_CLIPBOARD = 2;
+  MAC_BROWSER_PROBLEM_SCREEN = 3;
+  MAC_BROWSER_PROBLEM_POLICY = 4;
+  MAC_BROWSER_PROBLEM_FILES = 5;
+  // Setup: Chrome's download failed, its signature wasn't Google's, or the
+  // disk is full.
+  MAC_BROWSER_PROBLEM_DOWNLOAD = 6;
+  MAC_BROWSER_PROBLEM_SIGNATURE = 7;
+  MAC_BROWSER_PROBLEM_DISK = 8;
+  // The organisation managing this Mac doesn't allow it.
+  MAC_BROWSER_PROBLEM_MANAGED = 9;
+  // Anything else, said in detail.
+  MAC_BROWSER_PROBLEM_OTHER = 10;
+}
+
+message MacBrowserRemoved {
+  int64 removed_ms = 1;
+  // What's still there, if anything: "hidden_user", "network_rules",
+  // "chrome", "policy", "background_item". Empty: all of it is gone.
+  repeated string left = 2;
+  // Why, in Claktory's words.
+  string left_reason = 3;
+}
+
+// Set up…, Turn on again…, Try again: registers Claktory Browser (state
+// WAITING_FOR_APPROVAL, or SETTING_UP when already allowed). The Mac app
+// then opens System Settings and its guide itself.
+message SetUpMacBrowser {}
+// Cancel, while it waits for approval or sets up: removes what was made.
+message CancelMacBrowserSetup {}
+// Remove…, after the app's confirmation: REMOVING, then NOT_SET_UP with
+// `removed`.
+message RemoveMacBrowser {}
+// Test again: the safety test, now.
+message TestMacBrowserAgain {}
+// The offer's Not now: `offer` false for good.
+message DismissMacBrowserOffer {}
+
 // The time zones the Claktory knows, for a picker: answered by TimeZones.
 message ListTimeZones {}
 
@@ -12842,4 +13298,133 @@ message ActivityOpened {
   string id = 2;
   // As it was named when opened (an agent's name, a file's name).
   string name = 3;
+}
+
+// Agents on another computer: a computer this Claktory's
+// agents can be placed on, where its worker runs their tools.
+message Computer {
+  string id = 1;
+  // The name the person gave it.
+  string name = 2;
+  // What it says it runs ("Linux x86_64", "macOS 15.2"): reported by the
+  // computer, sanitised, for display only.
+  string os = 3;
+  ComputerState state = 4;
+  // When it was last connected; 0 if never.
+  int64 last_seen_ms = 5;
+  // Free space where its agents' folders are; 0 when unknown.
+  uint64 disk_free_bytes = 6;
+  // The line to run on it, with its join code, goes only to whoever asked
+  // for it (ComputerJoin), never in the Workspace, which every device and
+  // agents' commands read.
+  reserved 7;
+  // While JOINING: when its join code stops working; 0 when none waits
+  // (AddComputer with its computer_id makes a new one).
+  int64 join_expires_ms = 8;
+  // Why it's offline or can't take agents; NONE when all is well.
+  ComputerProblem problem = 9;
+  // Its host name as it reports it: sanitised, for display only.
+  string host_name = 10;
+  // The ssh target given when it was added (user@host), if any.
+  string ssh = 11;
+  // Its processors, memory and swap, and the volume its agents' folders are
+  // on, as it last reported them (sampled about once a minute while it's
+  // connected): sanitised, for display only. Absent while it's offline and
+  // before its first sample.
+  Machine machine = 12;
+  // When `machine` was sampled, in ms since 1970; 0 when absent.
+  int64 sampled_ms = 13;
+  // Claktory is running its join line on it over ssh now
+  // (JoinComputerOverSsh).
+  bool ssh_joining = 14;
+  // Why the last Join over ssh failed, written for the person, with the
+  // end of what ssh said (its join code removed); empty when it worked,
+  // while one runs, and when none ran.
+  string ssh_error = 15;
+}
+
+enum ComputerState {
+  COMPUTER_STATE_UNSPECIFIED = 0;
+  // Added; its worker hasn't joined yet.
+  COMPUTER_STATE_JOINING = 1;
+  COMPUTER_STATE_CONNECTED = 2;
+  // Joined, not connected now (problem says why, when known).
+  COMPUTER_STATE_OFFLINE = 3;
+  // Being removed: its agents come home first.
+  COMPUTER_STATE_REMOVING = 4;
+}
+
+enum ComputerProblem {
+  COMPUTER_PROBLEM_NONE = 0;
+  // Not reached since last_seen_ms.
+  COMPUTER_PROBLEM_UNREACHABLE = 1;
+  // Its worker runs an older version than this Claktory; it updates.
+  COMPUTER_PROBLEM_OLDER_VERSION = 2;
+  // Its worker runs a newer version than this Claktory.
+  COMPUTER_PROBLEM_NEWER_VERSION = 3;
+  // It can't contain agents' commands while containment is on: it takes
+  // no agents.
+  COMPUTER_PROBLEM_NO_CONTAINMENT = 4;
+  // Its join code ran out (or Claktory restarted) before it joined: add it
+  // again.
+  COMPUTER_PROBLEM_JOIN_EXPIRED = 5;
+}
+
+message AddComputer {
+  // The name to show it by.
+  string name = 1;
+  // Optional user@host: Claktory then asks to run the join over ssh.
+  string ssh = 2;
+  // A new join code for this computer, which hasn't joined yet (its code
+  // ran out, or the device that showed it is elsewhere); name and ssh are
+  // then left as they are. Its earlier code stops working.
+  string computer_id = 3;
+}
+
+message ComputerJoin {
+  string computer_id = 1;
+  // The line to run on the computer (Copy): the installer, with its join
+  // code on stdin. Shown only to the person, never kept.
+  string command = 2;
+  int64 expires_ms = 3;
+}
+
+message RemoveComputer {
+  string computer_id = 1;
+}
+
+message JoinComputerOverSsh {
+  string computer_id = 1;
+}
+
+message PlaceAgent {
+  string agent_id = 1;
+  // Empty: this computer.
+  string computer_id = 2;
+}
+
+// How placing an agent goes.
+message Placement {
+  // Where it's going; empty for this computer.
+  string computer_id = 1;
+  PlacementStage stage = 2;
+  // On FAILED: why, written for the person.
+  string error = 3;
+}
+
+enum PlacementStage {
+  PLACEMENT_STAGE_NONE = 0;
+  // Checking the computer and making its folders there.
+  PLACEMENT_STAGE_PREPARING = 1;
+  // Copying its checkout and work there.
+  PLACEMENT_STAGE_COPYING = 2;
+  // Starting it there.
+  PLACEMENT_STAGE_STARTING = 3;
+  PLACEMENT_STAGE_FAILED = 4;
+}
+
+message PlacementProgress {
+  string agent_id = 1;
+  PlacementStage stage = 2;
+  string error = 3;
 }

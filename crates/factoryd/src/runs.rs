@@ -105,6 +105,7 @@ impl Factory {
 
     pub(crate) fn task_started(&self, agent: &str, task: &Task) {
         let origin = crate::activity::origin::of_run(self, agent);
+        let task = &Task { command: self.redaction_for(agent).redact(&task.command), ..task.clone() };
         if let Err(error) = self.store.start_task(agent, task, origin.as_ref()) {
             tracing::error!(agent, task = %task.id, %error, "could not record a background task");
         }
@@ -164,6 +165,10 @@ impl Factory {
         let mut lost: BTreeMap<String, Vec<(Task, Finished)>> = BTreeMap::new();
         let mut watched = Vec::new();
         for (agent, task) in self.store.running_tasks()? {
+            // Its computer's worker watches it, and says when it ends.
+            if crate::computers::calls::runs_there(self, &agent, &task.id).is_some() {
+                continue;
+            }
             if task.lost() {
                 let kept = task.clone();
                 let done = task.lost_end(&self.redaction_for(&agent));
@@ -178,6 +183,8 @@ impl Factory {
         let mut agents: BTreeSet<String> = interrupted.keys().cloned().collect();
         agents.extend(waiting.keys().cloned());
         agents.extend(lost.keys().cloned());
+        // As each agent reads it, taken before Claktory's lock.
+        let views: BTreeMap<String, Arc<factory_agent::Redactor>> = lost.keys().map(|id| (id.clone(), self.redaction_for(id).current())).collect();
         let mut inner = self.lock();
         let mut resuming = Vec::new();
         for id in agents {
@@ -193,11 +200,11 @@ impl Factory {
                     let (mut text, event) = resume_note(&run.version, rebooted);
                     if let Some(ended) = ended {
                         text.push_str("\n\n");
-                        text.push_str(&lost_note(&ended));
+                        text.push_str(&lost_note(&views[&id], &ended));
                     }
                     Some((text, event, run.origin.clone()))
                 }
-                (None, Some(ended)) => Some((lost_note(&ended), host_event(lost_summary(&ended)), None)),
+                (None, Some(ended)) => Some((lost_note(&views[&id], &ended), host_event(lost_summary(&ended)), None)),
                 (None, None) => None,
             };
             let mut queue = Vec::with_capacity(messages.len() + 1);
@@ -278,7 +285,7 @@ fn lost_summary(ended: &[(Task, Finished)]) -> String {
 /// task's command as given, the folder it ran in, when it started, how
 /// long it ran as far as its log shows, and its log; that none started
 /// again, and to start again only what's still needed.
-fn lost_note(ended: &[(Task, Finished)]) -> String {
+fn lost_note(redactor: &factory_agent::Redactor, ended: &[(Task, Finished)]) -> String {
     let one = ended.len() == 1;
     let mut text = if rebooted(ended) {
         let these = if one { "the background task" } else { "these background tasks" };
@@ -311,9 +318,8 @@ fn lost_note(ended: &[(Task, Finished)]) -> String {
             None => line.push_str(", with no output"),
         }
         line.push_str(&format!(". Log: {}", task.log.display()));
-        let whole = task.command.trim_end();
-        let command: String = whole.chars().take(COMMAND_SHOWN).collect();
-        let more = if command.len() < whole.len() { " …" } else { "" };
+        let shown = redactor.quote(task.command.trim_end(), factory_agent::Length::Chars(COMMAND_SHOWN));
+        let (command, more) = (shown.text, if shown.cut { " …" } else { "" });
         if command.contains('\n') {
             line.push_str("\n  Command:");
             for part in command.lines() {
@@ -363,4 +369,28 @@ pub(crate) async fn import_files(home: &Home, store: &Store) -> Result<(), OpenE
         tokio::fs::remove_file(home.state_path()).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use factory_agent::Task;
+    use factory_agent::tools::bash::Finished;
+
+    #[test]
+    fn a_lost_tasks_command_shows_no_piece_of_a_value_across_the_cut() {
+        crate::straddle::no_piece_across(super::COMMAND_SHOWN, |redactor, command| {
+            let task = Task { id: "task-1".into(), command: command.into(), pid: 1, log: "/l".into(), started: 0, folder: Default::default(), deadline: 0 };
+            let done = Finished {
+                id: "task-1".into(),
+                command: command.into(),
+                short: String::new(),
+                log: "/l".into(),
+                status: "stopped".into(),
+                tail: String::new(),
+                seconds: None,
+            };
+            let note = super::lost_note(redactor, &[(task, done)]);
+            note[note.find("Command:").expect("the command")..].to_owned()
+        });
+    }
 }

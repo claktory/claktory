@@ -4,6 +4,7 @@
 
 mod driver;
 mod model;
+mod oidc;
 mod person;
 mod replay;
 mod sandbox;
@@ -87,6 +88,10 @@ qa-model (README: the script's rules)
   model NAME [--agent A] [--last N] [--system]
                                            what qa-model was asked and answered: each request's last message,
                                            tools, the rule that fit and the answer (--system: the system prompt)
+
+Organization sign-in fixture (README: Fake OIDC issuer)
+  qa-oidc --redirect-uri URL [--port PORT] [--secs N]
+                                           serve disposable test identities on loopback; prints the issuer when ready
 
 PATH: account.state, agents[0].name, agents[name=Rivet].status, pipes[name=Launch].state
 Root: CLAKTORY_QA_ROOT, or claktory-qa in the temporary folder. Never ~/.factory or ~/.factory-dev,
@@ -429,6 +434,16 @@ async fn run(args: &[String]) -> Outcome {
                 }
             }
             pick(&driver::workspace_json(&connection.workspace), Some("account"))
+        }
+        "qa-oidc" => {
+            let args = Args::parse(args, &["--port", "--redirect-uri", "--secs"], &[])?;
+            if !args.rest.is_empty() {
+                return Err(Failure::usage("qa-oidc accepts options only"));
+            }
+            let port = args.value("--port").map_or(Ok(0), str::parse).map_err(|_| Failure::usage("--port takes a port number"))?;
+            let redirect = args.value("--redirect-uri").ok_or_else(|| Failure::usage("qa-oidc needs --redirect-uri URL"))?;
+            oidc::serve(port, redirect, args.secs(300)?).await?;
+            Ok(Value::Null)
         }
         "serve-model" => {
             let args = Args::parse(args, &["--port", "--script", "--log", "--claude"], &[])?;

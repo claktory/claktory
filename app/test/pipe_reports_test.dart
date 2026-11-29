@@ -296,6 +296,12 @@ void main() {
           'Login loops',
           state: PipeReportState.PIPE_REPORT_STATE_FIXED,
         )..fixedIn = '1.4.2',
+        for (final id in [8, 9])
+          _report(
+            id,
+            'Moved',
+            state: PipeReportState.PIPE_REPORT_STATE_WAITING,
+          ),
       ];
     await harness.show(tester, size: const Size(1200, 900));
     harness.backend.pipeChat.load(PipeTranscript(pipeId: 'pipe1'));
@@ -400,6 +406,37 @@ void main() {
         _report(7, '', state: PipeReportState.PIPE_REPORT_STATE_WAITING),
       ),
       'Waiting for you',
+    );
+  });
+
+  testWidgets('until the waiting reports are found it says only that they '
+      'wait, and a reconnect finds them', (tester) async {
+    final pipe = _pipe(counts: PipeReportCounts(today: 1, waiting: 1));
+    final harness = Harness(_workspace(pipe: pipe, selectedPipe: 'pipe1'))
+      ..backend.pipeReports = [_report(3, 'Save button does nothing')];
+    await harness.show(tester, size: const Size(1200, 900));
+    harness.backend.pipeChat.load(PipeTranscript(pipeId: 'pipe1'));
+    await settle(tester);
+    await settle(tester);
+    expect(find.text('1 report is waiting for you.'), findsOneWidget);
+    expect(find.textContaining('where they go changed'), findsNothing);
+
+    harness.backend.pipeReports = [
+      _report(
+        2,
+        'Keys',
+        state: PipeReportState.PIPE_REPORT_STATE_WAITING,
+        refused: 'secret',
+      )..refusedField = 'PIN',
+      _report(3, 'Save button does nothing'),
+    ];
+    harness.backend.connected.value = false;
+    await settle(tester);
+    harness.backend.connected.value = true;
+    await settle(tester);
+    expect(
+      find.text('1 report is waiting because it holds your secret PIN.'),
+      findsOneWidget,
     );
   });
 

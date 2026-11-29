@@ -877,7 +877,10 @@ impl Factory {
             db.execute("UPDATE thread_comments SET draft = 0 WHERE thread = ?1 AND draft = 1", [thread.id])?;
             touch(&db, thread.id)?;
             self.broadcast_threads(&db, &thread.path)?;
-            let change = format!("“{}” → “{}”", shown(&before), shown(&suggestion.replacement));
+            // As the agent that hears of it reads it.
+            let reader = if suggestion.by.is_empty() { &thread.agent } else { &suggestion.by };
+            let redactor = self.redaction_for(reader).current();
+            let change = format!("“{}” → “{}”", shown(&redactor, &before), shown(&redactor, &suggestion.replacement));
             let file = file_name(&thread.path);
             match (suggestion.by.is_empty(), request.accept) {
                 // The agent's suggestion: it hears what became of it.
@@ -1057,7 +1060,7 @@ impl Factory {
                     }
                 }
                 let first = comments_of(&db, thread.id)?.first().map(|comment| comment.id);
-                sections.push(event_section(&thread, docs.get(&thread.path).and_then(Option::as_ref), comments, first, &published));
+                sections.push(event_section(&self.redaction_for(agent).current(), &thread, docs.get(&thread.path).and_then(Option::as_ref), comments, first, &published));
                 paths.insert(thread.path.clone());
             }
             for id in ids {
@@ -1126,15 +1129,12 @@ fn file_name(path: &str) -> String {
     Path::new(path).file_name().map_or_else(|| path.to_owned(), |name| name.to_string_lossy().into_owned())
 }
 
-/// A quote as an event shows it: on one line, cut short.
-fn shown(quote: &str) -> String {
+/// A quote as an event shows it: on one line, cut short, the vault's
+/// values hidden before the cut.
+fn shown(redactor: &factory_agent::Redactor, quote: &str) -> String {
     let line = anchor::collapse(quote);
-    let line = line.trim();
-    if line.chars().count() <= QUOTE_SHOWN {
-        return line.to_owned();
-    }
-    let cut: String = line.chars().take(QUOTE_SHOWN).collect();
-    format!("{}…", cut.trim_end())
+    let quoted = redactor.quote(line.trim(), factory_agent::Length::Chars(QUOTE_SHOWN));
+    if quoted.cut { format!("{}…", quoted.text.trim_end()) } else { quoted.text }
 }
 
 /// Where a thread is, as agents read it: "essay.md, lines 12–14".
@@ -1195,6 +1195,7 @@ fn media(thread: &Thread) -> &'static str {
 /// person's new comments on it, with the copies of their ink sent
 /// (`published`, by comment).
 fn event_section(
+    redactor: &factory_agent::Redactor,
     thread: &Thread,
     doc: Option<&Doc>,
     comments: &[Comment],
@@ -1203,9 +1204,9 @@ fn event_section(
 ) -> String {
     let mut section = format!("[{}] {}", thread.name(), location(thread, doc));
     if thread.is_text() {
-        let _ = write!(section, ": “{}”", shown(&thread.quote.exact));
+        let _ = write!(section, ": “{}”", shown(redactor, &thread.quote.exact));
         if thread.anchor == v1::AnchorState::Moved {
-            let _ = write!(section, " (the text changed since; it was “{}”)", shown(&thread.original));
+            let _ = write!(section, " (the text changed since; it was “{}”)", shown(redactor, &thread.original));
         }
     } else {
         let _ = write!(section, ": {}", media_place(thread));
@@ -1214,7 +1215,7 @@ fn event_section(
         }
     }
     if let Some(suggestion) = thread.suggestion.as_ref().filter(|suggestion| suggestion.by.is_empty()) {
-        let _ = write!(section, ", suggesting “{}” instead", shown(&suggestion.replacement));
+        let _ = write!(section, ", suggesting “{}” instead", shown(redactor, &suggestion.replacement));
     }
     if let Some(item) = first.and_then(|first| published.get(&first)).filter(|_| comments.iter().any(|comment| Some(comment.id) == first)) {
         let _ = write!(section, "; ink revision {}.", item.layer_revision);
@@ -1381,9 +1382,10 @@ pub(crate) fn written(factory: &Factory, agent: &str, folder: &Path, path: &str)
     }
 }
 
-/// Checks the files shown in panes every second, and tells clients of the
-/// ones that changed, with their threads placed again. While no app is
-/// connected, or no pane shows a file, it waits for one; a file
+/// Checks the files shown in panes, and those of review cards waiting,
+/// every second, and tells clients of the ones that changed, with their
+/// threads placed again. While no app is connected, or there's no such
+/// file, it waits for one; a file
 /// that changed meanwhile is told of at the first look after.
 pub(crate) async fn monitor(factory: Weak<Factory>) {
     let Some(mut woken) = factory.upgrade().map(|factory| factory.loops_woken()) else { return };
@@ -1405,7 +1407,19 @@ pub(crate) async fn monitor(factory: Weak<Factory>) {
 const FILE_PANES: [&str; 4] = ["text", "image", "video", "pdf"];
 
 fn shows_files(factory: &Factory) -> bool {
-    FILE_PANES.iter().any(|kind| !factory.viewer.paths(kind).is_empty())
+    FILE_PANES.iter().any(|kind| !factory.viewer.paths(kind).is_empty()) || !reviewed(factory).is_empty()
+}
+
+/// The files of the review cards waiting: an app shows one on focus mode's
+/// stage without a pane.
+fn reviewed(factory: &Factory) -> Vec<String> {
+    match crate::extensions::ask::waiting_reviews(factory) {
+        Ok(cards) => cards.into_iter().map(|card| card.review).collect(),
+        Err(error) => {
+            tracing::warn!(%error, "couldn't read the review cards waiting");
+            Vec::new()
+        }
+    }
 }
 
 /// The most pictures of one Markdown file watched with it.
@@ -1445,6 +1459,7 @@ fn poll(factory: &Factory) {
     for kind in FILE_PANES {
         paths.extend(factory.viewer.paths(kind));
     }
+    paths.extend(reviewed(factory));
     // With their pictures: one that changes while its file doesn't is read
     // again by the app's picture viewer, which follows its own path.
     let pictures = pictures_of(factory, &paths);
@@ -1488,6 +1503,7 @@ pub(crate) fn agent_list(factory: &Factory, agent: &str, path: Option<&str>, sta
         let names: HashMap<String, String> = inner.config.agents.iter().map(|agent| (agent.id.clone(), agent.name.clone())).collect();
         (inner.config.person_capitalized().to_owned(), names)
     };
+    let redactor = factory.redaction_for(agent).current();
     let _work = factory.comments_lock();
     let db = factory.store.db();
     let paths: Vec<String> = crate::store::query(
@@ -1526,7 +1542,7 @@ pub(crate) fn agent_list(factory: &Factory, agent: &str, path: Option<&str>, sta
             };
             let _ = write!(out, "[{}] {} ({state})", thread.name(), location(&thread, doc.as_ref()));
             if thread.is_text() {
-                let _ = write!(out, ": “{}”", shown(&thread.quote.exact));
+                let _ = write!(out, ": “{}”", shown(&redactor, &thread.quote.exact));
             } else {
                 let _ = write!(out, ": {}", media_place(&thread));
             }
@@ -1538,7 +1554,7 @@ pub(crate) fn agent_list(factory: &Factory, agent: &str, path: Option<&str>, sta
                     v1::SuggestionDecision::Rejected => "rejected",
                     v1::SuggestionDecision::Unspecified => "not decided yet",
                 };
-                let _ = writeln!(out, "  {who} suggested “{}” instead ({state})", shown(&suggestion.replacement));
+                let _ = writeln!(out, "  {who} suggested “{}” instead ({state})", shown(&redactor, &suggestion.replacement));
             }
             // Sent ink only: drafts were left out above.
             let inks = ink::of_thread(&db, thread.id).map_err(|error| error.to_string())?;
@@ -1698,4 +1714,12 @@ pub(crate) fn agent_add(
         Some(_) => format!("Suggested the change on {path}, {lines} (t-{thread}); {person} accepts or rejects it, and you'll hear which."),
         None => format!("Commented on {path}, {lines} (t-{thread}); {person} sees it with the file."),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_quote_shows_no_piece_of_a_value_across_its_cut() {
+        crate::straddle::no_piece_across(super::QUOTE_SHOWN, super::shown);
+    }
 }

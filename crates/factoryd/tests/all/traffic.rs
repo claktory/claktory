@@ -419,7 +419,7 @@ fn read(mut socket: futures_util::stream::SplitStream<Socket>, meter: Arc<Mutex<
             let message = ServerMessage::decode(bytes.clone()).expect("decode");
             let mut meter = meter.lock().expect("lock");
             match &message.body {
-                Some(Body::Workspace(workspace)) => meter.workspace = workspace.clone(),
+                Some(Body::Workspace(workspace)) => meter.workspace = workspace.as_ref().clone(),
                 Some(Body::WorkspacePatch(patch)) => meter.workspace = apply_patch(&meter.workspace, patch),
                 _ => {}
             }

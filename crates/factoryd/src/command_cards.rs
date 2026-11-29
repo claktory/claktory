@@ -92,6 +92,10 @@ pub(crate) struct Command {
     /// fixed commands have one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser: Option<crate::errands::turn_on::Whose>,
+    /// The computer it runs on, by id, when its agent is placed on another
+    /// one (`crate::computers::cards`); None for this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computer: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,12 +299,43 @@ pub(crate) fn prepare(command: &str, cwd: &Path, timeout: Option<u32>) -> Result
         machine,
         timeout_seconds,
         browser: None,
+        computer: None,
     })
 }
 
-/// Whether the card can still run: its folder is still there.
+/// `prepare` for an agent placed on another computer (`there`): `cwd` is a
+/// folder there, so it's held to a plain absolute path rather than looked
+/// at here, and the card names that computer.
+pub(crate) fn prepare_there(command: &str, cwd: &Path, timeout: Option<u32>, there: &crate::computers::There) -> Result<Command, String> {
+    if let Some(why) = refused(command) {
+        return Err(why);
+    }
+    if let Some(why) = hiding_in("cwd", &cwd.to_string_lossy()) {
+        return Err(why);
+    }
+    let plain = cwd.is_absolute() && cwd.components().all(|part| matches!(part, std::path::Component::RootDir | std::path::Component::Normal(_)));
+    if !plain {
+        return Err(format!("cwd: give an absolute folder on {}, without . or .., not {}.", there.name, cwd.display()));
+    }
+    let timeout_seconds = timeout.unwrap_or(DEFAULT_TIMEOUT);
+    if !(1..=MAX_TIMEOUT).contains(&timeout_seconds) {
+        return Err(format!("timeout: 1 to {MAX_TIMEOUT} seconds."));
+    }
+    Ok(Command {
+        command: command.to_owned(),
+        cwd: cwd.display().to_string(),
+        warnings: warnings(command, &there.name, false),
+        machine: there.name.clone(),
+        timeout_seconds,
+        browser: None,
+        computer: Some(there.computer.clone()),
+    })
+}
+
+/// Whether the card can still run: its folder is still there. One on
+/// another computer is looked at there, when it runs.
 pub(crate) fn check(command: &Command) -> Result<(), String> {
-    if Path::new(&command.cwd).is_dir() {
+    if command.computer.is_some() || Path::new(&command.cwd).is_dir() {
         Ok(())
     } else {
         Err(format!("Its folder, {}, isn't there any more, so it can't run: dismiss this request.", command.cwd))
@@ -461,14 +496,29 @@ fn environment_of(
     variables: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
     home: &crate::home::Home,
 ) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
-    let mut environment: Vec<(std::ffi::OsString, std::ffi::OsString)> = variables
+    let mut environment = allowed(variables);
+    environment.push(("PATH".into(), crate::update::agents_path(home).into()));
+    environment
+}
+
+#[cfg(unix)]
+/// `environment` for a card run by a worker, which has no Claktory home of
+/// its own: the same variables, and the worker's own PATH.
+pub(crate) fn environment_here() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let mut environment = allowed(std::env::vars_os());
+    if let Some(path) = std::env::var_os("PATH") {
+        environment.push(("PATH".into(), path));
+    }
+    environment
+}
+
+fn allowed(variables: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    variables
         .filter(|(name, _)| {
             let name = name.to_string_lossy();
             KEPT_VARIABLES.contains(&name.as_ref()) || name.starts_with("XPC_")
         })
-        .collect();
-    environment.push(("PATH".into(), crate::update::agents_path(home).into()));
-    environment
+        .collect()
 }
 
 /// The person's login shell, as the user database names it; /bin/sh when
@@ -628,15 +678,19 @@ fn save(factory: &Factory, ask: i64, run: &Run) {
     }
 }
 
-/// What a run printed: the end of what was read, from a character's start,
-/// with the values hidden that the agent's view hides.
+/// What a run printed: the end of what was read, at most `SHOWN` bytes
+/// from a character's start, with the values the agent's view hides hidden
+/// before it's cut. When the start of the output was left out, so is as
+/// much as a value could be, since what's left of one there can't be
+/// recognized.
 fn shown(redactor: &factory_agent::Redactor, kept: &[u8], total: usize) -> (String, bool) {
-    let mut start = kept.len().saturating_sub(SHOWN);
-    while start < kept.len() && (kept[start] & 0xC0) == 0x80 {
-        start += 1;
+    let text = String::from_utf8_lossy(kept);
+    if total > kept.len() {
+        (redactor.quote_end_of_cut(&text, factory_agent::Length::Bytes(SHOWN)).text, true)
+    } else {
+        let quoted = redactor.quote_end(&text, factory_agent::Length::Bytes(SHOWN));
+        (quoted.text, quoted.cut)
     }
-    let text = String::from_utf8_lossy(&kept[start..]);
-    (redactor.redact(&text).into_owned(), total > kept.len() - start)
 }
 
 /// The person approved card `ask` of `agent`'s on `device`: its command
@@ -651,7 +705,10 @@ pub(crate) fn start(factory: &Arc<Factory>, agent: &str, ask: i64, command: Comm
     let factory = factory.clone();
     let agent = agent.to_owned();
     tokio::spawn(async move {
-        let run = execute(&factory, &agent, ask, &command, run).await;
+        let run = match &command.computer {
+            Some(computer) => crate::computers::cards::execute(&factory, &agent, ask, &command, computer, run).await,
+            None => execute(&factory, &agent, ask, &command, run).await,
+        };
         let stopping = factory.command_runs.with(|live| live.remove(&ask)).is_some_and(|live| live.stopping);
         if stopping {
             // Claktory is stopping: its next start says how it went.
@@ -681,77 +738,203 @@ async fn execute(_factory: &Arc<Factory>, _agent: &str, _ask: i64, _command: &Co
 /// Runs it, following it on the card, until it ends or its time is up.
 #[cfg(unix)]
 async fn execute(factory: &Arc<Factory>, agent: &str, ask: i64, command: &Command, mut run: Run) -> Run {
-    let failed = |mut run: Run, why: String| {
-        run.state = State::FailedToStart;
-        run.error = why;
-        run
-    };
     let cwd = Path::new(&command.cwd);
     if !cwd.is_dir() {
-        return failed(run, format!("Its folder, {}, isn't there any more.", command.cwd));
+        run.state = State::FailedToStart;
+        run.error = format!("Its folder, {}, isn't there any more.", command.cwd);
+        return run;
     }
-    let (reader, writer) = match std::io::pipe() {
-        Ok(pipe) => pipe,
-        Err(error) => return failed(run, format!("Claktory couldn't start it: {error}.")),
+    let shell = Shell {
+        command: Line::Shell(&command.command),
+        cwd,
+        environment: environment(&factory.home),
+        input: None,
+        timeout: Duration::from_secs(u64::from(command.timeout_seconds)),
     };
-    let errors = match writer.try_clone() {
-        Ok(errors) => errors,
-        Err(error) => return failed(run, format!("Claktory couldn't start it: {error}.")),
+    let started = tokio::time::Instant::now();
+    let began = |pgid: i32| {
+        let leader = started_at(pgid);
+        if let Err(error) = factory.store.db().execute("UPDATE ask_runs SET pgid = ?2, leader_start = ?3 WHERE ask = ?1", params![ask, pgid, leader]) {
+            tracing::error!(ask, %error, "could not keep a card's command's process group");
+        }
+        factory.command_runs.with(|live| {
+            if let Some(live) = live.get_mut(&ask) {
+                live.pgid = pgid;
+            }
+        });
     };
-    let mut shell = std::process::Command::new(login_shell());
-    shell
-        .arg("-c")
-        .arg(&command.command)
-        .current_dir(cwd)
+    let each = |pgid: i32, kept: &[u8], total: usize| {
+        let waiting = asking_in(pgid).map_or_else(String::new, |name| waiting_for(&command.machine, name));
+        following(factory, agent, ask, kept, total, started.elapsed(), waiting);
+    };
+    match run_shell(shell, began, each, std::future::pending()).await {
+        Ok(ran) => ended(factory, agent, run, &ran.kept, ran.total, started.elapsed(), ran.outcome),
+        Err(why) => {
+            run.state = State::FailedToStart;
+            run.error = why;
+            run
+        }
+    }
+}
+
+/// What a run waits for while a program in it asks who the person is.
+pub(crate) fn waiting_for(machine: &str, program: &str) -> String {
+    format!("Waiting for a fingerprint or password on {machine} ({program}).")
+}
+
+/// The card follows a run going: what it printed so far (secrets hidden),
+/// how long it's run and what it waits for.
+pub(crate) fn following(factory: &Arc<Factory>, agent: &str, ask: i64, kept: &[u8], total: usize, took: Duration, waiting: String) {
+    let (text, truncated) = shown(&factory.redaction_for(agent).current(), kept, total);
+    let duration = i64::try_from(took.as_millis()).unwrap_or(i64::MAX);
+    factory.command_runs.with(|live| {
+        if let Some(live) = live.get_mut(&ask) {
+            live.run.output = text;
+            live.run.truncated = truncated;
+            live.run.duration = duration;
+            live.run.waiting = waiting;
+        }
+    });
+    crate::extensions::ask::show(factory, agent, ask, true);
+}
+
+/// How a run ended.
+pub(crate) enum Outcome {
+    /// With this exit code (128 and the signal for one a signal ended).
+    Exited(i32),
+    /// Its time was up: it was stopped, with everything it started.
+    TimedOut,
+    /// Claktory lost track of it, and why, in its words.
+    Lost(String),
+}
+
+/// `run` as it ended: what it printed (secrets hidden), how long it took
+/// and how.
+pub(crate) fn ended(factory: &Factory, agent: &str, mut run: Run, kept: &[u8], total: usize, took: Duration, outcome: Outcome) -> Run {
+    let (text, truncated) = shown(&factory.redaction_for(agent).current(), kept, total);
+    run.output = text;
+    run.truncated = truncated;
+    run.duration = i64::try_from(took.as_millis()).unwrap_or(i64::MAX);
+    run.waiting = String::new();
+    match outcome {
+        Outcome::Exited(code) => {
+            run.state = State::Exited;
+            run.exit_code = code;
+        }
+        Outcome::TimedOut => run.state = State::TimedOut,
+        Outcome::Lost(why) => {
+            run.state = State::Exited;
+            run.exit_code = -1;
+            run.error = why;
+        }
+    }
+    run
+}
+
+/// A command for the person's login shell (`run_shell`).
+#[cfg(unix)]
+pub(crate) struct Shell<'a> {
+    pub command: Line<'a>,
+    pub cwd: &'a Path,
+    pub environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    /// Given on its stdin, which is then closed; empty when None.
+    pub input: Option<Vec<u8>>,
+    pub timeout: Duration,
+}
+
+/// What `run_shell` runs.
+#[cfg(unix)]
+pub(crate) enum Line<'a> {
+    /// A command line, for the login shell's -c.
+    Shell(&'a str),
+    /// A program, found on the environment's PATH, and its arguments, with
+    /// no shell between.
+    Program(&'a str, Vec<std::ffi::OsString>),
+}
+
+/// How `run_shell` went.
+#[cfg(unix)]
+pub(crate) struct Ran {
+    pub outcome: Outcome,
+    /// The end of what it printed (its last `KEPT` bytes), and how many
+    /// bytes it printed in all.
+    pub kept: Vec<u8>,
+    pub total: usize,
+}
+
+/// Runs `shell` with the person's login shell and -c, in a session of its
+/// own with no terminal, until it ends, its time is up or `stop` resolves;
+/// then what it left behind is stopped too. `began` gets its process group
+/// once it runs; `each`, every second, its process group and what it
+/// printed so far. Err, in words, when it couldn't start.
+#[cfg(unix)]
+pub(crate) async fn run_shell(
+    shell: Shell<'_>,
+    mut began: impl FnMut(i32),
+    mut each: impl FnMut(i32, &[u8], usize),
+    stop: impl std::future::Future<Output = ()>,
+) -> Result<Ran, String> {
+    let (reader, writer) = std::io::pipe().map_err(|error| format!("Claktory couldn't start it: {error}."))?;
+    let errors = writer.try_clone().map_err(|error| format!("Claktory couldn't start it: {error}."))?;
+    let mut command = match shell.command {
+        Line::Shell(line) => {
+            let mut command = std::process::Command::new(login_shell());
+            command.arg("-c").arg(line);
+            command
+        }
+        Line::Program(program, args) => {
+            let mut command = std::process::Command::new(program);
+            command.args(args);
+            command
+        }
+    };
+    command
+        .current_dir(shell.cwd)
         .env_clear()
-        .envs(environment(&factory.home))
-        .stdin(std::process::Stdio::null())
+        .envs(shell.environment)
+        .stdin(if shell.input.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() })
         .stdout(writer)
         .stderr(errors);
     // SAFETY: setsid only, between fork and exec: a session and a process
     // group of its own, with no controlling terminal.
     unsafe {
-        shell.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+        command.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
     }
-    let mut shell = tokio::process::Command::from(shell);
-    let spawned = shell.spawn();
+    let mut command = tokio::process::Command::from(command);
+    let spawned = command.spawn();
     // Its copies of the pipe's writing end go, so the reading end ends
     // when the command's do.
-    drop(shell);
-    let mut child = match spawned {
-        Ok(child) => child,
-        Err(error) => return failed(run, format!("It couldn't start: {error}.")),
-    };
-    let pgid = child.id().and_then(|pid| i32::try_from(pid).ok()).unwrap_or(0);
-    let leader = started_at(pgid);
-    if let Err(error) = factory.store.db().execute("UPDATE ask_runs SET pgid = ?2, leader_start = ?3 WHERE ask = ?1", params![ask, pgid, leader]) {
-        tracing::error!(ask, %error, "could not keep a card's command's process group");
+    drop(command);
+    let mut child = spawned.map_err(|error| format!("It couldn't start: {error}."))?;
+    if let (Some(input), Some(mut stdin)) = (shell.input, child.stdin.take()) {
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let _ = stdin.write_all(&input).await;
+        });
     }
-    factory.command_runs.with(|live| {
-        if let Some(live) = live.get_mut(&ask) {
-            live.pgid = pgid;
-        }
-    });
+    let pgid = child.id().and_then(|pid| i32::try_from(pid).ok()).unwrap_or(0);
+    began(pgid);
     let mut output = match tokio::net::unix::pipe::Receiver::from_owned_fd(OwnedFd::from(reader)) {
         Ok(output) => Some(output),
         Err(error) => {
-            tracing::warn!(ask, %error, "could not read a card's command's output");
+            tracing::warn!(%error, "could not read a command's output");
             None
         }
     };
-    let started = tokio::time::Instant::now();
-    let deadline = started + Duration::from_secs(u64::from(command.timeout_seconds));
+    let deadline = tokio::time::Instant::now() + shell.timeout;
     let mut kept: Vec<u8> = Vec::new();
     let mut total = 0_usize;
     let mut buffer = vec![0_u8; 16 * 1024];
     let mut status = None;
     let mut timed_out = false;
+    let mut stopped = false;
     let mut kill_at: Option<tokio::time::Instant> = None;
     let mut drain_until: Option<tokio::time::Instant> = None;
     let mut ticks = tokio::time::interval(SHOW_EVERY);
     ticks.tick().await;
+    let mut stop = std::pin::pin!(stop);
     loop {
-        if status.is_some() && (output.is_none() || drain_until.is_some_and(|until| tokio::time::Instant::now() >= until)) {
+        if stopped || status.is_some() && (output.is_none() || drain_until.is_some_and(|until| tokio::time::Instant::now() >= until)) {
             break;
         }
         tokio::select! {
@@ -777,6 +960,9 @@ async fn execute(factory: &Arc<Factory>, agent: &str, ask: i64, command: &Comman
                 status = Some(exited);
                 drain_until = Some(tokio::time::Instant::now() + DRAIN);
             }
+            () = &mut stop, if !stopped => {
+                stopped = true;
+            }
             () = tokio::time::sleep_until(deadline), if !timed_out && status.is_none() => {
                 timed_out = true;
                 signal_group(pgid, libc::SIGTERM);
@@ -787,28 +973,13 @@ async fn execute(factory: &Arc<Factory>, agent: &str, ask: i64, command: &Comman
                 signal_group(pgid, libc::SIGKILL);
             }
             () = tokio::time::sleep_until(drain_until.unwrap_or(deadline)), if drain_until.is_some() => {}
-            _ = ticks.tick() => {
-                let (text, truncated) = shown(&factory.redaction_for(agent).current(), &kept, total);
-                let duration = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
-                let waiting = asking_in(pgid).map_or_else(String::new, |name| {
-                    format!("Waiting for a fingerprint or password on {} ({name}).", command.machine)
-                });
-                factory.command_runs.with(|live| {
-                    if let Some(live) = live.get_mut(&ask) {
-                        live.run.output = text;
-                        live.run.truncated = truncated;
-                        live.run.duration = duration;
-                        live.run.waiting = waiting;
-                    }
-                });
-                crate::extensions::ask::show(factory, agent, ask, true);
-            }
+            _ = ticks.tick() => each(pgid, &kept, total),
         }
     }
-    // What it left behind goes too: at once when it timed out; asked
-    // first, then made, when the shell ended but something it started runs
-    // on (`sleep 3000 &`, `nohup server &`).
-    if timed_out {
+    // What it left behind goes too: at once when it timed out or was
+    // stopped; asked first, then made, when the shell ended but something it
+    // started runs on (`sleep 3000 &`, `nohup server &`).
+    if timed_out || stopped {
         signal_group(pgid, libc::SIGKILL);
     } else if group_alive(pgid) {
         signal_group(pgid, libc::SIGTERM);
@@ -818,25 +989,17 @@ async fn execute(factory: &Arc<Factory>, agent: &str, ask: i64, command: &Comman
         }
         signal_group(pgid, libc::SIGKILL);
     }
-    let (text, truncated) = shown(&factory.redaction_for(agent).current(), &kept, total);
-    run.output = text;
-    run.truncated = truncated;
-    run.duration = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
-    match status {
-        _ if timed_out => run.state = State::TimedOut,
+    let outcome = match status {
+        _ if timed_out => Outcome::TimedOut,
+        _ if stopped => Outcome::Lost("it was stopped before it ended.".to_owned()),
         Some(Ok(status)) => {
             use std::os::unix::process::ExitStatusExt;
-            run.state = State::Exited;
-            run.exit_code = status.code().or_else(|| status.signal().map(|signal| 128 + signal)).unwrap_or(-1);
+            Outcome::Exited(status.code().or_else(|| status.signal().map(|signal| 128 + signal)).unwrap_or(-1))
         }
-        Some(Err(error)) => {
-            run.state = State::Exited;
-            run.exit_code = -1;
-            run.error = format!("Claktory lost track of it: {error}.");
-        }
-        None => run.state = State::Exited,
-    }
-    run
+        Some(Err(error)) => Outcome::Lost(format!("Claktory lost track of it: {error}.")),
+        None => Outcome::Exited(0),
+    };
+    Ok(Ran { outcome, kept, total })
 }
 
 /// A fence for `text` that nothing in it closes: more backticks than its
@@ -1108,6 +1271,23 @@ mod tests {
         sleep.kill().expect("kill");
         sleep.wait().expect("wait");
         std::fs::remove_dir_all(&dir).expect("clean");
+    }
+
+    #[test]
+    fn what_a_run_printed_shows_no_piece_of_a_value_across_where_its_cut() {
+        crate::straddle::no_piece_across_end(SHOWN, |redactor, text| shown(redactor, text.as_bytes(), text.len()).0);
+        // The output's own start went: what's left there of a value goes too.
+        let redactor = crate::straddle::redactor();
+        let value = crate::straddle::VALUE;
+        let kept = format!("{}{}", &value[5..], "x".repeat(100));
+        let (text, truncated) = shown(&redactor, kept.as_bytes(), kept.len() + 5);
+        assert!(truncated && !text.contains(&value[5..7]), "{text}");
+        // Nor what's left of a value where as much as one could be ends.
+        for into in [1, 5, 19] {
+            let kept = format!("{}{value}{}", "x".repeat(redactor.longest() - into), "y".repeat(100));
+            let (text, truncated) = shown(&redactor, kept.as_bytes(), kept.len() + 5);
+            assert!(truncated && text.contains('y') && !text.contains(&value[value.len() - 2..]), "{into}: {text}");
+        }
     }
 
     #[test]

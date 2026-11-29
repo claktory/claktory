@@ -907,14 +907,14 @@ void main() {
       await tester.tap(
         find.descendant(
           of: find.byType(FocusQueue),
-          matching: find.textContaining('Save the recovery key for'),
+          matching: find.textContaining('Recovery key'),
         ),
       );
       await settle(tester);
       expect(
         find.descendant(
           of: find.byType(FocusStage),
-          matching: find.textContaining('Your way back into your secrets'),
+          matching: find.textContaining('It opens your secrets'),
         ),
         findsOneWidget,
       );
@@ -1416,6 +1416,97 @@ void main() {
       await tester.tapAt(approve);
       await settle(tester);
       expect(answered(), [7, 1]);
+    });
+
+    testWidgets('⇧⌘R resolves a request picked from the list while the '
+        "one before's field had the keys, as its Resolve button does, "
+        'without a click into its field first', (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final harness = Harness(
+        _waiting(june: [1, 2], mista: [7])
+          ..projects.add(Project(id: 'p1', name: 'Factory'))
+          ..agents.first.projectId = 'p1',
+      );
+      harness.backend.entriesById
+        ..['june/1'] = (_ask(1, 30)
+          ..askPerson.thread.addAll([
+            AskThreadMessage(text: 'Which branch?'),
+            AskThreadMessage(text: 'main.', fromAgent: true),
+          ]))
+        ..['june/2'] = _ask(2, 60)
+        ..['mista/7'] = _ask(7, 5);
+      await harness.show(tester);
+      await settle(tester);
+      await focusKey(tester);
+      expect(onStage('Question 7'), findsOneWidget);
+      // The keys in the dock's field, as after a reply.
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const ValueKey('focus-dock')),
+          matching: find.byType(EditableText),
+        ),
+      );
+      await settle(tester);
+      await tester.tap(
+        find
+            .descendant(
+              of: find.byType(FocusQueue),
+              matching: find.text('Question 1'),
+            )
+            .first,
+      );
+      await settle(tester);
+      await tester.pump(focusArriveGuard);
+      expect(onStage('Resolve'), findsWidgets);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyR);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+      await settle(tester);
+      final resolved = [
+        for (final m in harness.backend.sent)
+          if (m.hasAnswerAsk() && m.answerAsk.resolve) m.answerAsk.seq.toInt(),
+      ];
+      expect(resolved, [1]);
+    });
+
+    testWidgets('a question that wants a written answer offers no Reply '
+        'before any talk: Return sends the words as its answer', (
+      tester,
+    ) async {
+      final harness = await show(tester);
+      harness.backend.entriesById['mista/7'] = _ask(7, 5, text: true);
+      await focusKey(tester);
+      final session = tester
+          .widget<FocusStage>(find.byType(FocusStage))
+          .session;
+      NeedsYouEntries.of(harness.backend).fetch(session.current!);
+      await settle(tester);
+      await tester.pump(focusChangeGuard);
+      await settle(tester);
+      final dock = find.byKey(const ValueKey('focus-dock'));
+      expect(
+        find.descendant(of: dock, matching: find.text('Reply')),
+        findsNothing,
+      );
+      await tester.enterText(
+        find.descendant(of: dock, matching: find.byType(EditableText)),
+        'Tuesday',
+      );
+      await settle(tester);
+      await tester.testTextInput.receiveAction(TextInputAction.send);
+      await settle(tester);
+      final answer = harness.backend.sent
+          .lastWhere((m) => m.hasAnswerAsk())
+          .answerAsk;
+      expect(answer.seq.toInt(), 7);
+      expect(answer.reply, isFalse);
+      expect(answer.text, 'Tuesday');
     });
 
     testWidgets('answered with its own button, the next card comes up', (
@@ -3072,6 +3163,60 @@ void main() {
       return harness;
     }
 
+    /// [reviewChanging] up to the card's change, its re-read held by
+    /// [gate].
+    Future<void> reviewChangingHeld(
+      WidgetTester tester,
+      Completer<void> gate, {
+      bool hashed = true,
+    }) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final harness = Harness(_waiting(mista: [7]));
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      addTearDown(forgetReviewChoices);
+      const path = '/w/plan.md';
+      FileContent version(String words, String sha) {
+        final text = '# Plan\n\n$words\n'.codeUnits;
+        return FileContent(
+          path: path,
+          mime: 'text/markdown',
+          size: Int64(text.length),
+          data: text,
+          sha256: hashed ? sha : '',
+        );
+      }
+
+      harness.backend.files[path] = version('Leek and potato.', 'v1');
+      final ask = _ask(7, 5)
+        ..askPerson.reviewPath = path
+        ..askPerson.revision = 1;
+      harness.backend.entriesById['mista/7'] = ask;
+      await harness.show(tester);
+      await settle(tester);
+      await focusKey(tester);
+      await tester.pump(focusArriveGuard);
+      expect(inStage('Leek and potato.'), findsOneWidget);
+      harness.backend
+        ..holdRead = ((request) =>
+            request.path == path ? gate.future : Future.value())
+        ..files[path] = version('Tomato basil.', 'v2')
+        ..entriesById['mista/7'] = (ask.deepCopy()..askPerson.revision = 2);
+      final marked = _waiting(mista: [7]);
+      marked.agents
+          .firstWhere((agent) => agent.id == 'mista')
+          .waitingVersions[Int64(7)] = Int64(
+        2,
+      );
+      await harness.apply(tester, marked);
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('Updated'), findsOneWidget);
+      expect(inStage('Tomato basil.'), findsNothing);
+    }
+
     int approved(Harness harness) => harness.backend.sent
         .lastWhere((m) => m.hasAnswerAsk())
         .answerAsk
@@ -3104,6 +3249,120 @@ void main() {
       expect(approved(harness), 1);
       gate.complete();
       await settle(tester);
+    });
+
+    for (final hashed in [true, false]) {
+      testWidgets('a card marked as its file changed, the file read again a '
+          'while later${hashed ? '' : ' with no hash said'}: Updated stays a '
+          'moment once the new words show', (tester) async {
+        final gate = Completer<void>();
+        await reviewChangingHeld(tester, gate, hashed: hashed);
+        // The read comes back well after the card changed.
+        await tester.pump(const Duration(milliseconds: 700));
+        gate.complete();
+        await tester.pump();
+        await tester.pump();
+        await tester.pump();
+        expect(inStage('Tomato basil.'), findsOneWidget);
+        await tester.pump(const Duration(milliseconds: 600));
+        expect(find.text('Updated'), findsOneWidget);
+        await tester.pump(focusChangeGuard);
+        await settle(tester);
+        expect(find.text('Updated'), findsNothing);
+      });
+    }
+
+    testWidgets('the file under review changing on the stage, its card not '
+        'yet marked, its yes says Updated and waits a moment', (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final harness = Harness(_waiting(mista: [7]));
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      addTearDown(forgetReviewChoices);
+      const path = '/w/plan.md';
+      FileContent version(String words, String sha) {
+        final text = '# Plan\n\n$words\n'.codeUnits;
+        return FileContent(
+          path: path,
+          mime: 'text/markdown',
+          size: Int64(text.length),
+          data: text,
+          sha256: sha,
+        );
+      }
+
+      harness.backend.files[path] = version('Fig crumble.', 'v1');
+      harness.backend.entriesById['mista/7'] = _ask(7, 5)
+        ..askPerson.reviewPath = path
+        ..askPerson.revision = 1;
+      await harness.show(tester);
+      await settle(tester);
+      await focusKey(tester);
+      await tester.pump(focusArriveGuard);
+      expect(inStage('Fig crumble.'), findsOneWidget);
+      expect(find.text('Updated'), findsNothing);
+
+      harness.backend.files[path] = version('Plum crumble.', 'v2');
+      harness.backend.fileChanged.value = FileChanged(path: path, sha256: 'v2');
+      await settle(tester);
+      expect(inStage('Plum crumble.'), findsOneWidget);
+      expect(find.text('Updated'), findsOneWidget);
+      await cmd(tester, LogicalKeyboardKey.enter);
+      expect(harness.backend.sent.where((m) => m.hasAnswerAsk()), isEmpty);
+      await tester.pump(focusChangeGuard);
+      await settle(tester);
+      expect(find.text('Updated'), findsNothing);
+      await cmd(tester, LogicalKeyboardKey.enter);
+      await settle(tester);
+      expect(approved(harness), 1);
+    });
+
+    testWidgets('the next request reviewing the same file names its own '
+        'version, not the one before', (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final harness = Harness(_waiting(mista: [7, 8]));
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      addTearDown(forgetReviewChoices);
+      const path = '/w/plan.md';
+      final text = '# Plan\n\nLeek and potato.\n'.codeUnits;
+      harness.backend.files[path] = FileContent(
+        path: path,
+        mime: 'text/markdown',
+        size: Int64(text.length),
+        data: text,
+        sha256: 'v1',
+      );
+      final revisions = {7: 4, 8: 1};
+      for (final MapEntry(key: seq, value: revision) in revisions.entries) {
+        harness.backend.entriesById['mista/$seq'] = _ask(seq, seq)
+          ..askPerson.reviewPath = path
+          ..askPerson.revision = revision;
+      }
+      await harness.show(tester);
+      await settle(tester);
+      await focusKey(tester);
+      await tester.pump(focusArriveGuard);
+      final session = tester
+          .widget<FocusStage>(find.byType(FocusStage))
+          .session;
+      final first = session.current!.seq;
+      await cmd(tester, LogicalKeyboardKey.enter);
+      await settle(tester);
+      expect(approved(harness), revisions[first]);
+      final second = first == 7 ? 8 : 7;
+      harness.backend.workspace.apply(_waiting(mista: [second]));
+      await settle(tester);
+      expect(session.current!.seq, second);
+      await tester.pump(focusArriveGuard);
+      await settle(tester);
+      await cmd(tester, LogicalKeyboardKey.enter);
+      await settle(tester);
+      expect(approved(harness), revisions[second]);
     });
 
     testWidgets('a document to review fills the stage: the request a strip '

@@ -262,14 +262,26 @@ class CardAction {
 }
 
 /// One of a card's [CardAnswer.choices]: [label], whether it's the one
-/// [chosen], and [choose] to choose it.
+/// [chosen], and [choose] to choose it; or, on a question with choices,
+/// [answer], which answers the card with it.
 @immutable
 class CardChoice {
-  const CardChoice(this.label, {required this.chosen, required this.choose});
+  const CardChoice(
+    this.label, {
+    this.chosen = false,
+    this.choose = _nothing,
+    this.answer,
+  });
 
   final String label;
   final bool chosen;
   final VoidCallback choose;
+
+  /// Answers the card with this choice, as [CardAnswer.onYes] does: it
+  /// completes once accepted and throws when refused.
+  final Future<void> Function()? answer;
+
+  static void _nothing() {}
 
   // The same as far as a dock can tell: its words and whether it's chosen.
   @override
@@ -526,23 +538,25 @@ class ReplyButton extends StatelessWidget {
         card: (context) => const Text('Reply · ↩'),
         child: Button(
           label: 'Reply',
+          filled: true,
           onPressed: onReply == null || !(typed || holdsFiles) ? null : onReply,
         ),
       ),
     );
     final attach = this.attach;
-    if (attach == null) return reply;
     // As tall as its buttons: a finger's button fills the height it's
-    // given.
+    // given, and a card's field gives a far one.
     return IntrinsicHeight(
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          reply,
-          const SizedBox(width: Space.xs),
-          attach,
-        ],
-      ),
+      child: attach == null
+          ? reply
+          : Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                reply,
+                const SizedBox(width: Space.xs),
+                attach,
+              ],
+            ),
     );
   }
 }

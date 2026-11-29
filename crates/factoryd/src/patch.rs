@@ -702,7 +702,7 @@ fn patch(last: &Parsed, next: &Parsed) -> Option<Bytes> {
         }
     }
     let patch = v1::WorkspacePatch { workspace: Some(workspace), kept, kept_agents, kept_agent_fields };
-    let message = ServerMessage { reply_to: 0, body: Some(Body::WorkspacePatch(patch)), ..Default::default() };
+    let message = ServerMessage { reply_to: 0, body: Some(Body::WorkspacePatch(Box::new(patch))), ..Default::default() };
     Some(message.encode_to_vec().into())
 }
 
@@ -796,7 +796,7 @@ mod tests {
     }
 
     fn frame(workspace: &v1::Workspace) -> Bytes {
-        ServerMessage { reply_to: 0, body: Some(Body::Workspace(workspace.clone())), ..Default::default() }.encode_to_vec().into()
+        ServerMessage { reply_to: 0, body: Some(Body::Workspace(Box::new(workspace.clone()))), ..Default::default() }.encode_to_vec().into()
     }
 
     /// The encoded occurrences of `message`'s fields numbered in `kept`.
@@ -812,7 +812,7 @@ mod tests {
     }
 
     /// What an app does with a patch (the contract in the protocol).
-    fn apply(last: &v1::Workspace, patch: v1::WorkspacePatch) -> v1::Workspace {
+    fn apply(last: &v1::Workspace, patch: Box<v1::WorkspacePatch>) -> v1::Workspace {
         let mut next = patch.workspace.unwrap();
         assert!(!patch.kept.contains(&AGENTS));
         next.merge(kept_fields(last, &patch.kept).as_slice()).unwrap();
@@ -860,7 +860,7 @@ mod tests {
         sent.outgoing(frame(&workspace()));
         let mut next = workspace();
         next.agents[1].prompt = "builds the backend".into();
-        assert_eq!(decode(sent.outgoing(frame(&next)).unwrap()), Body::Workspace(next));
+        assert_eq!(decode(sent.outgoing(frame(&next)).unwrap()), Body::Workspace(Box::new(next)));
     }
 
     #[test]

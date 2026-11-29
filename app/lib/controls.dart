@@ -460,9 +460,11 @@ class _ButtonState extends State<Button> {
     if (widget.danger && enabled && !widget.primary) {
       foreground = palette.danger;
     }
-    // A button to a screen reader (TalkBack, VoiceOver), dimmed while it
-    // can't be pressed.
+    // A button to a screen reader (TalkBack, VoiceOver, Narrator), dimmed
+    // while it can't be pressed. A node of its own, named by its label
+    // alone: otherwise the words beside it join its name.
     return Semantics(
+      container: true,
       button: true,
       enabled: enabled,
       selected: widget.selected ? true : null,
@@ -1659,6 +1661,23 @@ class HoverCard extends StatefulWidget {
   State<HoverCard> createState() => _HoverCardState();
 }
 
+/// What a first-launch step covers, out of screen readers' reach. What it
+/// keeps shown in the window's overlay (a pane expanded over the window)
+/// hides while it's covered: shown there, it would stay in the semantics
+/// tree with nothing above it, and Windows refuses an update holding such
+/// a node, and every one after that names it, so Narrator would go on
+/// reading the window as it was.
+class CoveredByStep extends InheritedWidget {
+  const CoveredByStep({super.key, required super.child});
+
+  /// Whether a step covers [context].
+  static bool of(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<CoveredByStep>() != null;
+
+  @override
+  bool updateShouldNotify(CoveredByStep old) => false;
+}
+
 class _HoverCardState extends State<HoverCard> {
   final _portal = OverlayPortalController();
 
@@ -2527,9 +2546,9 @@ class GlyphButton extends StatelessWidget {
   Widget _control(BuildContext context) {
     final palette = Palette.of(context);
     return Semantics(
-      // On a phone, its own element for VoiceOver: a row or field beside it
-      // isn't read as part of it.
-      container: touchFirst(context),
+      // Its own element to a screen reader: a row or field beside it isn't
+      // read as part of it, nor it as part of them.
+      container: true,
       button: true,
       label: label,
       child: Pressable(

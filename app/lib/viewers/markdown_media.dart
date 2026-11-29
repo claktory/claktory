@@ -8,6 +8,7 @@ import 'package:flutter/widgets.dart';
 
 import '../controls.dart';
 import '../explorer.dart' show openFile;
+import '../files_on.dart';
 import '../identity.dart';
 import '../markdown.dart' show MarkdownFiles;
 import '../layout.dart' show viewerLeaf;
@@ -97,6 +98,7 @@ class FileMarkdownMedia implements MarkdownFiles {
 void openFromMarkdown(BuildContext context, String path) {
   final routes = PhoneRoutes.of(context);
   if (routes == null) return openFile(context, path);
+  final computer = FilesOn.at(context);
   unawaited(
     routes.push<void>(
       PhoneRoute(
@@ -104,8 +106,11 @@ void openFromMarkdown(BuildContext context, String path) {
         edgeToEdge: deviceIdiom(context) != Idiom.pad,
         builder: (context) => PaneChrome(
           phone: PhonePane(title: _nameOf(path), onBack: routes.pop),
-          child: Builder(
-            builder: (context) => viewerBody(context, viewerLeaf(path).leaf),
+          child: FilesOn(
+            computerId: computer,
+            child: Builder(
+              builder: (context) => viewerBody(context, viewerLeaf(path).leaf),
+            ),
           ),
         ),
       ),
@@ -643,7 +648,7 @@ class _MarkdownVideoState extends State<MarkdownVideo> {
   Future<void> _check() async {
     try {
       final read = await AppScope.of(context)
-          .readFile(widget.path, maxBytes: 64);
+          .readFile(widget.path, computerId: FilesOn.at(context), maxBytes: 64);
       if (!mounted) return;
       setState(() => _found = read.error.isEmpty && looksLikeVideo(read.data));
     } on Exception {

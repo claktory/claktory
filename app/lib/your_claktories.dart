@@ -538,6 +538,9 @@ class _DeviceSignInFormState extends State<DeviceSignInForm> {
                 key: const ValueKey('device-email'),
                 controller: _email,
                 placeholder: widget.hint ?? 'Email address',
+                semanticsLabel: widget.hint == null
+                    ? 'Email address'
+                    : 'Email address, ${widget.hint}',
                 kind: InputKind.email,
                 scrollPadding: stepFieldScrollPadding(context),
                 onSubmitted: (_) => _sendCode(),

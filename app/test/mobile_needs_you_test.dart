@@ -5,7 +5,8 @@
 // ˄ ˅ between cards, and the answer pinned under the thumb.
 import 'dart:async';
 
-import 'package:factory_app/card_answer.dart' show AnswerDock, CardAnswer;
+import 'package:factory_app/card_answer.dart'
+    show AnswerDock, CardAction, CardAnswer;
 import 'package:factory_app/backend.dart' show RequestFailure;
 import 'package:factory_app/card_files.dart' show CardAttachButton;
 import 'package:factory_app/inbox.dart' show NeedsYouCard, NeedsYouList;
@@ -808,40 +809,43 @@ void main() {
       expect(pressed.last, 'yes Yes, staging first.');
     });
 
-    testWidgets('replied, its foot says whose answer it waits for until the answer '
-        'comes back', (tester) async {
-      final (field, pressed) = await alone(tester);
-      field.text = 'Only on staging?';
-      await pumpFrames(tester);
-      await tester.tap(_inDock('Reply'));
-      await pumpFrames(tester);
-      field.clear();
-      await harness.apply(tester, _workspace(mista: [], mistaReplied: [7]));
-      await pumpFrames(tester);
-      expect(pressed, ['reply Only on staging?']);
-      Finder foot(String words) => find.descendant(
-        of: find.byKey(phoneWaitingFootKey),
-        matching: find.text(words),
-      );
-      expect(foot("Waiting for Mista's answer."), findsOneWidget);
-      expect(find.byKey(phoneThumbDockKey), findsNothing);
-      expect(find.text('Done'), findsNothing);
+    testWidgets(
+      'replied, its foot says whose answer it waits for until the answer '
+      'comes back',
+      (tester) async {
+        final (field, pressed) = await alone(tester);
+        field.text = 'Only on staging?';
+        await pumpFrames(tester);
+        await tester.tap(_inDock('Reply'));
+        await pumpFrames(tester);
+        field.clear();
+        await harness.apply(tester, _workspace(mista: [], mistaReplied: [7]));
+        await pumpFrames(tester);
+        expect(pressed, ['reply Only on staging?']);
+        Finder foot(String words) => find.descendant(
+          of: find.byKey(phoneWaitingFootKey),
+          matching: find.text(words),
+        );
+        expect(foot("Waiting for Mista's answer."), findsOneWidget);
+        expect(find.byKey(phoneThumbDockKey), findsNothing);
+        expect(find.text('Done'), findsNothing);
 
-      await harness.apply(
-        tester,
-        _workspace(mista: [], mistaReplied: [7])
-          ..agents[1].status = AgentStatus.AGENT_STATUS_WORKING,
-      );
-      await tester.pump();
-      expect(foot('Mista is answering…'), findsOneWidget);
+        await harness.apply(
+          tester,
+          _workspace(mista: [], mistaReplied: [7])
+            ..agents[1].status = AgentStatus.AGENT_STATUS_WORKING,
+        );
+        await tester.pump();
+        expect(foot('Mista is answering…'), findsOneWidget);
 
-      // Its answer back: the request waits again, its answer under the
-      // thumb.
-      await harness.apply(tester, _workspace());
-      await pumpFrames(tester);
-      expect(find.byKey(phoneWaitingFootKey), findsNothing);
-      expect(_inDock('Approve'), findsOneWidget);
-    });
+        // Its answer back: the request waits again, its answer under the
+        // thumb.
+        await harness.apply(tester, _workspace());
+        await pumpFrames(tester);
+        expect(find.byKey(phoneWaitingFootKey), findsNothing);
+        expect(_inDock('Approve'), findsOneWidget);
+      },
+    );
 
     Future<(TextEditingController, List<String>)> typedOnAnSE(
       WidgetTester tester, {
@@ -900,6 +904,43 @@ void main() {
           reason: '$label whole',
         );
       }
+    });
+
+    testWidgets('a row-only answer with no "no": its leading action is the '
+        "thumb row's other button, not in the ⋯", (tester) async {
+      await _open(tester);
+      await tester.tap(_row('Turn on the relay rule?'));
+      await pumpFrames(tester);
+      final card = tester.element(find.byType(NeedsYouCard));
+      final answer = AnswerDock.of(card)!.answer;
+      final pressed = <String>[];
+      final ours = CardAnswer(
+        docked: false,
+        rowDocked: true,
+        yes: 'Continue',
+        no: '',
+        leading: CardAction('Try now', () => pressed.add('try')),
+        onYes: () async => pressed.add('yes'),
+      );
+      void stand() {
+        if (!identical(answer.value, ours)) answer.value = ours;
+      }
+
+      answer.addListener(stand);
+      addTearDown(() => answer.removeListener(stand));
+      answer.value = ours;
+      await pumpFrames(tester);
+      final tryNow = tester.getRect(_inDock('Try now'));
+      final yes = tester.getRect(_inDock('Continue'));
+      expect(tryNow.center.dy, closeTo(yes.center.dy, 1));
+      expect(tryNow.center.dx, lessThan(yes.center.dx));
+      await tester.tap(_inDock('Try now'));
+      await pumpFrames(tester);
+      expect(pressed, ['try']);
+      expect(find.bySemanticsLabel('More for this request'), findsWidgets);
+      await tester.tap(find.bySemanticsLabel('More for this request'));
+      await pumpFrames(tester);
+      expect(find.text('Try now'), findsOneWidget, reason: 'not twice');
     });
 
     testWidgets("Resolve is in the header's ⋯, with Go to conversation; the "
@@ -1061,4 +1102,42 @@ void main() {
       expect(find.text('1/2'), findsOneWidget);
     });
   }
+
+  testWidgets("a pipe's card under the page's head (the pipe, beside the "
+      "other side's Claktory): its title once, in the card", (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final workspace = _workspace(june: [], mista: [])
+      ..projects.add(Project(id: 'p1', name: 'Bakery'))
+      ..pipes.add(
+        Pipe(
+          id: 'pipe1',
+          name: 'Acme launch',
+          projectId: 'p1',
+          state: PipeState.PIPE_STATE_PAUSED,
+          paused: PipePause.PIPE_PAUSE_LOOP,
+          peer: PipePeer(ownerName: 'Ana', claktoryName: "Ana's Claktory"),
+        ),
+      );
+    await Harness(workspace)
+        .show(tester, size: const Size(393, 852), home: const PhoneNeedsYou());
+    await pumpFrames(tester);
+    await tester.pump();
+    await pumpFrames(tester);
+    expect(
+      find.text('Paused: agents kept talking on their own'),
+      findsOneWidget,
+    );
+    // The pipe asks, beside the other side's Claktory.
+    expect(find.text('Acme launch'), findsWidgets);
+    expect(find.textContaining("Ana's Claktory"), findsOneWidget);
+    // Said by the card, as its title, under the head: once.
+    expect(
+      find.descendant(
+        of: find.byType(NeedsYouCard),
+        matching: find.text('Paused: agents kept talking on their own'),
+      ),
+      findsOneWidget,
+    );
+  });
 }

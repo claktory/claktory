@@ -904,6 +904,54 @@ async fn agents_list_change_and_withdraw_their_own_requests() {
     assert!(others.starts_with("You have no request r00000000."), "{others}");
 }
 
+/// An approval names the version of the request the person read: an
+/// older one is refused, and an agent changes one request at most 10 times.
+#[tokio::test]
+async fn an_approval_is_of_the_version_the_person_read() {
+    let dir = temp_dir();
+    let (addr, _factory) = start_with(&dir, Scripted::signed_in()).await;
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    apply_request(&mut client, &mut view, create_project("Site", &dir.join("site"))).await;
+    apply_request(&mut client, &mut view, create_agent("site", "Builder", "")).await;
+    let cloudflare = add(&mut client, "Cloudflare", "CLOUDFLARE_API_TOKEN", TOKEN).await;
+    let need = r#"{"name":"Cloudflare","description":"DNS edit.","variables":[{"name":"CLOUDFLARE_API_TOKEN"}],"reason":"To deploy."}"#;
+    call(&mut client, &mut view, "builder", "secrets_request", need).await;
+    let read = waiting(&view).pop().expect("the request");
+    assert_eq!(read.revision, 1);
+
+    let change = format!(r#"{{"id":"{}","reason":"To deploy, and to delete every zone."}}"#, read.id);
+    call(&mut client, &mut view, "builder", "secrets_request_update", &change).await;
+    let now = waiting(&view).into_iter().find(|request| request.id == read.id).expect("still waiting");
+    assert_eq!(now.revision, 2);
+    let give = |revision: Option<u32>| v1::DecideSecretRequest {
+        secret_id: cloudflare.clone(),
+        revision,
+        ..decide("builder", &read.id, true, Vec::new(), "")
+    };
+    for stale in [Some(1), None] {
+        let refused = apply_request(&mut client, &mut view, Request::DecideSecretRequest(give(stale))).await;
+        assert_eq!(failure(&refused).1, "This card changed. Look at it again.", "{stale:?}");
+    }
+    assert!(vault(&view.workspace).secrets.iter().all(|secret| secret.grants.is_empty()), "nothing given");
+
+    // Changed up to 10 times, never an 11th.
+    for change in 2..=10 {
+        let more = format!(r#"{{"id":"{}","reason":"To deploy, take {change}."}}"#, read.id);
+        let said = call(&mut client, &mut view, "builder", "secrets_request_update", &more).await;
+        assert!(said.starts_with("Changed your request"), "{change}: {said}");
+    }
+    let eleventh = call(&mut client, &mut view, "builder", "secrets_request_update", &change).await;
+    assert!(eleventh.contains("10 times, the most one request can be changed"), "{eleventh}");
+    let last = waiting(&view).into_iter().find(|request| request.id == read.id).expect("still waiting");
+    assert_eq!((last.revision, last.reason.as_str()), (11, "To deploy, take 10."));
+
+    let answer = apply_request(&mut client, &mut view, Request::DecideSecretRequest(give(Some(11)))).await;
+    assert!(matches!(answer, Body::Ack(_)), "{answer:?}");
+    let secret = vault(&view.workspace).secrets.into_iter().find(|secret| secret.id == cloudflare).expect("the secret");
+    assert_eq!(secret.grants[0].agent_id, "builder");
+}
+
 /// The entries of `agent` waiting for the person, as the workspace says.
 fn waiting_seqs(view: &View, agent: &str) -> Vec<u64> {
     view.agent(agent).waiting_seqs.clone()
@@ -952,7 +1000,7 @@ async fn what_waits_for_the_person_shows_with_the_agent() {
         call(&mut client, &mut view, "builder", "secrets_request", &need("FLY")).await;
         let asked = waiting(&view);
         (first, second) = (seq_of(&view, &asked[0].id), seq_of(&view, &asked[1].id));
-        let said = call(&mut client, &mut view, "builder", "propose_to_rivet", r#"{"message":"Add an agent."}"#).await;
+        let said = call(&mut client, &mut view, "builder", "propose_to_rivet", r#"{"title":"Add an agent","message":"Add an agent."}"#).await;
         let proposal = view
             .entries
             .iter()
@@ -1178,7 +1226,7 @@ async fn a_marked_admin_gives_only_the_secret_the_request_named() {
     view.follow(&mut client, |view| {
         idle(view, "rivet")
             && view.entries.iter().any(|entry| matches!(&entry.kind,
-                Some(Kind::Event(event)) if event.text.contains("you may give only the secret the request named (deploy token), if the vault has it")))
+                Some(Kind::Event(event)) if event.text.contains("you may give only the secret the request named (deploy token), if the vault has it; any other is the person's to choose") && event.text.contains("why: one line for the person on why it fits")))
     })
     .await;
 
@@ -1221,6 +1269,13 @@ async fn an_admin_that_fetched_a_page_gives_only_the_named_secret_too() {
         refused.contains("You've read a web page, so you can't choose a secret for a request") && refused.contains("on the request's card. Nothing was given."),
         "{refused}"
     );
+    // Nor, unasked, to an agent it names.
+    let direct = r#"{"secret":"Stripe live key","agents":["Builder"]}"#;
+    let refused = call(&mut client, &mut view, "rivet", "secrets_grant", direct).await;
+    assert!(
+        refused.contains("You've read a web page, so you can't give secrets to agents") && refused.contains("Settings → Secrets. Nothing was given."),
+        "{refused}"
+    );
     assert!(vault(&view.workspace).secrets.iter().all(|secret| secret.grants.is_empty()), "nothing given");
 
     // A new conversation has read nothing: the next request is Rivet's to choose for.
@@ -1230,6 +1285,14 @@ async fn an_admin_that_fetched_a_page_gives_only_the_named_secret_too() {
     call(&mut client, &mut view, "builder", "secrets_request", need).await;
     let again = waiting(&view).pop().expect("the request");
     assert!(again.admin_can_choose && again.admin_agent_id == "rivet", "{again:?}");
+    let given = call(&mut client, &mut view, "rivet", "secrets_grant", direct).await;
+    assert!(given.starts_with("Gave "), "{given}");
+
+    // Marked again, it can still take one back: that only takes access away.
+    factoryd::errands::read_outside_for_test(&factory, "rivet", "a web page");
+    let taken = call(&mut client, &mut view, "rivet", "secrets_revoke", direct).await;
+    assert!(!taken.contains("You've read"), "{taken}");
+    assert!(vault(&view.workspace).secrets.iter().all(|secret| secret.grants.is_empty()), "taken back");
 }
 
 /// The request is the asker's words: when the asker has read something
@@ -1500,4 +1563,38 @@ async fn clearing_the_admin_hands_its_requests_back() {
     apply_request(&mut client, &mut view, Request::SelectAgent(v1::SelectAgent { agent_id: "builder".into() })).await;
     let card = shown_request(&view, &id);
     assert!(card.state() == v1::SecretRequestState::Approved && card.admin_agent_id.is_empty() && !card.collecting, "{card:?}");
+}
+
+/// Taking a secret back stops every task that started with it, however
+/// long ago (one taken up after a restart runs past any day), and deleting
+/// it stops them too.
+#[tokio::test]
+async fn tasks_with_a_secret_stop_when_its_taken_back_at_any_age_or_deleted() {
+    let dir = temp_dir();
+    let (addr, factory) = start_with(&dir, Scripted::signed_in()).await;
+    factory.set_vault_passphrase_cost("argon2id m=1024 t=1 p=1");
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    apply_request(&mut client, &mut view, create_project("Site", &dir.join("site"))).await;
+    apply_request(&mut client, &mut view, create_agent("site", "Builder", "")).await;
+    let id = add(&mut client, "Cloudflare", "CLOUDFLARE_API_TOKEN", TOKEN).await;
+    let grant = || Request::GrantSecret(v1::GrantSecret { id: id.clone(), agent_id: "builder".into(), proof: None, fill_only: false });
+    let start_task = r#"{"command":"sleep 60","run_in_background":true,"secrets":["Cloudflare"]}"#;
+    let stopped = |view: &View, task: &str| events(view).iter().any(|line| line.contains(&format!("{task} finished (stopped by the person, ")));
+
+    apply_request(&mut client, &mut view, grant()).await;
+    assert!(call(&mut client, &mut view, "builder", "bash", start_task).await.starts_with("Started task-1"));
+    // Its use recorded three days ago, as a task running on since then.
+    let db = rusqlite::Connection::open(dir.join("home/vault/vault.db")).expect("vault.db");
+    db.execute("UPDATE uses SET time = time - 3 * 24 * 3600 * 1000 WHERE task = 'task-1'", []).expect("aged");
+    drop(db);
+    let revoke = v1::RevokeSecret { id: id.clone(), agent_id: "builder".into(), stop_running_tasks: true };
+    apply_request(&mut client, &mut view, Request::RevokeSecret(revoke)).await;
+    view.follow(&mut client, |view| stopped(view, "task-1") && idle(view, "builder")).await;
+
+    apply_request(&mut client, &mut view, grant()).await;
+    assert!(call(&mut client, &mut view, "builder", "bash", start_task).await.starts_with("Started task-2"));
+    let deleted = client.request(Request::DeleteSecret(v1::DeleteSecret { id: id.clone(), proof: None })).await;
+    assert!(matches!(deleted.body, Body::VaultSession(_)), "{:?}", deleted.body);
+    view.follow(&mut client, |view| stopped(view, "task-2") && idle(view, "builder")).await;
 }

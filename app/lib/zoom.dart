@@ -193,6 +193,13 @@ class _AppZoomState extends State<AppZoom> {
         if (mounted) {
           AppScope.openSettingsAt(context, 'general', setting: 'version');
         }
+      // The app menu's Settings… (⌘,): not over a dialog, as the key isn't.
+      case 'openSettings':
+        if (!mounted || modalOpen) return;
+        if (focusModeOf(zoom.backend).value) {
+          setFocusMode(zoom.backend, false);
+        }
+        AppScope.openPage(context, AppPage.settings);
     }
   }
 

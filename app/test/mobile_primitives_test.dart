@@ -671,7 +671,9 @@ void main() {
       );
       await pumpFrames(tester);
       expect(find.text('Body'), findsOneWidget);
-      expect(find.bySemanticsLabel('Behind'), findsNothing);
+      // In the tree a screen reader reads: a node of its own keeps its
+      // label on its render object even once it's left out.
+      expect(find.semantics.byLabel('Behind'), findsNothing);
       expect(find.bySemanticsLabel('Close'), findsWidgets);
       await expectLater(tester, meetsGuideline(iOSTapTargetGuideline));
       semantics.dispose();

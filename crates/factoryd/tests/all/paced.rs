@@ -45,7 +45,7 @@ async fn phone(addr: SocketAddr) -> (Client, v1::Workspace) {
 /// Applies a Workspace or a patch to what the phone holds; whether it was one.
 fn applied(held: &mut v1::Workspace, body: Option<&Body>) -> bool {
     match body {
-        Some(Body::Workspace(workspace)) => *held = workspace.clone(),
+        Some(Body::Workspace(workspace)) => *held = workspace.as_ref().clone(),
         Some(Body::WorkspacePatch(patch)) => *held = apply_patch(held, patch),
         _ => return false,
     }

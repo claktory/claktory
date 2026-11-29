@@ -9,7 +9,9 @@
 //!
 //! - 0 control: one JSON object ([`Control`] in, [`Report`] out).
 //! - 1 CDP: one DevTools Protocol message (JSON), as is, both ways; only
-//!   while Chrome is driven, since an undriven Chrome has no pipe at all.
+//!   while Chrome is driven, since an undriven Chrome has no pipe at all
+//!   (a Mac's headless one has, for its live view, and the runner passes
+//!   nothing of it either way then).
 //! - 2 frames: out, a [`FrameHeader`] then the JPEG; in, the ack, the
 //!   frame's seq as 4 bytes. One frame in flight.
 //! - 3 input, in: one JSON [`InputEvent`].

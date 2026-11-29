@@ -136,6 +136,12 @@ pub struct SecretUse {
 /// background (then with its task).
 pub type Used = Arc<dyn Fn(SecretUse) + Send + Sync>;
 
+/// Whether what a foreground command with secrets started may run on after
+/// it ends, holding the secrets it got: given the agent's id, the secrets'
+/// names and the command. False stops the command's process group as it
+/// ends.
+pub type Outlives = Arc<dyn Fn(&str, &[String], &str) -> bool + Send + Sync>;
+
 /// The most a secret saved from a command's output holds, in bytes.
 pub const SAVE_MOST: usize = 64 * 1024;
 
@@ -185,6 +191,8 @@ pub struct Secrets {
     /// Saving a command's output as a secret (bash's `save_as`); None
     /// where it can't be.
     pub save: Option<Save>,
+    /// None: what its commands start may always run on.
+    pub outlives: Option<Outlives>,
 }
 
 /// Hides secret values in text: each value of `MIN_TOKEN` to `MIN_REDACTED`
@@ -223,6 +231,10 @@ pub struct Redactor {
     /// Whether some values it should hide couldn't be read (the vault is
     /// locked), so finding nothing doesn't mean there's nothing.
     partial: bool,
+    /// Some value holds a bracket, so a label beside text could rebuild it
+    /// ("[secret A/B]" then "x…" makes "]x…"): what it hides is checked
+    /// again (`RECHECKS`).
+    recheck: bool,
 }
 
 impl fmt::Debug for Redactor {
@@ -405,6 +417,8 @@ struct Plain {
 struct PlainForm {
     form: Zeroizing<Vec<u8>>,
     replacement: Arc<str>,
+    /// Hidden only where it stands as a word of its own, as a short value.
+    word: bool,
     /// For each of its beginnings, the length of the longest shorter one
     /// that also ends it (Knuth–Morris–Pratt), to find how much of the end
     /// of a stream could still become it.
@@ -412,7 +426,7 @@ struct PlainForm {
 }
 
 impl Plain {
-    fn add(&mut self, form: Zeroizing<Vec<u8>>, replacement: Arc<str>) {
+    fn add(&mut self, form: Zeroizing<Vec<u8>>, replacement: Arc<str>, word: bool) {
         let mut borders = Zeroizing::new(vec![0_u32; form.len()]);
         let mut length = 0_usize;
         for at in 1..form.len() {
@@ -424,7 +438,7 @@ impl Plain {
             }
             borders[at] = u32::try_from(length).unwrap_or(0);
         }
-        self.forms.push(PlainForm { form, replacement, borders });
+        self.forms.push(PlainForm { form, replacement, word, borders });
     }
 
     fn is_empty(&self) -> bool {
@@ -435,12 +449,18 @@ impl Plain {
         self.forms.iter().map(|form| form.form.len()).max().unwrap_or(0)
     }
 
-    /// Each whole form in `bytes`.
-    fn spans<'r>(&'r self, bytes: &[u8]) -> Vec<Span<'r>> {
+    /// Each whole form in `bytes` (a word's only as a word of its own;
+    /// `before` is the byte just before `bytes`).
+    fn spans<'r>(&'r self, bytes: &[u8], before: Option<u8>) -> Vec<Span<'r>> {
         let mut spans = Vec::new();
         for plain in &self.forms {
             for start in memchr::memmem::find_iter(bytes, plain.form.as_slice()) {
-                spans.push(Span { start, end: start + plain.form.len(), replacement: &plain.replacement, follow: None });
+                let end = start + plain.form.len();
+                let ahead = if start == 0 { before } else { Some(bytes[start - 1]) };
+                if plain.word && !(bounds(ahead) && bounds(bytes.get(end).copied())) {
+                    continue;
+                }
+                spans.push(Span { start, end, replacement: &plain.replacement, follow: None });
             }
         }
         spans
@@ -505,6 +525,13 @@ impl Redactor {
     }
 
     fn build(values: Vec<Hidden>) -> Redactor {
+        Redactor::build_with(values, Search::Automaton)
+    }
+
+    /// `build`, finding the shorter forms with `search`. When the automaton
+    /// can't be built, each form is searched for on its own instead: slower,
+    /// never hiding less.
+    fn build_with(values: Vec<Hidden>, search: Search) -> Redactor {
         let mut short: Vec<(Zeroizing<Vec<u8>>, Arc<str>)> = Vec::new();
         let mut tokens: Vec<(Zeroizing<Vec<u8>>, Arc<str>)> = Vec::new();
         let mut pieces = Pieces::default();
@@ -519,14 +546,35 @@ impl Redactor {
                     }
                 }
             }
-            for form in forms(value, *text) {
+            // A structured value's secret-looking fields are hidden alone
+            // too, each in every form.
+            let fields = if *text { fields(value) } else { Vec::new() };
+            let every = forms(value, *text).into_iter().chain(fields.iter().flat_map(|field| forms(field, true)));
+            for form in every {
                 if form.len() < MIN_REDACTED || !seen.insert(form.to_vec()) {
                     continue;
                 }
                 if form.len() < LONG {
                     short.push((form, replacement.clone()));
                 } else if let Some((form, replacement)) = pieces.add(form, replacement.clone()) {
-                    plain.add(form, replacement);
+                    plain.add(form, replacement, false);
+                }
+            }
+            // A PEM key's body joined into one line, by its pieces, so it's
+            // found however it's wrapped (any line of 2 × PIECE or more).
+            if *text {
+                let bodies = std::iter::once(value.as_slice()).chain(fields.iter().map(|field| field.as_slice())).flat_map(pem_bodies);
+                for body in bodies {
+                    if !seen.insert(body.to_vec()) {
+                        continue;
+                    }
+                    if body.len() < 2 * PIECE {
+                        if body.len() >= MIN_REDACTED {
+                            short.push((body, replacement.clone()));
+                        }
+                    } else if let Some((body, replacement)) = pieces.add(body, replacement.clone()) {
+                        plain.add(body, replacement, false);
+                    }
                 }
             }
         }
@@ -543,28 +591,29 @@ impl Redactor {
         let (patterns, replacements): (Vec<Zeroizing<Vec<u8>>>, Vec<Arc<str>>) = short.into_iter().unzip();
         let (token_patterns, token_replacements): (Vec<Zeroizing<Vec<u8>>>, Vec<Arc<str>>) = tokens.into_iter().unzip();
         let longest = patterns.iter().chain(&token_patterns).map(|pattern| pattern.len()).max().unwrap_or(0);
-        let automaton = if patterns.is_empty() {
-            None
-        } else {
-            match AhoCorasick::builder().match_kind(MatchKind::LeftmostLongest).build(patterns.iter().map(|pattern| pattern.as_slice())) {
-                Ok(automaton) => Some(automaton),
-                Err(error) => {
-                    tracing::error!(%error, "could not build the secrets redactor");
-                    None
-                }
+        let built = |kind: MatchKind, patterns: &[Zeroizing<Vec<u8>>]| -> Option<AhoCorasick> {
+            if patterns.is_empty() {
+                return None;
             }
+            let built = match search {
+                Search::Automaton => AhoCorasick::builder().match_kind(kind).build(patterns.iter().map(|pattern| pattern.as_slice())),
+                #[cfg(test)]
+                Search::EachForm => return None,
+            };
+            built.inspect_err(|error| tracing::error!(%error, "could not build the secrets redactor; searching for each value instead")).ok()
         };
-        let token_automaton = if token_patterns.is_empty() {
-            None
-        } else {
-            match AhoCorasick::builder().match_kind(MatchKind::Standard).build(token_patterns.iter().map(|pattern| pattern.as_slice())) {
-                Ok(automaton) => Some(automaton),
-                Err(error) => {
-                    tracing::error!(%error, "could not build the secrets redactor's short values");
-                    None
-                }
+        let automaton = built(MatchKind::LeftmostLongest, &patterns);
+        if automaton.is_none() {
+            for (pattern, replacement) in patterns.iter().zip(&replacements) {
+                plain.add(pattern.clone(), replacement.clone(), false);
             }
-        };
+        }
+        let token_automaton = built(MatchKind::Standard, &token_patterns);
+        if token_automaton.is_none() {
+            for (pattern, replacement) in token_patterns.iter().zip(&token_replacements) {
+                plain.add(pattern.clone(), replacement.clone(), true);
+            }
+        }
         // A stream holds back a token at its end too: what follows decides
         // whether it's a word of its own.
         let prefixes = if patterns.is_empty() && token_patterns.is_empty() {
@@ -572,6 +621,7 @@ impl Redactor {
         } else {
             aho_corasick::nfa::contiguous::NFA::new(patterns.iter().chain(&token_patterns).map(|pattern| pattern.as_slice())).ok().map(Arc::new)
         };
+        let recheck = values.iter().any(|(_, value, _)| value.iter().any(|byte| matches!(byte, b'[' | b']')));
         Redactor {
             values: Arc::new(values),
             automaton,
@@ -583,6 +633,7 @@ impl Redactor {
             plain: Arc::new(plain),
             longest,
             partial: false,
+            recheck,
         }
     }
 
@@ -598,7 +649,10 @@ impl Redactor {
         if !self.plain.is_empty() {
             held = held.min(self.plain.undecided(bytes));
         }
-        let Some(prefixes) = &self.prefixes else { return held };
+        let Some(prefixes) = &self.prefixes else {
+            // Without it, hold back as much as the longest could need.
+            return if self.longest == 0 { held } else { held.min(bytes.len().saturating_sub(self.longest.saturating_sub(1))) };
+        };
         let Ok(start) = prefixes.start_state(Anchored::Yes) else {
             return held.min(bytes.len().saturating_sub(self.longest.saturating_sub(1)));
         };
@@ -636,7 +690,7 @@ impl Redactor {
                 .collect(),
             None => Vec::new(),
         };
-        spans.extend(self.plain.spans(bytes));
+        spans.extend(self.plain.spans(bytes, before));
         let long = spans.len();
         if let Some(tokens) = &self.tokens {
             for found in tokens.find_overlapping_iter(bytes) {
@@ -656,7 +710,20 @@ impl Redactor {
         if self.pieces.is_empty() && self.plain.is_empty() && !text && spans.len() == long {
             return spans;
         }
-        spans.extend(self.pieces.runs(bytes));
+        // A long form's part that stops inside it, where the text goes on
+        // otherwise, within a whole value found there (a PEM body's line
+        // inside the body joined, say), hides only that value.
+        let mut runs = self.pieces.runs(bytes);
+        for run in &mut runs {
+            if let Some(follow) = run.follow
+                && follow.at < bytes.len()
+                && spans.iter().any(|whole| whole.start <= run.start && follow.at <= whole.end)
+            {
+                run.end = follow.at;
+                run.follow = None;
+            }
+        }
+        spans.extend(runs);
         if text {
             for span in &mut spans {
                 while span.start > 0 && bytes[span.start] & 0xC0 == 0x80 {
@@ -690,8 +757,26 @@ impl Redactor {
         merged
     }
 
-    /// `text` with every value hidden; borrowed when there was none.
+    /// `text` with every value hidden; borrowed when there was none. When a
+    /// label and the text beside it make a value again, that's hidden too,
+    /// and when that keeps happening (a value holding its own label), none
+    /// of the text shows.
     pub fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let first = self.redact_once(text);
+        let Cow::Owned(mut out) = first else { return first };
+        if !self.recheck {
+            return Cow::Owned(out);
+        }
+        for _ in 0..RECHECKS {
+            match self.redact_once(&out) {
+                Cow::Borrowed(_) => return Cow::Owned(out),
+                Cow::Owned(again) => out = again,
+            }
+        }
+        Cow::Owned(UNSETTLED.to_owned())
+    }
+
+    fn redact_once<'a>(&self, text: &'a str) -> Cow<'a, str> {
         if self.is_empty() {
             return Cow::Borrowed(text);
         }
@@ -711,7 +796,23 @@ impl Redactor {
     }
 
     /// `bytes` with every value hidden; borrowed when there was none.
+    /// Checked again as `redact` is.
     pub fn redact_bytes<'a>(&self, bytes: &'a [u8]) -> Cow<'a, [u8]> {
+        let first = self.redact_bytes_once(bytes);
+        let Cow::Owned(mut out) = first else { return first };
+        if !self.recheck {
+            return Cow::Owned(out);
+        }
+        for _ in 0..RECHECKS {
+            match self.redact_bytes_once(&out) {
+                Cow::Borrowed(_) => return Cow::Owned(out),
+                Cow::Owned(again) => out = again,
+            }
+        }
+        Cow::Owned(UNSETTLED.as_bytes().to_vec())
+    }
+
+    fn redact_bytes_once<'a>(&self, bytes: &'a [u8]) -> Cow<'a, [u8]> {
         if self.is_empty() {
             return Cow::Borrowed(bytes);
         }
@@ -839,6 +940,124 @@ impl Redactor {
         let longest = self.longest.max(self.plain.longest());
         if self.pieces.is_empty() { longest } else { longest.max(2 * PIECE) }
     }
+
+    /// The start of `text`, at most `length`, with its values hidden first,
+    /// so a value across the cut shows no piece of itself. A cut never
+    /// falls inside a "[secret …]" label: the label goes whole or not at all.
+    pub fn quote(&self, text: &str, length: Length) -> Quoted {
+        let hidden = self.redact(text);
+        let end = length.head(&hidden);
+        if end == hidden.len() {
+            return Quoted { text: hidden.into_owned(), cut: false };
+        }
+        let end = self.label_across(&hidden, end).map_or(end, |(start, _)| start);
+        Quoted { text: hidden[..end].to_owned(), cut: true }
+    }
+
+    /// The end of `text`, at most `length`, as `quote` keeps its start.
+    pub fn quote_end(&self, text: &str, length: Length) -> Quoted {
+        let hidden = self.redact(text);
+        let start = length.tail(&hidden);
+        if start == 0 {
+            return Quoted { text: hidden.into_owned(), cut: false };
+        }
+        let start = self.label_across(&hidden, start).map_or(start, |(_, end)| end);
+        Quoted { text: hidden[start..].to_owned(), cut: true }
+    }
+
+    /// As `quote_end`, for a text whose start was cut off before it got
+    /// here, maybe inside a value, whose piece then can't be recognized: the
+    /// text's first `longest()` bytes go once it's hidden, wherever they end.
+    /// `cut` says whether `length` cut it, rather than only that skip.
+    pub fn quote_end_of_cut(&self, text: &str, length: Length) -> Quoted {
+        let hidden = self.redact(text);
+        let mut skip = self.longest().min(hidden.len());
+        while !hidden.is_char_boundary(skip) {
+            skip += 1;
+        }
+        let skip = self.label_across(&hidden, skip).map_or(skip, |(_, end)| end);
+        let tail = length.tail(&hidden);
+        if tail <= skip {
+            return Quoted { text: hidden[skip..].to_owned(), cut: false };
+        }
+        let start = self.label_across(&hidden, tail).map_or(tail, |(_, end)| end);
+        Quoted { text: hidden[start..].to_owned(), cut: true }
+    }
+
+    /// The "[secret …]" label that starts before byte `at` of `text` and
+    /// ends after it, as its start and end. A label it didn't write (one
+    /// hidden earlier) ends at the first "]".
+    fn label_across(&self, text: &str, at: usize) -> Option<(usize, usize)> {
+        let labels: Vec<String> =
+            self.values.iter().map(|(label, ..)| format!("[secret {label}]")).chain(std::iter::once(UNSETTLED.to_owned())).collect();
+        let reach = labels.iter().map(String::len).max().unwrap_or_default().max(UNSETTLED.len());
+        let mut window = at.saturating_sub(reach);
+        while !text.is_char_boundary(window) {
+            window -= 1;
+        }
+        let starts = text[window..].match_indices("[secret").map(|(offset, _)| window + offset).take_while(|start| *start < at);
+        for start in starts {
+            let rest = &text[start..];
+            let end = labels
+                .iter()
+                .filter(|label| rest.starts_with(label.as_str()))
+                .map(String::len)
+                .max()
+                .or_else(|| rest.find(']').map(|close| close + 1))
+                .map_or(text.len(), |length| start + length);
+            if end > at {
+                return Some((start, end));
+            }
+        }
+        None
+    }
+}
+
+/// How much of a text to keep (`Redactor::quote`).
+#[derive(Clone, Copy, Debug)]
+pub enum Length {
+    Chars(usize),
+    /// Bytes, cut where a character starts.
+    Bytes(usize),
+    /// UTF-16 code units, as models count them.
+    Utf16(usize),
+}
+
+impl Length {
+    /// Where `text`'s start of this length ends, in bytes.
+    fn head(self, text: &str) -> usize {
+        match self {
+            Length::Chars(chars) => text.char_indices().nth(chars).map_or(text.len(), |(index, _)| index),
+            Length::Bytes(bytes) => text.floor_char_boundary(bytes),
+            Length::Utf16(units) => crate::text::utf16_head(text, units).len(),
+        }
+    }
+
+    /// Where `text`'s end of this length starts, in bytes.
+    fn tail(self, text: &str) -> usize {
+        match self {
+            Length::Chars(0) => text.len(),
+            Length::Bytes(bytes) => text.ceil_char_boundary(text.len().saturating_sub(bytes)),
+            Length::Chars(chars) => text.char_indices().rev().nth(chars - 1).map_or(0, |(index, _)| index),
+            Length::Utf16(units) => text.len() - crate::text::utf16_tail(text, units).len(),
+        }
+    }
+}
+
+/// A text shortened by `Redactor::quote`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Quoted {
+    /// What's kept of it, its values hidden.
+    pub text: String,
+    /// Whether some of it was left out.
+    pub cut: bool,
+}
+
+impl Quoted {
+    /// What's kept, ending in "…" when some was left out.
+    pub fn with_ellipsis(self) -> String {
+        if self.cut { format!("{}…", self.text) } else { self.text }
+    }
 }
 
 /// What `Redactor::cut_loss` rounds up to.
@@ -858,6 +1077,24 @@ fn char_floor(text: &str, at: usize) -> usize {
 /// `pin(1234)`, `1234?` or `"1234"`, never inside a word or a longer number.
 fn bounds(byte: Option<u8>) -> bool {
     byte.is_none_or(|byte| byte.is_ascii() && !byte.is_ascii_alphanumeric() && byte != b'_')
+}
+
+/// How many times hidden text is checked again for a value a label and its
+/// neighbours made anew.
+const RECHECKS: usize = 4;
+
+/// What shows instead of text whose hiding never settles: a value that
+/// holds its own label comes back each time it's hidden.
+const UNSETTLED: &str = "[secret: hidden, with what was around it]";
+
+/// How a redactor finds its shorter forms.
+#[derive(Clone, Copy)]
+enum Search {
+    /// One automaton for all of them.
+    Automaton,
+    /// Each on its own, as when the automaton can't be built.
+    #[cfg(test)]
+    EachForm,
 }
 
 /// A value as the redactor keeps it: its label, bytes, and whether they're
@@ -936,18 +1173,10 @@ fn forms(value: &[u8], text: bool) -> Vec<Zeroizing<Vec<u8>>> {
                     forms.push(base64_aligned(engine, value, offset));
                 }
             }
-            // Base64 as tools wrap it (openssl's 64 columns, MIME's 76):
-            // each whole line, and the last if it's long enough.
-            let encoded = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(value));
-            for width in [64, 76] {
-                if encoded.len() > width {
-                    for line in encoded.as_bytes().chunks(width) {
-                        forms.push(Zeroizing::new(line.to_vec()));
-                    }
-                }
-            }
+            forms.extend(wrapped_base64(value));
             forms.push(hex_of(value, true));
             forms.push(hex_of(value, false));
+            forms.extend(dump_forms(value));
         }
         return forms;
     }
@@ -974,11 +1203,17 @@ fn forms(value: &[u8], text: bool) -> Vec<Zeroizing<Vec<u8>>> {
                 forms.push(base64_aligned(engine, base, offset));
             }
         }
+        forms.extend(wrapped_base64(base));
         forms.push(hex_of(base, true));
         forms.push(hex_of(base, false));
+        forms.extend(dump_forms(base));
         if !base.iter().all(|byte| unreserved(*byte)) {
             forms.push(percent_encoded(base, true));
             forms.push(percent_encoded(base, false));
+            // As Python's quote leaves it, and as JavaScript's encodeURI.
+            for kept in [&b"/"[..], b";,/?:@&=+$#!'()*"] {
+                forms.push(percent_keeping(base, kept));
+            }
         }
         if let Ok(text) = std::str::from_utf8(base)
             && let Ok(json) = serde_json::to_string(text).map(Zeroizing::new)
@@ -987,9 +1222,202 @@ fn forms(value: &[u8], text: bool) -> Vec<Zeroizing<Vec<u8>>> {
             if inner != base {
                 forms.push(Zeroizing::new(inner.to_vec()));
             }
+            // As PHP writes JSON, with every slash escaped.
+            if inner.contains(&b'/') {
+                let mut slashes = Zeroizing::new(Vec::with_capacity(inner.len() + 8));
+                for &byte in inner {
+                    if byte == b'/' {
+                        slashes.push(b'\\');
+                    }
+                    slashes.push(byte);
+                }
+                forms.push(slashes);
+            }
         }
     }
     forms
+}
+
+/// The bodies of the PEM blocks in `value`, each joined without its line
+/// breaks: base64 between a "-----BEGIN …-----" line and its END.
+fn pem_bodies(value: &[u8]) -> Vec<Zeroizing<Vec<u8>>> {
+    let mut bodies = Vec::new();
+    let mut body: Option<Zeroizing<Vec<u8>>> = None;
+    for line in value.split(|byte| *byte == b'\n').map(<[u8]>::trim_ascii) {
+        if line.starts_with(b"-----BEGIN ") && line.ends_with(b"-----") {
+            body = Some(Zeroizing::new(Vec::new()));
+        } else if line.starts_with(b"-----END ") && line.ends_with(b"-----") {
+            bodies.extend(body.take().filter(|body| !body.is_empty()));
+        } else if let Some(body) = &mut body
+            && !line.contains(&b':')
+        {
+            body.extend_from_slice(line);
+        }
+    }
+    bodies
+}
+
+/// The fields of a structured value (JSON, INI, .env or YAML) that look
+/// secret (`secretish`), each as a tool would print it alone (`jq -r`,
+/// `cut -d= -f2`): a JSON string decoded, a line's value unquoted. A region
+/// or an email beside them stays readable.
+fn fields(value: &[u8]) -> Vec<Zeroizing<Vec<u8>>> {
+    let Ok(text) = std::str::from_utf8(value) else { return Vec::new() };
+    let mut found = Vec::new();
+    if text.trim_start().starts_with(['{', '['])
+        && let Ok(mut json) = serde_json::from_str::<Value>(text)
+    {
+        json_fields(&json, "", &mut found);
+        wipe(&mut json);
+        return found;
+    }
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with(['#', ';', '[']) {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let Some(at) = line.find(['=', ':']) else { continue };
+        let (name, field) = (line[..at].trim(), unquote(line[at + 1..].trim()));
+        if secretish(name, field) {
+            found.push(Zeroizing::new(field.as_bytes().to_vec()));
+        }
+    }
+    found
+}
+
+fn json_fields(json: &Value, name: &str, found: &mut Vec<Zeroizing<Vec<u8>>>) {
+    match json {
+        Value::String(field) if secretish(name, field) => found.push(Zeroizing::new(field.as_bytes().to_vec())),
+        Value::Array(items) => items.iter().for_each(|item| json_fields(item, name, found)),
+        Value::Object(fields) => fields.iter().for_each(|(name, field)| json_fields(field, name, found)),
+        _ => {}
+    }
+}
+
+/// Wipes every string of a parsed value, keys too, as it's dropped.
+fn wipe(json: &mut Value) {
+    use zeroize::Zeroize;
+    match json {
+        Value::String(text) => text.zeroize(),
+        Value::Array(items) => items.iter_mut().for_each(wipe),
+        Value::Object(fields) => {
+            for (mut name, mut field) in std::mem::take(fields) {
+                name.zeroize();
+                wipe(&mut field);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn unquote(field: &str) -> &str {
+    for quote in ['"', '\''] {
+        if let Some(inner) = field.strip_prefix(quote).and_then(|rest| rest.strip_suffix(quote)) {
+            return inner;
+        }
+    }
+    field
+}
+
+/// A field worth hiding alone: at least 16 characters, and named like a
+/// key, token, secret or password, or random-looking (lower and upper case
+/// letters and digits with no space, or a long run of hex).
+fn secretish(name: &str, field: &str) -> bool {
+    const NAMES: [&str; 8] = ["key", "token", "secret", "password", "passwd", "credential", "auth", "private"];
+    if field.chars().count() < 16 {
+        return false;
+    }
+    let name = name.to_ascii_lowercase();
+    if NAMES.iter().any(|word| name.contains(word)) {
+        return true;
+    }
+    let has = |test: fn(&char) -> bool| field.chars().any(|character| test(&character));
+    let random = has(char::is_ascii_lowercase) && has(char::is_ascii_uppercase) && has(char::is_ascii_digit);
+    let hex = field.len() >= 32 && field.chars().all(|character| character.is_ascii_hexdigit());
+    !field.contains(char::is_whitespace) && (random || hex)
+}
+
+/// Base64 as tools wrap it (openssl's 64 columns, MIME's and `base64`'s
+/// 76): each whole line, and the last (the caller drops a short one).
+fn wrapped_base64(value: &[u8]) -> Vec<Zeroizing<Vec<u8>>> {
+    let encoded = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(value));
+    let mut lines = Vec::new();
+    for width in [64, 76] {
+        if encoded.len() > width {
+            lines.extend(encoded.as_bytes().chunks(width).map(|line| Zeroizing::new(line.to_vec())));
+        }
+    }
+    lines
+}
+
+/// What dumps show of `value` within a line: xxd's groups of two bytes
+/// (starting on either byte), od's and `hexdump -C`'s single bytes, each in
+/// lower and upper case; and base32 at each of the 5 alignments it can have
+/// inside longer data. None for a value of `LONG` / 2 bytes or more: a dump
+/// breaks its lines every 16 bytes, so a large file never shows whole in
+/// one, and its forms would only cost memory.
+fn dump_forms(value: &[u8]) -> Vec<Zeroizing<Vec<u8>>> {
+    let mut forms = Vec::new();
+    if value.len() >= LONG / 2 {
+        return forms;
+    }
+    for upper in [false, true] {
+        forms.push(hex_grouped(value, upper, 2, 0));
+        forms.push(hex_grouped(value, upper, 2, 1));
+        forms.push(hex_grouped(value, upper, 1, 0));
+    }
+    for offset in 0..5 {
+        forms.push(base32_aligned(value, offset));
+    }
+    forms
+}
+
+/// `value` in hex with a space between groups of `group` bytes, the first
+/// group `offset` bytes short (it began before `value`).
+fn hex_grouped(value: &[u8], upper: bool, group: usize, offset: usize) -> Zeroizing<Vec<u8>> {
+    let digits: &[u8; 16] = if upper { b"0123456789ABCDEF" } else { b"0123456789abcdef" };
+    let mut out = Zeroizing::new(Vec::with_capacity(value.len() * 3));
+    for (index, byte) in value.iter().enumerate() {
+        if index > 0 && (offset + index).is_multiple_of(group) {
+            out.push(b' ');
+        }
+        out.push(digits[usize::from(byte >> 4)]);
+        out.push(digits[usize::from(byte & 15)]);
+    }
+    out
+}
+
+/// The base32 characters (RFC 4648) that depend only on `value`, when it
+/// sits `offset` bytes (0 to 4) after a 5-byte boundary of longer data.
+fn base32_aligned(value: &[u8], offset: usize) -> Zeroizing<Vec<u8>> {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let bits = 8 * (offset + value.len());
+    let first = (8 * offset).div_ceil(5);
+    let last = bits / 5;
+    let bit = |at: usize| -> u8 {
+        let byte = at / 8;
+        if byte < offset { 0 } else { (value[byte - offset] >> (7 - at % 8)) & 1 }
+    };
+    let mut out = Zeroizing::new(Vec::with_capacity(last.saturating_sub(first)));
+    for character in first..last {
+        let index = (0..5).fold(0usize, |index, at| (index << 1) | usize::from(bit(5 * character + at)));
+        out.push(ALPHABET[index]);
+    }
+    out
+}
+
+/// Percent-encoding as `percent_encoded`, upper case, leaving `kept` as
+/// they are too.
+fn percent_keeping(value: &[u8], kept: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(value.len() * 3));
+    for byte in value {
+        if unreserved(*byte) || kept.contains(byte) {
+            out.push(*byte);
+        } else {
+            out.extend_from_slice(format!("%{byte:02X}").as_bytes());
+        }
+    }
+    out
 }
 
 /// `value` in hex, upper or lower case.
@@ -1052,6 +1480,10 @@ pub struct StreamRedactor {
     /// The last byte that went out, which decides whether a short value
     /// right after it stands as a word of its own.
     before: Option<u8>,
+    /// What goes out passes through this one too, when a label and what's
+    /// beside it could make a value again (`Redactor::recheck`), up to
+    /// `RECHECKS` times.
+    again: Option<Box<StreamRedactor>>,
 }
 
 /// What a stream does after a long form's part that went as far as it
@@ -1070,7 +1502,12 @@ enum After {
 
 impl StreamRedactor {
     pub fn new(redactor: Arc<Redactor>) -> StreamRedactor {
-        StreamRedactor { redactor, pending: Vec::new(), after: After::No, before: None }
+        StreamRedactor::checked(redactor, RECHECKS)
+    }
+
+    fn checked(redactor: Arc<Redactor>, rechecks: usize) -> StreamRedactor {
+        let again = (redactor.recheck && rechecks > 0).then(|| Box::new(StreamRedactor::checked(redactor.clone(), rechecks - 1)));
+        StreamRedactor { redactor, pending: Vec::new(), after: After::No, before: None, again }
     }
 
     /// What can be shown of the text so far, redacted.
@@ -1080,7 +1517,11 @@ impl StreamRedactor {
         }
         self.pending.extend_from_slice(text.as_bytes());
         // Only whole characters go in and come out, so it stays UTF-8.
-        utf8(self.advance(true))
+        let out = utf8(self.advance(true));
+        match &mut self.again {
+            Some(again) => again.push(&out),
+            None => out,
+        }
     }
 
     /// What can be written of the bytes so far, redacted.
@@ -1089,7 +1530,11 @@ impl StreamRedactor {
             return bytes.to_vec();
         }
         self.pending.extend_from_slice(bytes);
-        self.advance(false)
+        let out = self.advance(false);
+        match &mut self.again {
+            Some(again) => again.push_bytes(&out),
+            None => out,
+        }
     }
 
     /// Takes off what can be shown: everything but an end that could still
@@ -1209,32 +1654,53 @@ impl StreamRedactor {
             return std::mem::take(&mut self.pending);
         }
         if !self.follow(true) {
-            return Vec::new();
+            return self.again_finish(Vec::new(), text);
         }
         let mut out = self.take(self.pending.len(), text);
         // A part found now that stopped inside the form: nothing follows.
-        if !self.follow(true) {
-            return out;
+        if self.follow(true) {
+            out.extend(self.take(self.pending.len(), text));
         }
-        out.extend(self.take(self.pending.len(), text));
-        out
+        self.again_finish(out, text)
+    }
+
+    /// `out`, the last of this stream, through the stream that checks it
+    /// again (`again`), and that one's end.
+    fn again_finish(&mut self, out: Vec<u8>, text: bool) -> Vec<u8> {
+        match &mut self.again {
+            Some(again) if text => (again.push(&utf8(out)) + &again.finish()).into_bytes(),
+            Some(again) => [again.push_bytes(&out), again.finish_bytes()].concat(),
+            None => out,
+        }
     }
 
     /// What shows of `shown`, the end of what it gave out so far, when the
     /// stream stops here for good: what it holds never shows, and with it
-    /// as much of `shown` as makes `Redactor::cut_loss` in all, whatever the
-    /// text, so how much went says nothing of what it held.
+    /// as much of `shown` as makes `Redactor::cut_loss` in all (for each
+    /// stream that checks it again too), whatever the text, so how much
+    /// went says nothing of what it held.
     pub fn stopped<'a>(&self, shown: &'a str) -> &'a str {
+        let more = (self.redactor.cut_loss() * self.stages()).saturating_sub(self.holding());
+        &shown[..char_floor(shown, shown.len().saturating_sub(more))]
+    }
+
+    /// How many streams it passes through, itself and those that check
+    /// it again.
+    fn stages(&self) -> usize {
+        1 + self.again.as_ref().map_or(0, |again| again.stages())
+    }
+
+    /// What it and those that check it again hold that would have shown.
+    fn holding(&self) -> usize {
         // After a long form's part nothing more shows anyway, however much
         // it holds: what goes is the same, whatever came after the part.
         let held = if self.after == After::No { self.pending.len() } else { 0 };
-        let more = self.redactor.cut_loss().saturating_sub(held);
-        &shown[..char_floor(shown, shown.len().saturating_sub(more))]
+        held + self.again.as_ref().map_or(0, |again| again.holding())
     }
 
     /// What it's holding back, unredacted, in bytes.
     pub fn held(&self) -> usize {
-        self.pending.len()
+        self.pending.len() + self.again.as_ref().map_or(0, |again| again.held())
     }
 }
 
@@ -1242,11 +1708,15 @@ fn utf8(bytes: Vec<u8>) -> String {
     String::from_utf8(bytes).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
 }
 
-/// The environment variable that gives `filter_main` the values to hide: a
-/// JSON list of ["secret/VARIABLE", value] pairs. A command's own secrets
-/// are already in its environment; the filter's copy is unset for the
-/// command itself.
+/// The environment variable that gives `filter_main` the values to hide on
+/// Windows: a JSON list of ["secret/VARIABLE", value] pairs. A command's own
+/// secrets are already in its environment; the filter's copy is unset for
+/// the command itself. Elsewhere they come as the first line of its input.
 pub const FILTER_VALUES: &str = "CLAKTORY_REDACT";
+
+/// What a log holds instead of a command's output when the filter couldn't
+/// read what to hide.
+pub const WITHHELD: &str = "[Claktory withheld this command's output: it couldn't read which secret values to hide in it.]\n";
 
 /// Marks a binary value's label in `FILTER_VALUES` (its value is base64):
 /// no secret's name can hold it.
@@ -1272,17 +1742,42 @@ pub(crate) fn filter_values(variables: &[SecretVariable]) -> Zeroizing<String> {
 /// written while the program running the agents restarts. Run it from that
 /// program's own executable (factoryd's `redact`).
 pub fn filter_main() -> std::process::ExitCode {
-    let values = Zeroizing::new(std::env::var(FILTER_VALUES).unwrap_or_default());
-    match filter(std::io::stdin().lock(), std::io::stdout().lock(), &values) {
+    #[cfg(windows)]
+    let done = {
+        let values = Zeroizing::new(std::env::var(FILTER_VALUES).unwrap_or_default());
+        filter(std::io::stdin().lock(), std::io::stdout().lock(), &values)
+    };
+    #[cfg(unix)]
+    let done = filter_input(std::io::BufReader::with_capacity(64 * 1024, std::io::stdin().lock()), std::io::stdout().lock());
+    match done {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(_) => std::process::ExitCode::FAILURE,
     }
 }
 
+/// `filter`, with the values as the first line of `input` (`filter_values`
+/// and a line break) and the output to copy after it. Input that ends
+/// before the line does withholds everything, as values that don't read do.
+pub fn filter_input(mut input: impl std::io::BufRead, output: impl std::io::Write) -> std::io::Result<()> {
+    let mut line = Zeroizing::new(Vec::new());
+    input.read_until(b'\n', &mut line)?;
+    let values = match line.strip_suffix(b"\n").map(std::str::from_utf8) {
+        Some(Ok(values)) => values,
+        _ => "",
+    };
+    filter(input, output, values)
+}
+
 /// Copies `input` to `output` as it comes, with `values` (as in
 /// `FILTER_VALUES`) hidden.
 pub fn filter(mut input: impl std::io::Read, mut output: impl std::io::Write, values: &str) -> std::io::Result<()> {
-    let pairs: Vec<(String, String)> = serde_json::from_str(values).unwrap_or_default();
+    let Ok(pairs) = serde_json::from_str::<Vec<(String, String)>>(values) else {
+        // Not knowing what to hide, it shows nothing: the command still runs
+        // to its end, its output read and dropped.
+        output.write_all(WITHHELD.as_bytes())?;
+        output.flush()?;
+        return std::io::copy(&mut input, &mut std::io::sink()).map(drop);
+    };
     let values = pairs
         .into_iter()
         .map(|(label, value)| {
@@ -1410,6 +1905,33 @@ mod tests {
     }
 
     #[test]
+    fn a_value_across_a_quotes_cut_shows_no_piece_and_its_label_stays_whole() {
+        let redactor = redactor();
+        let label = "[secret AWS/AWS_SECRET_ACCESS_KEY]";
+        for before in 0..=KEY.len() + 4 {
+            let text = format!("{}{KEY}{}", "é".repeat(before), "ü".repeat(60));
+            let hidden = redactor.redact(&text);
+            for length in 0..before + label.len() + 4 {
+                for quoted in [redactor.quote(&text, Length::Chars(length)), redactor.quote(&text, Length::Utf16(length))] {
+                    assert!(quoted.cut && hidden.starts_with(&quoted.text), "{before} {length}: {quoted:?}");
+                    assert!(quoted.text.replace(label, "").chars().all(|c| c == 'é' || c == 'ü'), "{before} {length}: {quoted:?}");
+                }
+            }
+            let text = format!("{}{KEY}{}", "é".repeat(60), "ü".repeat(before));
+            let hidden = redactor.redact(&text);
+            for length in 0..before + label.len() + 4 {
+                let quoted = redactor.quote_end(&text, Length::Chars(length));
+                assert!(quoted.cut && hidden.ends_with(&quoted.text), "{before} {length}: {quoted:?}");
+                assert!(quoted.text.replace(label, "").chars().all(|c| c == 'é' || c == 'ü'), "{before} {length}: {quoted:?}");
+            }
+        }
+        let whole = format!("a {KEY} b");
+        assert_eq!(redactor.quote(&whole, Length::Chars(100)), Quoted { text: format!("a {label} b"), cut: false });
+        assert_eq!(redactor.quote_end(&whole, Length::Utf16(100)).with_ellipsis(), format!("a {label} b"));
+        assert_eq!(redactor.quote(&whole, Length::Chars(4)).with_ellipsis(), "a …");
+    }
+
+    #[test]
     fn public_variables_are_set_but_never_hidden() {
         let region = SecretVariable { public: true, ..variable("AWS", "AWS_REGION", "eu-central-1") };
         let text = format!("arn:aws:s3:eu-central-1 {KEY}");
@@ -1518,7 +2040,7 @@ mod tests {
         let head = "-----BEGIN OPENSSH PRIVATE KEY-----\nc3NoLWVkMjU1MTkAAAAgQ2xha3Rvcnkg\n";
         let shown = redactor.redact(head);
         assert!(shown.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----\n"), "the armor stays");
-        assert!(shown.ends_with("\n[secret Backup/SSH_KEY]\n") && !shown.contains("c3NoLWVk"), "the body is hidden");
+        assert!(shown.ends_with("\n[secret Backup/SSH_KEY]\n") && !shown.contains("c3NoLWVk"), "the body is hidden: {shown:?}");
         assert_eq!(redactor.redact("b3BlbnNzaC1rZXktdjEAAAAABG5vbmUA"), "[secret Deploy/SSH_KEY]");
         // The armor alone, as tools print it about any key, isn't a secret.
         let about = "ssh-keygen wrote -----BEGIN OPENSSH PRIVATE KEY----- to id_ed25519";
@@ -1559,6 +2081,142 @@ mod tests {
         assert_eq!(stream.held(), 0);
     }
 
+    /// Without its automaton (one too large to build), a redactor searches
+    /// for each form on its own and hides as much: short values still only
+    /// as words, and streams still hold back what could become one.
+    #[test]
+    fn without_its_automaton_it_hides_the_same() {
+        let values = vec![
+            entry(&variable("AWS", "AWS_SECRET_ACCESS_KEY", KEY)),
+            entry(&variable("Bank", "PIN", "123456")),
+        ];
+        let (fast, each) = (Redactor::build(values.clone()), Redactor::build_with(values, Search::EachForm));
+        assert!(fast.automaton.is_some() && each.automaton.is_none() && each.tokens.is_none());
+        let percent = KEY.replace('/', "%2F").replace('+', "%2B");
+        let hex: String = KEY.bytes().map(|byte| format!("{byte:02x}")).collect();
+        for text in [format!("key={KEY}!"), format!("?k={percent}&"), hex, "pin=123456 x123456 1234567".to_owned()] {
+            assert_eq!(each.redact(&text), fast.redact(&text), "{text}");
+        }
+        assert_eq!(each.redact("pin=123456 x123456"), "pin=[secret Bank/PIN] x123456");
+        let each = Arc::new(each);
+        for split in 1..KEY.len() {
+            let mut stream = StreamRedactor::new(each.clone());
+            let shown = [stream.push(&format!("a {}", &KEY[..split])), stream.push(&format!("{} b", &KEY[split..])), stream.finish()].concat();
+            assert_eq!(shown, "a [secret AWS/AWS_SECRET_ACCESS_KEY] b", "{split}");
+        }
+    }
+
+    /// A file secret's secret-looking fields are hidden when printed alone
+    /// (`cut -d= -f2`, `jq -r`), its ordinary ones stay readable, and a PEM
+    /// key's body is found however it's wrapped.
+    #[test]
+    fn a_file_secrets_fields_are_hidden_alone() {
+        let ini = "[default]\naws_access_key_id = AKIAIOSFODNN7EXAMPLE\naws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\nregion = us-east-1\n";
+        let env = "export API_TOKEN=\"sk-live-0123456789abcdef\"\nDATABASE_HOST=db.internal.example.com\nSESSION=aB3dE6gH9jK2mN5pQ8sT\n";
+        let yaml = "user: deploy@example.com\npassword: 'correct horse battery staple'\n";
+        let body = base64::engine::general_purpose::STANDARD.encode(noise(480, 7));
+        let pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            body.as_bytes().chunks(64).map(|line| std::str::from_utf8(line).unwrap()).collect::<Vec<_>>().join("\n")
+        );
+        let json = serde_json::json!({"type": "service_account", "client_email": "svc@my-project.iam.gserviceaccount.com", "private_key": pem}).to_string();
+        let file = |name: &str, value: &str| SecretVariable { file: true, ..variable(name, "FILE", value) };
+        let redactor = Redactor::new(&[file("AWS", ini), file("Env", env), file("Yaml", yaml), file("GCP", &json)]);
+        for (shown, label) in [
+            ("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "AWS"),
+            ("AKIAIOSFODNN7EXAMPLE", "AWS"),
+            ("sk-live-0123456789abcdef", "Env"),
+            ("aB3dE6gH9jK2mN5pQ8sT", "Env"),
+            ("correct horse battery staple", "Yaml"),
+        ] {
+            assert_eq!(redactor.redact(&format!("{shown}\n")), format!("[secret {label}/FILE]\n"), "{shown}");
+        }
+        for kept in ["us-east-1", "db.internal.example.com", "deploy@example.com", "svc@my-project.iam.gserviceaccount.com", "service_account"] {
+            assert!(matches!(redactor.redact(kept), Cow::Borrowed(_)), "{kept}");
+        }
+        // `jq -r .private_key`: the PEM as it was, its lines real ones.
+        let printed = redactor.redact(&pem).into_owned();
+        assert!(!printed.contains(&body[..64]) && printed.contains("[secret GCP/FILE]"), "{printed}");
+        // The body joined, or wrapped at another width.
+        let joined = redactor.redact(&body).into_owned();
+        assert_eq!(joined, "[secret GCP/FILE]");
+        let rewrapped: Vec<&str> = body.as_bytes().chunks(70).map(|line| std::str::from_utf8(line).unwrap()).collect();
+        let shown = redactor.redact(&rewrapped.join("\n")).into_owned();
+        assert!(rewrapped[..rewrapped.len() - 1].iter().all(|line| !shown.contains(line)), "{shown}");
+    }
+
+    /// The common encodings beyond plain base64, hex and percent-encoding,
+    /// each as the tool that makes it prints it (made with Python's own).
+    #[test]
+    fn hides_the_encodings_tools_print() {
+        let redactor = redactor();
+        let hidden = "[secret AWS/AWS_SECRET_ACCESS_KEY]";
+        let hides = |redactor: &Redactor, text: &str, label: &str| {
+            let shown = redactor.redact(text).into_owned();
+            assert!(shown.contains(label), "{text} → {shown}");
+            shown
+        };
+        // base64.b32encode(b"xyz" + KEY + b" tail"): only what depends on
+        // the key alone is hidden.
+        let shown = hides(&redactor, "PB4XU52KMFWHEWCVORXEMRKNJEXUWN2NIRCU4RZLMJIHQUTGNFBVSRKYIFGVATCFJNCVSIDUMFUWY===", hidden);
+        assert!(shown.starts_with("PB4XU") && !shown.contains("MFWHEWCVORXEMRKNJEXU"), "{shown}");
+        // xxd's groups of two bytes, the key starting on a group's second
+        // byte, and od's single bytes.
+        hides(&redactor, "00000000: 0077 4a61 6c72 5855 746e 4645 4d49 2f4b 374d 4445 4e47 2b62 5078 5266 6943 5945 5841 4d50 4c45 4b45 59", hidden);
+        let pin = Redactor::new(&[variable("AWS", "PREFIX", "wJalrXUtnF")]);
+        hides(&pin, "0000000 77 4a 61 6c 72 58 55 74 6e 46\n", "[secret AWS/PREFIX]");
+        hides(&pin, "0000000 77 4A 61 6C 72 58 55 74 6E 46\n", "[secret AWS/PREFIX]");
+        // urllib.parse.quote leaves the slash; PHP's JSON escapes it.
+        hides(&redactor, "?k=wJalrXUtnFEMI/K7MDENG%2BbPxRfiCYEXAMPLEKEY&", hidden);
+        hides(&redactor, r#"{"key":"wJalrXUtnFEMI\/K7MDENG+bPxRfiCYEXAMPLEKEY"}"#, hidden);
+        let spaced = Redactor::new(&[variable("Site", "PASSWORD", "pass word+/x9z")]);
+        hides(&spaced, "q=pass%20word%2B/x9z", "[secret Site/PASSWORD]");
+        hides(&spaced, "q=pass%20word+/x9z", "[secret Site/PASSWORD]");
+        // A text value's base64 as `base64` wraps it at 76 columns.
+        let long = Redactor::new(&[variable("Token", "TOKEN", &"Ab9-".repeat(25))]);
+        let wrapped = "QWI5LUFiOS1BYjktQWI5LUFiOS1BYjktQWI5LUFiOS1BYjktQWI5LUFiOS1BYjktQWI5LUFiOS1B\nYjktQWI5LUFiOS1BYjktQWI5LUFiOS1BYjktQWI5LUFiOS1BYjktQWI5LQ==\n";
+        let shown = hides(&long, wrapped, "[secret Token/TOKEN]");
+        assert!(!shown.contains("QWI5LUFi") && !shown.contains("YjktQWI5"), "{shown}");
+    }
+
+    /// A label beside the text after it can make another value again
+    /// ("[secret A/KEY]" then "Zq9-wxyz" holds "]Zq9-wxyz"): that's hidden
+    /// too, in text, in bytes and in a stream however it's split.
+    #[test]
+    fn a_value_a_label_makes_again_is_hidden_too() {
+        let redactor = Arc::new(Redactor::new(&[variable("A", "KEY", "abcdefgh12"), variable("B", "KEY", "]Zq9-wxyz")]));
+        let text = "abcdefgh12Zq9-wxyz.";
+        let shown = redactor.redact(text).into_owned();
+        assert!(!shown.contains("]Zq9-wxyz"), "{shown}");
+        assert_eq!(shown, "[secret A/KEY[secret B/KEY].");
+        assert_eq!(redactor.redact_bytes(text.as_bytes()).into_owned(), shown.as_bytes());
+        for step in [1, 3, text.len()] {
+            let mut stream = StreamRedactor::new(redactor.clone());
+            let mut streamed = String::new();
+            for chunk in text.as_bytes().chunks(step) {
+                streamed.push_str(&stream.push(std::str::from_utf8(chunk).expect("ASCII")));
+            }
+            streamed.push_str(&stream.finish());
+            assert_eq!(streamed, shown, "{step} at a time");
+        }
+        // A value that holds its own label comes back every time it's
+        // hidden: none of the text shows then.
+        let own = Redactor::new(&[variable("S", "V", "[secret S/V]")]);
+        assert_eq!(own.redact("it is [secret S/V] here"), UNSETTLED);
+        // Values without brackets aren't checked again.
+        assert!(!Redactor::new(&[variable("A", "KEY", "abcdefgh12")]).recheck);
+    }
+
+    /// A filter that can't read what to hide shows none of the output.
+    #[test]
+    fn the_filter_withholds_everything_when_its_values_dont_read() {
+        for values in ["", "not json", "{\"a\": 1}"] {
+            let mut output = Vec::new();
+            filter(Trickle(format!("the key is {KEY}\n").into_bytes(), 5), &mut output, values).expect("filtered");
+            assert_eq!(String::from_utf8(output).expect("text"), WITHHELD, "{values:?}");
+        }
+    }
+
     /// Hands out its bytes a few at a time, as a pipe might.
     struct Trickle(Vec<u8>, usize);
 
@@ -1574,7 +2232,6 @@ mod tests {
     #[test]
     fn the_filter_hides_values_in_bytes_as_they_stream() {
         let values = filter_values(&[variable("AWS", "AWS_SECRET_ACCESS_KEY", KEY)]);
-        assert_eq!(FILTER_VALUES, "CLAKTORY_REDACT", "the task wrapper unsets it by this name");
         let mut input = format!("start {KEY} and ").into_bytes();
         input.push(0xff);
         input.extend_from_slice(b"\xff binary \x00 ");
@@ -1591,10 +2248,25 @@ mod tests {
             assert_eq!(String::from_utf8_lossy(&output), String::from_utf8_lossy(&expected), "{step} bytes at a time");
             assert_eq!(output, expected, "other bytes pass as they are");
         }
-        // Without values it's a plain copy.
+        // With no values to hide it's a plain copy.
         let mut output = Vec::new();
-        filter(Trickle(input.clone(), 5), &mut output, "").unwrap();
+        filter(Trickle(input.clone(), 5), &mut output, "[]").unwrap();
         assert_eq!(output, input);
+    }
+
+    /// On its input the filter gets the values first, as one line, then the
+    /// output to copy; input that ends before that line withholds it all.
+    #[test]
+    fn the_filter_reads_its_values_from_the_first_line() {
+        let values = filter_values(&[variable("AWS", "AWS_SECRET_ACCESS_KEY", KEY)]);
+        let input = format!("{}\nkey {KEY}\nmore\n", values.as_str());
+        let mut output = Vec::new();
+        filter_input(std::io::BufReader::new(Trickle(input.into_bytes(), 3)), &mut output).expect("filtered");
+        assert_eq!(String::from_utf8(output).expect("text"), "key [secret AWS/AWS_SECRET_ACCESS_KEY]\nmore\n");
+        let cut = values[..values.len() / 2].to_owned();
+        let mut output = Vec::new();
+        filter_input(std::io::BufReader::new(Trickle(cut.into_bytes(), 3)), &mut output).expect("filtered");
+        assert_eq!(String::from_utf8(output).expect("text"), WITHHELD);
     }
 
     #[test]

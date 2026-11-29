@@ -839,7 +839,7 @@ void main() {
       expect(find.text('You approved it · 2 h ago'), findsOneWidget);
       expect(find.text('Undo'), findsNWidgets(3));
 
-      harness.backend.undoAnswer = AppAccessUndone(
+      harness.backend.appAccessUndone = AppAccessUndone(
         changeId: 'u1',
         kept: ["June's access to Charts changed since, so it was left."],
       );

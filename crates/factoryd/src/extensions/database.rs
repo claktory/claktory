@@ -117,7 +117,7 @@ fn access(factory: &Factory, agent: &str, instance: Option<&str>, write: bool) -
 }
 
 /// Runs one call against `target`. Blocking: SQLite works synchronously.
-fn run(home: &crate::home::Home, target: &Target, kind: Kind, args: &Args) -> Result<sql::Answer, String> {
+fn run(home: &crate::home::Home, redactor: &factory_agent::Redactor, target: &Target, kind: Kind, args: &Args) -> Result<sql::Answer, String> {
     let sql = || args.sql.as_deref().map(str::trim).filter(|sql| !sql.is_empty()).ok_or_else(|| "sql is empty.".to_owned());
     let table = args.table.as_deref().map(str::trim).filter(|table| !table.is_empty());
     let Some(mut db) = sql::open(home, target, kind == Kind::Exec)? else {
@@ -130,7 +130,7 @@ fn run(home: &crate::home::Home, target: &Target, kind: Kind, args: &Args) -> Re
         };
     };
     match kind {
-        Kind::Query => sql::query(&db, target, sql()?, args.params.as_ref()),
+        Kind::Query => sql::query(&db, redactor, target, sql()?, args.params.as_ref()),
         Kind::Exec => sql::exec(&mut db, target, sql()?, args.params.as_ref()),
         Kind::Schema => sql::schema(&db, target, table),
     }
@@ -145,7 +145,8 @@ async fn call(factory: &Arc<Factory>, agent: &str, kind: Kind, args: Value) -> R
         factory.store.write_calls();
     }
     let home = factory.home.clone();
-    let done = tokio::task::spawn_blocking(move || run(&home, &target, kind, &args))
+    let redactor = factory.redaction_for(agent).current();
+    let done = tokio::task::spawn_blocking(move || run(&home, &redactor, &target, kind, &args))
         .await
         .map_err(|error| format!("The database call failed: {error}"))?;
     if kind == Kind::Exec {

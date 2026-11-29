@@ -16,6 +16,7 @@ import 'package:factory_app/forms.dart' show AgentSettingsForm;
 import 'package:factory_app/devices.dart';
 import 'package:factory_app/links.dart';
 import 'package:factory_app/move.dart';
+import 'package:factory_app/name_role_line.dart';
 import 'package:factory_app/pairing.dart';
 import 'package:factory_app/pairing_card.dart';
 import 'package:factory_app/people/people_view.dart' show peopleAvailable;
@@ -582,6 +583,9 @@ void main() {
           .map((field) => field.controller.text),
       contains('matt@example.com'),
     );
+    // Filled in, it's still named, as it was empty: its placeholder no
+    // longer shows to speak for it.
+    expect(find.semantics.byLabel('Email address'), findsOneWidget);
     await codeStep(before: true);
     expect(find.text('Check your email'), findsOneWidget);
     expect(_buttons(tester), isNot(contains('Use a different email')));
@@ -1006,7 +1010,12 @@ void main() {
     harness.page.value = AppPage.inbox;
     await settle(tester);
     await settle(tester);
-    expect(find.text('Save the recovery key for nixos'), findsOneWidget);
+    expect(
+      find.byWidgetPredicate(
+        (w) => w is NameRoleLine && w.name == 'Recovery key',
+      ),
+      findsOneWidget,
+    );
     expect(
       find.textContaining('To save it, use your phone, tablet or Mac.'),
       findsOneWidget,

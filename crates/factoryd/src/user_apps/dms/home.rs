@@ -2394,15 +2394,23 @@ fn reach_of(step: &Step<'_>, leaf: &str, group_id: &[u8]) -> rusqlite::Result<Op
 
 /// Where a leaf of the person's is in a group here (from its join on),
 /// if the home holds the group for it (or a commit took it out).
-pub(crate) fn place(factory: &impl Host, leaf: &str, group_id: &[u8]) -> Result<Option<i64>, Refusal> {
+pub(crate) fn place(factory: &impl Host, leaf: &str, group_id: &[u8]) -> Result<Option<Place>, Refusal> {
     factory.run(|step| Ok(step.tx.query_row(
-        "SELECT c.acked FROM cursors c JOIN groups g ON g.group_id = c.group_id
+        "SELECT c.acked, EXISTS (SELECT 1 FROM members m WHERE m.group_id = c.group_id AND m.leaf_id = c.leaf_id)
+         FROM cursors c JOIN groups g ON g.group_id = c.group_id
          WHERE c.leaf_id = ?1 AND c.group_id = ?2 AND g.epoch IS NOT NULL
          AND (EXISTS (SELECT 1 FROM members m WHERE m.group_id = c.group_id AND m.leaf_id = c.leaf_id)
               OR EXISTS (SELECT 1 FROM left_at l WHERE l.group_id = c.group_id AND l.leaf_id = c.leaf_id))",
         params![leaf, group_id],
-        |row| row.get(0),
+        |row| Ok(Place { acked: row.get(0)?, member: row.get(1)? }),
     ).optional()?))
+}
+
+/// A leaf's place in a group here (`place`).
+pub(crate) struct Place {
+    pub(crate) acked: i64,
+    /// In the group now, rather than taken out by a commit since.
+    pub(crate) member: bool,
 }
 
 /// The first seq a home gives a group: above every seq the worker gave.
@@ -3270,7 +3278,7 @@ mod tests {
         host.arrived();
         sent(&host, MAC, &[queued[0].message_id.clone()]).unwrap();
         assert!(host.arrived().is_empty(), "no receipt for the person's own Claktory");
-        assert_eq!(place(&host, "mac#1", &CHANNEL).unwrap(), Some(FIRST + 2));
+        assert_eq!(place(&host, "mac#1", &CHANNEL).unwrap().map(|place| place.acked), Some(FIRST + 2));
 
         // The person's device's routes leave it alone.
         set_routes(&host, Vec::new()).unwrap();
@@ -3871,7 +3879,7 @@ mod tests {
         take_(&w.host, after, device(&w.ann, "a1")).unwrap();
 
         // It reads to the commit that took it out, so it learns it's out.
-        assert_eq!(place(&w.host, "ann-tablet", &GROUP).unwrap(), Some(added));
+        assert_eq!(place(&w.host, "ann-tablet", &GROUP).unwrap().map(|place| (place.acked, place.member)), Some((added, false)));
         let read = page(&w.host, "ann-tablet", &GROUP, added, 50).unwrap().unwrap();
         assert_eq!(read.entries.iter().map(|entry| entry.seq).collect::<Vec<_>>(), vec![added + 1, removed]);
         assert!(!read.has_more);
@@ -3881,7 +3889,7 @@ mod tests {
         let (commit, _, _) = w.ann_group.add_members(&w.ann.provider(), &w.ann.leaf, &[again.key_package()]).unwrap();
         w.ann_group.merge_pending_commit(&w.ann.provider()).unwrap();
         let Ok(Taken::Stored { seq: back, .. }) = take_(&w.host, commit.to_bytes().unwrap(), device(&w.ann, "")) else { panic!("not added") };
-        assert_eq!(place(&w.host, "ann-tablet", &GROUP).unwrap(), Some(back));
+        assert_eq!(place(&w.host, "ann-tablet", &GROUP).unwrap().map(|place| (place.acked, place.member)), Some((back, true)));
         assert_eq!(groups(&w.host, "ann-tablet").unwrap().len(), 1);
     }
 }

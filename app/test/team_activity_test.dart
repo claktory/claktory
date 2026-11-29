@@ -168,4 +168,51 @@ void main() {
     expect(harness.page.value, AppPage.map);
     semantics.dispose();
   });
+
+  for (final touch in [true, false]) {
+    testWidgets(
+      touch
+          ? 'with touch, the live dot and the + grow with the text, twice '
+                'their size at most'
+          : 'with a pointer, the live dot and the + keep their size at any '
+                'text size',
+      (tester) async {
+        debugDefaultTargetPlatformOverride = touch
+            ? TargetPlatform.iOS
+            : TargetPlatform.macOS;
+        addTearDown(() => debugDefaultTargetPlatformOverride = null);
+        tester.view.physicalSize = const Size(1200, 900);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        tester.platformDispatcher.textScaleFactorTestValue = 3;
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        final team = _team([_agent('a', working: true), _agent('b')]);
+        await Harness(team).show(
+          tester,
+          home: Center(
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TeamActivity(workspace: team),
+                AddProviderButton(onTap: () {}),
+              ],
+            ),
+          ),
+        );
+        final ring = find.descendant(
+          of: find.byType(AddProviderButton),
+          matching: find.byType(AnimatedContainer),
+        );
+        final grow = touch ? 2.0 : 1.0;
+        expect(
+          tester.getRect(find.byType(LiveDot)).size,
+          Size.square(6 * grow),
+        );
+        expect(tester.getRect(ring).size, Size.square(20 * grow));
+        if (touch) {
+          expect(tester.getSize(find.byType(AddProviderButton)).height, 48);
+        }
+      },
+    );
+  }
 }

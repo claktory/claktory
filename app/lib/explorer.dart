@@ -7,6 +7,7 @@ import 'package:flutter/widgets.dart';
 
 import 'agent_menu.dart' show AgentMenu, AgentMenuItem, showFloating;
 import 'backend.dart';
+import 'computers.dart' show computerName;
 import 'controls.dart';
 import 'identity.dart';
 import 'ipad/document_host.dart' show ipadProjectDocument;
@@ -646,6 +647,7 @@ class ShowEverything extends StatelessWidget {
     final backend = AppScope.of(context);
     const label = 'Show hidden files';
     final toggle = Semantics(
+      container: true,
       button: true,
       checked: explorer.showAll,
       label: compact ? label : null,
@@ -733,6 +735,7 @@ class FilesTree extends StatelessWidget {
       String folderId,
       String base, {
       String agentId = '',
+      String computerId = '',
     }) {
       if (error.isNotEmpty) {
         rows.add(
@@ -764,6 +767,7 @@ class FilesTree extends StatelessWidget {
                 projectId: project.id,
                 folderId: folderId,
                 agentId: agentId,
+                computerId: computerId,
                 base: base,
                 entry: entry,
               ),
@@ -789,6 +793,11 @@ class FilesTree extends StatelessWidget {
       // An agent's own checkout (Own checkout) after the project's folders.
       final checkout = root.agentId.isNotEmpty;
       final owner = checkout ? store.agent(root.agentId) : null;
+      final computer = root.computerId.isEmpty
+          ? null
+          : store.workspace.computers
+                .where((computer) => computer.id == root.computerId)
+                .firstOrNull;
       rows.add(
         () => _RootHeading(
           name: checkout
@@ -796,6 +805,7 @@ class FilesTree extends StatelessWidget {
               : names[root.folderId] ?? root.folderId,
           path: root.path,
           branch: checkout ? root.branch : '',
+          computer: computer == null ? '' : computerName(computer),
           color: owner == null ? null : agentColor(owner.color),
           first: first,
         ),
@@ -806,6 +816,7 @@ class FilesTree extends StatelessWidget {
         root.folderId,
         root.path,
         agentId: root.agentId,
+        computerId: root.computerId,
       );
     }
     return ListView.builder(
@@ -823,11 +834,15 @@ class _RootHeading extends StatelessWidget {
     required this.path,
     required this.first,
     this.branch = '',
+    this.computer = '',
     this.color,
   });
 
   final String name;
   final String path;
+
+  /// The other computer it's on, by name; empty for this Claktory's own.
+  final String computer;
 
   /// An agent's checkout: the branch it's on, and the agent's color.
   final String branch;
@@ -882,7 +897,11 @@ class _RootHeading extends StatelessWidget {
           Padding(
             padding: const EdgeInsets.only(left: 14 + Space.xs, top: 2),
             child: Text(
-              branch.isEmpty ? shortPath(path) : '$branch · ${shortPath(path)}',
+              [
+                if (branch.isNotEmpty) branch,
+                if (computer.isNotEmpty) 'on $computer',
+                shortPath(path),
+              ].join(' · '),
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyles.caption.copyWith(color: palette.textFaint),
@@ -944,6 +963,7 @@ class _FileRow extends StatelessWidget {
     required this.entry,
     required this.base,
     this.agentId = '',
+    this.computerId = '',
   });
 
   final ValueChanged<String> onOpen;
@@ -954,6 +974,9 @@ class _FileRow extends StatelessWidget {
 
   /// The agent whose checkout it's in, if it's in one.
   final String agentId;
+
+  /// The other computer that checkout is on; empty for this Claktory's own.
+  final String computerId;
 
   /// Which of the project's folders it's in; empty for the project's own.
   final String folderId;
@@ -1021,7 +1044,8 @@ class _FileRow extends StatelessWidget {
       },
     );
     // A file's row, touched and held: Share….
-    if (entry.isDir) return row;
+    // Another computer's file isn't on this device to share or show.
+    if (entry.isDir || computerId.isNotEmpty) return row;
     final path = _join(base, entry.path);
     final held = ShareHold(path: path, child: row);
     if (!showsInFinder(backend)) return held;

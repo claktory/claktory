@@ -7,6 +7,7 @@ import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/scope.dart';
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -123,4 +124,54 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+
+  testWidgets('a question that wants a written answer offers no Reply before '
+      'any talk: Return sends the words as its answer; after a talk, Reply '
+      'is there', (tester) async {
+    final harness = Harness(_workspace(june: [7]));
+    harness.backend.entriesById['june/7'] = _ask(7, _region, time: 2000);
+    await harness.show(tester, size: const Size(1200, 900));
+    await settle(tester);
+    harness.page.value = AppPage.inbox;
+    await settle(tester);
+    await settle(tester);
+    await tester.tap(find.text(_region));
+    await settle(tester);
+    final card = find.byType(AskPersonCard);
+    expect(
+      find.descendant(of: card, matching: find.text('Reply')),
+      findsNothing,
+    );
+    final field = find.descendant(
+      of: card,
+      matching: find.byType(EditableText),
+    );
+    await tester.showKeyboard(field);
+    await tester.enterText(field, 'eu-west-1');
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await settle(tester);
+    final answer = harness.backend.sent
+        .lastWhere((m) => m.hasAnswerAsk())
+        .answerAsk;
+    expect(answer.seq.toInt(), 7);
+    expect(answer.reply, isFalse);
+    expect(answer.text, 'eu-west-1');
+
+    // Once there's a talk, words can be a reply again.
+    harness.backend.entriesById['june/7'] = _ask(7, _region, time: 2000)
+      ..askPerson.thread.addAll([
+        AskThreadMessage(text: 'Which one is closest?'),
+        AskThreadMessage(text: 'eu-west-1.', fromAgent: true),
+      ]);
+    final changed = _workspace(june: [7]);
+    changed.agents.first.waitingVersions[Int64(7)] = Int64(2);
+    await harness.apply(tester, changed);
+    await settle(tester);
+    await settle(tester);
+    expect(
+      find.descendant(of: card, matching: find.text('Reply')),
+      findsWidgets,
+    );
+  });
 }

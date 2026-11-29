@@ -30,6 +30,7 @@ import 'package:url_launcher/url_launcher.dart' show launchUrl;
 import '../backend.dart';
 import '../claktory_identity.dart' show claktoryName;
 import '../controls.dart' show Button, ExtensionGlyph, GlyphButton;
+import '../files_on.dart';
 import '../identity.dart';
 import '../ink_preview.dart' show DrawBar;
 import '../layout.dart' show chatOnly, leaves;
@@ -117,28 +118,52 @@ class DocumentSurfaces {
   ValueListenable<bool> get drawing => _drawing;
   final _drawing = ValueNotifier(false);
 
-  /// [agentId]'s surface for [leaf], made the first time it's asked for.
-  DocumentSurface of(String agentId, ViewNode leaf) =>
-      _surfaces.putIfAbsent(_key(agentId, leaf), () {
-        final surface = DocumentSurface._(
-          leaf.id,
-          leaf.leaf.path,
-          kind: leaf.leaf.kind == imageKind
-              ? InkSurfaceKind.image
-              : InkSurfaceKind.pdf,
-        );
-        surface._strokes.addListener(_restroke);
-        return surface;
-      });
+  /// [agentId]'s surface for [leaf], made the first time it's asked for,
+  /// its file on [computerId] (empty: this Claktory's own). Once the agent
+  /// works on another computer, the same path there is another file: a
+  /// surface of its own, read afresh.
+  DocumentSurface of(String agentId, ViewNode leaf, {String computerId = ''}) {
+    final key = _key(agentId, leaf);
+    final had = _surfaces[key];
+    if (had != null && had.computerId == computerId) return had;
+    if (had != null) {
+      _surfaces.remove(key);
+      had._dispose();
+    }
+    final surface = DocumentSurface._(
+      leaf.id,
+      leaf.leaf.path,
+      computerId: computerId,
+      kind: leaf.leaf.kind == imageKind
+          ? InkSurfaceKind.image
+          : InkSurfaceKind.pdf,
+    );
+    surface._strokes.addListener(_restroke);
+    _surfaces[key] = surface;
+    return surface;
+  }
 
-  /// The surface for a project's file at [path], opened with no agent:
-  /// only to read. Kept while its page is shown ([release]).
-  DocumentSurface ofFile(String path) =>
-      _surfaces.putIfAbsent('$_files$path', () {
-        final surface = DocumentSurface._('file', path, readOnly: true);
-        surface._strokes.addListener(_restroke);
-        return surface;
-      });
+  /// The surface for a project's file at [path] on [computerId], opened
+  /// with no agent: only to read. Kept while its page is shown
+  /// ([release]).
+  DocumentSurface ofFile(String path, {String computerId = ''}) {
+    final key = '$_files$path';
+    final had = _surfaces[key];
+    if (had != null && had.computerId == computerId) return had;
+    if (had != null) {
+      _surfaces.remove(key);
+      had._dispose();
+    }
+    final surface = DocumentSurface._(
+      'file',
+      path,
+      computerId: computerId,
+      readOnly: true,
+    );
+    surface._strokes.addListener(_restroke);
+    _surfaces[key] = surface;
+    return surface;
+  }
 
   /// The project file's page at [path] went; or, given [agentId] and
   /// [leaf], focus mode's stage for that card.
@@ -241,21 +266,27 @@ class DocumentSurface extends ChangeNotifier {
   DocumentSurface._(
     this.leafId,
     this.path, {
-    this.readOnly = false,
+    this.computerId = '',
+    bool readOnly = false,
     this.kind = InkSurfaceKind.pdf,
-  }) {
+  }) : readOnly = readOnly || computerId.isNotEmpty {
     _events = controller.events.listen(_on);
   }
 
   final String leafId;
   final String path;
 
+  /// The computer [path] is on: empty for this Claktory's own. A file on
+  /// another computer is read there, kept nowhere on this device, and
+  /// only read: its ink would have nowhere to be kept.
+  final String computerId;
+
   /// A PDF, or an image (one drawing, no pages).
   final InkSurfaceKind kind;
   bool get image => kind == InkSurfaceKind.image;
 
   /// Only to read: nothing draws (a project's file, opened with no agent
-  /// to answer).
+  /// to answer, or a file on another computer).
   final bool readOnly;
 
   /// The pane's and the native view's keys, the same wherever the leaf is
@@ -559,7 +590,7 @@ class DocumentSurface extends ChangeNotifier {
       _current = version;
       _hold(version.kept);
       _shown = version.source.sha256;
-      if (_sync == null) {
+      if (_sync == null && computerId.isEmpty) {
         _sync = newInkSync(backend: backend, path: path, machine: _machine);
         _sync!.changes.addListener(notifyListeners);
       }
@@ -725,9 +756,11 @@ class DocumentSurface extends ChangeNotifier {
     // this device keeps, which Settings → Storage counts and clears;
     // else the render cache. A byte first: the file's version, so
     // a copy already here isn't brought over the link again.
-    final cache = FileCache.of(backend);
+    final remote = computerId.isNotEmpty;
+    final cache = remote ? null : FileCache.of(backend);
     final first = await backend.readFile(
       path,
+      computerId: computerId,
       maxBytes: cache == null ? documentChunk : 1,
     );
     if (first.error.isNotEmpty) throw _Problem(first.error);
@@ -744,6 +777,7 @@ class DocumentSurface extends ChangeNotifier {
       // from before ranged reads.
       final next = await backend.readFile(
         path,
+        computerId: computerId,
         maxBytes: 1,
         offset: first.data.length,
       );
@@ -849,6 +883,7 @@ class DocumentSurface extends ChangeNotifier {
       if (!_disposed) notifyListeners();
       final chunk = await backend.readFile(
         path,
+        computerId: computerId,
         maxBytes: documentChunk,
         offset: offset,
         expectedSha256: sha,
@@ -1106,7 +1141,11 @@ class DocumentHost extends StatelessWidget {
     if (focus == null || agent == null) {
       return const ViewerProblem("Claktory can't show this kind of file here.");
     }
-    final surface = focus.documents.of(agent, leaf);
+    final surface = focus.documents.of(
+      agent,
+      leaf,
+      computerId: FilesOn.forFile(context, leaf.leaf.path),
+    );
     final store = AppScope.of(context).workspace;
     return _sealedOr(
       surface,
@@ -1141,7 +1180,10 @@ class DocumentHost extends StatelessWidget {
     if (focus == null) {
       return const ViewerProblem("Claktory can't show this kind of file here.");
     }
-    final surface = focus.documents.ofFile(path);
+    final surface = focus.documents.ofFile(
+      path,
+      computerId: FilesOn.forFile(context, path),
+    );
     return _sealedOr(
       surface,
       (context) => _Host(

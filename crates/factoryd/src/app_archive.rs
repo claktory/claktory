@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 use factory_protocol::v1;
 use serde::{Deserialize, Serialize};
 
+use crate::browser_host::MAC_BROWSER_APP as BROWSER_APP;
 use crate::channel::{APP_SOURCE, Tarball, download_checked};
 use crate::factory::{Factory, RequestError};
 
@@ -95,14 +96,15 @@ fn release_dir(releases: &Path, version: &str) -> Option<PathBuf> {
     (fine && dir.is_dir()).then_some(dir)
 }
 
-/// The `.app` bundle at the top of a release's folder.
+/// The `.app` bundle at the top of a release's folder, never Claktory
+/// Browser.app beside it.
 fn find_app(release: &Path) -> Option<String> {
     let entries = std::fs::read_dir(release).ok()?;
     let mut apps: Vec<String> = entries
         .filter_map(Result::ok)
         .filter(|entry| entry.path().is_dir())
         .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
-        .filter(|name| name.ends_with(".app"))
+        .filter(|name| name.ends_with(".app") && name != BROWSER_APP)
         .collect();
     apps.sort();
     apps.into_iter().next()
@@ -211,8 +213,9 @@ fn top_app(tarball: &Path) -> Result<String, String> {
     found.map_err(|error| unpack(&error))?.ok_or_else(|| "the Mac release has no app in it".to_owned())
 }
 
-/// The first `.app` at the archive's top level, reading only as far as it.
-/// An archive cut short after it (`Head`) still finds it.
+/// The first `.app` at the archive's top level but Claktory Browser.app,
+/// reading only as far as it. An archive cut short after it (`Head`) still
+/// finds it.
 fn first_app<R: Read>(mut archive: tar::Archive<R>) -> std::io::Result<Option<String>> {
     for entry in archive.entries()? {
         let entry = match entry {
@@ -226,7 +229,7 @@ fn first_app<R: Read>(mut archive: tar::Archive<R>) -> std::io::Result<Option<St
         });
         // "._Factory.app" is macOS's AppleDouble of the bundle's metadata,
         // which its tar hides.
-        if let Some(top) = top.filter(|top| top.ends_with(".app") && !top.starts_with("._")) {
+        if let Some(top) = top.filter(|top| top.ends_with(".app") && !top.starts_with("._") && top != BROWSER_APP) {
             return Ok(Some(top));
         }
     }
@@ -342,6 +345,32 @@ mod tests {
         assert_eq!(backoff(4), Duration::from_secs(2400));
         assert_eq!(backoff(8), BACKOFF_MOST);
         assert_eq!(backoff(u32::MAX), BACKOFF_MOST);
+    }
+
+    /// A release that carries Claktory Browser.app beside the app serves
+    /// the app, whichever comes first.
+    #[test]
+    fn a_release_with_claktory_browser_serves_the_claktory_app() {
+        let release = std::env::temp_dir().join(format!("factoryd-app-archive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&release);
+        for app in [BROWSER_APP, "Factory.app"] {
+            std::fs::create_dir_all(release.join(app).join("Contents")).expect("bundle");
+        }
+        assert_eq!(find_app(&release).as_deref(), Some("Factory.app"));
+        std::fs::remove_dir_all(release.join("Factory.app")).expect("removed");
+        assert_eq!(find_app(&release), None, "Claktory Browser alone is no app to serve");
+        let _ = std::fs::remove_dir_all(&release);
+
+        let mut archive = tar::Builder::new(Vec::new());
+        for app in [BROWSER_APP, "Factory.app"] {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_size(0);
+            header.set_mode(0o755);
+            archive.append_data(&mut header, format!("{app}/"), std::io::empty()).expect("entry");
+        }
+        let archive = archive.into_inner().expect("archive");
+        assert_eq!(first_app(tar::Archive::new(archive.as_slice())).expect("read").as_deref(), Some("Factory.app"));
     }
 
     /// A published Mac release, downloaded: `CLAKTORY_MAC_RELEASE=<file>

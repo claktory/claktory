@@ -487,3 +487,42 @@ async fn rivet_asks_to_share_a_website_only_on_a_card_that_shows_what_it_exposes
     assert!(refused.starts_with("Not while you've read"), "{refused}");
     assert!(view.workspace.pipe_shares.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn action_cards_asked_while_the_workspace_goes_out_are_kept_hidden_and_never_hang() {
+    const VALUE: &str = "tok-5521-q8Zr0nXbV3mK";
+    let dir = temp_dir();
+    std::fs::create_dir_all(dir.join("home")).expect("home");
+    let config = json!({"agents": [{"id": "rivet", "name": "Rivet", "model": MODEL, "effort": "off", "extensions": {"agents": {"admin": true}}}]});
+    std::fs::write(dir.join("home/config.json"), config.to_string()).expect("config");
+    let (addr, _factory) = start_with_models(&dir, std::sync::Arc::new(Scripted::signed_in())).await;
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    let secret = v1::CreateSecret {
+        name: "Deploy".into(),
+        entries: vec![v1::SecretEntry { variable: "TOKEN".into(), value: VALUE.into(), file: false }],
+        ..Default::default()
+    };
+    apply_request(&mut client, &mut view, Request::CreateSecret(secret)).await;
+    // Another device changes a setting over and over: each change sends the Workspace.
+    let busy = tokio::spawn(async move {
+        let (mut other, workspace, _) = Client::connect(addr).await;
+        let mut seen = View { workspace, ..View::default() };
+        for round in 0..200 {
+            let name = v1::UpdateSettings { user_name: Some(format!("Matt {round}")), ..Default::default() };
+            apply_request(&mut other, &mut seen, Request::UpdateSettings(name)).await;
+        }
+    });
+    let asked = async {
+        for round in 0..3 {
+            let args = json!({"on": true, "reason": format!("The key is {VALUE}, round {round}.")}).to_string();
+            call(&mut client, &mut view, "rivet", "models_auto_continue", &args).await;
+            let (seq, card) = cards(&view).pop().expect("a card");
+            assert_eq!(card.action_reason, format!("The key is [secret Deploy/TOKEN], round {round}."));
+            apply_request(&mut client, &mut view, Request::SelectAgent(v1::SelectAgent { agent_id: "rivet".into() })).await;
+            apply_request(&mut client, &mut view, answer(seq, true)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(120), asked).await.expect("Claktory kept answering");
+    tokio::time::timeout(std::time::Duration::from_secs(120), busy).await.expect("the other device kept being answered").expect("its task");
+}

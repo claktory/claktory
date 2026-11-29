@@ -6,6 +6,8 @@ license-file.workspace = true
 publish.workspace = true
 
 [dependencies]
+aws-lc-rs = "1.19"
+axum = "0.8"
 base64 = "0.23"
 # How providers charge an image (its size, not its bytes), for qa-model's usage.
 factory-agent = { path = "../factory-agent" }
@@ -20,9 +22,15 @@ prost = "0.14.6"
 prost-reflect = { version = "0.16.5", features = ["serde"] }
 regex = "1"
 serde_json = "1.0.154"
+sha2 = "0.11"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time"] }
 tokio-tungstenite = "0.30.0"
+url = "2"
 
 [build-dependencies]
 prost = "0.14.6"
 protox = "0.10.0"
+
+[dev-dependencies]
+iroh = { version = "=1.5.0", default-features = false, features = ["tls-ring", "fast-apple-datapath"] }
+iroh-relay = { version = "=1.5.0", default-features = false, features = ["server"] }

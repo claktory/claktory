@@ -77,7 +77,7 @@ async fn values_in_questions_answers_replies_alerts_and_proposals_are_kept_and_n
     assert!(matches!(replied, Body::Ack(_)), "{replied:?}");
 
     // A proposal to Rivet.
-    let proposal = format!(r#"{{"message": "Give Builder {ESCAPED}."}}"#);
+    let proposal = format!(r#"{{"title": "Give Builder the key", "message": "Give Builder {ESCAPED}."}}"#);
     let rivet = v1::UpdateAgent { agent_id: "rivet".into(), model: Some(MODEL.into()), effort: Some("off".into()), ..Default::default() };
     apply_request(&mut client, &mut view, client_message::Body::UpdateAgent(rivet)).await;
     run(&mut client, &mut view, &mut notes, "builder", &format!("call propose_to_rivet {proposal}")).await;

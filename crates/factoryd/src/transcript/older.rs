@@ -188,6 +188,15 @@ pub(super) fn encode(entries: &[Entry], bytes: &mut Vec<u8>) {
     }
 }
 
+/// An entries file made again (`Older::changed`), for the conversation in
+/// `dir` while its sections are still `was`.
+pub(super) struct Changed {
+    pub(super) dir: PathBuf,
+    pub(super) was: Arc<[Section]>,
+    pub(super) sections: Vec<Section>,
+    pub(super) bytes: Vec<u8>,
+}
+
 /// The older sections no longer held in memory, to read entries back from
 /// off the async threads: a snapshot, so it's read without the lock.
 #[derive(Clone)]
@@ -221,6 +230,17 @@ impl Older {
 
     /// The entries of section `at`, oldest first, as they show now.
     pub fn section(&self, at: usize) -> std::io::Result<Vec<Entry>> {
+        let mut entries = self.stored(at)?;
+        for entry in &mut entries {
+            if let Some(kept) = self.kept.get(&entry.seq) {
+                entry.clone_from(kept);
+            }
+        }
+        Ok(entries)
+    }
+
+    /// The entries of section `at` as the entries file has them.
+    fn stored(&self, at: usize) -> std::io::Result<Vec<Entry>> {
         let section = &self.sections[at];
         let mut file = std::fs::File::open(self.dir.join(ENTRIES))?;
         file.seek(SeekFrom::Start(section.offset))?;
@@ -229,7 +249,7 @@ impl Older {
         let mut read = &bytes[..];
         let mut entries = Vec::with_capacity(usize::try_from(section.count).unwrap_or(0));
         while !read.is_empty() {
-            let mut entry = Entry::decode_length_delimited(&mut read).map_err(std::io::Error::other)?;
+            let entry = Entry::decode_length_delimited(&mut read).map_err(std::io::Error::other)?;
             if entry.seq != section.first + entries.len() as u64 {
                 return Err(std::io::Error::other(format!(
                     "entry {} where {} was expected",
@@ -237,15 +257,36 @@ impl Older {
                     section.first + entries.len() as u64
                 )));
             }
-            if let Some(kept) = self.kept.get(&entry.seq) {
-                entry.clone_from(kept);
-            }
             entries.push(entry);
         }
         if entries.len() as u64 != section.count {
             return Err(std::io::Error::other(format!("{} entries where {} were expected", entries.len(), section.count)));
         }
         Ok(entries)
+    }
+
+    /// The entries file as it would be with `change` made to each entry,
+    /// and its sections in it: None when no entry changed. What the file
+    /// holds past them (sections held in memory instead) goes.
+    pub(super) fn changed(&self, mut change: impl FnMut(&mut Entry) -> bool) -> std::io::Result<Option<Changed>> {
+        let written = match std::fs::metadata(self.dir.join(ENTRIES)) {
+            Ok(meta) => meta.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(error),
+        };
+        let mut bytes = Vec::new();
+        let mut sections = Vec::with_capacity(self.sections.len());
+        let mut any = written > self.sections.last().map_or(0, |last| last.offset + last.bytes);
+        for (at, section) in self.sections.iter().enumerate() {
+            let mut entries = self.stored(at)?;
+            for entry in &mut entries {
+                any |= change(entry);
+            }
+            let offset = bytes.len() as u64;
+            encode(&entries, &mut bytes);
+            sections.push(Section { offset, bytes: bytes.len() as u64 - offset, ..section.clone() });
+        }
+        Ok(any.then(|| Changed { dir: self.dir.clone(), was: self.sections.clone(), sections, bytes }))
     }
 
     /// The entries of `seqs` there are.

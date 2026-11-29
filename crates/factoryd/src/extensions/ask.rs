@@ -193,6 +193,21 @@ pub(crate) const AWAITS: &str = "
 ALTER TABLE asks ADD COLUMN awaits INTEGER NOT NULL DEFAULT 0;
 ";
 
+/// The migration that let an agent offer the person a few answers to pick
+/// from (ask_person's choices): the choices as a JSON list (null for none),
+/// and the one the person answered with ('' until then, and without
+/// choices).
+pub(crate) const CHOICES: &str = "
+ALTER TABLE asks ADD COLUMN choices TEXT;
+ALTER TABLE asks ADD COLUMN choice TEXT NOT NULL DEFAULT '';
+";
+
+/// A question's choices: at least, at most, and the longest one, in
+/// characters.
+const MIN_CHOICES: usize = 2;
+const MAX_CHOICES: usize = 4;
+const MAX_CHOICE: usize = 40;
+
 /// One message of the talk on a card (#430), as kept.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct ThreadMessage {
@@ -286,9 +301,9 @@ const REVIEW_TEXT_LIMIT: u64 = 2_000_000;
 
 const PROMPT: &str = "# Asking the person\nWhen you're genuinely blocked on something only the person can give you (a decision that's theirs, an approval, access or information you can't get any other way), ask them with ask_person: they see a request they answer or dismiss, and you're told which in an event (a dismissal without a comment quietly, with whatever next wakes you). Never use it for questions your best judgment can settle: decide, carry on, and say what you chose in your report. Don't ask in your chat text instead: the person may never see it.\nOne question or one action per request, kept short: what to do, where, and how long. Several decisions are several requests, never a list in one, and a checklist item that waits on them is one concern: if it bundles several, split it into items first, each with its own request. Something that takes them several actions goes as steps in one request: they see one step at a time, the next only once the one before is done. When it's about an item on a checklist, give item.\nWhen they ask to be sent, shown or notified of a report, a write-up, a file or anything else to read, send it as a review request (ask_person with review): it waits in their Needs you, where a notification would disappear. show only opens it beside your conversation, in addition, never instead; notify_person is for news with nothing to read, and points at the request when there is one.\nWhen a question stops applying before they answer (you found the answer, the plan changed, it was settled elsewhere), take it back at once with ask_withdraw and a short reason, rather than leaving it to waste their time. That includes a question they answer in your chat instead of in its request: take the request back then, so they don't have to dismiss it too. When what you need changes but still needs them, change the request in place with ask_update instead of withdrawing it and asking again. When they answer a request with words that need an answer from you (a question back, a doubt), answer in the request with ask_reply, where they are, not in your chat.\nApprove always means the request as it reads when they tap it. So when your answer in a request changes what you ask, give the new title or body in that same ask_reply, and the request shows what they'd be approving. Say a request asks \"OK to spend up to $20 on a paid detector?\", they reply \"no paid tools\", and you propose a free one instead: answer with the new title \"OK to use the free detector?\" and a body that says so, never only the words, or their Approve still reads as the $20. If they approve or answer a request after your reply without the request changing, you're told the talk with it: act on where the talk ended, and ask in the request if that's unclear. A request that makes a change when approved (one that changes settings, a pipe, an app, clears a conversation) does exactly what it shows: it can't be changed or answered on, so to ask for something else, ask again.\nWhen their words in a request settle it (they told you what to do, and nothing waits on them any more), answer with ask_reply and resolve: true: your words close the request as talked through, instead of sending it back to wait in their Needs you.\nOn a procedure, their words on a step, or Can't do this, mean that step needs fixing or an answer, with nothing marked done: fix it in the same request with ask_reply and steps, or answer with text, rather than asking again. After Can't do this, find a way without them if they can't; if they won't, respect it and stop the request there with ask_reply's resolve.";
 
-const ABOUT: &str = "Ask the person something, as a request they answer or dismiss. Use it only when you're genuinely blocked on something only the person can give you: a decision that's theirs, an approval, access or information you can't get any other way. Never use it for questions your best judgment can settle: decide, carry on, and mention the choice in your report. One question or one action per request, never a list of decisions: several decisions are several requests, and at most 3 can wait at once. title: what you need, in a short line. body: what you need and why, standing alone (the person may read it hours later, away from your conversation); a command they should run on this computer goes in command instead; one for somewhere else goes in a fenced code block, which the request gives a Copy button. wants_text: true if you need a written answer; false (the default) if a yes, an approval, is enough. review: when the person asked to review or comment on a document, or to be sent, shown or notified of a report, a write-up or a file to read (text or Markdown up to 2 MB, an image, a video or a PDF up to 64 MB), ask with review: its path (absolute, or relative to your working folder), never a notification or show alone, and never having someone else show it; their request opens the file beside your conversation, their comments on it come to you, and the answer says how many they left. If you change the file while it waits, Claktory marks it updated by itself, so they review the file as it reads now; no ask_update needed for that. item: the checklist item it's about (12 for #12, or Ana#12): give it whenever the question is about an item on a checklist, since that's how it shows with the item in their Needs you; if they dismiss it, you're told what to do with the item, and Claktory can have you ask again later. steps: when they have to do several things in order (a procedure), the steps, each one short action (2 to 12 of them): the request shows one step at a time with Done and Can't do this, you're told of each in an event, and the next shows only once the one before is done; a step they can't do stops it. title says what it's all for, body introduces it; not with wants_text or review. command: a command for the person to run on this computer, as sh -c takes it (at most 4000 characters), in cwd (an absolute folder; yours unless given), stopped after timeout seconds (120 unless given, at most 600); title and body say why. Their request shows it exactly, with warnings where it's risky; Execute runs it once, as them, with no terminal (a password or host-key prompt fails), and you're told its exit code and what it printed. It goes alone, without wants_text, review, steps or item, and can't be changed: withdraw it and ask again. You're told their answer in an event, and a dismissal without a comment in a quiet one, which comes with whatever next wakes you; meanwhile carry on with whatever doesn't depend on it.";
+const ABOUT: &str = "Ask the person something, as a request they answer or dismiss. Use it only when you're genuinely blocked on something only the person can give you: a decision that's theirs, an approval, access or information you can't get any other way. Never use it for questions your best judgment can settle: decide, carry on, and mention the choice in your report. One question or one action per request, never a list of decisions: several decisions are several requests, and at most 3 can wait at once. title: what you need, in a short line. body: what you need and why, standing alone (the person may read it hours later, away from your conversation); a command they should run on this computer goes in command instead; one for somewhere else goes in a fenced code block, which the request gives a Copy button. wants_text: true if you need a written answer; false (the default) if a yes, an approval, is enough. review: when the person asked to review or comment on a document, or to be sent, shown or notified of a report, a write-up or a file to read (text or Markdown up to 2 MB, an image, a video or a PDF up to 64 MB), ask with review: its path (absolute, or relative to your working folder), never a notification or show alone, and never having someone else show it; their request opens the file beside your conversation, their comments on it come to you, and the answer says how many they left. If you change the file while it waits, Claktory marks it updated by itself, so they review the file as it reads now; no ask_update needed for that. item: the checklist item it's about (12 for #12, or Ana#12): give it whenever the question is about an item on a checklist, since that's how it shows with the item in their Needs you; if they dismiss it, you're told what to do with the item, and Claktory can have you ask again later. steps: when they have to do several things in order (a procedure), the steps, each one short action (2 to 12 of them): the request shows one step at a time with Done and Can't do this, you're told of each in an event, and the next shows only once the one before is done; a step they can't do stops it. Write web addresses in full, with https://, so they open as buttons. title says what it's all for, body introduces it; not with wants_text or review. choices: when the answer is one of a few options, those options (2 to 4, each at most 40 characters, such as \"Ship on Friday\" and \"Wait for QA\"): the request shows a button for each instead of Approve, and you're told which they chose, with their comment if they add one; not with wants_text, review or steps. command: a command for the person to run on this computer, as sh -c takes it (at most 4000 characters), in cwd (an absolute folder; yours unless given), stopped after timeout seconds (120 unless given, at most 600); title and body say why. Their request shows it exactly, with warnings where it's risky; Execute runs it once, as them, with no terminal (a password or host-key prompt fails), and you're told its exit code and what it printed. It goes alone, without wants_text, review, steps, choices or item, and can't be changed: withdraw it and ask again. You're told their answer in an event, and a dismissal without a comment in a quiet one, which comes with whatever next wakes you; meanwhile carry on with whatever doesn't depend on it.";
 
-const UPDATE_ABOUT: &str = "Change one of your questions still waiting for the person, in place, when what you need changes but still needs them: a detail was wrong, the plan moved, a step changed. A change to the file a review question shows needs none: Claktory marks the question updated by itself once the file stops changing. id: the question's id, which its result gave; then only what changes: title, body, wants_text or review (\"\" for none) on a question, steps on a procedure (one with steps stays one, and one without can't get them); reason: optional, why it changed, in a short line they read in the request (at most 300 characters). Their request redraws where it is, marked updated, without counting again or notifying them again; an answer they gave to the old version is refused, so they look again. On a procedure, the steps already done stay done while their text is unchanged; from the first changed step on, they're asked again. At most 10 changes per card: change it only when it matters, and take back one that no longer applies with ask_withdraw instead. You can change only your own questions.";
+const UPDATE_ABOUT: &str = "Change one of your questions still waiting for the person, in place, when what you need changes but still needs them: a detail was wrong, the plan moved, a step changed. A change to the file a review question shows needs none: Claktory marks the question updated by itself once the file stops changing. id: the question's id, which its result gave; then only what changes: title, body, wants_text or review (\"\" for none) on a question (only title and body on one with choices), steps on a procedure (one with steps stays one, and one without can't get them); reason: optional, why it changed, in a short line they read in the request (at most 300 characters). Their request redraws where it is, marked updated, without counting again or notifying them again; an answer they gave to the old version is refused, so they look again. On a procedure, the steps already done stay done while their text is unchanged; from the first changed step on, they're asked again. At most 10 changes per card: change it only when it matters, and take back one that no longer applies with ask_withdraw instead. You can change only your own questions.";
 
 const REPLY_ABOUT: &str = "Answer what the person wrote in one of your requests (a reply, or their comment on approving or dismissing it), in the request, where they are: in Needs you or your conversation, rather than in your chat, which they may not be reading. id: the question's id; text: your answer, short and standing alone (Markdown, at most 4000 characters); title, body or steps: the request's new ones whenever your answer changes what you ask, since Approve always means the request as it reads: a request left unchanged still asks its old words (a procedure keeps the steps already done while unchanged, and asks again one they couldn't do). If they then approve or answer it unchanged, you're told the talk with it: act on where it ended. On a procedure they replied on, or couldn't do a step of, steps with that step rewritten fixes it, and the request opens again at that step; text alone answers them there. The request keeps the talk (their words, then yours), opens again in their Needs you as a new question does (a procedure on its way, answered on a step's comment, stays at its step and comes back to the top), and they answer it, reply again, or resolve it (talked through, with no decision); you're told which. Only after they wrote something, or couldn't do a step, never in a request that makes a change when approved: it does exactly what it shows, so ask again instead. resolve: true when their words settle it, so nothing waits on them any more: your answer closes the request as talked through (Resolved, as their own Resolve does) instead of opening it again; it stays in the request, History shows you closed it, and nothing is approved or run (in a request they already approved or dismissed, the decision stands and your words are only added). Not with title, body or steps. If the talk started other work, say so in your answer (\"Started: a separate plan for X.\"). It shares a request's 10 changes with ask_update.";
 
@@ -316,6 +331,7 @@ impl Extension for Ask {
                 "review": {"type": "string"},
                 "item": {"type": "string"},
                 "steps": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": MIN_STEPS, "maxItems": MAX_STEPS},
+                "choices": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": MIN_CHOICES, "maxItems": MAX_CHOICES},
                 "command": {"type": "string", "minLength": 1},
                 "cwd": {"type": "string"},
                 "timeout": {"type": "integer", "minimum": 1, "maximum": crate::command_cards::MAX_TIMEOUT},
@@ -388,6 +404,9 @@ struct AskArgs {
     item: Option<String>,
     #[serde(default)]
     steps: Option<Vec<String>>,
+    /// The answers the person picks from (`checked_choices`).
+    #[serde(default)]
+    choices: Option<Vec<String>>,
     /// A command for the person to run on this computer (Execute,
     /// `crate::command_cards`), its folder and its time limit in seconds.
     #[serde(default)]
@@ -451,6 +470,11 @@ fn ask(factory: &Arc<Factory>, agent: &str, args: AskArgs) -> Result<ToolResult,
             );
         }
     }
+    let given: Vec<String> = args.choices.as_deref().unwrap_or_default().iter().map(|choice| written(factory, agent, choice)).collect();
+    let choices = checked_choices(&given)?;
+    if !choices.is_empty() && (args.wants_text || !steps.is_empty() || args.review.as_deref().is_some_and(|path| !path.trim().is_empty())) {
+        return Err("choices go without wants_text, review and steps: the person answers by picking one. Nothing was asked.".to_owned());
+    }
     let person = {
         let inner = factory.lock();
         super::caller(&inner.config, agent)?;
@@ -461,7 +485,7 @@ fn ask(factory: &Arc<Factory>, agent: &str, args: AskArgs) -> Result<ToolResult,
         None => String::new(),
     };
     // What the file reads as now: the card follows it (`file_changed`).
-    let seen = crate::review_watch::fingerprint(&review);
+    let seen = crate::computers::files::fingerprint_of(factory, agent, &review);
     // The checklist item it's about (#279): a dismissal can have it asked
     // again, and the person sees the item with the card in Needs you. A
     // question naming none, right after the one item it blocked on the
@@ -500,7 +524,7 @@ fn ask(factory: &Arc<Factory>, agent: &str, args: AskArgs) -> Result<ToolResult,
             }
         }
         db.execute(
-            "INSERT INTO asks (agent, title, body, wants_text, created, state, answer, taint, review, item, steps, review_seen) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', '', ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO asks (agent, title, body, wants_text, created, state, answer, taint, review, item, steps, review_seen, choices) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', '', ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 agent,
                 title,
@@ -511,7 +535,8 @@ fn ask(factory: &Arc<Factory>, agent: &str, args: AskArgs) -> Result<ToolResult,
                 review,
                 item,
                 (!steps.is_empty()).then(|| serde_json::to_string(&steps).unwrap_or_default()),
-                seen
+                seen,
+                (!choices.is_empty()).then(|| serde_json::to_string(&choices).unwrap_or_default())
             ],
         )
         .map_err(|error| format!("Couldn't record the question: {error}"))?;
@@ -528,10 +553,18 @@ fn ask(factory: &Arc<Factory>, agent: &str, args: AskArgs) -> Result<ToolResult,
             ));
         }
     };
+    if !review.is_empty() {
+        // Its file is watched as a pane's is (`annotations::monitor`).
+        factory.wake_loops();
+    }
     let said = if !steps.is_empty() {
         format!(
             "Asked {person} to go through {} steps: their request shows one at a time, the next once the one before is done. You're told of each in an event, and if they can't do one, which stops it; meanwhile carry on with whatever doesn't depend on it.",
             steps.len()
+        )
+    } else if !choices.is_empty() {
+        format!(
+            "Asked {person}: they see it as a request with a button for each of your choices, or to dismiss. You'll be told which they chose in an event; meanwhile carry on with whatever doesn't depend on it."
         )
     } else if review.is_empty() {
         format!(
@@ -561,6 +594,9 @@ fn ask(factory: &Arc<Factory>, agent: &str, args: AskArgs) -> Result<ToolResult,
     if !steps.is_empty() {
         details["steps"] = steps.iter().map(|step| step.text.clone()).collect::<Vec<_>>().into();
     }
+    if !choices.is_empty() {
+        details["choices"] = choices.into();
+    }
     Ok(ToolResult::text(said, details))
 }
 
@@ -568,15 +604,17 @@ fn ask(factory: &Arc<Factory>, agent: &str, args: AskArgs) -> Result<ToolResult,
 /// this computer with one tap, or dismisses it. Refused from an agent that
 /// has read from outside, or is limited to a pipe.
 fn ask_to_run(factory: &Arc<Factory>, agent: &str, args: AskArgs, title: &str, body: &str, command: &str) -> Result<ToolResult, String> {
-    if args.wants_text || args.review.is_some() || args.steps.is_some() || args.item.is_some() {
-        return Err("command goes alone: without wants_text, review, steps or item. Nothing was asked.".to_owned());
+    if args.wants_text || args.review.is_some() || args.steps.is_some() || args.choices.is_some() || args.item.is_some() {
+        return Err("command goes alone: without wants_text, review, steps, choices or item. Nothing was asked.".to_owned());
     }
-    let (person, folder) = {
-        let inner = factory.lock();
-        let config = super::caller(&inner.config, agent)?;
-        let folder = crate::runner::places(&factory.home, &inner.config, config, &[]).folder;
-        (inner.config.person().to_owned(), folder)
+    let there = factory.computers.there(factory, agent);
+    let config = factory.lock().config.clone();
+    let me = super::caller(&config, agent)?;
+    let folder = match &there {
+        Some(there) => crate::computers::calls::places(factory, there, &config, me).folder,
+        None => crate::runner::places(&factory.home, &config, me, &[]).folder,
     };
+    let person = config.person().to_owned();
     if factory.pipes.contained(agent) {
         return Err(format!("You can't ask {person} to run a command. Nothing was asked."));
     }
@@ -587,7 +625,11 @@ fn ask_to_run(factory: &Arc<Factory>, agent: &str, args: AskArgs, title: &str, b
         ));
     }
     let cwd = args.cwd.as_deref().map(str::trim).filter(|cwd| !cwd.is_empty()).map_or(folder, std::path::PathBuf::from);
-    let prepared = crate::command_cards::prepare(command, &cwd, args.timeout).map_err(|why| format!("{why} Nothing was asked."))?;
+    let prepared = match &there {
+        Some(there) => crate::command_cards::prepare_there(command, &cwd, args.timeout, there),
+        None => crate::command_cards::prepare(command, &cwd, args.timeout),
+    }
+    .map_err(|why| format!("{why} Nothing was asked."))?;
     let action = serde_json::to_string(&crate::card_actions::Action::Execute(Box::new(prepared.clone())))
         .map_err(|error| format!("Couldn't record the question: {error}"))?;
     let id = {
@@ -616,6 +658,31 @@ fn ask_to_run(factory: &Arc<Factory>, agent: &str, args: AskArgs, title: &str, b
     Ok(ToolResult::text(said, details))
 }
 
+/// ask_person's choices as the agent gives them, trimmed, or why not: none,
+/// or MIN_CHOICES to MAX_CHOICES different ones of at most MAX_CHOICE
+/// characters each, with nothing a card wouldn't show.
+fn checked_choices(given: &[String]) -> Result<Vec<String>, String> {
+    let choices: Vec<String> = given.iter().map(|choice| choice.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+    if choices.is_empty() {
+        return Ok(choices);
+    }
+    if !(MIN_CHOICES..=MAX_CHOICES).contains(&choices.len()) {
+        return Err(format!(
+            "choices: give {MIN_CHOICES} to {MAX_CHOICES} of them; a yes or no is an ordinary question, without choices. Nothing was asked."
+        ));
+    }
+    if choices.iter().any(|choice| choice.is_empty() || choice.chars().count() > MAX_CHOICE) {
+        return Err(format!("Keep each choice to {MAX_CHOICE} characters or fewer; put the detail in the body. Nothing was asked."));
+    }
+    if choices.iter().enumerate().any(|(at, choice)| choices[..at].iter().any(|before| before.eq_ignore_ascii_case(choice))) {
+        return Err("choices: each must differ from the others. Nothing was asked.".to_owned());
+    }
+    if let Some(why) = choices.iter().find_map(|choice| crate::card_text::unseen("A choice", choice)) {
+        return Err(format!("{why} Nothing was asked."));
+    }
+    Ok(choices)
+}
+
 /// The file a review ask names, absolute, or why not: one the agent may
 /// read (its file tools reach it) and comments work on.
 fn review_file(factory: &Arc<Factory>, agent: &str, asked: &str) -> Result<String, String> {
@@ -628,20 +695,27 @@ fn review_file(factory: &Arc<Factory>, agent: &str, asked: &str) -> Result<Strin
         _ => asked.strip_prefix("~/").map_or_else(|| std::path::PathBuf::from(asked), |rest| home.join(rest)),
     };
     let path = if path.is_absolute() { path } else { places.folder.join(path) };
-    let Ok(path) = std::fs::canonicalize(&path) else {
-        return Err(format!("There's no file {}. Nothing was asked.", path.display()));
+    let there = factory.computers.there(factory, agent);
+    let content = match &there {
+        // Its worker reads only its agents' files there.
+        Some(there) => crate::computers::files::read_blocking(factory, &there.computer, &path, 512),
+        None => {
+            let Ok(path) = std::fs::canonicalize(&path) else {
+                return Err(format!("There's no file {}. Nothing was asked.", path.display()));
+            };
+            let real = |dir: &std::path::PathBuf| std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+            let roots: Vec<std::path::PathBuf> =
+                std::iter::once(&places.folder).chain(&places.extra_dirs).chain(&places.read_only).map(real).collect();
+            if !roots.iter().any(|root| path.starts_with(root)) {
+                return Err(format!(
+                    "{} isn't in your folders, so you can't read it: ask about a file you can read. Nothing was asked.",
+                    path.display()
+                ));
+            }
+            crate::extensions::viewer::read_file(&path.display().to_string(), 0, 512)
+        }
     };
-    let real = |dir: &std::path::PathBuf| std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
-    let roots: Vec<std::path::PathBuf> =
-        std::iter::once(&places.folder).chain(&places.extra_dirs).chain(&places.read_only).map(real).collect();
-    if !roots.iter().any(|root| path.starts_with(root)) {
-        return Err(format!(
-            "{} isn't in your folders, so you can't read it: ask about a file you can read. Nothing was asked.",
-            path.display()
-        ));
-    }
-    let shown = path.display().to_string();
-    let content = crate::extensions::viewer::read_file(&shown, 0, 512);
+    let shown = content.path.clone();
     if !content.error.is_empty() {
         return Err(format!("{}. Nothing was asked.", content.error.trim_end_matches('.')));
     }
@@ -724,6 +798,12 @@ pub(crate) fn asked(tool: &str, is_error: bool, details: &serde_json::Value) -> 
             seen_sha256: since.get("seen_sha256").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned(),
             diffable: since.get("diffable").and_then(serde_json::Value::as_bool).unwrap_or(false),
         }),
+        choices: details
+            .get("choices")
+            .and_then(serde_json::Value::as_array)
+            .map(|choices| choices.iter().filter_map(serde_json::Value::as_str).map(str::to_owned).collect())
+            .unwrap_or_default(),
+        choice: String::new(),
     })
 }
 
@@ -789,14 +869,18 @@ struct Row {
     /// A review whose file reads otherwise than when the person last
     /// answered on it (`crate::review_since`).
     since: Option<v1::ReviewSince>,
+    /// The answers the person picks from; empty for none.
+    choices: Vec<String>,
+    /// The one they answered with; '' until then, and without choices.
+    choice: String,
 }
 
-const COLUMNS: &str = "id, title, body, wants_text, state, answer, decided, taint, review, created, answer_attachments, item, steps, replied, clears, clears_incarnation, reason, revision, updated, update_reason, action, action_description, action_reason, talk, resolved, action_error, file_updates, update_note, awaits, \
+const COLUMNS: &str = "id, title, body, wants_text, state, answer, decided, taint, review, created, answer_attachments, item, steps, replied, clears, clears_incarnation, reason, revision, updated, update_reason, action, action_description, action_reason, talk, resolved, action_error, file_updates, update_note, awaits, choices, choice, \
      (SELECT at FROM review_seen WHERE review_seen.path = asks.review AND asks.review_seen != '' AND review_seen.print != asks.review_seen), \
      (SELECT print FROM review_seen WHERE review_seen.path = asks.review AND asks.review_seen != '' AND review_seen.print != asks.review_seen), \
      (SELECT text IS NOT NULL FROM review_seen WHERE review_seen.path = asks.review AND asks.review_seen != '' AND review_seen.print != asks.review_seen)";
 /// The column after COLUMNS, for a query that reads one more.
-const AFTER_COLUMNS: usize = 32;
+const AFTER_COLUMNS: usize = 34;
 
 fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     Ok(Row {
@@ -830,7 +914,9 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         file_updates: row.get(26)?,
         update_note: row.get(27)?,
         awaits: row.get(28)?,
-        since: crate::review_since::since(row.get(29)?, row.get(30)?, row.get(31)?),
+        choices: row.get::<_, Option<String>>(29)?.and_then(|choices| serde_json::from_str(&choices).ok()).unwrap_or_default(),
+        choice: row.get(30)?,
+        since: crate::review_since::since(row.get(31)?, row.get(32)?, row.get(33)?),
     })
 }
 
@@ -962,6 +1048,8 @@ impl Row {
             code: self.handoff().is_some_and(|handoff| handoff.kind == v1::ErrandHandoffKind::Code as i32),
             awaits_agent: self.awaits_agent(),
             review_since: self.since.clone().filter(|_| self.state == "pending"),
+            choices: self.choices.clone(),
+            choice: self.choice.clone(),
         }
     }
 
@@ -1258,6 +1346,21 @@ async fn answer_card(factory: &Arc<Factory>, request: &v1::AnswerAsk, device: &s
     }
     // Its talk, when approving or answering it agrees with where it ended.
     let follows = deciding && ask.follows_talk();
+    // A card with choices: approving it is picking one of them.
+    let choice = request.choice.trim();
+    if ask.choices.is_empty() {
+        if !choice.is_empty() {
+            return Err(RequestError::Ask("This question has no choices.".to_owned()));
+        }
+    } else if !deciding {
+        if !choice.is_empty() {
+            return Err(RequestError::Ask("Tap a choice to answer with it, or dismiss or reply without one.".to_owned()));
+        }
+    } else if choice.is_empty() {
+        return Err(RequestError::Ask(format!("Pick one of its choices: {}. Or reply in words.", choices_listed(&ask.choices))));
+    } else if !ask.choices.iter().any(|offered| offered == choice) {
+        return Err(RequestError::Ask("That isn't one of its choices: look at the request again.".to_owned()));
+    }
     let text = request.text.trim();
     // A reply (#370 Submit): the person's words, neither a yes nor a no.
     if request.reply {
@@ -1400,12 +1503,13 @@ async fn answer_card(factory: &Arc<Factory>, request: &v1::AnswerAsk, device: &s
     let decided = now_ms();
     // Kept only if nothing answered or changed it meanwhile.
     let claimed = factory.store.db().execute(
-        "UPDATE asks SET state = ?2, answer = ?3, decided = ?4, answer_attachments = ?5, replied = ?6, awaits = ?6 WHERE id = ?1 AND state = 'pending' AND revision = ?7",
-        params![number, state, answer, decided, stored, request.reply, ask.revision],
+        "UPDATE asks SET state = ?2, answer = ?3, decided = ?4, answer_attachments = ?5, replied = ?6, awaits = ?6, choice = ?8 WHERE id = ?1 AND state = 'pending' AND revision = ?7",
+        params![number, state, answer, decided, stored, request.reply, ask.revision, choice],
     )?;
     if claimed == 0 {
         return Err(RequestError::Ask(lost_claim(factory, number)));
     }
+    ask.choice = choice.to_owned();
     // Saved: Claktory's copy goes.
     if codes.is_some() {
         crate::errands::code::drop_codes(factory, number);
@@ -1504,6 +1608,15 @@ async fn answer_card(factory: &Arc<Factory>, request: &v1::AnswerAsk, device: &s
     }
     factory.deliver_event(agent, text, told_event(&ask, comments, summary));
     Ok(())
+}
+
+/// `choices` as a card's refusal names them: "A", "B" or "C".
+fn choices_listed(choices: &[String]) -> String {
+    let quoted: Vec<String> = choices.iter().map(|choice| format!("\"{choice}\"")).collect();
+    match quoted.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        _ => quoted.concat(),
+    }
 }
 
 /// What a recovery-codes card takes.
@@ -1640,8 +1753,9 @@ async fn review_moved(factory: &Arc<Factory>, agent: &str, ask: &Row) -> bool {
     if seen.is_empty() {
         return false;
     }
-    let path = ask.review.clone();
-    let Ok(print) = tokio::task::spawn_blocking(move || crate::review_watch::fingerprint(&path)).await else { return false };
+    let (path, owner, factory_now) = (ask.review.clone(), agent.to_owned(), factory.clone());
+    let fingerprint = move || crate::computers::files::fingerprint_of(&factory_now, &owner, &path);
+    let Ok(print) = tokio::task::spawn_blocking(fingerprint).await else { return false };
     if print.is_empty() || print == seen {
         return false;
     }
@@ -1919,6 +2033,8 @@ pub(crate) fn ask_to_approve_with(
     // Read a pipe or a web page: the card says so, and where from.
     let routes = crate::pipes::agents::routes(factory, asker);
     let taint = (!routes.is_empty()).then(|| crate::pipes::agents::routes_json(&routes));
+    // Hidden before the database is taken, so its guard holds no other lock.
+    let (title, body, reason) = (written(factory, asker, title), written(factory, asker, body), written(factory, asker, reason));
     let db = factory.store.db();
     let couldnt = |error: rusqlite::Error| format!("Couldn't ask: {error}");
     let waiting: i64 =
@@ -1942,13 +2058,13 @@ pub(crate) fn ask_to_approve_with(
         "INSERT INTO asks (agent, title, body, wants_text, created, state, answer, taint, action, action_description, action_reason) VALUES (?1, ?2, ?3, 0, ?4, 'pending', '', ?5, ?6, ?7, ?8)",
         params![
             asker,
-            written(factory, asker, title),
-            written(factory, asker, body),
+            title,
+            body,
             now_ms(),
             taint.as_ref().map(serde_json::Value::to_string),
             action,
             description,
-            written(factory, asker, reason)
+            reason
         ],
     )
     .map_err(couldnt)?;
@@ -2268,6 +2384,11 @@ fn update(factory: &Arc<Factory>, agent: &str, args: UpdateArgs) -> Result<ToolR
             "Question {number} is a procedure: change its title, body or steps; it takes no wants_text or review. Nothing was changed."
         ));
     }
+    if !ask.choices.is_empty() && (args.wants_text == Some(true) || args.review.as_deref().is_some_and(|path| !path.trim().is_empty())) {
+        return Err(format!(
+            "Question {number} has choices, so it's answered by picking one: change its title or body, or take it back and ask without choices. Nothing was changed."
+        ));
+    }
     if !procedure && args.steps.is_some() {
         return Err(format!(
             "Question {number} has no steps, so it can't be given any: change its title, body, wants_text or review, or take it back and ask with steps. Nothing was changed."
@@ -2319,7 +2440,7 @@ fn update(factory: &Arc<Factory>, agent: &str, args: UpdateArgs) -> Result<ToolR
     let now = now_ms();
     let steps = (!changed.steps.is_empty()).then(|| serde_json::to_string(&changed.steps).unwrap_or_default());
     // The card shows its file as it reads now.
-    let seen = crate::review_watch::fingerprint(&changed.review);
+    let seen = crate::computers::files::fingerprint_of(factory, agent, &changed.review);
     // Kept only if the person didn't answer it, nor the agent change it, meanwhile.
     let claimed = factory
         .store
@@ -2615,7 +2736,7 @@ fn reply(factory: &Arc<Factory>, agent: &str, args: ReplyArgs) -> Result<ToolRes
     let update_note = if edited { String::new() } else { ask.update_note.clone() };
     // A review opens again on its file as it reads now: what the agent
     // changed before answering comes with its answer, not after it.
-    let seen = crate::review_watch::fingerprint(&ask.review);
+    let seen = crate::computers::files::fingerprint_of(factory, agent, &ask.review);
     // Kept only if nothing else opened or changed it meanwhile.
     let claimed = factory
         .store
@@ -3106,6 +3227,16 @@ fn told(person: &str, ask: &Row, comments: Option<i64>, on: &str, talk: Option<&
             );
         }
         let comment = if ask.answer.is_empty() { String::new() } else { format!("\n\nTheir comment:\n\n{}", ask.answer) };
+        if !ask.choice.is_empty() {
+            let choice = &ask.choice;
+            return (
+                format!("{person} chose \"{choice}\" for \"{title}\" after your reply on it."),
+                format!(
+                    "{person} chose \"{choice}\" for your question \"{title}\" after your last reply in its request, without the request changing: read their choice with the talk it follows; if it's unclear what they meant, ask in the request with {REPLY_TOOL} (id {}).\n\n{talked}{comment}{asked}",
+                    ask.id
+                ),
+            );
+        }
         return (
             format!("{person} approved \"{title}\" after your reply on it."),
             format!(
@@ -3126,6 +3257,11 @@ fn told(person: &str, ask: &Row, comments: Option<i64>, on: &str, talk: Option<&
                 )
             };
             (format!("{person} dismissed your question \"{}\".", ask.title), said)
+        }
+        (_, comment) if !ask.choice.is_empty() => {
+            let (title, choice) = (&ask.title, &ask.choice);
+            let comment = if comment.is_empty() { String::new() } else { format!(" Their comment:\n\n{comment}") };
+            (format!("{person} chose \"{choice}\" for \"{title}\"."), format!("{person} answered your question \"{title}\": they chose \"{choice}\".{comment}{asked}"))
         }
         (_, "") => (
             format!("{person} approved \"{}\".", ask.title),
@@ -3286,7 +3422,7 @@ mod tests {
     #[test]
     fn a_drawing_kept_under_a_second_name_still_names_its_page() {
         let drawn =
-            |name: &str| factory_agent::Attachment { path: format!("/u/{name}"), name: name.to_owned(), size: 1, mime: String::new() };
+            |name: &str| factory_agent::Attachment { path: format!("/u/{name}"), name: name.to_owned(), size: 1, mime: String::new(), there: String::new() };
         let said = super::drawings("Matt", &[drawn("field-guide-p1 2.png"), drawn("field-guide-p3.png")]);
         assert!(said.starts_with("\n\nMatt drew on 2 pages (pages 1 and 3)"), "{said}");
     }
@@ -3326,6 +3462,8 @@ mod tests {
             update_note: String::new(),
             awaits: false,
             since: None,
+            choices: Vec::new(),
+            choice: String::new(),
         }
     }
 

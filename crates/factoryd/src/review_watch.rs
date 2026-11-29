@@ -71,6 +71,27 @@ fn stamp(path: &Path) -> Option<(u64, SystemTime)> {
     Some((meta.len(), meta.modified().ok()?))
 }
 
+/// Each card's file's stamp: here, or asked of its agent's computer, once
+/// for all of that computer's.
+fn stamps(factory: &Factory, cards: &[crate::extensions::ask::WaitingReview]) -> Vec<Option<(u64, SystemTime)>> {
+    let mut stamps: Vec<Option<(u64, SystemTime)>> = vec![None; cards.len()];
+    let mut elsewhere: HashMap<String, Vec<usize>> = HashMap::new();
+    for (at, card) in cards.iter().enumerate() {
+        match factory.computers.there(factory, &card.agent) {
+            Some(there) => elsewhere.entry(there.computer).or_default().push(at),
+            None => stamps[at] = stamp(Path::new(&card.review)),
+        }
+    }
+    for (computer, ats) in elsewhere {
+        let paths: Vec<PathBuf> = ats.iter().map(|at| PathBuf::from(&cards[*at].review)).collect();
+        let Some(read) = crate::computers::files::stamps_of(factory, &computer, &paths) else { continue };
+        for (at, read) in ats.into_iter().zip(read) {
+            stamps[at] = read.map(|(size, ms)| (size, SystemTime::UNIX_EPOCH + Duration::from_millis(u64::try_from(ms).unwrap_or(0))));
+        }
+    }
+    stamps
+}
+
 /// What it knows of a waiting card's file.
 struct Watched {
     stamp: Option<(u64, SystemTime)>,
@@ -106,9 +127,9 @@ fn look(factory: &Arc<Factory>, mut watched: HashMap<i64, Watched>) -> HashMap<i
         }
     };
     watched.retain(|id, _| cards.iter().any(|card| card.id == *id));
+    let stamps = stamps(factory, &cards);
     let now = Instant::now();
-    for card in cards {
-        let stamp = stamp(Path::new(&card.review));
+    for (card, stamp) in cards.into_iter().zip(stamps) {
         let watch = watched.entry(card.id).or_insert(Watched { stamp, since: now, compared: false });
         if watch.stamp != stamp {
             (watch.stamp, watch.since, watch.compared) = (stamp, now, false);
@@ -118,7 +139,7 @@ fn look(factory: &Arc<Factory>, mut watched: HashMap<i64, Watched>) -> HashMap<i
             continue;
         }
         watch.compared = true;
-        let print = fingerprint(&card.review);
+        let print = crate::computers::files::fingerprint_of(factory, &card.agent, &card.review);
         if print.is_empty() || print == card.seen {
             continue;
         }

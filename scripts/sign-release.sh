@@ -57,10 +57,13 @@ if [[ -z "$DIR" || ! -f "$DIR/factoryd" ]]; then
   echo "usage: scripts/sign-release.sh RELEASE_DIR [--dry-run | --notarize-only]" >&2
   exit 2
 fi
-APP="$(find "$DIR" -maxdepth 1 -name '*.app' -type d | head -1)"
+APP="$(find "$DIR" -maxdepth 1 -name '*.app' ! -name 'Claktory Browser.app' -type d | head -1)"
 [[ -n "$APP" ]] || { echo "$DIR has no app" >&2; exit 2; }
 SUPERVISOR="$DIR/supervisor/Claktory Agents.app"
 [[ -d "$SUPERVISOR" ]] || SUPERVISOR=""
+BROWSER="$DIR/Claktory Browser.app"
+[[ -d "$BROWSER" ]] || BROWSER=""
+BROWSER_RUNNER="${BROWSER:+$BROWSER/Contents/Helpers/claktory-browser-runner}"
 APPS_HOST="$DIR/claktory-apps"
 [[ -f "$APPS_HOST" ]] || APPS_HOST=""
 SPEECH="$DIR/claktory-speech"
@@ -94,7 +97,7 @@ if $NOTARIZE_ONLY; then
   IDENTITY="$(codesign -dvv "$DIR/factoryd" 2>&1 | sed -n 's/^Authority=\(Developer ID Application: .*\)$/\1/p' | head -1)"
   [[ -n "$IDENTITY" ]] || { echo "$DIR/factoryd isn't signed with a Developer ID" >&2; exit 1; }
   [[ "$IDENTITY" == *"($CLAKTORY_TEAM_ID)" ]] || { echo "$DIR isn't signed by team CLAKTORY_TEAM_ID" >&2; exit 1; }
-  for code in "$APP" ${SUPERVISOR:+"$SUPERVISOR"} ${APPS_HOST:+"$APPS_HOST"} ${SPEECH:+"$SPEECH"} ${VIDEO:+"$VIDEO"} ${RG:+"$RG"} ${JQ:+"$JQ"}; do
+  for code in "$APP" ${SUPERVISOR:+"$SUPERVISOR"} ${BROWSER:+"$BROWSER" "$BROWSER_RUNNER"} ${APPS_HOST:+"$APPS_HOST"} ${SPEECH:+"$SPEECH"} ${VIDEO:+"$VIDEO"} ${RG:+"$RG"} ${JQ:+"$JQ"}; do
     info="$(codesign -dvv "$code" 2>&1)"
     [[ "$(sed -n 's/^Authority=\(Developer ID Application: .*\)$/\1/p' <<<"$info" | head -1)" == "$IDENTITY" ]] ||
       { echo "${code#"$DIR"/} isn't signed by $IDENTITY" >&2; exit 1; }
@@ -180,6 +183,16 @@ if [[ -n "$SUPERVISOR" ]]; then
   sign "$SUPERVISOR"
   codesign --verify --strict --deep "$SUPERVISOR"
 fi
+# Claktory Browser.app (scripts/lib.sh make_browser_app), inside out: its
+# runner on its own first, as dev.factory.browser.runner (the requirement the
+# daemon checks its copy against, with this team), then the app, whose
+# identity is its bundle's (dev.factory.browser). No entitlements in either.
+if [[ -n "$BROWSER" ]]; then
+  sign --identifier dev.factory.browser.runner "$BROWSER_RUNNER"
+  sign "$BROWSER"
+  codesign --verify --strict --deep "$BROWSER"
+  codesign --verify --strict -R="identifier \"dev.factory.browser.runner\"" "$BROWSER_RUNNER"
+fi
 # The helpers in the app (scripts/lib.sh add_helpers) are the release's own,
 # just signed: the same bytes as the ones beside the app.
 HELPERS="$APP/Contents/Helpers"
@@ -257,7 +270,7 @@ if bad:
     sys.exit(sys.argv[1] + " carries " + bad + ": code with it can be injected into, so the backend could not trust it; not releasing")
 ' "${code#"$DIR"/}" "$INJECTABLE" || exit 1
 done < <(
-  { printf '%s\0' "$APP" "$DIR/factoryd" ${SUPERVISOR:+"$SUPERVISOR"} ${APPS_HOST:+"$APPS_HOST"} ${SPEECH:+"$SPEECH"} ${VIDEO:+"$VIDEO"}
+  { printf '%s\0' "$APP" "$DIR/factoryd" ${SUPERVISOR:+"$SUPERVISOR"} ${BROWSER:+"$BROWSER" "$BROWSER_RUNNER"} ${APPS_HOST:+"$APPS_HOST"} ${SPEECH:+"$SPEECH"} ${VIDEO:+"$VIDEO"}
     find "$APP/Contents" \( -name '*.app' -o -name '*.framework' -o -name '*.dylib' -o -type f -perm -u+x \) -print0 2>/dev/null; }
 )
 echo "no signed code in it allows injection (library validation, dyld variables, get-task-allow)"
@@ -277,6 +290,7 @@ if [[ -n "$JQ" ]]; then mkdir -p "$STAGE/release/tools"; cp "$JQ" "$STAGE/releas
 if [[ -n "$SUPERVISOR" ]]; then
   ditto "$SUPERVISOR" "$STAGE/release/supervisor/$(basename "$SUPERVISOR")"
 fi
+if [[ -n "$BROWSER" ]]; then ditto "$BROWSER" "$STAGE/release/$(basename "$BROWSER")"; fi
 ditto -c -k --keepParent "$STAGE/release" "$STAGE/release.zip"
 
 if $DRY_RUN; then
@@ -299,7 +313,7 @@ if [[ "$STATUS" != Accepted ]]; then
 fi
 # The ticket goes in the app, so it opens offline too; a bare binary can't
 # hold one, and macOS looks factoryd's up online when it needs it.
-for bundle in "$APP" ${SUPERVISOR:+"$SUPERVISOR"}; do
+for bundle in "$APP" ${SUPERVISOR:+"$SUPERVISOR"} ${BROWSER:+"$BROWSER"}; do
   xcrun stapler staple -q "$bundle"
   xcrun stapler validate -q "$bundle"
   spctl --assess --type execute "$bundle"

@@ -5,7 +5,7 @@ import 'package:flutter/widgets.dart';
 
 import 'controls.dart';
 import 'identity.dart';
-import 'mobile/metrics.dart' show Touch;
+import 'mobile/metrics.dart' show Touch, glyphGrowth, glyphWithText;
 import 'mobile/platform_policy.dart' show PhonePlatformPolicy;
 import 'protocol/factory/v1/factory.pb.dart';
 import 'usage_resets.dart';
@@ -117,7 +117,7 @@ class ProviderUsageCircles extends StatelessWidget {
     // The first line is a cell tall, a finger's target with touch, as the
     // badge is then: the + is as tall, so the two share a middle.
     final touch = touchFirst(context);
-    final target = PhonePlatformPolicy.least(context, Touch.target);
+    final target = AddProviderButton.targetOf(context);
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -147,12 +147,19 @@ class AddProviderButton extends StatelessWidget {
 
   final VoidCallback onTap;
 
+  /// With touch, how tall and wide its target is: a finger's (Android's
+  /// 48dp where it asks for more than 44), or the circle grown with the
+  /// text when that's larger.
+  static double targetOf(BuildContext context) => math.max(
+    PhonePlatformPolicy.least(context, Touch.target),
+    24 * glyphGrowth(context, size: 24),
+  );
+
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
     final touch = touchFirst(context);
-    // Android's 48dp where it asks for more than 44.
-    final target = PhonePlatformPolicy.least(context, Touch.target);
+    final target = targetOf(context);
     return Semantics(
       container: true,
       button: true,
@@ -196,7 +203,8 @@ class AddProviderButton extends StatelessWidget {
                     dimension: target,
                     child: Align(
                       alignment: AlignmentDirectional.centerEnd,
-                      child: circle,
+                      // Grown with the text, as the touch glyphs are.
+                      child: glyphWithText(context, circle, size: 24),
                     ),
                   )
                 : circle;

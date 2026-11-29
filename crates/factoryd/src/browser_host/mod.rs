@@ -31,6 +31,8 @@ mod kept;
 pub(crate) mod linux;
 pub(crate) mod locale;
 pub(crate) mod mac;
+#[cfg(target_os = "macos")]
+pub(crate) mod mac_native;
 mod memory;
 mod profiles;
 pub(crate) mod setup;
@@ -40,6 +42,10 @@ pub(crate) mod standin;
 pub(crate) mod tab_view;
 pub(crate) mod uploads;
 pub(crate) mod view;
+
+/// Claktory Browser.app, the browser's daemon on a Mac: beside factoryd,
+/// and in Mac releases beside the app, which every backend tells apart.
+pub(crate) const MAC_BROWSER_APP: &str = "Claktory Browser.app";
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -131,6 +137,12 @@ pub fn standin_for_test() {
     STANDIN_ON.store(true, Ordering::Relaxed);
 }
 
+/// Whether tests turned the stand-in on: they run inside agents' own
+/// sandbox, where Chrome can't start its own.
+fn standin_in_tests() -> bool {
+    STANDIN_ON.load(Ordering::Relaxed)
+}
+
 /// Turns it on for tests.
 #[doc(hidden)]
 pub fn enable_for_test() {
@@ -157,6 +169,9 @@ pub(crate) struct Host {
     /// The Factory, once it's installed (`install`), for what follows a
     /// change of settings.
     factory: std::sync::OnceLock<Weak<Factory>>,
+    /// The browser on the Mac itself, once it's set up.
+    #[cfg(target_os = "macos")]
+    pub(crate) native: Arc<mac_native::Native>,
 }
 
 impl Default for Host {
@@ -166,6 +181,8 @@ impl Default for Host {
             next_port: AtomicU64::new(1),
             ports: Mutex::new(HashMap::new()),
             factory: std::sync::OnceLock::new(),
+            #[cfg(target_os = "macos")]
+            native: Arc::default(),
         }
     }
 }
@@ -636,7 +653,7 @@ fn spawn(factory: &Arc<Factory>, one: &Arc<One>, inner: &mut Inner) -> Result<()
     } else if standin_here(factory.home().root()) {
         standin::spawn(factory, &one.agent)
     } else {
-        mac::spawn(factory, &one.agent)
+        mac_spawn(factory, &one.agent)
     }
     .map_err(refused)?;
     kept::started(factory.home().root(), &one.agent);
@@ -648,6 +665,23 @@ fn spawn(factory: &Arc<Factory>, one: &Arc<One>, inner: &mut Inner) -> Result<()
     inner.screen = DESKTOP;
     tokio::spawn(read(Arc::downgrade(factory), one.clone(), inner.generation, io.from));
     Ok(())
+}
+
+/// A Mac's runner: on the Mac itself once its browser is set up there,
+/// else in the browser's VM, with the one-time offer to set it up.
+#[cfg(target_os = "macos")]
+fn mac_spawn(factory: &Arc<Factory>, agent: &str) -> Result<Io, String> {
+    let native = &factory.agent_browser.native;
+    if native.ready() {
+        return Ok(mac_native::spawn());
+    }
+    native.offer(factory, agent);
+    mac::spawn(factory, agent)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn mac_spawn(factory: &Arc<Factory>, agent: &str) -> Result<Io, String> {
+    mac::spawn(factory, agent)
 }
 
 /// What the runner says, until it ends.
@@ -853,6 +887,10 @@ fn reported(factory: &Arc<Factory>, one: &Arc<One>, report: Report) {
                 // A start it refused is a setup problem: the card says so.
                 if fatal && inner.state == State::Starting {
                     inner.refused = Some(what);
+                    // On the Mac itself, its safety test before each start
+                    // refused: the browser's section says which way.
+                    #[cfg(target_os = "macos")]
+                    factory.agent_browser.native.start_refused(factory);
                 }
                 stop = fatal;
             }
@@ -2063,8 +2101,27 @@ impl Host {
     /// Installs the browsers for `factory`: from now on a change of
     /// settings deletes the browser of an agent that doesn't browse any
     /// more (`config_changed`), and those left from before go now (`sweep`).
+    /// The Workspace's MacBrowser: unset off a Mac, while the browser is
+    /// off here, or without Claktory Browser.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn mac_browser(&self, factory: &Factory) -> Option<v1::MacBrowser> {
+        if !enabled() {
+            return None;
+        }
+        self.native.view(factory.home().root()).map(|shown| mac_native::proto(&shown))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn mac_browser(&self, _factory: &Factory) -> Option<v1::MacBrowser> {
+        None
+    }
+
     pub(crate) fn install(&self, factory: &Arc<Factory>) {
         let _ = self.factory.set(Arc::downgrade(factory));
+        #[cfg(target_os = "macos")]
+        if tokio::runtime::Handle::try_current().is_ok() && enabled() {
+            self.native.watch(factory);
+        }
         self.config_changed();
     }
 
@@ -2077,6 +2134,33 @@ impl Host {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
         runtime.spawn(async move { sweep(&factory) });
     }
+}
+
+/// The person's requests about the browser on the Mac itself.
+#[cfg(target_os = "macos")]
+pub(crate) async fn mac_browser_request(factory: &Arc<Factory>, request: v1::client_message::Body) -> Result<(), RequestError> {
+    use v1::client_message::Body as Request;
+    if !enabled() {
+        return Err(refused("Claktory's browser is off here."));
+    }
+    let native = factory.agent_browser.native.clone();
+    match request {
+        Request::SetUpMacBrowser(_) => native.set_up(factory).await,
+        Request::CancelMacBrowserSetup(_) => native.cancel(factory).await,
+        Request::RemoveMacBrowser(_) => native.remove(factory).await,
+        Request::TestMacBrowserAgain(_) => native.test_again(factory).await,
+        Request::DismissMacBrowserOffer(_) => {
+            native.dismiss_offer(factory);
+            Ok(())
+        }
+        _ => Err("Not a request about the browser on this Mac.".to_owned()),
+    }
+    .map_err(refused)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) async fn mac_browser_request(_factory: &Arc<Factory>, _request: v1::client_message::Body) -> Result<(), RequestError> {
+    Err(refused("Claktory's browser runs on the Mac itself only on a Mac."))
 }
 
 /// Deletes the browser of every agent listed (`profiles`), or still open,

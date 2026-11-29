@@ -19,6 +19,10 @@ fn main() -> Result<(), BuildError> {
     let descriptors = protox::compile([SCHEMA, APPS], [SCHEMA_ROOT])?;
     // Maps as BTreeMap: the same state always encodes to the same bytes, so
     // a connection can tell what changed (WorkspacePatch).
-    prost_build::Config::new().btree_map(["."]).compile_fds(descriptors)?;
+    prost_build::Config::new()
+        .btree_map(["."])
+        .boxed(".factory.v1.ServerMessage.body.workspace")
+        .boxed(".factory.v1.ServerMessage.body.workspace_patch")
+        .compile_fds(descriptors)?;
     Ok(())
 }

@@ -3,6 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use factory_agent::Redactor;
 use factory_agent::errors::{AgentFailure, Error};
 use factory_agent::tools::{Tool, bounded, coding_tools};
 use factory_agent::types::{ToolResult, ToolResultPart};
@@ -121,12 +122,12 @@ fn tool_specs_serialize_like_the_typescript_agents() {
         "Run bash. Every command starts in your working folder, so don't cd there first; a cd lasts only for that command. Unhandled failures stop the script (errexit and pipefail); use if or || for expected failures. Piping to head can cause SIGPIPE; use a draining filter such as sed -n instead. command is the shell script itself, not a bash -c/bash -lc invocation — put the script text directly in command. Run tests and inspect git diff. timeout is seconds (default 120, maximum 600). A command still running at its timeout moves to the background and keeps running, and you get an event when it ends (one that starts with sleep is stopped instead). Set run_in_background up front for servers, watchers and anything you know is long: it returns at once with a task id and a log file, and the command is stopped after 30 minutes unless timeout says otherwise (up to 7200). Never wait with sleep: background tasks and messages wake you by themselves. A task's result comes only as its own event, in a turn of its own; never report it, or what it printed, before that event arrives. Output up to 30,000 characters comes back whole; past that you get its start, its end and the path of the whole output. Every result ends with the exit status and how long the command took; tool updates contain output as it arrives. Files written by commands inherit the environment's resource limits."
     );
     assert!(!tool(&tools, "bash").spec.description.contains("rg"), "no ripgrep unless it's there");
-    assert_eq!(bounded("abc"), "abc");
+    assert_eq!(bounded(&Redactor::default(), "abc"), "abc");
     let long = "x".repeat(24_001);
-    assert_eq!(bounded(&long), format!("{}\n[Output truncated. Request a smaller range.]", "x".repeat(24_000)));
+    assert_eq!(bounded(&Redactor::default(), &long), format!("{}\n[Output truncated. Request a smaller range.]", "x".repeat(24_000)));
     let emoji = "😀".repeat(12_001);
-    assert!(bounded(&emoji).starts_with(&"😀".repeat(12_000)));
-    assert!(bounded(&emoji).ends_with("[Output truncated. Request a smaller range.]"));
+    assert!(bounded(&Redactor::default(), &emoji).starts_with(&"😀".repeat(12_000)));
+    assert!(bounded(&Redactor::default(), &emoji).ends_with("[Output truncated. Request a smaller range.]"));
 }
 
 #[tokio::test]

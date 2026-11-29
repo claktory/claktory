@@ -5,6 +5,7 @@
 // are read again.
 import 'package:factory_app/controls.dart' show Button, hasLucideIcon;
 import 'package:factory_app/inbox.dart' show needsYouCount;
+import 'package:factory_app/name_role_line.dart';
 import 'package:factory_app/protected_place_item.dart' show ProtectedPlaceCard;
 import 'package:factory_app/protected_places.dart' show openSystemSettings;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
@@ -74,11 +75,18 @@ void main() {
     };
     addTearDown(() => openSystemSettings = (_) async => false);
     final harness = await _needsYou(tester, _workspace([_place()]));
+    // Its head names the place; the title once under it, and what it keeps
+    // from whom once opened.
+    expect(
+      find.byWidgetPredicate((w) => w is NameRoleLine && w.name == 'Documents'),
+      findsOneWidget,
+    );
     expect(find.text(_title), findsWidgets);
-    expect(find.text(_text), findsWidgets);
+    expect(find.text(_text), findsNothing);
     await tester.tap(find.text(_title).first);
     await settle(tester);
     await tester.pump(const Duration(seconds: 1));
+    expect(find.text(_text), findsOneWidget);
     expect(_button('Open System Settings'), findsOneWidget);
     expect(
       find.textContaining('On Studio, open System Settings'),

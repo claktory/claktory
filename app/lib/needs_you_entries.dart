@@ -15,6 +15,7 @@ import 'inbox.dart'
         NeedsYouItem,
         NeedsYouKind,
         browserSessionOf,
+        claktoryItemSince,
         dmSendsOf,
         needsYouItems,
         pendingDeviceOf;
@@ -322,8 +323,9 @@ class NeedsYouEntries extends ChangeNotifier {
   /// Whether [item]'s card is being fetched.
   bool fetching(NeedsYouItem item) => _fetching.contains(item.key);
 
-  /// When [item] began waiting, in ms since 1970; 0 while unknown (a pipe's
-  /// approval, its pause, or a card not fetched yet).
+  /// When [item] began waiting, in ms since 1970; 0 while unknown (a card
+  /// not fetched yet, or one of Claktory's own raised before the backend
+  /// kept its time).
   int timeOf(NeedsYouItem item, Workspace workspace) => switch (item.kind) {
     // A card its agent replied on rises by its thread's last message.
     NeedsYouKind.entry || NeedsYouKind.chat => waitingSince(entryOf(item)),
@@ -339,7 +341,7 @@ class NeedsYouEntries extends ChangeNotifier {
       dmSendsOf(workspace, item).firstOrNull?.createdMs.toInt() ?? 0,
     NeedsYouKind.device =>
       pendingDeviceOf(workspace, item)?.requestedMs.toInt() ?? 0,
-    _ => 0,
+    _ => claktoryItemSince(workspace, item),
   };
 
   Pipe? _pipeOf(Workspace workspace, NeedsYouItem item) =>

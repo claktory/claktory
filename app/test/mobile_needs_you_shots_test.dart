@@ -165,4 +165,56 @@ void main() {
       });
     }
   }
+
+  for (final (phone, size, padding) in const [
+    ('se', Size(375, 667), FakeViewPadding(top: 20)),
+    ('promax', Size(440, 956), FakeViewPadding(top: 62, bottom: 34)),
+  ]) {
+    for (final scale in const [1.0, 3.1]) {
+      testWidgets("$phone at ${scale}x: a pipe's card under the pipe's head", (
+        tester,
+      ) async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+        addTearDown(() => debugDefaultTargetPlatformOverride = null);
+        tester.platformDispatcher.textScaleFactorTestValue = scale;
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        tester.view.padding = padding;
+        addTearDown(tester.view.resetPadding);
+        final harness = Harness(
+          Workspace(
+            projects: [Project(id: 'p1', name: 'Bakery')],
+            agents: [Agent(id: 'june', name: 'June', projectId: 'p1')],
+            pipes: [
+              Pipe(
+                id: 'pipe1',
+                name: 'Acme launch',
+                projectId: 'p1',
+                state: PipeState.PIPE_STATE_PAUSED,
+                paused: PipePause.PIPE_PAUSE_LOOP,
+                stateSinceMs: Int64(
+                  DateTime.now()
+                      .subtract(const Duration(minutes: 12))
+                      .millisecondsSinceEpoch,
+                ),
+                peer: PipePeer(
+                  ownerName: 'Ana',
+                  claktoryName: "Ana's Claktory",
+                ),
+              ),
+            ],
+          ),
+        );
+        await harness.show(tester, size: size);
+        harness.page.value = AppPage.inbox;
+        await pumpFrames(tester);
+        await tester.tap(
+          find.textContaining('Acme launch', findRichText: true).first,
+        );
+        await pumpFrames(tester);
+        await tester.pump(const Duration(seconds: 2));
+        expect(tester.takeException(), isNull);
+        await _shot(tester, '$phone-$scale-pipe');
+      });
+    }
+  }
 }

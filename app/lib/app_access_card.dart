@@ -199,18 +199,13 @@ class _AppAccessCardState extends State<AppAccessCard> with PublishesAnswer {
     final muted = access.state == AppGrantState.APP_GRANT_STATE_DECLINED;
     final app = workspace.apps.where((a) => a.id == access.appId).firstOrNull;
     final name = access.appName.isEmpty ? 'This app' : access.appName;
-    final card = Container(
-      padding: const EdgeInsets.all(Space.l),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.06),
-        border: Border.all(
-          color: color.withValues(alpha: pending ? 0.55 : 0.25),
-        ),
-        borderRadius: BorderRadius.circular(Radii.panel),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
+    // Under a head that names Rivet, or on focus mode's stage, neither its
+    // own frame nor who suggests it.
+    final headed = bare;
+    final body = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (!headed) ...[
           Row(
             children: [
               if (rivet != null) ...[
@@ -229,63 +224,76 @@ class _AppAccessCardState extends State<AppAccessCard> with PublishesAnswer {
             ],
           ),
           const SizedBox(height: Space.s),
-          Text(
-            appAccessSummary(access, workspace),
-            style: type.emphasis.copyWith(
-              color: muted ? palette.textMuted : palette.text,
-            ),
-          ),
-          const SizedBox(height: 2),
-          Text(
-            [
-              name,
-              if (access.publisher.isNotEmpty &&
-                  access.tier != AppTier.APP_TIER_CLAKTORY)
-                publisherLine(access.tier, access.publisher),
-              tierLine(access.tier, ''),
-            ].join(' · '),
-            style: type.caption.copyWith(color: palette.textMuted),
-          ),
-          // Why it's a card at all, in Claktory's words, before anything
-          // Rivet wrote: a steered Rivet's reason has this to answer to
-          // . In the backend's order, which puts
-          // Rivet having read another Claktory first.
-          if (access.cardRules.isNotEmpty) ...[
-            const SizedBox(height: Space.m),
-            _CardRules(access.cardRules),
-          ],
-          if (access.sources.isNotEmpty) ...[
-            const SizedBox(height: Space.m),
-            ..._sources(palette, type, name),
-          ],
-          for (final grant in access.agents) ...[
-            const SizedBox(height: Space.m),
-            _AgentAccess(
-              access: access,
-              grant: grant,
-              app: app,
-              workspace: workspace,
-            ),
-          ],
-          // After Claktory's own facts, set apart as Rivet's.
-          if (access.reason.trim().isNotEmpty) ...[
-            const SizedBox(height: Space.m),
-            _Reason(
-              rivetName: rivetName,
-              // Rivet's words, to decide on: what reorders text shows by
-              // its code (proseCodes).
-              reason: proseCodes(access.reason.trim()),
-              color: color,
-            ),
-          ],
-          const SizedBox(height: Space.m),
-          if (pending)
-            ..._pending(palette, type, rivetName)
-          else
-            ..._decided(palette, type, color),
         ],
-      ),
+        Text(
+          appAccessSummary(access, workspace),
+          style: type.emphasis.copyWith(
+            color: muted ? palette.textMuted : palette.text,
+          ),
+        ),
+        const SizedBox(height: 2),
+        Text(
+          [
+            name,
+            if (access.publisher.isNotEmpty &&
+                access.tier != AppTier.APP_TIER_CLAKTORY)
+              publisherLine(access.tier, access.publisher),
+            tierLine(access.tier, ''),
+          ].join(' · '),
+          style: type.caption.copyWith(color: palette.textMuted),
+        ),
+        // Why it's a card at all, in Claktory's words, before anything
+        // Rivet wrote: a steered Rivet's reason has this to answer to
+        // . In the backend's order, which puts
+        // Rivet having read another Claktory first.
+        if (access.cardRules.isNotEmpty) ...[
+          const SizedBox(height: Space.m),
+          _CardRules(access.cardRules),
+        ],
+        if (access.sources.isNotEmpty) ...[
+          const SizedBox(height: Space.m),
+          ..._sources(palette, type, name),
+        ],
+        for (final grant in access.agents) ...[
+          const SizedBox(height: Space.m),
+          _AgentAccess(
+            access: access,
+            grant: grant,
+            app: app,
+            workspace: workspace,
+          ),
+        ],
+        // After Claktory's own facts, set apart as Rivet's.
+        if (access.reason.trim().isNotEmpty) ...[
+          const SizedBox(height: Space.m),
+          _Reason(
+            rivetName: rivetName,
+            // Rivet's words, to decide on: what reorders text shows by
+            // its code (proseCodes).
+            reason: proseCodes(access.reason.trim()),
+            color: color,
+          ),
+        ],
+        const SizedBox(height: Space.m),
+        if (pending)
+          ..._pending(palette, type, rivetName)
+        else
+          ..._decided(palette, type, color),
+      ],
     );
+    final card = headed
+        ? body
+        : Container(
+            padding: const EdgeInsets.all(Space.l),
+            decoration: BoxDecoration(
+              color: color.withValues(alpha: 0.06),
+              border: Border.all(
+                color: color.withValues(alpha: pending ? 0.55 : 0.25),
+              ),
+              borderRadius: BorderRadius.circular(Radii.panel),
+            ),
+            child: body,
+          );
     // As the ask card: the conversation's to select in it, its own in
     // Needs you.
     if (SelectionContainer.maybeOf(context) != null ||

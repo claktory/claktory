@@ -27,6 +27,7 @@ impl Factory {
         let monitors = query(&self.store, &Query { agent, ended_since: Some(now - ENDED_LISTED_MS), ..Query::default() })?;
         let inner = self.lock();
         let config = &inner.config;
+        let redactor = self.redaction.current();
         let monitors = monitors
             .iter()
             .filter_map(|monitor| {
@@ -34,7 +35,7 @@ impl Factory {
                 if project.is_some_and(|project| agent.project.as_deref() != Some(project)) {
                     return None;
                 }
-                let shown = to_proto(monitor, now);
+                let shown = to_proto(&redactor, monitor, now);
                 if !states.is_empty() && !states.contains(&shown.state()) {
                     return None;
                 }

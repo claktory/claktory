@@ -27,6 +27,7 @@ mod characters;
 mod chats;
 pub mod cli;
 mod commands;
+pub mod computers;
 pub mod config;
 mod connection;
 mod credit;
@@ -57,6 +58,9 @@ mod focus_mode;
 pub mod fork;
 mod forward;
 mod given_up;
+pub mod held;
+pub mod feed;
+pub mod grants;
 pub mod home;
 mod idle;
 mod ink;
@@ -68,6 +72,7 @@ mod since;
 /// for tests' stand-in helper.
 pub mod lid_closed;
 pub mod launch_agent;
+pub mod link;
 #[cfg(unix)]
 pub mod linux_supervisor;
 mod locking;
@@ -91,9 +96,11 @@ pub mod open_files;
 mod patch;
 mod person;
 mod pins;
+pub mod org;
 pub mod pipe_link;
 pub mod pipes;
 mod presentation;
+mod project_groups;
 mod previews;
 mod proposal_grants;
 mod proposals;
@@ -109,6 +116,8 @@ mod rivet_reach;
 mod runner;
 mod runs;
 mod views;
+#[cfg(test)]
+mod straddle;
 mod seals;
 mod shortcuts;
 mod service;
@@ -149,6 +158,8 @@ pub use account::ring_bell_for_tests as ring_account_bell_for_tests;
 pub use account::age_sign_in_for_tests as age_account_sign_in_for_tests;
 #[cfg(feature = "test-hooks")]
 pub use account::apps_connected_for_tests;
+#[cfg(feature = "test-hooks")]
+pub use pipes::agents::age_allowed_for_test;
 /// For tests: a Factory done with, whose home another now uses.
 #[doc(hidden)]
 pub use account::stop_for_tests as stop_account_for_tests;

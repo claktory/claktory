@@ -199,22 +199,7 @@ fn hide_seed() -> Result<(), String> {
     Ok(())
 }
 
-/// Chrome's managed policy (C4; Fugo 49031): pages kept off the local
-/// network, no sign-in to Chrome itself or sync, so a site's sign-in stays
-/// that site's cookies (Fugo 41236), no warning bar for the runner's fixed
-/// flags (R11, Fugo 41700), and Chrome never filling or saving a card or an
-/// address itself (W9, Fugo 41400), nor saving a password into the profile
-/// (logins live only in the vault, guard 10), and Safe Browsing on with no
-/// way past its warning (guard 3: a flagged page is only ever Chrome's
-/// error page). No page records from the microphone or camera, whatever
-/// the profile says: Chrome's silent speaker and microphone are there only
-/// to be listed, as a person's computer lists its own. Third-party cookies are left as Chrome has them by default,
-/// on: a browser that blocks them stands out, and sign-ins that go through
-/// another site's frame need them; each agent's profile holds only its own
-/// sign-ins.
-/// LocalNetworkAccessRestrictionsEnabled is for Chromes before 158, which
-/// call it unknown.
-pub(crate) const POLICY: &str = r#"{"LocalNetworkAccessRestrictionsEnabled": true, "LocalNetworkAccessBlockedForUrls": ["*"], "BrowserSignin": 0, "SyncDisabled": true, "CommandLineFlagSecurityWarningsEnabled": false, "AutofillCreditCardEnabled": false, "AutofillAddressEnabled": false, "PasswordManagerEnabled": false, "SafeBrowsingProtectionLevel": 1, "DisableSafeBrowsingProceedAnyway": true, "AudioCaptureAllowed": false, "VideoCaptureAllowed": false}"#;
+pub(crate) use super::chrome::POLICY;
 
 /// Where Google Chrome and Chromium read their managed policy on Linux.
 pub(crate) const CHROME_POLICY: &str = "/etc/opt/chrome/policies/managed";

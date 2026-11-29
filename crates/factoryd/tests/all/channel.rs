@@ -55,6 +55,30 @@ enum Host {
 
 /// As `tarball`, with an apps host.
 fn tarball_with(dir: &Path, version: &str, host: Option<Host>) -> PathBuf {
+    tarball_of(dir, version, host, Host::Signed, &[])
+}
+
+/// A Mac bundle `name` in `content`, signed ad hoc as releases sign theirs,
+/// or not at all.
+fn bundle(content: &Path, name: &str, signed: Host) {
+    let app = content.join(name).join("Contents");
+    std::fs::create_dir_all(app.join("MacOS")).expect("app");
+    std::fs::write(app.join("MacOS/factory"), "#!/bin/sh\n").expect("app binary");
+    std::fs::write(
+        app.join("Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>CFBundleExecutable</key><string>factory</string><key>CFBundleIdentifier</key><string>dev.factory.test</string></dict></plist>
+"#,
+    )
+    .expect("plist");
+    if let Host::Signed = signed {
+        run(Command::new("/usr/bin/codesign").args(["--force", "--sign", "-"]).arg(content.join(name)));
+    }
+}
+
+/// As `tarball_with`, its app signed or not, and on a Mac with more apps
+/// beside it (Claktory Browser.app), each signed or not.
+fn tarball_of(dir: &Path, version: &str, host: Option<Host>, app: Host, beside: &[(&str, Host)]) -> PathBuf {
     let content = dir.join(format!("content-{version}"));
     std::fs::create_dir_all(&content).expect("content");
     let factoryd = backend();
@@ -79,18 +103,12 @@ fn tarball_with(dir: &Path, version: &str, host: Option<Host>) -> PathBuf {
         run(tar().arg("-czf").arg(&tarball).arg("-C").arg(&content).args(&files));
         return tarball;
     }
-    let app = content.join("Factory.app/Contents");
-    std::fs::create_dir_all(app.join("MacOS")).expect("app");
-    std::fs::write(app.join("MacOS/factory"), "#!/bin/sh\n").expect("app binary");
-    std::fs::write(
-        app.join("Info.plist"),
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict><key>CFBundleExecutable</key><string>factory</string><key>CFBundleIdentifier</key><string>dev.factory.test</string></dict></plist>
-"#,
-    )
-    .expect("plist");
-    run(Command::new("/usr/bin/codesign").args(["--force", "--sign", "-"]).arg(content.join("Factory.app")));
+    bundle(&content, "Factory.app", app);
     files.push("Factory.app");
+    for (name, signed) in beside {
+        bundle(&content, name, *signed);
+        files.push(name);
+    }
     run(tar().env("COPYFILE_DISABLE", "1").arg("-czf").arg(&tarball).arg("-C").arg(&content).args(&files));
     tarball
 }
@@ -221,6 +239,38 @@ async fn a_release_carries_its_apps_host_and_on_a_mac_only_a_signed_one() {
     } else {
         assert_eq!(checked.expect("Linux has no code signing"), Checked::Downloaded("v0.1.10".into()));
     }
+}
+
+/// A Mac release with Claktory Browser.app beside its app: the app is
+/// the one checked first, whichever comes first, and every other app in
+/// it is checked too.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_release_checks_its_app_by_name_and_claktory_browser_beside_it() {
+    let check = |app: Host, browser: Host| async move {
+        let dir = temp_dir();
+        let url = publish(&dir, "v0.1.10", &tarball_of(&dir, "v0.1.10", None, app, &[("Claktory Browser.app", browser)]), None);
+        let checked = Channel::new(home(&dir), url).check().await;
+        (checked, dir)
+    };
+    let (checked, dir) = check(Host::Signed, Host::Signed).await;
+    assert_eq!(checked.expect("both signed"), Checked::Downloaded("v0.1.10".into()));
+    assert!(home(&dir).releases().join("v0.1.10/Claktory Browser.app/Contents/Info.plist").is_file());
+
+    let (checked, dir) = check(Host::Unsigned, Host::Signed).await;
+    let error = checked.expect_err("an unsigned app");
+    assert!(error.to_string().contains("its app's signature doesn't verify"), "{error}");
+    assert_eq!(latest(&dir), "");
+
+    let (checked, dir) = check(Host::Signed, Host::Unsigned).await;
+    let error = checked.expect_err("an unsigned Claktory Browser");
+    assert!(error.to_string().contains("its Claktory Browser's signature doesn't verify"), "{error}");
+    assert_eq!(latest(&dir), "");
+
+    let dir = temp_dir();
+    let tarball = tarball_of(&dir, "v0.1.10", None, Host::Signed, &[("Claktory.app", Host::Unsigned)]);
+    let error = Channel::new(home(&dir), publish(&dir, "v0.1.10", &tarball, None)).check().await.expect_err("an unsigned app beside it");
+    assert!(error.to_string().contains("its Claktory.app's signature doesn't verify"), "{error}");
 }
 
 #[tokio::test]

@@ -209,17 +209,24 @@ pub(crate) fn take_back(
             None => inner.config.person().to_owned(),
         }
     };
+    let stopped = stop_running(factory, tasks.into_iter().map(|task| (agent.to_owned(), task)), &stopper);
+    Ok((name, stopped.into_iter().map(|(_, task)| task).collect()))
+}
+
+/// Stops those of `tasks` (agent, task) still running, as `stopper` did;
+/// the ones stopped.
+fn stop_running(factory: &Factory, tasks: impl IntoIterator<Item = (String, String)>, stopper: &str) -> Vec<(String, String)> {
     let mut stopped = Vec::new();
-    for task in tasks {
-        if !factory.store.task_running(agent, &task) {
+    for (agent, task) in tasks {
+        if !factory.store.task_running(&agent, &task) {
             continue;
         }
-        match crate::extensions::tasks::stop(factory, agent, &task, &stopper) {
-            Ok(()) => stopped.push(task),
-            Err(error) => tracing::warn!(agent, task, error, "could not stop a task that had a revoked secret"),
+        match crate::extensions::tasks::stop(factory, &agent, &task, stopper) {
+            Ok(()) => stopped.push((agent, task)),
+            Err(error) => tracing::warn!(agent, task, error, "could not stop a task that had a secret taken back or deleted"),
         }
     }
-    Ok((name, stopped))
+    stopped
 }
 
 pub(crate) fn preview_env(text: &str) -> v1::EnvPreview {
@@ -323,18 +330,36 @@ pub(crate) async fn delete_secret(
     request: &v1::DeleteSecret,
 ) -> Result<v1::VaultSession, RequestError> {
     open(factory, request.proof.as_ref()).await?;
+    // Deleted, it's in no command any more: the tasks that started with it
+    // stop too, as taking it back can.
+    let mut tasks = factory.vault.tasks_using(&request.id);
+    // A connection goes with the secrets made from it, and their tasks with
+    // them.
+    let connection = factory.vault.connection(&request.id).ok();
+    if let Some(connection) = &connection {
+        for export in factory.vault.exports_of(&connection.id)? {
+            tasks.extend(factory.vault.tasks_using(&export.id));
+        }
+    }
+    let stop = || {
+        let person = factory.lock().config.person().to_owned();
+        stop_running(factory, tasks, &person);
+    };
     // A connection goes with the secrets made from it, and a secret made
     // from one with its token at the service.
-    if factory.vault.connection(&request.id).is_ok() {
+    if connection.is_some() {
         factory.disconnect_service(&request.id, false).await?;
+        stop();
         return Ok(session.answer());
     }
     if let Some(export) = factory.vault.export(&request.id)? {
         factory.remove_export(&export).await?;
+        stop();
         return Ok(session.answer());
     }
     factory.vault.delete_secret(&request.id)?;
     factory.vault_changed();
+    stop();
     Ok(session.answer())
 }
 
@@ -525,14 +550,14 @@ fn approve_to_admin(factory: &Arc<Factory>, asked: &v1::SecretRequest, comment: 
     );
     text.push_str(&note(&person, comment));
     text.push_str(&format!(
-        "\n\nGive it the narrowest secret in the vault that fits this request and {asker_name}'s job, never a broader one because it's at hand: secrets_list to look (match what it's for and the variables, not only the name: agents can't see the vault), then secrets_grant with request: \"{id}\", why: one line for {person} on why it fits (they read it on the request's card and in History), and aliases if its variable names differ. When none fits, secrets_collect with request: \"{id}\" asks {person} to add one: the request shows in your conversation, prefilled, and they type the values straight into the vault; you never see them. You'll be told how it ends either way.",
+        "\n\nGive it the narrowest secret in the vault that fits this request and {asker_name}'s job, never a broader one because it's at hand: secrets_list to look (match what it's for and the variables, not only the name: agents can't see the vault), then secrets_grant with request: \"{id}\", why: one line for {person_lower} on why it fits (they read it on the request's card and in History), and aliases if its variable names differ. When none fits, secrets_collect with request: \"{id}\" asks {person_lower} to add one: the request shows in your conversation, prefilled, and they type the values straight into the vault; you never see them. You'll be told how it ends either way.",
         id = approved.id
     ));
     // What the asker read from outside comes with its words.
     crate::errands::relayed(factory, &admin, &asked.agent_id);
     if marked(factory, &admin) {
         text.push_str(&format!(
-            "\n\nYou've read a web page or a pipe in this conversation, so you may give only the secret the request named ({}), if the vault has it; any other is {person}'s to choose on the request's card.",
+            "\n\nYou've read a web page or a pipe in this conversation, so you may give only the secret the request named ({}), if the vault has it; any other is {person_lower}'s to choose on the request's card.",
             approved.secret_name
         ));
     }
@@ -563,6 +588,10 @@ pub(crate) fn decide_request(factory: &Arc<Factory>, request: &v1::DecideSecretR
             reshow(factory, &request.request_id);
         }
     })?;
+    // Only the version the person read is theirs to approve.
+    if request.approve {
+        crate::extensions::ask::seen(request.revision, i64::from(asked.revision)).map_err(VaultError::Invalid)?;
+    }
     // A reply (#370 Submit): nothing is given; the agent gets the person's
     // words, and asks again with them in mind if it still needs it.
     if request.reply {
@@ -649,6 +678,9 @@ fn decide_login(factory: &Arc<Factory>, asked: &v1::SecretRequest, request: &v1:
     if request.approve_only {
         return Err(VaultError::Invalid("A login is yours to give: there's nothing for an admin agent to find.".to_owned()).into());
     }
+    if asked.signup {
+        return decide_signup(factory, asked, &login, request);
+    }
     let state = factory.vault.state(|_, _| false);
     let named = |reference: &str| state.secrets.iter().find(|secret| secret.id == reference || secret.name == reference);
     let mut added = false;
@@ -698,6 +730,79 @@ fn decide_login(factory: &Arc<Factory>, asked: &v1::SecretRequest, request: &v1:
         factory.vault.mark_added(&asked.id)?;
     }
     settle_request(factory, asked, Some((secret, name)), &request.comment, false)?;
+    let signing = factory.vault.set_login_outcome(&asked.id, v1::SecretLoginOutcome::SigningIn)?;
+    show_everywhere(factory, signing);
+    Ok(())
+}
+
+/// The person approves an agent's signup (browser_sign_up) with the email
+/// or username on its card: the vault makes the password to the card's
+/// spec and saves it with them as the site's login, bound to its origin
+/// and fill-only for the agent, before anything is typed (or, after the
+/// site refused it, as the same login's new values). The agent is told to
+/// send the form; the card says Signing up. No one is ever told the
+/// password.
+fn decide_signup(
+    factory: &Arc<Factory>,
+    asked: &v1::SecretRequest,
+    login: &super::asks::Login,
+    request: &v1::DecideSecretRequest,
+) -> Result<(), RequestError> {
+    let agent = asked.agent_id.as_str();
+    let refuse = |why: &str| -> RequestError { VaultError::Invalid(why.to_owned()).into() };
+    if !request.secret_id.is_empty() {
+        return Err(refuse("This request makes a new account: approve it with the email or username, or dismiss it."));
+    }
+    if request.entries.iter().any(|entry| entry.variable == super::logins::PASSWORD) {
+        return Err(refuse(
+            "Update Claktory on this device to approve this. Claktory makes this account's password itself, so it isn't typed here.",
+        ));
+    }
+    let typed = request.entries.iter().find(|entry| entry.variable == super::logins::USERNAME).map(|entry| entry.value.as_str());
+    let username = super::asks::check_username(typed.unwrap_or(&asked.signup_username), asked.signup_email)?;
+    let Some(asked_spec) = &asked.password else {
+        return Err(refuse("This signup no longer says what password to make; ask the agent to ask again."));
+    };
+    let spec = super::generate::password_spec(&super::generate::password_ask(asked_spec), request.password_length)?;
+    let values = [
+        Value {
+            variable: super::logins::USERNAME.to_owned(),
+            value: zeroize::Zeroizing::new(username.clone()),
+            file: false,
+            binary: false,
+        },
+        Value { variable: super::logins::PASSWORD.to_owned(), value: super::generate::make_password(&spec)?, file: false, binary: false },
+    ];
+    let state = factory.vault.state(|_, _| false);
+    let refused = state.secrets.iter().find(|secret| !asked.given_secret_id.is_empty() && secret.id == asked.given_secret_id);
+    let (secret, name, added) = match refused {
+        // The site refused it: approving again replaces its values.
+        Some(refused) => {
+            factory.vault.update_secret(&refused.id, &refused.name, &refused.description, Some(&values))?;
+            factory.vault.set_sites(&refused.id, &union(&refused.sites, &login.origin))?;
+            (refused.id.clone(), refused.name.clone(), false)
+        }
+        None => {
+            let wanted = asked.new_secret.clone().unwrap_or_default();
+            let chosen = if request.name.trim().is_empty() { asked.secret_name.clone() } else { request.name.trim().to_owned() };
+            let name = free_name(&state.secrets, &chosen);
+            let id = factory.vault.create_secret(&name, &wanted.description, &values, "")?;
+            factory.vault.set_sites(&id, std::slice::from_ref(&login.origin))?;
+            (id, name, true)
+        }
+    };
+    drop(values);
+    // Hidden from every output from now on, before anyone can use it.
+    factory.vault_changed();
+    factory.known_agent(agent)?;
+    if !factory.vault.holds_fully(&secret, agent) {
+        factory.vault.grant_fill_only(&secret, agent, "")?;
+    }
+    if added {
+        factory.vault.mark_added(&asked.id)?;
+    }
+    let asked = factory.vault.change_signup(&asked.id, Some(&username), Some(&super::generate::password_ask(&spec)))?;
+    settle_request(factory, &asked, Some((secret, name)), &request.comment, false)?;
     let signing = factory.vault.set_login_outcome(&asked.id, v1::SecretLoginOutcome::SigningIn)?;
     show_everywhere(factory, signing);
     Ok(())
@@ -776,9 +881,20 @@ fn settle_request(
             let label = factory.vault.granted(agent).remove(id).unwrap_or_else(|| name.clone());
             // This answer says it; the note of what changed needn't too.
             factory.told_secret(agent, id);
-            if asked.login {
+            if asked.signup {
+                (
+                    format!(
+                        "{person} approved making your account on {} as {}: the vault made its password and saved it as {name}. Call browser_sign_up again on the form: Claktory fills it in and sends it",
+                        asked.login_site, asked.signup_username
+                    ),
+                    String::new(),
+                )
+            } else if asked.login {
                 // A login is typed by Claktory, never passed to a command.
-                (format!("{person} gave you {name} for {}: call browser_sign_in again on the page to sign in", asked.login_site), String::new())
+                (
+                    format!("{person} gave you {name} for {}: call browser_sign_in again on the page to sign in", asked.login_site),
+                    String::new(),
+                )
             } else {
                 (format!("{person} gave you {name}: pass it in bash's `secrets`"), format!("\n\nIt's {label}."))
             }
@@ -1298,7 +1414,8 @@ pub(crate) fn fitted(factory: &Factory, mut request: v1::SecretRequest) -> v1::S
         // fits"), and one named like it for another site is the card's
         // warning.
         let origin = request.sites.first().cloned().unwrap_or_default();
-        let fits = open.then(|| factory.vault.logins_at(&request.agent_id, &origin).into_iter().next()).flatten();
+        // A signup makes a new one: nothing of the vault's fits it.
+        let fits = (open && !request.signup).then(|| factory.vault.logins_at(&request.agent_id, &origin).into_iter().next()).flatten();
         (request.fitting_secret_id, request.fitting_secret_name) = fits.unwrap_or_default();
         let like = open.then(|| factory.vault.lookalike(&origin)).flatten();
         (request.lookalike_secret_name, request.lookalike_site) = like.unwrap_or_default();
@@ -1408,12 +1525,22 @@ pub(crate) fn show_everywhere(factory: &Factory, request: v1::SecretRequest) {
 /// expires, however much its agent works meanwhile: the person may not open
 /// its conversation for hours.
 const EXPIRE_AFTER_MS: i64 = 12 * 60 * 60 * 1000;
+/// However often its agent changes it, a request expires this long after
+/// it was made.
+const EXPIRE_LATEST_MS: i64 = 24 * 60 * 60 * 1000;
 /// How often waiting requests are checked.
 const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Whether a request made or last changed at `since` has expired at `now`.
-fn expired(since: i64, now: i64) -> bool {
-    now - since >= EXPIRE_AFTER_MS
+/// Why a request made at `made`, and made or last changed at `since`, has
+/// expired at `now`, if it has: how long it waited, in the agent's words.
+fn expired(made: i64, since: i64, now: i64) -> Option<&'static str> {
+    if now - made >= EXPIRE_LATEST_MS {
+        Some("it waited 24 hours since you asked")
+    } else if now - since >= EXPIRE_AFTER_MS {
+        Some("it waited 12 hours without an answer")
+    } else {
+        None
+    }
 }
 
 /// How often the files waiting imports name are looked at again.
@@ -1486,17 +1613,15 @@ pub(crate) fn refresh_imports(factory: &Arc<Factory>) {
 /// Expires the requests that have waited too long by `now`: each shows
 /// Expired in its conversation, and its agent is told, so it can ask again.
 pub(crate) fn expire_requests(factory: &Arc<Factory>, now: i64) {
-    let waiting = match factory.vault.waiting_requests() {
+    let waiting = match factory.vault.waiting_since() {
         Ok(waiting) => waiting,
         Err(error) => {
             tracing::debug!(%error, "could not read the secret requests waiting");
             return;
         }
     };
-    for (asked, since) in waiting {
-        if !expired(since, now) {
-            continue;
-        }
+    for (asked, made, since) in waiting {
+        let Some(waited) = expired(made, since, now) else { continue };
         let expired = match factory.vault.expire_request(&asked.agent_id, &asked.id) {
             Ok(Some(expired)) => expired,
             Ok(None) => continue,
@@ -1514,7 +1639,7 @@ pub(crate) fn expire_requests(factory: &Arc<Factory>, now: i64) {
         }
         let summary = format!("Your request for {} expired", asked.secret_name);
         let text = format!(
-            "{summary}: it waited 12 hours without an answer, so it can't be answered any more. If you still need it, ask again with secrets_request.\n\nYou asked because: {}",
+            "{summary}: {waited}, so it can't be answered any more. If you still need it, ask again with secrets_request.\n\nYou asked because: {}",
             asked.reason
         );
         let event = host_event(format!("{summary}."));
@@ -1527,9 +1652,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn requests_expire_after_12_hours() {
+    fn requests_expire_12_hours_after_their_last_change_and_24_after_they_were_made() {
         let hour = 3_600_000;
-        assert!(!expired(0, 11 * hour));
-        assert!(expired(0, 12 * hour));
+        assert_eq!(expired(0, 0, 11 * hour), None);
+        assert_eq!(expired(0, 0, 12 * hour), Some("it waited 12 hours without an answer"));
+        assert_eq!(expired(0, 13 * hour, 23 * hour), None, "a change gives it 12 hours more");
+        assert_eq!(expired(0, 20 * hour, 24 * hour), Some("it waited 24 hours since you asked"), "but never past a day");
     }
 }

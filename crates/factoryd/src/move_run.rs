@@ -1134,11 +1134,11 @@ fn error(why: impl Into<String>) -> v1::server_message::Body {
 }
 
 fn workspace(view: &v1::Move) -> v1::server_message::Body {
-    v1::server_message::Body::Workspace(v1::Workspace {
+    v1::server_message::Body::Workspace(Box::new(v1::Workspace {
         version: crate::update::VERSION.to_owned(),
         r#move: Some(view.clone()),
         ..v1::Workspace::default()
-    })
+    }))
 }
 
 /// One client: this computer's app (on its socket), or an agent's command

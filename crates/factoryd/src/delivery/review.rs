@@ -24,11 +24,14 @@ pub(crate) struct Field {
     pub text: String,
 }
 
-/// Something approving it does, in Claktory's words (a grant, say).
+/// Something approving it does: the tool that does it and exactly what
+/// it does, as resolved and kept (a grant's `Grant`), never the sentence
+/// the card says it in, so a different target is another digest whatever
+/// the sentence says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Effect {
-    pub kind: &'static str,
-    pub summary: String,
+    pub tool: String,
+    pub target: serde_json::Value,
 }
 
 /// An artifact as the person reviews it.
@@ -61,8 +64,9 @@ struct EncodedField<'a> {
 
 #[derive(Serialize)]
 struct EncodedEffect<'a> {
-    kind: &'a str,
-    summary: &'a str,
+    tool: &'a str,
+    /// The target as canonical JSON: keys sorted, no spaces.
+    target: String,
 }
 
 impl Reviewed {
@@ -78,7 +82,7 @@ impl Reviewed {
                 EncodedField { name: field.name, origin, by, text: &field.text }
             })
             .collect();
-        let effects = self.effects.iter().map(|effect| EncodedEffect { kind: effect.kind, summary: &effect.summary }).collect();
+        let effects = self.effects.iter().map(|effect| EncodedEffect { tool: &effect.tool, target: canonical(&effect.target) }).collect();
         let encoded = Encoded { v: VERSION, kind: self.kind, id: &self.id, revision: self.revision, fields, effects };
         serde_json::to_string(&encoded).expect("strings and numbers encode")
     }
@@ -96,6 +100,23 @@ impl Reviewed {
     /// decision, is this payload's; compared in constant time.
     pub(crate) fn matches(&self, reviewed: &str) -> bool {
         crate::encoding::same(reviewed, &self.digest())
+    }
+}
+
+/// `value` as JSON with every object's keys in order, whatever order it
+/// was built or read in.
+fn canonical(value: &serde_json::Value) -> String {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let fields: Vec<String> =
+                keys.into_iter().map(|key| format!("{}:{}", Value::String(key.clone()), canonical(&map[key.as_str()]))).collect();
+            format!("{{{}}}", fields.join(","))
+        }
+        Value::Array(items) => format!("[{}]", items.iter().map(canonical).collect::<Vec<_>>().join(",")),
+        scalar => scalar.to_string(),
     }
 }
 
@@ -122,7 +143,10 @@ mod tests {
             id: "P3".into(),
             revision: 2,
             fields: vec![Field { name: "text", origin: Origin::Agent { id: "sam".into(), name: "Sam".into() }, text: text.into() }],
-            effects: vec![Effect { kind: "grant", summary: "Give Sam the Cloudflare token".into() }],
+            effects: vec![Effect {
+                tool: "apps_set_access".into(),
+                target: serde_json::json!({"kind": "app", "app": "charts", "version": "0.1.0"}),
+            }],
         }
     }
 
@@ -157,6 +181,23 @@ mod tests {
         assert!(!shown.matches(&proposal("Add a DNS record!").digest()));
         assert!(!shown.matches(&crate::encoding::hex(&Sha256::digest(shown.payload().as_bytes()))), "the bare payload's hash");
         assert!(!shown.matches(""));
+    }
+
+    #[test]
+    fn a_grants_target_is_in_the_digest_whatever_order_its_keys_come_in() {
+        let shown = proposal("Add a DNS record.");
+        let reordered: serde_json::Value = serde_json::from_str(r#"{"version": "0.1.0", "app": "charts", "kind": "app"}"#).unwrap();
+        let same =
+            Reviewed { effects: vec![Effect { tool: "apps_set_access".into(), target: reordered }], ..proposal("Add a DNS record.") };
+        assert_eq!(same.digest(), shown.digest());
+        let other = serde_json::json!({"kind": "app", "app": "charts", "version": "0.2.0"});
+        let changed = Reviewed { effects: vec![Effect { tool: "apps_set_access".into(), target: other }], ..proposal("Add a DNS record.") };
+        assert_ne!(changed.digest(), shown.digest());
+        let tool = Reviewed {
+            effects: vec![Effect { tool: "apps_uninstall".into(), ..shown.effects[0].clone() }],
+            ..proposal("Add a DNS record.")
+        };
+        assert_ne!(tool.digest(), shown.digest());
     }
 
     #[test]

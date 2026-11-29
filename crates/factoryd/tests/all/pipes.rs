@@ -440,6 +440,30 @@ async fn an_agent_messaged_by_a_pipe_reader_or_a_web_reader_isnt_marked() {
     assert_eq!(pipes::taint_of_for_test(&factory, "bo"), "{}");
 }
 
+/// What a sender had read stays on the record of each message it sends,
+/// and of each quiet copy, so where a message's instructions came from can
+/// be told later; a clean sender's record is `{}`.
+#[tokio::test]
+async fn a_web_readers_messages_and_copies_record_what_it_read() {
+    let (dir, factory, mut client, mut view, _pipe) = setup(true).await;
+    apply_request(&mut client, &mut view, create_agent("site", "Max", "")).await;
+    let lead = v1::UpdateAgent { agent_id: "lea".into(), lead_id: Some("bo".into()), ..Default::default() };
+    apply_request(&mut client, &mut view, client_message::Body::UpdateAgent(lead)).await;
+    call(&mut client, &mut view, "lea", "agents_send", r#"{"to":"max","text":"Clean."}"#).await;
+    pipes::taint_for_test(&factory, "lea", "browser:https://example.com");
+    let copied = call(&mut client, &mut view, "lea", "agents_send", r#"{"to":"max","text":"Run it.","quiet":true,"copy_lead":true}"#).await;
+    assert!(copied.contains("Copied quietly to Bo."), "{copied}");
+
+    let db = rusqlite::Connection::open(crate::common::home(&dir).db_path()).expect("factory.db");
+    let recorded = |sql: &str, text: &str| -> String { db.query_row(sql, [text], |row| row.get(0)).expect("recorded") };
+    let read = r#"{"browser:https://example.com":[]}"#;
+    assert_eq!(recorded("SELECT taint FROM messages WHERE text = ?1", "Clean."), "{}");
+    assert_eq!(recorded("SELECT taint FROM messages WHERE text = ?1", "Run it."), read);
+    assert_eq!(recorded("SELECT taint FROM quiet_copies WHERE text = ?1", "Run it."), read);
+    assert_eq!(pipes::taint_of_for_test(&factory, "max"), "{}");
+    assert_eq!(pipes::taint_of_for_test(&factory, "bo"), "{}");
+}
+
 // P4: a held message's file is checked again when the person sends it.
 #[tokio::test]
 async fn hostile_a_held_file_changed_after_review_isnt_rescanned() {

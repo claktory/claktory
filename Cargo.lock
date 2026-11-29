@@ -972,6 +972,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "claktory-link"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+]
+
+[[package]]
 name = "claktory-push"
 version = "0.1.0"
 dependencies = [
@@ -998,20 +1009,26 @@ dependencies = [
 name = "claktory-qa"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
+ "axum",
  "base64 0.23.1",
  "factory-agent",
  "factory-protocol",
  "factoryd",
  "futures-util",
  "image",
+ "iroh",
+ "iroh-relay",
  "libc",
  "prost",
  "prost-reflect",
  "protox",
  "regex",
  "serde_json",
+ "sha2 0.11.1",
  "tokio",
  "tokio-tungstenite",
+ "url",
 ]
 
 [[package]]
@@ -2139,6 +2156,7 @@ dependencies = [
  "claktory-account",
  "claktory-browser-host",
  "claktory-dm-crypto",
+ "claktory-link",
  "claktory-push",
  "claktory-user-apps",
  "curve25519-dalek 5.0.0",

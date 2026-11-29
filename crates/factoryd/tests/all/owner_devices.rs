@@ -1919,8 +1919,8 @@ async fn a_windows_pc_lets_a_waiting_device_in_by_signing_in_again_to_its_own_ac
     // The PC removes the lost one, and says so.
     app.ok(Request::UnpairDevice(v1::UnpairDevice { device_id: lost_id })).await;
     view.follow(&mut client, |view| view.workspace.alerts.iter().any(|alert| alert.title.contains("” was removed on "))).await;
-    // Still past the window: it waits.
-    let (_, answer) = knock(&local, &phone, "", &assertion(&instance, &account, &phone)).await;
+    // Still past the window: it waits, its connection kept open.
+    let (mut phone_app, answer) = knock(&local, &phone, "", &assertion(&instance, &account, &phone)).await;
     assert!(matches!(answer, Body::PairingPending(_)), "{answer:?}");
 
     // Never to another account, and nothing is sent for one.
@@ -1933,25 +1933,27 @@ async fn a_windows_pc_lets_a_waiting_device_in_by_signing_in_again_to_its_own_ac
     assert!(matches!(answer, Body::PairingPending(_)), "{answer:?}");
 
     // Signed in again, to its own account: the window opens again, and the
-    // phone that waited is in at once; one showing another account's
-    // sign-in now isn't.
+    // phone that waited is in at once, on the connection it waits on, as
+    // the one that waited longest; one showing another account's sign-in
+    // now isn't.
     let before = signed_in_ms(&dir);
     sign_in(&mut app, &instance, "matt@example.com").await;
     assert!(signed_in_ms(&dir) > before);
     assert_eq!(account_id(&dir), account);
+    let Some(Body::Welcome(welcome)) = phone_app.receive().await.body else { panic!("the waiting phone wasn't let in") };
+    assert_eq!(welcome.confirm_by_ms, 0, "it's the owner's");
+    let Some(Body::Workspace(workspace)) = phone_app.receive().await.body else { panic!("expected the workspace") };
+    let mut phone_view = View { workspace: *workspace, ..View::default() };
     let (_, answer) = knock(&local, &stranger, "", &assertion(&instance, "someone-else", &stranger)).await;
     assert_eq!(refused(&answer).0, ErrorCode::OtherAccount);
-    let (mut phone_app, answer) = knock(&local, &phone, "", &assertion(&instance, &account, &phone)).await;
-    let welcome = welcomed(&mut phone_app, answer).await;
-    assert_eq!(welcome.confirm_by_ms, 0, "it's the owner's");
 
-    // Signed out from the PC, every device hears of it; and it signs in
-    // again only to the account it was signed in to.
+    // Signed out from the PC, every device hears of it, the phone let in
+    // through the account too, before the sign-out turns it away; and it
+    // signs in again only to the account it was signed in to.
+    let signed_out = |view: &View| view.workspace.alerts.iter().any(|alert| alert.title.ends_with(" signed out of your Claktory account"));
     app.ok(Request::AccountSignOut(v1::AccountSignOut {})).await;
-    view.follow(&mut client, |view| {
-        view.workspace.alerts.iter().any(|alert| alert.title.ends_with(" signed out of your Claktory account"))
-    })
-    .await;
+    phone_view.follow(&mut phone_app, signed_out).await;
+    view.follow(&mut client, signed_out).await;
     let answer = app.request(Request::AccountSignIn(v1::AccountSignIn { email: "someone@example.com".into() })).await;
     assert_eq!(refused(&answer.body), (ErrorCode::InvalidRequest, ONLY_THE_SAME_ACCOUNT.to_owned()));
     sign_in(&mut app, &instance, "matt@example.com").await;

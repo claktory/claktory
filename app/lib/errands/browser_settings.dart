@@ -23,6 +23,7 @@ import '../scope.dart';
 import '../tell_rivet.dart' show ErrorLine;
 import 'browser_agent.dart';
 import 'browser_session.dart';
+import 'mac_browser.dart' show MacBrowserSection;
 import 'origin.dart';
 import 'tab_screens.dart' show watchBrowser;
 
@@ -133,6 +134,8 @@ class AgentBrowserSettings extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _Status(browser: browser),
+        if (workspace.hasMacBrowser())
+          MacBrowserSection(mac: workspace.macBrowser),
         heading("Agents' browsers"),
         if (agents.isEmpty)
           Text(

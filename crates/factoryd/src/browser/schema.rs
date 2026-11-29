@@ -188,6 +188,61 @@ pub(crate) struct Frame {
     /// person's, or too many frames.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) not_read: Option<String>,
+    /// Its text was cut where its read stopped.
+    #[serde(skip)]
+    pub(crate) text_cut: bool,
+}
+
+/// The marker the reader ends a name it cut with: "…[cut 12 characters]".
+const CUT_MARK: &str = "…[cut ";
+
+impl Page {
+    /// Wherever the reader cut something short, leaves out as much of its
+    /// end as a value could take (`Redactor::cut_end`): a value across a
+    /// cut shows no piece of itself, since hiding finds only whole ones.
+    pub(crate) fn hide_cut_values(&mut self, redactor: &factory_agent::Redactor) {
+        if self.truncated {
+            self.text = redactor.cut_end(&self.text).0;
+        }
+        hide_cut_name(redactor, &mut self.title);
+        hide_cut_name(redactor, &mut self.path);
+        for element in &mut self.elements {
+            element.hide_cut_values(redactor);
+        }
+        for frame in &mut self.frames {
+            if frame.text_cut
+                && let Some(text) = &mut frame.text
+            {
+                *text = redactor.cut_end(text).0;
+            }
+            if let Some(title) = &mut frame.title {
+                hide_cut_name(redactor, title);
+            }
+            for element in &mut frame.elements {
+                element.hide_cut_values(redactor);
+            }
+        }
+    }
+}
+
+impl Element {
+    fn hide_cut_values(&mut self, redactor: &factory_agent::Redactor) {
+        hide_cut_name(redactor, &mut self.name);
+        for text in [&mut self.shows, &mut self.sensitive, &mut self.expanded].into_iter().flatten() {
+            hide_cut_name(redactor, text);
+        }
+    }
+}
+
+/// A name the reader cut (it ends with its marker), with what it left out
+/// counted again.
+fn hide_cut_name(redactor: &factory_agent::Redactor, name: &mut String) {
+    let Some(at) = name.rfind(CUT_MARK) else { return };
+    let Some(cut) = name[at + CUT_MARK.len()..].strip_suffix(" characters]").and_then(|count| count.parse::<usize>().ok()) else {
+        return;
+    };
+    let (shown, left_out) = redactor.cut_end(&name[..at]);
+    *name = format!("{shown}{CUT_MARK}{} characters]", cut + left_out);
 }
 
 /// What covers a page: the kinds the reader names.
@@ -493,6 +548,84 @@ pub(crate) fn fenced(origin: &str, answer: &Answer) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A secret's value, 24 characters, whose first two ("Rz") appear in
+    /// nothing the tests write around it.
+    const VALUE: &str = "Rz5Kq8WmT2xLp7VbN4cHs9Dj";
+
+    fn hiding() -> std::sync::Arc<factory_agent::Redactor> {
+        let variable = factory_agent::SecretVariable {
+            secret: "Shop".into(),
+            variable: "PASSWORD".into(),
+            value: zeroize::Zeroizing::new(VALUE.into()),
+            file: false,
+            public: false,
+            binary: false,
+        };
+        std::sync::Arc::new(factory_agent::Redactor::new(&[variable]))
+    }
+
+    fn read_page(text: &str, truncated: bool, name: &str) -> Page {
+        let json = serde_json::json!({
+            "document": "d1", "revision": 1, "title": "Shop", "path": "/", "text": text, "truncated": truncated,
+            "elements": [{"ref": "e1", "role": "link", "name": name}], "unsupported": [],
+        });
+        serde_json::from_value(json).expect("a page")
+    }
+
+    #[test]
+    fn a_value_across_a_cut_shows_no_piece_of_itself() {
+        let filler = "Filler words. ".repeat(10);
+        let left_out = hiding().cut_loss();
+        for before in [2, 10, 18] {
+            let text = format!("{filler}{}", &VALUE[..before]);
+            let name = format!("Account {filler}{}…[cut {} characters]", &VALUE[..before], 30 - before);
+            let mut page = read_page(&text, true, &name);
+            page.frames.push(Frame {
+                origin: "https://shop.example".into(),
+                same_site: true,
+                left: 0,
+                top: 0,
+                width: 10,
+                height: 10,
+                title: None,
+                text: Some(text.clone()),
+                elements: Vec::new(),
+                overlay: None,
+                not_read: None,
+                text_cut: true,
+            });
+            page.hide_cut_values(&hiding());
+            assert_eq!(page.text, text[..text.len() - left_out], "{before}");
+            assert!(!page.text.contains(&VALUE[..2]), "{before}: {}", page.text);
+            let kept = &name[..name.find(CUT_MARK).unwrap() - left_out];
+            assert_eq!(page.elements[0].name, format!("{kept}{CUT_MARK}{} characters]", 30 - before + left_out), "{before}");
+            assert!(!page.elements[0].name.contains(&VALUE[..2]), "{before}: {}", page.elements[0].name);
+            assert_eq!(page.frames[0].text.as_deref(), Some(page.text.as_str()), "{before}");
+        }
+    }
+
+    /// What a cut leaves out is the same whatever the text: a page ending
+    /// in a value's first character reads as one ending in any other, so
+    /// reading pages that end in guesses can't find a value out.
+    #[test]
+    fn what_a_cut_leaves_out_never_tells_what_a_value_starts_with() {
+        let read = |last: &str| {
+            let mut page = read_page(&format!("{}{last}", "w".repeat(200)), true, &format!("{}{last}…[cut 5 characters]", "w".repeat(100)));
+            page.hide_cut_values(&hiding());
+            (page.text, page.elements.remove(0).name)
+        };
+        assert_eq!(read(&VALUE[..1]), read("Q"));
+        assert_eq!(read(&VALUE[..3]), read("Qa9"));
+    }
+
+    #[test]
+    fn only_what_was_cut_loses_its_end() {
+        let mut page = read_page(&format!("Filler words. {}", &VALUE[..2]), false, &format!("Account {}", &VALUE[..2]));
+        page.hide_cut_values(&hiding());
+        assert!(page.text.ends_with(&VALUE[..2]), "{}", page.text);
+        assert!(page.elements[0].name.ends_with(&VALUE[..2]), "{}", page.elements[0].name);
+    }
 
     fn read() -> Op {
         Op::Read { limit: TEXT_MAX }

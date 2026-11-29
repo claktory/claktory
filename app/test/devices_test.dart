@@ -200,6 +200,30 @@ void main() {
     );
     expect(find.text('Never connected · Added 12 Nov'), findsOneWidget);
 
+    // To a screen reader each device is an item of its own, its words read
+    // together and its Remove named for it.
+    final semantics = tester.ensureSemantics();
+    final ipad = tester.getSemantics(find.text('iPad'));
+    expect(ipad.label, 'iPad\nLast connected 5 min ago · Added 12 Nov');
+    expect(
+      tester.getSemantics(find.text('Remove').at(1)),
+      matchesSemantics(
+        label: 'Remove iPad',
+        isButton: true,
+        hasEnabledState: true,
+        isEnabled: true,
+        isFocusable: true,
+        hasTapAction: true,
+        hasFocusAction: true,
+      ),
+    );
+    expect(
+      tester.getSemantics(find.text('Remove').at(1)).parent,
+      same(ipad.parent),
+      reason: "in the iPad's item, beside its words",
+    );
+    semantics.dispose();
+
     // Another device goes at once.
     await tester.ensureVisible(find.text('Remove').at(1));
     await tester.tap(find.text('Remove').at(1));

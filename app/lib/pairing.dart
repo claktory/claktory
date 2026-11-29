@@ -240,8 +240,8 @@ class _PairingWaitViewState extends State<PairingWaitView> {
 /// can allow it.
 String windowsJoinText(String machine, String device) =>
     'On Windows? In Claktory on $machine, open Settings → Account, sign '
-    'out, then sign in with the same email. Then connect this $device again '
-    'within 30 minutes.';
+    'out, then sign in with the same email. Then this $device gets in within '
+    'a minute.';
 
 /// Whether [number] is a waiting device's number in full: four digits.
 bool isDeviceNumber(String number) => RegExp(r'^\d{4}$').hasMatch(number);

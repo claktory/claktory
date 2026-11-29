@@ -437,6 +437,16 @@ class ErrorCode extends $pb.ProtobufEnum {
   static const ErrorCode ERROR_CODE_TWO_AT_ONCE =
       ErrorCode._(20, _omitEnumNames ? '' : 'ERROR_CODE_TWO_AT_ONCE');
 
+  /// UndoAnswer: the answer was already delivered (or isn't known, as
+  /// after a restart, which delivers it): "Already sent".
+  static const ErrorCode ERROR_CODE_ALREADY_SENT =
+      ErrorCode._(21, _omitEnumNames ? '' : 'ERROR_CODE_ALREADY_SENT');
+
+  /// Organizations (100–119). No grant lets the one asking do this here
+  /// (grants: who may do what, where). Only while organizations are on.
+  static const ErrorCode ERROR_CODE_NO_GRANT =
+      ErrorCode._(100, _omitEnumNames ? '' : 'ERROR_CODE_NO_GRANT');
+
   static const $core.List<ErrorCode> values = <ErrorCode>[
     ERROR_CODE_UNSPECIFIED,
     ERROR_CODE_UNSUPPORTED_PROTOCOL_VERSION,
@@ -459,12 +469,13 @@ class ErrorCode extends $pb.ProtobufEnum {
     ERROR_CODE_PERSON_ONLY,
     ERROR_CODE_NO_APPROVER,
     ERROR_CODE_TWO_AT_ONCE,
+    ERROR_CODE_ALREADY_SENT,
+    ERROR_CODE_NO_GRANT,
   ];
 
-  static final $core.List<ErrorCode?> _byValue =
-      $pb.ProtobufEnum.$_initByValueList(values, 20);
-  static ErrorCode? valueOf($core.int value) =>
-      value < 0 || value >= _byValue.length ? null : _byValue[value];
+  static final $core.Map<$core.int, ErrorCode> _byValue =
+      $pb.ProtobufEnum.initByValue(values);
+  static ErrorCode? valueOf($core.int value) => _byValue[value];
 
   const ErrorCode._(super.value, super.name);
 }
@@ -3998,6 +4009,156 @@ class AgentBrowserPointerKind extends $pb.ProtobufEnum {
   const AgentBrowserPointerKind._(super.value, super.name);
 }
 
+class MacBrowserState extends $pb.ProtobufEnum {
+  static const MacBrowserState MAC_BROWSER_STATE_UNSPECIFIED =
+      MacBrowserState._(
+          0, _omitEnumNames ? '' : 'MAC_BROWSER_STATE_UNSPECIFIED');
+
+  /// Not set up, or removed.
+  static const MacBrowserState MAC_BROWSER_STATE_NOT_SET_UP = MacBrowserState._(
+      1, _omitEnumNames ? '' : 'MAC_BROWSER_STATE_NOT_SET_UP');
+
+  /// Registered: waiting for the person to turn Claktory Browser on in
+  /// System Settings. The backend notices by itself and moves on.
+  static const MacBrowserState MAC_BROWSER_STATE_WAITING_FOR_APPROVAL =
+      MacBrowserState._(
+          2, _omitEnumNames ? '' : 'MAC_BROWSER_STATE_WAITING_FOR_APPROVAL');
+
+  /// Allowed: Claktory Browser is setting it up (step, bytes).
+  static const MacBrowserState MAC_BROWSER_STATE_SETTING_UP = MacBrowserState._(
+      3, _omitEnumNames ? '' : 'MAC_BROWSER_STATE_SETTING_UP');
+
+  /// Tested, and agents' browsers run on it.
+  static const MacBrowserState MAC_BROWSER_STATE_READY =
+      MacBrowserState._(4, _omitEnumNames ? '' : 'MAC_BROWSER_STATE_READY');
+
+  /// Not running: problem says why. Agents use the browser as before.
+  static const MacBrowserState MAC_BROWSER_STATE_FAILED =
+      MacBrowserState._(5, _omitEnumNames ? '' : 'MAC_BROWSER_STATE_FAILED');
+
+  /// Allowed once, then turned off in System Settings.
+  static const MacBrowserState MAC_BROWSER_STATE_TURNED_OFF = MacBrowserState._(
+      6, _omitEnumNames ? '' : 'MAC_BROWSER_STATE_TURNED_OFF');
+
+  /// Remove (or Cancel) under way.
+  static const MacBrowserState MAC_BROWSER_STATE_REMOVING =
+      MacBrowserState._(7, _omitEnumNames ? '' : 'MAC_BROWSER_STATE_REMOVING');
+
+  static const $core.List<MacBrowserState> values = <MacBrowserState>[
+    MAC_BROWSER_STATE_UNSPECIFIED,
+    MAC_BROWSER_STATE_NOT_SET_UP,
+    MAC_BROWSER_STATE_WAITING_FOR_APPROVAL,
+    MAC_BROWSER_STATE_SETTING_UP,
+    MAC_BROWSER_STATE_READY,
+    MAC_BROWSER_STATE_FAILED,
+    MAC_BROWSER_STATE_TURNED_OFF,
+    MAC_BROWSER_STATE_REMOVING,
+  ];
+
+  static final $core.List<MacBrowserState?> _byValue =
+      $pb.ProtobufEnum.$_initByValueList(values, 7);
+  static MacBrowserState? valueOf($core.int value) =>
+      value < 0 || value >= _byValue.length ? null : _byValue[value];
+
+  const MacBrowserState._(super.value, super.name);
+}
+
+class MacBrowserStep extends $pb.ProtobufEnum {
+  static const MacBrowserStep MAC_BROWSER_STEP_UNSPECIFIED =
+      MacBrowserStep._(0, _omitEnumNames ? '' : 'MAC_BROWSER_STEP_UNSPECIFIED');
+
+  /// The hidden user and its network rules.
+  static const MacBrowserStep MAC_BROWSER_STEP_USER_AND_RULES =
+      MacBrowserStep._(
+          1, _omitEnumNames ? '' : 'MAC_BROWSER_STEP_USER_AND_RULES');
+
+  /// Google's Chrome: downloaded, checked and installed.
+  static const MacBrowserStep MAC_BROWSER_STEP_CHROME =
+      MacBrowserStep._(2, _omitEnumNames ? '' : 'MAC_BROWSER_STEP_CHROME');
+  static const MacBrowserStep MAC_BROWSER_STEP_SAFETY_TEST =
+      MacBrowserStep._(3, _omitEnumNames ? '' : 'MAC_BROWSER_STEP_SAFETY_TEST');
+
+  static const $core.List<MacBrowserStep> values = <MacBrowserStep>[
+    MAC_BROWSER_STEP_UNSPECIFIED,
+    MAC_BROWSER_STEP_USER_AND_RULES,
+    MAC_BROWSER_STEP_CHROME,
+    MAC_BROWSER_STEP_SAFETY_TEST,
+  ];
+
+  static final $core.List<MacBrowserStep?> _byValue =
+      $pb.ProtobufEnum.$_initByValueList(values, 3);
+  static MacBrowserStep? valueOf($core.int value) =>
+      value < 0 || value >= _byValue.length ? null : _byValue[value];
+
+  const MacBrowserStep._(super.value, super.name);
+}
+
+class MacBrowserProblem extends $pb.ProtobufEnum {
+  static const MacBrowserProblem MAC_BROWSER_PROBLEM_UNSPECIFIED =
+      MacBrowserProblem._(
+          0, _omitEnumNames ? '' : 'MAC_BROWSER_PROBLEM_UNSPECIFIED');
+
+  /// The safety test found the browser could reach other devices on the
+  /// network, the clipboard, the screen, the person's files, or that
+  /// Chrome ignored Claktory's settings.
+  static const MacBrowserProblem MAC_BROWSER_PROBLEM_NETWORK =
+      MacBrowserProblem._(
+          1, _omitEnumNames ? '' : 'MAC_BROWSER_PROBLEM_NETWORK');
+  static const MacBrowserProblem MAC_BROWSER_PROBLEM_CLIPBOARD =
+      MacBrowserProblem._(
+          2, _omitEnumNames ? '' : 'MAC_BROWSER_PROBLEM_CLIPBOARD');
+  static const MacBrowserProblem MAC_BROWSER_PROBLEM_SCREEN =
+      MacBrowserProblem._(
+          3, _omitEnumNames ? '' : 'MAC_BROWSER_PROBLEM_SCREEN');
+  static const MacBrowserProblem MAC_BROWSER_PROBLEM_POLICY =
+      MacBrowserProblem._(
+          4, _omitEnumNames ? '' : 'MAC_BROWSER_PROBLEM_POLICY');
+  static const MacBrowserProblem MAC_BROWSER_PROBLEM_FILES =
+      MacBrowserProblem._(5, _omitEnumNames ? '' : 'MAC_BROWSER_PROBLEM_FILES');
+
+  /// Setup: Chrome's download failed, its signature wasn't Google's, or the
+  /// disk is full.
+  static const MacBrowserProblem MAC_BROWSER_PROBLEM_DOWNLOAD =
+      MacBrowserProblem._(
+          6, _omitEnumNames ? '' : 'MAC_BROWSER_PROBLEM_DOWNLOAD');
+  static const MacBrowserProblem MAC_BROWSER_PROBLEM_SIGNATURE =
+      MacBrowserProblem._(
+          7, _omitEnumNames ? '' : 'MAC_BROWSER_PROBLEM_SIGNATURE');
+  static const MacBrowserProblem MAC_BROWSER_PROBLEM_DISK =
+      MacBrowserProblem._(8, _omitEnumNames ? '' : 'MAC_BROWSER_PROBLEM_DISK');
+
+  /// The organisation managing this Mac doesn't allow it.
+  static const MacBrowserProblem MAC_BROWSER_PROBLEM_MANAGED =
+      MacBrowserProblem._(
+          9, _omitEnumNames ? '' : 'MAC_BROWSER_PROBLEM_MANAGED');
+
+  /// Anything else, said in detail.
+  static const MacBrowserProblem MAC_BROWSER_PROBLEM_OTHER =
+      MacBrowserProblem._(
+          10, _omitEnumNames ? '' : 'MAC_BROWSER_PROBLEM_OTHER');
+
+  static const $core.List<MacBrowserProblem> values = <MacBrowserProblem>[
+    MAC_BROWSER_PROBLEM_UNSPECIFIED,
+    MAC_BROWSER_PROBLEM_NETWORK,
+    MAC_BROWSER_PROBLEM_CLIPBOARD,
+    MAC_BROWSER_PROBLEM_SCREEN,
+    MAC_BROWSER_PROBLEM_POLICY,
+    MAC_BROWSER_PROBLEM_FILES,
+    MAC_BROWSER_PROBLEM_DOWNLOAD,
+    MAC_BROWSER_PROBLEM_SIGNATURE,
+    MAC_BROWSER_PROBLEM_DISK,
+    MAC_BROWSER_PROBLEM_MANAGED,
+    MAC_BROWSER_PROBLEM_OTHER,
+  ];
+
+  static final $core.List<MacBrowserProblem?> _byValue =
+      $pb.ProtobufEnum.$_initByValueList(values, 10);
+  static MacBrowserProblem? valueOf($core.int value) =>
+      value < 0 || value >= _byValue.length ? null : _byValue[value];
+
+  const MacBrowserProblem._(super.value, super.name);
+}
+
 class AgentTabViewEnd extends $pb.ProtobufEnum {
   static const AgentTabViewEnd AGENT_TAB_VIEW_END_UNSPECIFIED =
       AgentTabViewEnd._(
@@ -4189,6 +4350,121 @@ class SessionPath extends $pb.ProtobufEnum {
       value < 0 || value >= _byValue.length ? null : _byValue[value];
 
   const SessionPath._(super.value, super.name);
+}
+
+class ComputerState extends $pb.ProtobufEnum {
+  static const ComputerState COMPUTER_STATE_UNSPECIFIED =
+      ComputerState._(0, _omitEnumNames ? '' : 'COMPUTER_STATE_UNSPECIFIED');
+
+  /// Added; its worker hasn't joined yet.
+  static const ComputerState COMPUTER_STATE_JOINING =
+      ComputerState._(1, _omitEnumNames ? '' : 'COMPUTER_STATE_JOINING');
+  static const ComputerState COMPUTER_STATE_CONNECTED =
+      ComputerState._(2, _omitEnumNames ? '' : 'COMPUTER_STATE_CONNECTED');
+
+  /// Joined, not connected now (problem says why, when known).
+  static const ComputerState COMPUTER_STATE_OFFLINE =
+      ComputerState._(3, _omitEnumNames ? '' : 'COMPUTER_STATE_OFFLINE');
+
+  /// Being removed: its agents come home first.
+  static const ComputerState COMPUTER_STATE_REMOVING =
+      ComputerState._(4, _omitEnumNames ? '' : 'COMPUTER_STATE_REMOVING');
+
+  static const $core.List<ComputerState> values = <ComputerState>[
+    COMPUTER_STATE_UNSPECIFIED,
+    COMPUTER_STATE_JOINING,
+    COMPUTER_STATE_CONNECTED,
+    COMPUTER_STATE_OFFLINE,
+    COMPUTER_STATE_REMOVING,
+  ];
+
+  static final $core.List<ComputerState?> _byValue =
+      $pb.ProtobufEnum.$_initByValueList(values, 4);
+  static ComputerState? valueOf($core.int value) =>
+      value < 0 || value >= _byValue.length ? null : _byValue[value];
+
+  const ComputerState._(super.value, super.name);
+}
+
+class ComputerProblem extends $pb.ProtobufEnum {
+  static const ComputerProblem COMPUTER_PROBLEM_NONE =
+      ComputerProblem._(0, _omitEnumNames ? '' : 'COMPUTER_PROBLEM_NONE');
+
+  /// Not reached since last_seen_ms.
+  static const ComputerProblem COMPUTER_PROBLEM_UNREACHABLE = ComputerProblem._(
+      1, _omitEnumNames ? '' : 'COMPUTER_PROBLEM_UNREACHABLE');
+
+  /// Its worker runs an older version than this Claktory; it updates.
+  static const ComputerProblem COMPUTER_PROBLEM_OLDER_VERSION =
+      ComputerProblem._(
+          2, _omitEnumNames ? '' : 'COMPUTER_PROBLEM_OLDER_VERSION');
+
+  /// Its worker runs a newer version than this Claktory.
+  static const ComputerProblem COMPUTER_PROBLEM_NEWER_VERSION =
+      ComputerProblem._(
+          3, _omitEnumNames ? '' : 'COMPUTER_PROBLEM_NEWER_VERSION');
+
+  /// It can't contain agents' commands while containment is on: it takes
+  /// no agents.
+  static const ComputerProblem COMPUTER_PROBLEM_NO_CONTAINMENT =
+      ComputerProblem._(
+          4, _omitEnumNames ? '' : 'COMPUTER_PROBLEM_NO_CONTAINMENT');
+
+  /// Its join code ran out (or Claktory restarted) before it joined: add it
+  /// again.
+  static const ComputerProblem COMPUTER_PROBLEM_JOIN_EXPIRED =
+      ComputerProblem._(
+          5, _omitEnumNames ? '' : 'COMPUTER_PROBLEM_JOIN_EXPIRED');
+
+  static const $core.List<ComputerProblem> values = <ComputerProblem>[
+    COMPUTER_PROBLEM_NONE,
+    COMPUTER_PROBLEM_UNREACHABLE,
+    COMPUTER_PROBLEM_OLDER_VERSION,
+    COMPUTER_PROBLEM_NEWER_VERSION,
+    COMPUTER_PROBLEM_NO_CONTAINMENT,
+    COMPUTER_PROBLEM_JOIN_EXPIRED,
+  ];
+
+  static final $core.List<ComputerProblem?> _byValue =
+      $pb.ProtobufEnum.$_initByValueList(values, 5);
+  static ComputerProblem? valueOf($core.int value) =>
+      value < 0 || value >= _byValue.length ? null : _byValue[value];
+
+  const ComputerProblem._(super.value, super.name);
+}
+
+class PlacementStage extends $pb.ProtobufEnum {
+  static const PlacementStage PLACEMENT_STAGE_NONE =
+      PlacementStage._(0, _omitEnumNames ? '' : 'PLACEMENT_STAGE_NONE');
+
+  /// Checking the computer and making its folders there.
+  static const PlacementStage PLACEMENT_STAGE_PREPARING =
+      PlacementStage._(1, _omitEnumNames ? '' : 'PLACEMENT_STAGE_PREPARING');
+
+  /// Copying its checkout and work there.
+  static const PlacementStage PLACEMENT_STAGE_COPYING =
+      PlacementStage._(2, _omitEnumNames ? '' : 'PLACEMENT_STAGE_COPYING');
+
+  /// Starting it there.
+  static const PlacementStage PLACEMENT_STAGE_STARTING =
+      PlacementStage._(3, _omitEnumNames ? '' : 'PLACEMENT_STAGE_STARTING');
+  static const PlacementStage PLACEMENT_STAGE_FAILED =
+      PlacementStage._(4, _omitEnumNames ? '' : 'PLACEMENT_STAGE_FAILED');
+
+  static const $core.List<PlacementStage> values = <PlacementStage>[
+    PLACEMENT_STAGE_NONE,
+    PLACEMENT_STAGE_PREPARING,
+    PLACEMENT_STAGE_COPYING,
+    PLACEMENT_STAGE_STARTING,
+    PLACEMENT_STAGE_FAILED,
+  ];
+
+  static final $core.List<PlacementStage?> _byValue =
+      $pb.ProtobufEnum.$_initByValueList(values, 4);
+  static PlacementStage? valueOf($core.int value) =>
+      value < 0 || value >= _byValue.length ? null : _byValue[value];
+
+  const PlacementStage._(super.value, super.name);
 }
 
 const $core.bool _omitEnumNames =

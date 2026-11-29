@@ -94,6 +94,30 @@ class RequestFailure implements Exception {
   String toString() => message;
 }
 
+/// An answer this device made that its Claktory holds for Undo
+/// (AnswerHeld): it goes at [deliverAt] unless [Backend.undoAnswer] takes
+/// it back first.
+@immutable
+class HeldHere {
+  const HeldHere({
+    required this.id,
+    required this.deliverAt,
+    required this.request,
+  });
+
+  final String id;
+  final DateTime deliverAt;
+
+  /// The answer as it was sent (an AnswerAsk, a DecideProposal…).
+  final ClientMessage request;
+}
+
+/// Undo came too late: the answer had already gone to its agent.
+class AlreadySent extends RequestFailure {
+  const AlreadySent(super.message)
+    : super(code: ErrorCode.ERROR_CODE_ALREADY_SENT);
+}
+
 /// What the backend says to an answer for a request its agent has changed
 /// since the person saw it (#428): the request shows its new version, and
 /// this, for them to look at it again.
@@ -830,6 +854,77 @@ class Backend implements AppViewTransport {
   void resendActive() {
     if (connected.value) fireAndLog(sendActive(_active));
   }
+
+  /// How long its Claktory holds this device's answers before they go, so
+  /// the person can take one back ([undoAnswer]): said on this connection
+  /// and every new one. Null until the app offers Undo: answers go at once.
+  Duration? get answerHold => _answerHold;
+  Duration? _answerHold;
+
+  /// From now on, this device's answers wait [hold] before they go
+  /// (SetAnswerHold): 6 s, or longer while a screen reader is on.
+  void setAnswerHold(Duration hold) {
+    if (hold == _answerHold) return;
+    _answerHold = hold;
+    if (connected.value) fireAndLog(sendAnswerHold(hold));
+  }
+
+  @protected
+  Future<void> sendAnswerHold(Duration hold) => _request(
+    ClientMessage(setAnswerHold: SetAnswerHold(holdMs: hold.inMilliseconds)),
+  );
+
+  /// The answers made here that its Claktory holds now, oldest first: each
+  /// goes at its [HeldHere.deliverAt], or when undone.
+  final heldHere = ValueNotifier<List<HeldHere>>(const []);
+
+  final _heldTimers = <String, Timer>{};
+
+  /// [request] was answered with [held]: listed in [heldHere] until it
+  /// goes. Its Claktory's clock may differ from this device's, so it's
+  /// counted from now, never longer than the hold asked for.
+  @protected
+  void noteHeld(ClientMessage request, AnswerHeld held) {
+    final asked = _answerHold ?? const Duration(seconds: 6);
+    final said = DateTime.fromMillisecondsSinceEpoch(held.deliverAtMs.toInt())
+        .difference(DateTime.now());
+    final left = said <= Duration.zero || said > asked ? asked : said;
+    final here = HeldHere(
+      id: held.id,
+      deliverAt: DateTime.now().add(left),
+      request: request.deepCopy()..clearId(),
+    );
+    _dropHeld(held.id);
+    heldHere.value = [...heldHere.value, here];
+    _heldTimers[held.id] = Timer(left, () => _dropHeld(held.id));
+  }
+
+  void _dropHeld(String id) {
+    _heldTimers.remove(id)?.cancel();
+    final kept = [
+      for (final held in heldHere.value)
+        if (held.id != id) held,
+    ];
+    if (kept.length != heldHere.value.length) heldHere.value = kept;
+  }
+
+  /// Takes back a held answer of this device's ([heldHere]) before it goes:
+  /// its request waits again, and its agent never hears of it. Throws
+  /// [AlreadySent] once it went.
+  Future<void> undoAnswer(String id) async {
+    try {
+      await sendUndoAnswer(id);
+    } on RequestFailure catch (failure) {
+      if (failure.code != ErrorCode.ERROR_CODE_ALREADY_SENT) rethrow;
+      _dropHeld(id);
+      throw AlreadySent(failure.message);
+    }
+    _dropHeld(id);
+  }
+
+  @protected
+  Future<void> sendUndoAnswer(String id) =>
+      _request(ClientMessage(undoAnswer: UndoAnswer(id: id)));
 
   /// Hands this device's push registration to the backend
   /// (RegisterNotifications): the relay's handle and the key it seals with.
@@ -2747,6 +2842,9 @@ class Backend implements AppViewTransport {
     unawaited(_agentTab.close());
     _quiet?.cancel();
     _sleepWatch?.cancel();
+    for (final timer in _heldTimers.values) {
+      timer.cancel();
+    }
     unawaited(_network?.cancel());
     deviceNetwork.removeListener(_networkKnown);
     deviceNetwork.removeListener(_watchBlocked);
@@ -3267,6 +3365,7 @@ class Backend implements AppViewTransport {
     int? revision,
     int? talkSeen,
     bool confirmed = false,
+    String choice = '',
   }) => _request(
     ClientMessage(
       answerAsk: AnswerAsk(
@@ -3291,6 +3390,9 @@ class Backend implements AppViewTransport {
         // tapped Execute, and its confirm when it warns. Never sent from
         // anywhere that doesn't show the command.
         confirmed: confirmed ? true : null,
+        // One of the card's choices (AskPerson.choices), as offered: the
+        // answer, [text] its comment.
+        choice: choice.isEmpty ? null : choice,
       ),
     ),
   );
@@ -3779,6 +3881,7 @@ class Backend implements AppViewTransport {
     bool deleteOriginals = false,
     bool grantToAsker = false,
     bool reply = false,
+    int? revision,
   }) => _request(
     ClientMessage(
       decideSecretRequest: DecideSecretRequest(
@@ -3798,6 +3901,7 @@ class Backend implements AppViewTransport {
         deleteOriginals: deleteOriginals,
         grantToAsker: grantToAsker,
         reply: reply,
+        revision: revision,
       ),
     ),
   );
@@ -4430,6 +4534,20 @@ class Backend implements AppViewTransport {
     return reply.reviewFileDiff;
   }
 
+  /// Where each of [paths], as agent [agentId] wrote them, is: resolved
+  /// from its folder as its file tools would, and what's there.
+  Future<List<AgentPath>> resolveAgentPaths(
+    String agentId,
+    List<String> paths,
+  ) async {
+    final reply = await _call(
+      ClientMessage(
+        resolveAgentPaths: ResolveAgentPaths(agentId: agentId, paths: paths),
+      ),
+    );
+    return reply.agentPaths.paths;
+  }
+
   /// Focus mode's layout for this device (Settings.focus_layouts): only
   /// the parts given change.
   Future<void> setFocusLayout({
@@ -4574,6 +4692,22 @@ class Backend implements AppViewTransport {
   /// Turns highlights on or off for the person (`Workspace.highlights`).
   Future<void> setHighlights(bool on) =>
       _request(ClientMessage(setHighlights: SetHighlights(on: on)));
+
+  /// Claktory's browser on the Mac itself (Workspace.mac_browser): set it
+  /// up, cancel or remove it, test it again, or dismiss its offer. One of
+  /// those, nothing else; the Workspace with its new state comes first.
+  Future<void> sendMacBrowser(ClientMessage message) {
+    assert(
+      const {
+        ClientMessage_Body.setUpMacBrowser,
+        ClientMessage_Body.cancelMacBrowserSetup,
+        ClientMessage_Body.removeMacBrowser,
+        ClientMessage_Body.testMacBrowserAgain,
+        ClientMessage_Body.dismissMacBrowserOffer,
+      }.contains(message.whichBody()),
+    );
+    return _request(message);
+  }
 
   /// Keep this Mac awake while agents work, or not (Workspace.keep_awake):
   /// the person's answer, from Settings or Needs you.
@@ -5224,9 +5358,11 @@ class Backend implements AppViewTransport {
   /// when it was sealed at that SHA-256 (the Seal extension), never a
   /// preview. With [unlessSha256], the version this device keeps: still
   /// it, the answer says `unchanged` and brings no bytes (a Claktory from
-  /// before reads it as asked).
+  /// before reads it as asked). With [computerId], the path is on that
+  /// computer, where an agent placed there works (FilesOn).
   Future<FileContent> readFile(
     String path, {
+    String computerId = '',
     int maxBytes = 0,
     int offset = 0,
     String expectedSha256 = '',
@@ -5240,6 +5376,7 @@ class Backend implements AppViewTransport {
   }) => pacedRead(
     range: (at, most, expected) => _readRange(
       path,
+      computerId: computerId,
       maxBytes: most,
       offset: at,
       expectedSha256: expected,
@@ -5302,6 +5439,7 @@ class Backend implements AppViewTransport {
   /// One ReadFile.
   Future<FileContent> _readRange(
     String path, {
+    String computerId = '',
     required int maxBytes,
     required int offset,
     required String expectedSha256,
@@ -5319,6 +5457,7 @@ class Backend implements AppViewTransport {
         ClientMessage(
           readFile: ReadFile(
             path: path,
+            computerId: computerId.isEmpty ? null : computerId,
             maxBytes: Int64(maxBytes),
             offset: Int64(offset),
             expectedSha256: expectedSha256,
@@ -5456,6 +5595,48 @@ class Backend implements AppViewTransport {
       );
 
   /// Unpairs a device: it can't connect any more.
+  /// Adds a computer for agents to work on: what to run there to join it.
+  /// With [ssh] (as typed after ssh), Claktory asks the person to run it
+  /// there itself.
+  Future<ComputerJoin> addComputer(String name, {String ssh = ''}) async {
+    final reply = await _call(
+      ClientMessage(
+        addComputer: AddComputer(name: name, ssh: ssh.isEmpty ? null : ssh),
+      ),
+    );
+    return reply.computerJoin;
+  }
+
+  /// A new command to join [computerId], which waits to: the one before
+  /// stops working.
+  Future<ComputerJoin> newJoinCommand(String computerId) async {
+    final reply = await _call(
+      ClientMessage(addComputer: AddComputer(computerId: computerId)),
+    );
+    return reply.computerJoin;
+  }
+
+  /// Runs [computerId]'s join line on it over ssh, at the address it was
+  /// added with: answered once ssh starts (Computer.ssh_joining), how it
+  /// went then on the computer (ssh_error, or it joins).
+  Future<void> joinComputerOverSsh(String computerId) => _request(
+    ClientMessage(
+      joinComputerOverSsh: JoinComputerOverSsh(computerId: computerId),
+    ),
+  );
+
+  /// Removes a computer: its agents come back to Claktory's own first.
+  Future<void> removeComputer(String computerId) => _request(
+    ClientMessage(removeComputer: RemoveComputer(computerId: computerId)),
+  );
+
+  /// Moves [agentId] to work on [computerId]; empty for Claktory's own.
+  Future<void> placeAgent(String agentId, String computerId) => _request(
+    ClientMessage(
+      placeAgent: PlaceAgent(agentId: agentId, computerId: computerId),
+    ),
+  );
+
   Future<void> unpairDevice(String deviceId) =>
       _request(ClientMessage(unpairDevice: UnpairDevice(deviceId: deviceId)));
 
@@ -5586,7 +5767,13 @@ class Backend implements AppViewTransport {
   }
 
   /// Sends a request and answers the backend's reply to it.
-  Future<ServerMessage> _call(ClientMessage message) {
+  Future<ServerMessage> _call(ClientMessage message) async {
+    final reply = await _ask(message);
+    if (reply.hasAnswerHeld()) noteHeld(message, reply.answerHeld);
+    return reply;
+  }
+
+  Future<ServerMessage> _ask(ClientMessage message) {
     if (!connected.value) {
       return Future.error(
         const RequestFailure("Can't reach your Claktory right now."),
@@ -5792,6 +5979,8 @@ class Backend implements AppViewTransport {
         // The backend forgets a watch when the connection closes.
         if (_watching.isNotEmpty) fireAndLog(watchFiles(_watching));
         if (_watch case final watch?) fireAndLog(watchTranscript(watch));
+        // A connection's answers go at once until it asks for the hold.
+        if (_answerHold case final hold?) fireAndLog(sendAnswerHold(hold));
         // And whether the person is using it, and (once it knows) whether
         // this device shows notifications: Notify goes to the connections
         // not in use, so an inactive one says it too.
@@ -6000,6 +6189,13 @@ class Backend implements AppViewTransport {
       case ServerMessage_Body.reviewFileDiff:
       // ResolveAgentPaths' answer, to the asker: which paths are files.
       case ServerMessage_Body.agentPaths:
+      // AddComputer's and PlaceAgent's answers, to the asker.
+      case ServerMessage_Body.computerJoin:
+      case ServerMessage_Body.placementProgress:
+      // An answer held for Undo (SetAnswerHold), to the asker.
+      case ServerMessage_Body.answerHeld:
+      // LinkRequest's answer, to the asker: another Claktory's signed answer.
+      case ServerMessage_Body.linkResponse:
         _pending.remove(message.replyTo.toInt())?.complete(message);
       case ServerMessage_Body.deviceVouched:
         // VouchDevice's answer, to this app only (#529).

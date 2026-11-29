@@ -33,6 +33,9 @@ const EXPLORER_BACKSTOP: Duration = Duration::from_secs(20);
 /// How long the explorers wait after a change for the ones that come with
 /// it (a build writing several files), to list once.
 const EXPLORER_SETTLE: Duration = Duration::from_millis(150);
+/// How often the explorers' checkouts on other computers are listed again,
+/// which nothing here watches.
+const EXPLORER_ELSEWHERE: Duration = Duration::from_secs(5);
 /// How often the watched files are read anyway, in case a change went
 /// unreported.
 const WATCH_SAFETY: Duration = Duration::from_secs(30);
@@ -203,6 +206,13 @@ pub enum RequestError {
     /// A pipe that can't be made or changed so, and why (`crate::pipes`).
     #[error("{0}")]
     Pipe(String),
+    /// A project group deleted meanwhile, as from another device
+    /// (`crate::project_groups`).
+    #[error("That group was deleted.")]
+    NoProjectGroup,
+    /// A project group that can't be made or changed so, and why.
+    #[error("{0}")]
+    ProjectGroup(String),
     /// An avatar pair that can't be picked, and why.
     #[error("{0}")]
     Avatar(String),
@@ -218,6 +228,10 @@ pub enum RequestError {
     /// A usage wait that can't be ended so, and why (`crate::waits`).
     #[error("{0}")]
     Wait(String),
+    /// A computer that can't be added, removed or placed on so, and why
+    /// (`crate::computers`).
+    #[error("{0}")]
+    Computer(String),
 }
 
 impl RequestError {
@@ -240,6 +254,7 @@ impl RequestError {
             | RequestError::NoReset(_)
             | RequestError::NoPipe(_)
             | RequestError::NoPipeGroup
+            | RequestError::NoProjectGroup
             | RequestError::NoMonitor(_)
             | RequestError::NoBranch(_) => v1::ErrorCode::NotFound,
             RequestError::Empty(_)
@@ -273,11 +288,13 @@ impl RequestError {
             | RequestError::Usage(_)
             | RequestError::Reset(_)
             | RequestError::Pipe(_)
+            | RequestError::ProjectGroup(_)
             | RequestError::Avatar(_)
             | RequestError::Ink(_)
             | RequestError::TooLong { .. }
             | RequestError::Find(_)
-            | RequestError::Wait(_) => v1::ErrorCode::InvalidRequest,
+            | RequestError::Wait(_)
+            | RequestError::Computer(_) => v1::ErrorCode::InvalidRequest,
             RequestError::Unreachable(_) => v1::ErrorCode::Unreachable,
             RequestError::Account(code, _) => *code,
             RequestError::Io(_) | RequestError::Json(_) | RequestError::Db(_) | RequestError::Transcript(_) | RequestError::Provider(_) => {
@@ -373,6 +390,8 @@ pub struct Factory {
     pub(crate) old_segments: Arc<std::sync::atomic::AtomicBool>,
     /// The release channel and Check for updates (`crate::update`).
     pub(crate) updates: crate::update::Updates,
+    /// Answers held for Undo (`crate::held`).
+    pub(crate) held: crate::held::HeldAnswers,
     /// The selected agent's queue as last sent to clients.
     queued_sent: Mutex<Option<v1::QueuedMessages>>,
     /// How long an agent sits idle with work outstanding before it's reminded, in ms.
@@ -453,6 +472,14 @@ pub struct Factory {
     pub(crate) dm_wakes: crate::user_apps::dms::Wakes,
     /// Direct messages between home Claktories (#451, `claktory-dm/1`).
     pub(crate) dm_link: crate::dm_link::State,
+    /// The computers agents can be placed on (`crate::computers`).
+    pub(crate) computers: crate::computers::Computers,
+    /// Links between an organization's Claktories (`claktory-link/1`).
+    pub(crate) links: crate::link::State,
+    /// The organization's feed, on a Claktory in one.
+    pub(crate) feed: crate::feed::State,
+    /// The org Claktory's enrollment: Google's keys, tokens used.
+    pub(crate) org: crate::org::State,
     /// The person's devices' sends to their home (#451 H3, `crate::dm_device`).
     pub(crate) dm_device: crate::dm_device::State,
     /// Hellos from the person's other Claktories (#451 H2, `crate::dm_hello`).
@@ -737,6 +764,11 @@ pub(crate) struct Runtime {
     /// What it waits for while none of its model's accounts can take a
     /// request (`crate::waits`); None when it doesn't.
     pub(crate) usage_wait: Option<crate::waits::UsageWait>,
+    /// It waits for the computer it's placed on, offline now
+    /// (`computers::held`): until when a held tool call gives up, in ms
+    /// since 1970, or 0 for a run held before it starts; None when it
+    /// doesn't wait.
+    pub(crate) computer_wait: Option<i64>,
     /// The reset time its conversation last said it waits for, so a wait
     /// that starts again for the same one isn't said twice.
     pub(crate) wait_said: Option<Option<u64>>,
@@ -944,7 +976,10 @@ impl Factory {
         let key_color = crate::remote::key_color(&home);
         let key_seed = crate::remote::key_seed(&home);
         let vault = crate::vault::Vault::open_or_make(home.root().join("vault"));
-        let (hidden, partial) = hidden(&vault, Vec::new());
+        let (hidden, partial) = hidden(&vault, Vec::new()).unwrap_or_else(|error| {
+            tracing::error!(%error, "could not read the vault's values to hide them");
+            (Vec::new(), true)
+        });
         let views = crate::views::Views::default();
         views.set(&hidden, partial, |_| std::collections::BTreeSet::new());
         let account = crate::account::State::new(&home, inner.config.account.enabled);
@@ -967,6 +1002,7 @@ impl Factory {
             file_watches: crate::explorer::Watches::default(),
             health: crate::update::Health::default(),
             updates: crate::update::Updates::default(),
+            held: crate::held::HeldAnswers::default(),
             queued_sent: Mutex::new(None),
             nudge_after: std::sync::atomic::AtomicU64::new(30_000),
             nudge_minute: std::sync::atomic::AtomicU64::new(60_000),
@@ -1003,6 +1039,10 @@ impl Factory {
             dm_home: crate::user_apps::dms::home::State::default(),
             dm_wakes: crate::user_apps::dms::Wakes::default(),
             dm_link: crate::dm_link::State::default(),
+            computers: crate::computers::Computers::default(),
+            links: crate::link::State::default(),
+            feed: crate::feed::State::default(),
+            org: crate::org::State::default(),
             dm_device: crate::dm_device::State::default(),
             dm_hello: crate::dm_hello::State::default(),
             apps: crate::apps::Apps::default(),
@@ -1098,7 +1138,9 @@ impl Factory {
         tokio::spawn(crate::extensions::tasks::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::extensions::monitors::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::characters::monitor(Arc::downgrade(&factory)));
+        crate::feed::read_at_start(&factory).await;
         tokio::spawn(crate::remote::monitor(Arc::downgrade(&factory)));
+        tokio::spawn(crate::feed::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::extensions::devices::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::onboarding::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::onboarding::recovery_key_day(Arc::downgrade(&factory)));
@@ -1421,7 +1463,23 @@ impl Factory {
 
     /// Creates an agent, in a project or (with an empty `project`) the workspace.
     pub async fn create_agent(&self, request: &v1::CreateAgent) -> Result<(), RequestError> {
-        let v1::CreateAgent { project_id: project, name, prompt, model, effort, color, folder_id: folder, role, lead_id: lead } = request;
+        self.new_agent(request).await.map(drop)
+    }
+
+    /// Creates an agent, as `create_agent`, and gives its id.
+    pub(crate) async fn new_agent(&self, request: &v1::CreateAgent) -> Result<String, RequestError> {
+        let v1::CreateAgent {
+            project_id: project,
+            name,
+            prompt,
+            model,
+            effort,
+            color,
+            folder_id: folder,
+            role,
+            lead_id: lead,
+            computer_id: _,
+        } = request;
         let (project, model, effort, folder) = (project.as_str(), model.as_str(), effort.as_str(), folder.as_str());
         let name = name.trim();
         if name.is_empty() {
@@ -1498,7 +1556,8 @@ impl Factory {
             crate::usage_switch::started_switched(self, &id, from, from_effort);
             self.broadcast_workspace(&self.lock());
         }
-        self.select_agent(&id).await
+        self.select_agent(&id).await?;
+        Ok(id)
     }
 
     /// Deletes an agent and its conversation, stopping it if it's running.
@@ -1521,6 +1580,7 @@ impl Factory {
 
     async fn delete_agent_data(self: &Arc<Self>, id: &str) -> Result<(), RequestError> {
         self.browser_forget(id, "agent_changed");
+        crate::computers::forget_agent(self, id);
         // Cards asking to clear its conversation have nothing left to clear.
         crate::extensions::ask::target_deleted(self, id);
         crate::vault::requests::forget_admin(self, id);
@@ -1724,7 +1784,11 @@ impl Factory {
                 config.resources.alert_agents = ids;
             }
             if let Some(name) = user_name {
-                config.user.name = name.trim().to_owned();
+                let name = name.trim();
+                if name.chars().count() > crate::config::PERSON_NAME_MOST {
+                    return Err(RequestError::Invalid(crate::config::Invalid::NameTooLong("your name", crate::config::PERSON_NAME_MOST)));
+                }
+                config.user.name = name.to_owned();
             }
             // Empty goes back to this computer's name and the key's color.
             if let Some(name) = name {
@@ -2171,7 +2235,30 @@ impl Factory {
 
     /// Records a message for an existing agent and queues it: a working
     /// agent reads it after its current step, an idle one starts on it.
-    pub(crate) fn enqueue(self: &Arc<Self>, inner: &mut Inner, id: &str, mut queued: Queued) -> Result<(), rusqlite::Error> {
+    pub(crate) fn enqueue(self: &Arc<Self>, inner: &mut Inner, id: &str, queued: Queued) -> Result<(), rusqlite::Error> {
+        self.record_and_queue(inner, id, queued, |_| Ok(()))
+    }
+
+    /// `enqueue`, with what `also` writes committed in the same transaction
+    /// as the message: both or neither, and the agent gets the message only
+    /// once they're committed.
+    pub(crate) fn enqueue_with<E: From<rusqlite::Error>>(
+        self: &Arc<Self>,
+        inner: &mut Inner,
+        id: &str,
+        queued: Queued,
+        also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.record_and_queue(inner, id, queued, also)
+    }
+
+    fn record_and_queue<E: From<rusqlite::Error>>(
+        self: &Arc<Self>,
+        inner: &mut Inner,
+        id: &str,
+        mut queued: Queued,
+        also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
         // No secret's value reaches an agent, or factory.db, in a message:
         // another agent's, a task's output, a monitor's, or one pasted by the
         // person. What came from agents is hidden as the agent's own view
@@ -2183,7 +2270,7 @@ impl Factory {
                 event.summary = redactor.redact(&event.summary).into_owned();
             }
         }
-        queued.id = self.store.add_message(id, &queued)?;
+        queued.id = self.store.add_message_with(id, &queued, also)?;
         // An agent's message: its number, which the agent reads.
         if let Some(provenance) = queued.event.as_mut().and_then(|event| event.provenance.as_mut()) {
             provenance.message = u64::try_from(queued.id).unwrap_or_default();
@@ -2387,6 +2474,7 @@ impl Factory {
             // An agent deleted, moved out of its project or archived with
             // it is unpinned (`crate::pins`).
             config.prune_pins();
+            config.prune_project_groups();
             // An agent made admin loses its browser; one given the browser
             // that can't have it is refused.
             config.settle_browsers(&inner.config)?;
@@ -2442,7 +2530,7 @@ impl Factory {
                 let before = self.lock().config.clone();
                 config.keep_colors(Some(&before));
             }
-            if config.follow_default_prompts() | config.prune_pins() | colorless | zone_kept | !dropped.is_empty() {
+            if config.follow_default_prompts() | config.prune_pins() | config.prune_project_groups() | colorless | zone_kept | !dropped.is_empty() {
                 self.save_filled_in(&text, config).await;
             }
         }
@@ -2574,6 +2662,7 @@ impl Factory {
                 + state.explorer.len()
                 + state.collapsed_folders.len()
                 + state.collapsed_projects.len()
+                + state.collapsed_project_groups.len()
                 + state.open_panels.len()
         };
         let before = marks(&inner.state);
@@ -2585,6 +2674,7 @@ impl Factory {
         inner.state.explorer.retain(|key, _| crate::explorer::view_exists(&config, key));
         inner.state.collapsed_folders.retain(|(project, folder)| folder_exists(project, folder));
         inner.state.collapsed_projects.retain(|project| config.project(project).is_some());
+        inner.state.collapsed_project_groups.retain(|group| config.project_groups.iter().any(|kept| kept.id == *group));
         let pruned = before != marks(&inner.state);
         self.retire_checkouts(&inner.config, &config);
         // A removed agent's grants go with it, so one added later with its id
@@ -2954,7 +3044,7 @@ impl Factory {
         crate::notify::observe(self, inner, &workspace);
         // A change to the Map is kept for History (#458).
         self.map_history.observe(self, &workspace);
-        self.send(Body::Workspace(workspace));
+        self.send(Body::Workspace(Box::new(workspace)));
         let queued = self.queued_of(inner);
         let mut sent = self.queued_sent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if *sent != queued {
@@ -3065,6 +3155,7 @@ impl Factory {
                 report_forward: crate::pipes::handoff::project_view(self, &project.id),
                 collapsed: inner.state.collapsed_projects.contains(&project.id),
                 brief: project.brief.clone(),
+                group_id: inner.config.project_group_of(&project.id).map(|group| group.id.clone()).unwrap_or_default(),
             });
         }
         let mut agents = Vec::new();
@@ -3088,6 +3179,8 @@ impl Factory {
             tracing::error!(%error, "could not count the running tasks");
             Default::default()
         });
+        let placed = self.computers.placements(self);
+        let moving = self.computers.moving(self);
         let switching = crate::usage_switch::view(self, inner);
         let pools_in_use = crate::usage_switch::pools_in_use(self, inner);
         for agent in &inner.config.agents {
@@ -3159,6 +3252,10 @@ impl Factory {
                 usage_wait_no_other_provider: switching.no_other_provider(&agent.id),
                 usage_switch: switching.switch(&agent.id),
                 branches: crate::fork::count(&self.home.agent_dir(&agent.id)),
+                computer_id: placed.get(&agent.id).cloned().unwrap_or_default(),
+                placement: moving.get(&agent.id).cloned(),
+                waits_for_computer: runtime.is_some_and(|runtime| runtime.computer_wait.is_some()),
+                computer_wait_until_ms: runtime.and_then(|runtime| runtime.computer_wait).unwrap_or(0),
             });
         }
         let config = &inner.config;
@@ -3214,6 +3311,7 @@ impl Factory {
             alerts,
             alerts_unread,
             protected_places: crate::protected::view(self, config),
+            mac_browser: self.agent_browser.mac_browser(self),
             protected_roots: crate::protected::roots(self),
             os: std::env::consts::OS.to_owned(),
             map: Some(crate::map::build(config, &self.home, &vault, &apps)),
@@ -3263,6 +3361,9 @@ impl Factory {
             attribution: config.attribution,
             device_activity: true,
             shortcuts: crate::shortcuts::workspace(&config.shortcuts),
+            computers: self.computers.view(self),
+            held_answers: crate::held::view(self),
+            project_groups: crate::project_groups::view(inner),
             selected_agent_id: inner.state.selected_agent.clone().unwrap_or_default(),
             config_error: inner.config_error.clone().unwrap_or_default(),
             providers: inner
@@ -3573,8 +3674,11 @@ async fn explore(factory: Weak<Factory>) {
         return;
     };
     let mut backstop = tokio::time::Instant::now();
+    let mut elsewhere_at = tokio::time::Instant::now();
     loop {
         let Some(connected) = factory.upgrade().map(|factory| factory.clients() > 0) else { return };
+        let elsewhere = factory.upgrade().map(|factory| factory.explorers_elsewhere()).unwrap_or_default();
+        let mut due_elsewhere = false;
         let full = if !connected {
             if woken.changed().await.is_err() {
                 return;
@@ -3584,6 +3688,10 @@ async fn explore(factory: Weak<Factory>) {
             tokio::select! {
                 () = changed.notified() => false,
                 () = tokio::time::sleep_until(backstop) => true,
+                () = tokio::time::sleep_until(elsewhere_at), if !elsewhere.is_empty() => {
+                    due_elsewhere = true;
+                    false
+                }
                 seen = activity.changed() => {
                     if seen.is_err() {
                         return;
@@ -3605,6 +3713,11 @@ async fn explore(factory: Weak<Factory>) {
         activity.borrow_and_update();
         woken.borrow_and_update();
         let Some(factory) = factory.upgrade() else { return };
+        if due_elsewhere {
+            factory.list_explorers(Some(elsewhere), false).await;
+            elsewhere_at = tokio::time::Instant::now() + EXPLORER_ELSEWHERE;
+            continue;
+        }
         let dirty = factory.explorer_watch.take();
         if full {
             factory.list_explorers(None, true).await;
@@ -3634,12 +3747,15 @@ fn expand_home(path: &str) -> PathBuf {
 /// What's hidden: every value in the vault and `more`, and whether that's
 /// partial: a vault on disk but not open (locked, or unreadable), before
 /// reading its values or after, since it may open or lock in between.
-fn hidden(vault: &crate::vault::Vault, more: Vec<factory_agent::SecretVariable>) -> (Vec<factory_agent::SecretVariable>, bool) {
+fn hidden(
+    vault: &crate::vault::Vault,
+    more: Vec<factory_agent::SecretVariable>,
+) -> Result<(Vec<factory_agent::SecretVariable>, bool), crate::vault::VaultError> {
     let locked = || vault.on_disk() && !vault.is_open();
     let before = locked();
-    let mut hidden = vault.every_variable();
+    let mut hidden = vault.every_variable()?;
     hidden.extend(more);
-    (hidden, before || locked())
+    Ok((hidden, before || locked()))
 }
 
 fn redactor(hidden: &[factory_agent::SecretVariable], partial: bool) -> factory_agent::Redactor {
@@ -3678,9 +3794,15 @@ impl Factory {
     }
 
     pub(crate) fn vault_changed(&self) {
-        let (hidden, partial) = hidden(&self.vault, self.broker.hidden(&self.vault));
-        self.redaction.set(redactor(&hidden, partial));
-        self.views.set(&hidden, partial, |agent| self.vault.given(agent));
+        // One that can't be read keeps what's hidden now, rather than
+        // hiding nothing until the next change.
+        match hidden(&self.vault, self.broker.hidden(&self.vault)) {
+            Ok((hidden, partial)) => {
+                self.redaction.set(redactor(&hidden, partial));
+                self.views.set(&hidden, partial, |agent| self.vault.given(agent));
+            }
+            Err(error) => tracing::error!(%error, "could not read the vault's values to hide them; what was hidden stays hidden"),
+        }
         crate::rehide::vault_changed(self);
         self.vault_moved.notify_one();
         // A secret added or gone may fit a waiting request now, or no more.

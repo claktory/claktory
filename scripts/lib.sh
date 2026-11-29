@@ -241,6 +241,69 @@ PLIST
   codesign --force --sign - "$app"
 }
 
+# The browser's daemon as an app of its own, <release>/Claktory Browser.app,
+# made from the release's claktory-browser: factoryd registers the daemon in
+# it with SMAppService (the plist in Contents/Library/LaunchDaemons), and the
+# daemon copies its runner (Contents/Helpers, the same program signed on its
+# own as dev.factory.browser.runner) to where only root can write before
+# starting it. Installed into ~/.factory/bin by installers and by every
+# update, a whole bundle at a time. Signed ad hoc here; scripts/sign-release.sh
+# signs it with the Developer ID.
+make_browser_app() {
+  local release="$1" program="$2" version
+  local app="$release/Claktory Browser.app"
+  version="$(sed -n 's/^v\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' <<<"${FACTORY_VERSION:-}")"
+  rm -rf "$app"
+  mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Library/LaunchDaemons" "$app/Contents/Resources"
+  cp "$program" "$app/Contents/MacOS/claktory-browser"
+  cp "$program" "$app/Contents/Helpers/claktory-browser-runner"
+  chmod 755 "$app/Contents/MacOS/claktory-browser" "$app/Contents/Helpers/claktory-browser-runner"
+  if [[ -f "$release/Factory.app/Contents/Resources/AppIcon.icns" ]]; then
+    cp "$release/Factory.app/Contents/Resources/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
+  fi
+  cat >"$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>dev.factory.browser</string>
+  <key>CFBundleName</key><string>Claktory Browser</string>
+  <key>CFBundleDisplayName</key><string>Claktory Browser</string>
+  <key>CFBundleExecutable</key><string>claktory-browser</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundleShortVersionString</key><string>${version:-0.0.0}</string>
+  <key>CFBundleVersion</key><string>${version:-0.0.0}</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>LSBackgroundOnly</key><true/>
+</dict>
+</plist>
+PLIST
+  cat >"$app/Contents/Library/LaunchDaemons/dev.factory.browser.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.factory.browser</string>
+  <key>BundleProgram</key><string>Contents/MacOS/claktory-browser</string>
+  <key>ProgramArguments</key><array><string>Contents/MacOS/claktory-browser</string><string>daemon</string></array>
+  <key>AssociatedBundleIdentifiers</key><array><string>dev.factory.browser</string></array>
+  <key>Sockets</key>
+  <dict>
+    <key>Listener</key>
+    <dict>
+      <key>SockPathName</key><string>/var/run/claktory-browser.sock</string>
+      <key>SockPathMode</key><integer>438</integer>
+    </dict>
+  </dict>
+</dict>
+</plist>
+PLIST
+  plutil -lint -s "$app/Contents/Info.plist" "$app/Contents/Library/LaunchDaemons/dev.factory.browser.plist"
+  codesign --force --sign - --identifier dev.factory.browser.runner "$app/Contents/Helpers/claktory-browser-runner"
+  codesign --force --sign - "$app"
+}
+
 # Claktory's own apps, shipped in every release (apps/dist/<id>.clapp in the
 # source, signed with the apps publisher key): checked, then copied into
 # DEST/apps. factoryd offers what it finds there (beside claktory-apps, or in

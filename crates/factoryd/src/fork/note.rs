@@ -109,6 +109,8 @@ fn lines(
     name: &dyn Fn(&str) -> String,
 ) -> Vec<String> {
     let db = factory.store.db();
+    let redactor = factory.redaction_for(id).current();
+    let quote = |text: &str| quote(&redactor, text);
     let mut lines = Vec::new();
 
     // Messages it sent: to agents, by whom, with the first one's words; and
@@ -254,14 +256,12 @@ fn listed(items: Vec<String>) -> String {
     said
 }
 
-/// The first words of `text`, on one line.
-fn quote(text: &str) -> String {
+/// The first words of `text`, on one line, the vault's values hidden
+/// before the cut.
+fn quote(redactor: &factory_agent::Redactor, text: &str) -> String {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if text.chars().count() <= QUOTE {
-        return text;
-    }
-    let cut: String = text.chars().take(QUOTE).collect();
-    format!("{}…", cut.trim_end())
+    let quoted = redactor.quote(&text, factory_agent::Length::Chars(QUOTE));
+    if quoted.cut { format!("{}…", quoted.text.trim_end()) } else { quoted.text }
 }
 
 /// `text`, cut to about `MOST` bytes at a line's end.
@@ -286,10 +286,16 @@ mod tests {
         assert_eq!(listed(Vec::new()), "none");
         let many: Vec<String> = (1..=12).map(|number| format!("f{number}")).collect();
         assert_eq!(listed(many), "f1, f2, f3, f4, f5, f6, f7, f8, f9, f10 and 2 more");
-        assert_eq!(quote("  one\n two "), "one two");
-        assert!(quote(&"word ".repeat(30)).ends_with('…'));
+        let redactor = factory_agent::Redactor::default();
+        assert_eq!(quote(&redactor, "  one\n two "), "one two");
+        assert!(quote(&redactor, &"word ".repeat(30)).ends_with('…'));
         let long = format!("start{}", "\n- line".repeat(1000));
         let capped = capped(long);
         assert!(capped.len() < MOST + 100 && capped.ends_with("cut to keep this short."), "{}", capped.len());
+    }
+
+    #[test]
+    fn a_quote_shows_no_piece_of_a_value_across_the_cut() {
+        crate::straddle::no_piece_across(QUOTE, quote);
     }
 }

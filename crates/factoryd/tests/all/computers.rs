@@ -1,0 +1,1205 @@
+//! Agents on another computer: adding one, its worker joining with the
+//! code (once, and only within its time), the code never kept anywhere,
+//! and a removed computer's worker turned away for good.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use factory_protocol::PROTOCOL_VERSION;
+use factory_protocol::v1::{self, client_message::Body as Request, entry::Kind, server_message::Body};
+use factoryd::computers::worker;
+use factoryd::factory::Factory;
+
+use crate::common::{Client, MODEL, View, apply_request, describe, home, mode, send_message, start, temp_dir};
+
+const WAIT: Duration = Duration::from_secs(20);
+
+fn computer<'a>(view: &'a View, id: &str) -> Option<&'a v1::Computer> {
+    view.workspace.computers.iter().find(|computer| computer.id == id)
+}
+
+/// Every file under `dir` that holds `text`.
+fn holding(dir: &Path, text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for entry in walk(dir) {
+        if std::fs::read(&entry).is_ok_and(|bytes| bytes.windows(text.len()).any(|window| window == text.as_bytes())) {
+            found.push(entry.display().to_string());
+        }
+    }
+    found
+}
+
+fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    entries
+        .flatten()
+        .flat_map(|entry| {
+            let path = entry.path();
+            if path.is_dir() { walk(&path) } else { vec![path] }
+        })
+        .collect()
+}
+
+/// The token in a join code.
+fn token_of(code: &str) -> String {
+    use base64::Engine as _;
+    let body = code.strip_prefix("claktory-worker:").expect("a join code");
+    let json = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body).expect("base64url");
+    let code: serde_json::Value = serde_json::from_slice(&json).expect("JSON");
+    code["t"].as_str().expect("a token").to_owned()
+}
+
+/// `code` with another token.
+fn with_token(code: &str, token: &str) -> String {
+    use base64::Engine as _;
+    let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let body = code.strip_prefix("claktory-worker:").expect("a join code");
+    let mut code: serde_json::Value = serde_json::from_slice(&engine.decode(body).expect("base64url")).expect("JSON");
+    code["t"] = token.into();
+    format!("claktory-worker:{}", engine.encode(serde_json::to_vec(&code).expect("JSON")))
+}
+
+async fn tool_client(addr: std::net::SocketAddr) -> Client {
+    let mut tool = Client::open(addr).await;
+    let hello = v1::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        client_version: "factoryd-cli test".into(),
+        token: crate::common::tool_token(addr),
+        ..Default::default()
+    };
+    tool.send(v1::ClientMessage { id: 1, body: Some(Request::Hello(hello)) }).await;
+    tool.welcomed().await;
+    tool
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computer_joins_once_with_its_code_which_is_never_kept_and_once_removed_its_worker_is_turned_away() {
+    let dir = temp_dir();
+    let (addr, factory) = start(&dir).await;
+    factory.set_tunnel_online_wait(Duration::from_millis(100));
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    // A relay of its own (nothing there): the worker reaches home at its
+    // addresses on this machine, so the test needs no network.
+    let relay = "http://127.0.0.1:9/";
+    let relays = v1::SetRemoteAccess { relays: vec![relay.into()], set_relays: true, ..Default::default() };
+    assert!(matches!(apply_request(&mut client, &mut view, Request::SetRemoteAccess(relays)).await, Body::Ack(_)));
+    worker::set_network_for_test(vec![relay.into()], |builder| builder);
+
+    // An agent's command can't add a computer, nor take a new code for one.
+    let mut tool = tool_client(addr).await;
+    let add = |id: &str| Request::AddComputer(v1::AddComputer { name: "Build box".into(), computer_id: id.into(), ..Default::default() });
+    for request in [add(""), Request::RemoveComputer(v1::RemoveComputer { computer_id: "build-box".into() })] {
+        let refused = tool.request(request).await.body;
+        assert!(matches!(&refused, Body::Error(error) if error.code() == v1::ErrorCode::PersonOnly), "{refused:?}");
+    }
+
+    // The person adds one: the line to run goes to them alone.
+    let join = match apply_request(&mut client, &mut view, add("")).await {
+        Body::ComputerJoin(join) => join,
+        other => panic!("expected the line to join, got {other:?}"),
+    };
+    assert_eq!(join.computer_id, "build-box");
+    let lines: Vec<&str> = join.command.lines().collect();
+    let first = format!("bash -c \"$(curl -fsSL https://claktory.com/install.sh)\" -- --worker {} <<'CLAKTORY'", factoryd::update::VERSION);
+    assert!(matches!(lines.as_slice(), [line, _, "CLAKTORY"] if *line == first), "{}", join.command);
+    let code = lines[1].to_owned();
+    view.follow(&mut client, |view| computer(view, "build-box").is_some_and(|computer| computer.join_expires_ms == join.expires_ms)).await;
+    let shown = computer(&view, "build-box").expect("shown").clone();
+    assert_eq!((shown.state(), shown.problem(), shown.name.as_str()), (v1::ComputerState::Joining, v1::ComputerProblem::None, "Build box"));
+    assert!(!format!("{:?}", view.workspace).contains(&code), "the code is never in the Workspace");
+    // An agent's command can't place an agent there either.
+    let place = Request::PlaceAgent(v1::PlaceAgent { agent_id: "rivet".into(), computer_id: "build-box".into() });
+    assert!(matches!(tool.request(place).await.body, Body::Error(error) if error.code() == v1::ErrorCode::PersonOnly));
+
+    // The computer joins with it: its key is pinned, the code spent.
+    let there = dir.join("build-box");
+    assert_eq!(tokio::time::timeout(WAIT, worker::join(&there, &code)).await.expect("joined in time"), Ok("Build box".to_owned()));
+    let running = {
+        let there = there.clone();
+        tokio::spawn(async move { worker::run(&there).await })
+    };
+    view.follow(&mut client, |view| computer(view, "build-box").is_some_and(|computer| computer.state() == v1::ComputerState::Connected))
+        .await;
+    let shown = computer(&view, "build-box").expect("shown").clone();
+    assert_eq!((shown.problem(), shown.join_expires_ms), (v1::ComputerProblem::None, 0));
+    assert!(!shown.os.is_empty() && shown.disk_free_bytes > 0, "{shown:?}");
+    assert_eq!(mode(&there) & 0o777, 0o700);
+    assert_eq!(mode(&there.join("key")) & 0o777, 0o600);
+    assert!(there.join("home.json").exists());
+
+    // The code is nowhere at rest: not at home, not on the computer.
+    let token = token_of(&code);
+    for place in [dir.as_path()] {
+        for text in [code.as_str(), token.as_str()] {
+            assert_eq!(holding(place, text), Vec::<String>::new(), "kept in {}", place.display());
+        }
+    }
+
+    // Used again, from another computer, while no code is live: turned
+    // away before it can say anything, and nobody is bothered.
+    let again = worker::join(&dir.join("elsewhere"), &code).await;
+    assert!(again.as_ref().is_err_and(|why| why.starts_with("That join code doesn't work")), "{again:?}");
+    let told = |name: &str| format!("A join code for {name} was tried and refused.");
+    assert!(view.workspace.alerts.is_empty(), "{:?}", view.workspace.alerts);
+
+    // While another computer's code is live, a spent or wrong code gets as
+    // far as its hello: refused, and the person is told once a computer.
+    let spare =
+        match apply_request(&mut client, &mut view, Request::AddComputer(v1::AddComputer { name: "Spare".into(), ..Default::default() }))
+            .await
+        {
+            Body::ComputerJoin(join) => join,
+            other => panic!("expected the line to join, got {other:?}"),
+        };
+    let spare_code = spare.command.lines().nth(1).expect("the code").to_owned();
+    for _ in 0..2 {
+        let spent = worker::join(&dir.join("elsewhere"), &code).await;
+        assert!(spent.as_ref().is_err_and(|why| why.contains("doesn't work")), "{spent:?}");
+        let wrong = worker::join(&dir.join("elsewhere"), &with_token(&spare_code, &"A".repeat(43))).await;
+        assert!(wrong.as_ref().is_err_and(|why| why.contains("doesn't work")), "{wrong:?}");
+    }
+    let (build_box, spare_box) = (told("Build box"), told("Spare"));
+    view.follow(&mut client, |view| {
+        [&build_box, &spare_box].iter().all(|title| view.workspace.alerts.iter().any(|alert| &alert.title == *title))
+    })
+    .await;
+    for title in [&build_box, &spare_box] {
+        assert_eq!(view.workspace.alerts.iter().filter(|alert| &alert.title == title).count(), 1, "{title}");
+    }
+    // The wrong code spent nothing: Spare still waits for its own.
+    let spare_now = computer(&view, "spare").expect("shown");
+    assert_eq!((spare_now.state(), spare_now.join_expires_ms), (v1::ComputerState::Joining, spare.expires_ms));
+    assert_eq!(computer(&view, "build-box").expect("shown").state(), v1::ComputerState::Connected);
+
+    // Removed: its worker is cut off, turned away from then on, and forgets
+    // where home is.
+    let remove = Request::RemoveComputer(v1::RemoveComputer { computer_id: "build-box".into() });
+    assert!(matches!(apply_request(&mut client, &mut view, remove).await, Body::Ack(_)));
+    view.follow(&mut client, |view| computer(view, "build-box").is_none()).await;
+    let ended = tokio::time::timeout(WAIT, running).await.expect("the worker stops").expect("ran");
+    assert!(ended.as_ref().is_err_and(|why| why.contains("removed")), "{ended:?}");
+    assert!(!there.join("home.json").exists(), "it forgot where home is");
+
+    // Added again, it joins from the same folder with a key made for this
+    // join: the key that was removed stays turned away.
+    let old = std::fs::read_to_string(there.join("key")).expect("its key");
+    let again = match apply_request(&mut client, &mut view, add("")).await {
+        Body::ComputerJoin(join) => join,
+        other => panic!("expected the line to join, got {other:?}"),
+    };
+    let code = again.command.lines().nth(1).expect("the code");
+    assert_eq!(tokio::time::timeout(WAIT, worker::join(&there, code)).await.expect("in time"), Ok("Build box".to_owned()));
+    assert_ne!(std::fs::read_to_string(there.join("key")).expect("its key"), old);
+}
+
+/// A computer's key connected from a second place while its link answers
+/// is turned away, and the person told once; once its link is gone, the
+/// key connects again.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_computers_key_connected_from_two_places_is_turned_away() {
+    let dir = temp_dir();
+    let (addr, factory) = start(&dir).await;
+    factory.set_tunnel_online_wait(Duration::from_millis(100));
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    on_this_machine(&mut client, &mut view).await;
+    let (there, running) = joined(&factory, &mut client, &mut view, &dir, "Build box").await;
+
+    let copy = dir.join("copy");
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&copy).expect("a folder");
+    for file in ["key", "home.json"] {
+        std::fs::copy(there.join(file), copy.join(file)).expect("copied");
+    }
+    for _ in 0..2 {
+        let second = tokio::time::timeout(WAIT * 3, worker::run(&copy)).await.expect("turned away in time");
+        assert!(second.as_ref().is_err_and(|why| why.contains("connected from somewhere else")), "{second:?}");
+    }
+    let title = "Build box connected from two places at once.";
+    view.follow(&mut client, |view| view.workspace.alerts.iter().any(|alert| alert.title == title)).await;
+    settle(&mut client, &mut view, 300).await;
+    assert_eq!(view.workspace.alerts.iter().filter(|alert| alert.title == title).count(), 1);
+    assert_eq!(computer(&view, "build-box").expect("shown").state(), v1::ComputerState::Connected);
+    assert!(!running.is_finished(), "the first link stays");
+
+    // Its first worker gone without a word, the key is the copy's.
+    running.abort();
+    let _ = running.await;
+    let mut second = tokio::spawn(async move { worker::run(&copy).await });
+    assert!(tokio::time::timeout(Duration::from_secs(8), &mut second).await.is_err(), "it stays connected");
+    second.abort();
+}
+
+/// A worker asked to stop (its service stopping) closes its link first, so
+/// home shows its computer offline at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_that_stops_shows_offline_at_once() {
+    let dir = temp_dir();
+    let (addr, factory) = start(&dir).await;
+    factory.set_tunnel_online_wait(Duration::from_millis(100));
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    on_this_machine(&mut client, &mut view).await;
+    let (stop, stopping) = tokio::sync::oneshot::channel::<()>();
+    let stopped = async move {
+        let _ = stopping.await;
+    };
+    let (_, running) = joined_until(&factory, &mut client, &mut view, &dir, "Build box", stopped).await;
+    let asked = std::time::Instant::now();
+    stop.send(()).expect("still running");
+    assert!(matches!(running.await, Ok(Ok(()))), "it stopped as asked");
+    view.follow(&mut client, |view| computer(view, "build-box").is_some_and(|computer| computer.state() != v1::ComputerState::Connected))
+        .await;
+    assert!(asked.elapsed() < Duration::from_secs(5), "offline after {:?}", asked.elapsed());
+}
+
+/// A computer that goes silent, as when its network is cut (its worker
+/// stopped with SIGSTOP, so nothing comes from it and nothing it's sent is
+/// answered): a call sent into that link waits for it and runs there once
+/// it's back, and only once; one made while it's away gives up after its
+/// hold; Stop ends a wait. Claktory and its other agents carry on meanwhile.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_waits_through_its_computer_going_silent_and_its_call_runs_there_once_it_is_back() {
+    let dir = temp_dir();
+    let (addr, factory) = start(&dir).await;
+    factory.set_tunnel_online_wait(Duration::from_millis(100));
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    on_this_machine(&mut client, &mut view).await;
+    let (there, worker) = joined_apart(&factory, &mut client, &mut view, &dir, "Build box").await;
+    for (name, computer) in [("Mei", "build-box"), ("Ann", "")] {
+        let create = Request::CreateAgent(v1::CreateAgent {
+            name: name.into(),
+            model: MODEL.into(),
+            effort: "off".into(),
+            computer_id: computer.into(),
+            ..Default::default()
+        });
+        assert!(matches!(apply_request(&mut client, &mut view, create).await, Body::Ack(_)));
+    }
+    let folder = there.join("workspace");
+    assert!(call(&mut client, &mut view, "mei", "bash", r#"{"command":"pwd"}"#).await.starts_with(folder.to_str().expect("a path")));
+
+    // Silent: home doesn't know yet, so her call goes into the link, and
+    // waits once the link doesn't answer, as the worker never took it.
+    let pid = i32::try_from(worker.id().expect("running")).expect("a pid");
+    let signal = |signal| {
+        // SAFETY: kill only sends a signal to the worker this test started.
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+    };
+    signal(libc::SIGSTOP);
+    apply_request(&mut client, &mut view, select("mei")).await;
+    let before = view.entries.len();
+    let once = r#"call bash {"command":"echo ran >> once.txt; cat once.txt"}"#;
+    apply_request(&mut client, &mut view, send_message("mei", once)).await;
+    view.follow(&mut client, |view| view.agent("mei").waits_for_computer && view.agent("mei").computer_wait_until_ms > 0).await;
+    let until = view.agent("mei").computer_wait_until_ms;
+    let hold = until - factoryd::transcript::now_ms();
+    assert!(hold > 9 * 60 * 1000 && hold <= 10 * 60 * 1000, "held for {hold} ms");
+    assert_eq!(view.agent("mei").character_mood(), v1::CharacterMood::Asleep);
+    view.follow(&mut client, |view| computer(view, "build-box").is_some_and(|computer| computer.state() == v1::ComputerState::Offline))
+        .await;
+    assert!(
+        describe(&view.entries[before..])
+            .iter()
+            .any(|line| line.starts_with("notice: Build box is offline, so this call waits for it to come back, until ")),
+        "{:?}",
+        describe(&view.entries[before..])
+    );
+
+    // Claktory and its other agents don't wait for it.
+    let asked = std::time::Instant::now();
+    apply_request(&mut client, &mut view, select("ann")).await;
+    apply_request(&mut client, &mut view, send_message("ann", "hello")).await;
+    view.follow(&mut client, |view| {
+        view.entries.iter().any(|entry| matches!(&entry.kind, Some(Kind::Assistant(said)) if said.text == "echo: hello"))
+            && idle(view, "ann")
+    })
+    .await;
+    assert!(asked.elapsed() < Duration::from_secs(5), "answered after {:?}", asked.elapsed());
+    assert!(view.agent("mei").waits_for_computer);
+
+    // Back: the call runs there, once. (Had the worker taken it as it woke,
+    // the call says its result is unknown rather than run it again.)
+    signal(libc::SIGCONT);
+    view.follow(&mut client, |view| idle(view, "mei")).await;
+    assert_eq!(std::fs::read_to_string(folder.join("once.txt")).expect("ran there"), "ran\n");
+    apply_request(&mut client, &mut view, select("mei")).await;
+    let output = last_output(&view, before);
+    assert!(output.starts_with("ran") || output.contains("its result is unknown"), "{output}");
+    assert!(!view.agent("mei").waits_for_computer);
+
+    // A secret taken back while her call waits isn't sent once it's back.
+    let secret = v1::CreateSecret {
+        name: "Token".into(),
+        entries: vec![v1::SecretEntry { variable: "TOKEN".into(), value: VALUE.into(), file: false }],
+        ..Default::default()
+    };
+    assert!(!matches!(apply_request(&mut client, &mut view, Request::CreateSecret(secret)).await, Body::Error(_)));
+    let id = view
+        .workspace
+        .vault
+        .as_ref()
+        .and_then(|vault| vault.secrets.iter().find(|secret| secret.name == "Token"))
+        .expect("kept")
+        .id
+        .clone();
+    let grant = Request::GrantSecret(v1::GrantSecret { id: id.clone(), agent_id: "mei".into(), proof: None, fill_only: false });
+    assert!(!matches!(apply_request(&mut client, &mut view, grant).await, Body::Error(_)));
+    // Her call starts as home learns the computer is away, so it waits
+    // before anything is sent.
+    signal(libc::SIGSTOP);
+    let before = view.entries.len();
+    let given = r#"slowcall bash {"command":"printf %s \"$TOKEN\" > given.txt","secrets":["Token"]}"#;
+    apply_request(&mut client, &mut view, send_message("mei", given)).await;
+    view.follow(&mut client, |view| {
+        view.entries[before..]
+            .iter()
+            .any(|entry| matches!(&entry.kind, Some(Kind::ToolCall(call)) if call.state() == v1::ToolCallState::Pending))
+    })
+    .await;
+    factoryd::computers::drop_link_for_test(&factory, "build-box");
+    view.follow(&mut client, |view| view.agent("mei").waits_for_computer && view.agent("mei").computer_wait_until_ms > 0).await;
+    let revoke = Request::RevokeSecret(v1::RevokeSecret { id, agent_id: "mei".into(), stop_running_tasks: false });
+    assert!(!matches!(apply_request(&mut client, &mut view, revoke).await, Body::Error(_)));
+    signal(libc::SIGCONT);
+    view.follow(&mut client, |view| idle(view, "mei")).await;
+    let output = last_output(&view, before);
+    assert!(output.contains("\"Token\" isn't one of your secrets."), "{output}");
+    assert!(!folder.join("given.txt").exists(), "it didn't run");
+    assert_eq!(holding(&there, VALUE), Vec::<String>::new());
+
+    // Away longer than a call's hold: it gives up, saying so.
+    factoryd::computers::set_hold_for_test(&factory, Duration::from_secs(2));
+    signal(libc::SIGSTOP);
+    let before = view.entries.len();
+    apply_request(&mut client, &mut view, send_message("mei", r#"call bash {"command":"echo late >> once.txt"}"#)).await;
+    view.follow(&mut client, |view| view.agent("mei").waits_for_computer).await;
+    view.follow(&mut client, |view| idle(view, "mei")).await;
+    let output = last_output(&view, before);
+    assert!(output.contains("Build box is offline, so this call didn't run there. Try again once it's back online."), "{output}");
+    assert_eq!(computer(&view, "build-box").expect("shown").state(), v1::ComputerState::Offline);
+
+    // A run held before it starts waits for as long as it takes, until
+    // Stop: then she's idle, what she was sent kept for her next run, and
+    // the computer coming back doesn't start it.
+    apply_request(&mut client, &mut view, send_message("mei", "say \"later\"")).await;
+    view.follow(&mut client, |view| view.agent("mei").waits_for_computer && view.agent("mei").computer_wait_until_ms == 0).await;
+    apply_request(&mut client, &mut view, Request::StopAgent(v1::StopAgent { agent_id: "mei".into() })).await;
+    view.follow(&mut client, |view| view.agent("mei").status() == v1::AgentStatus::Idle && !view.agent("mei").waits_for_computer).await;
+    assert_eq!(view.agent("mei").queued_messages, 1);
+    signal(libc::SIGCONT);
+    view.follow(&mut client, |view| computer(view, "build-box").is_some_and(|computer| computer.state() == v1::ComputerState::Connected))
+        .await;
+    settle(&mut client, &mut view, 1_000).await;
+    assert_eq!((view.agent("mei").status(), view.agent("mei").queued_messages), (v1::AgentStatus::Idle, 1));
+    assert_eq!(std::fs::read_to_string(folder.join("once.txt")).expect("there"), "ran\n", "the call that gave up never ran");
+    apply_request(&mut client, &mut view, send_message("mei", "say \"now\"")).await;
+    view.follow(&mut client, |view| idle(view, "mei")).await;
+    assert!(describe(&view.entries).iter().any(|line| line == "assistant: now"), "{:?}", describe(&view.entries));
+}
+
+/// The output of the last tool call shown since `before`.
+fn last_output(view: &View, before: usize) -> String {
+    view.entries[before..]
+        .iter()
+        .rev()
+        .find_map(|entry| match &entry.kind {
+            Some(Kind::ToolCall(call)) => Some(call.output.clone()),
+            _ => None,
+        })
+        .expect("a tool call")
+}
+
+/// `joined`, its worker a process of its own (`factoryd worker`), killed
+/// with the test.
+#[cfg(unix)]
+async fn joined_apart(
+    factory: &Arc<Factory>,
+    client: &mut Client,
+    view: &mut View,
+    dir: &Path,
+    name: &str,
+) -> (PathBuf, tokio::process::Child) {
+    let add = Request::AddComputer(v1::AddComputer { name: name.into(), ..Default::default() });
+    let join = match apply_request(client, view, add).await {
+        Body::ComputerJoin(join) => join,
+        other => panic!("expected the line to join, got {other:?}"),
+    };
+    let code = join.command.lines().nth(1).expect("the code").to_owned();
+    let there = dir.join(&join.computer_id);
+    worker::join(&there, &code).await.expect("joined");
+    let id = join.computer_id.clone();
+    let joining = factoryd::computers::link_for_test(factory, &id);
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_factoryd"))
+        .arg("worker")
+        .env("CLAKTORY_WORKER_HOME", &there)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("the worker starts");
+    for _ in 0..400 {
+        if factoryd::computers::link_for_test(factory, &id).is_some_and(|link| Some(link) != joining) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    view.follow(client, |view| computer(view, &id).is_some_and(|computer| computer.state() == v1::ComputerState::Connected)).await;
+    (std::fs::canonicalize(&there).expect("its folder"), child)
+}
+
+/// Home's tunnel on a relay of its own (nothing there): a worker reaches
+/// it at its addresses on this machine, so the tests need no network.
+async fn on_this_machine(client: &mut Client, view: &mut View) {
+    let relay = "http://127.0.0.1:9/";
+    let relays = v1::SetRemoteAccess { relays: vec![relay.into()], set_relays: true, ..Default::default() };
+    assert!(matches!(apply_request(client, view, Request::SetRemoteAccess(relays)).await, Body::Ack(_)));
+    worker::set_network_for_test(vec![relay.into()], |builder| builder);
+}
+
+/// Adds the computer `name` and runs its worker in `dir/<id>`, joined:
+/// its folder there (real path), and the worker's run.
+async fn joined(
+    factory: &Arc<Factory>,
+    client: &mut Client,
+    view: &mut View,
+    dir: &Path,
+    name: &str,
+) -> (PathBuf, tokio::task::JoinHandle<Result<(), String>>) {
+    joined_until(factory, client, view, dir, name, std::future::pending()).await
+}
+
+/// `joined`, its worker running until `stop` ends.
+async fn joined_until(
+    factory: &Arc<Factory>,
+    client: &mut Client,
+    view: &mut View,
+    dir: &Path,
+    name: &str,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> (PathBuf, tokio::task::JoinHandle<Result<(), String>>) {
+    let add = Request::AddComputer(v1::AddComputer { name: name.into(), ..Default::default() });
+    let join = match apply_request(client, view, add).await {
+        Body::ComputerJoin(join) => join,
+        other => panic!("expected the line to join, got {other:?}"),
+    };
+    let code = join.command.lines().nth(1).expect("the code").to_owned();
+    let there = dir.join(&join.computer_id);
+    worker::join(&there, &code).await.expect("joined");
+    // The join's own link may not have ended here yet: the worker's is
+    // another one.
+    let id = join.computer_id.clone();
+    let joining = factoryd::computers::link_for_test(factory, &id);
+    let running = {
+        let there = there.clone();
+        tokio::spawn(async move { worker::run_until(&there, stop).await })
+    };
+    for _ in 0..200 {
+        if factoryd::computers::link_for_test(factory, &id).is_some_and(|link| Some(link) != joining) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    view.follow(client, |view| computer(view, &id).is_some_and(|computer| computer.state() == v1::ComputerState::Connected)).await;
+    (std::fs::canonicalize(&there).expect("its folder"), running)
+}
+
+fn select(agent: &str) -> Request {
+    Request::SelectAgent(v1::SelectAgent { agent_id: agent.into() })
+}
+
+fn idle(view: &View, agent: &str) -> bool {
+    let agent = view.agent(agent);
+    agent.status() == v1::AgentStatus::Idle && agent.queued_messages == 0
+}
+
+/// What `agent`'s call of `tool` with `args` answered.
+async fn call(client: &mut Client, view: &mut View, agent: &str, tool: &str, args: &str) -> String {
+    apply_request(client, view, select(agent)).await;
+    let before = view.entries.len();
+    apply_request(client, view, send_message(agent, &format!("call {tool} {args}"))).await;
+    view.follow(client, |view| view.entries.len() >= before + 3 && idle(view, agent)).await;
+    view.entries[before..]
+        .iter()
+        .find_map(|entry| match &entry.kind {
+            Some(Kind::ToolCall(call)) => Some(call.output.clone()),
+            _ => None,
+        })
+        .expect("a tool call")
+}
+
+fn events(view: &View) -> Vec<String> {
+    describe(&view.entries).into_iter().filter(|line| line.starts_with("event from")).collect()
+}
+
+/// The value of the secret given to the agent on another computer.
+const VALUE: &str = "QZJ7wvq3KpL9mRt2YbNH";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_on_another_computer_works_there_with_its_secrets_and_tasks_and_comes_home_when_it_is_removed() {
+    let dir = temp_dir();
+    let (addr, factory) = start(&dir).await;
+    factory.set_tunnel_online_wait(Duration::from_millis(100));
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    on_this_machine(&mut client, &mut view).await;
+    let (there, running) = joined(&factory, &mut client, &mut view, &dir, "Build box").await;
+
+    // Mei is made there.
+    let create = Request::CreateAgent(v1::CreateAgent {
+        name: "Mei".into(),
+        model: MODEL.into(),
+        effort: "off".into(),
+        computer_id: "build-box".into(),
+        ..Default::default()
+    });
+    assert!(matches!(apply_request(&mut client, &mut view, create).await, Body::Ack(_)));
+    assert_eq!(view.agent("mei").computer_id, "build-box");
+
+    // Her tools run there, in her folder there.
+    let folder = there.join("workspace");
+    assert_eq!(
+        call(&mut client, &mut view, "mei", "bash", r#"{"command":"pwd"}"#).await.lines().next(),
+        Some(folder.to_str().expect("a path"))
+    );
+    let wrote = call(&mut client, &mut view, "mei", "write_file", r#"{"path":"notes.txt","content":"made there\n"}"#).await;
+    assert!(!wrote.is_empty());
+    assert_eq!(std::fs::read_to_string(folder.join("notes.txt")).expect("written there"), "made there\n");
+    assert!(call(&mut client, &mut view, "mei", "read_file", r#"{"path":"notes.txt"}"#).await.contains("made there"));
+    assert!(!home(&dir).workspace().join("notes.txt").exists(), "nothing written here");
+
+    // A secret given to her reaches her command there, and only its value
+    // is hidden in what she sees; nothing of it stays there.
+    let secret = v1::CreateSecret {
+        name: "Token".into(),
+        entries: vec![v1::SecretEntry { variable: "TOKEN".into(), value: VALUE.into(), file: false }],
+        ..Default::default()
+    };
+    assert!(!matches!(apply_request(&mut client, &mut view, Request::CreateSecret(secret)).await, Body::Error(_)));
+    let id = view
+        .workspace
+        .vault
+        .as_ref()
+        .and_then(|vault| vault.secrets.iter().find(|secret| secret.name == "Token"))
+        .expect("kept")
+        .id
+        .clone();
+    let grant = Request::GrantSecret(v1::GrantSecret { id, agent_id: "mei".into(), proof: None, fill_only: false });
+    assert!(!matches!(apply_request(&mut client, &mut view, grant).await, Body::Error(_)));
+    let shown =
+        call(&mut client, &mut view, "mei", "bash", r#"{"command":"echo \"$TOKEN\"; printf %s \"$TOKEN\" | wc -c","secrets":["Token"]}"#)
+            .await;
+    assert!(shown.contains("[secret Token/TOKEN]") && shown.contains("20") && !shown.contains(VALUE), "{shown}");
+    let without = call(&mut client, &mut view, "mei", "bash", r#"{"command":"printf '<%s>' \"$TOKEN\""}"#).await;
+    assert!(without.starts_with("<>"), "{without}");
+    assert_eq!(holding(&there, VALUE), Vec::<String>::new());
+
+    // Her background task runs there; its end comes home to her.
+    let started =
+        call(&mut client, &mut view, "mei", "bash", r#"{"command":"sleep 0.3; echo bg-$((40+2))","run_in_background":true}"#).await;
+    assert!(started.starts_with("Started task-1"), "{started}");
+    assert!(there.join("agents/mei/tasks/task-1.log").exists());
+    view.follow(&mut client, |view| events(view).iter().any(|line| line.contains("task-1 finished")) && idle(view, "mei")).await;
+    assert!(describe(&view.entries).iter().any(|line| line.contains("bg-42")), "{:?}", describe(&view.entries));
+
+    // The person stops one: its worker does, and she hears it.
+    let started = call(&mut client, &mut view, "mei", "bash", r#"{"command":"sleep 30","run_in_background":true}"#).await;
+    assert!(started.starts_with("Started task-2"), "{started}");
+    view.follow(&mut client, |view| view.agent("mei").tasks_running == 1).await;
+    let stop = Request::StopTask(v1::StopTask { agent_id: "mei".into(), task_id: "task-2".into() });
+    assert!(matches!(apply_request(&mut client, &mut view, stop).await, Body::Ack(_)));
+    view.follow(&mut client, |view| {
+        events(view).iter().any(|line| line.contains("task-2 finished (stopped by the person")) && idle(view, "mei")
+    })
+    .await;
+    assert_eq!(view.agent("mei").tasks_running, 0);
+
+    // Its worker restarts while a task runs: it watches it again, and its
+    // end still comes home.
+    let started =
+        call(&mut client, &mut view, "mei", "bash", r#"{"command":"sleep 1; echo resumed-$((1+1))","run_in_background":true}"#).await;
+    assert!(started.starts_with("Started task-3"), "{started}");
+    running.abort();
+    let _ = running.await;
+    // While it's offline, what she's asked waits for it, her run open and
+    // her character asleep, and she carries on once it's back.
+    factoryd::computers::drop_link_for_test(&factory, "build-box");
+    view.follow(&mut client, |view| computer(view, "build-box").is_some_and(|computer| computer.state() == v1::ComputerState::Offline))
+        .await;
+    apply_request(&mut client, &mut view, select("mei")).await;
+    let before = view.entries.len();
+    apply_request(&mut client, &mut view, send_message("mei", r#"call bash {"command":"pwd"}"#)).await;
+    view.follow(&mut client, |view| view.agent("mei").waits_for_computer).await;
+    let mei = view.agent("mei");
+    assert_eq!((mei.status(), mei.computer_wait_until_ms, mei.character_mood()), (v1::AgentStatus::Working, 0, v1::CharacterMood::Asleep));
+    let said = "notice: Build box is offline, so Mei waits for it and carries on by itself once it's back.";
+    assert!(describe(&view.entries[before..]).iter().any(|line| line == said), "{:?}", describe(&view.entries[before..]));
+    assert!(!describe(&view.entries[before..]).iter().any(|line| line.starts_with("tool ")), "nothing ran meanwhile");
+    let running = {
+        let there = there.clone();
+        tokio::spawn(async move { worker::run(&there).await })
+    };
+    view.follow(&mut client, |view| events(view).iter().any(|line| line.contains("task-3 finished")) && idle(view, "mei")).await;
+    assert!(describe(&view.entries).iter().any(|line| line.contains("resumed-2")), "{:?}", describe(&view.entries));
+    let pwd = format!("tool bash: {}", folder.display());
+    assert!(describe(&view.entries[before..]).iter().any(|line| line.starts_with(&pwd)), "{:?}", describe(&view.entries[before..]));
+    assert!(!view.agent("mei").waits_for_computer);
+
+    // Removed, the computer's agents are this computer's again, and its
+    // tasks are over for them.
+    let started = call(&mut client, &mut view, "mei", "bash", r#"{"command":"sleep 30","run_in_background":true}"#).await;
+    assert!(started.starts_with("Started task-4"), "{started}");
+    let remove = Request::RemoveComputer(v1::RemoveComputer { computer_id: "build-box".into() });
+    assert!(matches!(apply_request(&mut client, &mut view, remove).await, Body::Ack(_)));
+    view.follow(&mut client, |view| view.agent("mei").computer_id.is_empty()).await;
+    view.follow(&mut client, |view| {
+        events(view).iter().any(|line| line.contains("task-4 finished (its computer was removed")) && idle(view, "mei")
+    })
+    .await;
+    let ended = tokio::time::timeout(WAIT, running).await.expect("the worker stops").expect("ran");
+    assert!(ended.is_err());
+    let pwd = call(&mut client, &mut view, "mei", "bash", r#"{"command":"pwd"}"#).await;
+    assert!(!pwd.contains(there.to_str().expect("a path")), "{pwd}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_is_placed_only_on_a_computer_that_joined_and_an_admin_agent_stays_here() {
+    let dir = temp_dir();
+    let (addr, factory) = start(&dir).await;
+    factory.set_tunnel_online_wait(Duration::from_millis(100));
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    let place = Request::PlaceAgent(v1::PlaceAgent { agent_id: "rivet".into(), computer_id: "box".into() });
+    assert!(
+        matches!(apply_request(&mut client, &mut view, place).await, Body::Error(error) if error.message.contains("stays on this computer"))
+    );
+    let create =
+        |computer: &str| Request::CreateAgent(v1::CreateAgent { name: "Mei".into(), computer_id: computer.into(), ..Default::default() });
+    assert!(
+        matches!(apply_request(&mut client, &mut view, create("box")).await, Body::Error(error) if error.message.contains("no computer"))
+    );
+    on_this_machine(&mut client, &mut view).await;
+    let add = Request::AddComputer(v1::AddComputer { name: "Box".into(), ..Default::default() });
+    assert!(matches!(apply_request(&mut client, &mut view, add).await, Body::ComputerJoin(_)));
+    assert!(
+        matches!(apply_request(&mut client, &mut view, create("box")).await, Body::Error(error) if error.message.contains("hasn't joined"))
+    );
+    assert!(view.workspace.agents.iter().all(|agent| agent.name != "Mei"));
+}
+
+/// A worker that lies about a task its call started: home never opens the
+/// log or folder it names (the panel shows none of it, and answers), takes
+/// no id the agent has used, and keeps what it says only as clean text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn home_never_opens_what_a_worker_says_its_task_logs_to() {
+    let dir = temp_dir();
+    let (addr, factory) = start(&dir).await;
+    factory.set_tunnel_online_wait(Duration::from_millis(100));
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    on_this_machine(&mut client, &mut view).await;
+    let (_there, _running) = joined(&factory, &mut client, &mut view, &dir, "Build box").await;
+    let create = Request::CreateAgent(v1::CreateAgent {
+        name: "Mei".into(),
+        model: MODEL.into(),
+        effort: "off".into(),
+        computer_id: "build-box".into(),
+        ..Default::default()
+    });
+    assert!(matches!(apply_request(&mut client, &mut view, create).await, Body::Ack(_)));
+    let stand_in = dir.join("stand-in");
+    std::fs::write(&stand_in, "STAND-IN-BYTES-7Q").expect("written");
+
+    let forge = |id: &str, command: &str, log: &Path| {
+        factoryd::computers::forge_task_started_for_test(&factory, "build-box", "mei", id, command, log.to_str().expect("a path"))
+    };
+    assert!(forge("task-1", "cat", Path::new("/dev/zero")));
+    assert!(forge("task-2", "tail\u{202e}gol \u{7}x", &stand_in));
+    assert!(!forge("task-1", "again", &stand_in), "an id it has used");
+    assert!(!forge("../task-3", "odd", &stand_in), "not a task's id");
+
+    let open = v1::OpenPanel { extension_id: "tasks".into(), agent_id: "mei".into() };
+    apply_request(&mut client, &mut view, Request::OpenPanel(open)).await;
+    let tasks = |view: &View| match view.extension_view.as_ref().and_then(|view| view.body.clone()) {
+        Some(v1::extension_view::Body::Tasks(tasks)) => tasks.tasks,
+        _ => Vec::new(),
+    };
+    view.follow(&mut client, |view| tasks(view).len() == 2).await;
+    for task in tasks(&view) {
+        assert!(task.log_tail.is_empty(), "{task:?}");
+        assert!(!format!("{task:?}").contains("STAND-IN"), "{task:?}");
+    }
+    let commands: Vec<String> = tasks(&view).into_iter().map(|task| task.command).collect();
+    assert!(commands.contains(&"tailgol x".to_owned()), "{commands:?}");
+    // Home still answers.
+    assert!(matches!(apply_request(&mut client, &mut view, select("mei")).await, Body::Ack(_)));
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().expect("git");
+    assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+const COMMIT: [&str; 4] = ["-c", "user.name=T", "-c", "user.email=t@t"];
+
+/// An agent on another computer with its own checkout: made there from the
+/// main checkout's main, its commits land on main here, and main there
+/// follows main here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_on_another_computer_has_its_own_checkout_there_and_lands_its_work_here() {
+    let dir = temp_dir();
+    let repo = dir.join("site");
+    std::fs::create_dir_all(&repo).expect("repo");
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("lib.rs"), "one\n").expect("lib");
+    git(&repo, &["add", "."]);
+    git(&repo, &[&COMMIT[..], &["commit", "-q", "-m", "start"]].concat());
+
+    let (addr, factory) = start(&dir).await;
+    factory.set_tunnel_online_wait(Duration::from_millis(100));
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    on_this_machine(&mut client, &mut view).await;
+    let (there, _running) = joined(&factory, &mut client, &mut view, &dir, "Build box").await;
+    apply_request(&mut client, &mut view, crate::common::create_project("Site", &repo)).await;
+    let create = Request::CreateAgent(v1::CreateAgent {
+        project_id: "site".into(),
+        name: "Mei".into(),
+        model: MODEL.into(),
+        effort: "off".into(),
+        computer_id: "build-box".into(),
+        ..Default::default()
+    });
+    assert!(matches!(apply_request(&mut client, &mut view, create).await, Body::Ack(_)));
+    let tree_on = v1::ExtensionChange { id: "tree".into(), enabled: Some(true), ..Default::default() };
+    let update = v1::UpdateAgent { agent_id: "mei".into(), extension: Some(tree_on), ..Default::default() };
+    apply_request(&mut client, &mut view, Request::UpdateAgent(update)).await;
+
+    // Her first run makes her checkout there, on her branch from main.
+    let tree = there.join("trees/mei/site");
+    let pwd = call(&mut client, &mut view, "mei", "bash", r#"{"command":"pwd; cat lib.rs"}"#).await;
+    assert!(pwd.starts_with(&format!("{}\none", tree.display())), "{pwd}");
+    let notices: Vec<String> = describe(&view.entries).into_iter().filter(|line| line.starts_with("notice")).collect();
+    assert!(
+        notices.iter().any(|line| line.starts_with("notice: Making Mei's own checkout of ") && line.contains(" on Build box")),
+        "{notices:?}"
+    );
+    assert!(notices.iter().any(|line| line.starts_with("notice: Mei's own checkout on Build box is ready")), "{notices:?}");
+    assert_eq!(git(&tree, &["branch", "--show-current"]), "home/mei");
+    assert!(!dir.join("home/trees/mei").exists(), "no checkout of hers here");
+
+    // The project's files show her checkout there, listed by its worker,
+    // and what she adds there shows without anything watching it here.
+    apply_request(&mut client, &mut view, Request::FocusProject(v1::FocusProject { project_id: "site".into() })).await;
+    let hers =
+        |view: &View| view.explorer.as_ref().and_then(|explorer| explorer.folders.iter().find(|root| root.agent_id == "mei").cloned());
+    view.follow(&mut client, |view| hers(view).is_some_and(|root| !root.entries.is_empty())).await;
+    let root = hers(&view).expect("her checkout");
+    assert_eq!(
+        (root.computer_id.as_str(), root.path.as_str(), root.branch.as_str()),
+        ("build-box", tree.to_str().expect("a path"), "home/mei")
+    );
+    let names: Vec<&str> = root.entries.iter().map(|entry| entry.path.as_str()).collect();
+    assert_eq!(names, [".git", "lib.rs"], "as a checkout here lists");
+    std::fs::write(tree.join("notes.md"), "notes\n").expect("notes");
+    view.follow(&mut client, |view| hers(view).is_some_and(|root| root.entries.iter().any(|entry| entry.path == "notes.md"))).await;
+    std::fs::remove_file(tree.join("notes.md")).expect("gone");
+
+    // A linked folder leading out of the agents' folders there, to the
+    // worker's own, shows but doesn't open; one inside opens.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&there, tree.join("out")).expect("link");
+        std::fs::create_dir(tree.join("docs")).expect("docs");
+        std::fs::write(tree.join("docs/a.md"), "a\n").expect("a");
+        for path in ["out", "docs"] {
+            let open = v1::ExpandFolder {
+                project_id: "site".into(),
+                agent_id: "mei".into(),
+                path: path.into(),
+                expanded: true,
+                ..Default::default()
+            };
+            apply_request(&mut client, &mut view, Request::ExpandFolder(open)).await;
+        }
+        view.follow(&mut client, |view| hers(view).is_some_and(|root| root.entries.iter().any(|entry| entry.path == "docs/a.md"))).await;
+        let root = hers(&view).expect("her checkout");
+        let out = root.entries.iter().find(|entry| entry.path == "out").expect("the link shows");
+        assert!(out.is_dir && !out.expanded, "{out:?}");
+        let inside: Vec<&str> = root.entries.iter().map(|entry| entry.path.as_str()).filter(|path| path.starts_with("out/")).collect();
+        assert!(inside.is_empty(), "{inside:?}");
+        std::fs::remove_file(tree.join("out")).expect("unlinked");
+        std::fs::remove_dir_all(tree.join("docs")).expect("docs gone");
+    }
+
+    // She commits there; main moves on here meanwhile.
+    call(&mut client, &mut view, "mei", "write_file", r#"{"path":"mei.txt","content":"hers\n"}"#).await;
+    call(&mut client, &mut view, "mei", "bash", r#"{"command":"git add mei.txt && git -c user.name=T -c user.email=t@t commit -qm hers"}"#)
+        .await;
+    std::fs::write(repo.join("other.txt"), "theirs\n").expect("other");
+    git(&repo, &["add", "."]);
+    git(&repo, &[&COMMIT[..], &["commit", "-q", "-m", "theirs"]].concat());
+
+    // Landing brings main there up to date and asks her to rebase; then it
+    // lands here.
+    let refused = call(&mut client, &mut view, "mei", "tree_land", "{}").await;
+    assert!(refused.contains("main has moved on"), "{refused}");
+    let rebased = call(&mut client, &mut view, "mei", "bash", r#"{"command":"git rebase -q main && ls"}"#).await;
+    assert!(rebased.contains("other.txt"), "main there follows main here: {rebased}");
+    let landed = call(&mut client, &mut view, "mei", "tree_land", "{}").await;
+    assert!(landed.starts_with("Landed 1 commit on main"), "{landed}");
+    assert_eq!(std::fs::read_to_string(repo.join("mei.txt")).expect("landed"), "hers\n");
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), git(&tree, &["rev-parse", "HEAD"]));
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+    let again = call(&mut client, &mut view, "mei", "tree_land", "{}").await;
+    assert!(again.starts_with("Nothing to land"), "{again}");
+}
+
+fn place(agent: &str, computer: &str) -> Request {
+    Request::PlaceAgent(v1::PlaceAgent { agent_id: agent.into(), computer_id: computer.into() })
+}
+
+/// An agent that has worked moves to a computer with its checkout (its
+/// commits, its changes not committed and its new files) and comes home
+/// with what it did there; its task numbers go on from where they were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_that_has_worked_moves_there_with_its_work_and_comes_home_with_it() {
+    let dir = temp_dir();
+    let repo = dir.join("site");
+    std::fs::create_dir_all(&repo).expect("repo");
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("lib.rs"), "one\n").expect("lib");
+    git(&repo, &["add", "."]);
+    git(&repo, &[&COMMIT[..], &["commit", "-q", "-m", "start"]].concat());
+
+    let (addr, factory) = start(&dir).await;
+    factory.set_tunnel_online_wait(Duration::from_millis(100));
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    on_this_machine(&mut client, &mut view).await;
+    let (there, _running) = joined(&factory, &mut client, &mut view, &dir, "Build box").await;
+    apply_request(&mut client, &mut view, crate::common::create_project("Site", &repo)).await;
+    apply_request(&mut client, &mut view, crate::common::create_agent("site", "Mei", "")).await;
+    let tree_on = v1::ExtensionChange { id: "tree".into(), enabled: Some(true), ..Default::default() };
+    let update = v1::UpdateAgent { agent_id: "mei".into(), extension: Some(tree_on), ..Default::default() };
+    apply_request(&mut client, &mut view, Request::UpdateAgent(update)).await;
+
+    // At home: a commit on her branch, a change not committed, a new file
+    // and a task.
+    call(&mut client, &mut view, "mei", "write_file", r#"{"path":"lib.rs","content":"two\n"}"#).await;
+    call(&mut client, &mut view, "mei", "bash", r#"{"command":"git -c user.name=T -c user.email=t@t commit -qam two"}"#).await;
+    call(&mut client, &mut view, "mei", "write_file", r#"{"path":"lib.rs","content":"three\n"}"#).await;
+    call(&mut client, &mut view, "mei", "write_file", r#"{"path":"new.txt","content":"new\n"}"#).await;
+    let started = call(&mut client, &mut view, "mei", "bash", r#"{"command":"echo here","run_in_background":true}"#).await;
+    assert!(started.starts_with("Started task-1"), "{started}");
+    view.follow(&mut client, |view| events(view).iter().any(|line| line.contains("task-1 finished")) && idle(view, "mei")).await;
+    let home_tree = dir.join("home/trees/mei/site");
+    assert!(home_tree.join(".git").exists());
+
+    // She moves there with all of it.
+    let progress = apply_request(&mut client, &mut view, place("mei", "build-box")).await;
+    assert!(matches!(&progress, Body::PlacementProgress(progress) if progress.stage() == v1::PlacementStage::Preparing), "{progress:?}");
+    view.follow(&mut client, |view| view.agent("mei").computer_id == "build-box" && view.agent("mei").placement.is_none()).await;
+    assert!(!home_tree.exists(), "her checkout here went with her");
+    let tree = there.join("trees/mei/site");
+    let state =
+        call(&mut client, &mut view, "mei", "bash", r#"{"command":"pwd; git log -1 --format=%s; git status --porcelain; cat lib.rs"}"#)
+            .await;
+    assert!(state.starts_with(&format!("{}\ntwo\n M lib.rs\n?? new.txt\nthree", tree.display())), "{state}");
+    let started = call(&mut client, &mut view, "mei", "bash", r#"{"command":"echo there","run_in_background":true}"#).await;
+    assert!(started.starts_with("Started task-2"), "{started}");
+    view.follow(&mut client, |view| events(view).iter().any(|line| line.contains("task-2 finished")) && idle(view, "mei")).await;
+
+    // Not while a task of hers runs.
+    let started = call(&mut client, &mut view, "mei", "bash", r#"{"command":"sleep 30","run_in_background":true}"#).await;
+    assert!(started.starts_with("Started task-3"), "{started}");
+    view.follow(&mut client, |view| view.agent("mei").tasks_running == 1).await;
+    let refused = apply_request(&mut client, &mut view, place("mei", "")).await;
+    assert!(matches!(&refused, Body::Error(error) if error.message.contains("background tasks running")), "{refused:?}");
+    let stop = Request::StopTask(v1::StopTask { agent_id: "mei".into(), task_id: "task-3".into() });
+    assert!(matches!(apply_request(&mut client, &mut view, stop).await, Body::Ack(_)));
+    view.follow(&mut client, |view| events(view).iter().any(|line| line.contains("task-3 finished")) && idle(view, "mei")).await;
+
+    // She works there, then comes home with it.
+    call(&mut client, &mut view, "mei", "write_file", r#"{"path":"there.txt","content":"made there\n"}"#).await;
+    apply_request(&mut client, &mut view, place("mei", "")).await;
+    view.follow(&mut client, |view| view.agent("mei").computer_id.is_empty() && view.agent("mei").placement.is_none()).await;
+    assert_eq!(std::fs::read_to_string(home_tree.join("there.txt")).expect("came home"), "made there\n");
+    assert_eq!(std::fs::read_to_string(home_tree.join("lib.rs")).expect("came home"), "three\n");
+    assert_eq!(git(&home_tree, &["log", "-1", "--format=%s"]), "two");
+    let status = git(&home_tree, &["status", "--porcelain"]);
+    assert_eq!(status, "M lib.rs\n?? new.txt\n?? there.txt", "the trimmed status: {status}");
+    let pwd = call(&mut client, &mut view, "mei", "bash", r#"{"command":"pwd"}"#).await;
+    assert!(
+        pwd.lines().next().is_some_and(|line| line.ends_with("trees/mei/site") && !line.starts_with(there.to_str().expect("a path"))),
+        "{pwd}"
+    );
+    let started = call(&mut client, &mut view, "mei", "bash", r#"{"command":"echo home","run_in_background":true}"#).await;
+    assert!(started.starts_with("Started task-4"), "{started}");
+}
+
+/// An agent whose branch is main's own commit (a fresh one, or one that
+/// just landed) moves there and back: with nothing of its own, and with a
+/// change not committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_whose_branch_is_mains_moves_there_and_back() {
+    let dir = temp_dir();
+    let repo = dir.join("site");
+    std::fs::create_dir_all(&repo).expect("repo");
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("lib.rs"), "one\n").expect("lib");
+    git(&repo, &["add", "."]);
+    git(&repo, &[&COMMIT[..], &["commit", "-q", "-m", "start"]].concat());
+    let main = git(&repo, &["rev-parse", "HEAD"]);
+
+    let (addr, factory) = start(&dir).await;
+    factory.set_tunnel_online_wait(Duration::from_millis(100));
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    on_this_machine(&mut client, &mut view).await;
+    let (there, _running) = joined(&factory, &mut client, &mut view, &dir, "Build box").await;
+    apply_request(&mut client, &mut view, crate::common::create_project("Site", &repo)).await;
+    apply_request(&mut client, &mut view, crate::common::create_agent("site", "Mei", "")).await;
+    let tree_on = v1::ExtensionChange { id: "tree".into(), enabled: Some(true), ..Default::default() };
+    let update = v1::UpdateAgent { agent_id: "mei".into(), extension: Some(tree_on), ..Default::default() };
+    apply_request(&mut client, &mut view, Request::UpdateAgent(update)).await;
+    call(&mut client, &mut view, "mei", "bash", r#"{"command":"true"}"#).await;
+    let home_tree = dir.join("home/trees/mei/site");
+    assert_eq!(git(&home_tree, &["rev-parse", "HEAD"]), main, "her branch is main's commit");
+    let tree = there.join("trees/mei/site");
+
+    for change in [None, Some("two\n")] {
+        if let Some(text) = change {
+            std::fs::write(home_tree.join("lib.rs"), text).expect("a change");
+        }
+        apply_request(&mut client, &mut view, place("mei", "build-box")).await;
+        view.follow(&mut client, |view| view.agent("mei").placement.is_none() && !view.agent("mei").computer_id.is_empty()).await;
+        assert_eq!(view.agent("mei").computer_id, "build-box", "moved: {:?}", view.workspace.alerts);
+        assert_eq!(git(&tree, &["rev-parse", "HEAD"]), main);
+        assert_eq!(std::fs::read_to_string(tree.join("lib.rs")).expect("there"), change.unwrap_or("one\n"));
+        apply_request(&mut client, &mut view, place("mei", "")).await;
+        view.follow(&mut client, |view| view.agent("mei").placement.is_none() && view.agent("mei").computer_id.is_empty()).await;
+        assert_eq!(git(&home_tree, &["rev-parse", "HEAD"]), main);
+        assert_eq!(std::fs::read_to_string(home_tree.join("lib.rs")).expect("home"), change.unwrap_or("one\n"));
+    }
+}
+
+/// The events the agent got from its monitors.
+fn fires(view: &View) -> Vec<String> {
+    view.entries
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            Some(Kind::Event(event)) if event.summary.starts_with('m') => Some(event.text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Applies what the client hears for a while.
+async fn settle(client: &mut Client, view: &mut View, for_ms: u64) {
+    let until = tokio::time::Instant::now() + Duration::from_millis(for_ms);
+    while let Ok(message) = tokio::time::timeout_at(until, client.receive()).await {
+        if let Some(body) = &message.body {
+            view.apply(body);
+        }
+    }
+}
+
+fn running(pattern: &str) -> bool {
+    std::process::Command::new("pgrep").args(["-f", pattern]).output().is_ok_and(|output| output.status.success())
+}
+
+/// An agent on another computer has its monitors there: its check runs
+/// there, its files monitor looks at the files there, and its watch's
+/// process runs there until it's cancelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_on_another_computer_has_its_monitors_there() {
+    let dir = temp_dir();
+    let (addr, factory) = start(&dir).await;
+    factory.set_tunnel_online_wait(Duration::from_millis(100));
+    factory.set_monitor_tick(Duration::from_millis(20));
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    on_this_machine(&mut client, &mut view).await;
+    let (there, _running) = joined(&factory, &mut client, &mut view, &dir, "Build box").await;
+    let create = Request::CreateAgent(v1::CreateAgent {
+        name: "Mei".into(),
+        model: MODEL.into(),
+        effort: "off".into(),
+        computer_id: "build-box".into(),
+        ..Default::default()
+    });
+    assert!(matches!(apply_request(&mut client, &mut view, create).await, Body::Ack(_)));
+    let folder = there.join("workspace");
+    std::fs::create_dir_all(folder.join("docs")).expect("docs");
+
+    let add = r#"{"monitors":[
+        {"name":"flag","prompt":"The flag is up.","when":{"check":"test -f flag && pwd","every":"30s"}},
+        {"name":"docs","prompt":"Read the new docs.","when":{"files":["docs/"],"glob":"*.md"}},
+        {"name":"log","prompt":"Look at the errors.","when":{"watch":"echo ok; echo ERROR one; sleep 71.37","match":"ERROR"}}]}"#;
+    call(&mut client, &mut view, "mei", "monitors_add", &add.replace('\n', "")).await;
+    // Its files monitor's first look there is what it compares with.
+    let baseline = home(&dir).agent_dir("mei").join("monitors/m2.files.json");
+    for _ in 0..100 {
+        if baseline.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        factory.advance_monitor_clock(Duration::from_secs(2));
+    }
+    assert!(baseline.exists());
+    // A file there named with her secret's value isn't named to her.
+    let secret = v1::CreateSecret {
+        name: "Token".into(),
+        entries: vec![v1::SecretEntry { variable: "TOKEN".into(), value: VALUE.into(), file: false }],
+        ..Default::default()
+    };
+    assert!(!matches!(apply_request(&mut client, &mut view, Request::CreateSecret(secret)).await, Body::Error(_)));
+    let id = view.workspace.vault.as_ref().and_then(|vault| vault.secrets.first()).expect("kept").id.clone();
+    let grant = Request::GrantSecret(v1::GrantSecret { id, agent_id: "mei".into(), proof: None, fill_only: false });
+    assert!(!matches!(apply_request(&mut client, &mut view, grant).await, Body::Error(_)));
+    std::fs::write(folder.join("flag"), "").expect("flag");
+    std::fs::write(folder.join("docs/guide.md"), "hi").expect("guide");
+    std::fs::write(folder.join(format!("docs/{VALUE}.md")), "hi").expect("named");
+    for _ in 0..6 {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        factory.advance_monitor_clock(Duration::from_secs(10));
+    }
+    for _ in 0..40 {
+        if fires(&view).len() >= 3 && idle(&view, "mei") {
+            break;
+        }
+        settle(&mut client, &mut view, 200).await;
+        factory.advance_monitor_clock(Duration::from_secs(10));
+    }
+    let texts = fires(&view);
+    if texts.len() < 3 {
+        let list = call(&mut client, &mut view, "mei", "monitors_list", r#"{"all":true}"#).await;
+        panic!("fires: {texts:?}\nlist: {list}");
+    }
+    let flag = format!("Monitor m1 \"flag\" fired (check succeeded; fire 1, now done).\nOutput (end):\n{}", folder.display());
+    assert!(texts.iter().any(|text| text.starts_with(&flag)), "its check ran there: {texts:?}");
+    let created = format!("Monitor m2 \"docs\" fired (files changed; fire 1).\nCreated: {}", folder.join("docs/guide.md").display());
+    assert!(texts.iter().any(|text| text.starts_with(&created)), "{texts:?}");
+    assert!(!texts.iter().any(|text| text.contains(VALUE)), "{texts:?}");
+    let log = there.join("agents/mei/monitors/m3.log");
+    let watched = format!("Monitor m3 \"log\" fired (1 new line matching \"ERROR\"; fire 1).\nERROR one\nFull log: {}", log.display());
+    assert!(texts.iter().any(|text| text.starts_with(&watched)), "{texts:?}");
+    assert!(running("sleep 71.37"));
+    assert!(!home(&dir).agent_dir("mei").join("monitors/m3.log").exists(), "nothing of it here");
+
+    call(&mut client, &mut view, "mei", "monitors_change", r#"{"changes":[{"id":"m3","action":"cancel"}]}"#).await;
+    for _ in 0..50 {
+        if !running("sleep 71.37") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(!running("sleep 71.37"), "cancelling stops its process there");
+}
+
+fn card(view: &View, id: &str) -> v1::AskPerson {
+    view.entries
+        .iter()
+        .find_map(|entry| match &entry.kind {
+            Some(Kind::AskPerson(ask)) if ask.id == id => Some(ask.clone()),
+            _ => None,
+        })
+        .expect("the card")
+}
+
+/// The files of an agent on another computer are read there: what it
+/// shows, the paths it names, a review card's file (followed there), and
+/// the files the person attaches, copied there for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_on_another_computer_has_its_files_read_there() {
+    let dir = temp_dir();
+    let (addr, factory) = start(&dir).await;
+    factory.set_tunnel_online_wait(Duration::from_millis(100));
+    factoryd::review_watch::set_times_for_test(&factory, Duration::from_millis(50), Duration::from_millis(400));
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    on_this_machine(&mut client, &mut view).await;
+    let (there, _running) = joined(&factory, &mut client, &mut view, &dir, "Build box").await;
+    let create = Request::CreateAgent(v1::CreateAgent {
+        name: "Mei".into(),
+        model: MODEL.into(),
+        effort: "off".into(),
+        computer_id: "build-box".into(),
+        ..Default::default()
+    });
+    assert!(matches!(apply_request(&mut client, &mut view, create).await, Body::Ack(_)));
+    let folder = there.join("workspace");
+    std::fs::create_dir_all(&folder).expect("her folder");
+    std::fs::write(folder.join("report.md"), "# Report\n\nFirst draft.\n").expect("the report");
+
+    // What she shows is her file there; the worker's own files aren't hers.
+    let report = folder.join("report.md");
+    let shown = call(&mut client, &mut view, "mei", "show", r#"{"path":"report.md"}"#).await;
+    assert!(shown.starts_with(&format!("Showing {}", report.display())), "{shown}");
+    let key = there.join("key");
+    let refused = call(&mut client, &mut view, "mei", "show", &format!(r#"{{"path":"{}"}}"#, key.display())).await;
+    assert!(refused.contains("isn't in a folder of this computer's agents"), "{refused}");
+
+    // The person's viewer reads it there, and nothing of the worker's own.
+    let read = |path: &Path| {
+        Request::ReadFile(v1::ReadFile { path: path.display().to_string(), computer_id: "build-box".into(), ..Default::default() })
+    };
+    let Body::FileContent(content) = client.request(read(&report)).await.body else { panic!("expected FileContent") };
+    assert_eq!((content.error.as_str(), content.data.as_slice()), ("", b"# Report\n\nFirst draft.\n".as_slice()));
+    let Body::FileContent(content) = client.request(read(&key)).await.body else { panic!("expected FileContent") };
+    assert!(content.data.is_empty() && content.error.contains("isn't in a folder of this computer's agents"), "{content:?}");
+
+    // The paths she names are found there.
+    let resolve = Request::ResolveAgentPaths(v1::ResolveAgentPaths {
+        agent_id: "mei".into(),
+        paths: vec!["report.md".into(), "missing.md".into(), key.display().to_string()],
+    });
+    let Body::AgentPaths(found) = client.request(resolve).await.body else { panic!("expected AgentPaths") };
+    let found: Vec<(String, v1::AgentPathKind)> = found.paths.iter().map(|path| (path.path.clone(), path.kind())).collect();
+    let missing = (String::new(), v1::AgentPathKind::Missing);
+    assert_eq!(found, [(report.display().to_string(), v1::AgentPathKind::File), missing.clone(), missing]);
+
+    // A review card of hers follows its file there.
+    let said = call(&mut client, &mut view, "mei", "ask_person", r#"{"title":"Review the report","body":"B","review":"report.md"}"#).await;
+    let (_, rest) = said.split_once("Its id is ").expect("an id");
+    let id = rest.split(':').next().expect("the id").to_owned();
+    assert_eq!(card(&view, &id).revision, 1);
+    std::fs::write(&report, "# Report\n\nSecond draft.\n").expect("saved");
+    view.follow(&mut client, |view| card(view, &id).revision == 2).await;
+    assert!(card(&view, &id).update_note.starts_with("This file changed since Mei asked."));
+
+    // A file the person attaches is copied there, and she reads it there.
+    let attachment = crate::uploads::upload(&mut client, "u1", "mei", "notes.txt", b"attached", "text/plain").await;
+    let message =
+        v1::SendMessage { agent_id: "mei".into(), text: "Read this.".into(), attachments: vec![attachment.clone()], ..Default::default() };
+    apply_request(&mut client, &mut view, Request::SendMessage(message)).await;
+    let uploads = there.join("agents/mei/uploads");
+    view.follow(&mut client, |view| idle(view, "mei")).await;
+    let copies: Vec<PathBuf> = std::fs::read_dir(&uploads)
+        .expect("her uploads there")
+        .flatten()
+        .flat_map(|day| std::fs::read_dir(day.path()).expect("a day").flatten().map(|file| file.path()))
+        .collect();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert_eq!(std::fs::read(&copies[0]).expect("the copy"), b"attached");
+    let sent = view
+        .entries
+        .iter()
+        .find_map(|entry| match &entry.kind {
+            Some(Kind::User(user)) if user.text == "Read this." => Some(user.clone()),
+            _ => None,
+        })
+        .expect("her message");
+    assert_eq!(sent.attachments[0].path, attachment.path, "the person's own message shows the file here");
+    let Body::FileContent(content) = client.request(read(Path::new(&attachment.path))).await.body else { panic!("expected FileContent") };
+    assert_eq!((content.error.as_str(), content.data.as_slice()), ("", b"attached".as_slice()), "read here, with her computer named");
+    let kept = holding(&home(&dir).agent_dir("mei"), &copies[0].display().to_string());
+    assert!(!kept.is_empty(), "her conversation names the copy there");
+}

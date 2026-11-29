@@ -19,19 +19,17 @@ use tokio_util::sync::CancellationToken;
 
 use crate::errors::{AgentError, AgentFailure, Error};
 use crate::schema;
-use crate::secrets::Secrets;
+use crate::secrets::{Length, Redactor, Secrets};
 use crate::stream::BoxFuture;
-use crate::text::{utf16_head, utf16_len};
 use crate::types::ToolResult;
 
 pub const MAX_OUTPUT: usize = 24_000;
 
-pub fn bounded(text: &str) -> String {
-    if utf16_len(text) <= MAX_OUTPUT {
-        text.to_owned()
-    } else {
-        format!("{}\n[Output truncated. Request a smaller range.]", utf16_head(text, MAX_OUTPUT))
-    }
+/// `text` with its values hidden, cut to `MAX_OUTPUT` (hidden first, so a
+/// value across the cut shows no piece of itself).
+pub fn bounded(redactor: &Redactor, text: &str) -> String {
+    let quoted = redactor.quote(text, Length::Utf16(MAX_OUTPUT));
+    if quoted.cut { format!("{}\n[Output truncated. Request a smaller range.]", quoted.text) } else { quoted.text }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -44,7 +42,7 @@ pub struct ToolSpec {
     pub constrained_sampling: Value,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolKind {
     ReadFile,
     ReadImage,
@@ -75,6 +73,50 @@ pub struct Tool {
     denied: Vec<Denied>,
     handler: Option<Handler>,
     background: Option<bash::Background>,
+    /// Runs it on another computer instead (`elsewhere`).
+    elsewhere: Option<Arc<dyn Elsewhere>>,
+}
+
+/// A coding tool as another computer makes it (`there`): what it is, and
+/// its folders there.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Placed {
+    pub kind: ToolKind,
+    pub cwd: PathBuf,
+    pub extra_dirs: Vec<PathBuf>,
+    pub read_only: Vec<PathBuf>,
+    pub denied: Vec<Denied>,
+}
+
+/// One call of a coding tool, to run on another computer.
+pub struct Call<'a> {
+    pub tool: Placed,
+    pub args: &'a Value,
+    pub cancel: &'a CancellationToken,
+    pub detach: &'a CancellationToken,
+    pub update: Update<'a>,
+    pub secrets: Option<&'a Secrets>,
+}
+
+/// Runs coding tools on another computer: the agent's tools keep their
+/// specs, and their calls go there (`elsewhere`).
+pub trait Elsewhere: Send + Sync {
+    fn run<'a>(&'a self, call: Call<'a>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ToolResult, Error>> + Send + 'a>>;
+}
+
+/// The coding tools among `tools` run through `elsewhere` from now on.
+pub fn elsewhere(tools: &mut [Tool], elsewhere: Arc<dyn Elsewhere>) {
+    for tool in tools.iter_mut().filter(|tool| tool.kind != ToolKind::Custom) {
+        tool.elsewhere = Some(elsewhere.clone());
+    }
+}
+
+/// The tool `placed` is, made on this computer to run a call sent here.
+pub fn there(placed: Placed, background: Option<bash::Background>) -> Option<Tool> {
+    let mut tool = coding_tools(&placed.cwd, &placed.extra_dirs, background).into_iter().find(|tool| tool.kind == placed.kind)?;
+    tool.read_only = placed.read_only;
+    tool.denied = placed.denied;
+    Some(tool)
 }
 
 impl std::fmt::Debug for Tool {
@@ -106,6 +148,7 @@ impl Tool {
             denied: Vec::new(),
             handler: None,
             background: None,
+            elsewhere: None,
         }
     }
 
@@ -134,6 +177,7 @@ impl Tool {
             denied: Vec::new(),
             handler: Some(handler),
             background: None,
+            elsewhere: None,
         }
     }
 
@@ -164,6 +208,16 @@ impl Tool {
         update: Update<'_>,
         secrets: Option<&Secrets>,
     ) -> Result<ToolResult, Error> {
+        if let Some(elsewhere) = &self.elsewhere {
+            let tool = Placed {
+                kind: self.kind,
+                cwd: self.cwd.clone(),
+                extra_dirs: self.extra_dirs.clone(),
+                read_only: self.read_only.clone(),
+                denied: self.denied.clone(),
+            };
+            return elsewhere.run(Call { tool, args, cancel, detach, update, secrets }).await;
+        }
         let mut cwd = &self.cwd;
         let file = matches!(self.kind, ToolKind::ReadFile | ToolKind::ReadImage | ToolKind::WriteFile | ToolKind::EditFile);
         if file && !self.denied.is_empty() {
@@ -196,11 +250,12 @@ impl Tool {
                 }
             }
         }
+        let redactor = || secrets.map(|secrets| secrets.redaction.current()).unwrap_or_default();
         match self.kind {
-            ToolKind::ReadFile => fs::read_file(cwd, args, cancel).await,
+            ToolKind::ReadFile => fs::read_file(cwd, args, cancel, &redactor()).await,
             ToolKind::ReadImage => images::read_image(cwd, args, cancel).await,
             ToolKind::WriteFile => fs::write_file(cwd, args, cancel).await,
-            ToolKind::EditFile => fs::edit_file(cwd, args, cancel).await,
+            ToolKind::EditFile => fs::edit_file(cwd, args, cancel, &redactor()).await,
             ToolKind::Bash => {
                 let folders: Vec<&Path> =
                     std::iter::once(&self.cwd).chain(&self.extra_dirs).chain(&self.read_only).map(PathBuf::as_path).collect();
@@ -367,7 +422,7 @@ pub fn read_only(tools: &mut [Tool], dirs: &[PathBuf]) {
 
 /// A folder every file tool refuses, and what the refusal says of it after
 /// the path; None says it's Claktory's private storage.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Denied {
     pub dir: PathBuf,
     pub why: Option<String>,

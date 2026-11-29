@@ -594,7 +594,7 @@ async fn dev_install() {
     client.send(v1::ClientMessage { id: 1, body: Some(Request::Hello(hello)) }).await;
     assert!(matches!(client.receive().await.body, Some(Body::Welcome(_))));
     let Some(Body::Workspace(workspace)) = client.receive().await.body else { panic!("expected the workspace") };
-    let mut view = View { workspace, ..View::default() };
+    let mut view = View { workspace: *workspace, ..View::default() };
     let review = Request::InstallLocalApp(v1::InstallLocalApp { path: path.clone(), ..Default::default() });
     let Body::AppPermissions(permissions) = apply_request(&mut client, &mut view, review).await else { panic!("not an app") };
     println!("review: {permissions:#?}");

@@ -364,7 +364,7 @@ class _UpdateCheckRowState extends State<UpdateCheckRow> with SettingRequests {
               if (_run?.failure case final failure?) ...[
                 const SizedBox(height: Space.xs),
                 Text(
-                  "Couldn't update: $failure",
+                  failure,
                   style: type.caption.copyWith(color: palette.danger),
                 ),
               ],

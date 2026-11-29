@@ -94,7 +94,7 @@ case "$1" in
     # The seed is fetched under the policy the runner gives Chrome, so the
     # base's must be that one.
     "$ENGINE" run --rm --platform linux/arm64 --entrypoint cat "$base" /etc/opt/chrome/policies/managed/claktory.json >"$work/policy.json"
-    python3 - "$HERE/../crates/factoryd/src/browser_runner/namespace.rs" "$work/policy.json" <<'PY' || die "the base's Chrome policy isn't the runner's POLICY (namespace.rs): rebuild the base"
+    python3 - "$HERE/../crates/factoryd/src/browser_runner/chrome.rs" "$work/policy.json" <<'PY' || die "the base's Chrome policy isn't the runner's POLICY (chrome.rs): rebuild the base"
 import json, re, sys
 src = open(sys.argv[1]).read()
 m = re.search(r'pub\(crate\) const POLICY: &str = r#"(.*?)"#;', src)

@@ -24,9 +24,11 @@ import 'pdf.dart';
 import 'preview_badge.dart';
 import 'previews.dart';
 import 'seal.dart';
+import '../files_on.dart';
 import '../paced.dart' show FilePreviews, lostWhileReading;
 import 'text.dart';
 import 'video.dart';
+import '../windows_video.dart';
 import '../visible_codes.dart' show shownName;
 
 /// What a viewer pane shows: one entry per kind (`ViewLeaf.kind`). A new
@@ -97,8 +99,11 @@ final _viewers = <Viewer>[
     label: 'Video',
     icon: (color) =>
         ExtensionGlyph(icon: 'film', name: 'Video', color: color, size: 14),
+    // Windows has no player of Claktory's own yet (windows_video.dart).
     build: (context, leaf, sealed) =>
-        VideoViewer(key: _key(leaf, sealed), path: leaf.path, sealed: sealed),
+        defaultTargetPlatform == TargetPlatform.windows
+        ? WindowsVideoPane(key: _key(leaf, sealed), path: leaf.path)
+        : VideoViewer(key: _key(leaf, sealed), path: leaf.path, sealed: sealed),
   ),
 ];
 
@@ -126,11 +131,17 @@ Widget viewerBody(BuildContext context, ViewLeaf leaf) {
     );
   }
   // A sealed version of the file shows in the pane's place, until Show
-  // current version.
-  return SealedVersionHost(
-    builder: (context, sealed) => sealed == null
-        ? viewer.build(context, leaf, null)
-        : viewer.build(context, leaf, sealed),
+  // current version. An agent moved to another computer has the same path
+  // there: another file, read afresh.
+  final computer = FilesOn.forFile(context, leaf.path);
+  return FilesOn(
+    computerId: computer,
+    child: SealedVersionHost(
+      key: ValueKey(('files on', computer)),
+      builder: (context, sealed) => sealed == null
+          ? viewer.build(context, leaf, null)
+          : viewer.build(context, leaf, sealed),
+    ),
   );
 }
 
@@ -139,7 +150,7 @@ Widget viewerBody(BuildContext context, ViewLeaf leaf) {
 /// .
 Widget _problemPane(BuildContext context, String path, String text) =>
     PaneScaffold(
-      share: path,
+      share: FilesOn.forFile(context, path).isEmpty ? path : null,
       body: ColoredBox(
         color: Palette.of(context).canvas,
         child: ViewerProblem(text, path: path),
@@ -222,6 +233,10 @@ class FileShownScope extends InheritedWidget {
 mixin FileLoading<T extends StatefulWidget> on State<T> {
   String get path;
 
+  /// The computer [path] is on (FilesOn): empty for this Claktory's own.
+  /// A viewer is made again when it changes ([viewerBody]).
+  late final String computer = FilesOn.at(context);
+
   FileContent? file;
 
   /// The seal whose kept version this viewer shows, rather than the file
@@ -245,13 +260,18 @@ mixin FileLoading<T extends StatefulWidget> on State<T> {
   /// this viewer's file may be kept: none for a sealed version, which is
   /// never the file's.
   FileCache? keptCopies(Backend backend) =>
-      sealed == null ? FileCache.of(backend) : null;
+      sealed == null && computer.isEmpty ? FileCache.of(backend) : null;
 
   /// What Share… sends: the file, once a read of it worked; nothing for a
   /// sealed version, which isn't the file.
   String? get sharePath {
     final file = this.file;
-    return file != null && file.error.isEmpty && sealed == null ? path : null;
+    return file != null &&
+            file.error.isEmpty &&
+            sealed == null &&
+            computer.isEmpty
+        ? path
+        : null;
   }
 
   /// The request failed outright (rather than the file being unreadable).
@@ -325,8 +345,9 @@ mixin FileLoading<T extends StatefulWidget> on State<T> {
         ..fileSeals.addListener(_sealsChanged)
         ..connected.addListener(_connectedChanged);
       _wasConnected = backend.connected.value;
-      // Comments are on the file as it is, never on a sealed version.
-      comments = sealed == null
+      // Comments are on the file as it is, never on a sealed version, nor
+      // yet on one on another computer.
+      comments = sealed == null && computer.isEmpty
           ? CommentsController(backend: backend, path: path)
           : null;
     }
@@ -747,6 +768,7 @@ mixin FileLoading<T extends StatefulWidget> on State<T> {
       Future<FileContent> fetch({String unless = ''}) async {
         var read = await backend.readFile(
           path,
+          computerId: computer,
           sealedSha256: sealedSha256,
           unlessSha256: unless,
           preview: ask && touchDevice ? previewScreen() : null,
@@ -771,6 +793,7 @@ mixin FileLoading<T extends StatefulWidget> on State<T> {
                     slowFor(backend, size - read.data.length))) {
           read = await backend.readFile(
             path,
+            computerId: computer,
             preview: previewScreen(),
             onProgress: progress,
           );
@@ -852,6 +875,7 @@ mixin FileLoading<T extends StatefulWidget> on State<T> {
       if (await _showKept(backend, [originalVariant]) || !mounted) return;
       final read = await backend.readFile(
         path,
+        computerId: computer,
         sealedSha256: sealedSha256,
         onProgress: (through, size) {
           if (!mounted || originalLoad is! OriginalLoading) return;

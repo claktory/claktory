@@ -3,7 +3,7 @@
 //! entries as they're read back, and in its files, replaced whole.
 
 use std::borrow::Cow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use factory_agent::Redactor;
 use factory_protocol::v1::{Entry, entry::Kind};
@@ -44,9 +44,10 @@ pub(crate) fn hide_entry(hide: &Redactor, entry: &mut Entry) -> bool {
 
 /// Hides `hide`'s values, its agent's view, in every segment file of the
 /// conversation in `dir`, which its context is read from: its versions set
-/// aside (`branches/`) and the conversations /clear archived (`archive/`)
-/// included, and drops the index of its older entries, which an older form
-/// of them could be in. A file changes only where a value is, each replaced
+/// aside (`branches/`, with the label each has from its first words) and
+/// the conversations /clear archived (`archive/`) included, and drops the
+/// index of its older entries, which an older form of them could be in. A
+/// file changes only where a value is, each replaced
 /// whole (`replace`) so a crash leaves the old one or the new, in the form
 /// it had. The caller holds its writes and doesn't hold it in memory, or
 /// holds it hidden. How many files changed.
@@ -74,7 +75,7 @@ pub(crate) fn rewrite(dir: &Path, hide: &Redactor, entries_too: bool) -> std::io
                 if folder != dir || name == "archive" || name == crate::fork::BRANCHES {
                     folders.push(file.path());
                 }
-            } else if log::number(&name).is_some() {
+            } else if log::number(&name).is_some() || (folder != dir && name == crate::fork::BRANCH_FILE) {
                 match rewrite_file(&file.path(), hide) {
                     Ok(true) => changed += 1,
                     Ok(false) => {}
@@ -148,8 +149,15 @@ fn rewrite_file(path: &Path, hide: &Redactor) -> std::io::Result<bool> {
 /// one beside JSON Lines is the stale one, and the other way round would
 /// remove what's read.
 fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let partial = beside(path, bytes)?;
+    std::fs::rename(&partial, path)
+}
+
+/// Writes `bytes` to a new file beside `path`, on disk; its path.
+fn beside(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
     let mut partial = path.as_os_str().to_owned();
     partial.push(".tmp");
+    let partial = PathBuf::from(partial);
     // Removing a name never follows it; a new file is never made through
     // one (`create_new`).
     match std::fs::remove_file(&partial) {
@@ -160,7 +168,44 @@ fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut file = no_follow(std::fs::OpenOptions::new().write(true).create_new(true)).open(&partial)?;
     std::io::Write::write_all(&mut file, bytes)?;
     file.sync_all()?;
-    std::fs::rename(&partial, path)
+    Ok(partial)
+}
+
+/// The older entries' file of a conversation held in memory, written again
+/// hidden beside it, to put in its place (`Transcript::put_older`).
+pub(crate) struct HiddenOlder {
+    changed: older::Changed,
+    partial: PathBuf,
+}
+
+impl HiddenOlder {
+    pub(crate) fn discard(self) {
+        let _ = std::fs::remove_file(&self.partial);
+    }
+}
+
+/// Writes `older`, the older entries of a conversation held in memory,
+/// again with `hide`'s values hidden, beside their file: the conversation
+/// reads them from where they are in it, so it's put in place under its
+/// lock. None when none held one.
+pub(crate) fn hide_older(older: &super::Older, hide: &Redactor) -> std::io::Result<Option<HiddenOlder>> {
+    let Some(changed) = older.changed(|entry| hide_entry(hide, entry))? else { return Ok(None) };
+    let partial = beside(&changed.dir.join(older::ENTRIES), &changed.bytes)?;
+    Ok(Some(HiddenOlder { changed, partial }))
+}
+
+impl Transcript {
+    /// Puts `hidden` in place of the file its older entries are read from,
+    /// unless they're read from elsewhere in it now; whether it did.
+    pub(crate) fn put_older(&mut self, hidden: HiddenOlder) -> std::io::Result<bool> {
+        if self.dir != hidden.changed.dir || !std::sync::Arc::ptr_eq(&self.sections, &hidden.changed.was) {
+            hidden.discard();
+            return Ok(false);
+        }
+        std::fs::rename(&hidden.partial, hidden.changed.dir.join(older::ENTRIES))?;
+        self.sections = hidden.changed.sections.into();
+        Ok(true)
+    }
 }
 
 /// The segment file at `path` to read, if it's a regular file of its own:

@@ -148,6 +148,24 @@ nixos=false
 command -v git >/dev/null ||
   echo "Your agents will need git, which this machine doesn't have yet. Install it (on NixOS, add git to environment.systemPackages or your user's packages)." >&2
 
+# Containing agents' commands needs a namespace of their own, which Ubuntu
+# (23.10 on) allows a program only once an AppArmor profile names it.
+# factoryd prints the setup for itself (the profile keyed to $BIN's path, its
+# own two sudo steps) only when it's needed and would help; older ones print
+# nothing. A person at this terminal is asked first, so declining never stops
+# the installer at sudo's prompt; with no one to ask it's left to Settings.
+if setup="$("$BIN" sandboxed --apparmor-setup 2>/dev/null)" && [[ -n "$setup" ]]; then
+  contained=false
+  if $PAIR && [[ -r /dev/tty ]]; then
+    answer=""
+    read -r -p "Claktory keeps agents' commands contained. Ubuntu needs your permission once for that: allow it now? [Y/n] " answer </dev/tty >&2 || answer=n
+    if [[ ! "$answer" =~ ^[Nn] ]] && sh -c "$setup" </dev/tty >&2 && "$BIN" sandboxed --probe >/dev/null 2>&1; then
+      contained=true
+    fi
+  fi
+  $contained || echo "Agents' commands aren't contained until you allow it. Settings → Security in Claktory shows how." >&2
+fi
+
 # Agents run shell commands through factoryd (above). KillMode=process: stopping the service stops
 # only the supervisor, which stops the backend itself; agents' background
 # tasks keep running, as they do through updates.

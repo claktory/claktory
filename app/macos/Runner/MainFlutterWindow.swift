@@ -84,6 +84,9 @@ class MainFlutterWindow: NSWindow {
     Notifications.register(with: flutterViewController.engine.binaryMessenger, window: self)
     // Browser control's broker, idle until the app starts it (BrowserBridge.swift).
     BrowserBridge.register(with: flutterViewController.engine.binaryMessenger)
+    // The guide beside System Settings while Claktory Browser waits to be
+    // allowed (MacBrowserGuide.swift).
+    MacBrowserGuide.register(with: flutterViewController.engine.binaryMessenger)
 
     windowChannel = FlutterMethodChannel(
       name: "factory/window", binaryMessenger: flutterViewController.engine.binaryMessenger)
@@ -602,10 +605,21 @@ class MainFlutterWindow: NSWindow {
     let item = NSMenuItem(
       title: "Check for Updates…", action: #selector(checkForUpdates(_:)), keyEquivalent: "")
     app.insertItem(item, at: min(1, app.items.count))
+    // The menu's ⌘, item, named as macOS names it now, opens Settings.
+    if let settings = app.items.first(where: {
+      $0.keyEquivalent == "," && $0.keyEquivalentModifierMask == .command
+    }) {
+      settings.title = "Settings…"
+      settings.action = #selector(openSettings(_:))
+    }
   }
 
   @objc func checkForUpdates(_ sender: Any?) {
     menuChannel?.invokeMethod("checkForUpdates", arguments: nil)
+  }
+
+  @objc func openSettings(_ sender: Any?) {
+    menuChannel?.invokeMethod("openSettings", arguments: nil)
   }
 
   @objc func actualSize(_ sender: Any?) { menuChannel?.invokeMethod("actualSize", arguments: nil) }

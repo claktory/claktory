@@ -1,0 +1,41 @@
+// Undo after a misclick: an answer made on this device, held by its
+// Claktory for a few seconds before it goes (Backend.heldHere), matched to
+// the Needs you item it answers, so whatever shows that item's end can
+// offer Undo.
+import 'backend.dart';
+import 'inbox.dart' show NeedsYouItem, NeedsYouKind;
+import 'protocol/factory/v1/factory.pb.dart';
+
+/// What Undo says once the answer it would take back has gone.
+const alreadySentWords = 'Already sent';
+
+/// This device's answer to [item] that its Claktory holds now, the newest
+/// if several: what Undo takes back. Null when there's none (answered
+/// elsewhere, gone already, or never held).
+HeldHere? heldAnswerTo(Backend backend, NeedsYouItem item) {
+  final listed = {
+    for (final held in backend.workspace.workspace.heldAnswers) held.id: held,
+  };
+  for (final here in backend.heldHere.value.reversed) {
+    final held = listed[here.id];
+    if (held != null && heldAnswers(held, item)) return here;
+  }
+  return null;
+}
+
+/// Whether [held] answers [item].
+bool heldAnswers(HeldAnswer held, NeedsYouItem item) => switch (item.kind) {
+  NeedsYouKind.entry =>
+    held.agentId == item.agentId &&
+        held.chatId.isEmpty &&
+        held.seq.toInt() == item.seq,
+  NeedsYouKind.chat =>
+    held.chatId == item.chatId && held.seq.toInt() == item.seq,
+  NeedsYouKind.pipeHeld || NeedsYouKind.pipeUnanswered =>
+    held.pipeId == item.pipeId && held.seq.toInt() == item.seq,
+  NeedsYouKind.pipeApproval ||
+  NeedsYouKind.pipeIdentity ||
+  NeedsYouKind.pipeLoop => held.pipeId == item.pipeId,
+  NeedsYouKind.device => held.targetId == item.sessionId,
+  _ => false,
+};

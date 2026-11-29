@@ -236,6 +236,7 @@ class _PdfViewerState extends State<PdfViewer> with FileLoading<PdfViewer> {
     try {
       first = await backend.readFile(
         path,
+        computerId: computer,
         maxBytes: 1,
         sealedSha256: sealedSha256,
       );
@@ -292,8 +293,10 @@ class _PdfViewerState extends State<PdfViewer> with FileLoading<PdfViewer> {
     // A big one on a phone, or on a slow link: its pages as images at
     // once, while the PDF comes behind them.
     // A sealed version comes only whole: the page images are the file's.
+    // Another computer makes none.
     if (cached == null &&
         sealed == null &&
+        computer.isEmpty &&
         size > pdfPagesFrom &&
         (touchDevice || slowFor(backend, size))) {
       final pages = _PagePreviews(
@@ -338,6 +341,7 @@ class _PdfViewerState extends State<PdfViewer> with FileLoading<PdfViewer> {
           setState(() => _progress = (received: offset, size: size));
           final chunk = await backend.readFile(
             path,
+            computerId: computer,
             sealedSha256: sealedSha256,
             maxBytes: pdfChunk,
             offset: offset,

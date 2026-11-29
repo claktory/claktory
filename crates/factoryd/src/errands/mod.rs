@@ -131,16 +131,24 @@ fn caches_owed(factory: &Factory) -> Vec<String> {
 /// `agent` read outside content through one of Claktory's tools: `what`,
 /// in words for its refusal ("a web page"). The first one is kept.
 pub(crate) fn read_outside(factory: &Factory, agent: &str, what: &str) {
-    let marked = factory.store.db().execute(
-        "INSERT OR IGNORE INTO errand_outside_read (agent, what, since) VALUES (?1, ?2, ?3)",
-        params![agent, what, now_ms()],
-    );
+    let marked = mark_outside(&factory.store.db(), agent, what);
     match marked {
         // An admin agent that read it can't choose secrets for requests now.
-        Ok(1) => crate::vault::requests::refresh_fitting(factory),
-        Ok(_) => {}
+        Ok(true) => crate::vault::requests::refresh_fitting(factory),
+        Ok(false) => {}
         Err(error) => tracing::error!(%agent, %error, "could not record that an agent read outside content"),
     }
+}
+
+/// `read_outside`'s record alone, for a caller that commits it with what
+/// brings the words and refreshes the vault's fitting itself: whether it's
+/// new.
+pub(crate) fn mark_outside(db: &rusqlite::Connection, agent: &str, what: &str) -> rusqlite::Result<bool> {
+    let marked = db.execute(
+        "INSERT OR IGNORE INTO errand_outside_read (agent, what, since) VALUES (?1, ?2, ?3)",
+        params![agent, what, now_ms()],
+    )?;
+    Ok(marked == 1)
 }
 
 /// Claktory's tools whose results carry another person's words, and those
@@ -183,14 +191,21 @@ pub(crate) fn heard(factory: &Factory, recipient: &str, event: &factory_agent::E
 /// (the errand mark, or pipes' taint), so has `recipient`, for errands
 /// only (Fugo 50817 #3: nothing more asks for its secrets).
 pub(crate) fn relayed(factory: &Factory, recipient: &str, sender: &str) {
+    if let Some(what) = relayed_mark(factory, recipient, sender) {
+        read_outside(factory, recipient, &what);
+    }
+}
+
+/// What `relayed` marks `recipient` with for `sender`'s words, if anything.
+pub(crate) fn relayed_mark(factory: &Factory, recipient: &str, sender: &str) -> Option<String> {
     if sender.is_empty() || recipient == sender {
-        return;
+        return None;
     }
     if factory.pipes.tainted(sender).is_empty() && outside_read(factory, sender).is_none() {
-        return;
+        return None;
     }
     let name = factory.lock().config.agent(sender).map_or_else(|| sender.to_owned(), |agent| agent.name.clone());
-    read_outside(factory, recipient, &format!("a message from {name}, who read outside content"));
+    Some(format!("a message from {name}, who read outside content"))
 }
 
 /// What `agent` read from outside since its conversation started afresh,
@@ -910,6 +925,7 @@ impl Factory {
     async fn page(&self, seat: &Seat, live: &mut Option<Live>, errand: &v1::Errand) -> Result<Arc<Page>, (String, String)> {
         if let Some(live) = live.as_ref().filter(|live| live.errand == errand.id && !live.page.cdp().closed()) {
             live.page.set_two_step(code::two_step_origins(self, &errand.id));
+            live.page.set_own_accounts(self.vault.own_accounts(&errand.agent_id));
             return Ok(live.page.clone());
         }
         *live = None;
@@ -963,6 +979,7 @@ impl Factory {
         let dialogs = Arc::new(dialogs::Dialogs::default());
         dialogs::watch(cdp, dialogs.clone());
         page.set_two_step(code::two_step_origins(self, &errand.id));
+        page.set_own_accounts(self.vault.own_accounts(&errand.agent_id));
         // Clears owed since the browser went away mid-handoff, before its
         // first page (row 1699).
         for origin in caches_owed(self) {
@@ -1152,6 +1169,10 @@ impl Factory {
                 Err(refused) => Err(refused),
             },
         };
+        let mut outcome = outcome;
+        if let Ok(Some(Answer::Page(read))) = &mut outcome {
+            read.hide_cut_values(&self.redaction_for(agent).current());
+        }
         // What a read showed that's new takes a person's time to read
         // before the next change.
         if let Ok(Some(Answer::Page(read))) = &outcome {
@@ -1234,8 +1255,27 @@ impl Factory {
                 action,
                 outcome: outcome.as_ref().err().map(|(error, why)| format!("{error}: {why}")).unwrap_or_default(),
                 target: target.unwrap_or_default(),
+                agreement: false,
             },
         );
+        // Every agreement the agent ticked, on a line of its own with its
+        // words, so the person finds each one.
+        for (frame, words) in page.take_agreed() {
+            let on = frame.unwrap_or_else(|| origin.clone());
+            log::write(
+                &self.store,
+                &log::Entry {
+                    errand: errand.id.clone(),
+                    agent: agent.to_owned(),
+                    action: format!("Agreement ticked on {on}"),
+                    origin: on,
+                    path: path.clone(),
+                    target: words,
+                    agreement: true,
+                    ..Default::default()
+                },
+            );
+        }
         // Cookies taken because the notice offered nothing else are said on
         // their own line (Bruno 40530).
         if dismissed.is_some_and(|dismissed| dismissed.accepted_cookies) {
@@ -1478,6 +1518,7 @@ impl Factory {
             return Err(gone(error));
         }
         page.set_two_step(code::two_step_origins(self, &errand.id));
+        page.set_own_accounts(self.vault.own_accounts(&errand.agent_id));
         seat.browser.on_release(&errand.id, vec![check.session().to_owned(), page.session().to_owned()]);
         current.page = page;
         *crate::locking::lock(&seat.held) = Some(Held { ask, site: site.to_owned(), target: target.clone(), page: check, side, seq: None });
@@ -1657,6 +1698,19 @@ impl Factory {
         password: Option<&str>,
         reason: &str,
     ) -> Result<(String, serde_json::Value), String> {
+        self.signing(agent, document, Signing::In { username, password, reason }).await
+    }
+
+    /// browser_sign_up: Claktory makes the agent an account on the page's
+    /// own signup form, as `browser_sign_in` signs in (its step, lane and
+    /// lease); the request, the vault's part and the typing are
+    /// `fill::sign_up`'s.
+    pub(crate) async fn browser_sign_up(self: &Arc<Self>, agent: &str, document: &str, asked: &fill::SignUp) -> Result<(String, serde_json::Value), String> {
+        self.signing(agent, document, Signing::Up(asked)).await
+    }
+
+    /// A sign-in or a signup in a step of the agent's own.
+    async fn signing(self: &Arc<Self>, agent: &str, document: &str, signing: Signing<'_>) -> Result<(String, serde_json::Value), String> {
         let errand = self.driving(agent).map_err(said)?;
         let seat = self.seat(agent)?;
         let _using = seat.using();
@@ -1697,7 +1751,10 @@ impl Factory {
         };
         let mut hand = reader::Hand { person: &pacing.person, rng: &mut pacing.rng, pointer: &mut pacing.pointer, still: &still };
         hand.wait_until(pacing.ready_at).await.map_err(said)?;
-        fill::sign_in(self, agent, &page, &mut hand, document, username, password, reason).await
+        match signing {
+            Signing::In { username, password, reason } => fill::sign_in(self, agent, &page, &mut hand, document, username, password, reason).await,
+            Signing::Up(asked) => fill::sign_up(self, agent, &page, &mut hand, document, asked).await,
+        }
     }
 
     /// Lands the downloads that finished (`finished`) into the errand
@@ -1770,6 +1827,13 @@ const FOCUSING: std::time::Duration = std::time::Duration::from_secs(2);
 /// The longest a sign-in step's input lease lasts: a long login typed at a
 /// person's pace, with its checks between keys.
 const SIGNING_IN: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// What a step of the agent's own fills in from the vault: a sign-in, or
+/// a signup.
+enum Signing<'a> {
+    In { username: Option<&'a str>, password: Option<&'a str>, reason: &'a str },
+    Up(&'a fill::SignUp),
+}
 
 /// The biggest file browser_upload takes (the host's cap too).
 const UPLOAD_MAX: u64 = 100 * 1024 * 1024;

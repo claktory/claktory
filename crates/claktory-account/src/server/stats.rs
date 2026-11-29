@@ -342,6 +342,9 @@ pub fn export(conn: &Connection, now: i64) -> Result<String, String> {
     Ok(out)
 }
 
+/// Of seen_days' rows, the users whose accounts are still there.
+const EXISTING: &str = "count(DISTINCT CASE WHEN account_id IN (SELECT id FROM accounts) THEN account_id END)";
+
 fn export_rows(conn: &Connection, now: i64) -> rusqlite::Result<Vec<Row>> {
     let today = now - now.rem_euclid(DAY);
     let first = today - EXPORT_DAYS * DAY;
@@ -359,9 +362,11 @@ fn export_rows(conn: &Connection, now: i64) -> rusqlite::Result<Vec<Row>> {
             .collect()
     };
     // Claktories, and the accounts behind them (users).
+    // The users again, only those whose accounts are still there: a
+    // deleted or moved account's days stay under a stand-in (`anonymize`).
     let in_touch = by_day(
-        "SELECT day, count(DISTINCT claktory_id), count(DISTINCT account_id) FROM seen_days WHERE day >= ?1 AND day <= ?2 GROUP BY day",
-        2,
+        &format!("SELECT day, count(DISTINCT claktory_id), count(DISTINCT account_id), {EXISTING} FROM seen_days WHERE day >= ?1 AND day <= ?2 GROUP BY day"),
+        3,
         &[&first_day, &today_day],
     )?;
     let usage = by_day(
@@ -407,17 +412,21 @@ fn export_rows(conn: &Connection, now: i64) -> rusqlite::Result<Vec<Row>> {
         let date = day(start);
         add(start, "day", "contact_claktories", of(&in_touch, &date, 0));
         add(start, "day", "contact_users", of(&in_touch, &date, 1));
-        // The 30 days ending with this one, counted once each: never a
-        // sum of the days'. Only for completed days.
+        add(start, "day", "contact_users_existing", of(&in_touch, &date, 2));
+        // The 7 and 30 days ending with this one, counted once each: never
+        // a sum of the days'. Only for completed days.
         if start != today {
-            let since = day(start - 29 * DAY);
-            let (claktories, users): (i64, i64) = conn.query_row(
-                "SELECT count(DISTINCT claktory_id), count(DISTINCT account_id) FROM seen_days WHERE day >= ?1 AND day <= ?2",
-                [&since, &date],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            add(start, "rolling30", "contact_claktories", claktories);
-            add(start, "rolling30", "contact_users", users);
+            for (window, days) in [("rolling7", 7), ("rolling30", 30)] {
+                let since = day(start - (days - 1) * DAY);
+                let (claktories, users, existing): (i64, i64, i64) = conn.query_row(
+                    &format!("SELECT count(DISTINCT claktory_id), count(DISTINCT account_id), {EXISTING} FROM seen_days WHERE day >= ?1 AND day <= ?2"),
+                    [&since, &date],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+                add(start, window, "contact_claktories", claktories);
+                add(start, window, "contact_users", users);
+                add(start, window, "contact_users_existing", existing);
+            }
         }
         // Registered at the day's end, and not removed by then.
         let end = start + DAY;

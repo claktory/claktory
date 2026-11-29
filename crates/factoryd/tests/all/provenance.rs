@@ -196,7 +196,7 @@ async fn a_copy_from_a_marked_sender_says_so_and_marks_no_one() {
     let (signature, taint): (String, String) =
         db(&dir).query_row("SELECT sender, taint FROM quiet_copies", [], |row| Ok((row.get(0)?, row.get(1)?))).expect("a copy");
     assert!(signature.starts_with("Bo") && signature.len() > "Bo".len(), "the taint label is kept: {signature}");
-    assert_eq!(taint, "{}");
+    assert!(taint.contains("browser:https://example.com"), "the copy records what its sender read: {taint}");
     let read = call(&mut client, &mut view, "lea", "agents_copies", "{}").await;
     assert!(read.contains("From the page."), "{read}");
     assert_eq!(pipes::taint_of_for_test(&factory, "lea"), "{}");

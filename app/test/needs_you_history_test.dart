@@ -235,6 +235,31 @@ void main() {
     );
   });
 
+  testWidgets('a question answered with one of its choices says which, and '
+      'whether words went with it', (tester) async {
+    await _openHistory(tester, [
+      _record('june', 'When do we ship?')..choice = 'Wait for QA',
+      _record(
+        'omar',
+        'Which pipe?',
+        reply: 'Fred knows the client.',
+        ago: const Duration(days: 1),
+      )..choice = 'Fred',
+    ]);
+    expect(
+      find.textContaining('Answered · “Wait for QA”', findRichText: true),
+      findsOneWidget,
+    );
+    expect(
+      find.textContaining(
+        'Answered · “Fred” · with a note',
+        findRichText: true,
+      ),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Approved', findRichText: true), findsNothing);
+  });
+
   // An errand's cards in
   // History read as their cards ended, under Claktory's heading, never
   // "Answered" or the page's words.
@@ -901,7 +926,7 @@ void main() {
       final harness = await _openHistory(tester, [
         change(),
       ], workspace: withRivet());
-      harness.backend.undoAnswer = AppAccessUndone(
+      harness.backend.appAccessUndone = AppAccessUndone(
         changeId: 'undo-1',
         kept: [
           "June's access to Charts changed since, so it was left as it is.",

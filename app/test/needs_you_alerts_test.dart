@@ -13,7 +13,9 @@ import 'package:factory_app/needs_you_entries.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/scope.dart';
 import 'package:fixnum/fixnum.dart';
+import 'package:factory_app/controls.dart' show Button;
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -340,6 +342,187 @@ void main() {
     expect(_read(harness), ['a4', 'a3', 'a2', 'a1']);
     expect(find.text('First'), findsOneWidget, reason: 'opened');
     await tester.pump(const Duration(seconds: 3));
+  });
+
+  testWidgets('an alert says how long ago it came, read out with the exact '
+      'time; its row says where a click goes', (tester) async {
+    final semantics = tester.ensureSemantics();
+    await _open(
+      tester,
+      _workspace([_alert('a1', 'june', minutesAgo: 10)], card: false),
+    );
+    // As it reads on screen; a screen reader hears it whole.
+    expect(
+      find.byWidgetPredicate(
+        (widget) =>
+            widget is RichText &&
+            widget.text
+                .toPlainText(includeSemanticsLabels: false)
+                .contains('June · 10 min ago'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.bySemanticsLabel(RegExp(r'June, 10 minutes ago, \d{1,2}:\d\d')),
+      findsOneWidget,
+    );
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(
+      location: tester.getCenter(find.text('The deploy finished')),
+    );
+    addTearDown(mouse.removePointer);
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text("Go to June's conversation"), findsOneWidget);
+    semantics.dispose();
+  });
+
+  testWidgets('Mark as read is a filled button with the pointing hand, and '
+      "a screen reader's action on the row", (tester) async {
+    final harness = await _open(
+      tester,
+      _workspace([_alert('a1', 'june', title: 'Backup done')], card: false),
+    );
+    expect(
+      tester.widget<Button>(find.widgetWithText(Button, 'Mark as read')).filled,
+      isTrue,
+    );
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(
+      location: tester.getCenter(find.text('Mark as read')),
+    );
+    addTearDown(mouse.removePointer);
+    await tester.pump();
+    expect(
+      RendererBinding.instance.mouseTracker.debugDeviceActiveCursor(1),
+      SystemMouseCursors.click,
+    );
+    final row = tester.widget<Semantics>(
+      find.byWidgetPredicate(
+        (widget) =>
+            widget is Semantics &&
+            (widget.properties.customSemanticsActions?.keys.any(
+                  (action) => action.label == 'Mark as read',
+                ) ??
+                false),
+      ),
+    );
+    row.properties.customSemanticsActions!.values.single();
+    await pumpFrames(tester);
+    expect(_read(harness), ['a1']);
+  });
+
+  group('the Alerts heading', () {
+    Future<List<String>> heading(
+      WidgetTester tester,
+      List<Alert> alerts, {
+      bool phone = false,
+    }) async {
+      final read = <String>[];
+      final harness = Harness(_workspace(alerts, card: false))
+        ..backend.deviceId = 'd7';
+      await harness.show(
+        tester,
+        size: phone ? const Size(393, 852) : const Size(1200, 900),
+        home: Align(
+          alignment: Alignment.topCenter,
+          child: SizedBox(
+            width: 360,
+            child: AlertsHeading(
+              alerts: alerts,
+              onRead: (alerts) => read.addAll([for (final a in alerts) a.id]),
+            ),
+          ),
+        ),
+      );
+      await pumpFrames(tester);
+      return read;
+    }
+
+    testWidgets('counts them, and Mark all as read reads those this device '
+        'can', (tester) async {
+      final read = await heading(tester, [
+        _alert('a1', 'june'),
+        _alert('a2', 'omar'),
+        _alert('a3', '')..deviceId = 'd7',
+      ]);
+      expect(find.text('Alerts · 3'), findsOneWidget);
+      expect(
+        tester
+            .widget<Button>(find.widgetWithText(Button, 'Mark all as read'))
+            .filled,
+        isTrue,
+      );
+      await tester.tap(find.text('Mark all as read'));
+      await pumpFrames(tester);
+      expect(read, ['a1', 'a2']);
+    });
+
+    testWidgets('one alert to read has its own button, not this one', (
+      tester,
+    ) async {
+      await heading(tester, [
+        _alert('a1', 'june'),
+        _alert('a3', '')..deviceId = 'd7',
+      ]);
+      expect(find.text('Alerts · 2'), findsOneWidget);
+      expect(find.text('Mark all as read'), findsNothing);
+    });
+
+    testWidgets('on an iPhone it asks first', (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final read = await heading(tester, [
+        _alert('a1', 'june'),
+        _alert('a2', 'omar'),
+      ], phone: true);
+      await tester.tap(find.text('Mark all as read'));
+      await pumpFrames(tester);
+      expect(read, isEmpty);
+      await tester.tap(find.text('Mark 2 alerts as read'));
+      await pumpFrames(tester);
+      expect(read, ['a1', 'a2']);
+    });
+  });
+
+  group('on a touch screen, a swipe toward the trailing edge', () {
+    Future<Harness> phone(WidgetTester tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      return _open(
+        tester,
+        _workspace([_alert('a1', 'june', title: 'Backup done')], card: false),
+        size: const Size(393, 852),
+      );
+    }
+
+    testWidgets('all the way reads it', (tester) async {
+      final harness = await phone(tester);
+      final at = tester.getCenter(find.text('Backup done'));
+      await tester.dragFrom(Offset(60, at.dy), const Offset(300, 0));
+      await pumpFrames(tester);
+      expect(_read(harness), ['a1']);
+    });
+
+    testWidgets('part way shows Read, which a tap confirms', (tester) async {
+      final harness = await phone(tester);
+      final at = tester.getCenter(find.text('Backup done'));
+      await tester.dragFrom(Offset(60, at.dy), const Offset(90, 0));
+      await pumpFrames(tester);
+      expect(_read(harness), isEmpty);
+      await tester.tap(find.text('Read'));
+      await pumpFrames(tester);
+      expect(_read(harness), ['a1']);
+    });
+
+    testWidgets("from the screen's edge, it's Back's, not this", (
+      tester,
+    ) async {
+      final harness = await phone(tester);
+      final at = tester.getCenter(find.text('Backup done'));
+      await tester.dragFrom(Offset(10, at.dy), const Offset(300, 0));
+      await pumpFrames(tester);
+      expect(_read(harness), isEmpty);
+    });
   });
 
   for (final (phone, large) in [(false, false), (true, false), (true, true)]) {

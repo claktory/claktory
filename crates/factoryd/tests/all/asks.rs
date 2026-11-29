@@ -5,21 +5,21 @@
 use crate::common::{Client, View, apply_request, create_agent, create_project, send_message, start, temp_dir};
 use factory_protocol::v1::{self, AgentStatus, AskPersonState, client_message, entry::Kind, server_message::Body};
 
-fn select(agent: &str) -> client_message::Body {
+pub(crate) fn select(agent: &str) -> client_message::Body {
     client_message::Body::SelectAgent(v1::SelectAgent { agent_id: agent.into() })
 }
 
-fn idle(view: &View, agent: &str) -> bool {
+pub(crate) fn idle(view: &View, agent: &str) -> bool {
     let agent = view.agent(agent);
     agent.status() == AgentStatus::Idle && agent.queued_messages == 0
 }
 
-fn answer(seq: u64, dismiss: bool, text: &str) -> client_message::Body {
+pub(crate) fn answer(seq: u64, dismiss: bool, text: &str) -> client_message::Body {
     client_message::Body::AnswerAsk(v1::AnswerAsk { agent_id: "builder".into(), seq, dismiss, text: text.into(), ..Default::default() })
 }
 
 /// A Factory with a project "Site" and its agent Builder.
-async fn setup(dir: &std::path::Path) -> (std::sync::Arc<factoryd::Factory>, Client, View) {
+pub(crate) async fn setup(dir: &std::path::Path) -> (std::sync::Arc<factoryd::Factory>, Client, View) {
     let (addr, factory) = start(dir).await;
     let (mut client, workspace, _) = Client::connect(addr).await;
     let mut view = View { workspace, ..View::default() };
@@ -31,7 +31,7 @@ async fn setup(dir: &std::path::Path) -> (std::sync::Arc<factoryd::Factory>, Cli
 
 /// Builder asks; returns what the tool said and the card it shows (with its
 /// seq), if any.
-async fn ask(client: &mut Client, view: &mut View, title: &str, wants_text: bool) -> (String, Option<(u64, v1::AskPerson)>) {
+pub(crate) async fn ask(client: &mut Client, view: &mut View, title: &str, wants_text: bool) -> (String, Option<(u64, v1::AskPerson)>) {
     let before = view.entries.len();
     let args = serde_json::json!({"title": title, "body": "The release is **ready**; only you can say when.", "wants_text": wants_text});
     apply_request(client, view, send_message("builder", &format!("call ask_person {args}"))).await;
@@ -48,7 +48,7 @@ async fn ask(client: &mut Client, view: &mut View, title: &str, wants_text: bool
     (output.expect("a tool call"), card)
 }
 
-fn card(view: &View, seq: u64) -> v1::AskPerson {
+pub(crate) fn card(view: &View, seq: u64) -> v1::AskPerson {
     view.entries
         .iter()
         .find_map(|entry| match &entry.kind {
@@ -59,7 +59,7 @@ fn card(view: &View, seq: u64) -> v1::AskPerson {
 }
 
 /// The text of the last event from Claktory, once Builder has run on it.
-async fn told(client: &mut Client, view: &mut View, count: usize) -> String {
+pub(crate) async fn told(client: &mut Client, view: &mut View, count: usize) -> String {
     let told = |view: &View| {
         view.entries
             .iter()
@@ -532,4 +532,63 @@ async fn a_procedure_goes_one_step_at_a_time_and_counts_once() {
     let (_, shown) = ask(&mut client, &mut view, "Ship it?", false).await;
     let (seq, _) = shown.expect("a card");
     assert_eq!(refused(&mut client, &mut view, step(seq, 0, false, "")).await, "This question has no steps.");
+}
+
+fn choose(seq: u64, choice: &str, text: &str) -> client_message::Body {
+    client_message::Body::AnswerAsk(v1::AnswerAsk { agent_id: "builder".into(), seq, choice: choice.into(), text: text.into(), ..Default::default() })
+}
+
+/// A question whose answer is one of a few options: 2 to 4 choices of at
+/// most 40 characters, each its own button on the card. Approving is
+/// picking one (an older app's plain Approve is refused, naming them); the
+/// agent hears the choice with any comment, the card and History keep it.
+#[tokio::test]
+async fn a_question_with_choices_is_answered_by_picking_one() {
+    let dir = temp_dir();
+    let (_factory, mut client, mut view) = setup(&dir).await;
+    let asked = |choices: serde_json::Value| serde_json::json!({"title": "When do we ship?", "body": "QA is halfway.", "choices": choices});
+    for (choices, why) in [
+        (serde_json::json!(["Ship on Friday", "Wait for QA to finish every check on the phone"]), "Keep each choice to 40 characters or fewer; put the detail in the body."),
+        (serde_json::json!(["Ship on Friday", "ship on friday"]), "each must differ from the others"),
+    ] {
+        let (said, card) = ask_with(&mut client, &mut view, asked(choices)).await;
+        assert!(card.is_none() && said.contains(why) && said.ends_with("Nothing was asked."), "{said}");
+    }
+    let with_text = serde_json::json!({"title": "When?", "body": "B", "choices": ["Friday", "Monday"], "wants_text": true});
+    let (said, _) = ask_with(&mut client, &mut view, with_text).await;
+    assert!(said.starts_with("choices go without wants_text, review and steps"), "{said}");
+
+    let (said, shown) = ask_with(&mut client, &mut view, asked(serde_json::json!(["Ship on Friday", "Wait for QA"]))).await;
+    assert!(said.contains("a button for each of your choices"), "{said}");
+    let (seq, shown) = shown.expect("the card");
+    assert_eq!(shown.choices, ["Ship on Friday", "Wait for QA"]);
+
+    // Approve without a choice, from an app that doesn't show them.
+    assert_eq!(refused(&mut client, &mut view, answer(seq, false, "")).await, "Pick one of its choices: \"Ship on Friday\" or \"Wait for QA\". Or reply in words.");
+    assert_eq!(refused(&mut client, &mut view, choose(seq, "Ship tonight", "")).await, "That isn't one of its choices: look at the request again.");
+    let dismissing = v1::AnswerAsk { agent_id: "builder".into(), seq, dismiss: true, choice: "Wait for QA".into(), ..Default::default() };
+    assert!(refused(&mut client, &mut view, client_message::Body::AnswerAsk(dismissing)).await.starts_with("Tap a choice to answer with it"));
+
+    let reply = apply_request(&mut client, &mut view, choose(seq, "Wait for QA", "The phone checks matter most.")).await;
+    assert!(matches!(reply, Body::Ack(_)), "{reply:?}");
+    let decided = card(&view, seq);
+    assert_eq!(
+        (decided.state(), decided.choice.as_str(), decided.answer.as_str()),
+        (AskPersonState::Answered, "Wait for QA", "The phone checks matter most.")
+    );
+    let text = told(&mut client, &mut view, 1).await;
+    assert!(
+        text.starts_with("The person answered your question \"When do we ship?\": they chose \"Wait for QA\". Their comment:\n\nThe phone checks matter most."),
+        "{text}"
+    );
+
+    // A card without choices takes none.
+    let (_, plain) = ask(&mut client, &mut view, "Deploy tonight?", false).await;
+    let (plain, _) = plain.expect("a card");
+    assert_eq!(refused(&mut client, &mut view, choose(plain, "Yes", "")).await, "This question has no choices.");
+
+    let history = client.request(client_message::Body::ListNeedsYouHistory(v1::ListNeedsYouHistory::default())).await;
+    let Body::NeedsYouHistory(history) = &history.body else { panic!("{:?}", history.body) };
+    let record = history.records.iter().find(|record| record.title == "When do we ship?").expect("in History");
+    assert_eq!((record.choice.as_str(), record.reply.as_str()), ("Wait for QA", "The phone checks matter most."));
 }

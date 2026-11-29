@@ -165,6 +165,10 @@ pub struct Config {
     /// changed.
     #[serde(default, skip_serializing_if = "AccountConfig::is_default")]
     pub account: AccountConfig,
+    /// Organizations (`crate::grants`), while they're being built. Only
+    /// written when changed.
+    #[serde(default, skip_serializing_if = "OrgConfig::is_default")]
+    pub org: OrgConfig,
     /// The apps installed (`crate::apps`). Only written once there's one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub apps: Vec<crate::apps::AppConfig>,
@@ -176,6 +180,10 @@ pub struct Config {
     /// once there's one, so Rivet can pin when asked.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pinned_agents: Vec<String>,
+    /// Project groups in the sidebar, in the person's order
+    /// (`crate::project_groups`). Only written once there's one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_groups: Vec<ProjectGroupConfig>,
     /// The app's shortcuts the person changed, by action
     /// (`crate::shortcuts`); the rest keep their defaults.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -243,6 +251,25 @@ pub struct BrowserConfig {
 impl BrowserConfig {
     fn is_default(&self) -> bool {
         *self == BrowserConfig::default()
+    }
+}
+
+/// Organizations, while they're being built: off, every request is
+/// handled as before grants; on, each is also checked against the grants
+/// in force (`crate::grants`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OrgConfig {
+    pub enabled: bool,
+    /// Settings this version doesn't know, kept and written back as they
+    /// were (`Unknown`).
+    #[serde(flatten)]
+    pub other: Unknown,
+}
+
+impl OrgConfig {
+    fn is_default(&self) -> bool {
+        *self == OrgConfig::default()
     }
 }
 
@@ -558,6 +585,28 @@ pub struct ProjectConfig {
     pub other: Unknown,
 }
 
+/// A named row in the sidebar gathering projects (`crate::project_groups`).
+/// Arrangement only: a project in a group works exactly as one outside any.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProjectGroupConfig {
+    /// Never given to another group, so a device still showing a deleted
+    /// group can't act on a new one.
+    pub id: String,
+    pub name: String,
+    /// When it was made, in ms since 1970.
+    #[serde(default)]
+    pub created: i64,
+    /// Its projects' ids. A project is in one group at most: the first that
+    /// lists it. An archived project stays listed, so it comes back to its
+    /// group; a deleted one is left out when the file is next written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<String>,
+    /// Settings this version doesn't know, kept and written back as they
+    /// were (`Unknown`).
+    #[serde(flatten)]
+    pub other: Unknown,
+}
+
 /// A folder inside a project, where some of its agents work. It only scopes
 /// where they work: messaging and everything else stay project-wide.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -774,10 +823,12 @@ impl Default for Config {
             compaction: CompactionConfig::default(),
             prompt_cache: BTreeMap::new(),
             account: AccountConfig::default(),
+            org: OrgConfig::default(),
             apps: Vec::new(),
             browser: BrowserConfig::default(),
             default_fallback_model: String::new(),
             pinned_agents: Vec::new(),
+            project_groups: Vec::new(),
             shortcuts: Default::default(),
             other: Default::default(),
         }
@@ -791,6 +842,10 @@ pub enum ConfigError {
     #[error(transparent)]
     Invalid(#[from] Invalid),
 }
+
+/// The longest name the person may give themselves: it's in every
+/// agent's system prompt.
+pub(crate) const PERSON_NAME_MOST: usize = 64;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Invalid {
@@ -838,6 +893,8 @@ pub enum Invalid {
     BadColor(String),
     #[error("{0} \"{1}\" can't have line breaks or hidden characters")]
     BadName(&'static str, String),
+    #[error("{0} can be at most {1} characters")]
+    NameTooLong(&'static str, usize),
     #[error("agent \"{agent}\": extensions setting \"{setting}\" must be {expected}")]
     BadExtensionSetting { agent: String, setting: String, expected: String },
     #[error("notifications: {0}")]
@@ -994,6 +1051,7 @@ impl Config {
         add("", &self.other);
         add("account", &self.account.other);
         add("compaction", &self.compaction.other);
+        add("org", &self.org.other);
         add("vault", &self.vault.other);
         add("user", &self.user.other);
         add("user.avatar", &self.user.avatar.other);
@@ -1444,6 +1502,26 @@ impl Config {
         self.pinned_agents.len() != before
     }
 
+    /// Lists each project in one group at most, the first that listed it,
+    /// and only projects that exist (`crate::project_groups`). Says whether
+    /// any changed, so the file is written back.
+    pub fn prune_project_groups(&mut self) -> bool {
+        let projects: std::collections::BTreeSet<&str> = self.projects.iter().map(|project| project.id.as_str()).collect();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut changed = false;
+        for group in &mut self.project_groups {
+            let before = group.projects.len();
+            group.projects.retain(|id| projects.contains(id.as_str()) && seen.insert(id.clone()));
+            changed |= group.projects.len() != before;
+        }
+        changed
+    }
+
+    /// The group a project is in, if any.
+    pub fn project_group_of(&self, project: &str) -> Option<&ProjectGroupConfig> {
+        self.project_groups.iter().find(|group| group.projects.iter().any(|id| id == project))
+    }
+
     /// Gives an agent whose prompt is still a default Claktory shipped (any
     /// version, trailing whitespace aside) this version's, so a prompt nobody
     /// edited follows the default; a prompt someone edited stays theirs. Says
@@ -1619,6 +1697,9 @@ pub struct State {
     /// Projects folded in the sidebar (Lucy's ux/projects-sidebar.md §4).
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub collapsed_projects: std::collections::BTreeSet<String>,
+    /// Project groups folded in the sidebar, by group id.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub collapsed_project_groups: std::collections::BTreeSet<String>,
     /// The sidebar's Projects and Chats sections, folded away.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub projects_collapsed: bool,

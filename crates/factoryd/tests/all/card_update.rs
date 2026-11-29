@@ -212,8 +212,8 @@ async fn an_agent_changes_its_own_proposal_to_rivet() {
     let (_factory, mut client, mut view) = setup(&dir).await;
     let rivet = v1::UpdateAgent { agent_id: "rivet".into(), model: Some(MODEL.into()), effort: Some("off".into()), ..Default::default() };
     apply_request(&mut client, &mut view, client_message::Body::UpdateAgent(rivet)).await;
-    let theirs = id_in(&call(&mut client, &mut view, "writer", "propose_to_rivet", serde_json::json!({"message": "Add an editor."})).await);
-    let said = call(&mut client, &mut view, "builder", "propose_to_rivet", serde_json::json!({"message": "Add a backend agent."})).await;
+    let theirs = id_in(&call(&mut client, &mut view, "writer", "propose_to_rivet", serde_json::json!({"title": "Add an editor", "message": "Add an editor."})).await);
+    let said = call(&mut client, &mut view, "builder", "propose_to_rivet", serde_json::json!({"title": "Add a backend agent", "message": "Add a backend agent."})).await;
     assert!(said.contains("or change it with proposal_update if what you propose changes."), "{said}");
     let id = id_in(&said);
     let (seq, _) = proposal(&view, &id);
@@ -242,7 +242,7 @@ async fn an_agent_changes_its_own_proposal_to_rivet() {
 
     let records = history(&mut client).await;
     let record = records.iter().find(|record| record.kind() == NeedsYouRecordKind::Proposal).expect("listed");
-    assert_eq!((record.title.as_str(), record.updates), ("Add two backend agents.", 1));
+    assert_eq!((record.title.as_str(), record.updates), ("Add a backend agent", 1));
 }
 
 #[tokio::test]
@@ -378,7 +378,7 @@ async fn the_workspace_says_which_waiting_card_changed() {
     let rivet = v1::UpdateAgent { agent_id: "rivet".into(), model: Some(MODEL.into()), effort: Some("off".into()), ..Default::default() };
     apply_request(&mut client, &mut view, client_message::Body::UpdateAgent(rivet)).await;
     let proposed =
-        id_in(&call(&mut client, &mut view, "builder", "propose_to_rivet", serde_json::json!({"message": "Add a backend agent."})).await);
+        id_in(&call(&mut client, &mut view, "builder", "propose_to_rivet", serde_json::json!({"title": "Add a backend agent", "message": "Add a backend agent."})).await);
     let (proposal_seq, _) = proposal(&view, &proposed);
     view.follow(&mut client, |view| version(view, proposal_seq).is_some()).await;
     let first = version(&view, proposal_seq).unwrap();

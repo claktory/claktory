@@ -315,7 +315,8 @@ impl Standin {
         self.events = Some(received);
         std::fs::create_dir_all(&self.profile).map_err(|error| error.to_string())?;
         preferences(&self.profile).map_err(|error| format!("couldn't set Chrome up: {error}"))?;
-        let local = crate::errands::cdp::Local::start(std::path::Path::new(super::setup::MAC_CHROME), &self.profile)
+        let more = if super::standin_in_tests() { vec!["--no-sandbox".to_owned()] } else { Vec::new() };
+        let local = crate::errands::cdp::Local::start_with(std::path::Path::new(super::setup::MAC_CHROME), &self.profile, &more)
             .map_err(|error| format!("couldn't start Chrome: {error}"))?;
         let crate::errands::cdp::Pipe { send, mut receive } = local.connect()?;
         let to_host = self.to_host.clone();

@@ -72,13 +72,33 @@ class RecordingBackend extends Backend {
   /// would broadcast because of it.
   void Function(ClientMessage message)? onSend;
 
+  /// What Claktory answers a request with when it holds it for Undo
+  /// (AnswerHeld), as SetAnswerHold asks; null: it goes at once.
+  AnswerHeld? Function(ClientMessage message)? heldAs;
+
+  /// When set, UndoAnswer is refused with this code and words.
+  (ErrorCode, String)? undoRefused;
+
   Future<void> _record(ClientMessage message) {
     sent.add(message);
     onSend?.call(message);
     final reason = refuse;
-    return reason == null
-        ? Future.value()
-        : Future.error(RequestFailure(reason));
+    if (reason != null) return Future.error(RequestFailure(reason));
+    if (heldAs?.call(message) case final held?) noteHeld(message, held);
+    return Future.value();
+  }
+
+  @override
+  Future<void> sendAnswerHold(Duration hold) => _record(
+    ClientMessage(setAnswerHold: SetAnswerHold(holdMs: hold.inMilliseconds)),
+  );
+
+  @override
+  Future<void> sendUndoAnswer(String id) async {
+    await _record(ClientMessage(undoAnswer: UndoAnswer(id: id)));
+    if (undoRefused case (final code, final words)) {
+      throw RequestFailure(words, code: code);
+    }
   }
 
   @override
@@ -87,6 +107,9 @@ class RecordingBackend extends Backend {
       deleteSealedCopy: DeleteSealedCopy(path: path, sha256: sha256),
     ),
   );
+
+  @override
+  Future<void> sendMacBrowser(ClientMessage message) => _record(message);
 
   @override
   Future<void> createProject(String name) =>
@@ -489,6 +512,7 @@ class RecordingBackend extends Backend {
   @override
   Future<FileContent> readFile(
     String path, {
+    String computerId = '',
     int maxBytes = 0,
     int offset = 0,
     String expectedSha256 = '',
@@ -502,6 +526,7 @@ class RecordingBackend extends Backend {
   }) async {
     final read = await _readFile(
       path,
+      computerId: computerId,
       maxBytes: maxBytes,
       offset: offset,
       expectedSha256: expectedSha256,
@@ -543,6 +568,7 @@ class RecordingBackend extends Backend {
 
   Future<FileContent> _readFile(
     String path, {
+    String computerId = '',
     required int maxBytes,
     required int offset,
     required String expectedSha256,
@@ -553,6 +579,7 @@ class RecordingBackend extends Backend {
   }) async {
     final request = ReadFile(
       path: path,
+      computerId: computerId.isEmpty ? null : computerId,
       maxBytes: Int64(maxBytes),
       offset: Int64(offset),
       expectedSha256: expectedSha256,
@@ -794,6 +821,47 @@ class RecordingBackend extends Backend {
   @override
   Future<void> skipModelStep() =>
       _record(ClientMessage(setOnboarding: SetOnboarding(skipModel: true)));
+
+  /// What [addComputer] answers: the computer it adds, as [onSend] puts it
+  /// in the Workspace.
+  var computerJoin = ComputerJoin(computerId: 'c1');
+
+  @override
+  Future<ComputerJoin> addComputer(String name, {String ssh = ''}) async {
+    await _record(
+      ClientMessage(
+        addComputer: AddComputer(name: name, ssh: ssh.isEmpty ? null : ssh),
+      ),
+    );
+    return computerJoin;
+  }
+
+  @override
+  Future<ComputerJoin> newJoinCommand(String computerId) async {
+    await _record(
+      ClientMessage(addComputer: AddComputer(computerId: computerId)),
+    );
+    return computerJoin;
+  }
+
+  @override
+  Future<void> joinComputerOverSsh(String computerId) => _record(
+    ClientMessage(
+      joinComputerOverSsh: JoinComputerOverSsh(computerId: computerId),
+    ),
+  );
+
+  @override
+  Future<void> removeComputer(String computerId) => _record(
+    ClientMessage(removeComputer: RemoveComputer(computerId: computerId)),
+  );
+
+  @override
+  Future<void> placeAgent(String agentId, String computerId) => _record(
+    ClientMessage(
+      placeAgent: PlaceAgent(agentId: agentId, computerId: computerId),
+    ),
+  );
 
   @override
   Future<void> unpairDevice(String deviceId) =>
@@ -1411,6 +1479,7 @@ class RecordingBackend extends Backend {
     bool deleteOriginals = false,
     bool grantToAsker = false,
     bool reply = false,
+    int? revision,
   }) => _record(
     ClientMessage(
       decideSecretRequest: DecideSecretRequest(
@@ -1430,6 +1499,7 @@ class RecordingBackend extends Backend {
         deleteOriginals: deleteOriginals,
         grantToAsker: grantToAsker,
         reply: reply,
+        revision: revision,
       ),
     ),
   );
@@ -1718,6 +1788,26 @@ class RecordingBackend extends Backend {
     );
   }
 
+  /// What [resolveAgentPaths] says of each path, by "agent/written";
+  /// missing, nothing is there.
+  final agentPaths = <String, AgentPath>{};
+
+  @override
+  Future<List<AgentPath>> resolveAgentPaths(
+    String agentId,
+    List<String> paths,
+  ) async {
+    await _record(
+      ClientMessage(
+        resolveAgentPaths: ResolveAgentPaths(agentId: agentId, paths: paths),
+      ),
+    );
+    return [
+      for (final written in paths)
+        agentPaths['$agentId/$written'] ?? AgentPath(written: written),
+    ];
+  }
+
   /// What [diffReviewFile] answers, by "agent/seq"; missing, it refuses.
   final reviewDiffs = <String, ReviewFileDiff>{};
 
@@ -1795,7 +1885,7 @@ class RecordingBackend extends Backend {
 
   /// What [undoAppAccessChange] answers; History's records of the change
   /// it undoes are marked undone, as the backend's would be.
-  var undoAnswer = AppAccessUndone(changeId: 'undo-1');
+  var appAccessUndone = AppAccessUndone(changeId: 'undo-1');
 
   /// Set, [undoAppAccessChange] refuses with it.
   String? refuseUndo;
@@ -1811,7 +1901,7 @@ class RecordingBackend extends Backend {
     for (final record in needsYouHistory) {
       if (record.appChangeId == changeId) record.undone = true;
     }
-    return undoAnswer;
+    return appAccessUndone;
   }
 
   /// What [listAppFiles] answers, filtered by its query's words as the
@@ -2574,6 +2664,7 @@ class RecordingBackend extends Backend {
     int? revision,
     int? talkSeen,
     bool confirmed = false,
+    String choice = '',
   }) => _record(
     ClientMessage(
       answerAsk: AnswerAsk(
@@ -2589,6 +2680,7 @@ class RecordingBackend extends Backend {
         revision: revision == null || revision <= 0 ? null : revision,
         talkSeen: talkSeen,
         confirmed: confirmed ? true : null,
+        choice: choice.isEmpty ? null : choice,
       ),
     ),
   );

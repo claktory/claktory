@@ -245,10 +245,16 @@ fn without_key(home: &Home, forget: impl FnOnce(&Connection) -> rusqlite::Result
 
 /// Forgets one group: its MLS state, its history and its row.
 pub(crate) fn forget_group(db: &Connection, group_id: &[u8]) -> rusqlite::Result<()> {
-    claktory_dm_crypto::storage::forget_group(db, &openmls::prelude::GroupId::from_slice(group_id))
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.to_string().into()))?;
+    forget_state(db, group_id)?;
     db.execute("DELETE FROM history WHERE group_id = ?1", [group_id])?;
     db.execute("DELETE FROM groups WHERE group_id = ?1", [group_id])?;
+    Ok(())
+}
+
+/// Forgets one group's MLS state only: its history and its row stay.
+pub(crate) fn forget_state(db: &Connection, group_id: &[u8]) -> rusqlite::Result<()> {
+    claktory_dm_crypto::storage::forget_group(db, &openmls::prelude::GroupId::from_slice(group_id))
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.to_string().into()))?;
     Ok(())
 }
 

@@ -65,6 +65,7 @@ import 'pipe_timeline.dart';
 import 'protocol/factory/v1/factory.pb.dart';
 import 'resources.dart' show formatBytes;
 import 'scope.dart';
+import 'shortcuts.dart' show ShortcutAction, bindingsIn, matchesKey;
 import 'selection.dart';
 import 'state.dart' show PipeChat;
 import 'taint_label.dart' show TaintLabel, taintPages, taintRead;
@@ -595,7 +596,7 @@ class _PipeFileHost extends InheritedWidget {
 /// A pipe's file in the pipe's place: its header "‹" and the pipe's name,
 /// the file's name, then the viewer's details and controls; Esc goes back
 /// to the pipe.
-class _PipeFileViewer extends StatelessWidget {
+class _PipeFileViewer extends StatefulWidget {
   const _PipeFileViewer({
     required this.pipe,
     required this.path,
@@ -607,20 +608,60 @@ class _PipeFileViewer extends StatelessWidget {
   final VoidCallback onBack;
 
   @override
+  State<_PipeFileViewer> createState() => _PipeFileViewerState();
+}
+
+class _PipeFileViewerState extends State<_PipeFileViewer> {
+  final _keys = FocusNode(debugLabel: 'pipe file');
+
+  @override
+  void initState() {
+    super.initState();
+    // It takes the keys as it opens, from the pipe's message box under it,
+    // so Esc and Back come here first.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && !_keys.hasFocus) _keys.requestFocus();
+    });
+  }
+
+  @override
+  void dispose() {
+    _keys.dispose();
+    super.dispose();
+  }
+
+  /// Esc, or the Back shortcut (⌘[ unless changed), goes back to the pipe
+  /// rather than past it.
+  KeyEventResult _onKey(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    final workspace = AppScope.of(context).workspace.workspace;
+    final back =
+        event.logicalKey == LogicalKeyboardKey.escape ||
+        bindingsIn(workspace, ShortcutAction.back).any(
+          (binding) => matchesKey(binding, event, HardwareKeyboard.instance),
+        );
+    if (!back) return KeyEventResult.ignored;
+    widget.onBack();
+    return KeyEventResult.handled;
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final leaf = viewerLeaf(path).leaf;
+    final pipe = widget.pipe;
+    final leaf = viewerLeaf(widget.path).leaf;
     Widget body(BuildContext context) =>
         ipadProjectDocument(context, leaf) ?? viewerBody(context, leaf);
     final Widget viewer;
     if (isPhoneLayout(context)) {
       viewer = PaneChrome(
-        phone: PhonePane(title: viewerTitle(leaf), onBack: onBack),
+        phone: PhonePane(title: viewerTitle(leaf), onBack: widget.onBack),
         child: Builder(builder: body),
       );
     } else {
       viewer = PaneChrome(
         header: (details, controls, {pinned = const []}) => _bar(
           context,
+          pipe,
           leaf,
           details: details,
           controls: [...controls, ...pinned],
@@ -628,14 +669,19 @@ class _PipeFileViewer extends StatelessWidget {
         child: Builder(builder: body),
       );
     }
-    return CallbackShortcuts(
-      bindings: {const SingleActivator(LogicalKeyboardKey.escape): onBack},
-      child: FocusScope(autofocus: true, child: viewer),
+    // A click in it takes the keys back, unless something in it has them.
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (_) {
+        if (!_keys.hasFocus) _keys.requestFocus();
+      },
+      child: Focus(focusNode: _keys, onKeyEvent: _onKey, child: viewer),
     );
   }
 
   Widget _bar(
     BuildContext context,
+    Pipe pipe,
     ViewLeaf leaf, {
     required String details,
     required List<Widget> controls,
@@ -654,7 +700,7 @@ class _PipeFileViewer extends StatelessWidget {
             children: [
               ConstrainedBox(
                 constraints: BoxConstraints(maxWidth: box.maxWidth / 3),
-                child: _BackToPipe(pipe: pipe, onTap: onBack),
+                child: _BackToPipe(pipe: pipe, onTap: widget.onBack),
               ),
               const SizedBox(width: Space.s),
               SizedBox(
@@ -4470,30 +4516,19 @@ class PipeLoopCard extends StatelessWidget {
         ),
       ],
     ];
-    // Under a head that already names the pipe: the title once, the last
-    // messages, and Continue at the row's trailing end.
-    if (!UnderHead.on(context)) {
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text(
-            pipeLoopText(pipe),
-            style: TextStyles.body.copyWith(color: palette.textMuted),
-          ),
-          ...quotes,
-          const SizedBox(height: Space.s),
-          if (approvesElsewhere)
-            const ApproveElsewhere(text: pipeChangeElsewhereText)
-          else
-            Align(alignment: Alignment.centerRight, child: continues),
-        ],
-      );
-    }
+    // Under a head that names the pipe, the title once; Needs you's own row
+    // already says it. Then why, the last messages, and Continue at the
+    // row's trailing end.
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text(pipeLoopTitle, style: type.emphasis.copyWith(color: palette.text)),
-        const SizedBox(height: Space.s),
+        if (UnderHead.on(context)) ...[
+          Text(
+            pipeLoopTitle,
+            style: type.emphasis.copyWith(color: palette.text),
+          ),
+          const SizedBox(height: Space.s),
+        ],
         Text(
           pipeLoopBody(pipe, quoting: quoted.isNotEmpty),
           style: type.body.copyWith(color: palette.textMuted),

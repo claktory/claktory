@@ -228,7 +228,9 @@ pub(crate) fn params(params: Option<&Value>) -> Result<Vec<SqlValue>, String> {
         .collect()
 }
 
-fn cell(value: ValueRef<'_>) -> String {
+/// A cell as a row shows it: on one line, the vault's values hidden before
+/// it's cut to `CELL_CHARS`.
+fn cell(redactor: &factory_agent::Redactor, value: ValueRef<'_>) -> String {
     let text = match value {
         ValueRef::Null => return "NULL".to_owned(),
         ValueRef::Integer(integer) => return integer.to_string(),
@@ -236,18 +238,15 @@ fn cell(value: ValueRef<'_>) -> String {
         ValueRef::Blob(blob) => return format!("<blob {} bytes>", blob.len()),
         ValueRef::Text(text) => String::from_utf8_lossy(text),
     };
-    let mut text = text.replace('\\', "\\\\").replace('\n', "\\n").replace('\r', "\\r");
-    if text.chars().count() > CELL_CHARS {
-        text = text.chars().take(CELL_CHARS).collect::<String>() + "…";
-    }
-    text
+    let text = redactor.redact(&text).replace('\\', "\\\\").replace('\n', "\\n").replace('\r', "\\r");
+    redactor.quote(&text, factory_agent::Length::Chars(CELL_CHARS)).with_ellipsis()
 }
 
 /// One read-only statement's rows: a header line, then a line per row,
 /// cells joined with " | ", capped, with how many more there were. Its
 /// details: the columns, the rows shown, how many more, and `capped` when it
 /// stopped counting them.
-pub(crate) fn query(db: &Connection, target: &Target, sql: &str, args: Option<&Value>) -> Result<Answer, String> {
+pub(crate) fn query(db: &Connection, redactor: &factory_agent::Redactor, target: &Target, sql: &str, args: Option<&Value>) -> Result<Answer, String> {
     let values = params(args)?;
     let mut statement = db.prepare(sql).map_err(|error| sql_error(&error, target))?;
     if !statement.readonly() {
@@ -260,7 +259,7 @@ pub(crate) fn query(db: &Connection, target: &Target, sql: &str, args: Option<&V
     while let Some(row) = rows.next().map_err(|error| sql_error(&error, target))? {
         if shown < ROWS_SHOWN && out.len() < BYTES_SHOWN {
             out.push('\n');
-            let cells: Vec<String> = (0..columns.len()).map(|index| row.get_ref(index).map(cell).unwrap_or_default()).collect();
+            let cells: Vec<String> = (0..columns.len()).map(|index| row.get_ref(index).map(|value| cell(redactor, value)).unwrap_or_default()).collect();
             out.push_str(&cells.join(" | "));
             shown += 1;
         } else {
@@ -380,6 +379,11 @@ pub(crate) fn schema(db: &Connection, target: &Target, table: Option<&str>) -> R
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_cell_shows_no_piece_of_a_value_across_the_cut() {
+        crate::straddle::no_piece_across(CELL_CHARS, |redactor, text| cell(redactor, ValueRef::Text(text.as_bytes())));
+    }
+
     fn home() -> (Home, PathBuf) {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -403,17 +407,17 @@ mod tests {
         assert_eq!(made.as_deref(), Ok("ok"));
         let added = exec(&mut db, &own, "INSERT INTO leads (name, note) VALUES (?1, ?2)", Some(&serde_json::json!(["Ada", "two\nlines"])));
         assert_eq!(added.as_deref(), Ok("ok: 1 row changed, last id 1"));
-        assert_eq!(query(&db, &own, "SELECT * FROM leads", None).as_deref(), Ok("id | name | note\n1 | Ada | two\\nlines"));
+        assert_eq!(query(&db, &factory_agent::Redactor::default(), &own, "SELECT * FROM leads", None).as_deref(), Ok("id | name | note\n1 | Ada | two\\nlines"));
         assert_eq!(
-            query(&db, &own, "SELECT * FROM leads WHERE id = ?1", Some(&serde_json::json!([9]))).as_deref(),
+            query(&db, &factory_agent::Redactor::default(), &own, "SELECT * FROM leads WHERE id = ?1", Some(&serde_json::json!([9]))).as_deref(),
             Ok("No rows. Columns: id, name, note.")
         );
-        assert_eq!(query(&db, &own, "DELETE FROM leads", None).unwrap_err(), "db_query only reads; change things with db_exec.");
+        assert_eq!(query(&db, &factory_agent::Redactor::default(), &own, "DELETE FROM leads", None).unwrap_err(), "db_query only reads; change things with db_exec.");
 
         // All or none.
         let failed = exec(&mut db, &own, "INSERT INTO leads (name) VALUES ('Bo'); INSERT INTO nowhere VALUES (1);", None);
         assert!(failed.unwrap_err().contains("no such table: nowhere"));
-        assert_eq!(query(&db, &own, "SELECT COUNT(*) AS n FROM leads", None).as_deref(), Ok("n\n1"));
+        assert_eq!(query(&db, &factory_agent::Redactor::default(), &own, "SELECT COUNT(*) AS n FROM leads", None).as_deref(), Ok("n\n1"));
 
         // Many rows: capped, with how many more.
         exec(
@@ -423,7 +427,7 @@ mod tests {
             None,
         )
         .expect("insert");
-        let many = query(&db, &own, "SELECT id FROM leads", None).expect("query").text;
+        let many = query(&db, &factory_agent::Redactor::default(), &own, "SELECT id FROM leads", None).expect("query").text;
         assert_eq!(many.lines().count(), 1 + ROWS_SHOWN + 1);
         assert!(many.ends_with("(+101 more rows; add LIMIT/OFFSET or narrow it)"), "{many}");
 
@@ -458,8 +462,8 @@ mod tests {
             .expect("schema");
         let target = Target::Factory;
         let mut db = open(&home, &target, false).expect("open").expect("there");
-        assert_eq!(query(&db, &target, "SELECT * FROM messages", None).as_deref(), Ok("agent | text\nrivet | hi"));
-        let memory = query(&db, &target, "SELECT body FROM memory_notes", None).unwrap_err();
+        assert_eq!(query(&db, &factory_agent::Redactor::default(), &target, "SELECT * FROM messages", None).as_deref(), Ok("agent | text\nrivet | hi"));
+        let memory = query(&db, &factory_agent::Redactor::default(), &target, "SELECT body FROM memory_notes", None).unwrap_err();
         assert!(
             memory.contains("(the memory_ tables), pipes (pipes, pipe_), comments on files (threads, thread_), quiet copies (quiet_copies), ink (ink_, presentations), the Map's history (map_history) and what commands in requests printed (ask_runs) aren't readable"),
             "{memory}"
@@ -487,13 +491,13 @@ mod tests {
             // What a command on a card printed, which may be anything.
             "SELECT output FROM ask_runs",
         ] {
-            let refused = query(&db, &target, sql, None).unwrap_err();
+            let refused = query(&db, &factory_agent::Redactor::default(), &target, sql, None).unwrap_err();
             assert!(refused.contains("quiet copies (quiet_copies), ink (ink_, presentations), the Map's history (map_history) and what commands in requests printed (ask_runs) aren't readable"), "{sql}: {refused}");
         }
         assert!(exec(&mut db, &target, "INSERT INTO messages VALUES ('x', 'y')", None).is_err());
         assert_eq!(schema(&db, &target, None).as_deref(), Ok("messages (1 rows): agent TEXT, text TEXT"));
         // Factory goes on writing meanwhile.
         factory.execute("INSERT INTO messages VALUES ('rivet', 'again')", []).expect("write");
-        assert_eq!(query(&db, &target, "SELECT COUNT(*) AS n FROM messages", None).as_deref(), Ok("n\n2"));
+        assert_eq!(query(&db, &factory_agent::Redactor::default(), &target, "SELECT COUNT(*) AS n FROM messages", None).as_deref(), Ok("n\n2"));
     }
 }

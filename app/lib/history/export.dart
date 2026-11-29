@@ -1048,11 +1048,15 @@ class ReplayVideo {
   final _boxes = <_Place>[];
   final _pads = <_Place>[];
 
-  /// The working count the top block shows, and since when (the video's
-  /// seconds): each value held [holdWorking] at least.
+  /// The working count the top block shows: up at once, so work never
+  /// shows beside a lower count, and down only once it has counted fewer
+  /// for [holdWorking] (the video's seconds), so it doesn't flicker down.
   var shownWorking = 0;
-  var _shownSince = 0.0;
   static const holdWorking = 0.5;
+
+  /// Since when the count has been below [shownWorking]; null while it
+  /// isn't.
+  double? _fallingSince;
 
   /// The agents the top block counts: the board's on the same frame, so
   /// its "of" never says another team than the one in the picture.
@@ -1191,18 +1195,22 @@ class ReplayVideo {
     final starts =
         dt != null && part == ReplayPart.replay && _partAt(p - dt) != part;
     shownAgents = total;
-    // The working count holds each value a while, so a count bouncing
-    // between two doesn't make its line twitch. Over the rewind it keeps
-    // the end's, and the replay starts from its own; it's never more than
-    // the agents counted.
-    if (dt == null ||
-        starts ||
-        shownWorking > shownAgents ||
-        (replaying &&
-            working != shownWorking &&
-            p - _shownSince >= holdWorking)) {
+    // Over the rewind the working count keeps the end's, and the replay
+    // starts from its own; it's never more than the agents counted.
+    if (dt == null || starts || shownWorking > shownAgents) {
       shownWorking = math.min(working, shownAgents);
-      _shownSince = p;
+      _fallingSince = null;
+    } else if (replaying) {
+      if (working >= shownWorking) {
+        shownWorking = math.min(working, shownAgents);
+        _fallingSince = null;
+      } else {
+        final since = _fallingSince ??= p;
+        if (p - since >= holdWorking) {
+          shownWorking = working;
+          _fallingSince = null;
+        }
+      }
     }
     // The camera eases toward what's there: out quickly, so what comes is
     // soon in the picture, and in slowly. Over the rewind, one eased move

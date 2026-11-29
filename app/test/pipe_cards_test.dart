@@ -291,7 +291,17 @@ void main() {
       (pipe) => PipeLoopCard(pipe: pipe),
       underHead: false,
     );
-    expect(find.textContaining('Read what they said'), findsOneWidget);
+    // Needs you's row says it paused; the card goes on from there.
+    expect(find.text('Paused: agents kept talking on their own'), findsNothing);
+    expect(find.textContaining('Read what they said'), findsNothing);
+    expect(
+      find.text(
+        'Claktory paused it so they don’t go on without you or Ana. Their '
+        'last messages:',
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('They pick up where they left off.'), findsOneWidget);
     expect(find.text('Can you send the menu?'), findsOneWidget);
     expect(find.text('Thanks, and the prices?'), findsOneWidget);
     expect(find.text('Read it all in the pipe'), findsOneWidget);

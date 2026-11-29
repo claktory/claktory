@@ -6,6 +6,7 @@
 // DocumentSurfaces', in memory, by leaf.
 import 'package:flutter/widgets.dart';
 
+import '../files_on.dart';
 import '../ink_preview.dart' show InkDraw;
 import '../protocol/factory/v1/factory.pb.dart' show ViewNode;
 import '../scope.dart';
@@ -49,7 +50,12 @@ class _ImageInkPaneState extends State<ImageInkPane> {
     final focus = WorkbenchScope.maybeOf(context);
     final agent = _agent =
         widget.agentId ?? AppScope.of(context).workspace.selectedAgent?.id;
-    if (focus == null || agent == null || widget.node.leaf.path.isEmpty) {
+    // A picture on another computer is only read: its ink would have
+    // nowhere to be kept.
+    if (focus == null ||
+        agent == null ||
+        widget.node.leaf.path.isEmpty ||
+        FilesOn.forFile(context, widget.node.leaf.path).isNotEmpty) {
       return widget.viewer(context);
     }
     final documents = focus.documents;

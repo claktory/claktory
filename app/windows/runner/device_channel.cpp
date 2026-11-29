@@ -13,6 +13,7 @@
 #include "encodable_json.h"
 #include "file_store.h"
 #include "utils.h"
+#include "video_opener.h"
 
 using claktory::Json;
 using claktory::StoreFailure;
@@ -264,6 +265,14 @@ void DeviceChannel::Handle(
     } else {
       result->Error("app_token_unreadable", error);
     }
+    return;
+  }
+
+  if (method == "openVideo") {
+    const auto* path =
+        arguments != nullptr ? std::get_if<std::string>(arguments) : nullptr;
+    result->Success(
+        EncodableValue(path != nullptr && OpenVideoElsewhere(*path)));
     return;
   }
 

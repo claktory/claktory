@@ -382,8 +382,11 @@ class _LiaisonPipeBodyState extends State<LiaisonPipeBody> {
                   otherwise: _working
                       ? WorkingLine(
                           onStop: _stop,
-                          wait: usageWaitLine(liaison),
-                          waiting: liaison.id,
+                          wait: agentWaitLine(
+                            liaison,
+                            AppScope.of(context).workspace.workspace,
+                          ),
+                          waiting: liaison.waitsForComputer ? '' : liaison.id,
                         )
                       : const SizedBox.shrink(),
                 ),

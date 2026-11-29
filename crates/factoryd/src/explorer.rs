@@ -175,13 +175,33 @@ impl Factory {
             listed.into_iter().map(|(explorer, _)| explorer).collect::<Vec<v1::Explorer>>()
         })
         .await;
-        let listed = match listed {
+        let mut listed = match listed {
             Ok(listed) => listed,
             Err(error) => {
                 tracing::error!(%error, "listing the explorer failed");
                 return;
             }
         };
+        let views: HashMap<String, FolderView> = {
+            let inner = self.lock();
+            listed
+                .iter()
+                .flat_map(|explorer| explorer.folders.iter().filter(|root| !root.computer_id.is_empty()).map(move |root| (explorer, root)))
+                .map(|(explorer, root)| {
+                    let key = checkout_key(&explorer.project_id, &root.agent_id);
+                    let mut view = inner.state.explorer.get(&key).cloned().unwrap_or_default();
+                    view.show_all = explorer.show_all;
+                    (key, view)
+                })
+                .collect()
+        };
+        for explorer in &mut listed {
+            for root in explorer.folders.iter_mut().filter(|root| !root.computer_id.is_empty()) {
+                let view = views.get(&checkout_key(&explorer.project_id, &root.agent_id)).cloned().unwrap_or_default();
+                let (entries, error) = crate::computers::files::list_there(self, &root.computer_id, Path::new(&root.path), &view).await;
+                (root.entries, root.error) = (entries, error);
+            }
+        }
         let mut inner = self.lock();
         inner.explorers.retain(|id, _| open.contains(id));
         let mut send_focused = false;
@@ -210,6 +230,13 @@ impl Factory {
         open.iter().filter_map(|id| self.plan(inner, id)).collect()
     }
 
+    /// The projects whose explorers show a checkout on another computer,
+    /// listed again every so often, since nothing here sees its changes.
+    pub(crate) fn explorers_elsewhere(&self) -> BTreeSet<String> {
+        let plans = self.explorer_plans.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        plans.iter().filter(|plan| plan.roots.iter().any(|(root, _, _)| !root.computer_id.is_empty())).map(|plan| plan.id.clone()).collect()
+    }
+
     /// Whether what the explorers show may have changed since they were
     /// last listed: a project's files opened or closed, a folder, an agent's
     /// checkout or an open folder added or gone.
@@ -234,6 +261,20 @@ impl Factory {
         }
         let agents = inner.config.agents.iter().filter(|agent| agent.project.as_deref() == Some(project.id.as_str()));
         for agent in agents {
+            if let Some(there) =
+                crate::computers::checkouts::plan(self, &inner.config, agent).filter(|there| crate::computers::checkouts::made(self, there))
+            {
+                let mut own = inner.state.explorer.get(&checkout_key(&project.id, &agent.id)).cloned().unwrap_or_default();
+                own.show_all = view.show_all;
+                let root = v1::ExplorerRoot {
+                    agent_id: agent.id.clone(),
+                    branch: there.checkout.branch.clone(),
+                    computer_id: there.there.computer.clone(),
+                    ..v1::ExplorerRoot::default()
+                };
+                roots.push((root, there.folder(), own));
+                continue;
+            }
             let Some(checkout) = crate::runner::checkout(&self.home, &inner.config, agent) else { continue };
             if roots.iter().any(|(_, path, _)| *path == checkout.folder) {
                 continue;
@@ -286,11 +327,17 @@ impl Plan {
         let Plan { id, root, view, roots } = self;
         let mut read = Listed::default();
         // Each root's tree leaves out the other roots inside it.
-        let paths: Vec<PathBuf> = roots.iter().map(|(_, path, _)| path.clone()).collect();
+        let paths: Vec<PathBuf> =
+            roots.iter().filter(|(root, _, _)| root.computer_id.is_empty()).map(|(_, path, _)| path.clone()).collect();
         let (entries, error) =
             if paths.contains(&root) { (Vec::new(), String::new()) } else { listed(&root, &view, &paths, rules, &mut read) };
         let mut folders = Vec::new();
         for (root, path, own) in roots {
+            // Listed by its computer's worker (`elsewhere`).
+            if !root.computer_id.is_empty() {
+                folders.push(v1::ExplorerRoot { path: path.display().to_string(), ..root });
+                continue;
+            }
             let (entries, error) = listed(&path, &own, &paths, rules, &mut read);
             folders.push(v1::ExplorerRoot { path: path.display().to_string(), entries, error, ..root });
         }
@@ -369,7 +416,7 @@ pub(crate) fn view_exists(config: &Config, key: &str) -> bool {
 
 /// A root's rows, or why it can't be read. Directories in `roots` (the
 /// explorer's other roots) are left out; what it read goes in `read`.
-fn listed(root: &Path, view: &FolderView, roots: &[PathBuf], rules: &Rules, read: &mut Listed) -> (Vec<v1::FileEntry>, String) {
+pub(crate) fn listed(root: &Path, view: &FolderView, roots: &[PathBuf], rules: &Rules, read: &mut Listed) -> (Vec<v1::FileEntry>, String) {
     match list(root, view, roots, rules, read) {
         Ok(entries) => (entries, String::new()),
         Err(error) => (Vec::new(), format!("Can't read {}: {error}", root.display())),

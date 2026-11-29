@@ -21,6 +21,8 @@ chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 claktory-account = { path = "../claktory-account", default-features = false }
 # Direct messages end to end: this Claktory's leaf (`user_apps::dms::leaf`).
 claktory-dm-crypto = { path = "../claktory-dm-crypto" }
+# Who asks and where (`grants`), as links between Claktories name them.
+claktory-link = { path = "../claktory-link" }
 # The account's recovery key (#239): X25519, sealing the vault to its public half.
 curve25519-dalek = "5"
 dom_smoothie = "0.19"

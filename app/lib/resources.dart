@@ -64,45 +64,7 @@ class ResourcesView extends StatelessWidget {
                 ),
               ),
             const _Heading('Machine'),
-            _Gauge(
-              label: 'Processors',
-              fraction: machine.cpuPercent / 100,
-              value:
-                  '${_percent(machine.cpuPercent)} of '
-                  '${machine.cores == 1 ? '1 core' : '${machine.cores} cores'}',
-              high:
-                  settings.cpuPercent > 0 &&
-                  machine.cpuPercent > settings.cpuPercent,
-            ),
-            _Gauge(
-              label: 'Memory',
-              fraction: _ratio(machine.memoryUsed, machine.memoryTotal),
-              value:
-                  '${formatBytes(machine.memoryUsed)} of '
-                  '${formatBytes(machine.memoryTotal)}',
-              high:
-                  settings.ramPercent > 0 &&
-                  _ratio(machine.memoryUsed, machine.memoryTotal) * 100 >
-                      settings.ramPercent,
-            ),
-            _Gauge(
-              label: 'Swap',
-              fraction: _ratio(machine.swapUsed, machine.swapTotal),
-              value: machine.swapTotal == Int64.ZERO
-                  ? 'None'
-                  : '${formatBytes(machine.swapUsed)} of '
-                        '${formatBytes(machine.swapTotal)}',
-            ),
-            for (final volume in machine.volumes)
-              _Gauge(
-                label: volume.mount,
-                fraction: 1 - _ratio(volume.available, volume.total),
-                value:
-                    '${formatBytes(volume.available)} free of '
-                    '${formatBytes(volume.total)}',
-                note: volume.uses.join(', '),
-                high: _lowOnSpace(volume, settings),
-              ),
+            MachineGauges(machine: machine, settings: settings),
             if (resources.history.length > 1) ...[
               const _Heading('Last hour'),
               _History(
@@ -155,6 +117,65 @@ class ResourcesView extends StatelessWidget {
       },
     );
   }
+}
+
+/// A machine's gauges, as Settings → Resources shows this one's: its
+/// processors, memory, swap and each volume's free space, in `danger` past
+/// the alerts' thresholds in [settings].
+class MachineGauges extends StatelessWidget {
+  const MachineGauges({
+    super.key,
+    required this.machine,
+    required this.settings,
+  });
+
+  final Machine machine;
+  final Settings settings;
+
+  @override
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      _Gauge(
+        label: 'Processors',
+        fraction: machine.cpuPercent / 100,
+        value:
+            '${_percent(machine.cpuPercent)} of '
+            '${machine.cores == 1 ? '1 core' : '${machine.cores} cores'}',
+        high:
+            settings.cpuPercent > 0 && machine.cpuPercent > settings.cpuPercent,
+      ),
+      _Gauge(
+        label: 'Memory',
+        fraction: _ratio(machine.memoryUsed, machine.memoryTotal),
+        value:
+            '${formatBytes(machine.memoryUsed)} of '
+            '${formatBytes(machine.memoryTotal)}',
+        high:
+            settings.ramPercent > 0 &&
+            _ratio(machine.memoryUsed, machine.memoryTotal) * 100 >
+                settings.ramPercent,
+      ),
+      _Gauge(
+        label: 'Swap',
+        fraction: _ratio(machine.swapUsed, machine.swapTotal),
+        value: machine.swapTotal == Int64.ZERO
+            ? 'None'
+            : '${formatBytes(machine.swapUsed)} of '
+                  '${formatBytes(machine.swapTotal)}',
+      ),
+      for (final volume in machine.volumes)
+        _Gauge(
+          label: volume.mount,
+          fraction: 1 - _ratio(volume.available, volume.total),
+          value:
+              '${formatBytes(volume.available)} free of '
+              '${formatBytes(volume.total)}',
+          note: volume.uses.join(', '),
+          high: _lowOnSpace(volume, settings),
+        ),
+    ],
+  );
 }
 
 /// Whether [volume] has less free than the settings allow: under

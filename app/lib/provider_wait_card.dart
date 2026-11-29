@@ -8,8 +8,9 @@ import 'dart:async';
 
 import 'package:flutter/widgets.dart';
 
-import 'backend.dart' show RequestFailure;
-import 'card_answer.dart' show AnswerNotSent, CardAnswer, PublishesAnswer;
+import 'backend.dart' show RequestFailure, fireAndLog;
+import 'card_answer.dart'
+    show AnswerNotSent, CardAction, CardAnswer, PublishesAnswer;
 import 'controls.dart';
 import 'identity.dart';
 import 'decision.dart' show CardLine, CardRow;
@@ -84,29 +85,62 @@ class _ProviderWaitCardState extends State<ProviderWaitCard>
     if (!sent) throw const AnswerNotSent();
   }
 
+  /// The resets [wait]'s provider's accounts have left to use.
+  List<WaitReset> _resets() => [
+    for (final meter in providerWaitMeters(
+      AppScope.of(context).workspace.workspace,
+      widget.wait,
+    ))
+      for (final reset in resetsLeft(meter))
+        if (reset.usable) (meter: meter, reset: reset),
+  ];
+
+  String _useLabel(WaitReset use) => 'Use ${inSentence(use.reset.label)}…';
+
+  Future<void> _useReset(WaitReset use) =>
+      useResetDialog(context, meter: use.meter, reset: use.reset);
+
   @override
   CardAnswer? answerNow() {
     final waiting = firstWaiter(widget.wait);
     final options = usageWaitOptions(context, waiting);
     final alternative = options?.alternative;
-    if (alternative == null) return null;
+    // The yes: carrying on elsewhere; with nowhere else to go, the reset.
+    final reset = alternative == null ? _resets().firstOrNull : null;
+    if (alternative == null && reset == null) return null;
     return CardAnswer(
       key: 'usage:${widget.wait.providerId}',
       docked: false,
-      yes: 'Continue on ${alternative.providerName}',
+      // On a phone's or focus mode's foot: Try now, then the yes; the other
+      // ways stay in the card.
+      rowDocked: bareInDock,
+      leading: waiting.isEmpty
+          ? null
+          : CardAction(
+              'Try now',
+              () => fireAndLog(AppScope.of(context).tryAgainNow(waiting)),
+            ),
+      yes: alternative != null
+          ? 'Continue on ${alternative.providerName}'
+          : _useLabel(reset!),
       no: '',
       busy: _busy,
       error: _error,
       onYes: _busy
           ? null
-          : () => _continue(waiting, options!, rethrowing: true),
+          : alternative != null
+          ? () => _continue(waiting, options!, rethrowing: true)
+          : () async {
+              await _useReset(reset!);
+              // Used, the wait ends and the item goes by itself.
+              throw const AnswerNotSent();
+            },
     );
   }
 
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
-    final workspace = AppScope.of(context).workspace.workspace;
     final wait = widget.wait;
     final waiting = firstWaiter(wait);
     final options = usageWaitOptions(context, waiting);
@@ -120,18 +154,12 @@ class _ProviderWaitCardState extends State<ProviderWaitCard>
         ? null
         : usageWaitDetail(options);
     publishAnswer();
-    final resets = [
-      for (final meter in providerWaitMeters(workspace, wait))
-        for (final reset in resetsLeft(meter))
-          if (reset.usable) (meter: meter, reset: reset),
-    ];
+    final resets = _resets();
     Widget useReset(WaitReset use, {bool primary = false}) => Button(
-      label: 'Use ${inSentence(use.reset.label)}…',
+      label: _useLabel(use),
       primary: primary,
       filled: true,
-      onPressed: () => unawaited(
-        useResetDialog(context, meter: use.meter, reset: use.reset),
-      ),
+      onPressed: () => unawaited(_useReset(use)),
     );
     // The yes: carrying on elsewhere; with nowhere else to go, the reset.
     final resetFirst = alternative == null ? resets.firstOrNull : null;
@@ -168,6 +196,9 @@ class _ProviderWaitCardState extends State<ProviderWaitCard>
         : detail != null
         ? CardLine(detail, color: palette.textMuted)
         : null;
+    // Standing alone on a phone's or focus mode's foot, Try now and the yes
+    // are the foot's (answerNow); the card keeps the other ways.
+    final rowAtFoot = bareInDock && primary != null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -179,11 +210,14 @@ class _ProviderWaitCardState extends State<ProviderWaitCard>
             ),
             const SizedBox(height: Space.s),
           ],
-        CardRow(
-          line: line,
-          quiet: [?tryNow, if (!phone) ...others],
-          primary: primary,
-        ),
+        if (!rowAtFoot)
+          CardRow(
+            line: line,
+            quiet: [?tryNow, if (!phone) ...others],
+            primary: primary,
+          )
+        else if (line != null || (!phone && others.isNotEmpty))
+          CardRow(line: line, quiet: [if (!phone) ...others]),
       ],
     );
   }

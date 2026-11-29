@@ -82,8 +82,8 @@ void main() {
     // Found, the list rests: no frame after frame (Formaggio's check).
     await pumpFrames(tester);
     expect(tester.binding.hasScheduledFrame, isFalse);
-    // The newest first: June's, in full; Omar's washed.
-    expect(_washes(tester), containsAll([('bucket', true), ('bucket', false)]));
+    // Omar's row washed; June's, opened, has its title in its card alone.
+    expect(_washes(tester), contains(('bucket', false)));
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     await pumpFrames(tester);
     expect(session.target.countLabel, '2 of 2');

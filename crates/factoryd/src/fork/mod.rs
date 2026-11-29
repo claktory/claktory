@@ -42,7 +42,7 @@ use crate::transcript::now_ms;
 
 /// The folder in an agent's own where its other versions are kept.
 pub(crate) const BRANCHES: &str = "branches";
-const BRANCH_FILE: &str = "branch.json";
+pub(crate) const BRANCH_FILE: &str = "branch.json";
 /// The most a version's label says of the person's message it starts with.
 const LABEL_CHARS: usize = 60;
 
@@ -252,11 +252,12 @@ pub(crate) async fn delete(factory: &Factory, id: &str, branch: &str) -> Result<
 /// ListBranches.
 pub(crate) fn list(factory: &Factory, id: &str) -> Result<v1::Branches, RequestError> {
     factory.known_agent(id)?;
+    let hide = factory.redaction.current();
     let branches = branches(factory, id)
         .into_iter()
         .map(|branch| v1::Branch {
             id: branch.id,
-            label: branch.label,
+            label: hide.redact(&branch.label).into_owned(),
             set_aside_ms: branch.set_aside_ms,
             forked_at_ms: branch.fork.ms,
             messages: branch.messages,

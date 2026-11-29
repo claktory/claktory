@@ -515,11 +515,11 @@ async fn the_charts_export_has_global_counts_for_completed_days_only() {
     assert_eq!(series(&today, "today", "registered_claktories"), [(first_day, 2)]);
     assert_eq!(series(&today, "rolling30", "contact_claktories").len(), 90, "rolling30 for completed days only");
     let partial = today["rows"].as_array().unwrap().iter().filter(|row| row["window"] == "today").collect::<Vec<_>>();
-    assert_eq!(partial.len(), 14, "each global metric of a day, rolling30 aside");
+    assert_eq!(partial.len(), 15, "each global metric of a day, rolling7 and rolling30 aside");
     assert!(partial.iter().all(|row| row["status"] == "partial" && row["bucket_start_ms"].as_i64() == Some(first_day * 1000)));
     // Again later, the same rows rewritten: nothing keeps the earlier ones.
     instance.advance(60);
-    assert_eq!(export(&instance)["rows"].as_array().unwrap().iter().filter(|row| row["window"] == "today").count(), 14);
+    assert_eq!(export(&instance)["rows"].as_array().unwrap().iter().filter(|row| row["window"] == "today").count(), 15);
 
     // The next day, one of them is in touch again, with more work.
     instance.advance(86_400);
@@ -860,6 +860,52 @@ fn users_are_accounts_counted_once_whatever_their_claktories() {
     for private in ["a1", "c1a", "@example.com"] {
         assert!(!text.contains(private), "{private} in the export");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Weekly active: the 7 days ending each completed day, each user and
+/// Claktory once, as rolling30's. Beside every count of users, those whose
+/// accounts are still there: a deleted account's days stay under a stand-in,
+/// counted in contact_users but not in contact_users_existing.
+#[test]
+fn a_week_counts_each_user_once_and_deleted_accounts_only_in_the_counts_of_all() {
+    let (dir, mut conn) = scratch("rolling7");
+    let today = 1_795_000_000 / 86_400 * 86_400;
+    let now = today + 12 * 3600;
+    let yesterday = today - 86_400;
+    add_account(&conn, "a1", today - 40 * 86_400);
+    add_account(&conn, "a2", today - 40 * 86_400);
+    add_claktory(&conn, "c1", "a1", today - 40 * 86_400, now, "Netherlands", None);
+    add_claktory(&conn, "c2", "a2", today - 40 * 86_400, now, "France", None);
+    // a1 on two days of one week, and once 10 days back; a2 on one, then
+    // deleted.
+    for at in [yesterday, today - 4 * 86_400, today - 10 * 86_400] {
+        seen_on(&conn, "c1", "a1", at);
+    }
+    seen_on(&conn, "c2", "a2", today - 3 * 86_400);
+    seen_on(&conn, "c2", "a2", today);
+    let a2 = db::account_by_email(&conn, "a2@example.com").unwrap().expect("a2");
+    db::delete_account(&mut conn, &a2, false, now).unwrap();
+
+    let out: serde_json::Value = serde_json::from_str(&stats::export(&conn, now).unwrap()).unwrap();
+    let on = |window: &str, metric: &str, at: i64| series(&out, window, metric).into_iter().find(|(day, _)| *day == at).unwrap().1;
+    // The week ending yesterday: a1 once for its two days, a2 still there
+    // under its stand-in; only a1's account remains.
+    assert_eq!(on("rolling7", "contact_users", yesterday), 2);
+    assert_eq!(on("rolling7", "contact_users_existing", yesterday), 1);
+    assert_eq!(on("rolling7", "contact_claktories", yesterday), 2);
+    // The week ending 8 days back reaches a1's day 10 days back, not the rest.
+    assert_eq!(on("rolling7", "contact_users", today - 8 * 86_400), 1);
+    assert_eq!(on("rolling30", "contact_users", yesterday), 2);
+    assert_eq!(on("rolling30", "contact_users_existing", yesterday), 1);
+    assert_eq!(on("day", "contact_users", today - 3 * 86_400), 1);
+    assert_eq!(on("day", "contact_users_existing", today - 3 * 86_400), 0);
+    // Today's, partial: a2's stand-in only.
+    assert_eq!(series(&out, "today", "contact_users"), [(today, 1)]);
+    assert_eq!(series(&out, "today", "contact_users_existing"), [(today, 0)]);
+    // Completed days only, the last 90, as rolling30's.
+    let week = series(&out, "rolling7", "contact_users");
+    assert_eq!((week.len(), week.last().map(|(day, _)| *day)), (90, Some(yesterday)));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

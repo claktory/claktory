@@ -138,3 +138,41 @@ async fn the_person_replies_on_an_item_and_the_agent_it_is_for_reads_it() {
     let items = panel(&mut client, &mut view, "lead").await;
     assert_eq!(items[0].log.iter().filter(|change| change.author.is_empty()).count(), 1, "refusals leave no history");
 }
+
+/// The item a reply names is cut short in what the model reads, after the
+/// vault's values are hidden: a value across the cut shows no piece.
+#[tokio::test]
+async fn a_reply_names_its_item_with_no_piece_of_a_value_across_the_cut() {
+    const VALUE: &str = "QZJ7wvq3KpL9mRt2YbNH";
+    let dir = temp_dir();
+    let models = Scripted::signed_in();
+    let requests = models.requests.clone();
+    let (addr, _factory) = start_with(&dir, models).await;
+    let last = || requests.lock().expect("lock").last().expect("a request").prompt.clone();
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    apply_request(&mut client, &mut view, create_project("Site", &dir.join("site"))).await;
+    apply_request(&mut client, &mut view, create_agent("site", "Lead", "")).await;
+    let secret = v1::CreateSecret {
+        name: "AWS".into(),
+        entries: vec![v1::SecretEntry { variable: "AWS_SECRET".into(), value: VALUE.into(), file: false }],
+        ..Default::default()
+    };
+    assert!(!matches!(apply_request(&mut client, &mut view, client_message::Body::CreateSecret(secret)).await, Body::Error(_)));
+    let on = v1::ExtensionChange { id: "checklist".into(), enabled: Some(true), ..Default::default() };
+    let on = client_message::Body::UpdateAgent(v1::UpdateAgent { agent_id: "lead".into(), extension: Some(on), ..Default::default() });
+    assert!(matches!(apply_request(&mut client, &mut view, on).await, Body::Ack(_)));
+    for (number, before) in [2, 10, 18].into_iter().enumerate() {
+        let item = format!("{}{VALUE}{}", "x".repeat(160 - before), "y".repeat(20));
+        call(&mut client, &mut view, "lead", "checklist_add", &format!(r#"{{"items":["{item}"]}}"#)).await;
+        let id = u32::try_from(number + 1).expect("an id");
+        let text = format!("Reply {id}.");
+        assert!(matches!(apply_request(&mut client, &mut view, reply("lead", "", id, &text)).await, Body::Ack(_)));
+        view.follow(&mut client, |view| idle(view, "lead") && said(view).iter().any(|(said, _)| *said == text)).await;
+        let prompt = last();
+        let tag = &prompt[prompt.rfind("about=").expect("the item")..];
+        let tag = &tag[..tag.find('>').expect("the tag's end")];
+        assert!(!tag.contains('y') && !tag.contains(&VALUE[..2]), "{before}: {tag}");
+        assert!(!tag.contains('[') || tag.contains("[secret AWS/AWS_SECRET]"), "{before}: a label cut in two: {tag}");
+    }
+}

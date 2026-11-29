@@ -29,6 +29,14 @@ import 'chats.dart'
 import 'connection.dart';
 import 'explorer.dart' show filesShown, openFiles, projectById, shortPath;
 import 'panes.dart' show filesPane;
+import 'computers.dart'
+    show
+        computerBoxState,
+        computerConnected,
+        computerName,
+        computerOf,
+        computerStateText,
+        homeComputer;
 import 'controls.dart';
 import 'forms.dart';
 import 'highlights.dart';
@@ -1196,17 +1204,106 @@ class _AskRivet extends StatelessWidget {
     required this.starter,
     required this.fallback,
     required this.tip,
+    this.agentIn,
   });
 
   final String starter;
   final Widget Function(BuildContext context, VoidCallback close) fallback;
   final String tip;
 
-  void _ask(BuildContext context) => askRivetOrForm(context, starter, fallback);
+  /// A new agent's "+": where it runs is asked first ([newAgentIn]).
+  final Project? agentIn;
+
+  void _ask(BuildContext context, {Offset? at}) => switch (agentIn) {
+    final project? => unawaited(newAgentIn(context, project, at: at)),
+    null => askRivetOrForm(context, starter, fallback),
+  };
 
   @override
-  Widget build(BuildContext context) =>
-      _QuietPlus(tip: tip, onTap: () => _ask(context));
+  Widget build(BuildContext context) => _QuietPlus(
+    tip: tip,
+    onTap: () {
+      final box = context.findRenderObject();
+      _ask(
+        context,
+        at: touchFirst(context) || box is! RenderBox
+            ? null
+            : box.localToGlobal(box.size.bottomLeft(Offset.zero)),
+      );
+    },
+  );
+}
+
+/// A new agent in [project]. Once this Claktory has another computer, where
+/// it runs is asked first: a menu at [at] (global), or the actions sheet by
+/// touch. Here, Rivet sets it up as always; on another computer, New
+/// agent's form opens with that computer chosen, since only the person
+/// places an agent there.
+Future<void> newAgentIn(
+  BuildContext context,
+  Project project, {
+  Offset? at,
+}) async {
+  final workspace = AppScope.of(context).workspace.workspace;
+  final starter = 'Add an agent to ${project.name} that ';
+  Widget form(BuildContext context, VoidCallback close, [String on = '']) =>
+      CreateAgentForm(projectId: project.id, computerId: on, close: close);
+  final computers = [
+    for (final computer in workspace.computers)
+      if (computer.state != ComputerState.COMPUTER_STATE_REMOVING) computer,
+  ];
+  if (computers.isEmpty) {
+    askRivetOrForm(context, starter, form);
+    return;
+  }
+  final items = <PointerMenuItem<String>?>[
+    PointerMenuItem(
+      'On ${homeComputer(workspace)}',
+      '',
+      glyph: (color) => ExtensionGlyph(icon: 'house', name: '', color: color),
+    ),
+    null,
+    for (final computer in computers)
+      PointerMenuItem(
+        computerConnected(computer)
+            ? 'On ${computerName(computer)}'
+            : 'On ${computerName(computer)} · ${computerStateText(computer)}',
+        computer.id,
+        glyph: (color) =>
+            ExtensionGlyph(icon: 'server', name: '', color: color),
+      ),
+  ];
+  final title = 'New agent in ${project.name}';
+  // The + that asked shows only while the pointer is over its row, so it's
+  // gone once the menu takes the pointer: carry on from the sidebar.
+  BuildContext window = context;
+  context.visitAncestorElements((element) {
+    if (element.widget is! Sidebar) return true;
+    window = element;
+    return false;
+  });
+  final chosen = at != null
+      ? await showPointerMenu<String>(
+          context,
+          at: at,
+          items: items,
+          label: title,
+        )
+      : await showActions<String>(
+          context,
+          title: title,
+          actions: sheetActionsOf(items),
+          beside: true,
+        );
+  final from = context.mounted ? context : window;
+  if (chosen == null || !from.mounted) return;
+  if (chosen.isEmpty) {
+    askRivetOrForm(from, starter, form);
+  } else {
+    unawaited(
+      showModal(from, (context, close) => form(context, close, chosen)),
+    );
+  }
 }
 
 /// A caption's quiet "+" on a Mac: a 20px square, its [tip] on hover. On a
@@ -1334,7 +1431,23 @@ class _Place extends StatelessWidget {
     final selectedPipeId = AppScope.scope(context).page.value == AppPage.agent
         ? workspace.selectedPipeId
         : '';
-    final roots = _tree(agents);
+    // The agents on Claktory's own computer, then a box for each other
+    // computer with agents here, in Settings → Computers' order.
+    final roots = _tree([
+      for (final agent in agents)
+        if (computerOf(workspace, agent) == null) agent,
+    ]);
+    final boxes = [
+      for (final computer in workspace.computers)
+        if (agents.any((agent) => agent.computerId == computer.id))
+          (
+            computer,
+            _tree([
+              for (final agent in agents)
+                if (agent.computerId == computer.id) agent,
+            ]),
+          ),
+    ];
     // Rows keep room for a disclosure once any agent here has others under
     // it, so the dots stay in a column.
     final gutter = agents.any(
@@ -1512,12 +1625,124 @@ class _Place extends StatelessWidget {
                               onTap: () => _selectPipe(context, pipe),
                             ),
                           for (final root in roots) branch(root, roots),
+                          for (final (computer, inIt) in boxes)
+                            _ComputerBox(
+                              key: ValueKey('computer-box/${computer.id}'),
+                              computer: computer,
+                              children: [
+                                for (final root in inIt) branch(root, inIt),
+                              ],
+                            ),
                         ],
                       ),
                     ),
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+/// The agents of a place that work on another computer, in a box under
+/// that computer's name and whether it's connected; a click on its head
+/// opens Settings → Computers.
+class _ComputerBox extends StatelessWidget {
+  const _ComputerBox({
+    super.key,
+    required this.computer,
+    required this.children,
+  });
+
+  final Computer computer;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final type = TypeScale.of(context);
+    final phone = touchFirst(context);
+    final connected = computerConnected(computer);
+    final state = computerBoxState(computer);
+    final name = computerName(computer);
+    return Container(
+      margin: const EdgeInsets.symmetric(vertical: Space.xs),
+      padding: const EdgeInsets.only(bottom: Space.xs),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(Radii.panel),
+        border: Border.all(color: palette.hairline),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Semantics(
+            button: true,
+            label: '$name, another computer, $state',
+            child: _Row(
+              key: ValueKey('computer/${computer.id}'),
+              onTap: () => AppScope.openSettingsAt(context, 'computers'),
+              builder: (context, hovered) {
+                Text nameText({required bool wraps}) => Text(
+                  name,
+                  maxLines: wraps ? null : 1,
+                  overflow: wraps ? null : TextOverflow.ellipsis,
+                  style: type.body.copyWith(
+                    color: hovered ? palette.text : palette.textMuted,
+                    fontWeight: FontWeight.w500,
+                  ),
+                );
+                final stateText = Text(
+                  state,
+                  style: type.caption.copyWith(
+                    color: connected
+                        ? palette.textFaint
+                        : computer.state == ComputerState.COMPUTER_STATE_OFFLINE
+                        ? palette.danger
+                        : palette.textMuted,
+                  ),
+                );
+                return Row(
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.only(right: Space.s - 2),
+                      child: SizedBox(
+                        width: phone ? _phoneAvatar(context) : 24,
+                        child: Center(
+                          child: ExtensionGlyph(
+                            icon: 'server',
+                            name: '',
+                            color: hovered ? palette.text : palette.textMuted,
+                          ),
+                        ),
+                      ),
+                    ),
+                    Expanded(
+                      child: ExcludeSemantics(
+                        // At the largest text sizes the name wraps, with its
+                        // state under it: beside it, the state left the name
+                        // no room at all.
+                        child: largeText(context)
+                            ? Column(
+                                mainAxisSize: MainAxisSize.min,
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [nameText(wraps: true), stateText],
+                              )
+                            : Row(
+                                children: [
+                                  Expanded(child: nameText(wraps: false)),
+                                  const SizedBox(width: Space.s),
+                                  stateText,
+                                ],
+                              ),
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ),
+          ),
+          ...children,
+        ],
       ),
     );
   }
@@ -1874,7 +2099,7 @@ Future<void> projectMenu(
     case 'files':
       openFiles(context, project, phone: files);
     case 'agent':
-      _askForAgent(project)._ask(context);
+      await newAgentIn(context, project, at: at);
     case 'pipe':
       await showModal(
         context,
@@ -2506,6 +2731,7 @@ _AskRivet _askForAgent(Project project) => _AskRivet(
   starter: 'Add an agent to ${project.name} that ',
   fallback: (context, close) =>
       CreateAgentForm(projectId: project.id, close: close),
+  agentIn: project,
 );
 
 /// The focused project's name, heading the sidebar: a click, a right click
@@ -3223,9 +3449,9 @@ class _AgentRowState extends State<_AgentRow> {
           ]
         : const <Agent>[];
     final working = atWork(agent) || hidden.any(atWork);
-    // Held up by usage limits: its line under the name says what it waits
-    // for, in place of its role.
-    final wait = usageWaitLine(agent);
+    // Held up by usage limits or its computer being offline: its line under
+    // the name says what it waits for, in place of its role.
+    final wait = agentWaitLine(agent, backend.workspace.workspace);
     // A run ended since the person last opened the agent: its name stands
     // out and a dot in its color sits at the end of the row, until they
     // open it.
@@ -3411,8 +3637,11 @@ class _AgentRowState extends State<_AgentRow> {
                 ),
             // Held up by usage limits: Try now (or Sign in…) under the
             // pointer, to ask again without opening it. Its conversation
-            // has it too, by touch as well.
-            if (wait.isNotEmpty && hovered && !touchFirst(context))
+            // has it too, by touch as well. A computer comes back by itself.
+            if (wait.isNotEmpty &&
+                !agent.waitsForComputer &&
+                hovered &&
+                !touchFirst(context))
               Padding(
                 padding: const EdgeInsets.only(left: Space.xs),
                 child: TryNow(wait: wait, waiting: agent.id),
@@ -5591,7 +5820,7 @@ class _FlatRow extends StatelessWidget {
     } else {
       final agent = item as Agent;
       name = agent.name;
-      final wait = usageWaitLine(agent);
+      final wait = agentWaitLine(agent, workspace);
       line = wait.isEmpty ? agent.role : wait;
       projectId = agent.projectId;
       waiting = waitingIn([agent]);

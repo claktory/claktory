@@ -46,7 +46,7 @@ async fn setup(dir: &std::path::Path) -> (std::sync::Arc<factoryd::Factory>, Cli
 async fn propose(client: &mut Client, view: &mut View, text: &str) -> (String, Option<v1::Proposal>) {
     apply_request(client, view, select("builder")).await;
     let before = view.entries.len();
-    let args = serde_json::json!({"message": text}).to_string();
+    let args = serde_json::json!({"title": TITLE, "message": text}).to_string();
     apply_request(client, view, send_message("builder", &format!("call propose_to_rivet {args}"))).await;
     view.follow(client, |view| view.entries.len() >= before + 3 && idle(view, "builder")).await;
     let new = &view.entries[before..];
@@ -72,6 +72,7 @@ fn proposal_entry(entries: &[v1::Entry], id: &str) -> v1::Proposal {
 }
 
 const NEEDED: &str = "The backend agents are saturated: add a fourth backend agent to Site.";
+const TITLE: &str = "Add a backend agent to Site";
 
 /// What Rivet read with a decision: the part before the proposer's words,
 /// and those words, from inside their one fence.
@@ -437,4 +438,63 @@ async fn a_proposal_from_an_agent_that_read_a_web_page_says_so_and_a_pipe_reader
     apply_request(&mut client, &mut view, decide("builder", &after.id, false, "")).await;
     let decided = proposal_entry(&view.entries, &after.id);
     assert_eq!((decided.state(), decided.taint.clone()), (ProposalState::Dismissed, vec![route]));
+}
+
+/// Builder's call of `tool` with `args`: what it was told.
+async fn builder_calls(client: &mut Client, view: &mut View, tool: &str, args: serde_json::Value) -> String {
+    apply_request(client, view, select("builder")).await;
+    let before = view.entries.len();
+    apply_request(client, view, send_message("builder", &format!("call {tool} {args}"))).await;
+    view.follow(client, |view| view.entries.len() >= before + 3 && idle(view, "builder")).await;
+    view.entries[before..]
+        .iter()
+        .find_map(|entry| match &entry.kind {
+            Some(Kind::ToolCall(call)) => Some(call.output.clone()),
+            _ => None,
+        })
+        .expect("a tool call")
+}
+
+/// A proposal needs a title: one line of at most 50 characters, saying
+/// what Rivet would do. proposal_update changes it or keeps it, and the
+/// agent's list of its proposals names each by it.
+#[tokio::test]
+async fn a_proposal_has_a_short_title_kept_as_it_changes() {
+    let dir = temp_dir();
+    let (_factory, mut client, mut view) = setup(&dir).await;
+    give_rivet_a_model(&mut client, &mut view).await;
+    let refusal = "Give the proposal a title of 50 characters or fewer saying what Rivet should do; put the rest in the text. Nothing was proposed.";
+    let untitled = builder_calls(&mut client, &mut view, "propose_to_rivet", serde_json::json!({"message": NEEDED})).await;
+    assert!(untitled.contains("title"), "{untitled}");
+    for args in [
+        serde_json::json!({"title": "  ", "message": NEEDED}),
+        serde_json::json!({"title": "Add a backend agent to Site\nand a reviewer", "message": NEEDED}),
+        serde_json::json!({"title": "Add a fourth backend agent to Site, since they're saturated", "message": NEEDED}),
+    ] {
+        assert_eq!(builder_calls(&mut client, &mut view, "propose_to_rivet", args).await, refusal);
+    }
+    let hidden = builder_calls(&mut client, &mut view, "propose_to_rivet", serde_json::json!({"title": "Add an agent &#x202E;now", "message": NEEDED})).await;
+    assert!(hidden.contains("character reference") && hidden.ends_with("Nothing was proposed."), "{hidden}");
+
+    let (_, proposal) = propose(&mut client, &mut view, NEEDED).await;
+    let proposal = proposal.expect("proposed");
+    let listed = format!("{}: \"{TITLE}\"", proposal.id);
+    let waiting = builder_calls(&mut client, &mut view, "proposal_withdraw", serde_json::json!({})).await;
+    assert!(waiting.contains(&listed), "{waiting}");
+
+    // Changed in place: a new title, or the text alone with the title kept.
+    let retitled = serde_json::json!({"id": proposal.id, "title": "Add two backend agents to Site", "message": NEEDED});
+    builder_calls(&mut client, &mut view, "proposal_update", retitled).await;
+    assert_eq!(proposal_entry(&view.entries, &proposal.id).revision, 2);
+    let reworded = serde_json::json!({"id": proposal.id, "message": "The backend agents are saturated: add two to Site."});
+    builder_calls(&mut client, &mut view, "proposal_update", reworded).await;
+    assert_eq!(proposal_entry(&view.entries, &proposal.id).revision, 3);
+    let waiting = builder_calls(&mut client, &mut view, "proposal_withdraw", serde_json::json!({})).await;
+    assert!(waiting.contains(&format!("{}: \"Add two backend agents to Site\"", proposal.id)), "{waiting}");
+    let same = serde_json::json!({"id": proposal.id, "title": "Add two backend agents to Site", "message": "The backend agents are saturated: add two to Site."});
+    let said = builder_calls(&mut client, &mut view, "proposal_update", same).await;
+    assert!(said.starts_with("That's what proposal"), "{said}");
+    let too_long = serde_json::json!({"id": proposal.id, "title": "x".repeat(51), "message": NEEDED});
+    let said = builder_calls(&mut client, &mut view, "proposal_update", too_long).await;
+    assert!(said.starts_with("Give the proposal a title of 50 characters") && said.ends_with("Nothing was changed."), "{said}");
 }

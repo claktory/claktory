@@ -10,6 +10,7 @@ import 'app_source.dart' show AppSourceButton;
 import 'avatar.dart';
 import 'backend.dart';
 import 'errands/browser_session.dart' show agentBrowserAvailable;
+import 'errands/mac_browser.dart' show macBrowserAnchor;
 import 'errands/browser_settings.dart' show AgentBrowserSettings;
 import 'browser/browser_log.dart'
     show BrowserLogSettings, browserControlAvailable;
@@ -23,6 +24,7 @@ import 'controls.dart';
 import 'device_kind.dart' show thisDeviceKindForHello;
 import 'device_activity.dart'
     show DeviceActivitySettings, deviceActivityAvailable;
+import 'computers.dart' show ComputersSettings;
 import 'devices.dart';
 import 'diagnostics.dart' show DiagnosticsSettings;
 import 'find.dart' show FindScope;
@@ -54,7 +56,7 @@ import 'scope.dart';
 import 'secrets.dart';
 import 'shortcuts.dart' show knowsShortcuts;
 import 'shortcuts_settings.dart';
-import 'setup.dart' show SetupScope, thisComputer;
+import 'setup.dart' show SetupScope, SetupStage, thisComputer;
 import 'transcript.dart';
 import 'tell_rivet.dart';
 import 'update_check.dart' show UpdateCheckRow;
@@ -1033,6 +1035,32 @@ List<SettingsSection> settingsSectionsOf(
       ],
       children: [DevicesSettings(workspace: workspace)],
     ),
+    SettingsSection(
+      title: 'Computers',
+      group: 2,
+      glyph: lucide('server'),
+      summary: switch (workspace.computers.length) {
+        0 => '',
+        1 => '1 computer',
+        final n => '$n computers',
+      },
+      words: const [
+        'remote',
+        'ssh',
+        'Linux',
+        'another computer',
+        'worker',
+        'machine',
+      ],
+      entries: const [
+        SettingEntry('Add a computer', words: ['join', 'ssh']),
+      ],
+      items: [
+        for (final computer in workspace.computers)
+          if (computer.name.isNotEmpty) computer.name,
+      ],
+      children: [ComputersSettings(workspace: workspace)],
+    ),
     // What each device did here, where the Claktory keeps it.
     if (deviceActivityAvailable(workspace))
       SettingsSection(
@@ -1078,11 +1106,17 @@ List<SettingsSection> settingsSectionsOf(
         group: 2,
         glyph: lucide('monitor'),
         words: const ['agents', 'look only'],
-        entries: const [
-          SettingEntry("Agents' browsers"),
-          SettingEntry('Browser hours', words: ['set hours']),
-          SettingEntry('Time zone and languages'),
-          SettingEntry('Browser log'),
+        entries: [
+          if (workspace.hasMacBrowser())
+            const SettingEntry(
+              'Run on this Mac',
+              id: macBrowserAnchor,
+              words: ['native', 'Chrome', 'Touch ID'],
+            ),
+          const SettingEntry("Agents' browsers"),
+          const SettingEntry('Browser hours', words: ['set hours']),
+          const SettingEntry('Time zone and languages'),
+          const SettingEntry('Browser log'),
         ],
         children: [AgentBrowserSettings(workspace: workspace)],
       ),
@@ -2721,6 +2755,16 @@ class _HighlightsState extends State<_Highlights> with SettingRequests {
   }
 }
 
+/// The words beside General's switch for this computer's own Claktory, at
+/// [stage] (null where nothing sets it up here). Once it's off, the last
+/// snapshot still says it was stopping: off wins.
+String engineSwitchLabel(SetupStage? stage, {required bool stopping}) =>
+    switch (stage) {
+      SetupStage.stopped => 'Turned off',
+      SetupStage.starting => 'Starting…',
+      _ => stopping ? 'Stopping…' : 'Running',
+    };
+
 /// General's quit setting, named after its computer when shown on another
 /// device: "When you quit Claktory on Mac Studio"; on that Mac,
 /// "When you quit Claktory".
@@ -2823,12 +2867,23 @@ class _EngineState extends State<_Engine> with SettingRequests {
             label: 'Claktory on $thisComputer',
             top: true,
             child: _Switch(
-              label: service.stopping ? 'Stopping…' : 'Running',
+              label: engineSwitchLabel(
+                setup?.stage,
+                stopping: service.stopping,
+              ),
               note:
                   'Turn it off to stop your agents now. They carry on where '
                   'they left off when you turn it on again.',
-              value: !service.stopping,
-              onChanged: service.stopping
+              value: switch (setup?.stage) {
+                SetupStage.stopped => false,
+                SetupStage.starting => true,
+                _ => !service.stopping,
+              },
+              // Off or starting, the step over the window starts it.
+              onChanged:
+                  setup?.stage == SetupStage.stopped ||
+                      setup?.stage == SetupStage.starting ||
+                      service.stopping
                   ? null
                   : (on) {
                       if (!on) unawaited(_turnOff());
@@ -3031,7 +3086,8 @@ class _AttributionState extends State<_Attribution> with SettingRequests {
 
 /// Keeping a laptop's agents working with its lid closed (lid_closed.dart):
 /// on a laptop that can (KeepAwake.lid_closed_available). Turning it on
-/// asks first and works only on the Mac; off works anywhere. Its line says
+/// asks first, on the device turning it on: only the Mac itself for a
+/// Mac's, any device for a Linux laptop's; off works anywhere. Its line says
 /// where it stands; STUCK (the Mac can't sleep with its lid closed although
 /// Claktory isn't keeping it awake) shows even where the switch doesn't,
 /// with what fixes it.
@@ -3078,7 +3134,7 @@ class _LidClosedSettingState extends State<LidClosedSetting>
             label: lidClosedLabel,
             note: here || on ? lidClosedNote : lidClosedFromMac,
             value: on,
-            // Turned on only on the Mac; off from anywhere.
+            // Turned on only where lidClosedHere; off from anywhere.
             onChanged: !here && !on ? null : _turn,
           ),
         if (status != null && !stuck) ...[

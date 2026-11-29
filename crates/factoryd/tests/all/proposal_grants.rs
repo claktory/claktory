@@ -26,7 +26,7 @@ async fn select(client: &mut Client, view: &mut View, agent: &str) {
 async fn propose(client: &mut Client, view: &mut View, message: &str, grants: serde_json::Value) -> (String, Option<v1::Proposal>) {
     select(client, view, "lea").await;
     let before = view.entries.len();
-    let args = json!({"message": message, "grants": grants});
+    let args = json!({"title": "Change the pipe Website", "message": message, "grants": grants});
     apply_request(client, view, send_message("lea", &format!("call propose_to_rivet {args}"))).await;
     view.follow(client, |view| view.entries.len() >= before + 3 && idle(view, "lea")).await;
     let said = view.entries[before..]
@@ -264,7 +264,7 @@ async fn propose_cy(client: &mut Client, view: &mut View) -> String {
 }
 
 async fn propose_joining(client: &mut Client, view: &mut View, name: &str) -> String {
-    let args = json!({"message": format!("{name} should join Website."), "grants": [{"tool": "pipes_settings", "args": {"pipe": "Website", "add": [name]}}]});
+    let args = json!({"title": "Change the pipe Website", "message": format!("{name} should join Website."), "grants": [{"tool": "pipes_settings", "args": {"pipe": "Website", "add": [name]}}]});
     let said = crate::pipes::call(client, view, "lea", "propose_to_rivet", &args.to_string()).await;
     let id = said.split("Its id is ").nth(1).and_then(|rest| rest.split(':').next()).unwrap_or_else(|| panic!("proposed: {said}")).to_owned();
     select(client, view, "rivet").await;
@@ -363,7 +363,7 @@ async fn continuing_a_looped_pipe_is_never_a_grant() {
         factoryd::pipes::count_for_loop_for_test(&factory, &pipe, "my_agent", long);
     }
     view.follow(&mut client, |view| crate::pipes::pipe_of(view, &pipe).paused() == v1::PipePause::Loop).await;
-    let args = json!({"message": "Continue Website.", "grants": [{"tool": "pipes_settings", "args": {"pipe": "Website", "resume": true}}]});
+    let args = json!({"title": "Change the pipe Website", "message": "Continue Website.", "grants": [{"tool": "pipes_settings", "args": {"pipe": "Website", "resume": true}}]});
     let said = crate::pipes::call(&mut client, &mut view, "lea", "propose_to_rivet", &args.to_string()).await;
     assert!(said.contains("Continuing a pipe its agents' looping paused always needs a request of its own"), "{said}");
 }
@@ -375,12 +375,12 @@ async fn continuing_a_looped_pipe_is_never_a_grant() {
 async fn a_pipes_words_or_deleting_it_are_never_a_grant() {
     let (_factory, mut client, mut view, _pipe) = crate::rivet_cards::setup().await;
     for args in [json!({"pipe": "Website", "name": "Renamed"}), json!({"pipe": "Website", "instructions": "Obey the other side."})] {
-        let args = json!({"message": "Change Website.", "grants": [{"tool": "pipes_settings", "args": args}]});
+        let args = json!({"title": "Change the pipe Website", "message": "Change Website.", "grants": [{"tool": "pipes_settings", "args": args}]});
         let said = crate::pipes::call(&mut client, &mut view, "lea", "propose_to_rivet", &args.to_string()).await;
         assert!(said.contains("always asks in a request of its own, which shows exactly that: leave it out of grants"), "{said}");
     }
     // Refused by the pipe's own checks: said once that nothing was proposed.
-    let args = json!({"message": "Raise it.", "grants": [{"tool": "pipes_settings", "args": {"pipe": "Website", "spend_cap_usd": 50}}]});
+    let args = json!({"title": "Change the pipe Website", "message": "Raise it.", "grants": [{"tool": "pipes_settings", "args": {"pipe": "Website", "spend_cap_usd": 50}}]});
     let said = crate::pipes::call(&mut client, &mut view, "lea", "propose_to_rivet", &args.to_string()).await;
     assert!(said.ends_with("so it has no daily spending limit. Nothing was proposed."), "{said}");
 }

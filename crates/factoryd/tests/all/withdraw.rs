@@ -193,16 +193,16 @@ async fn an_agent_withdraws_its_own_proposal_to_rivet() {
     let rivet = v1::UpdateAgent { agent_id: "rivet".into(), model: Some(MODEL.into()), effort: Some("off".into()), ..Default::default() };
     apply_request(&mut client, &mut view, client_message::Body::UpdateAgent(rivet)).await;
 
-    let theirs = call(&mut client, &mut view, "writer", "propose_to_rivet", serde_json::json!({"message": "Add an editor."})).await;
+    let theirs = call(&mut client, &mut view, "writer", "propose_to_rivet", serde_json::json!({"title": "Add an editor", "message": "Add an editor."})).await;
     let theirs = id_in(&theirs);
-    let said = call(&mut client, &mut view, "builder", "propose_to_rivet", serde_json::json!({"message": "Add a backend agent.\nWe're saturated."})).await;
+    let said = call(&mut client, &mut view, "builder", "propose_to_rivet", serde_json::json!({"title": "Add a backend agent", "message": "Add a backend agent.\nWe're saturated."})).await;
     assert!(said.starts_with("Proposed; the person will approve or dismiss it. Its id is "), "{said}");
     let mine = id_in(&said);
     view.follow(&mut client, |view| view.agent("builder").waiting_seqs.len() == 1).await;
 
     let listed = call(&mut client, &mut view, "builder", "proposal_withdraw", serde_json::json!({})).await;
     assert!(listed.starts_with("Your proposals waiting for the person; take one back with its id and a reason:"), "{listed}");
-    assert!(listed.contains(&format!("\n- {mine}: \"Add a backend agent.\", proposed ")) && !listed.contains("editor"), "{listed}");
+    assert!(listed.contains(&format!("\n- {mine}: \"Add a backend agent\", proposed ")) && !listed.contains("editor"), "{listed}");
     let other = call(&mut client, &mut view, "builder", "proposal_withdraw", serde_json::json!({"id": theirs, "reason": "No."})).await;
     assert_eq!(other, format!("You have no proposal {theirs}: proposal_withdraw without id lists yours. Nothing was withdrawn."));
 
@@ -233,7 +233,7 @@ async fn an_agent_withdraws_its_own_proposal_to_rivet() {
     let record = records.iter().find(|record| record.kind() == NeedsYouRecordKind::Proposal).expect("listed");
     assert_eq!(
         (record.outcome(), record.title.as_str(), record.agent_reason.as_str()),
-        (NeedsYouOutcome::Withdrawn, "Add a backend agent.", "Backend 4 was added today.")
+        (NeedsYouOutcome::Withdrawn, "Add a backend agent", "Backend 4 was added today.")
     );
     // Writer's still waits.
     assert_eq!(view.agent("writer").waiting_seqs.len(), 1);

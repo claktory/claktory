@@ -2,6 +2,7 @@ import 'package:factory_app/controls.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/extension_about.dart';
 import 'package:factory_app/extensions.dart';
+import 'package:factory_app/forms.dart' show AgentListField;
 import 'package:factory_app/scope.dart';
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter/services.dart';
@@ -479,6 +480,96 @@ void main() {
     expect(changes[2].id, 'checklist');
     expect(changes[2].hasEnabled(), isTrue);
     expect(changes[2].enabled, isTrue);
+  });
+
+  testWidgets("while its switch is on, a list's own project is left out "
+      'rather than shown as counting', (tester) async {
+    final start = workspace();
+    start.extensions[0] = agentsExtension.deepCopy()
+      ..options.insert(
+        0,
+        ExtensionOption(
+          id: 'in_project_only',
+          label: 'Message only chosen agents',
+          kind: ExtensionOptionKind.EXTENSION_OPTION_KIND_SWITCH,
+        ),
+      )
+      ..options.last.includesProjectUnless = 'in_project_only';
+    start.agents[1].extensions[0].options['in_project_only'] = OptionValue(
+      on: true,
+    );
+    await showWith(tester, start);
+    await tester.tap(find.text('Builder').last);
+    await settle(tester);
+    await pumpFrames(tester);
+    await unfoldExtensions(tester);
+    final list = find.ancestor(
+      of: find.text('Can also see and message'),
+      matching: find.byType(AgentListField),
+    );
+    Finder inList(String text) =>
+        find.descendant(of: list, matching: find.text(text));
+    await tester.ensureVisible(inList('No one outside its project'));
+    await pumpFrames(tester);
+    await tester.tap(inList('No one outside its project'));
+    await settle(tester);
+    expect(inList('Factory · in its project'), findsNothing);
+    expect(inList('Tester'), findsNothing);
+    expect(inList('Writer'), findsOneWidget);
+    await tester.tap(find.text('Can also see and message'));
+    await settle(tester);
+    // Off again: its own project counts, shown as such.
+    await tester.ensureVisible(glyphButton('Message only chosen agents'));
+    await pumpFrames(tester);
+    await tester.tap(glyphButton('Message only chosen agents'));
+    await settle(tester);
+    await tester.ensureVisible(inList('No one outside its project'));
+    await pumpFrames(tester);
+    await tester.tap(inList('No one outside its project'));
+    await settle(tester);
+    expect(inList('Factory · in its project'), findsOneWidget);
+  });
+
+  testWidgets('a list of only its own project\'s agents offers only them, '
+      'and one listed from elsewhere is left out', (tester) async {
+    final chosen = ExtensionOption(
+      id: 'in_project',
+      label: 'Chosen agents',
+      kind: ExtensionOptionKind.EXTENSION_OPTION_KIND_AGENTS,
+      withinProject: true,
+    );
+    final start = workspace();
+    start.extensions[0] = agentsExtension.deepCopy()..options.add(chosen);
+    // Listed by hand from another project: it doesn't count.
+    start.agents[1].extensions[0].options['in_project'] = OptionValue(
+      agentIds: ['a3'],
+    );
+    final harness = await showWith(tester, start);
+    await tester.tap(find.text('Builder').last);
+    await settle(tester);
+    await pumpFrames(tester);
+    await unfoldExtensions(tester);
+    final list = find.ancestor(
+      of: find.text('Chosen agents'),
+      matching: find.byType(AgentListField),
+    );
+    Finder inList(String text) =>
+        find.descendant(of: list, matching: find.text(text));
+    await tester.ensureVisible(inList('No one'));
+    await pumpFrames(tester);
+    expect(inList('Writer'), findsNothing, reason: 'no chip for it');
+    await tester.tap(inList('No one'));
+    await settle(tester);
+    expect(inList('Tester'), findsOneWidget);
+    expect(inList('Writer'), findsNothing);
+    expect(inList('Rivet'), findsNothing);
+    await tester.tap(inList('Tester'));
+    await settle(tester);
+    await tester.tap(find.text('Save'));
+    await settle(tester);
+    final change = harness.backend.sent.single.updateAgent.extension_8;
+    expect(change.optionId, 'in_project');
+    expect(change.value.agentIds, ['a2']);
   });
 
   testWidgets('an admin agent is grouped as Admin, not Workspace', (

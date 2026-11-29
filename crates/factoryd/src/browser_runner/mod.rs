@@ -2,8 +2,12 @@
 //! `factoryd browser-runner`, the process that keeps Claktory's own Chrome
 //! on a private screen. On a Linux server factoryd runs it as the browser's
 //! own user, through sudo and the browser's gate (`gate`), and on a Mac
-//! inside a small Linux VM. It talks to factoryd only over its stdin and
-//! stdout (`wire`, C1): no socket, for DevTools or anything else.
+//! inside a small Linux VM, or natively: there the browser's daemon runs it
+//! as the browser's own user, outside the person's session, with Chrome
+//! headless on the Mac's own graphics, its live view over DevTools (`cast`)
+//! and what keeps it from the person proved before every start
+//! (`contained`). It talks to factoryd only over its stdin and stdout
+//! (`wire`, C1): no socket, for DevTools or anything else.
 //!
 //! - `run-gated`: as the gate runs it, in the namespaces the gate made;
 //!   it checks it finds itself so (`namespace::gated`), then goes on as
@@ -19,12 +23,19 @@
 //! the uid sudo says ran it (SUDO_UID), so one person's is never another's.
 //! Off for everyone until slice 1 ships: nothing starts it yet.
 
-// The Mac builds the runner (so its clippy reads it) but never runs it.
+// The Mac builds the Linux runner's screen (so its clippy reads it) but
+// never runs it.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 pub mod wire;
 
 mod capture;
+#[cfg(target_os = "macos")]
+mod cast;
+#[cfg(target_os = "macos")]
+mod contained;
+#[cfg(target_os = "macos")]
+pub mod daemon;
 mod chrome;
 pub(crate) use chrome::NO_PROMPTS;
 mod clipboard;
@@ -57,6 +68,38 @@ use wire::{Channel, Control, Mode, Report, Way};
 /// it, 0700).
 pub(crate) const PROFILES: &str = "/var/lib/claktory-browser/profiles";
 
+/// On a Mac, each person on it has a browser user of their own, whose home
+/// is `MAC_HOMES/<their uid>` (the daemon makes it, 0700), so one person's
+/// browser never reads another's.
+pub(crate) const MAC_HOMES: &str = "/private/var/claktory-browser";
+
+/// Where the profiles are for this runner: PROFILES on Linux; on a Mac, in
+/// the home of the browser user of the person it runs for; uncontained, a
+/// folder of the one running it.
+fn profiles() -> PathBuf {
+    if uncontained() {
+        return std::env::temp_dir().join("claktory-browser-uncontained");
+    }
+    if cfg!(target_os = "macos") {
+        return Path::new(MAC_HOMES).join(asker().to_string()).join("profiles");
+    }
+    PathBuf::from(PROFILES)
+}
+
+/// A Mac's runner run as the one running it, with nothing proved before
+/// Chrome starts: only in a debug build (never one that ships), and only
+/// when CLAKTORY_BROWSER_UNCONTAINED=1 says so, for its tests.
+pub(crate) fn uncontained() -> bool {
+    cfg!(all(debug_assertions, target_os = "macos")) && std::env::var("CLAKTORY_BROWSER_UNCONTAINED").is_ok_and(|value| value == "1")
+}
+
+/// The live view of a session's screen: captured from the private screen
+/// on Linux, cast over DevTools from a Mac's headless Chrome.
+#[cfg(not(target_os = "macos"))]
+type Live = live::Live;
+#[cfg(target_os = "macos")]
+type Live = cast::Cast;
+
 /// What the runner's threads tell its loop.
 pub(crate) enum Event {
     Control(Control),
@@ -76,6 +119,17 @@ pub(crate) enum Event {
     Oversized(u64),
     /// That Chrome ended, with its exit code.
     ChromeExited(u64, Option<i32>),
+}
+
+/// The person whose browser it is: on Linux, whom sudo says ran it (and
+/// can't be told otherwise); on a Mac, whom the browser's daemon says
+/// asked, from the asking factoryd's own audit token. Run directly, this
+/// user.
+fn asker() -> u32 {
+    // SAFETY: getuid can't fail.
+    let own = unsafe { libc::getuid() };
+    let said = if cfg!(target_os = "macos") { "CLAKTORY_PERSON_UID" } else { "SUDO_UID" };
+    std::env::var(said).ok().and_then(|uid| uid.parse().ok()).unwrap_or(own)
 }
 
 /// What goes out on stdout, a frame at a time, from any thread.
@@ -122,13 +176,15 @@ pub fn main(args: &[String]) -> ExitCode {
         Some("run-gated") if args.len() == 1 => run(Start::Gated),
         #[cfg(target_os = "linux")]
         Some("selftest") => selftest::main(&args[1..]),
+        #[cfg(target_os = "macos")]
+        Some("check") if args.len() == 1 => contained::main(),
         #[cfg(target_os = "linux")]
         Some("abi") => {
             println!("{}", fence::abi());
             ExitCode::SUCCESS
         }
         _ => {
-            eprintln!("usage: factoryd browser-runner run | run-gated | selftest | abi (Linux only)");
+            eprintln!("usage: factoryd browser-runner run | run-gated | selftest | abi (Linux only) | check (macOS only)");
             ExitCode::from(2)
         }
     }
@@ -142,9 +198,25 @@ enum Start {
     Gated,
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn run(start: Start) -> ExitCode {
+    if matches!(start, Start::Gated) {
+        fatal_before_start("on a Mac, the browser's daemon runs the runner, never a gate");
+        return ExitCode::FAILURE;
+    }
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        // SAFETY: a handler that only stores a flag.
+        unsafe { libc::signal(signal, stop_asked as *const () as libc::sighandler_t) };
+    }
+    // A write to factoryd once it's gone ends that write, not the runner.
+    // SAFETY: ignoring a signal.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+    Runner::new().run()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn run(_start: Start) -> ExitCode {
-    eprintln!("Claktory's browser runner runs on Linux only.");
+    eprintln!("Claktory's browser runner runs on Linux and macOS only.");
     ExitCode::FAILURE
 }
 
@@ -172,7 +244,7 @@ extern "C" fn stop_asked(_: libc::c_int) {
 }
 
 /// Says why on stdout, as the wire does, before any thread is there to.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn fatal_before_start(why: &str) {
     use std::io::Write;
     let report = wire::encode(&Report::Error { what: why.to_owned(), fatal: true });
@@ -193,12 +265,15 @@ struct Session {
     /// runner's sweep leaves the folder alone.
     #[allow(dead_code)]
     tmp_lock: std::fs::File,
+    #[cfg(not(target_os = "macos"))]
     screen: xvfb::Screen,
     /// The live view of the screen: frames, the person's input and the
     /// clipboard (P2); None when it couldn't start, which was said.
-    live: Option<live::Live>,
+    live: Option<Live>,
     chrome: Option<chrome::Chrome>,
     binary: PathBuf,
+    /// Chrome's version ("158.0.8127.88"), read once.
+    version: String,
     /// The profile's lock, held while the session lasts.
     #[allow(dead_code)]
     lock: std::fs::File,
@@ -229,6 +304,18 @@ impl Session {
     }
 }
 
+/// A session's private screen, borrowing only that field; a Mac's
+/// headless Chrome has none.
+macro_rules! display {
+    ($session:expr) => {{
+        #[cfg(not(target_os = "macos"))]
+        let display = Some(&$session.screen.display);
+        #[cfg(target_os = "macos")]
+        let display: Option<&xvfb::Display> = None;
+        display
+    }};
+}
+
 struct Runner {
     out: Outbox,
     events: Receiver<Event>,
@@ -254,12 +341,7 @@ impl Runner {
             let tell = tell.clone();
             move || read_in(tell)
         });
-        // The person who ran it: sudo says (and can't be told otherwise);
-        // run directly, this user.
-        // SAFETY: getuid can't fail.
-        let own = unsafe { libc::getuid() };
-        let uid = std::env::var("SUDO_UID").ok().and_then(|uid| uid.parse().ok()).unwrap_or(own);
-        Runner { out, events, tell, uid, session: None, generation: 0, lease: None }
+        Runner { out, events, tell, uid: asker(), session: None, generation: 0, lease: None }
     }
 
     fn run(mut self) -> ExitCode {
@@ -308,7 +390,12 @@ impl Runner {
                     return ExitCode::SUCCESS;
                 }
                 Event::FromChrome(generation, message) => {
-                    if generation == self.generation && !self.downloads_seen(&message) {
+                    if generation != self.generation || self.session.as_ref().and_then(|session| session.live.as_ref()).is_some_and(|live| live_takes(live, &message)) {
+                        continue;
+                    }
+                    // A headless Chrome has its pipe in the person's turn
+                    // too: nothing of it reaches factoryd then.
+                    if self.driven() && !self.downloads_seen(&message) {
                         // No cookie's value leaves the runner (lease::redact).
                         let message = lease::redact(&message).unwrap_or(message);
                         self.out.send(Channel::Cdp, message);
@@ -359,7 +446,7 @@ impl Runner {
                     return false;
                 };
                 if let Some(chrome) = &mut session.chrome {
-                    chrome.quit(&session.screen.display);
+                    chrome.quit(display!(session));
                 }
                 session.chrome = None;
                 // What the person pasted or copied stays theirs: emptied
@@ -373,7 +460,7 @@ impl Runner {
                 if let Some(uploads) = &mut session.uploads {
                     uploads.empty();
                 }
-                if let Some(Err(why)) = session.live.as_ref().map(live::Live::forget_clipboard) {
+                if let Some(Err(why)) = session.live.as_ref().map(Live::forget_clipboard) {
                     self.out.report(&Report::Error { what: format!("couldn't empty the browser's clipboard, so Chrome wasn't started again: {why}"), fatal: false });
                     return false;
                 }
@@ -510,6 +597,9 @@ impl Runner {
         let staged = |path: &str| uploads.is_some_and(|uploads| uploads.staged(path));
         match lease::judge_with_uploads(message, leased, &staged) {
             lease::Verdict::Forward => {
+                if let Some(live) = self.session.as_ref().and_then(|session| session.live.as_ref()) {
+                    live_saw(live, message);
+                }
                 let sent = self.session.as_mut().and_then(|session| session.chrome.as_mut()).map(|chrome| chrome.send(message));
                 if let Some(Err(why)) = sent {
                     self.error(&why);
@@ -551,7 +641,7 @@ impl Runner {
     }
 
     fn root(&self, profile: &str) -> PathBuf {
-        Path::new(PROFILES).join(format!("u{}-{profile}", self.uid))
+        profiles().join(format!("u{}-{profile}", self.uid))
     }
 
     fn start(&mut self, profile: &str, mode: Mode, url: Option<&str>, width: u16, height: u16, person: chrome::Person) -> Result<Report, String> {
@@ -564,8 +654,7 @@ impl Runner {
         if let Some(url) = url {
             chrome::checked_url(url)?;
         }
-        firewall_holds()?;
-        no_ipv6_out()?;
+        self.contained()?;
         let root = self.root(profile);
         private_folder(&root).map_err(|error| format!("couldn't make the browser's profile: {error}"))?;
         let lock = lock_profile(&root)?;
@@ -573,7 +662,10 @@ impl Runner {
         private_folder(&home).map_err(|error| format!("couldn't make the browser's profile: {error}"))?;
         chrome::first_preferences(&root.join("chrome")).map_err(|error| format!("couldn't make the browser's profile: {error}"))?;
         // Before its Chrome first starts: Safe Browsing's lists, from the
-        // seed, when the profile has none of its own.
+        // seed, when the profile has none of its own. A Mac has no seed of
+        // root's alone (/usr/local is an admin's), so its Chrome fetches
+        // them itself.
+        #[cfg(not(target_os = "macos"))]
         if let Err(why) = safe_browsing::seed(&root.join("chrome"), Path::new(safe_browsing::SEED)) {
             self.error(&why);
         }
@@ -581,6 +673,7 @@ impl Runner {
         let binary = chrome::binary()?;
         sweep_tmp(&std::env::temp_dir());
         let (tmp, tmp_lock) = own_tmp(&std::env::temp_dir())?;
+        #[cfg(not(target_os = "macos"))]
         let screen = match xvfb::Screen::start(&tmp, width, height) {
             Ok(screen) => screen,
             Err(why) => {
@@ -588,18 +681,25 @@ impl Runner {
                 return Err(why);
             }
         };
+        #[cfg(not(target_os = "macos"))]
         if let Some(why) = &screen.without_window_manager {
             self.error(why);
         }
-        let mut session =
-            Session {
+        let mut session = Session {
             name: profile.to_owned(),
             root,
             tmp,
             tmp_lock,
+            #[cfg(not(target_os = "macos"))]
             screen,
+            // A headless Chrome's view rides on its pipe: there from the
+            // start, so each Chrome is shown as it starts.
+            #[cfg(target_os = "macos")]
+            live: Some(cast::Cast::new(&self.out, width, height)),
+            #[cfg(not(target_os = "macos"))]
             live: None,
             chrome: None,
+            version: chrome::version(&binary),
             binary,
             lock,
             fence_version: 0,
@@ -629,6 +729,7 @@ impl Runner {
         }
         // The browser works without its live view, if not as well: said,
         // and carried on.
+        #[cfg(not(target_os = "macos"))]
         match live::Live::start(&session.screen.display, width, height, &self.out) {
             Ok(live) => session.live = Some(live),
             Err(why) => self.error(&format!("the browser's live view couldn't start: {why}")),
@@ -636,7 +737,7 @@ impl Runner {
         let download_dir = session.downloads.as_ref().map(downloads::Downloads::dir);
         let report = Report::Ready {
             wire: wire::VERSION,
-            chrome: chrome::version(&session.binary),
+            chrome: session.version.clone(),
             landlock_abi: session.fence_version,
             mode,
             download_dir,
@@ -700,6 +801,20 @@ impl Runner {
         self.out.report(&Report::Error { what: what.to_owned(), fatal: false });
     }
 
+    /// What keeps the browser from the person and their network, proved
+    /// before every start: the firewall on Linux (the rest is the gate's
+    /// and the namespace's); on a Mac, everything `contained` checks.
+    #[cfg(not(target_os = "macos"))]
+    fn contained(&self) -> Result<(), String> {
+        firewall_holds()?;
+        no_ipv6_out().map(|_| ())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn contained(&self) -> Result<(), String> {
+        contained::check(self.uid).map_err(|refused| refused.why)
+    }
+
     /// The time zone and languages the browser takes (change 3): the
     /// person's when they're well formed and this computer knows the zone;
     /// otherwise UTC or en-US, said in an error that doesn't end it (Fugo
@@ -730,10 +845,11 @@ fn launch(session: &mut Session, mode: Mode, url: Option<&str>, tell: Sender<Eve
     let home = session.root.join("home");
     let launch = chrome::Launch {
         binary: &session.binary,
+        version: &session.version,
         profile: &profile,
         home: &home,
         tmp: &session.tmp,
-        display: &session.screen.display,
+        display: display!(session),
         person: &session.person,
         mode,
         url,
@@ -741,8 +857,35 @@ fn launch(session: &mut Session, mode: Mode, url: Option<&str>, tell: Sender<Eve
         height: session.height,
         fence: fence.as_ref(),
     };
-    chrome::Chrome::launch(&launch, tell, generation)
+    let chrome = chrome::Chrome::launch(&launch, tell, generation)?;
+    #[cfg(target_os = "macos")]
+    if let Some(live) = &session.live {
+        live.attach(chrome.pipe());
+    }
+    Ok(chrome)
 }
+
+/// Whether a message of Chrome's is the live view's own, which goes no
+/// further: only a headless Chrome's view has any.
+#[cfg(target_os = "macos")]
+fn live_takes(live: &Live, message: &[u8]) -> bool {
+    live.take(message)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn live_takes(_live: &Live, _message: &[u8]) -> bool {
+    false
+}
+
+/// One of factoryd's messages on its way to Chrome, for a headless
+/// Chrome's view to follow the page brought to the front.
+#[cfg(target_os = "macos")]
+fn live_saw(live: &Live, message: &[u8]) {
+    live.saw(message);
+}
+
+#[cfg(not(target_os = "macos"))]
+fn live_saw(_live: &Live, _message: &[u8]) {}
 
 #[cfg(target_os = "linux")]
 fn fence_for(session: &mut Session, _profile: &Path) -> Result<Option<OwnedFd>, String> {
@@ -751,9 +894,16 @@ fn fence_for(session: &mut Session, _profile: &Path) -> Result<Option<OwnedFd>, 
     Ok(Some(xvfb::above_stdio(rules)?))
 }
 
-#[cfg(not(target_os = "linux"))]
+/// A Mac has no Landlock: its Chrome is held by its own user, pf and its
+/// own sandbox.
+#[cfg(target_os = "macos")]
 fn fence_for(_session: &mut Session, _profile: &Path) -> Result<Option<OwnedFd>, String> {
-    Err("Claktory's browser runs on Linux only".to_owned())
+    Ok(None)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn fence_for(_session: &mut Session, _profile: &Path) -> Result<Option<OwnedFd>, String> {
+    Err("Claktory's browser runs on Linux and macOS only".to_owned())
 }
 
 /// Whether the firewall setup loads (Pericolo 36665, Fugo 36669, 36785)
@@ -843,17 +993,24 @@ fn targets(v4_port: u16, v6_port: Option<u16>, own: Vec<std::net::IpAddr>) -> Ve
 
 /// A listener on [::] that takes IPv6 only (IPV6_V6ONLY set before it's
 /// bound), on a port of its own; None where the machine has no IPv6.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn v6_only_listener() -> Option<std::net::TcpListener> {
     use std::os::fd::{AsRawFd, FromRawFd};
-    // SAFETY: a socket made here, owned at once; setsockopt, bind and listen
-    // on it with values that live across each call.
+    // SAFETY: a socket made here, owned at once; fcntl, setsockopt, bind
+    // and listen on it with values that live across each call.
     unsafe {
+        #[cfg(target_os = "linux")]
         let fd = libc::socket(libc::AF_INET6, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        #[cfg(target_os = "macos")]
+        let fd = libc::socket(libc::AF_INET6, libc::SOCK_STREAM, 0);
         if fd < 0 {
             return None;
         }
         let fd = OwnedFd::from_raw_fd(fd);
+        #[cfg(target_os = "macos")]
+        if libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) != 0 {
+            return None;
+        }
         let on: libc::c_int = 1;
         let length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
         if libc::setsockopt(fd.as_raw_fd(), libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, (&raw const on).cast(), length) != 0 {
@@ -870,7 +1027,7 @@ fn v6_only_listener() -> Option<std::net::TcpListener> {
 }
 
 /// This machine's own addresses, from its interfaces.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn own_addresses() -> Vec<std::net::IpAddr> {
     let mut found = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -904,7 +1061,7 @@ fn own_addresses() -> Vec<std::net::IpAddr> {
 
 #[cfg(not(target_os = "linux"))]
 fn firewall_holds() -> Result<(), String> {
-    Err("Claktory's browser runs on Linux only".to_owned())
+    Err("this firewall check is Linux's".to_owned())
 }
 
 /// Ends a session: Chrome quit as a person would, its log's end kept with
@@ -913,13 +1070,14 @@ fn finish(mut session: Session) {
     // Input half typed stops before Chrome is asked to quit.
     session.live = None;
     if let Some(chrome) = &mut session.chrome {
-        chrome.quit(&session.screen.display);
+        chrome.quit(display!(session));
     }
     session.chrome = None;
     if let Ok(log) = std::fs::read(session.tmp.join("chrome.log")) {
         let tail = &log[log.len().saturating_sub(4096)..];
         let _ = std::fs::write(session.root.join("chrome-last.log"), tail);
     }
+    #[cfg(not(target_os = "macos"))]
     session.screen.stop();
     remove_tmp(&session.tmp);
 }
@@ -1110,12 +1268,16 @@ fn sweep_tmp(dir: &Path) {
 /// parent died come to it, and it reaps them (never the screen or Chrome,
 /// whose own waits do).
 fn reap_orphans(session: Option<&Session>) {
-    let keep: Vec<u32> = session.map(|session| {
-        let mut keep = vec![session.screen.pid()];
-        keep.extend(session.chrome.as_ref().map(chrome::Chrome::pid));
-        keep
-    })
-    .unwrap_or_default();
+    let keep: Vec<u32> = session
+        .map(|session| {
+            #[cfg(not(target_os = "macos"))]
+            let mut keep = vec![session.screen.pid()];
+            #[cfg(target_os = "macos")]
+            let mut keep = Vec::new();
+            keep.extend(session.chrome.as_ref().map(chrome::Chrome::pid));
+            keep
+        })
+        .unwrap_or_default();
     let Ok(entries) = std::fs::read_dir("/proc") else { return };
     for entry in entries.flatten() {
         let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else { continue };

@@ -3,6 +3,7 @@ import 'dart:async' show unawaited;
 import 'package:flutter/widgets.dart';
 
 import 'backend.dart' show RequestFailure, fireAndLog;
+import 'computers.dart' show computerName;
 import 'controls.dart' show Button, Toggle, ToggleTap;
 import 'identity.dart';
 import 'mobile/haptics.dart';
@@ -15,9 +16,35 @@ import 'usage.dart' show UsageMeter, formatUntil, usageMeters;
 import 'usage_resets.dart' show resetsLeft, useResetDialog;
 
 /// Whether [agent] is at work now: its run is open and not held up by its
-/// accounts' usage limits (then it sleeps, and says what it waits for).
+/// accounts' usage limits or by its computer being offline (then it
+/// sleeps, and says what it waits for).
 bool atWork(Agent agent) =>
-    agent.status == AgentStatus.AGENT_STATUS_WORKING && agent.usageWait.isEmpty;
+    agent.status == AgentStatus.AGENT_STATUS_WORKING &&
+    agent.usageWait.isEmpty &&
+    !agent.waitsForComputer;
+
+/// What holds [agent] up: its computer being offline ([computerWaitLine]),
+/// else its usage limits ([usageWaitLine]); empty when nothing does.
+String agentWaitLine(Agent agent, Workspace workspace, {DateTime? now}) =>
+    agent.waitsForComputer
+    ? computerWaitLine(agent, workspace, now: now)
+    : usageWaitLine(agent, now: now);
+
+/// [agent] has work and waits for its computer to connect again
+/// (Agent.waits_for_computer): "Waiting for build-box to connect again",
+/// and while a step it took there is held, when that step stops waiting.
+String computerWaitLine(Agent agent, Workspace workspace, {DateTime? now}) {
+  final computer = workspace.computers
+      .where((computer) => computer.id == agent.computerId)
+      .firstOrNull;
+  final name = computer == null ? 'its computer' : computerName(computer);
+  final line = 'Waiting for $name to connect again';
+  final until = agent.computerWaitUntilMs.toInt();
+  return until <= 0
+      ? line
+      : '$line · its step stops waiting at '
+            '${formatUntil(until, now ?? DateTime.now())}';
+}
 
 /// What [agent] waits for while usage limits hold it up (Agent.usage_wait),
 /// with the time it asks again in this device's own time zone: "Waiting for

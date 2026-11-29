@@ -2,11 +2,13 @@
 // (coordination/security/lid-closed.md): Settings → General → Sleep's
 // switch for it, its own question before it's turned on, and where it
 // stands (Workspace.keep_awake.lid_closed). The backend itself keeps the
-// Mac awake with its lid closed while agents work and it's plugged in, and
-// lets go when it stops; nothing is installed. Turning it on works only in
-// the Mac app on that Mac; any other device shows where it stands and can
-// turn it off. A Mac that can't sleep although Claktory isn't keeping it
-// awake (STUCK) says so everywhere, with what fixes it.
+// laptop awake with its lid closed while agents work and it's plugged in,
+// and lets go when it stops; nothing is installed. A Mac's is turned on
+// only in the Mac app on that Mac; a Linux laptop's from any of the
+// person's devices, each asking its own question first. Any other device
+// shows where it stands and can turn it off. A laptop that can't sleep
+// although Claktory isn't keeping it awake (STUCK) says so everywhere,
+// with what fixes it.
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
@@ -16,18 +18,19 @@ import 'backend.dart';
 import 'controls.dart';
 import 'forms.dart';
 import 'identity.dart';
-import 'keep_awake_card.dart' show keepAwakeMac;
+import 'keep_awake_card.dart' show backendOnLinux, keepAwakeMac;
 import 'mobile/metrics.dart' show TypeScale;
 import 'pairing.dart' show AllowCommand;
 import 'protocol/factory/v1/factory.pb.dart';
 import 'scope.dart';
 
-/// This app is the Mac app on the Mac [backend]'s Claktory runs on: the
-/// only place it's turned on.
+/// Whether this app turns it on: a Linux Claktory's from any device, a
+/// Mac's only in the Mac app on that Mac.
 bool lidClosedHere(Backend backend) =>
+    backendOnLinux(backend) ||
     defaultTargetPlatform == TargetPlatform.macOS &&
-    backend.localBackend &&
-    backend.target == null;
+        backend.localBackend &&
+        backend.target == null;
 
 // The words.
 
@@ -39,10 +42,11 @@ const lidClosedQuestionTitle = 'Keep agents working with the lid closed?';
 String lidClosedQuestionBody(Backend backend) =>
     '${_capital(keepAwakeMac(backend))} stays awake while agents work and '
     "it's plugged in, even with its lid closed.";
-const lidClosedQuestionBag =
-    "Don't put it in a bag while it's on: a Mac that stays awake with its "
-    'lid closed gets hot. Claktory lets it sleep as soon as it\'s unplugged, '
-    'and when it gets too hot.';
+String lidClosedQuestionBag(Backend backend) =>
+    "Don't put it in a bag while it's on: "
+    '${backendOnLinux(backend) ? 'a laptop' : 'a Mac'} that stays awake '
+    'with its lid closed gets hot. Claktory lets it sleep as soon as '
+    "it's unplugged, and when it gets too hot.";
 const lidClosedQuestionOff = 'You can turn it off here at any time.';
 
 /// What the setting says under its switch, by where it stands; null for
@@ -218,7 +222,10 @@ class _LidClosedQuestionState extends State<_LidClosedQuestion> {
     return FormFrame(
       title: lidClosedQuestionTitle,
       body: lidClosedQuestionBody(widget.backend),
-      fields: [line(lidClosedQuestionBag), line(lidClosedQuestionOff)],
+      fields: [
+        line(lidClosedQuestionBag(widget.backend)),
+        line(lidClosedQuestionOff),
+      ],
       error: _error,
       submitLabel: 'Turn on',
       cancelLabel: 'Not now',

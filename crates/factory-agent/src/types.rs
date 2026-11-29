@@ -457,6 +457,10 @@ pub struct Attachment {
     /// Such as "image/png"; empty when unknown.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub mime: String,
+    /// Where the agent reads it when it works on another computer: its copy
+    /// there. Empty: at `path`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub there: String,
 }
 
 /// The largest image given to the model as an image: 3.75 MiB, 5 MiB in
@@ -467,7 +471,8 @@ impl Attachment {
     /// `<attachment path="…" name="…" size="…" type="…"/>`: how the model reads it.
     fn tag(&self) -> String {
         let kind = if self.mime.is_empty() { String::new() } else { format!(" type=\"{}\"", attribute(&self.mime)) };
-        format!("<attachment path=\"{}\" name=\"{}\" size=\"{}\"{kind}/>", attribute(&self.path), attribute(&self.name), self.size)
+        let path = if self.there.is_empty() { &self.path } else { &self.there };
+        format!("<attachment path=\"{}\" name=\"{}\" size=\"{}\"{kind}/>", attribute(path), attribute(&self.name), self.size)
     }
 
     /// The image type models read, from its type or, when the app gave none,
@@ -535,7 +540,8 @@ fn sent_tag(sent_from: Option<&SentFrom>, voice: Option<&Voice>, item: Option<&C
         tag.push_str(&format!(" voice=\"{}\"", voice.length()));
     }
     if let Some(item) = item {
-        let text: String = item.text.chars().take(160).collect();
+        // Its values are hidden already: the cut keeps a label whole.
+        let text = crate::Redactor::default().quote(&item.text, crate::Length::Chars(160)).text;
         tag.push_str(&format!(" about=\"checklist item {}: {}\"", attribute(&item.label), attribute(&text)));
     }
     tag.push_str(">\n");

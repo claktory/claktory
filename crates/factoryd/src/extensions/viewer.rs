@@ -166,7 +166,7 @@ pub(crate) fn expand(path: &str) -> PathBuf {
 
 /// An I/O error as people read it: "permission denied", not "Permission
 /// denied (os error 13)".
-fn plain(error: &std::io::Error) -> String {
+pub(crate) fn plain(error: &std::io::Error) -> String {
     match error.kind() {
         std::io::ErrorKind::NotFound => "no such file".to_owned(),
         std::io::ErrorKind::PermissionDenied => "permission denied".to_owned(),
@@ -319,7 +319,7 @@ pub(crate) fn read_copy(copy: &Path, name: &Path, offset: u64, max_bytes: u64) -
 /// Reads `path`, as the file `name` (its type, its path in the answer and
 /// in errors).
 fn read_named(path: &Path, name: &Path, offset: u64, max_bytes: u64, hash: bool) -> v1::FileContent {
-    let mut content = v1::FileContent { path: name.display().to_string(), ..v1::FileContent::default() };
+    let content = v1::FileContent { path: name.display().to_string(), ..v1::FileContent::default() };
     let failed = |mut content: v1::FileContent, error: String| {
         content.error = error;
         content
@@ -335,9 +335,29 @@ fn read_named(path: &Path, name: &Path, offset: u64, max_bytes: u64, hash: bool)
     if metadata.is_dir() {
         return failed(content, format!("{} is a folder", name.display()));
     }
-    let mut file = match std::fs::File::open(path) {
+    let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(error) => return failed(content, format!("Can't read {}: {}", name.display(), plain(&error))),
+    };
+    let whole = || whole_sha256(path);
+    read_open(file, &metadata, name, offset, max_bytes, hash.then_some(&whole as &dyn Fn() -> std::io::Result<String>))
+}
+
+/// Reads the open `file` (with its `metadata`), as `read_file` reads the
+/// file `name`; `whole` gives the whole file's hash for a range, none for
+/// a range without one.
+pub(crate) fn read_open(
+    mut file: std::fs::File,
+    metadata: &std::fs::Metadata,
+    name: &Path,
+    offset: u64,
+    max_bytes: u64,
+    whole: Option<&dyn Fn() -> std::io::Result<String>>,
+) -> v1::FileContent {
+    let mut content = v1::FileContent { path: name.display().to_string(), ..v1::FileContent::default() };
+    let failed = |mut content: v1::FileContent, error: String| {
+        content.error = error;
+        content
     };
     let mut start = Vec::new();
     if let Err(error) = (&mut file).take(512).read_to_end(&mut start) {
@@ -350,7 +370,12 @@ fn read_named(path: &Path, name: &Path, offset: u64, max_bytes: u64, hash: bool)
         return failed(content, format!("This PDF is too big to open here ({megabytes} MB)."));
     }
     if ranged && metadata.len() > VIDEO_LIMIT {
-        return failed(content, format!("{} is too big to play. Claktory plays videos up to 2 GB.", name.display()));
+        let error = if is_video(mime) {
+            format!("{} is too big to play. Claktory plays videos up to 2 GB.", name.display())
+        } else {
+            format!("{} is too big to open here. Claktory opens files up to 2 GB.", name.display())
+        };
+        return failed(content, error);
     }
     let limit = if ranged {
         RANGE_LIMIT
@@ -377,8 +402,8 @@ fn read_named(path: &Path, name: &Path, offset: u64, max_bytes: u64, hash: bool)
     content.truncated = offset > 0 || (data.len() as u64) < metadata.len();
     if !content.truncated {
         content.sha256 = crate::encoding::hex(&<sha2::Sha256 as sha2::Digest>::digest(&data));
-    } else if ranged && hash {
-        match whole_sha256(path) {
+    } else if ranged && let Some(whole) = whole {
+        match whole() {
             Ok(sha) => content.sha256 = sha,
             Err(error) => return failed(content, format!("Can't read {}: {}", name.display(), plain(&error))),
         }
@@ -850,10 +875,14 @@ const SHOW_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// layout) it's in.
 fn show(factory: &Factory, agent: &str, args: Value) -> Result<ToolResult, String> {
     let args: ShowArgs = serde_json::from_value(args).map_err(|error| error.to_string())?;
+    let there = factory.computers.there(factory, agent);
     let (folder, person) = {
         let inner = factory.lock();
         let me = super::caller(&inner.config, agent)?;
-        let folder = crate::runner::places(&factory.home, &inner.config, me, &[]).folder;
+        let folder = match &there {
+            Some(there) => crate::computers::calls::places(factory, there, &inner.config, me).folder,
+            None => crate::runner::places(&factory.home, &inner.config, me, &[]).folder,
+        };
         (folder, inner.config.person().to_owned())
     };
     let asked = args.path.trim();
@@ -862,14 +891,21 @@ fn show(factory: &Factory, agent: &str, args: Value) -> Result<ToolResult, Strin
     }
     let path = expand(asked);
     let path = if path.is_absolute() { path } else { folder.join(path) };
-    let path = std::fs::canonicalize(&path).unwrap_or(path);
-    // Only a file: opening a named pipe, a socket or a device would hold
-    // the agent's step (and Stop with it) until something wrote to it
-    // . Finding out doesn't open it.
-    if std::fs::metadata(&path).is_ok_and(|metadata| !metadata.is_file() && !metadata.is_dir()) {
-        return Err(format!("{} isn't a file the app can show: it's a named pipe, a socket or a device.", path.display()));
-    }
-    let content = read(&path.display().to_string(), 0, 4096, false);
+    let content = match &there {
+        // Its worker opens only plain files there.
+        Some(there) => crate::computers::files::read_blocking(factory, &there.computer, &path, 4096),
+        None => {
+            let path = std::fs::canonicalize(&path).unwrap_or(path.clone());
+            // Only a file: opening a named pipe, a socket or a device would
+            // hold the agent's step (and Stop with it) until something wrote
+            // to it. Finding out doesn't open it.
+            if std::fs::metadata(&path).is_ok_and(|metadata| !metadata.is_file() && !metadata.is_dir()) {
+                return Err(format!("{} isn't a file the app can show: it's a named pipe, a socket or a device.", path.display()));
+            }
+            read(&path.display().to_string(), 0, 4096, false)
+        }
+    };
+    let path = PathBuf::from(&content.path);
     if !content.error.is_empty() {
         let stop = if content.error.ends_with('.') { "" } else { "." };
         return Err(format!("{}{stop}", content.error));
@@ -889,7 +925,7 @@ fn show(factory: &Factory, agent: &str, args: Value) -> Result<ToolResult, Strin
     let title = path.file_name().map_or_else(|| path_text.clone(), |name| name.to_string_lossy().into_owned());
     let (pane, replaced) = place(factory, agent, v1::ViewLeaf { kind: kind.to_owned(), path: path_text.clone(), title, ..Default::default() })?;
     // A phone that opens it gets its preview without waiting for it.
-    if kind == "image" || kind == "video" || kind == "pdf" {
+    if there.is_none() && (kind == "image" || kind == "video" || kind == "pdf") {
         crate::previews::ahead(factory.home.root(), &path);
     }
     let mut details = json!({"path": path_text, "kind": kind, "pane": pane, "agent": agent});

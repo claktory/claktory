@@ -15,8 +15,10 @@
 //!   covers the wait.
 //! - A group the worker no longer lists for it (its grant ended, the
 //!   friendship gone) is forgotten here, history and all.
-//! - A conversation it's too far behind in is forgotten too (a device adds
-//!   it again); its own channel it rejoins by external commit.
+//! - A conversation it's too far behind in keeps its history, for agents to
+//!   read, and reads nothing more until a device adds it again; that
+//!   Welcome, like one after the person started over, takes the place of
+//!   the state it had there. Its own channel it rejoins by external commit.
 //! - **A commit is never skipped** (R5): one naming a leaf the device list
 //!   kept here doesn't (a device the person just added, its list not
 //!   fetched yet) is read again once the newest list is fetched; one that
@@ -674,7 +676,9 @@ async fn welcomes(factory: &Arc<Factory>) -> Result<(), Stop> {
 fn join(step: &mut leaf::Step<'_>, welcome: &Welcome) -> Result<(), StepError> {
     let leaf = step.leaf()?;
     let group_id = URL_SAFE_NO_PAD.decode(&welcome.group_id).map_err(|_| StepError::Failed("a group id that doesn't read".to_owned()))?;
-    if step.groups()?.iter().any(|group| group.group_id == group_id) {
+    let before = step.groups()?.into_iter().find(|group| group.group_id == group_id);
+    // Its channel it rejoins by itself (`rejoin`).
+    if before.as_ref().is_some_and(|before| before.channel) {
         return Ok(());
     }
     let kept = match welcome.kind.as_str() {
@@ -707,6 +711,20 @@ fn join(step: &mut leaf::Step<'_>, welcome: &Welcome) -> Result<(), StepError> {
     }
     let bytes = Envelope::from_json(&welcome.welcome)?;
     let kind = step.kind_of(&leaf, &kept);
+    // A conversation it's kept: added again (taken out after the person
+    // started over, say, or left behind by the home). Its history stays;
+    // the state it had makes way, unless it's still in there and the
+    // Welcome is from no later epoch than it reached (one replayed).
+    let replaced = match &before {
+        Some(before) => {
+            let floor = claktory_dm_crypto::storage::epoch_floor(step.db(), &group_id)?;
+            let kind = step.kind_of(&leaf, before);
+            let still_in = Group::load(&step.provider()?, kind, &group_id)?.is_some_and(|mls| !mls.removed());
+            store::forget_state(step.db(), &group_id)?;
+            Some((floor, still_in))
+        }
+        None => None,
+    };
     let group = match Group::join(&step.provider()?, &leaf.pins, kind, &group_id, bytes.bytes()) {
         // Under a friend's key the person's devices haven't moved this leaf
         // to yet (they started over): it joins once they have.
@@ -729,6 +747,11 @@ fn join(step: &mut leaf::Step<'_>, welcome: &Welcome) -> Result<(), StepError> {
         if accounts != expected {
             return Err(StepError::Failed("a Welcome to a conversation whose people aren't the ones the service named".to_owned()));
         }
+    }
+    if let Some((floor, still_in)) = replaced
+        && (group.epoch() < floor || (group.epoch() == floor && still_in))
+    {
+        return Err(StepError::Failed("a Welcome to an epoch this leaf already reached in the conversation".to_owned()));
     }
     step.keep_group(&kept)?;
     Ok(())
@@ -834,12 +857,15 @@ struct Done {
 /// Processes `group` from its position to the end of its mailbox.
 async fn catch_up(factory: &Arc<Factory>, group: &KeptGroup) -> Result<(), Stop> {
     let id = URL_SAFE_NO_PAD.encode(&group.group_id);
-    // A channel kept without its MLS state: its rejoin wasn't taken.
-    let stateless = group.channel
-        && leaf::step(factory, |step| {
-            let leaf = step.leaf()?;
-            Ok(Group::load(&step.provider()?, step.kind_of(&leaf, group), &group.group_id)?.is_none())
-        })?;
+    // Kept without its MLS state: a channel whose rejoin wasn't taken, or a
+    // conversation it fell out of (`behind`), which waits to be added again.
+    let stateless = leaf::step(factory, |step| {
+        let leaf = step.leaf()?;
+        Ok(Group::load(&step.provider()?, step.kind_of(&leaf, group), &group.group_id)?.is_none())
+    })?;
+    if stateless && !group.channel {
+        return Ok(());
+    }
     if stateless && !rejoin(factory, group).await {
         return Err(Stop::Unready(Unready::NoChannel));
     }
@@ -967,12 +993,18 @@ fn own_leaf(factory: &Factory) -> Option<String> {
 /// The next page of `group` from this Claktory's home, after `position`,
 /// when the home holds the group for this leaf (None: read the worker).
 /// A position from the worker (below the home's seqs) reads from the leaf's
-/// place at the home, its join there. Err: pruned past it, so it's behind.
+/// place at the home, its join there, once the home has it in the group: a
+/// place from before a commit took it out isn't the join of a leaf added
+/// again. Err: pruned past it, so it's behind.
 fn from_home(factory: &Factory, group: &KeptGroup, position: i64) -> Option<Result<Page, ()>> {
     use super::home;
     let leaf_id = own_leaf(factory)?;
     let place = home::place(factory, &leaf_id, &group.group_id).ok()??;
-    let after = if position < home::FIRST_SEQ - 1 { place } else { position };
+    let after = match position < home::FIRST_SEQ - 1 {
+        true if !place.member => return None,
+        true => place.acked,
+        false => position,
+    };
     match home::page(factory, &leaf_id, &group.group_id, after, PAGE as usize) {
         Ok(Ok(page)) => Some(Ok(Page {
             messages: page
@@ -1241,10 +1273,12 @@ fn tell_pins(factory: &Factory, mut held: Vec<HeldPin>) {
 }
 
 /// Too far behind a group's mailbox: its own channel it rejoins by external
-/// commit; a conversation is forgotten until a device adds it again.
+/// commit. A conversation keeps what it read, for agents to read still, and
+/// reads nothing more until a device adds it again (`join`).
 async fn behind(factory: &Arc<Factory>, group: &KeptGroup) -> Result<(), Stop> {
     if !group.channel {
-        leaf::step(factory, |step| Ok(store::forget_group(step.db(), &group.group_id)?))?;
+        tracing::warn!("this Claktory is too far behind in a conversation: it keeps what it read and waits to be added again");
+        leaf::step(factory, |step| Ok(store::forget_state(step.db(), &group.group_id)?))?;
         return Ok(());
     }
     if rejoin(factory, group).await { Ok(()) } else { Err(Stop::Unready(Unready::NoChannel)) }

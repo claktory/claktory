@@ -5,8 +5,9 @@
 //! sender's run at the time (bound by Claktory: what that run read is
 //! context, not a confirmed reply), the messages it answers (`reply_to`,
 //! each checked to be an agent's message the sender received), why it was
-//! sent as the sender said (`intent`), and the sender's pipe taint then
-//! (`{}`: nothing a sender read reaches anyone).
+//! sent as the sender said (`intent`), and what the sender had read then
+//! (its taint: the web pages it read through browser control), kept for
+//! the trail only, since nothing a sender read reaches those it messages.
 //! Rows from before it keep NULLs there: unknown, never clean. An agent
 //! reads each message's number (`msg="…"` on its event) to answer it.
 //!
@@ -118,15 +119,17 @@ pub(crate) fn send_id() -> String {
     crate::encoding::hex(&crate::vault::crypto::random::<16>())
 }
 
-/// What the sender records now: the send's id and its run. Its taint is
-/// `{}`: what a sender read never reaches those it messages.
+/// What the sender records now: the send's id, its run and its taint, as
+/// a record of where the message came from; the taint never reaches those
+/// it messages.
 pub(crate) fn sent(factory: &Factory, sender: &str) -> Sent {
+    let taint = serde_json::to_string(&factory.pipes.taint_of(sender)).unwrap_or_else(|_| "{}".to_owned());
     let inner = factory.lock();
     let runtime = inner.agents.get(sender);
     let sender_run = runtime.and_then(|runtime| runtime.run);
     let name = inner.config.agent(sender).map_or(sender, |agent| agent.name.as_str());
     let origin = runtime.and_then(|runtime| runtime.origin.as_ref()).map(|origin| origin.via(name));
-    Sent { send_id: send_id(), sender_run, taint: "{}".to_owned(), origin }
+    Sent { send_id: send_id(), sender_run, taint, origin }
 }
 
 /// `said`, checked before anything is sent: a known intent, never a
@@ -325,8 +328,8 @@ fn read(factory: &Arc<Factory>, reader: &str, args: &ReadArgs) -> Result<ToolRes
         let none = if args.all { "No agent has sent you a quiet copy." } else { "No unread quiet copies. all: true lists the latest ones again." };
         return Ok(ToolResult::text(none, json!({"copies": []})));
     }
-    // Every copy is given: nothing a sender read reaches its
-    // readers (its `taint` column is kept, `{}` from then on).
+    // Every copy is given: nothing a sender read reaches its readers (its
+    // `taint` column only records it).
     let checked = vec![true; rows.len()];
     let unread: Vec<i64> = rows.iter().filter(|copy| !copy.read).map(|copy| copy.id).collect();
     if !unread.is_empty() {

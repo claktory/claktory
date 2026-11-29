@@ -13,6 +13,7 @@ import 'changelog.dart';
 import 'chats.dart' show ChatView, selectedChat;
 import 'claktory_identity.dart' show claktoryName;
 import 'connections.dart';
+import 'files_on.dart';
 import 'history/export_job.dart' show ReplayJobBanner;
 import 'needs_you_entries.dart' show NeedsYouEntries;
 import 'inbox.dart' show InboxView, needsYouItems;
@@ -1598,38 +1599,42 @@ class _ViewerScreen extends StatelessWidget {
         onBack: onBack,
         onRemove: onClose, // null for a project's file: nothing to remove
       ),
-      child: Builder(
-        builder: (context) {
-          final node = this.node, agentId = this.agentId;
-          Widget viewer(BuildContext context) {
-            // An app's view (C1F) is its own pane; any other leaf a viewer.
-            // The page's header names the app: the view goes without its
-            // own "From" line.
-            final body = leaf.kind == appKind
-                ? ChromeNamesApp(child: AppPane(leaf: leaf))
-                : viewerBody(context, leaf);
-            if (agentId == null || leaf.path.isEmpty) return body;
-            return PhoneReviewBar(
-              agentId: agentId,
-              path: leaf.path,
-              kind: leaf.kind,
-              child: body,
-            );
-          }
+      // An agent's file is on the computer it works on.
+      child: FilesOn.agent(
+        agentId == null ? null : AppScope.of(context).workspace.agent(agentId!),
+        child: Builder(
+          builder: (context) {
+            final node = this.node, agentId = this.agentId;
+            Widget viewer(BuildContext context) {
+              // An app's view (C1F) is its own pane; any other leaf a viewer.
+              // The page's header names the app: the view goes without its
+              // own "From" line.
+              final body = leaf.kind == appKind
+                  ? ChromeNamesApp(child: AppPane(leaf: leaf))
+                  : viewerBody(context, leaf);
+              if (agentId == null || leaf.path.isEmpty) return body;
+              return PhoneReviewBar(
+                agentId: agentId,
+                path: leaf.path,
+                kind: leaf.kind,
+                child: body,
+              );
+            }
 
-          final document = node != null && agentId != null
-              ? ipadDocumentPane(
-                  context,
-                  node,
-                  agentId: agentId,
-                  viewer: viewer,
-                )
-              // A project's file on an iPad: the host, only to read.
-              : node == null && agentId == null
-              ? ipadProjectDocument(context, leaf)
-              : null;
-          return document ?? viewer(context);
-        },
+            final document = node != null && agentId != null
+                ? ipadDocumentPane(
+                    context,
+                    node,
+                    agentId: agentId,
+                    viewer: viewer,
+                  )
+                // A project's file on an iPad: the host, only to read.
+                : node == null && agentId == null
+                ? ipadProjectDocument(context, leaf)
+                : null;
+            return document ?? viewer(context);
+          },
+        ),
       ),
     );
   }

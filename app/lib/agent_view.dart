@@ -1,4 +1,5 @@
 import 'back_to_needs_you.dart' show BackToNeedsYou;
+
 import 'dart:async';
 import 'dart:math' as math;
 
@@ -16,6 +17,7 @@ import 'characters/character.dart';
 import 'connection.dart';
 import 'controls.dart';
 import 'conversation_find.dart' show ConversationFind;
+import 'files_on.dart';
 import 'find.dart' show ClearOfFindBar, FindSessions;
 import 'forms.dart';
 import 'highlights.dart' show Glow;
@@ -199,8 +201,10 @@ class _AgentViewState extends State<AgentView> {
                 otherwise: _working
                     ? WorkingLine(
                         onStop: _stop,
-                        wait: usageWaitLine(agent),
-                        waiting: agent.id,
+                        wait: agentWaitLine(agent, workspace),
+                        // Its computer comes back by itself: nothing to
+                        // try again.
+                        waiting: agent.waitsForComputer ? '' : agent.id,
                       )
                     : const SizedBox.shrink(),
               ),
@@ -305,9 +309,13 @@ class _AgentViewState extends State<AgentView> {
     );
     // On a phone the conversation is the screen: one element for
     // VoiceOver, holding each of its own, none merged into another.
-    return widget._phone
-        ? Semantics(container: true, explicitChildNodes: true, child: view)
-        : view;
+    // Its paths are on the computer it works on.
+    return FilesOn.agent(
+      agent,
+      child: widget._phone
+          ? Semantics(container: true, explicitChildNodes: true, child: view)
+          : view,
+    );
   }
 }
 

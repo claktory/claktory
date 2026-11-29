@@ -1,5 +1,6 @@
 import 'package:factory_app/account.dart' show signInPutOff;
 import 'package:factory_app/backend.dart';
+import 'package:factory_app/card_answer.dart' show UnderHead;
 import 'package:factory_app/controls.dart' show Button, TextField, Toggle;
 import 'package:factory_app/loopback_forward.dart' show linkLauncher;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
@@ -650,7 +651,8 @@ void main() {
   testWidgets("a request like none of the person's secrets: the card is the "
       'form, filled in from it (#360 K2)', (tester) async {
     final harness = Harness(_workspace());
-    final request = resend();
+    // Changed twice by June since it asked.
+    final request = resend()..revision = 3;
     await _show(tester, harness, SecretRequestCard(request));
     expect(find.text('June asks for a secret: Resend'), findsOneWidget);
     // Its settings folded, to edit; the description only inside Edit.
@@ -679,6 +681,8 @@ void main() {
     ).single.decideSecretRequest;
     expect(decided.approve, isTrue);
     expect(decided.requestId, 'r1');
+    // The version the person read, so a newer one isn't taken as approved.
+    expect(decided.revision, 3);
     expect(decided.secretId, isEmpty);
     expect(decided.name, 'Resend mail');
     expect(decided.description, 'Sends mail from claktory.com');
@@ -975,6 +979,18 @@ void main() {
     SecretRequest approval() => resend()
       ..adminAgentId = 'mike'
       ..adminCanChoose = true;
+
+    testWidgets('under a head that names June, the title says what it asks '
+        'without her name again', (tester) async {
+      final harness = Harness(_workspace());
+      await _show(
+        tester,
+        harness,
+        UnderHead(child: SecretRequestCard(approval())),
+      );
+      expect(find.text('Needs a secret: Resend'), findsOneWidget);
+      expect(find.textContaining('June needs'), findsNothing);
+    });
 
     testWidgets('nothing fits and no link: the form folded, Ask Mike leads '
         "and approves it, the note going to Mike (#707)", (tester) async {

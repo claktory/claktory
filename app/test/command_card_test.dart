@@ -69,7 +69,7 @@ void main() {
   testWidgets("Claktory's heading and the command above June's reason; "
       'Execute runs it, confirmed, with no reply to make', (tester) async {
     final harness = await _show(tester, _card());
-    expect(find.text('June asks to run a command'), findsOneWidget);
+    expect(find.text('June asks to run a command'), findsNothing);
     expect(find.text("Run this command on Matt's Mac Studio?"), findsOneWidget);
     expect(find.text('ls -la'), findsOneWidget);
     expect(find.bySemanticsLabel('Copy command'), findsOneWidget);

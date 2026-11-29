@@ -13,16 +13,81 @@
 // and its output, on the card only (never in History).
 import 'dart:async';
 
+import 'package:flutter/semantics.dart';
 import 'package:flutter/widgets.dart';
 
+import 'backend.dart';
 import 'controls.dart';
 import 'copy_button.dart';
+import 'devices.dart' show thisDeviceKind;
 import 'identity.dart';
 import 'markdown.dart';
+import 'mobile/haptics.dart';
+import 'mobile/header.dart';
 import 'mobile/metrics.dart';
+import 'mobile/navigation.dart';
 import 'protocol/factory/v1/factory.pb.dart';
 import 'scope.dart';
 import 'visible_codes.dart' show proseCodes, visibleCodes;
+
+/// On a device other than the computer an Execute card's command runs on,
+/// under its heading: it runs there.
+String get commandElsewhereText =>
+    'It runs there, not on this $thisDeviceKind.';
+
+/// Whether [command] runs on the computer this app is on: the app beside
+/// its Claktory, for a command on that computer, not one an agent placed on
+/// another computer asks for.
+bool commandRunsHere(Backend backend, AskCommand command) {
+  if (!backend.localBackend || backend.target != null) return false;
+  final home = backend.workspace.workspace.remote.machine;
+  return home.isEmpty || command.machine.isEmpty || command.machine == home;
+}
+
+/// The Execute requests run from this device that stay in Needs you,
+/// showing their run, until the person is done with them (Done, or leaving
+/// Needs you), by their Needs you key ('agent:kai/7'): what a command does
+/// is seen where it was asked. Held as Execute is sent, so a request never
+/// leaves before its run shows.
+class CommandRunsShown extends ChangeNotifier {
+  CommandRunsShown._();
+
+  static final _of = Expando<CommandRunsShown>();
+
+  static CommandRunsShown of(Backend backend) =>
+      _of[backend] ??= CommandRunsShown._();
+
+  final _keys = <String>{};
+
+  bool shows(String key) => _keys.contains(key);
+
+  void hold(String key) {
+    if (_keys.add(key)) notifyListeners();
+  }
+
+  /// Done with it: it leaves Needs you as an answered request does.
+  void done(String key) {
+    if (_keys.remove(key)) notifyListeners();
+  }
+
+  /// Needs you left: none stays for when it's opened again.
+  void clear() {
+    if (_keys.isEmpty) return;
+    _keys.clear();
+    notifyListeners();
+  }
+}
+
+/// How often a run shown in Needs you is fetched again while it goes.
+const commandRunFetchEvery = Duration(milliseconds: 1500);
+
+/// The line over Done once a command was run from here: what its agent
+/// sees, and, while it runs, that leaving doesn't stop it.
+String commandRunsOnText(AskCommand command, String name) =>
+    command.run.state == CommandRunState.COMMAND_RUN_STATE_RUNNING ||
+        !command.hasRun()
+    ? '$name sees what it prints. It keeps running if you leave.'
+    : '$name sees what it printed.';
 
 /// Claktory's heading on an Execute card.
 String commandHeading(AskCommand command) => command.machine.isEmpty
@@ -86,6 +151,7 @@ class CommandFacts extends StatelessWidget {
     required this.ask,
     required this.name,
     required this.muted,
+    this.compact = false,
   });
 
   final AskPerson ask;
@@ -94,21 +160,68 @@ class CommandFacts extends StatelessWidget {
   /// Dismissed or taken back: the heading no longer asks.
   final bool muted;
 
+  /// Run from here and showing its run: the command in one muted line
+  /// under the heading, the rest left to the run.
+  final bool compact;
+
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
     final type = TypeScale.of(context);
     final command = ask.command;
     final limit = command.timeoutSeconds;
+    final heading = Text(
+      commandHeading(command),
+      style: type.emphasis.copyWith(
+        color: muted ? palette.textMuted : palette.text,
+      ),
+    );
+    if (compact) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          heading,
+          const SizedBox(height: Space.xs),
+          Text(
+            visibleCodes(command.command.trim()),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: type.code.copyWith(color: palette.textMuted),
+          ),
+        ],
+      );
+    }
+    final here = commandRunsHere(AppScope.of(context), command);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text(
-          commandHeading(command),
-          style: type.emphasis.copyWith(
-            color: muted ? palette.textMuted : palette.text,
+        heading,
+        // Read before Execute: the heading names the computer, and a tap
+        // on a phone would otherwise read as running it on the phone.
+        if (!here) ...[
+          const SizedBox(height: Space.xs),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 3),
+                child: ExtensionGlyph(
+                  icon: 'monitor',
+                  name: '',
+                  color: palette.textMuted,
+                  size: 14 * glyphGrowth(context),
+                ),
+              ),
+              const SizedBox(width: Space.xs + 2),
+              Expanded(
+                child: Text(
+                  commandElsewhereText,
+                  style: type.body.copyWith(color: palette.textMuted),
+                ),
+              ),
+            ],
           ),
-        ),
+        ],
         const SizedBox(height: Space.s),
         CommandBlock(command.command, label: 'Copy command'),
         const SizedBox(height: Space.xs),
@@ -258,22 +371,29 @@ class CommandRunView extends StatelessWidget {
   /// How tall its output gets before it scrolls: about 20 lines.
   static const outputHeight = 320.0;
 
+  /// How many of its last lines a phone shows in the page's own scroll,
+  /// the rest under Show all.
+  static const phoneLines = 20;
+
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
     final type = TypeScale.of(context);
     final run = command.run;
     final running = run.state == CommandRunState.COMMAND_RUN_STATE_RUNNING;
-    final failed =
-        run.state == CommandRunState.COMMAND_RUN_STATE_FAILED_TO_START ||
-        run.state == CommandRunState.COMMAND_RUN_STATE_INTERRUPTED ||
-        run.state == CommandRunState.COMMAND_RUN_STATE_TIMED_OUT ||
-        (run.state == CommandRunState.COMMAND_RUN_STATE_EXITED &&
-            run.exitCode != 0);
-    final backend = AppScope.of(context);
+    final failed = commandRunFailed(run);
     // The app on the computer the command runs on: the sensor is right
     // there, and only its own run should have it touched.
-    final here = backend.localBackend && backend.target == null;
+    final here = commandRunsHere(AppScope.of(context), command);
+    // As printed, less its terminal codes (colors, titles), with every
+    // hidden or reordering character by its code, so nothing in it can
+    // make a failure read as a success.
+    final output = visibleCodes(withoutTerminalCodes(run.output));
+    final phone = isPhoneLayout(context);
+    final lines = output.endsWith('\n')
+        ? output.substring(0, output.length - 1).split('\n')
+        : output.split('\n');
+    final cut = phone && lines.length > phoneLines;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -317,7 +437,7 @@ class CommandRunView extends StatelessWidget {
         ],
         if (run.output.isNotEmpty) ...[
           const SizedBox(height: Space.s),
-          if (run.outputTruncated)
+          if (run.outputTruncated || cut)
             Padding(
               padding: const EdgeInsets.only(bottom: Space.xs),
               child: Text(
@@ -325,15 +445,100 @@ class CommandRunView extends StatelessWidget {
                 style: type.caption.copyWith(color: palette.textFaint),
               ),
             ),
-          // The end first, where what it printed last is.
-          // As printed, less its terminal codes (colors, titles), with every
-          // hidden or reordering character by its code, so nothing in it can
-          // make a failure read as a success.
-          MonoBlock(
-            visibleCodes(withoutTerminalCodes(run.output)),
-            maxHeight: outputHeight,
+          // What people paste, an error's above all.
+          CopyCorner(
+            text: output,
+            label: 'Copy output',
+            always: true,
+            // On a phone its last lines in the page's own scroll, never a
+            // box scrolling inside it; elsewhere the end first, where what
+            // it printed last is.
+            child: MonoBlock(
+              cut
+                  ? lines.sublist(lines.length - phoneLines).join('\n')
+                  : output,
+              maxHeight: phone ? null : outputHeight,
+              sideways: true,
+              end: Space.s + copyGutter(context),
+            ),
           ),
+          if (cut)
+            Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: Padding(
+                padding: const EdgeInsets.only(top: Space.xs),
+                child: Button(
+                  label: 'Show all',
+                  onPressed: () => _showAll(context, output),
+                ),
+              ),
+            ),
         ],
+      ],
+    );
+  }
+
+  /// The whole output on a page of its own, over the request.
+  void _showAll(BuildContext context, String output) {
+    final routes = PhoneRoutes.of(context);
+    if (routes == null) return;
+    unawaited(
+      routes.push<void>(
+        PhoneRoute(
+          id: 'command-output:${command.command.hashCode}',
+          builder: (context) => _OutputPage(output: output),
+        ),
+      ),
+    );
+  }
+}
+
+/// Whether [run] went wrong: it couldn't start, was stopped, ran too long,
+/// or exited with a code other than 0.
+bool commandRunFailed(CommandRun run) =>
+    run.state == CommandRunState.COMMAND_RUN_STATE_FAILED_TO_START ||
+    run.state == CommandRunState.COMMAND_RUN_STATE_INTERRUPTED ||
+    run.state == CommandRunState.COMMAND_RUN_STATE_TIMED_OUT ||
+    (run.state == CommandRunState.COMMAND_RUN_STATE_EXITED &&
+        run.exitCode != 0);
+
+/// A run's whole output on a phone, on a page of its own: Back goes back
+/// to the request.
+class _OutputPage extends StatelessWidget {
+  const _OutputPage({required this.output});
+
+  final String output;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        PhoneHeader(
+          leading: HeaderButton.back(
+            onTap: () => PhoneRoutes.of(context)?.pop<void>(),
+          ),
+          title: Text(
+            'Output',
+            style: PhoneType.emphasis.copyWith(color: palette.text),
+          ),
+        ),
+        Expanded(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(Space.l),
+            child: CopyCorner(
+              text: output,
+              label: 'Copy output',
+              always: true,
+              child: MonoBlock(
+                output,
+                sideways: true,
+                end: Space.s + copyGutter(context),
+              ),
+            ),
+          ),
+        ),
       ],
     );
   }
@@ -349,10 +554,16 @@ class MonoBlock extends StatelessWidget {
     this.maxHeight,
     this.numbered = false,
     this.end = Space.m,
+    this.sideways = false,
   });
 
   final String text;
   final double? maxHeight;
+
+  /// Its lines kept as printed, scrolling sideways in a narrow place
+  /// rather than wrapping mid-token: a program's output, aligned in
+  /// columns.
+  final bool sideways;
 
   /// The room on its right, past its lines.
   final double end;
@@ -368,9 +579,14 @@ class MonoBlock extends StatelessWidget {
     final lines = text.split('\n');
     final gutter = '${lines.length}'.length;
     final body = Padding(
-      padding: EdgeInsets.fromLTRB(Space.m, Space.s + 2, end, Space.s + 2),
+      padding: EdgeInsets.fromLTRB(
+        Space.m,
+        Space.s + 2,
+        sideways ? Space.m : end,
+        Space.s + 2,
+      ),
       child: !numbered
-          ? Text(text, style: style)
+          ? Text(text, style: style, softWrap: !sideways)
           : Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -399,12 +615,31 @@ class MonoBlock extends StatelessWidget {
         borderRadius: BorderRadius.circular(Radii.panel),
         border: Border.all(color: palette.hairline),
       ),
-      child: maxHeight == null
-          ? body
-          : ConstrainedBox(
-              constraints: BoxConstraints(maxHeight: maxHeight!),
-              child: SingleChildScrollView(reverse: true, child: body),
-            ),
+      child: switch ((
+        // Its lines go under nothing: they end short of what's on its
+        // right (a copy button), and scroll there.
+        sideways
+            ? Padding(
+                padding: EdgeInsets.only(right: end - Space.m),
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  primary: false,
+                  child: body,
+                ),
+              )
+            : body,
+        maxHeight,
+      )) {
+        (final shown, null) => shown,
+        (final shown, final most?) => ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: most),
+          child: SingleChildScrollView(
+            reverse: true,
+            primary: false,
+            child: shown,
+          ),
+        ),
+      },
     );
   }
 }
@@ -438,7 +673,33 @@ class _RunLineState extends State<_RunLine> {
   @override
   void didUpdateWidget(_RunLine old) {
     super.didUpdateWidget(old);
+    if (old.running && !widget.running) _ended();
     _sync();
+  }
+
+  /// Said once as it ends ("Finished", "Exited with code 1"), never each
+  /// second of its count; and, on a phone with its request in front, felt.
+  void _ended() {
+    final said = commandRunLine(widget.command).split(' · ').first;
+    if (said.isNotEmpty) {
+      unawaited(
+        SemanticsService.sendAnnouncement(
+          View.of(context),
+          said,
+          Directionality.of(context),
+        ),
+      );
+    }
+    final inFront =
+        (ModalRoute.of(context)?.isCurrent ?? true) &&
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.paused &&
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.hidden;
+    if (!inFront || !isPhoneLayout(context)) return;
+    unawaited(
+      commandRunFailed(widget.command.run)
+          ? Haptics.warning()
+          : Haptics.success(),
+    );
   }
 
   void _sync() {

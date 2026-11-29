@@ -424,6 +424,9 @@ class _PaneLayoutState extends State<PaneLayout> {
   /// dialogs and menus still float above it.
   final _portal = OverlayPortalController();
 
+  /// The layout here, kept as the expanded pane's portal comes and goes.
+  final _body = GlobalKey();
+
   /// The whole layout: as last changed here until the backend has it.
   ViewNode get _full => _sent ?? layoutOf(widget.agent);
 
@@ -521,12 +524,6 @@ class _PaneLayoutState extends State<PaneLayout> {
   }
 
   @override
-  void initState() {
-    super.initState();
-    _portal.show();
-  }
-
-  @override
   void didUpdateWidget(PaneLayout old) {
     super.didUpdateWidget(old);
     if (old.agent.id != widget.agent.id) {
@@ -551,9 +548,8 @@ class _PaneLayoutState extends State<PaneLayout> {
     final focus = id ?? '';
     // Over whatever floats in the window now (a hover card, say).
     if (id != null) {
-      _portal
-        ..hide()
-        ..show();
+      if (_portal.isShowing) _portal.hide();
+      _portal.show();
     }
     setState(() => _sentFocus = focus);
     fireAndLog(
@@ -613,36 +609,14 @@ class _PaneLayoutState extends State<PaneLayout> {
     _holdBack(expanded != null || (_panesTakeBack && projection == null));
     if (expanded == null) _before = null;
     final before = expanded == null ? null : (_before ??= ids);
-    // A portal made afresh, after the conversation was alone (every pane
-    // closed: a review answered), starts hidden, since its shown state
-    // went with the one before: shown again, as initState does, or a pane
-    // expanded now (Review's file) is a blank until a relaunch (D1).
-    if (!_portal.isShowing) _portal.show();
-    return OverlayPortal(
-      controller: _portal,
-      overlayChildBuilder: (context) => expanded == null
-          ? const SizedBox.shrink()
-          : ExpandedPane(
-              agent: widget.agent,
-              opened: [
-                for (final leaf in leaves(full))
-                  if (!before!.contains(leaf.id)) leaf.leaf,
-              ],
-              onBack: () => _expand(null),
-              child: _pane(
-                full,
-                null,
-                leaves(full).firstWhere((leaf) => leaf.id == expanded),
-                chat,
-                expanded: true,
-              ),
-            ),
-      // Under a pane expanded over it, VoiceOver reads only the pane: the
-      // panes here are hidden, and the block hides what the window drew
-      // before them (the agent's header and its Find, the sidebar), as a
-      // modal barrier does (Squalo's ST14). Here, not in the pane: the
-      // pane is read where its OverlayPortal is, so this place must stay,
-      // or the pane goes with it (Zucchero's row 665).
+    // Under a pane expanded over it, VoiceOver reads only the pane: the
+    // panes here are hidden, and the block hides what the window drew
+    // before them (the agent's header and its Find, the sidebar), as a
+    // modal barrier does. Here, not in the pane: the pane is read where
+    // its OverlayPortal is, so this place must stay, or the pane goes
+    // with it.
+    final body = KeyedSubtree(
+      key: _body,
       child: BlockSemantics(
         blocking: expanded != null,
         child: ExcludeSemantics(
@@ -664,6 +638,34 @@ class _PaneLayoutState extends State<PaneLayout> {
                 ),
         ),
       ),
+    );
+    // The portal is there only while a pane is expanded, and not under a
+    // first-launch step (CoveredByStep): its place in the window's overlay
+    // stays in the semantics tree even with nothing to show, or with what
+    // holds it here left out, and Windows refuses a tree with a node
+    // nothing holds. [body] keeps its state as the portal comes and goes.
+    if (expanded == null || CoveredByStep.of(context)) return body;
+    // A portal made afresh starts hidden: shown before it's built, or a
+    // pane expanded now (Review's file) is a blank until a relaunch.
+    if (!_portal.isShowing) _portal.show();
+    return OverlayPortal(
+      controller: _portal,
+      overlayChildBuilder: (context) => ExpandedPane(
+        agent: widget.agent,
+        opened: [
+          for (final leaf in leaves(full))
+            if (!before!.contains(leaf.id)) leaf.leaf,
+        ],
+        onBack: () => _expand(null),
+        child: _pane(
+          full,
+          null,
+          leaves(full).firstWhere((leaf) => leaf.id == expanded),
+          chat,
+          expanded: true,
+        ),
+      ),
+      child: body,
     );
   }
 

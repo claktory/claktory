@@ -42,6 +42,7 @@ use base64::engine::general_purpose::STANDARD;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
+use crate::browser_host::MAC_BROWSER_APP as BROWSER_APP;
 use crate::home::Home;
 use crate::update::{VERSION, latest, plain};
 
@@ -98,6 +99,7 @@ pub fn public_key(base64: &str) -> Option<VerifyingKey> {
 pub fn requires_signature(url: &str) -> bool {
     !url.trim_start().starts_with("file://")
 }
+
 
 /// Checks `sidecar` (`<key id>:<base64 signature>`) is a signature of the
 /// manifest's exact bytes by one of `keys`. Err says why not.
@@ -508,17 +510,25 @@ async fn remove_all(path: &Path) {
     }
 }
 
-/// The app bundle in a release folder (Factory.app; Factory Dev.app in a dev
-/// Factory's).
-async fn find_app(dir: &Path) -> std::io::Result<Option<PathBuf>> {
+/// The app bundles at the top of a release folder, sorted.
+async fn apps(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut apps = Vec::new();
     let mut entries = tokio::fs::read_dir(dir).await?;
     while let Some(entry) = entries.next_entry().await? {
         let path = entry.path();
         if path.extension().is_some_and(|extension| extension == "app") && entry.file_type().await?.is_dir() {
-            return Ok(Some(path));
+            apps.push(path);
         }
     }
-    Ok(None)
+    apps.sort();
+    Ok(apps)
+}
+
+/// The app among `apps`: Factory.app, or Factory Dev.app in a dev
+/// Factory's; else the first that isn't Claktory Browser.app.
+fn main_app(apps: &[PathBuf]) -> Option<&PathBuf> {
+    let named = |name: &str| apps.iter().find(|app| app.file_name().is_some_and(|file| file == name));
+    named("Factory.app").or_else(|| named("Factory Dev.app")).or_else(|| apps.iter().find(|app| app.file_name().is_none_or(|name| name != BROWSER_APP)))
 }
 
 /// A release's channel, as one backend checks it.
@@ -732,10 +742,18 @@ impl Channel {
                 }
                 command
             };
-            let Some(app) = find_app(partial).await? else { return Err(rejected("it has no app".into())) };
-            let verify = codesign(true).arg(&app).output().await?;
-            if !verify.status.success() {
-                return Err(rejected(format!("its app's signature doesn't verify: {}", String::from_utf8_lossy(&verify.stderr).trim())));
+            // Every app in it, the app first: Claktory Browser.app beside
+            // it (a bad one is a refused release, never a daemon launchd
+            // turns away once it's in), and any other an update could put in.
+            let apps = apps(partial).await?;
+            let Some(app) = main_app(&apps) else { return Err(rejected("it has no app".into())) };
+            for each in std::iter::once(app).chain(apps.iter().filter(|each| *each != app)) {
+                let verify = codesign(true).arg(each).output().await?;
+                if !verify.status.success() {
+                    let name = each.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                    let label = if each == app { "app".to_owned() } else if name == BROWSER_APP { "Claktory Browser".to_owned() } else { name };
+                    return Err(rejected(format!("its {label}'s signature doesn't verify: {}", String::from_utf8_lossy(&verify.stderr).trim())));
+                }
             }
             if team.is_some() {
                 let verify = codesign(false).arg(partial.join("factoryd")).output().await?;

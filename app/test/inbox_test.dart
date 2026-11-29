@@ -1,6 +1,6 @@
 import 'package:factory_app/ask_card.dart';
-import 'package:factory_app/controls.dart' show Button, CloseGlyph, Pressable;
-import 'package:factory_app/identity.dart' show Palette;
+import 'package:factory_app/card_answer.dart' show UnderHead;
+import 'package:factory_app/controls.dart' show Button, CloseGlyph;
 import 'package:factory_app/inbox.dart';
 import 'package:factory_app/message_box.dart' show MessageBox;
 import 'package:factory_app/name_role_line.dart';
@@ -8,6 +8,7 @@ import 'package:factory_app/needs_you_history.dart' show NeedsYouHistoryList;
 import 'package:factory_app/selection.dart' show CopyMenu;
 import 'package:factory_app/pipes.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
+import 'package:factory_app/review_tile.dart' show ReviewRowButton;
 import 'package:factory_app/scope.dart';
 import 'package:factory_app/transcript.dart' show ProposalCard;
 import 'package:factory_app/update.dart';
@@ -231,13 +232,21 @@ void main() {
       );
       expect(name, findsOneWidget);
       expect(find.textContaining('12 min', findRichText: true), findsOneWidget);
-      final goTo = find.byKey(const ValueKey('needs-you-go-to-pipe'));
+      final goTo = find.byKey(const ValueKey('needs-you-go-to'));
       expect(goTo, findsNothing, reason: 'only once opened');
 
       await tester.tap(name);
       await pumpFrames(tester);
       await settle(tester);
       expect(find.byType(PipeLoopCard), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(NeedsYouList),
+          matching: find.text(pipeLoopTitle),
+        ),
+        findsOneWidget,
+        reason: "the card's title, once, not also the row's line",
+      );
       expect(goTo, findsOneWidget);
       // Its head's, never also a link under the card.
       expect(find.bySemanticsLabel('Go to pipe'), findsOneWidget);
@@ -271,6 +280,123 @@ void main() {
       await tester.tap(goTo);
       await settle(tester);
       expect(harness.last.selectPipe.pipeId, 'pipe1');
+      semantics.dispose();
+    });
+  }
+
+  testWidgets("a pipe's held and unanswered messages, opened under their "
+      "pipe's head, say what they ask once, in the card", (tester) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final harness = Harness(
+      _workspace(
+        pipes: [
+          Pipe(
+            id: 'pipe1',
+            name: 'Acme launch',
+            projectId: 'p1',
+            state: PipeState.PIPE_STATE_OPEN,
+            peer: PipePeer(ownerName: 'Ana', claktoryName: "Ana's Claktory"),
+            waitingSeqs: [Int64(4)],
+            unansweredSeqs: [Int64(5)],
+          ),
+        ],
+      ),
+    );
+    harness.backend.pipeMessagesById
+      ..['pipe1/4'] = PipeMessage(
+        seq: Int64(4),
+        text: 'Can you send the deck?',
+        author: PipeAuthor(
+          kind: PipeAuthorKind.PIPE_AUTHOR_KIND_THEIR_AGENT,
+          name: 'Bo',
+        ),
+        state: PipeMessageState.PIPE_MESSAGE_STATE_HELD_INCOMING,
+        timestampMs: Int64(now - 5 * 60000),
+      )
+      ..['pipe1/5'] = PipeMessage(
+        seq: Int64(5),
+        text: 'Anyone there?',
+        author: PipeAuthor(
+          kind: PipeAuthorKind.PIPE_AUTHOR_KIND_THEIR_AGENT,
+          name: 'Bo',
+        ),
+        timestampMs: Int64(now - 3 * 60000),
+      );
+    await harness.show(tester, size: const Size(1200, 900));
+    await settle(tester);
+    harness.page.value = AppPage.inbox;
+    await pumpFrames(tester);
+    await settle(tester);
+
+    const held = "Let in a message from Ana's Claktory?";
+    await tester.tap(find.textContaining(held, findRichText: true).first);
+    await pumpFrames(tester);
+    await settle(tester);
+    expect(find.byType(PipeHeldCard), findsOneWidget);
+    expect(find.textContaining(held, findRichText: true), findsOneWidget);
+    expect(
+      find.textContaining('Can you send the deck?', findRichText: true),
+      findsOneWidget,
+      reason: 'the message once, in its bubble',
+    );
+    await tester.tap(find.textContaining(held, findRichText: true).first);
+    await pumpFrames(tester);
+    await settle(tester);
+
+    await tester.tap(find.textContaining('Anyone there?', findRichText: true));
+    await pumpFrames(tester);
+    await settle(tester);
+    expect(find.byType(PipeUnansweredCard), findsOneWidget);
+    expect(find.text(pipeUnanswered), findsOneWidget);
+    expect(
+      find.textContaining('Anyone there?', findRichText: true),
+      findsOneWidget,
+    );
+  });
+
+  for (final large in [false, true]) {
+    testWidgets("a closed review row has its own Review, filled, beside the "
+        'title (under it at the largest text), also an action for '
+        'VoiceOver${large ? ', large' : ''}', (tester) async {
+      final semantics = tester.ensureSemantics();
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      if (large) tester.platformDispatcher.textScaleFactorTestValue = 3;
+      addTearDown(() {
+        debugDefaultTargetPlatformOverride = null;
+        tester.platformDispatcher.clearTextScaleFactorTestValue();
+      });
+      final harness = Harness(_workspace(june: [7]));
+      harness.backend.entriesById['june/7'] = _ask(7)
+        ..askPerson.title = 'Review the menu'
+        ..askPerson.reviewPath = '/Users/me/factory/menu.md';
+      await harness.show(tester, size: const Size(1200, 900));
+      await settle(tester);
+      harness.page.value = AppPage.inbox;
+      await pumpFrames(tester);
+      await settle(tester);
+      final title = find.text('Review the menu');
+      final review = find.widgetWithText(Button, 'Review');
+      expect(review, findsOneWidget);
+      expect(tester.widget<Button>(review).filled, isTrue);
+      if (large) {
+        expect(
+          tester.getTopLeft(review).dy,
+          greaterThan(tester.getBottomLeft(title).dy),
+        );
+      } else {
+        expect(
+          tester.getTopLeft(review).dx,
+          greaterThan(tester.getTopRight(title).dx),
+        );
+      }
+      final row = tester.getSemantics(
+        find.ancestor(of: title, matching: find.byType(Semantics)).first,
+      );
+      expect(row.getSemanticsData().customSemanticsActionIds, isNotEmpty);
+      // Opened, the card's own tile has it: none on the row.
+      await tester.tap(title);
+      await pumpFrames(tester);
+      expect(find.byType(ReviewRowButton), findsNothing);
       semantics.dispose();
     });
   }
@@ -654,20 +780,29 @@ void main() {
     expect(decided.proposalId, 'prop4');
     expect(decided.approve, isFalse);
 
-    // Opened, its card's own buttons are the chat's too.
+    // Opened, the row is its card's head: the card has no frame of its own
+    // (UnderHead), its line gives way to the card's own words, and Go to
+    // chat is a filled button there, no link under the card.
     await tester.tap(find.text('To Rivet: Add a designer agent'));
     await settle(tester);
+    expect(find.byType(ProposalCard), findsOneWidget);
+    expect(
+      find.ancestor(
+        of: find.byType(ProposalCard),
+        matching: find.byType(UnderHead),
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('To Rivet: Add a designer agent'), findsNothing);
+    final goTo = find.byKey(const ValueKey('needs-you-go-to'));
+    expect(tester.widget<Button>(goTo).filled, isTrue);
+    expect(find.text('Go to chat'), findsOneWidget);
+    expect(
+      tester.getBottomLeft(goTo).dy,
+      lessThanOrEqualTo(tester.getTopLeft(find.byType(ProposalCard)).dy),
+    );
     await tester.ensureVisible(find.text('Go to chat'));
     await settle(tester);
-    expect(find.byType(ProposalCard), findsOneWidget);
-    // It reads as a link at rest, before the pointer finds it: underlined,
-    // in the muted text color.
-    final palette = Palette.of(tester.element(find.text('Go to chat')));
-    final link = tester.widget<Text>(find.text('Go to chat')).style!;
-    expect(link.decoration, TextDecoration.underline);
-    expect(link.color, palette.textMuted);
-    expect(link.decorationColor, palette.textMuted);
-    expect(link.fontWeight, FontWeight.w500);
 
     await tester.tap(find.text('Go to chat'));
     await settle(tester);
@@ -675,8 +810,8 @@ void main() {
     expect(find.byType(InboxView), findsNothing);
   });
 
-  testWidgets("on an iPad, Needs you's links are a finger's height and "
-      'underlined, with no pointer to find them', (tester) async {
+  testWidgets("on an iPad, an opened request's Go to chat is a finger's "
+      'height and filled, with no pointer to find it', (tester) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
     final chat = Chat(id: 'chat1', title: 'Trip', waitingSeqs: [Int64(4)]);
@@ -688,13 +823,11 @@ void main() {
     await settle(tester);
     await tester.tap(find.text('To Rivet: Add a designer agent'));
     await settle(tester);
-    final open = find.text('Go to chat');
-    await tester.ensureVisible(open);
+    final goTo = find.byKey(const ValueKey('needs-you-go-to'));
+    await tester.ensureVisible(goTo);
     await settle(tester);
-    final link = tester.widget<Text>(open).style!;
-    expect(link.decoration, TextDecoration.underline);
-    final target = find.ancestor(of: open, matching: find.byType(Pressable));
-    expect(tester.getSize(target.first).height, greaterThanOrEqualTo(44));
+    expect(tester.widget<Button>(goTo).filled, isTrue);
+    expect(tester.getSize(goTo).height, greaterThanOrEqualTo(44));
     debugDefaultTargetPlatformOverride = null;
   });
 

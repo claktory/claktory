@@ -3,7 +3,7 @@ import 'package:flutter/widgets.dart';
 import 'characters/character.dart';
 import 'controls.dart';
 import 'identity.dart';
-import 'mobile/metrics.dart' show Touch;
+import 'mobile/metrics.dart' show Touch, glyphWithText;
 import 'mobile/platform_policy.dart' show PhonePlatformPolicy;
 import 'protocol/factory/v1/factory.pb.dart';
 import 'scope.dart';
@@ -84,10 +84,13 @@ class TeamActivity extends StatelessWidget {
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    if (count > 0)
-                      const LiveDot()
-                    else
-                      Dot(color: palette.textFaint),
+                    _grown(
+                      context,
+                      touch,
+                      count > 0
+                          ? const LiveDot()
+                          : Dot(color: palette.textFaint),
+                    ),
                     const SizedBox(width: Space.xs),
                     Text(
                       '$count/$total',
@@ -109,6 +112,10 @@ class TeamActivity extends StatelessWidget {
     );
   }
 }
+
+/// The badge's dot, [touch] grown with the text as the touch glyphs are.
+Widget _grown(BuildContext context, bool touch, Widget dot) =>
+    touch ? glyphWithText(context, dot, size: 6) : dot;
 
 /// Who's working: the count, then each working agent (its character and
 /// name), the first [TeamActivity.named] of them, and what a click does.

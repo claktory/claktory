@@ -2,17 +2,22 @@ import 'dart:async';
 import 'dart:io' show FileSystemException;
 
 import 'package:flutter/foundation.dart' show defaultTargetPlatform;
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:url_launcher/url_launcher.dart' show LaunchMode, launchUrl;
 
 import 'avatar.dart';
 import 'approve_elsewhere.dart';
+import 'agent_paths.dart' show AgentFiles, FilesOf;
 import 'backend.dart';
 import 'card_answer.dart';
 import 'card_files.dart';
 import 'characters/character.dart';
 import 'command_card.dart';
+import 'files_on.dart';
+import 'inbox.dart' show NeedsYouItem;
+import 'needs_you_entries.dart' show NeedsYouEntries;
 import 'review_tile.dart' show ReviewFileTile;
 import 'controls.dart';
 import 'errands/tab_screens.dart' show showCheckView;
@@ -51,7 +56,7 @@ import 'mobile/presentation.dart' show SheetAction, showActions;
 import 'protocol/factory/v1/factory.pb.dart';
 import 'review_answer.dart' show rememberReviewReturn, rememberReviewTalk;
 import 'scope.dart';
-import 'selection.dart' show SelectableArea;
+import 'selection.dart' show SelectableArea, Unselectable;
 import 'taint_label.dart';
 import 'visible_codes.dart' show proseCodes;
 import 'needs_you_focus.dart' show openOverStage;
@@ -290,8 +295,12 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
   @override
   void dispose() {
     _copied?.cancel();
+    _runFetch?.cancel();
     _backend?.connected.removeListener(_connectedChanged);
     _backend?.attachments.removeListener(_filesChanged);
+    if (_backend case final backend?) {
+      CommandRunsShown.of(backend).removeListener(_runsShownChanged);
+    }
     // The draft stays with the card's key, for wherever it shows next.
     _listened?.removeListener(_typing);
     _focus.dispose();
@@ -434,6 +443,7 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
     int? talkSeen,
     bool confirmed = false,
     String? reason,
+    String choice = '',
   }) async {
     if (!await _wordsIn()) return;
     // A no's reason from focus mode's dock goes with what's typed. Execute
@@ -474,6 +484,7 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
         talkSeen: talk,
         from: widget.from,
         confirmed: confirmed,
+        choice: choice,
         // Its files (#511); none with Execute, which has no field.
         attachments: confirmed || done ? const [] : await _files(backend),
       ),
@@ -485,10 +496,13 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
         talkSeen: talk,
         confirmed: confirmed,
         reason: reason,
+        choice: choice,
       ),
       again: again,
       said: text.isNotEmpty
           ? text
+          : choice.isNotEmpty
+          ? choice
           : step != null
           ? (dismiss ? "Can't do this" : 'Done')
           : dismiss
@@ -500,6 +514,35 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
           : done
           ? 'Done'
           : 'Approve',
+    );
+  }
+
+  /// Answers a question with one of its [choice]s, what's typed going
+  /// with it as the comment.
+  Future<void> _choose(String choice) =>
+      _answer(dismiss: false, choice: choice);
+
+  /// A question's choices, in its agent's order: each a full-width button
+  /// that answers it at once. On focus mode's stage a digit picks one too,
+  /// its tooltip saying which.
+  Widget _choiceButtons(String name) {
+    final choices = widget.ask.choices;
+    final keys = bareInDock && !touchFirst(context);
+    final open = !_busy && _pendingAsk(widget.ask);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (final (i, choice) in choices.indexed) ...[
+          if (i > 0) const SizedBox(height: Space.s),
+          _ChoiceButton(
+            label: choice,
+            semanticLabel: '$choice, choice ${i + 1} of ${choices.length}',
+            hint: 'Answers $name at once.',
+            tip: keys ? 'Answer · ${i + 1}' : null,
+            onPressed: open ? () => unawaited(_choose(choice)) : null,
+          ),
+        ],
+      ],
     );
   }
 
@@ -619,10 +662,61 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
     if (identical(backend, _backend)) return;
     _backend?.connected.removeListener(_connectedChanged);
     _backend?.attachments.removeListener(_filesChanged);
+    if (_backend case final old?) {
+      CommandRunsShown.of(old).removeListener(_runsShownChanged);
+    }
     _backend = backend
       ..connected.addListener(_connectedChanged)
       ..attachments.addListener(_filesChanged);
+    CommandRunsShown.of(backend).addListener(_runsShownChanged);
     _listen();
+  }
+
+  /// Its Needs you key ('agent:kai/7').
+  String get _itemKey => 'agent:${widget.agentId}/${widget.seq}';
+
+  /// An Execute request run from here, in Needs you until the person is
+  /// done with it: its run shows where it was asked, with Done.
+  bool get _runShown {
+    final backend = _backend;
+    return widget.ask.hasCommand() &&
+        widget.from == AskAnsweredFrom.ASK_ANSWERED_FROM_NEEDS_YOU &&
+        backend != null &&
+        CommandRunsShown.of(backend).shows(_itemKey);
+  }
+
+  void _runsShownChanged() {
+    if (mounted) setState(() {});
+  }
+
+  /// While a run shown here goes, its card fetched again: the Claktory
+  /// sends a run as it goes only to the conversation showing.
+  Timer? _runFetch;
+
+  void _followRun() {
+    final ask = widget.ask;
+    final going =
+        _runShown &&
+        !ask.withdrawn &&
+        (!ask.command.hasRun() ||
+            ask.command.run.state == CommandRunState.COMMAND_RUN_STATE_RUNNING);
+    if (!going) {
+      _runFetch?.cancel();
+      _runFetch = null;
+      return;
+    }
+    _runFetch ??= Timer.periodic(commandRunFetchEvery, (_) {
+      final backend = _backend;
+      if (backend == null) return;
+      NeedsYouEntries.of(backend)
+          .fetch(NeedsYouItem.entry(widget.agentId, widget.seq));
+    });
+  }
+
+  /// Done with a run shown: the request leaves Needs you.
+  void _runDone() {
+    final backend = _backend;
+    if (backend != null) CommandRunsShown.of(backend).done(_itemKey);
   }
 
   /// The connection is back: the answer that waited for it goes.
@@ -749,8 +843,23 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
     final pending =
         ask.state == AskPersonState.ASK_PERSON_STATE_PENDING ||
         ask.state == AskPersonState.ASK_PERSON_STATE_UNSPECIFIED;
+    final key = _itemKey;
+    // Run from here: Done, which stays on it until pressed.
+    if (_runShown && !pending && !ask.withdrawn) {
+      final name =
+          _backend?.workspace.agent(widget.agentId)?.name ?? 'The agent';
+      return CardAnswer(
+        key: key,
+        docked: false,
+        yes: 'Done',
+        no: '',
+        keep: true,
+        line: commandRunsOnText(ask.command, name),
+        onYes: () async => _runDone(),
+        rowDocked: bareInDock && mounted && isPhoneLayout(context),
+      );
+    }
     if (!pending || ask.withdrawn) return null;
-    final key = 'agent:${widget.agentId}/${widget.seq}';
     final busy = _busy;
     final Future<void> Function(String? reason)? dismiss = busy
         ? null
@@ -872,17 +981,29 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
       );
     }
     if (ask.hasCommand()) {
+      // On a phone's request page, its field and Dismiss · Execute are the
+      // thumb row's.
+      final page = bareInDock && mounted && isPhoneLayout(context);
+      final name =
+          _backend?.workspace.agent(widget.agentId)?.name ?? 'The agent';
       return CardAnswer(
         key: key,
-        docked: false,
+        docked: page,
+        field: page ? _text : null,
+        placeholder: 'Why not? $name sees this only if you dismiss.',
         yes: _confirming ? 'Run anyway' : 'Execute',
-        no: 'Dismiss',
+        no: _confirming ? 'Cancel' : 'Dismiss',
         pressTwice: true,
         busy: busy,
         error: _waiting ? null : _error,
         status: _waiting ? _error : null,
+        // Held as Execute goes, so the request stays once it's answered.
+        keep: _runShown,
+        line: page ? _executeLine(name, typed: _typed) : null,
         onYes: busy ? null : () => _fromDock(_executeNow),
-        onNo: dismiss,
+        onNo: _confirming
+            ? (_) async => setState(() => _confirming = false)
+            : dismiss,
       );
     }
     final typed = _typed;
@@ -902,8 +1023,40 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
         onNo: dismiss,
       );
     }
-    final wantsText = ask.wantsText;
     final name = _backend?.workspace.agent(widget.agentId)?.name ?? 'the agent';
+    if (ask.choices.isNotEmpty) {
+      // A choice answers it (the stage's buttons, 1–4); words alone are
+      // its Answer, sent as a reply, never a choice.
+      final words = typed || _holdsFiles;
+      return CardAnswer(
+        key: key,
+        docked: true,
+        field: _text,
+        placeholder: ownAnswerPlaceholder,
+        wantsText: true,
+        yes: 'Answer',
+        no: 'Dismiss',
+        busy: busy,
+        error: _waiting ? null : _error,
+        status: _waiting ? _error : null,
+        filesKey: _filesKey,
+        line: typed ? choiceWordsLine : _afterTalkLine(name),
+        onYes: busy || !words ? null : () => _fromDock(_reply),
+        onNo: dismiss,
+        onResolve: busy || ask.thread.isEmpty
+            ? null
+            : () => _fromDock(_resolve),
+        choices: [
+          for (final choice in ask.choices)
+            CardChoice(
+              choice,
+              answer: () =>
+                  _fromDock(() => _answer(dismiss: false, choice: choice)),
+            ),
+        ],
+      );
+    }
+    final wantsText = ask.wantsText;
     return CardAnswer(
       key: key,
       docked: true,
@@ -924,7 +1077,11 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
           : () => _fromDock(() => _answer(dismiss: false)),
       onSubmit: busy ? null : () => _fromDock(_reply),
       onNo: dismiss,
-      onReply: busy ? null : () => _fromDock(_reply),
+      // A written answer before any talk is the answer itself: Claktory
+      // takes no reply to it then.
+      onReply: busy || (wantsText && ask.thread.isEmpty)
+          ? null
+          : () => _fromDock(_reply),
       onResolve: busy || ask.thread.isEmpty ? null : () => _fromDock(_resolve),
       talkedWith: ask.approveFollowsTalk ? name : '',
       wordsTakeYes: _wordsTakeYes,
@@ -952,13 +1109,40 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
       if (_dock) throw const AnswerNotSent();
       return;
     }
-    await _answer(dismiss: false, confirmed: true);
+    final backend = _backend;
+    // In its conversation the card stays as built, its run under it.
+    final shown =
+        backend == null ||
+            widget.from != AskAnsweredFrom.ASK_ANSWERED_FROM_NEEDS_YOU
+        ? null
+        : CommandRunsShown.of(backend);
+    final key = _itemKey;
+    shown?.hold(key);
+    try {
+      await _answer(dismiss: false, confirmed: true);
+    } catch (_) {
+      shown?.done(key);
+      rethrow;
+    }
+    // Refused, or set aside as its agent changed it: it waits as before.
+    // Waiting for the connection, it goes once it's back.
+    if (!mounted || _setAside != null || (_error != null && !_waiting)) {
+      shown?.done(key);
+    }
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => FilesOf(
+    // Paths in its words open as the agent means them.
+    agentId: widget.agentId,
+    files: AgentFiles.of(AppScope.of(context)),
+    child: Builder(builder: _card),
+  );
+
+  Widget _card(BuildContext context) {
     _listen();
     publishAnswer();
+    _followRun();
     final palette = Palette.of(context);
     final type = TypeScale.of(context);
     final ask = widget.ask;
@@ -973,6 +1157,8 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
     // Alone on focus mode's stage, under a header that says whose it is:
     // no frame, and a question's title read first.
     final bare = bareInDock;
+    final eyebrow = !(bare && _docked) && !ask.hasCommand();
+    final runShown = _runShown && !pending && !ask.withdrawn;
     final replyTurn = _replyTurn;
     final card = Container(
       padding: bare ? EdgeInsets.zero : const EdgeInsets.all(Space.l),
@@ -988,7 +1174,8 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (!(bare && _docked))
+          // An Execute request's heading asks, once: no line above it.
+          if (eyebrow)
             Row(
               children: [
                 if (agent != null) ...[
@@ -1055,7 +1242,7 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
             ),
           // Where the question may come from, when its agent read a pipe.
           TaintLabel(taint: ask.taint, agent: name),
-          if (!(bare && _docked)) const SizedBox(height: Space.s),
+          if (eyebrow) const SizedBox(height: Space.s),
           // A command to run (#494): Claktory's heading and the command,
           // the agent's title and body under them as its reason.
           if (ask.hasCommand())
@@ -1063,6 +1250,7 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
               ask: ask,
               name: name,
               muted: dismissed || ask.withdrawn,
+              compact: runShown,
             )
           else if (ask.code) ...[
             // Claktory's heading, the site as Chrome has it, nothing from
@@ -1248,19 +1436,22 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
           // where it's open already.
           if (ask.reviewPath.isNotEmpty && !reviewOpenInDock) ...[
             const SizedBox(height: Space.s),
-            ReviewFileTile(
-              path: ask.reviewPath,
-              changed: ask.hasReviewSince(),
-              // Nothing to review once its agent took it back (#407).
-              onReview: ask.withdrawn
-                  ? null
-                  : () => openReview(
-                      context,
-                      widget.agentId,
-                      ask.reviewPath,
-                      // The talk as the card shows it now (#492).
-                      card: (seq: widget.seq, talkSeen: ask.thread.length),
-                    ),
+            FilesOn.agent(
+              AppScope.of(context).workspace.agent(widget.agentId),
+              child: ReviewFileTile(
+                path: ask.reviewPath,
+                changed: ask.hasReviewSince(),
+                // Nothing to review once its agent took it back.
+                onReview: ask.withdrawn
+                    ? null
+                    : () => openReview(
+                        context,
+                        widget.agentId,
+                        ask.reviewPath,
+                        // The talk as the card shows it now.
+                        card: (seq: widget.seq, talkSeen: ask.thread.length),
+                      ),
+              ),
             ),
           ],
           // Changed by its agent while it waited (#428): when, and why in
@@ -1324,6 +1515,8 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
             ..._unsent(palette, type, name),
           ] else if (ask.steps.isNotEmpty)
             ..._procedure(palette, type, color, name, pending, decided)
+          else if (runShown)
+            ..._runShownRow(palette, type, name)
           else if (pending && ask.hasCommand())
             ..._execute(palette, type, name)
           else if (pending && ask.code)
@@ -1757,11 +1950,43 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
     ];
   }
 
+  /// An Execute request run from here: its run as it goes, then
+  /// what its agent sees and Done, which is the stage's own in a dock.
+  List<Widget> _runShownRow(Palette palette, TypeScale type, String name) {
+    final command = widget.ask.command;
+    return [
+      if (command.hasRun()) CommandRunView(command: command),
+      if (!bareInDock) ...[
+        const SizedBox(height: Space.m),
+        CardRow(
+          quietLine: true,
+          line: CardLine(
+            commandRunsOnText(command, name),
+            color: palette.textMuted,
+          ),
+          primary: Button(label: 'Done', primary: true, onPressed: _runDone),
+        ),
+      ],
+    ];
+  }
+
+  /// What an Execute card's row says: what its agent sees; that words go
+  /// only with Dismiss, once there are some; with warnings, after the
+  /// first Execute, to read them.
+  String _executeLine(String name, {required bool typed}) => _confirming
+      ? "Read the warnings above, then run it only if you're sure."
+      : typed
+      ? 'Your words go only with Dismiss. Execute runs the command exactly '
+            'as shown.'
+      : '$name sees what it prints.';
+
   /// An Execute card waiting (#494): Dismiss or Execute, which runs
   /// exactly the command shown, once; with Claktory's warnings, a second
   /// tap to confirm. No reply: the backend refuses one on it.
   List<Widget> _execute(Palette palette, TypeScale type, String name) {
     void execute() => _executeNow();
+    // On a phone's request page its field and row are the thumb row's.
+    if (bareInDock && isPhoneLayout(context)) return const [];
 
     return [
       // Why not, for its agent (#533 N5), said first: it goes only with
@@ -1783,14 +2008,7 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
             // "June sees what it prints." only: a hint (Lucy 45566).
             quietLine: _status == null && !_confirming && !typed,
             line: CardLine(
-              _status ??
-                  (_confirming
-                      ? "Read the warnings above, then run it only if you're "
-                            'sure.'
-                      : typed
-                      ? 'Your words go only with Dismiss. Execute runs the '
-                            'command exactly as shown.'
-                      : '$name sees what it prints.'),
+              _status ?? _executeLine(name, typed: typed),
               color: _confirming && _status == null
                   ? palette.danger
                   : _statusColor(palette),
@@ -1964,6 +2182,10 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
     // keeps how it's going and the files waiting.
     if (_docked) {
       return [
+        if (widget.ask.choices.isNotEmpty) ...[
+          _choiceButtons(name),
+          const SizedBox(height: Space.l),
+        ],
         if (_error case final error?)
           Text(
             error,
@@ -2062,9 +2284,25 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
   /// sends them.
   List<Widget> _plain(Palette palette, TypeScale type, String name) {
     final ask = widget.ask;
+    // A question with choices: a choice answers it, and words alone are
+    // its Answer, sent as a reply.
+    final choosing = ask.choices.isNotEmpty;
     final wantsText = ask.wantsText;
-    final yes = wantsText ? 'Answer' : 'Approve';
+    final yes = wantsText || choosing ? 'Answer' : 'Approve';
     final takes = _wordsTakeYes;
+    // A written answer before any talk is the answer itself: Claktory
+    // takes no reply to it then, and Return answers.
+    final replies = !choosing && (!wantsText || ask.thread.isNotEmpty);
+    void submitAnswer() {
+      if (_busy || _text.text.trim().isEmpty) return;
+      unawaited(_answer(dismiss: false));
+    }
+
+    void submitOwn() {
+      if (_busy || (!_typed && !_holdsFiles)) return;
+      unawaited(_reply());
+    }
+
     Widget reply({Widget? attach}) => ReplyButton(
       controller: _text,
       onReply: _busy ? null : _reply,
@@ -2075,6 +2313,11 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
     // joins the row.
     final replyInRow = isPhoneLayout(context) && largeText(context);
     return [
+      if (choosing) ...[
+        _choiceButtons(name),
+        // Clear space between the last choice and the field.
+        const SizedBox(height: Space.l),
+      ],
       CardAnswerBlock(
         focus: _focus,
         field: (_) => _dropping(
@@ -2084,11 +2327,21 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
             agent: name,
             enabled: !_busy,
             focusNode: _focus,
-            placeholder: wantsText ? 'Your answer' : null,
-            onSubmit: _reply,
+            placeholder: choosing
+                ? ownAnswerPlaceholder
+                : wantsText
+                ? 'Your answer'
+                : null,
+            onSubmit: choosing
+                ? submitOwn
+                : replies
+                ? _reply
+                : submitAnswer,
             above: _changedLine(name),
             keep: _keep(name),
-            attach: replyInRow ? _attach() : reply(attach: _attach()),
+            attach: replyInRow || !replies
+                ? _attach()
+                : reply(attach: _attach()),
             files: _chips(),
             holdsFiles: _holdsFiles,
           ),
@@ -2096,10 +2349,12 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
         row: CommentTyped(
           controller: _text,
           builder: (context, typed) {
-            final words = typed && !wantsText;
+            final words = typed && !wantsText && !choosing;
             final line =
                 _status ??
-                (words
+                (choosing && typed
+                    ? choiceWordsLine
+                    : words
                     ? takes
                           ? wordsGoLine(
                               yes,
@@ -2140,13 +2395,15 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
                   label: 'Dismiss',
                   onPressed: _busy ? null : () => _answer(dismiss: true),
                 ),
-                if (replyInRow) reply(),
+                if (replyInRow && replies) reply(),
                 if (phone) ?resolve,
               ],
               primary: Button(
                 label: yes,
                 primary: true,
-                onPressed: _busy || (wantsText && !typed) || (words && !takes)
+                onPressed: choosing
+                    ? (_busy || (!typed && !_holdsFiles) ? null : _reply)
+                    : _busy || (wantsText && !typed) || (words && !takes)
                     ? null
                     : () => _answer(dismiss: false),
               ),
@@ -2203,6 +2460,8 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
     if (ask.approveFollowsTalk) {
       return ask.wantsText
           ? "Your answer follows $name's last reply."
+          : ask.choices.isNotEmpty
+          ? "Your choice follows $name's last reply."
           : agreesLine('Approve', name);
     }
     if (ask.thread.isNotEmpty &&
@@ -3173,6 +3432,9 @@ String askOutcome(AskPerson ask, {required String agent, bool short = false}) {
         : 'All ${steps.length} steps done';
   }
   if (dismissed) return 'Dismissed';
+  if (ask.choice.isNotEmpty) {
+    return 'Answered · “${ask.choice}”${ask.answer.isEmpty ? '' : ' · with a note'}';
+  }
   if (ask.actionError.isNotEmpty) return approvedNotDone;
   if (ask.wantsText) return 'Answered';
   if (ask.hasCommand()) return 'Ran';
@@ -3598,4 +3860,125 @@ class ReviewShownRevision extends InheritedWidget {
   @override
   bool updateShouldNotify(ReviewShownRevision oldWidget) =>
       oldWidget.revision != revision;
+}
+
+/// The field's words on a question with choices, for an answer of the
+/// person's own.
+const ownAnswerPlaceholder = 'Or write your own answer';
+
+/// The line once words are typed on a question with choices.
+const choiceWordsLine =
+    'Your words go with the choice you pick. Answer sends them on their own.';
+
+/// One of a question's choices: a filled button as wide as the card, its
+/// words wrapping in full rather than cut, since they're the answer being
+/// given. A thumb's height on a phone, growing with the text.
+class _ChoiceButton extends StatefulWidget {
+  const _ChoiceButton({
+    required this.label,
+    required this.semanticLabel,
+    required this.hint,
+    required this.onPressed,
+    this.tip,
+  });
+
+  final String label;
+  final String semanticLabel;
+  final String hint;
+  final VoidCallback? onPressed;
+
+  /// Under the pointer: its key.
+  final String? tip;
+
+  @override
+  State<_ChoiceButton> createState() => _ChoiceButtonState();
+}
+
+class _ChoiceButtonState extends State<_ChoiceButton> {
+  var _hovered = false;
+  var _focused = false;
+  var _pressed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final enabled = widget.onPressed != null;
+    final touch = touchFirst(context);
+    final phone = isPhoneLayout(context);
+    final background = !enabled
+        ? palette.hover.withValues(alpha: palette.hover.a / 2)
+        : _hovered || _pressed
+        ? palette.selected
+        : palette.hover;
+    final button = Semantics(
+      button: true,
+      container: true,
+      enabled: enabled,
+      hint: widget.hint,
+      child: FocusableActionDetector(
+        enabled: enabled,
+        mouseCursor: enabled
+            ? SystemMouseCursors.click
+            : SystemMouseCursors.basic,
+        onShowHoverHighlight: (value) => setState(() => _hovered = value),
+        onShowFocusHighlight: (value) => setState(() => _focused = value),
+        actions: {
+          ActivateIntent: CallbackAction<ActivateIntent>(
+            onInvoke: (_) {
+              widget.onPressed?.call();
+              return null;
+            },
+          ),
+        },
+        child: GestureDetector(
+          onTap: widget.onPressed,
+          onTapDown: enabled
+              ? (details) => setState(
+                  () => _pressed = details.kind == PointerDeviceKind.touch,
+                )
+              : null,
+          onTapUp: enabled ? (_) => setState(() => _pressed = false) : null,
+          onTapCancel: enabled ? () => setState(() => _pressed = false) : null,
+          child: Container(
+            constraints: BoxConstraints(
+              minHeight: phone
+                  ? phoneThumbRow
+                  : touch
+                  ? Metrics.of(context).target
+                  : 28,
+            ),
+            padding: EdgeInsets.symmetric(
+              horizontal: touch ? Touch.gutter : Space.m,
+              vertical: touch ? Space.s : Space.xs,
+            ),
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: background,
+              borderRadius: BorderRadius.circular(Radii.control),
+              border: Border.all(
+                color: _focused ? palette.signal : const Color(0x00000000),
+              ),
+            ),
+            child: MediaQuery.withClampedTextScaling(
+              maxScaleFactor: touch ? 2 : double.infinity,
+              child: Text(
+                widget.label,
+                semanticsLabel: widget.semanticLabel,
+                textAlign: TextAlign.center,
+                style: (touch ? PhoneType.label : TextStyles.label).copyWith(
+                  color: enabled ? palette.text : palette.textFaint,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    final tip = widget.tip;
+    return Unselectable(
+      child: tip == null
+          ? button
+          : HoverCard(card: (context) => Text(tip), child: button),
+    );
+  }
 }

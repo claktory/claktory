@@ -27,7 +27,7 @@ use factory_agent::{
 use factory_protocol::v1::{self, Entry, NoticeLevel, ToolCallState, entry::Kind};
 use serde::{Deserialize, Serialize};
 
-pub(crate) use hide::{forget_older, rewrite};
+pub(crate) use hide::{forget_older, hide_older, rewrite};
 pub use older::Older;
 use older::{Index, Next, Section, Stamp};
 

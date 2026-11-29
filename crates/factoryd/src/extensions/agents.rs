@@ -2,10 +2,12 @@
 //! and see who's working. Its id stays "agents" (config keys, tool names).
 //!
 //! An agent sees and messages only the agents in its own project (agents in
-//! the workspace are one group), plus those its `also` list grants, or every
-//! agent if it's an admin agent. An agent that isn't `reachable`, or has the
-//! extension off, can't be messaged by anyone, so no one sees it. Seeing is
-//! exactly being able to message.
+//! the workspace are one group), or just those of them it chose and its
+//! lead, plus those its `also` list grants, or every agent if it's an admin
+//! agent. Each list says whom its own agent messages, never who messages
+//! it. An agent that isn't `reachable`, or has the extension off, can't be
+//! messaged by anyone, so no one sees it. Seeing is exactly being able to
+//! message.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -22,10 +24,16 @@ use crate::transcript::now_ms;
 
 pub(crate) mod provenance;
 pub(crate) mod quiet;
+pub(crate) mod unreached;
 
 use provenance::Said;
 
 pub(crate) const ID: &str = "agents";
+/// An agent messages only the agents of its own project in its CHOSEN
+/// list, and its lead. A switch apart from the list, so deleting the last
+/// agent in the list never lets it message everyone.
+const ONLY: &str = "in_project_only";
+const CHOSEN: &str = "in_project";
 
 static MANIFEST: Manifest = Manifest {
     id: ID,
@@ -55,6 +63,22 @@ static MANIFEST: Manifest = Manifest {
             label: "Can see who can message whom",
             description: "Shows which agents can message each other. Admin agents always see it.",
             kind: OptionKind::Switch,
+            default_on: false,
+            includes_project: false,
+        },
+        OptionSpec {
+            id: ONLY,
+            label: "Message only chosen agents",
+            description: "Off: this agent can message anyone in its project. On: only its lead and the agents chosen below.",
+            kind: OptionKind::Switch,
+            default_on: false,
+            includes_project: false,
+        },
+        OptionSpec {
+            id: CHOSEN,
+            label: "Chosen agents",
+            description: "Whether they can message this agent is set in their own settings.",
+            kind: OptionKind::Agents,
             default_on: false,
             includes_project: false,
         },
@@ -97,7 +121,40 @@ pub(crate) fn can_message(config: &Config, from: &AgentConfig, to: &AgentConfig)
     if config.archived(from) || config.archived(to) {
         return false;
     }
-    switch(from, ID, "admin") || from.project == to.project || agent_list(from, ID, "also").contains(&to.id)
+    switch(from, ID, "admin")
+        || (from.project == to.project && in_project(config, from, to))
+        || (from.project != to.project && agent_list(from, ID, "also").contains(&to.id))
+}
+
+/// Whether extension `extension`'s option `option` lists only agents of
+/// its agent's own project.
+pub(crate) fn within_project(extension: &str, option: &str) -> bool {
+    extension == ID && option == CHOSEN
+}
+
+/// The switch of extension `extension` under which its option `option`'s
+/// own-project agents don't all count: `also` while only chosen ones do.
+pub(crate) fn includes_project_unless(extension: &str, option: &str) -> &'static str {
+    if extension == ID && option == "also" { ONLY } else { "" }
+}
+
+/// Whether `other`, listed in `agent`'s option `option` of extension
+/// `extension`, counts there: the chosen ones only in its own project,
+/// `also` only in others.
+pub(crate) fn counts(extension: &str, option: &str, agent: &AgentConfig, other: &AgentConfig) -> bool {
+    match (extension == ID, option) {
+        (true, CHOSEN) => other.project == agent.project,
+        (true, "also") => other.project != agent.project,
+        _ => true,
+    }
+}
+
+/// Whether `from` messages `to`, an agent of its own project: any of them,
+/// or with ONLY on just those it chose, and its lead always.
+fn in_project(config: &Config, from: &AgentConfig, to: &AgentConfig) -> bool {
+    !switch(from, ID, ONLY)
+        || agent_list(from, ID, CHOSEN).contains(&to.id)
+        || config.lead(from).is_some_and(|lead| lead.id == to.id)
 }
 
 /// The agents `from` can message, in the settings' order.
@@ -549,6 +606,10 @@ pub(crate) fn send(factory: &Arc<Factory>, sender: &str, to: &str, text: String,
         let target = resolve(config, from, to)?.id.clone();
         (target.clone(), copy_to(config, from, &said, &[target])?)
     };
+    if let Some(down) = unreached::down(factory, &target) {
+        let label = factory.lock().config.agent(&target).map(|agent| format!("{} ({})", agent.name, agent.id)).unwrap_or_default();
+        return Err(unreached::refuse(factory, sender, &target, &label, &down));
+    }
     let delivered = deliver(factory, sender, &[target], &text, &said, copy.as_deref());
     let Some(recipient) = delivered.reached.first() else { return Err("That agent is no longer in this Claktory.".to_owned()) };
     let working = recipient.working;
@@ -614,6 +675,15 @@ fn send_to_several(factory: &Arc<Factory>, sender: &str, names: &[String], text:
         let targets: Vec<String> = resolved.iter().filter_map(|(_, found)| found.as_ref().ok().cloned()).collect();
         copy_to(config, from, &said, &targets)?
     };
+    // An agent whose computer is offline can't be reached now: refused, as
+    // a name that can't be messaged is.
+    for (_, found) in &mut resolved {
+        let Ok(id) = found.clone() else { continue };
+        if let Some(down) = unreached::down(factory, &id) {
+            let label = factory.lock().config.agent(&id).map(|agent| format!("{} ({})", agent.name, agent.id)).unwrap_or_default();
+            *found = Err(unreached::refuse(factory, sender, &id, &label, &down));
+        }
+    }
     let targets: Vec<String> = resolved.iter().filter_map(|(_, found)| found.as_ref().ok().cloned()).collect();
     if targets.is_empty() {
         let reasons: Vec<String> = resolved.iter().filter_map(|(_, found)| found.as_ref().err().cloned()).collect();
@@ -829,6 +899,9 @@ pub(crate) fn status(factory: &Factory, asker: &str, only: Option<&str>) -> Resu
     let mut lines = Vec::new();
     for agent in agents {
         let mut line = format!("{} {}: {}", agent.id, with_role(agent, place(config, from, agent)), state(&inner, &times, agent, now));
+        if let Some(down) = unreached::down(factory, &agent.id) {
+            let _ = write!(line, "; can't be reached now: {}", down.said());
+        }
         if let Some(lead) = config.lead(agent) {
             let _ = write!(line, "; led by {}", labeled(config, from, lead));
         }

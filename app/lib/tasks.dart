@@ -3,6 +3,7 @@ import 'package:flutter/widgets.dart';
 
 import 'characters/character.dart';
 import 'backend.dart';
+import 'computers.dart' show computerName, computerOf;
 import 'controls.dart';
 import 'explorer.dart';
 import 'extensions.dart';
@@ -253,6 +254,15 @@ class _TaskRowState extends State<TaskRow> {
     }
   }
 
+  /// The other computer the task runs on, if it isn't Claktory's own.
+  Computer? _computer(BuildContext context) {
+    final workspace = AppScope.of(context).workspace.workspace;
+    for (final agent in workspace.agents) {
+      if (agent.id == widget.task.agentId) return computerOf(workspace, agent);
+    }
+    return null;
+  }
+
   Future<void> _stop() async {
     setState(() {
       _stopping = true;
@@ -414,7 +424,15 @@ class _TaskRowState extends State<TaskRow> {
                       const SizedBox(height: Space.s),
                       if (task.logTail.isEmpty)
                         Text(
-                          task.running ? 'No output yet' : 'No output',
+                          // Its log is on that computer, which this
+                          // Claktory doesn't read it from yet.
+                          switch (_computer(context)) {
+                            final computer? =>
+                              'On ${computerName(computer)}: its output '
+                                  "can't show here yet",
+                            null =>
+                              task.running ? 'No output yet' : 'No output',
+                          },
                           style: TypeScale.of(context).caption
                               .copyWith(color: palette.textFaint),
                         )

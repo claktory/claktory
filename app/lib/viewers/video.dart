@@ -352,6 +352,7 @@ class _VideoViewerState extends State<VideoViewer>
       try {
         final now = await backend.readFile(
           path,
+          computerId: computer,
           maxBytes: 1,
           sealedSha256: sealedSha256,
         );
@@ -435,6 +436,7 @@ class _VideoViewerState extends State<VideoViewer>
         if (partial.preview) preview = previewScreen();
         head = await backend.readFile(
           path,
+          computerId: computer,
           sealedSha256: sealedSha256,
           maxBytes: 1,
           expectedSha256: partial.sha256,
@@ -457,6 +459,7 @@ class _VideoViewerState extends State<VideoViewer>
           head ??
           await backend.readFile(
             path,
+            computerId: computer,
             sealedSha256: sealedSha256,
             maxBytes: videoChunk,
             onProgress: progress,
@@ -473,6 +476,7 @@ class _VideoViewerState extends State<VideoViewer>
         preview = previewScreen();
         first = await backend.readFile(
           path,
+          computerId: computer,
           sealedSha256: sealedSha256,
           maxBytes: videoPiece,
           onProgress: progress,
@@ -529,6 +533,7 @@ class _VideoViewerState extends State<VideoViewer>
         while (offset < _size) {
           final chunk = await backend.readFile(
             path,
+            computerId: computer,
             sealedSha256: sealedSha256,
             maxBytes: videoPiece,
             offset: offset,
@@ -982,9 +987,9 @@ class _VideoViewerState extends State<VideoViewer>
       body: ViewerKeys(
         bindings: {
           const SingleActivator(LogicalKeyboardKey.space): _togglePlaying,
-          const SingleActivator(LogicalKeyboardKey.escape): () {
-            if (_marking) _toggleMarking();
-          },
+          // Picking a spot, Esc stops it; otherwise it's the page's.
+          if (_marking)
+            const SingleActivator(LogicalKeyboardKey.escape): _toggleMarking,
         },
         child: Focus(
           focusNode: _focus,

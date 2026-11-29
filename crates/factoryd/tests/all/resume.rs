@@ -34,7 +34,7 @@ async fn hello(addr: std::net::SocketAddr, holds: &str) -> (Client, ServerMessag
 /// The Workspace a first message brings an app holding `held` to.
 fn applied(held: &v1::Workspace, first: &ServerMessage) -> v1::Workspace {
     match first.body.as_ref().expect("a body") {
-        Body::Workspace(whole) => whole.clone(),
+        Body::Workspace(whole) => whole.as_ref().clone(),
         Body::WorkspacePatch(patch) => apply_patch(held, patch),
         other => panic!("expected the Workspace first, got {other:?}"),
     }
@@ -44,7 +44,7 @@ fn applied(held: &v1::Workspace, first: &ServerMessage) -> v1::Workspace {
 async fn fresh(addr: std::net::SocketAddr) -> v1::Workspace {
     let (_client, first) = hello(addr, "").await;
     match first.body {
-        Some(Body::Workspace(whole)) => whole,
+        Some(Body::Workspace(whole)) => *whole,
         other => panic!("a fresh app gets a whole Workspace, got {other:?}"),
     }
 }
@@ -54,7 +54,8 @@ async fn an_app_back_from_away_gets_only_what_changed_and_sees_what_a_fresh_one_
     let dir = temp_dir();
     let (addr, _factory) = start(&dir).await;
     let (app, first) = hello(addr, "").await;
-    let Some(Body::Workspace(mut held)) = first.body.clone() else { panic!("whole first: {first:?}") };
+    let Some(Body::Workspace(held)) = first.body.clone() else { panic!("whole first: {first:?}") };
+    let mut held = *held;
     let mut revision = first.workspace_revision.clone();
     assert!(!revision.is_empty() && first.workspace_base_revision.is_empty());
     drop(app);

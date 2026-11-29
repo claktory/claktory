@@ -1,8 +1,10 @@
 // Needs you beyond cards: how long each item has waited, a sign-in
 // a provider stopped accepting (P2), and locked secrets agents wait for
 // (P2, VaultState.agents_waiting).
+import 'package:factory_app/controls.dart' show Button, Chevron, Pressable;
 import 'package:factory_app/identity.dart';
 import 'package:factory_app/inbox.dart';
+import 'package:factory_app/name_role_line.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/scope.dart';
 import 'package:factory_app/secrets.dart' show UnlockSecretsForm;
@@ -144,7 +146,16 @@ void main() {
     expect(needsYouCount(harness.backend.workspace.workspace), 1);
     await _open(tester, harness);
 
-    expect(find.text('Sign in to Anthropic again'), findsOneWidget);
+    // Its head: the provider, then the account, quietly.
+    expect(
+      find.byWidgetPredicate(
+        (w) =>
+            w is NameRoleLine &&
+            w.name == 'Anthropic' &&
+            w.role == 'matt@work.test',
+      ),
+      findsOneWidget,
+    );
     expect(
       find.text(
         "matt@work.test's sign-in expired. Agents use your other accounts "
@@ -153,7 +164,19 @@ void main() {
       findsOneWidget,
     );
 
-    await tester.tap(find.text('Sign in to Anthropic again'));
+    // What the click does, filled, where a chevron would say it opens.
+    final button = find.byWidgetPredicate(
+      (w) => w is Button && w.label == 'Sign in again',
+    );
+    expect(tester.widget<Button>(button).filled, isTrue);
+    expect(
+      find.descendant(
+        of: find.ancestor(of: button, matching: find.byType(Pressable)).last,
+        matching: find.byType(Chevron),
+      ),
+      findsNothing,
+    );
+    await tester.tap(button);
     await settle(tester);
     final start = harness.lastStartLogin;
     expect(start.providerId, 'anthropic');
@@ -192,20 +215,37 @@ void main() {
           unlocked: false,
           agentsWaiting: true,
           lockedWhy: 'Unlock them with your recovery key.',
+          agentsWaitingSinceMs: Int64(
+            DateTime.now()
+                .subtract(const Duration(minutes: 10))
+                .millisecondsSinceEpoch,
+          ),
         ),
       ),
     );
     expect(needsYouCount(harness.backend.workspace.workspace), 1);
     await _open(tester, harness);
 
+    // Its head: what it's about, and since when agents have waited.
     expect(
-      find.text('Unlock the secrets on this Mac with its recovery key'),
+      find.byWidgetPredicate((w) => w is NameRoleLine && w.name == 'Secrets'),
       findsOneWidget,
     );
-    expect(find.text('Unlock them with your recovery key.'), findsOneWidget);
-    await tester.tap(
-      find.text('Unlock the secrets on this Mac with its recovery key'),
+    expect(
+      find.textContaining('Secrets · 10 min', findRichText: true),
+      findsOneWidget,
     );
+    // VoiceOver reads one button: what it does, then why.
+    final semantics = tester.ensureSemantics();
+    expect(
+      find.bySemanticsLabel(
+        'Unlock secrets. Unlock them with your recovery key.',
+      ),
+      findsOneWidget,
+    );
+    semantics.dispose();
+    // A click anywhere on the row does it, as its button does.
+    await tester.tap(find.text('Unlock them with your recovery key.'));
     await settle(tester);
     expect(find.byType(UnlockSecretsForm), findsOneWidget);
 

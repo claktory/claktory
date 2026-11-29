@@ -4,7 +4,48 @@ What each version of Claktory added and fixed, newest first. Claktory shows it i
 
 Every change adds a line under `## Unreleased`: "Added …", "Fixed …", "Changed …", written for the person using Claktory. `scripts/changelog.sh stamp` turns Unreleased into the next version before a release, and `scripts/release.sh` refuses to release without it.
 
-## Unreleased
+## v0.1.31
+Released 2026-11-29 14:03 UTC.
+Agents can now work on another Mac or Linux computer and make website accounts for you, and Claktory hides your secrets in more places.
+- Added: Agents can work on another Mac or Linux computer, such as a build server, while their conversations stay here. Add it in Settings → Computers, where Claktory can join it over ssh for you and shows its processors, memory and disk, then choose it from a project's + or under Computer in an agent's settings. Files they show you, name or ask you to review open from that computer, and their checkouts show in the project's Files. On an iPad you can read their PDFs and pictures but not draw on them yet. If that computer goes offline, its agents wait instead of failing, shown as Waiting for build-box to connect again, and carry on by themselves once it's back.
+- Added: Agents can make an account on a website for you. You approve one request with the email or username, which also accepts the site's terms. Claktory makes a strong password no one sees, keeps it with your secrets and fills it in, and the agent can confirm the account from its own email.
+- Added: Choose whom an agent can message: in the agent's settings, under Extensions → Messaging, turn on Message only chosen agents. Agents can always message their lead.
+- Added: An agent can offer a few answers to its question as buttons. Click or tap one to answer, and anything you type goes with it as a note, or write your own answer instead. In focus mode, press 1 to 4 to pick one.
+- Added: On Linux, Claktory keeps the computer from suspending while agents work and it's plugged in, as on a Mac, and a laptop can keep agents working with its lid closed. Find both in Settings → General → Sleep.
+- Added: On Windows, a video says Claktory can't play videos yet, and Open in another app plays a video from this PC in your usual video player.
+- Changed: When an agent asks you to run a command, the request says when it runs on another computer, and after you tap Execute it stays open, showing what the command prints, until you tap Done.
+- Changed: Agents accept a website's terms themselves when you ask them to, or when what you asked needs it, such as making a Page, with no request to you. Each one is in the browser log with its words. Optional boxes, such as marketing emails, stay unticked unless you asked, and agreeing to pay, to sign or to a direct debit still comes to you.
+- Changed: Allowing a command to use a secret once now lasts an hour, and only while the scripts it runs stay the same: if one changes, you're asked again. Anything the command leaves running stops when it ends, unless its request said it keeps running.
+- Changed: In Needs you, an opened request is one card under its row, which says who asks (for a pipe's, the pipe and the other side) and how long it has waited, with Go to conversation or Go to pipe beside it. Buttons in requests are filled, so you see them before you point at them, and a review has Review on its row, so one click opens the file.
+- Changed: Claktory's own requests in Needs you say what they're about first, such as the provider, Secrets or this Mac, with the question under it once. Sign in again, Unlock secrets… and Save recovery key… are buttons on their rows, since a click does them at once.
+- Changed: Alerts in Needs you say how long ago they came, such as "10 min ago", with the exact time when you point at it. On an iPhone or iPad, swipe an alert to the right to mark it read, and Mark as read is now a button like the others.
+- Changed: Every proposal to Rivet now has a short title saying what Rivet would do, such as "Add a bookkeeper agent to Bakery", so you can tell proposals apart at a glance, in History too.
+- Changed: A link alone on its line in an agent's words is now a button saying where it goes; point at it to see the whole address. On an iPhone or iPad, touch and hold any link to open it or copy it, as you can in Safari (friend bug #90). A file an agent names, such as notes/plan.md, opens with a click.
+- Changed: On iPhone, a request about a pipe opens with the pipe at its top, the other side's Claktory and how long it has waited under its name, and says what it asks only once.
+- Changed: In a conversation, a thought with no words and a finished tool call with no input or output are plain lines instead of opening to nothing.
+- Changed: When an agent's computer is offline, another agent that messages it is told right away that it can't be reached now, and told again when the computer is back, so it can try then.
+- Fixed: Your secrets' values are hidden in more places: in what an agent writes itself (its replies, what it passes to its tools, its memory notes and background tasks, its instructions files, and the summary it carries into a new conversation), at the end of a web page an agent reads, in the names of a conversation's other versions and in pipes' messages. Agents limited to a pipe, and your chats, see them hidden too. A value that came up before you added it to your secrets is also wiped from what Claktory keeps on disk.
+- Fixed: Your secrets' values stay hidden in more of what agents read: when a command prints one encoded, such as in base64, or as a field of a JSON or .env file, when a quote, summary or log is cut short in the middle of one, and when Claktory can't read part of your secrets for a moment. (friend bugs #91, #92, #93, #102, #105, #111)
+- Fixed: With locked mode on, your secrets open only with your passphrase or recovery key, never through your claktory.com sign-in (friend bug #108).
+- Fixed: Deleting a secret stops the background tasks still running with it, and taking a secret back stops them however long they've been running (friend bug #96).
+- Fixed: An admin agent that has read a web page, an app's message or a pipe can't give a secret to an agent on its own; you give it in Settings → Secrets. It can still take one back.
+- Fixed: Approve on a secret request now approves only the version you read. If its agent changed the request meanwhile, Claktory asks you to look at it again.
+- Fixed: When you decide a held pipe message or an agent's use of a secret on two devices at once, or as its agent takes the message back, only the first decision counts; the other says it was already decided.
+- Fixed: Only you can change your name once it's set: an agent's command can no longer rename you, since your name is in every agent's instructions. Names are at most 64 characters.
+- Fixed: A phone or other device waiting to get into your Claktory now gets in by itself once the computer running Claktory signs in to your account again, instead of only when it tries again.
+- Fixed: When an update can't install, it says what to do (try again, or ask Rivet to fix it) instead of showing a system error, and Ask Rivet to fix gives Rivet the details.
+- Fixed: When you come back to Claktory after a while away, a new version shows as soon as it's reconnected. Before, it could wait up to 15 minutes if Claktory was still reconnecting when you came back.
+- Fixed: Settings… in the Claktory menu on a Mac opens Settings. It was greyed out, though ⌘, worked.
+- Fixed: Once you turn Claktory off, Settings → General says it's turned off instead of Stopping….
+- Fixed: An agent's browser now also scrolls a dialog that takes the keyboard as it opens, such as Edit contact info on your LinkedIn profile, so it reaches the fields at the bottom.
+- Fixed: A pipe's reports strip no longer guesses why reports wait. Until it has found them it says only that they're waiting for you, and it looks again after a reconnect.
+- Fixed: In a file you opened from a pipe, Esc and Back (⌘[) now take you back to the pipe, even while its message box has the cursor or after you clicked in a picture or video.
+- Fixed: Screen readers read each button by its own name, without the words around it. In Settings → Devices, each device is read on its own, and its Remove says which device it removes. An email field that's already filled in is still read as Email address.
+- Fixed: On Windows, Narrator no longer keeps reading the old window after Claktory is turned off or you sign out while a pane is open.
+- Fixed: On an iPad, a request with a comment box and a Reply button, such as an app asking for access, no longer grows so tall that Decline and Approve are out of reach.
+- Fixed: On an iPhone turned sideways with the largest text sizes, a picture or file you're reviewing is no longer hidden behind the answer bar: the request takes one line, with its buttons beside the field.
+- Fixed: On an iPhone, iPad or Android device, the working dot and the + at the foot of the sidebar grow with your text size, up to twice their size, like the other icons there.
+- Fixed: In Share replay videos, the working count goes up as soon as work starts, so even brief work shows, and goes down only after half a second, so it doesn't flicker.
 
 ## v0.1.30
 Released 2026-11-29 05:59 UTC.

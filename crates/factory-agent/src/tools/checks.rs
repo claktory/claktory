@@ -187,6 +187,108 @@ fn git_sources(words: &[String], cwd: &Path) -> Vec<PathBuf> {
     }
 }
 
+/// The files a command runs as programs or scripts: each segment's program
+/// when it's a path (`./deploy.sh`, `bin/tool`), the file `source` or `.`
+/// reads, and the script an interpreter it names runs (`python3 job.py`,
+/// `bash -x run.sh`, `deno run main.ts`), unless its code is in the command
+/// itself (`-c`, `-e`, `-m`). Paths as `copies_repository` resolves them,
+/// following `cd`; in order, without repeats.
+pub fn scripts(script: &str, cwd: &Path) -> Vec<PathBuf> {
+    let mut cwd = cwd.to_path_buf();
+    let mut found: Vec<PathBuf> = Vec::new();
+    for segment in segments(script) {
+        let Some(words) = shlex::split(&segment) else { continue };
+        let words = without_redirections(words);
+        let mut words = command_words(&words);
+        if words.first().is_some_and(|program| program.rsplit('/').next() == Some("env")) {
+            words = command_words(&words[1..]);
+            let options = words.iter().take_while(|word| word.starts_with('-')).count();
+            words = command_words(&words[options..]);
+        }
+        let Some((program, rest)) = words.split_first() else { continue };
+        let name = program.rsplit('/').next().unwrap_or(program);
+        let file = match name {
+            "cd" => {
+                match rest.first().map(String::as_str) {
+                    Some("-") => {}
+                    Some(dir) => cwd = resolve(dir, &cwd),
+                    None => cwd = resolve("~", &cwd),
+                }
+                continue;
+            }
+            "source" | "." => rest.first().map(String::as_str),
+            _ if is_interpreter(name) => interpreted(name, rest),
+            _ => None,
+        };
+        let mut run = Vec::new();
+        if program.contains('/') {
+            run.push(resolve(program, &cwd));
+        }
+        run.extend(file.map(|file| resolve(file, &cwd)));
+        for path in run {
+            if !found.contains(&path) {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+const INTERPRETERS: [&str; 17] = [
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "fish",
+    "node",
+    "ruby",
+    "perl",
+    "php",
+    "lua",
+    "osascript",
+    "Rscript",
+    "tsx",
+    "ts-node",
+    "deno",
+    "bun",
+];
+
+fn is_interpreter(name: &str) -> bool {
+    INTERPRETERS.contains(&name)
+        || name.strip_prefix("python").is_some_and(|version| version.chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
+/// The script an interpreter runs: its first operand, after `run` for deno
+/// and bun; none when the code comes in the command (`-c`, `-e`, `-m`…).
+fn interpreted<'a>(name: &str, rest: &'a [String]) -> Option<&'a str> {
+    let shell = matches!(name, "sh" | "bash" | "zsh" | "dash" | "ksh");
+    let inline = |word: &str| match word {
+        _ if shell => word.starts_with('-') && !word.starts_with("--") && word.contains('c'),
+        "-c" | "-e" | "-E" | "-m" | "--eval" | "--print" | "--command" => true,
+        "-p" => matches!(name, "node" | "deno" | "bun" | "tsx"),
+        "-r" => name == "php",
+        _ => false,
+    };
+    let mut operands = rest.iter().map(String::as_str);
+    let mut first = None;
+    while let Some(word) = operands.next() {
+        if inline(word) {
+            return None;
+        }
+        if shell && matches!(word, "-o" | "+o") {
+            operands.next();
+        } else if !word.starts_with(['-', '+']) {
+            first = Some(word);
+            break;
+        }
+    }
+    match first {
+        Some("run") if matches!(name, "deno" | "bun") => operands.find(|word| !word.starts_with('-')),
+        other => other,
+    }
+}
+
 /// `word` as an absolute path: `~` expanded, relative to `cwd`, `.` and `..`
 /// resolved, a last part with a wildcard dropped (`dir/*` copies `dir`'s
 /// contents), and symbolic links resolved when it exists.

@@ -14,6 +14,7 @@
 
 mod account;
 pub(crate) mod account_recovery;
+mod approvals;
 pub(crate) mod asks;
 pub mod backup;
 pub(crate) mod connections;
@@ -27,6 +28,7 @@ pub(crate) mod held_codes;
 pub(crate) mod import;
 pub mod logins;
 pub mod memory;
+pub(crate) mod org_key;
 pub(crate) mod recovery;
 pub(crate) mod requests;
 pub(crate) mod runner_key;
@@ -243,6 +245,11 @@ CREATE TABLE browser_accounts (
     since INTEGER NOT NULL
 );
 ",
+    "
+-- Which version of a request it is: 1 as asked, one more each change its
+-- agent makes; an approval names the version the person read.
+ALTER TABLE requests ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;
+",
 ];
 
 /// How long a command's approval stays armed between the gate that passed
@@ -302,9 +309,6 @@ impl Short {
 const HINTED: usize = 12;
 /// The largest value: a credentials file at most.
 const MAX_VALUE: usize = 1024 * 1024;
-/// Commands that got a secret this recently may still be running:
-/// background tasks stop after 2 hours at most.
-const RECENT_MS: i64 = 24 * 3600 * 1000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum VaultError {
@@ -394,7 +398,7 @@ pub(crate) struct Vault {
     inner: Mutex<Inner>,
 }
 
-/// The tasks that got each secret, by (secret, agent), within RECENT_MS.
+/// The tasks that got each secret, by (secret, agent).
 type Recent = HashMap<(String, String), Vec<String>>;
 
 #[derive(Default)]
@@ -407,8 +411,8 @@ struct Inner {
     vmk: Option<memory::Locked>,
     /// What clients were last sent, until something changes…
     state: Option<v1::VaultState>,
-    /// …and the background tasks that got each secret lately, by (secret,
-    /// agent), to count those still running.
+    /// …and the background tasks that got each secret, by (secret, agent),
+    /// to count those still running.
     recent: Recent,
     /// The cost of new passphrase keys (cheaper in tests).
     passphrase_params: Option<&'static str>,
@@ -1454,8 +1458,9 @@ impl Vault {
         state
     }
 
-    /// The background tasks of `agent` that got the secret lately (some may
-    /// have ended).
+    /// The background tasks of `agent` that started with the secret, at any
+    /// age: a task taken up again after a restart can run on long after it
+    /// started. Most have ended.
     pub(crate) fn recent_tasks(&self, secret: &str, agent: &str) -> Vec<String> {
         let inner = self.lock();
         let Some(db) = &inner.db else { return Vec::new() };
@@ -1463,11 +1468,19 @@ impl Vault {
         Self::tasks_of(db, &id, agent).unwrap_or_default()
     }
 
+    /// Every background task that started with the secret, by any agent,
+    /// as (agent, task).
+    pub(crate) fn tasks_using(&self, secret: &str) -> Vec<(String, String)> {
+        let inner = self.lock();
+        let Some(db) = &inner.db else { return Vec::new() };
+        let Ok((id, _)) = Self::secret_id(db, secret) else { return Vec::new() };
+        query(db, "SELECT DISTINCT agent, task FROM uses WHERE secret = ?1 AND kind = 'use' AND task != ''", [&id], crate::store::row2)
+            .unwrap_or_default()
+    }
+
     fn tasks_of(db: &Connection, secret: &str, agent: &str) -> Result<Vec<String>, VaultError> {
-        let mut statement =
-            db.prepare("SELECT DISTINCT task FROM uses WHERE secret = ?1 AND agent = ?2 AND kind = 'use' AND task != '' AND time > ?3")?;
-        let tasks =
-            statement.query_map(params![secret, agent, now_ms() - RECENT_MS], |row| row.get(0))?.collect::<Result<Vec<String>, _>>()?;
+        let mut statement = db.prepare("SELECT DISTINCT task FROM uses WHERE secret = ?1 AND agent = ?2 AND kind = 'use' AND task != ''")?;
+        let tasks = statement.query_map(params![secret, agent], |row| row.get(0))?.collect::<Result<Vec<String>, _>>()?;
         Ok(tasks)
     }
 
@@ -1886,18 +1899,22 @@ impl Vault {
 
     /// Every value in the vault, to hide in what agents and the app are
     /// shown; none while it's locked.
-    pub(crate) fn every_variable(&self) -> Vec<factory_agent::SecretVariable> {
+    pub(crate) fn every_variable(&self) -> Result<Vec<factory_agent::SecretVariable>, VaultError> {
         let inner = self.lock();
-        let (Ok(vmk), Ok(db)) = (Self::open_vmk(&inner), Self::db(&inner)) else { return Vec::new() };
-        let read = || -> Result<Vec<factory_agent::SecretVariable>, VaultError> {
-            let secrets = db
-                .prepare("SELECT id, name, kind, meta, sites != '' FROM secrets")?
+        // Locked, no value is in memory to hide.
+        let (Ok(vmk), Ok(db)) = (Self::open_vmk(&inner), Self::db(&inner)) else { return Ok(Vec::new()) };
+        let listed = db.prepare("SELECT id, name, kind, meta, sites != '' FROM secrets").and_then(|mut statement| {
+            statement
                 .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, bool>(4)?)))?
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut variables = Vec::new();
-            for (id, name, kind, meta, sites) in secrets {
-                // What isn't secret (a region, a login's username) stays readable.
-                let public = connections::public_of(&kind, &meta, sites);
+                .collect::<Result<Vec<_>, _>>()
+        });
+        let secrets = listed?;
+        let mut variables = Vec::new();
+        // One by one: a secret that can't be read can't be given to a
+        // command either, so leaving it out leaves every value that can
+        // reach a command still hidden.
+        for (id, name, kind, meta, sites) in secrets {
+            let read = || -> Result<Vec<Value>, VaultError> {
                 let values = Self::values_of(db, &inner.vault_id, vmk, &id)?;
                 // Values kept before `Short` took its measure are
                 // measured again, now they can be read.
@@ -1907,30 +1924,37 @@ impl Vault {
                         params![id, value.variable, Short::of(&value.value) as i64],
                     )?;
                 }
-                for value in values.into_iter().filter(|value| !public.contains(&value.variable)) {
-                    variables.push(factory_agent::SecretVariable {
-                        secret: name.clone(),
-                        variable: value.variable,
-                        value: value.value,
-                        file: value.file,
-                        public: false,
-                        binary: value.binary,
-                    });
+                Ok(values)
+            };
+            let values = match read() {
+                Ok(values) => values,
+                Err(error) => {
+                    tracing::error!(%error, secret = %id, "could not read a secret's values to hide them; the others are hidden");
+                    continue;
                 }
+            };
+            // What isn't secret (a region, a login's username) stays readable.
+            let public = connections::public_of(&kind, &meta, sites);
+            for value in values.into_iter().filter(|value| !public.contains(&value.variable)) {
+                variables.push(factory_agent::SecretVariable {
+                    secret: name.clone(),
+                    variable: value.variable,
+                    value: value.value,
+                    file: value.file,
+                    public: false,
+                    binary: value.binary,
+                });
             }
-            Ok(variables)
-        };
-        read().unwrap_or_else(|error| {
-            tracing::error!(%error, "could not read the vault's values to hide them");
-            Vec::new()
-        })
+        }
+        Ok(variables)
     }
 
-    /// Logs a command that got secrets.
-    pub(crate) fn record_use(&self, used: &factory_agent::SecretUse) -> Result<(), VaultError> {
+    /// Logs a command that got secrets, its first line with `redactor`'s
+    /// values hidden (`use_detail`).
+    pub(crate) fn record_use(&self, redactor: &factory_agent::Redactor, used: &factory_agent::SecretUse) -> Result<(), VaultError> {
+        let command = use_detail(redactor, &used.command);
         let mut inner = self.lock();
         let db = Self::db(&inner)?;
-        let command: String = used.command.lines().next().unwrap_or_default().chars().take(200).collect();
         let task = used.task.as_deref().unwrap_or_default();
         let time = i64::try_from(used.started).unwrap_or_else(|_| now_ms());
         for name in &used.secrets {
@@ -1946,9 +1970,20 @@ impl Vault {
     }
 }
 
+/// A command as the vault's log of uses keeps it: its first line, the
+/// vault's values hidden before it's cut to 200 characters.
+fn use_detail(redactor: &factory_agent::Redactor, command: &str) -> String {
+    redactor.quote(command.lines().next().unwrap_or_default(), factory_agent::Length::Chars(200)).text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_used_command_keeps_no_piece_of_a_value_across_the_cut() {
+        crate::straddle::no_piece_across(200, use_detail);
+    }
 
     #[test]
     fn a_hint_is_the_end_of_the_value_not_of_its_armor_or_newline() {
@@ -2041,6 +2076,23 @@ mod tests {
         assert!(reopened.own_value(&variables).is_none());
     }
 
+    /// One secret that can't be read (changed outside Claktory) leaves the
+    /// others' values hidden.
+    #[test]
+    fn a_secret_that_cant_be_read_leaves_every_other_value_hidden() {
+        let dir = temp();
+        let vault = vault(&dir);
+        vault.create(Some("correct horse battery"), false).expect("create");
+        let broken = vault.create_secret("Broken", "", &[value("BROKEN", "broken-value-123")], "").expect("secret");
+        vault.create_secret("AWS", "", &[value("AWS_SECRET", "wJalrXUtnFEMI-K7MDENG")], "").expect("secret");
+        let db = Connection::open(dir.join("vault/vault.db")).expect("db");
+        db.execute("UPDATE variables SET sealed_value = x'00' WHERE secret = ?1", [&broken]).expect("damaged");
+        drop(db);
+        let hidden: Vec<String> = vault.every_variable().expect("read").iter().map(|variable| variable.value.as_str().to_owned()).collect();
+        assert_eq!(hidden, ["wJalrXUtnFEMI-K7MDENG"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn an_ask_each_time_secret_goes_only_to_an_allowed_command_once() {
         let dir = temp();
@@ -2065,7 +2117,7 @@ mod tests {
         assert!(vault.resolve("bo", &names).is_err(), "used up");
         assert!(vault.granted("bo").values().next().expect("granted").contains("It asks the person each time"));
         // Its values stay hidden in output all the same.
-        assert!(vault.every_variable().iter().any(|variable| variable.value.as_str() == "wJalrXUtnFEMI-K7MDENG"));
+        assert!(vault.every_variable().expect("read").iter().any(|variable| variable.value.as_str() == "wJalrXUtnFEMI-K7MDENG"));
 
         // Changed in vault.db alone, it opens for no one, rather than for everyone.
         let db = Connection::open(dir.join("vault/vault.db")).expect("db");
@@ -2224,7 +2276,7 @@ mod tests {
                 task: Some(task.into()),
                 started: now_ms() as u64,
             };
-            vault.record_use(&used).expect("use");
+            vault.record_use(&factory_agent::Redactor::default(), &used).expect("use");
         }
         // Of the tasks that got it, the ones still running.
         let state = vault.state(|agent, task| agent == "builder" && task != "task-2");

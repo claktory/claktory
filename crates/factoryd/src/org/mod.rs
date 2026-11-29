@@ -1,0 +1,42 @@
+//! An organization's own Claktory: who may join it, and how a person's
+//! device enrolls (`org.enroll`) with Google's proof of who they are.
+
+pub mod enroll;
+pub(crate) mod members;
+pub mod oidc;
+
+/// What the org Claktory keeps while it runs: Google's keys and the
+/// tokens used, and one enrollment at a time.
+#[derive(Debug, Default)]
+pub(crate) struct State {
+    pub(crate) google: oidc::State,
+    pub(crate) enrolling: tokio::sync::Mutex<()>,
+}
+
+/// Tests: takes sign-ins from `iss`, signed by `jwks`' keys, in place of
+/// Google's.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn trust_issuer_for_tests(factory: &crate::Factory, iss: &str, jwks: &serde_json::Value) {
+    factory.org.google.trust_issuer(iss, jwks);
+}
+
+/// Tests: a pass for `device` as `email`'s, pinned to Google account
+/// `sub`, signed with this Claktory's organization's key (its own), good
+/// until `exp`.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn pass_for_tests(factory: &crate::Factory, device: claktory_link::Key, email: &str, sub: &str, exp: Option<i64>) -> String {
+    let key = factory.vault.organization_key().expect("the organization's key");
+    claktory_link::credentials::DevicePass {
+        v: 1,
+        org: claktory_link::signed::public(&key).b64(),
+        device: device.hex(),
+        person: email.to_owned(),
+        sub: sub.to_owned(),
+        iat: crate::transcript::now_ms() / 1000,
+        exp,
+        serial: 1,
+    }
+    .issue(&key)
+}

@@ -1101,7 +1101,7 @@ row a flat object with exactly these eleven columns (schema version 1):
 | `generated_at_ms` | When the export ran (the service's clock). |
 | `published_at_ms` | When the row's numbers were taken: the export's time for daily rows, the publication's for a month's. |
 | `bucket_start_ms`, `bucket_end_ms` | The UTC hour, day or calendar month it counts, end exclusive. |
-| `window` | `hour`, `day`, `today`, `rolling30`, `snapshot` or `month`. `hour`, `day` and `today` are global only. |
+| `window` | `hour`, `day`, `today`, `rolling7`, `rolling30`, `snapshot` or `month`. `hour`, `day` and `today` are global only. |
 | `metric` | One of the metrics below. |
 | `dimension` | `none`; `claktory_count` (`snapshot`'s users by their Claktories); `country` (the latest `rolling30`'s, and a month's); or a month's breakdown: `provider`, `model`, `backend_version`, `backend_platform`, `device_platform`, `device_kind`, `app_version`. |
 | `label` | `All` with `none`; `1`, `2`, `3-5` and `6+` with `claktory_count`; else a label of the dimension's, `Other` or `Unknown` (and `Deleted` with `country`). |
@@ -1110,7 +1110,7 @@ row a flat object with exactly these eleven columns (schema version 1):
 
 Completed UTC days, the last 90, ending yesterday, as `day`; and today so
 far, as `today` (Fugo, for the 5-minute refresh): the same global metrics as
-a day's but `rolling30`, `status` `partial`, bucketed by today's UTC day,
+a day's but `rolling7` and `rolling30`, `status` `partial`, bucketed by today's UTC day,
 never a completed day. A reader replaces them at each export and keeps no
 series of them: the differences between two exports minutes apart would be
 an activity log. Every row is a count over Claktories or users: no
@@ -1122,14 +1122,16 @@ The metrics:
 
 - `contact_claktories`, `day`: Claktories in touch with the service that day
   (a check-in, a sign-in, an unlock: contact, not people or work).
-  `rolling30`: those in touch in the 30 days ending that day, each counted
-  once. Never add up days for it.
-- `contact_users`, `day` and `rolling30`: the same for users, each account
+  `rolling7` and `rolling30`: those in touch in the 7 or 30 days ending
+  that day, each counted once. Never add up days for them.
+- `contact_users`, `day`, `rolling7` and `rolling30`: the same for users, each account
   once however many of its Claktories were in touch. A deleted account's
   past days still count it once: its Claktories' days are kept under a
   random stand-in each, with one random stand-in as their user, unlinked
   from the account. A Claktory that signed in to another account since
   keeps its days before under a stand-in of its own, as a user of its own.
+- `contact_users_existing`, `day`, `rolling7` and `rolling30`: the same,
+  only the accounts still there at the export: no stand-in counts.
 - `registered_users`, `day`: accounts at the day's end; `new_users`, `day`:
   accounts made that day. A deleted account is gone from both, on every
   day, so past days undercount the users there were then.

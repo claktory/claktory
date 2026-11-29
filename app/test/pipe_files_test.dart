@@ -1,12 +1,14 @@
 import 'package:factory_app/pipes.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:fixnum/fixnum.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'harness.dart';
 import 'phone_test.dart' show phone;
+import 'viewers_test.dart' show png;
 
 const _inbox = '/Users/me/.factory/pipes/pipe1/inbox';
 
@@ -104,6 +106,13 @@ void main() {
   testWidgets("a file from the other side opens in the pipe's place, and "
       'Back and Esc go back to the pipe as it was', (tester) async {
     final harness = _harness(_received());
+    final poster = await png(tester, 400, 300);
+    harness.backend.files['$_inbox/poster.png'] = FileContent(
+      path: '$_inbox/poster.png',
+      mime: 'image/png',
+      data: poster,
+      size: Int64(poster.length),
+    );
     await harness.show(tester, size: const Size(1200, 900));
     await settle(tester);
 
@@ -126,15 +135,60 @@ void main() {
     expect(find.text('The launch plan and its poster'), findsOneWidget);
     expect(find.text('Launch on Monday', findRichText: true), findsNothing);
 
-    // The picture too, by its thumbnail; Esc goes back.
+    // The picture too, by its thumbnail; Esc goes back, even after a click
+    // in the picture took the keys for zooming.
     await tester.tap(find.byType(Image));
     await _read(tester);
     expect(find.bySemanticsLabel('Back to Acme launch'), findsOneWidget);
     expect(find.text('poster.png'), findsWidgets);
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 300)),
+    );
+    await settle(tester);
+    await tester.tap(find.byType(InteractiveViewer));
+    await settle(tester);
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await settle(tester);
     expect(find.bySemanticsLabel('Back to Acme launch'), findsNothing);
     expect(find.text('The launch plan and its poster'), findsOneWidget);
+  });
+
+  testWidgets("with the pipe's message box focused, Esc and Back (⌘[) "
+      'still go back to the pipe, not past it', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final harness = _harness(_received());
+    await harness.show(tester, size: const Size(1200, 900));
+    await settle(tester);
+    Future<void> openFromTheBox() async {
+      await tester.tap(find.byType(EditableText).last);
+      await tester.pump();
+      expect(
+        tester
+            .widget<EditableText>(find.byType(EditableText).last)
+            .focusNode
+            .hasFocus,
+        isTrue,
+      );
+      await tester.tap(find.text('plan.txt'));
+      await _read(tester);
+      expect(find.bySemanticsLabel('Back to Acme launch'), findsOneWidget);
+    }
+
+    await openFromTheBox();
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await settle(tester);
+    expect(find.bySemanticsLabel('Back to Acme launch'), findsNothing);
+    expect(find.text('The launch plan and its poster'), findsOneWidget);
+
+    await openFromTheBox();
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.bracketLeft);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await settle(tester);
+    expect(find.bySemanticsLabel('Back to Acme launch'), findsNothing);
+    expect(find.text('The launch plan and its poster'), findsOneWidget);
+    expect(harness.backend.workspace.workspace.selectedPipeId, 'pipe1');
   });
 
   testWidgets('another pipe chosen shows that pipe, not the file', (

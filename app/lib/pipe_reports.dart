@@ -102,8 +102,13 @@ ReportValue? _titleValue(PipeReport report, ReportSchema? schema) {
 
 /// Why [count] reports wait for the person, from those of them found
 /// ([found]): where they go changed, or they hold secrets of the person's
-/// that the agent who wrote them wasn't given, named.
-String waitingReportsText(int count, Iterable<PipeReport> found) {
+/// that the agent who wrote them wasn't given, named. Until all of them
+/// are found (null: not yet, or finding them failed), only that they wait.
+String waitingReportsText(int count, List<PipeReport>? found) {
+  String some(int n) => n == 1 ? '1 report is' : '$n reports are';
+  if (found == null || found.length != count) {
+    return '${some(count)} waiting for you.';
+  }
   final holding = [
     for (final report in found)
       if (report.refusedCode == 'secret') report,
@@ -115,7 +120,6 @@ String waitingReportsText(int count, Iterable<PipeReport> found) {
   };
   final yours = holdsSecretsText(secrets.join(',')).replaceFirst('Holds ', '');
   final moved = count - holding.length;
-  String some(int n) => n == 1 ? '1 report is' : '$n reports are';
   return [
     if (moved > 0) '${some(moved)} waiting because where they go changed.',
     if (holding.isNotEmpty)
@@ -680,8 +684,11 @@ class PipeReportsStrip extends StatefulWidget {
 class _PipeReportsStripState extends State<PipeReportsStrip> {
   List<PipeReport> _latest = const [];
 
-  /// The reports waiting for the person, as far as they were found.
-  List<PipeReport> _waiting = const [];
+  /// The reports waiting for the person, as last found; null until they
+  /// are, or when finding them failed.
+  List<PipeReport>? _waiting;
+
+  Backend? _backend;
 
   /// The kinds' versions [_latest] were written in, no longer current.
   List<ReportSchema> _older = const [];
@@ -702,6 +709,27 @@ class _PipeReportsStripState extends State<PipeReportsStrip> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final backend = AppScope.of(context);
+    if (identical(backend, _backend)) return;
+    _backend?.connected.removeListener(_reconnected);
+    _backend = backend..connected.addListener(_reconnected);
+  }
+
+  /// Back after the connection dropped: what waits may have changed
+  /// meanwhile, and a read cut short is read again.
+  void _reconnected() {
+    if (_backend?.connected.value ?? false) _load();
+  }
+
+  @override
+  void dispose() {
+    _backend?.connected.removeListener(_reconnected);
+    super.dispose();
   }
 
   @override
@@ -734,7 +762,12 @@ class _PipeReportsStripState extends State<PipeReportsStrip> {
         });
       }
     } on RequestFailure catch (failure) {
-      if (mounted && asked == _asked) setState(() => _error = failure.message);
+      if (mounted && asked == _asked) {
+        setState(() {
+          _error = failure.message;
+          _waiting = null;
+        });
+      }
     }
   }
 

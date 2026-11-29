@@ -26,6 +26,14 @@
 //! Off unless the person turns it on, in the Mac app on that Mac, after a
 //! question about it alone. Only the serve path changes it: no tool, no
 //! command.
+//!
+//! On Linux, logind holds the lid switch instead: an inhibitor lock on
+//! `handle-lid-switch`, held by a `systemd-inhibit` child of factoryd
+//! (`crate::keep_awake::linux`), which logind drops the moment it ends, so
+//! nothing can outlive factoryd and the computer is never STUCK. It's
+//! offered only where logind lets Claktory take that lock, and the person
+//! turns it on from any of their devices, since Linux has no app of its
+//! own beside it. Heat is sysfs's thermal trip points.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -107,11 +115,47 @@ impl Clamshell for Kernel {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
-    fn keep_awake(&self, _on: bool) -> Result<(), String> {
-        Err("Only a Mac can be kept awake with its lid closed.".into())
+    #[cfg(target_os = "linux")]
+    fn keep_awake(&self, on: bool) -> Result<(), String> {
+        static HOLD: Mutex<Option<std::process::Child>> = Mutex::new(None);
+        let mut hold = HOLD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !on {
+            if let Some(mut child) = hold.take() {
+                crate::keep_awake::release(&mut child);
+            }
+            return Ok(());
+        }
+        // Held, unless logind turned it down since the last look.
+        if let Some(child) = hold.as_mut() {
+            match child.try_wait() {
+                Ok(None) => return Ok(()),
+                _ => {
+                    hold.take();
+                    return Err("Linux stopped keeping the lid from suspending the computer.".into());
+                }
+            }
+        }
+        let inhibitor = crate::keep_awake::linux::inhibitor().filter(|inhibitor| inhibitor.lid);
+        let Some(inhibitor) = inhibitor else { return Err("Linux won't let Claktory keep the lid from suspending the computer.".into()) };
+        let child = inhibitor
+            .hold("handle-lid-switch", "block", "Agents are working with the lid closed")
+            .map_err(|error| format!("Claktory couldn't keep the lid from suspending the computer: {error}."))?;
+        *hold = Some(child);
+        Ok(())
     }
 
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fn keep_awake(&self, _on: bool) -> Result<(), String> {
+        Err("Only a Mac or Linux can be kept awake with its lid closed.".into())
+    }
+
+    /// Linux has no SleepDisabled: nothing else holds the lid switch for it.
+    #[cfg(target_os = "linux")]
+    fn sleep_disabled(&self) -> Option<bool> {
+        Some(false)
+    }
+
+    #[cfg(not(target_os = "linux"))]
     fn sleep_disabled(&self) -> Option<bool> {
         let output = std::process::Command::new("/usr/bin/pmset").arg("-g").output().ok().filter(|output| output.status.success())?;
         sleep_disabled_in(&String::from_utf8_lossy(&output.stdout))
@@ -135,7 +179,25 @@ impl Clamshell for Kernel {
         too_hot(level)
     }
 
-    #[cfg(not(target_os = "macos"))]
+    /// A thermal zone at its first cooling trip point; none to read counts
+    /// as hot, as on a Mac, so nothing is held blind. QA's file can only
+    /// make it hot.
+    #[cfg(target_os = "linux")]
+    fn hot(&self) -> bool {
+        let file = std::env::var_os("FACTORY_THERMAL_PRESSURE")
+            .filter(|file| !file.is_empty())
+            .is_some_and(|file| level_in(std::path::Path::new(&file)) >= 2);
+        let zones = crate::keep_awake::linux::too_hot(std::path::Path::new(crate::keep_awake::linux::THERMAL));
+        if zones.is_none() {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!("can't read this computer's thermal zones, so the lid isn't kept from suspending it");
+            }
+        }
+        file || zones.unwrap_or(true)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     fn hot(&self) -> bool {
         false
     }
@@ -157,7 +219,7 @@ fn sleep_disabled_in(output: &str) -> Option<bool> {
 
 /// The thermal pressure level a QA file says; -1, unreadable, when it says
 /// none.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 fn level_in(file: &std::path::Path) -> i32 {
     std::fs::read_to_string(file).ok().and_then(|said| said.trim().parse().ok()).unwrap_or(-1)
 }
@@ -447,16 +509,18 @@ fn record(store: &Store, set: i64) -> bool {
 /// (`local`: a connection authenticated as this machine's own device, by
 /// the local pairing code's token or key, whether on the loopback port or
 /// through this machine's own tunnel endpoint as the Mac app connects; never
-/// a paired device), after its own question; turning it off is taken from
-/// anywhere. What older apps send of a helper (registration, error) is
-/// ignored: there's none.
+/// a paired device), after its own question; on Linux, from any of the
+/// person's devices, since logind's lock can't outlive factoryd (an agent's
+/// command or the test person never reach this: `crate::authority`).
+/// Turning it off is taken from anywhere. What older apps send of a helper
+/// (registration, error) is ignored: there's none.
 pub(crate) fn set(factory: &Arc<Factory>, local: bool, request: &v1::SetLidClosed) -> Result<(), RequestError> {
     let refuse = |why: &str| Err(RequestError::Account(v1::ErrorCode::InvalidRequest, why.to_owned()));
     let lid = &factory.keep_awake.lid;
     if request.on && !lid.available() {
-        return refuse("Only a laptop on macOS 14 or later can keep agents working with its lid closed.");
+        return refuse("Only a laptop can keep agents working with its lid closed: a Mac on macOS 14 or later, or Linux that lets Claktory hold the lid switch.");
     }
-    if request.on && !local {
+    if request.on && !local && !cfg!(target_os = "linux") {
         return refuse("Turn it on from the Mac.");
     }
     lid.set(&factory.store, request.on);

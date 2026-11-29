@@ -1,7 +1,7 @@
 //! An errand's log (agent-browser.md §5.5), kept 7 days, for the person:
 //! who did what, where, and how it went. Never what was typed or read, a
 //! query, or anything a page said but the target's role and name, cut to
-//! 80 characters, shown as the page's.
+//! 80 characters, and an agreement's words, shown as the page's.
 
 use factory_protocol::v1;
 use rusqlite::params;
@@ -14,6 +14,8 @@ const KEEP_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const MAX_ENTRIES: u32 = 1000;
 /// The most characters of a target.
 const TARGET_MAX: usize = 80;
+/// The most characters of an agreement's words.
+pub(crate) const AGREEMENT_MAX: usize = 1000;
 /// The most characters of a path.
 const PATH_MAX: usize = 300;
 /// The most characters of an action or an outcome.
@@ -50,6 +52,9 @@ pub(crate) struct Entry {
     pub outcome: String,
     /// The element's role and name, read from the page.
     pub target: String,
+    /// The target is the words of an agreement ticked, kept up to
+    /// [`AGREEMENT_MAX`] characters.
+    pub agreement: bool,
 }
 
 /// Writes `entry` now, and forgets entries past 7 days.
@@ -66,7 +71,7 @@ pub(crate) fn write(store: &Store, entry: &Entry) {
             line(path, PATH_MAX),
             line(&entry.action, LINE_MAX),
             line(&entry.outcome, LINE_MAX),
-            line(&entry.target, TARGET_MAX),
+            line(&entry.target, if entry.agreement { AGREEMENT_MAX } else { TARGET_MAX }),
         ],
     );
     if let Err(error) = written {

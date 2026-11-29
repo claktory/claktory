@@ -44,9 +44,11 @@ const DRAWING: &str = "the person's own drawing";
 const CHAT: &str = "chats are the person's, and agents can't see them";
 const BROWSER: &str = "Claktory's browser (its live view, turns, errands' log, who's contained for errands, and its time zone and languages) is the person's own: never a tool's or a pipe's (Fugo, #435)";
 const CODES: &str = "a site's recovery codes are the person's alone: shown only on their device, never to an agent, a tool or a pipe (Fugo, #435 W8b)";
+const DEVICE_SIGNS: &str = "a device's request to another Claktory is signed with the device's own key, which no agent holds";
 const ALERTS: &str = "reading an alert is the person's: an agent never clears one from their Needs you (Bruno 44235)";
 const OFFER: &str = "what a device offers the person is theirs to dismiss, on that device";
 const PROTECTED: &str = "macOS's Files and Folders prompts and their Needs you items are the person's: an agent never brings a prompt up nor clears one (item 12, Bruno 45729)";
+const COMPUTERS: &str = "where agents run, and so where their secrets go, is the person's alone";
 const WAITING: &str = "a waiting device's own request: only that device takes it back, on its waiting connection (#603)";
 const SEALED: &str = "a sealed version's copy is the person's to delete: an agent's tools never change a seal";
 const ACTIVITY: &str = "Device activity is the person's record of what their devices did: never an agent's or a pipe's";
@@ -93,7 +95,12 @@ pub(crate) fn reach(body: &Body) -> Vec<Reach> {
         | Body::ListTimeZones(_)
         | Body::WatchAgentTab(_)
         | Body::AgentTabFrameAck(_)
-        | Body::AgentTabInput(_) => vec![Person(BROWSER)],
+        | Body::AgentTabInput(_)
+        | Body::SetUpMacBrowser(_)
+        | Body::CancelMacBrowserSetup(_)
+        | Body::RemoveMacBrowser(_)
+        | Body::TestMacBrowserAgain(_)
+        | Body::DismissMacBrowserOffer(_) => vec![Person(BROWSER)],
         // A site's recovery codes from an errand (#435 W8b, Fugo 42966):
         // only the person sees or keeps them.
         Body::ShowRecoveryCodes(_) | Body::KeepRecoveryCodes(_) => vec![Person(CODES)],
@@ -104,12 +111,14 @@ pub(crate) fn reach(body: &Body) -> Vec<Reach> {
         // browser, and none is contained for it): kept for older apps.
         Body::OpenErrand(_) | Body::SetAgentContained(_) => vec![Person(BROWSER)],
         Body::ShuffleAvatar(_) => vec![Config(&["user.avatar.seed", "user.avatar.choice"])],
+        Body::LinkRequest(_) => vec![Person(DEVICE_SIGNS)],
         Body::SetRemoteAccess(_) => vec![Config(&["remote.relays"])],
         // What a connection shows, reads and transfers.
         Body::SelectAgent(_)
         | Body::WatchTranscript(_)
         | Body::SetFocusMode(_)
         | Body::SetFocusLayout(_)
+        | Body::SetAnswerHold(_)
         | Body::DiffReviewFile(_)
         | Body::ResolveAgentPaths(_)
         | Body::FocusProject(_)
@@ -122,6 +131,7 @@ pub(crate) fn reach(body: &Body) -> Vec<Reach> {
         | Body::PreviewProjectFolder(_)
         | Body::PreviewArrange(_)
         | Body::SetPipeGroupCollapsed(_)
+        | Body::SetProjectGroupCollapsed(_)
         | Body::SetLayout(_)
         | Body::PaneOpened(_)
         | Body::SetPresentation(_)
@@ -188,6 +198,7 @@ pub(crate) fn reach(body: &Body) -> Vec<Reach> {
         Body::UnpairDevice(_) | Body::CancelPairing(_) => vec![Tool(&["devices_remove"])],
         // A move hands over everything: with the account the person
         // approves it on their device, and without one they type the code.
+        Body::AddComputer(_) | Body::RemoveComputer(_) | Body::PlaceAgent(_) | Body::JoinComputerOverSsh(_) => vec![Person(COMPUTERS)],
         Body::StartMove(_) => vec![Person("only the person starts a move, which hands over everything")],
         Body::CancelMove(_) => vec![Tool(&["move_cancel"])],
         Body::CreatePipeInvite(_) => vec![Tool(&["pipes_invite"])],
@@ -197,6 +208,11 @@ pub(crate) fn reach(body: &Body) -> Vec<Reach> {
         Body::CreatePipeGroup(_) | Body::RenamePipeGroup(_) | Body::DeletePipeGroup(_) | Body::SetPipeGroup(_) => {
             vec![Tool(&["pipes_group"])]
         }
+        Body::CreateProjectGroup(_)
+        | Body::RenameProjectGroup(_)
+        | Body::DeleteProjectGroup(_)
+        | Body::SetProjectGroup(_)
+        | Body::MoveProjectGroup(_) => vec![Tool(&["projects_group"])],
         Body::ForkConversation(_) => vec![Tool(&["conversation_fork"])],
         Body::SwitchBranch(_) => vec![Tool(&["conversation_switch"])],
         // models_set checks a model the provider's list doesn't have, and
@@ -243,6 +259,7 @@ pub(crate) fn reach(body: &Body) -> Vec<Reach> {
         | Body::SecretRequestDone(_) => vec![Person(VAULT)],
         Body::DecideProposal(_)
         | Body::AnswerAsk(_)
+        | Body::UndoAnswer(_)
         | Body::DecideSecretRequest(_)
         | Body::DecideSecretApproval(_)
         | Body::DismissConnectProposal(_)

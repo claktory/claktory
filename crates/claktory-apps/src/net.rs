@@ -1,5 +1,6 @@
 //! Which hosts an app may reach over HTTP: those its approved manifest names.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use wasmtime_wasi_http::{Error, RequestOptions, WasiBody, WasiHttpHooks};
@@ -53,16 +54,46 @@ fn name(host: &str) -> Option<String> {
     fine.then_some(host)
 }
 
-/// Whether `rules` let a request go to `uri`.
-pub fn allowed(rules: &[Rule], uri: &http::Uri) -> bool {
+/// The rule of `rules` that lets a request go to `uri`, if one does.
+fn matched<'a>(rules: &'a [Rule], uri: &http::Uri) -> Option<&'a Rule> {
     let https = match uri.scheme_str() {
         Some(scheme) if scheme.eq_ignore_ascii_case("https") => true,
         Some(scheme) if scheme.eq_ignore_ascii_case("http") => false,
-        _ => return false,
+        _ => return None,
     };
-    let Some(host) = uri.host().and_then(name) else { return false };
+    let host = uri.host().and_then(name)?;
     let port = uri.port_u16().unwrap_or(if https { 443 } else { 80 });
-    rules.iter().any(|rule| rule.allows(https, &host, port))
+    rules.iter().find(|rule| rule.allows(https, &host, port))
+}
+
+/// Whether an app may connect to `ip`: never this computer (a loopback or
+/// unspecified address), a link-local one (where clouds answer with their
+/// machines' credentials), multicast or broadcast. Addresses on the
+/// person's own network stay reachable: an app may be made for a server
+/// there.
+pub fn reachable(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => {
+            !(ip.is_loopback() || ip.octets()[0] == 0 || ip.is_link_local() || ip.is_multicast() || ip.is_broadcast())
+        }
+        IpAddr::V6(ip) => !(ip.is_loopback() || ip.is_unspecified() || ip.is_unicast_link_local() || ip.is_multicast()),
+    }
+}
+
+/// Whether every address `uri`'s host has is one an app may connect to
+/// (`reachable`); a name that doesn't resolve is left to the connection to
+/// fail.
+async fn reaches_only_reachable(uri: &http::Uri) -> bool {
+    let Some(host) = uri.host() else { return false };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let port = uri.port_u16().unwrap_or(443);
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return reachable(ip);
+    }
+    match tokio::net::lookup_host((host, port)).await {
+        Ok(addresses) => addresses.into_iter().all(|address| reachable(address.ip())),
+        Err(_) => true,
+    }
 }
 
 /// wasi:http's hooks for one app: requests to hosts its rules don't allow
@@ -79,12 +110,17 @@ impl WasiHttpHooks for Filter {
         _fut: Box<dyn Future<Output = Result<(), Error>> + Send>,
     ) -> Box<dyn Future<Output = Result<(http::Response<WasiBody>, Box<dyn Future<Output = Result<(), Error>> + Send>), Error>> + Send>
     {
-        if !allowed(&self.rules, request.uri()) {
+        let Some(rule) = matched(&self.rules, request.uri()) else {
             tracing::warn!(uri = %request.uri(), "request denied: not a host the app may reach");
             return Box::new(async { Err(Error::HttpRequestDenied) });
-        }
+        };
+        let exact = matches!(rule, Rule::Origin { .. });
         Box::new(async move {
             use http_body_util::BodyExt;
+            if !exact && !reaches_only_reachable(request.uri()).await {
+                tracing::warn!(uri = %request.uri(), "request denied: its host leads to this computer or a link-local address");
+                return Err(Error::DestinationIpProhibited);
+            }
             let (response, io) = wasmtime_wasi_http::default_send_request(request, options).await?;
             Ok((response.map(BodyExt::boxed_unsync), Box::new(io) as Box<dyn Future<Output = _> + Send>))
         })
@@ -100,7 +136,7 @@ mod tests {
     }
 
     fn lets(rules: &[Rule], uri: &str) -> bool {
-        allowed(rules, &uri.parse().expect(uri))
+        matched(rules, &uri.parse().expect(uri)).is_some()
     }
 
     #[test]
@@ -129,6 +165,16 @@ mod tests {
         assert!(!lets(&some, "https://127.0.0.1:8123/x"));
         assert!(!lets(&some, "http://localhost:8123/x"));
         assert!(!lets(&[], "https://a.example.com/"), "no hosts, no requests");
+    }
+
+    #[test]
+    fn this_computer_and_link_local_addresses_are_never_reached_but_the_network_is() {
+        for refused in ["127.0.0.1", "127.8.9.10", "0.0.0.0", "169.254.169.254", "224.0.0.1", "255.255.255.255", "::1", "::", "fe80::1", "ff02::1", "::ffff:127.0.0.1", "::ffff:169.254.169.254"] {
+            assert!(!reachable(refused.parse().expect(refused)), "{refused}");
+        }
+        for fine in ["93.184.216.34", "192.168.1.20", "10.0.0.5", "172.16.3.4", "100.100.1.1", "2606:4700::1111", "fd00::5"] {
+            assert!(reachable(fine.parse().expect(fine)), "{fine}");
+        }
     }
 
     #[test]

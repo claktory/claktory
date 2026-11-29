@@ -13,6 +13,7 @@ import 'ask_card.dart' show openReview;
 import 'backend.dart';
 import 'controls.dart';
 import 'copy_button.dart' show copyCode;
+import 'files_on.dart';
 import 'identity.dart';
 import 'inbox.dart' show NeedsYouItem;
 import 'layout.dart' show viewerKindFor;
@@ -398,7 +399,7 @@ class _FileThumb extends StatefulWidget {
   final String path;
   final double size;
 
-  /// Thumbnails fetched, by path, the latest last.
+  /// Thumbnails fetched, by computer and path, the latest last.
   static final _kept = <String, Uint8List>{};
 
   @override
@@ -423,35 +424,45 @@ class _FileThumbState extends State<_FileThumb> {
 
   void _ask() {
     final path = widget.path;
-    if (_asked == path) return;
-    _asked = path;
-    _bytes = _FileThumb._kept[path];
+    final computer = FilesOn.of(context);
+    final key = computer.isEmpty ? path : '$computer:$path';
+    if (_asked == key) return;
+    _asked = key;
+    _bytes = _FileThumb._kept[key];
     if (_bytes != null || viewerKindFor(path) != 'image') return;
     final ratio = MediaQuery.devicePixelRatioOf(context);
-    unawaited(_fetch(AppScope.of(context), path, ratio));
+    unawaited(_fetch(AppScope.of(context), path, computer, key, ratio));
   }
 
-  Future<void> _fetch(Backend backend, String path, double ratio) async {
+  Future<void> _fetch(
+    Backend backend,
+    String path,
+    String computer,
+    String key,
+    double ratio,
+  ) async {
     final side = (widget.size * ratio).round() * 2;
     final box = (width: side, height: side);
     final variants = [previewVariant(box), originalVariant];
     try {
-      final cache = FileCache.of(backend);
+      // Another computer's files aren't kept on this device.
+      final cache = computer.isEmpty ? FileCache.of(backend) : null;
       final found = await cache?.lookup(backend, path, variants);
       if (found != null) {
         try {
-          return _show(path, (await found.kept.read()).data);
+          return _show(key, (await found.kept.read()).data);
         } on Exception {
           await cache?.drop(path);
         }
       }
       final content = await backend.readFile(
         path,
+        computerId: computer,
         preview: box,
         maxBytes: 4 * 1024 * 1024,
       );
       if (content.error.isNotEmpty || content.truncated) return;
-      _show(path, content.data);
+      _show(key, content.data);
       unawaited(
         cache?.keepRead(
           path,
@@ -464,13 +475,13 @@ class _FileThumbState extends State<_FileThumb> {
     }
   }
 
-  void _show(String path, List<int> data) {
+  void _show(String key, List<int> data) {
     final bytes = data is Uint8List ? data : Uint8List.fromList(data);
-    _FileThumb._kept[path] = bytes;
+    _FileThumb._kept[key] = bytes;
     while (_FileThumb._kept.length > 24) {
       _FileThumb._kept.remove(_FileThumb._kept.keys.first);
     }
-    if (mounted && _asked == path) setState(() => _bytes = bytes);
+    if (mounted && _asked == key) setState(() => _bytes = bytes);
   }
 
   @override

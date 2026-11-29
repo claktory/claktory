@@ -962,12 +962,14 @@
     return true;
   }
   // Whether the wheel may turn at (x, y), and turns `box` there (the
-  // page's own scroll when there's none).
+  // page's own scroll when there's none). Over what holds the keyboard it
+  // may only when that's `box` or around it: a dialog focused as it opens.
   function wheelable(x, y, box) {
     if (!(x >= 0 && y >= 0 && x < innerWidth && y < innerHeight)) return false;
     const top = deepFromPoint(x, y);
     const active = document.activeElement;
-    const onFocused = !!active && active !== document.body && active !== document.documentElement && (active === top || active.contains(top));
+    const holdsBox = !!box && !!active && (active === box || active.contains(box));
+    const onFocused = !!active && active !== document.body && active !== document.documentElement && !holdsBox && (active === top || active.contains(top));
     return !!top && !top.closest(UNWHEELED) && !onFocused && (box ? scroller(top) === box : pageScrolls(top));
   }
 

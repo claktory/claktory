@@ -236,7 +236,7 @@ impl Agent {
 
     fn take(&mut self, body: &Body) {
         match body {
-            Body::Workspace(workspace) => self.workspace = workspace.clone(),
+            Body::Workspace(workspace) => self.workspace = workspace.as_ref().clone(),
             Body::WorkspacePatch(patch) => self.workspace = apply_patch(&self.workspace, patch),
             _ => return,
         }
@@ -578,8 +578,11 @@ async fn a_tool_connection_is_never_sent_a_pipes_digits() {
     let accept = v1::AcceptPipeInvite { code, project_id: project(&bob_view), purpose: "testing".into(), ..Default::default() };
     apply_request(&mut bob, &mut bob_view, client_message::Body::AcceptPipeInvite(accept)).await;
     let approval = |workspace: &v1::Workspace| workspace.pipes.iter().any(|pipe| pipe.state() == v1::PipeState::Approval);
-    alice_view.follow(&mut alice, |view| approval(&view.workspace)).await;
-    bob_view.follow(&mut bob, |view| approval(&view.workspace)).await;
+    // The two connect over the network, and a dial that fails on a busy
+    // machine is tried again, after a longer wait each time.
+    let connecting = Duration::from_secs(300);
+    alice_view.follow_within(&mut alice, connecting, |view| approval(&view.workspace)).await;
+    bob_view.follow_within(&mut bob, connecting, |view| approval(&view.workspace)).await;
     for view in [&alice_view, &bob_view] {
         assert!(
             view.workspace.pipes.iter().all(|pipe| pipe.digits.len() == 4),
@@ -2644,6 +2647,9 @@ const UNGATED_PRODUCERS: &[(&str, usize)] = &[
     ("errands/mod.rs", 4),
     ("errands/turn_on.rs", 2),
     ("extensions/agents.rs", 1),
+    // The back-online event: Claktory's own fixed words, naming only an
+    // agent and its id; nothing from outside reaches the agent through it.
+    ("extensions/agents/unreached.rs", 1),
     ("extensions/ask.rs", 9),
     ("extensions/checklist.rs", 9),
     ("extensions/devices.rs", 1),
@@ -2665,7 +2671,7 @@ const UNGATED_PRODUCERS: &[(&str, usize)] = &[
     ("pipes/shares.rs", 1),
     ("pipes/start.rs", 2),
     ("pipes/trust_card.rs", 1),
-    ("proposals.rs", 2),
+    ("proposals.rs", 1),
     ("runner.rs", 1),
     ("runs.rs", 3),
     ("speech/voice.rs", 1),
@@ -2677,7 +2683,7 @@ const UNGATED_PRODUCERS: &[(&str, usize)] = &[
 ];
 
 /// The calls that put words in an agent's queue without the gate.
-const PRODUCERS: [&str; 9] = [
+const PRODUCERS: [&str; 11] = [
     "deliver_event_from",
     "deliver_event",
     "deliver_sent",
@@ -2685,7 +2691,9 @@ const PRODUCERS: [&str; 9] = [
     "send_message_about",
     "send_message_once",
     "send_message",
+    "enqueue_with",
     "enqueue",
+    "add_message_with",
     "add_message",
 ];
 

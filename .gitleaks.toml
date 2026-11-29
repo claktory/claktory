@@ -29,6 +29,20 @@ regexTarget = "match"
 regexes = ['''^/(?:Users|home)/(?:me|mex|x|a|ann|ana|fred|lee|you|user|runner|linuxbrew|Shared|someone|myself)$''']
 
 [[rules.allowlists]]
+description = "The agents'-words links tests (app/test/markdown_links_test.dart, since b44b65069): a made-up /Users/kai home in sample file paths an agent writes about (notes/plan.md, gone.md), not this machine's home, nothing real behind it"
+condition = "AND"
+paths = ['''^app/test/markdown_links_test\.dart$''']
+regexTarget = "match"
+regexes = ['''^/Users/kai$''']
+
+[[rules.allowlists]]
+description = "The browser daemon's pin test (crates/factoryd/src/browser_runner/daemon/pin.rs, the_supervisors_own_pid_is_read_not_a_sub_process, since a300d6e01): sample launchctl print output with a made-up /Users/matt home in the LaunchAgent and supervisor paths, not this machine's home, nothing real behind it"
+condition = "AND"
+paths = ['''^crates/factoryd/src/browser_runner/daemon/pin\.rs$''']
+regexTarget = "match"
+regexes = ['''^/Users/matt$''']
+
+[[rules.allowlists]]
 description = "The Map tests' made-up home folder in the fixture's sample paths (workspace, projects, factory.db): not this machine's home, nothing real behind it; new fixtures use /Users/me"
 condition = "AND"
 paths = ['''^app/test/map_fixture\.dart$''']
@@ -233,3 +247,7 @@ description = "The site team's release-gate checklist (coordination/copy/site/re
 condition = "AND"
 commits = ["166b877efafa90f3ffd096b9a41a303b42d3c1cb"]
 paths = ['''^coordination/copy/site/release-gate\.md$''']
+[[allowlists]]
+description = "The redactor test's armor alone (crates/factory-agent/src/secrets.rs, since eb210cd2a): the sentence 'ssh-keygen wrote -----BEGIN OPENSSH PRIVATE KEY----- to id_ed25519', which checks that the armor line as tools print it about a key isn't hidden; no key follows it. gitleaks' private-key match runs on from it to the next armor in the file, so only its start is pinned"
+regexTarget = "secret"
+regexes = ['''^-----BEGIN OPENSSH PRIVATE KEY----- to id_ed25519";\n''']

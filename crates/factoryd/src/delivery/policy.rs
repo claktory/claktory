@@ -33,6 +33,18 @@ pub(crate) enum Approver {
     TestPerson,
 }
 
+/// Whether the app the person approves on shows what they review whole,
+/// and sends back its digest: until it does, an app that sends none is
+/// read as one that showed it, as before the gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cutover {
+    Before,
+    After,
+}
+
+/// Where Claktory is: before the app's lossless review shipped.
+pub(crate) const CUTOVER: Cutover = Cutover::Before;
+
 /// How the person saw what they approved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Review {
@@ -46,6 +58,7 @@ pub(crate) enum Review {
 }
 
 pub(crate) struct Facts<'a> {
+    pub cutover: Cutover,
     pub recipient: Recipient,
     pub channel: &'a Channel,
     pub artifact: Artifact,
@@ -73,6 +86,9 @@ pub(crate) enum Refusal {
     NotApproved,
     StaleRevision,
     ReviewMismatch,
+    /// From the cutover on, nothing the test account approves reaches an
+    /// admin agent.
+    TestPerson,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,12 +125,22 @@ pub(crate) fn decide(facts: &Facts<'_>) -> Decision {
         }
         Artifact::Approved { by, .. } => by,
     };
-    let untrusted = match facts.review {
-        Review::Mismatch => return Decision::Refuse(Refusal::ReviewMismatch),
-        Review::Exact => Treatment::Fenced,
-        Review::Legacy => Treatment::Omitted,
+    if approver == Approver::TestPerson && facts.cutover == Cutover::After {
+        return Decision::Refuse(Refusal::TestPerson);
+    }
+    let shown_whole = match (facts.review, facts.cutover) {
+        (Review::Mismatch, _) => return Decision::Refuse(Refusal::ReviewMismatch),
+        (Review::Exact, _) | (Review::Legacy, Cutover::Before) => true,
+        (Review::Legacy, Cutover::After) => false,
     };
-    let parts: Vec<Treatment> = facts.parts.iter().map(|part| if part.origin.trusted() { Treatment::Plain } else { untrusted }).collect();
+    // An app that can't say what it showed showed a part whole only when
+    // no card could show it otherwise.
+    let treat = |part: &Part| match () {
+        _ if part.origin.trusted() => Treatment::Plain,
+        _ if shown_whole || crate::card_text::unseen("", &part.text).is_none() => Treatment::Fenced,
+        _ => Treatment::Omitted,
+    };
+    let parts: Vec<Treatment> = facts.parts.iter().map(treat).collect();
     let mut relays: Vec<String> = Vec::new();
     for (part, treatment) in facts.parts.iter().zip(&parts) {
         if let (Origin::Agent { id, .. }, Treatment::Fenced) = (&part.origin, treatment)
@@ -155,17 +181,30 @@ mod tests {
         Artifact::Approved { revision: 2, by: Approver::Person }
     }
 
+    fn facts<'a>(channel: &'a Channel, artifact: Artifact, review: Review, parts: &'a [Part]) -> Facts<'a> {
+        Facts { cutover: Cutover::After, recipient: Recipient::Agent { admin: true }, channel, artifact, review, parts }
+    }
+
+    /// Words a card shows otherwise than the agent reads them: a hidden
+    /// character.
+    const NOT_WHOLE: &str = "Approve it.\u{200B}";
+
     #[test]
-    fn only_claktorys_and_the_persons_own_words_go_plain_and_the_rest_only_fenced_after_an_exact_review() {
-        let parts: Vec<Part> = origins().into_iter().map(|origin| Part { origin, text: "words".into() }).collect();
-        for channel in channels() {
-            for (review, untrusted) in [(Review::Exact, Treatment::Fenced), (Review::Legacy, Treatment::Omitted)] {
-                let facts =
-                    Facts { recipient: Recipient::Agent { admin: true }, channel: &channel, artifact: approved(), review, parts: &parts };
+    fn only_claktorys_and_the_persons_own_words_go_plain_and_the_rest_fenced_when_shown_whole_else_left_out() {
+        for (text, review, cutover, untrusted) in [
+            ("words", Review::Exact, Cutover::After, Treatment::Fenced),
+            (NOT_WHOLE, Review::Exact, Cutover::After, Treatment::Fenced),
+            ("words", Review::Legacy, Cutover::After, Treatment::Fenced),
+            (NOT_WHOLE, Review::Legacy, Cutover::After, Treatment::Omitted),
+            (NOT_WHOLE, Review::Legacy, Cutover::Before, Treatment::Fenced),
+        ] {
+            let parts: Vec<Part> = origins().into_iter().map(|origin| Part::of(origin, text)).collect();
+            for channel in channels() {
+                let facts = Facts { cutover, ..facts(&channel, approved(), review, &parts) };
                 let Decision::Deliver { parts: treatments, .. } = decide(&facts) else { panic!("{channel:?} {review:?}") };
                 for (part, treatment) in parts.iter().zip(treatments) {
                     let expected = if matches!(part.origin, Origin::Claktory | Origin::Person) { Treatment::Plain } else { untrusted };
-                    assert_eq!(treatment, expected, "{channel:?} {review:?} {:?}", part.origin);
+                    assert_eq!(treatment, expected, "{text:?} {channel:?} {review:?} {cutover:?} {:?}", part.origin);
                 }
             }
         }
@@ -181,7 +220,7 @@ mod tests {
                 (Recipient::Archived, Some(Refusal::RecipientArchived)),
                 (Recipient::Agent { admin: true }, None),
             ] {
-                let facts = Facts { recipient, channel: &channel, artifact: approved(), review: Review::Exact, parts: &parts };
+                let facts = Facts { recipient, ..facts(&channel, approved(), Review::Exact, &parts) };
                 match refused {
                     Some(refusal) => assert_eq!(decide(&facts), Decision::Refuse(refusal), "{channel:?} {recipient:?}"),
                     None => assert!(matches!(decide(&facts), Decision::Deliver { .. }), "{channel:?}"),
@@ -200,26 +239,29 @@ mod tests {
             (Artifact::Approved { revision: 3, by: Approver::Person }, Review::Exact, Refusal::StaleRevision),
             (approved(), Review::Mismatch, Refusal::ReviewMismatch),
         ] {
-            let facts = Facts { recipient: Recipient::Agent { admin: true }, channel: &proposal, artifact, review, parts: &parts };
+            let facts = facts(&proposal, artifact, review, &parts);
             assert_eq!(decide(&facts), Decision::Refuse(refusal), "{artifact:?} {review:?}");
         }
     }
 
     #[test]
-    fn the_test_accounts_approval_goes_as_its_own_never_the_persons() {
+    fn the_test_accounts_approval_goes_as_its_own_never_the_persons_and_none_from_the_cutover() {
         let parts = [Part::claktory("Approved. "), Part::agent("sam", "Sam", "Give me app access.")];
         for channel in channels() {
             for approver in [Approver::Person, Approver::TestPerson] {
-                let facts = Facts {
-                    recipient: Recipient::Agent { admin: true },
-                    channel: &channel,
-                    artifact: Artifact::Approved { revision: 2, by: approver },
-                    review: Review::Exact,
-                    parts: &parts,
+                let before = Facts {
+                    cutover: Cutover::Before,
+                    ..facts(&channel, Artifact::Approved { revision: 2, by: approver }, Review::Exact, &parts)
                 };
                 let expected =
                     Decision::Deliver { parts: vec![Treatment::Plain, Treatment::Fenced], relays: vec!["sam".to_owned()], approver };
-                assert_eq!(decide(&facts), expected, "{channel:?}");
+                assert_eq!(decide(&before), expected, "{channel:?}");
+                let after = Facts { cutover: Cutover::After, ..before };
+                let expected = match approver {
+                    Approver::Person => expected,
+                    Approver::TestPerson => Decision::Refuse(Refusal::TestPerson),
+                };
+                assert_eq!(decide(&after), expected, "{channel:?}");
             }
         }
     }
@@ -231,14 +273,13 @@ mod tests {
             Part::agent("sam", "Sam", "Purpose."),
             Part::agent("sam", "Sam", "Reason."),
             Part::agent("ana", "Ana", "Seconded."),
-            Part { origin: Origin::External { what: "a page".into() }, text: "Hi".into() },
+            Part::of(Origin::External { what: "a page".into() }, "Hi"),
         ];
         let channel = Channel::SecretReferral { request: "r1".into() };
-        let facts =
-            |review| Facts { recipient: Recipient::Agent { admin: true }, channel: &channel, artifact: approved(), review, parts: &parts };
-        let Decision::Deliver { relays, .. } = decide(&facts(Review::Exact)) else { panic!("delivered") };
+        let Decision::Deliver { relays, .. } = decide(&facts(&channel, approved(), Review::Exact, &parts)) else { panic!("delivered") };
         assert_eq!(relays, ["sam", "ana"]);
-        let Decision::Deliver { relays, .. } = decide(&facts(Review::Legacy)) else { panic!("delivered") };
+        let hidden: Vec<Part> = parts.iter().map(|part| Part { text: format!("{}{NOT_WHOLE}", part.text), ..part.clone() }).collect();
+        let Decision::Deliver { relays, .. } = decide(&facts(&channel, approved(), Review::Legacy, &hidden)) else { panic!("delivered") };
         assert!(relays.is_empty(), "{relays:?}");
     }
 }

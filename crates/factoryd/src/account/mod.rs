@@ -1891,6 +1891,12 @@ async fn complete(
     }
     account.save();
     tracing::info!(service = pending.service, epoch = signed_in.epoch, "signed in to the account service");
+    // Signed in with a code, the first device's window opens again: one
+    // that waits through this account on a connection still open is let in
+    // now rather than at its next Hello.
+    if first_device.is_empty() {
+        factory.let_in_waiting(&signed_in.account_id);
+    }
     if factory.vault.exists() && !factory.vault.is_open() {
         match before.filter(|before| before.claktory_id == signed_in.claktory_id) {
             Some(before) => match account.share(Some(before.epoch)).await {
@@ -1945,7 +1951,12 @@ async fn complete(
 /// out either way, with a new backend key for the next sign-in. An open
 /// vault opens by itself again, with a key on disk. Answers whether it was
 /// signed in.
-pub(crate) async fn sign_out(factory: &Arc<Factory>) -> Result<bool, RequestError> {
+/// Whether this Claktory is signed in to its account now.
+pub(crate) fn signed_in(factory: &Factory) -> bool {
+    factory.account.lock().saved.signed_in()
+}
+
+pub(crate) async fn sign_out(factory: &Arc<Factory>) -> Result<(), RequestError> {
     enabled(factory)?;
     let account = &factory.account;
     let _busy = account.busy.lock().await;
@@ -1961,7 +1972,6 @@ pub(crate) async fn sign_out(factory: &Arc<Factory>) -> Result<bool, RequestErro
             tries: 0,
         })
     };
-    let was_signed_in = out.is_some();
     if let Some(mut out) = out {
         let (_, key) = account.identity()?;
         out.backend_key = hex(key.as_bytes());
@@ -2001,7 +2011,7 @@ pub(crate) async fn sign_out(factory: &Arc<Factory>) -> Result<bool, RequestErro
     // Devices let in through the account are turned away (row 713), each
     // after the answer it's being sent.
     factory.account_open();
-    Ok(was_signed_in)
+    Ok(())
 }
 
 /// How long after `tries` failed tries a sign-out is sent again: a minute,
@@ -2081,7 +2091,7 @@ pub(crate) async fn set_service(factory: &Arc<Factory>, url: &str) -> Result<(),
 /// connected, or an agent asks for a secret.
 pub(crate) async fn unlock_now(factory: &Arc<Factory>) {
     let due = || {
-        if factory.vault.is_open() || !factory.vault.exists() || !factory.lock().config.account.enabled {
+        if factory.vault.is_open() || !factory.vault.exists() || factory.vault.locked_mode() || !factory.lock().config.account.enabled {
             return false;
         }
         let inner = factory.account.lock();
@@ -2107,6 +2117,12 @@ async fn try_unlock(factory: &Arc<Factory>) {
         inner.unlock_stopped = true;
         inner.problem = problem;
     };
+    // In locked mode only the person opens the vault: nothing to ask the
+    // service for, and nothing wrong to say.
+    if factory.vault.locked_mode() {
+        stop(String::new());
+        return;
+    }
     let name = service_name(&params.service);
     if params.claktory_id != account.lock().saved.claktory_id {
         stop(format!("Your secrets don't open with this sign-in. Open them with the recovery key, then sign in to {name} again."));

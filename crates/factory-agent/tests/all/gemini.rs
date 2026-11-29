@@ -89,7 +89,8 @@ async fn a_turn_streams_thoughts_text_and_calls_with_their_signatures_and_usage(
     assert_eq!(body["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"], bash().parameters);
     // Gemini 4 Carbon thinks at low at the least.
     assert_eq!(body["generationConfig"]["thinkingConfig"], json!({"includeThoughts": true, "thinkingLevel": "low"}));
-    assert_eq!(body["generationConfig"]["maxOutputTokens"], json!(65_536));
+    // As much as the model gives, never more.
+    assert_eq!(body["generationConfig"]["maxOutputTokens"], json!(carbon.max_tokens));
 
     assert_eq!((message.stop_reason, message.error_message.as_deref()), (StopReason::ToolUse, None));
     assert_eq!(

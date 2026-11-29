@@ -192,8 +192,8 @@ void main() {
     expect(find.text('Step 6 of 7'), findsNothing);
     expect(find.text('Step 7 of 7'), findsOneWidget);
     expect(find.text('Close System Settings'), findsOneWidget);
-    // Folded, its line says the step it's at too.
-    expect(find.text('Allow the helper · Step 7 of 7'), findsWidgets);
+    // Opened, the step is said once, by the card: the row's line gives way.
+    expect(find.text('Allow the helper · Step 7 of 7'), findsNothing);
 
     // The last one: how it ended, kept until the person leaves.
     await _done(tester, harness, 7);

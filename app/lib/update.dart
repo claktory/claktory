@@ -386,11 +386,19 @@ Future<bool> _install(
   return appOlder;
 }
 
-/// Why an update failed, in the person's words.
+/// Why an update failed, whole: what Rivet is told.
 String updateFailureText(Exception failure) => switch (failure) {
   RequestFailure(:final message) => message,
   UpdateFailure(:final message) => message,
   _ => '$failure',
+};
+
+/// Why an update failed, as the person reads it: the Claktory's own words,
+/// which are written for them; else, since this app's own steps fail in a
+/// system's words ("os error 2"), only what to do.
+String updateFailureLine(Exception failure) => switch (failure) {
+  RequestFailure(:final message) => "Couldn't update: $message",
+  _ => "Couldn't update. Try again, or ask Rivet to fix it.",
 };
 
 /// The update on offer's title, wherever it shows: the sidebar's box, the
@@ -432,10 +440,14 @@ class UpdateRun extends ChangeNotifier {
   bool get updating => _updating;
 
   String? _failure;
+  String? _failureDetail;
 
-  /// Why the last Update didn't work, for the person; null when it did, or
-  /// hasn't been pressed.
+  /// Why the last Update didn't work, for the person ([updateFailureLine]);
+  /// null when it did, or hasn't been pressed.
   String? get failure => _failure;
+
+  /// [failure] whole, for Rivet.
+  String? get failureDetail => _failureDetail;
 
   UpdateProgress? _progress;
 
@@ -487,6 +499,7 @@ class UpdateRun extends ChangeNotifier {
     _set(() {
       _updating = true;
       _failure = null;
+      _failureDetail = null;
       _progress = null;
     });
     final bool appReplaced;
@@ -504,7 +517,8 @@ class UpdateRun extends ChangeNotifier {
       _set(() {
         _updating = false;
         _progress = null;
-        _failure = updateFailureText(failure);
+        _failure = updateFailureLine(failure);
+        _failureDetail = updateFailureText(failure);
       });
       return;
     } finally {
@@ -555,6 +569,11 @@ class _UpdateCheckOnReturnState extends State<UpdateCheckOnReturn> {
   /// When the app last left the front; null while it's there.
   DateTime? _left;
 
+  /// The Claktory to ask once it's connected again, when the app came back
+  /// after [updateCheckAway] while its link was still reconnecting, and when
+  /// the app had left ([_left] again if it leaves before then).
+  ({Backend backend, DateTime left})? _waiting;
+
   DateTime _now() => widget.now?.call() ?? DateTime.now();
 
   @override
@@ -562,9 +581,14 @@ class _UpdateCheckOnReturnState extends State<UpdateCheckOnReturn> {
     super.initState();
     _lifecycle = AppLifecycleListener(
       onResume: _back,
-      onInactive: () => _left ??= _now(),
-      onHide: () => _left ??= _now(),
+      onInactive: _leave,
+      onHide: _leave,
     );
+  }
+
+  void _leave() {
+    final waiting = _stopWaiting();
+    _left ??= waiting?.left ?? _now();
   }
 
   void _back() {
@@ -573,12 +597,33 @@ class _UpdateCheckOnReturnState extends State<UpdateCheckOnReturn> {
     if (left == null || !mounted) return;
     if (_now().difference(left) < updateCheckAway) return;
     final backend = AppScope.scope(context).backend;
-    if (!backend.connected.value) return;
-    unawaited(backend.checkForUpdates(ifStale: true).catchError((Object _) {}));
+    if (backend.connected.value) return _check(backend);
+    _stopWaiting();
+    _waiting = (backend: backend, left: left);
+    backend.connected.addListener(_connected);
+  }
+
+  void _connected() {
+    final waiting = _waiting;
+    if (waiting == null || !waiting.backend.connected.value) return;
+    _stopWaiting();
+    _check(waiting.backend);
+  }
+
+  void _check(Backend backend) => unawaited(
+    backend.checkForUpdates(ifStale: true).catchError((Object _) {}),
+  );
+
+  ({Backend backend, DateTime left})? _stopWaiting() {
+    final waiting = _waiting;
+    _waiting = null;
+    waiting?.backend.connected.removeListener(_connected);
+    return waiting;
   }
 
   @override
   void dispose() {
+    _stopWaiting();
     _lifecycle.dispose();
     super.dispose();
   }
@@ -597,6 +642,7 @@ class UpdateOfferView {
     required this.updating,
     required this.failure,
     required this.onUpdate,
+    this.failureDetail,
     this.progress,
     this.machine = '',
     this.news = false,
@@ -615,7 +661,12 @@ class UpdateOfferView {
   /// Why the last update was undone; empty when it wasn't.
   final String undone;
   final bool updating;
+
+  /// Why the last Update didn't work, as the person reads it.
   final String? failure;
+
+  /// [failure] whole, for Rivet.
+  final String? failureDetail;
 
   /// Update; null while it's under way.
   final VoidCallback? onUpdate;
@@ -653,7 +704,8 @@ class UpdateOfferView {
       : 'Update';
 
   /// Something went wrong: the last Update, or the update itself undone.
-  String? get error => failure ?? (undone.isEmpty ? null : undone);
+  String? get error =>
+      failureDetail ?? failure ?? (undone.isEmpty ? null : undone);
 }
 
 /// The update on offer, built by [builder] where it shows, while one is
@@ -727,6 +779,7 @@ class _UpdateOfferState extends State<UpdateOffer> {
             undone: workspace.updateError,
             updating: run.updating,
             failure: run.failure,
+            failureDetail: run.failureDetail,
             progress: run.progress,
             machine: workspace.remote.machine.isNotEmpty
                 ? workspace.remote.machine
@@ -806,10 +859,7 @@ List<Widget> _offerNotes(
   if (offer.progress case final progress?)
     _Progress(progress: progress, machine: offer.machine),
   if (offer.failure case final failure?)
-    Text(
-      "Couldn't update: $failure",
-      style: caption.copyWith(color: palette.danger),
-    ),
+    Text(failure, style: caption.copyWith(color: palette.danger)),
 ];
 
 class _Strip extends StatelessWidget {

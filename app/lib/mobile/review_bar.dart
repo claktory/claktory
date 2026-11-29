@@ -333,7 +333,14 @@ class _PhoneReviewBarState extends State<PhoneReviewBar> {
         maxLines: 4,
       ),
     );
-    final stacked = largeText(context);
+    // At the largest sizes, upright, the field over the two buttons; turned,
+    // where height is short and width isn't, all of it one tight row under
+    // the question's one line, so the file keeps room above the bar.
+    final large = largeText(context);
+    final size = MediaQuery.sizeOf(context);
+    final turned = size.width > size.height;
+    final stacked = large && !turned;
+    final compact = large && turned;
     final asks = '$name asks you to review this';
     // Files with the answer, the card's: what was added on it comes
     // here too.
@@ -363,7 +370,7 @@ class _PhoneReviewBarState extends State<PhoneReviewBar> {
         bottom: math.max(keyboard, safe.bottom),
       ),
       child: MediaQuery.withClampedTextScaling(
-        maxScaleFactor: 2,
+        maxScaleFactor: compact ? 1.5 : 2,
         child: Semantics(
           container: true,
           explicitChildNodes: true,
@@ -385,7 +392,7 @@ class _PhoneReviewBarState extends State<PhoneReviewBar> {
               children: [
                 // At the largest sizes the question alone, so the file
                 // keeps some room above it.
-                if (!stacked || ask.ask.title.isEmpty)
+                if (!stacked && !compact || ask.ask.title.isEmpty)
                   Row(
                     children: [
                       ExcludeSemantics(
@@ -402,7 +409,7 @@ class _PhoneReviewBarState extends State<PhoneReviewBar> {
                           ),
                         ),
                       ),
-                      if (!stacked && !replying) ...[
+                      if (!stacked && !compact && !replying) ...[
                         const SizedBox(width: Space.s),
                         dismiss,
                       ],
@@ -418,15 +425,19 @@ class _PhoneReviewBarState extends State<PhoneReviewBar> {
                   // (proseCodes).
                   Text(
                     proseCodes(ask.ask.title),
-                    maxLines: stacked ? 2 : 3,
+                    maxLines: compact
+                        ? 1
+                        : stacked
+                        ? 2
+                        : 3,
                     overflow: TextOverflow.ellipsis,
-                    semanticsLabel: stacked
+                    semanticsLabel: stacked || compact
                         ? '$asks: ${proseCodes(ask.ask.title)}'
                         : null,
                     style: type.body.copyWith(color: palette.text),
                   ),
                 ],
-                if (!stacked && ask.ask.body.isNotEmpty)
+                if (!stacked && !compact && ask.ask.body.isNotEmpty)
                   Text(
                     ask.ask.body,
                     maxLines: 2,
@@ -440,7 +451,11 @@ class _PhoneReviewBarState extends State<PhoneReviewBar> {
                   review: ask,
                   agent: agent,
                   name: name,
-                  maxHeight: stacked ? 72 : 96,
+                  maxHeight: compact
+                      ? 48
+                      : stacked
+                      ? 72
+                      : 96,
                 ),
                 const SizedBox(height: Space.s),
                 // Or said: the mic puts what's said in, to check first.
@@ -475,6 +490,10 @@ class _PhoneReviewBarState extends State<PhoneReviewBar> {
                       children: [
                         attach,
                         const SizedBox(width: Space.xs),
+                        if (compact && !replying) ...[
+                          dismiss,
+                          const SizedBox(width: Space.xs),
+                        ],
                         send,
                       ],
                     ),
@@ -485,6 +504,8 @@ class _PhoneReviewBarState extends State<PhoneReviewBar> {
                   const SizedBox(height: Space.xs),
                   Text(
                     'Your comments on the file go to $name with your answer.',
+                    maxLines: compact ? 1 : null,
+                    overflow: compact ? TextOverflow.ellipsis : null,
                     style: type.caption.copyWith(color: palette.textFaint),
                   ),
                 ],

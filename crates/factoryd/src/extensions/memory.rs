@@ -803,7 +803,9 @@ struct UpdateArgs {
     ops: Vec<Op>,
 }
 
-fn run_update(factory: &Factory, agent: &str, args: serde_json::Value) -> Result<ToolResult, String> {
+fn run_update(factory: &Factory, agent: &str, mut args: serde_json::Value) -> Result<ToolResult, String> {
+    // Kept with values hidden; a note_edit's `old` then matches the text as kept.
+    factory.redaction_for(agent).current().redact_value(&mut args);
     let args: UpdateArgs = serde_json::from_value(args).map_err(|error| error.to_string())?;
     let (said, changes) = update(&factory.store, agent, agent, &args.ops).map_err(|error| error.to_string())?;
     factory.refresh_view(agent);

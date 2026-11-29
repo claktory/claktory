@@ -3,19 +3,28 @@ import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart'
-    show PointerEnterEventListener, PointerExitEventListener;
+    show
+        Clipboard,
+        ClipboardData,
+        PointerEnterEventListener,
+        PointerExitEventListener;
 import 'package:flutter/widgets.dart';
 import 'package:markdown/markdown.dart' as md;
 
 import 'identity.dart';
 import 'mentions.dart';
 import 'protocol/factory/v1/factory.pb.dart' show Agent;
-import 'controls.dart' show ScrolledSelection;
+import 'controls.dart'
+    show Button, ExtensionGlyph, HoverCard, ScrolledSelection;
 import 'copy_button.dart';
 import 'selection.dart' show CopyShape, Unselectable;
 import 'mobile/metrics.dart';
+import 'mobile/drawer.dart' show largeText;
 import 'mobile/navigation.dart';
+import 'mobile/needs_you_phone.dart' show phoneThumbRow;
+import 'mobile/presentation.dart' show SheetAction, showActions;
 import 'find.dart' show FindHighlight;
+import 'agent_paths.dart' show FilesOf, openAgentFile, pathLike, pathsIn;
 import 'loopback_forward.dart' show openLink;
 import 'transcript.dart' show AgentTints;
 
@@ -146,6 +155,70 @@ class _MarkdownState extends State<Markdown> {
     super.dispose();
   }
 
+  /// [href] as a web address that opens; null for anything else.
+  static Uri? _web(String href) {
+    final url = Uri.tryParse(href);
+    if (url == null || !url.hasScheme) return null;
+    if (url.scheme != 'http' && url.scheme != 'https') return null;
+    return url;
+  }
+
+  /// The file a path the agent wrote names, and what opens it; null when
+  /// it names none, or isn't known to yet.
+  ({String path, VoidCallback open})? _agentFile(String written) {
+    final path = FilesOf.file(context, written);
+    final agentId = FilesOf.agentOf(context);
+    if (path == null || agentId == null) return null;
+    return (
+      path: path,
+      open: () => openAgentFile(context, agentId: agentId, path: path),
+    );
+  }
+
+  /// A link alone in its paragraph, to [href] with the words [text], as a
+  /// button ([OfferedLink]); null when it stays a link: it doesn't open,
+  /// or its words are too long for a button.
+  Widget? _offer(String href, String text) {
+    final web = _web(href);
+    if (web != null) {
+      if (web.host.isEmpty) return null;
+      final host = web.host.startsWith('www.')
+          ? web.host.substring(4)
+          : web.host;
+      final label = _isAddress(text, href) ? 'Open $host' : text;
+      if (!_buttonWords(label)) return null;
+      return OfferedLink(
+        label: label,
+        address: href,
+        open: () => unawaited(openLink(context, web)),
+      );
+    }
+    final written = _writtenPath(href);
+    final file = written == null ? null : _agentFile(written);
+    if (file == null) return null;
+    final label = text == written || text == href
+        ? 'Open ${file.path.split('/').last}'
+        : text;
+    if (!_buttonWords(label)) return null;
+    return OfferedLink(
+      label: label,
+      address: file.path,
+      open: file.open,
+      file: true,
+    );
+  }
+
+  static bool _isAddress(String text, String href) =>
+      text == href ||
+      'http://$text' == href ||
+      'https://$text' == href ||
+      '$text/' == href;
+
+  static bool _buttonWords(String label) =>
+      label.isNotEmpty &&
+      label.length <= offeredLinkMost &&
+      !label.contains('\n');
+
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
@@ -167,16 +240,40 @@ class _MarkdownState extends State<Markdown> {
     final nodes = _parse(mentions: mentions != null);
     _links.start();
     _codes.start();
+    // By touch a link has no underline, and a long press opens its menu.
+    final touch = touchFirst(context);
+    VoidCallback? hold(
+      String address,
+      VoidCallback open, {
+      bool file = false,
+    }) => touch
+        ? () => unawaited(
+            linkMenu(context, address: address, open: open, file: file),
+          )
+        : null;
+    LinkLook look(
+      String key,
+      String address,
+      VoidCallback open,
+      Color linkColor, {
+      bool file = false,
+    }) => _links.next(
+      key,
+      open,
+      linkColor,
+      underline: !touch,
+      hold: hold(address, open, file: file),
+    );
     final renderer = _Renderer(
       palette,
       color ?? palette.text,
       TypeScale.of(context),
       textBlock == null ? null : _Blocks(textBlock),
       (href) {
-        final url = Uri.tryParse(href);
-        if (url == null || !url.hasScheme) return null;
-        if (url.scheme != 'http' && url.scheme != 'https') return null;
-        return _links.next(
+        final url = _web(href);
+        if (url == null) return null;
+        return look(
+          href,
           href,
           () => openLink(context, url),
           onFill ? color : palette.link,
@@ -193,9 +290,23 @@ class _MarkdownState extends State<Markdown> {
           : (src) {
               final open = widget.files!.opener(context, src);
               if (open == null) return null;
-              return _links.next(src, open, palette.link);
+              return look(src, src, open, palette.link, file: true);
             },
       _codes.next,
+      (written) {
+        final path = _agentFile(written);
+        if (path == null) return null;
+        return look(
+          'file:${path.path}',
+          path.path,
+          path.open,
+          onFill ? color : palette.link,
+          file: true,
+        );
+      },
+      // An offered link is a button, but not in a file's text (its
+      // comments are placed on its words) or on a bubble's fill.
+      textBlock != null || onFill ? null : _offer,
     );
     final blocks = renderer.blocks(nodes);
     _links.finish();
@@ -390,13 +501,21 @@ class Links {
   }
 
   /// The next link in the text, to [key] (its address), opening with
-  /// [open], in [color].
-  LinkLook next(String key, VoidCallback open, Color color) {
+  /// [open], in [color]; [hold], a long press on a touch screen (its
+  /// menu: [linkMenu]). Where touch comes first it has no underline
+  /// ([underline] false).
+  LinkLook next(
+    String key,
+    VoidCallback open,
+    Color color, {
+    bool underline = true,
+    VoidCallback? hold,
+  }) {
     final index = _next++;
     if (index >= _made.length || _made[index].key != key) {
       final made = _Link(
         key,
-        TapGestureRecognizer(),
+        LinkRecognizer(),
         (event) {
           _setState(() {
             _hovered = index;
@@ -416,6 +535,7 @@ class Links {
     }
     final made = _made[index];
     made.recognizer
+      ..onHold = hold
       ..onTapDown = ((_) => _setState(() => _pressed = index))
       ..onTapCancel = (() => _setState(() => _pressed = null))
       ..onTap = () {
@@ -429,7 +549,7 @@ class Links {
       recognizer: made.recognizer,
       style: TextStyle(
         color: shown,
-        decoration: TextDecoration.underline,
+        decoration: underline ? TextDecoration.underline : TextDecoration.none,
         decorationColor: hovered || pressed
             ? shown
             : color.withValues(alpha: 0.4),
@@ -711,11 +831,127 @@ class _AboveLayout extends SingleChildLayoutDelegate {
       old.point != point || old.lift != lift || old.bounds != bounds;
 }
 
+/// A link's tap and, on a touch screen, its long press ([onHold]): the
+/// two compete as a [GestureDetector]'s would, a quick tap opening the
+/// link and a hold its menu. Still a tap recognizer, so a screen reader
+/// can open the link.
+class LinkRecognizer extends TapGestureRecognizer {
+  /// A long press by touch or a pencil; null where it does nothing.
+  VoidCallback? onHold;
+
+  final _hold = LongPressGestureRecognizer(
+    supportedDevices: const {PointerDeviceKind.touch, PointerDeviceKind.stylus},
+  );
+
+  @override
+  void addAllowedPointer(PointerDownEvent event) {
+    final hold = onHold;
+    if (hold != null) {
+      _hold.onLongPress = hold;
+      if (_hold.isPointerAllowed(event)) _hold.addPointer(event);
+    }
+    super.addAllowedPointer(event);
+  }
+
+  @override
+  void dispose() {
+    _hold.dispose();
+    super.dispose();
+  }
+}
+
+/// A link held on a touch screen: a menu titled with its whole [address],
+/// so where it goes can be checked, offering Open and Copy Link (Copy Path
+/// for a [file]).
+Future<void> linkMenu(
+  BuildContext context, {
+  required String address,
+  required VoidCallback open,
+  bool file = false,
+}) async {
+  final copy = await showActions<bool>(
+    context,
+    title: address,
+    actions: [
+      const SheetAction('Open', false),
+      SheetAction(file ? 'Copy Path' : 'Copy Link', true),
+    ],
+  );
+  if (copy == null || !context.mounted) return;
+  if (copy) {
+    await Clipboard.setData(ClipboardData(text: address));
+  } else {
+    open();
+  }
+}
+
+/// The most characters an offered link's words can have as a button: more
+/// reads as a paragraph, so it stays a link.
+const offeredLinkMost = 40;
+
+/// A link alone in its paragraph, the action an agent offers ("Open the
+/// Hetzner console"): a filled button, never the primary, with ↗ for the
+/// web or the file glyph, its whole [address] in its tooltip and in its
+/// menu on a long press, since its words could say anything. On a phone
+/// it's full width and as tall as the thumb row.
+class OfferedLink extends StatelessWidget {
+  const OfferedLink({
+    super.key,
+    required this.label,
+    required this.address,
+    required this.open,
+    this.file = false,
+  });
+
+  final String label;
+  final String address;
+  final VoidCallback open;
+  final bool file;
+
+  @override
+  Widget build(BuildContext context) {
+    final button = HoverCard(
+      card: (context) => Text(
+        address,
+        style: TypeScale.of(context).caption
+            .copyWith(color: Palette.of(context).textMuted),
+      ),
+      child: GestureDetector(
+        onLongPress: touchFirst(context)
+            ? () => unawaited(
+                linkMenu(context, address: address, open: open, file: file),
+              )
+            : null,
+        child: Button(
+          label: label,
+          filled: true,
+          semanticLabel: '$label, opens $address',
+          glyph: (color) => ExtensionGlyph(
+            icon: file ? 'file' : 'arrow-up-right',
+            name: '',
+            color: color,
+            size: 14,
+          ),
+          onPressed: open,
+        ),
+      ),
+    );
+    if (!isPhoneLayout(context)) {
+      return Align(alignment: AlignmentDirectional.centerStart, child: button);
+    }
+    return SizedBox(
+      width: double.infinity,
+      height: largeText(context) ? null : phoneThumbRow,
+      child: button,
+    );
+  }
+}
+
 class _Link {
   _Link(this.key, this.recognizer, this.onEnter, this.onExit);
 
   final String key;
-  final TapGestureRecognizer recognizer;
+  final LinkRecognizer recognizer;
   final PointerEnterEventListener onEnter;
   final PointerExitEventListener onExit;
 }
@@ -881,10 +1117,16 @@ class _LinkedCodeState extends State<_LinkedCode> {
       if (match.start > at) {
         spans.add(TextSpan(text: code.substring(at, match.start)));
       }
+      void open() => unawaited(openLink(context, url));
+      final touch = touchFirst(context);
       final look = _links.next(
         address,
-        () => openLink(context, url),
+        open,
         palette.link,
+        underline: !touch,
+        hold: touch
+            ? () => unawaited(linkMenu(context, address: address, open: open))
+            : null,
       );
       spans.add(
         TextSpan(
@@ -924,6 +1166,19 @@ class _Blocks {
 }
 
 Widget _plainRich(TextSpan span) => Text.rich(span);
+
+/// The path a link's address means, as the agent wrote it: a path
+/// ("/Users/…/a.md", "~/a.md", "guide.md") or a file:// address; null for
+/// a web address or another scheme's, or an anchor.
+String? _writtenPath(String href) {
+  final url = Uri.tryParse(href);
+  if (url == null || href.isEmpty || href.startsWith('#')) return null;
+  if (url.scheme == 'file') {
+    return url.path.isEmpty ? null : Uri.decodeFull(url.path);
+  }
+  if (url.hasScheme) return null;
+  return Uri.decodeFull(href);
+}
 
 /// [span] and the spans in it opening [look]'s link when clicked, and
 /// telling it when the pointer's on them.
@@ -967,7 +1222,18 @@ class _Renderer {
     this.files,
     this.fileLink,
     this.code,
+    this.pathLink,
+    this.offer,
   ]);
+
+  /// A link alone in its paragraph as a button ([OfferedLink]), from its
+  /// address and words; null where links stay links, or for one that does.
+  final Widget? Function(String href, String text)? offer;
+
+  /// How a path the agent wrote looks and opens when it names a file
+  /// ([FilesOf]): inline code, a link's address, or an absolute or home
+  /// path in the text. Null where paths are only words.
+  final LinkLook? Function(String written)? pathLink;
 
   /// Inline code as a span copied by a click or tap on it
   /// ([_InlineCodes.next]); null where it's only shown.
@@ -1030,7 +1296,7 @@ class _Renderer {
     if (node is! md.Element) return null;
     switch (node.tag) {
       case 'p':
-        return _withMedia(node.children, _body);
+        return _offered(node) ?? _withMedia(node.children, _body);
       case 'h1':
       case 'h2':
         return _rich(
@@ -1091,6 +1357,8 @@ class _Renderer {
                 files,
                 fileLink,
                 code,
+                pathLink,
+                offer,
               ).blocks(node.children ?? const []),
             ),
           ),
@@ -1312,7 +1580,11 @@ class _Renderer {
   }) {
     for (final node in nodes) {
       if (node is md.Text) {
-        out.add(TextSpan(text: node.text));
+        if (inLink || pathLink == null) {
+          out.add(TextSpan(text: node.text));
+        } else {
+          _withPaths(node.text, out);
+        }
         continue;
       }
       if (node is! md.Element) continue;
@@ -1334,6 +1606,19 @@ class _Renderer {
             fontSize: (style.fontSize ?? 13) - 1,
             backgroundColor: palette.selected,
           );
+          final file = inLink || !pathLike(node.textContent)
+              ? null
+              : pathLink?.call(node.textContent);
+          if (file != null) {
+            if (_fileGlyph(file, style) case final glyph?) out.add(glyph);
+            out.add(
+              _linked(
+                TextSpan(text: node.textContent, style: look.merge(file.style)),
+                file,
+              ),
+            );
+            continue;
+          }
           final copied = inLink ? null : code;
           out.add(
             copied == null
@@ -1368,7 +1653,11 @@ class _Renderer {
           out.add(TextSpan(text: checked ? '☑ ' : '☐ '));
         case 'a':
           final href = node.attributes['href'] ?? '';
-          final look = link?.call(href);
+          final web = link?.call(href);
+          final look = web ?? _fileHref(href);
+          if (web == null && look != null) {
+            if (_fileGlyph(look, style) case final glyph?) out.add(glyph);
+          }
           var nested = <InlineSpan>[];
           _inline(children, style, nested, inLink: look != null);
           final short = look == null || shortened == null
@@ -1400,6 +1689,73 @@ class _Renderer {
           out.add(TextSpan(style: inner, children: nested));
       }
     }
+  }
+
+  /// A link to a file the agent means: a path ("/Users/…/a.md",
+  /// "~/a.md", "guide.md") or a file:// address, as [pathLink] has it.
+  LinkLook? _fileHref(String href) {
+    final written = _writtenPath(href);
+    return written == null ? null : pathLink?.call(written);
+  }
+
+  /// The file glyph before a file link's words, in its color. Not in a
+  /// file's text, whose comments are placed on its words alone.
+  InlineSpan? _fileGlyph(LinkLook look, TextStyle style) {
+    if (textBlocks != null) return null;
+    final size = style.fontSize ?? type.body.fontSize ?? 13;
+    return WidgetSpan(
+      alignment: PlaceholderAlignment.middle,
+      child: Padding(
+        padding: const EdgeInsetsDirectional.only(end: 2),
+        child: ExcludeSemantics(
+          child: ExtensionGlyph(
+            icon: 'file',
+            name: '',
+            color: look.style.color ?? palette.link,
+            size: size,
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// A paragraph that's a link alone (or an absolute or home path alone):
+  /// the button [offer] makes of it, if any.
+  Widget? _offered(md.Element paragraph) {
+    final offer = this.offer;
+    if (offer == null) return null;
+    final parts = [
+      for (final node in paragraph.children ?? const <md.Node>[])
+        if (node is! md.Text || node.text.trim().isNotEmpty) node,
+    ];
+    if (parts.length != 1) return null;
+    final only = parts.single;
+    if (only is md.Element && only.tag == 'a') {
+      return offer(only.attributes['href'] ?? '', only.textContent.trim());
+    }
+    if (only is md.Text && pathLink != null) {
+      final text = only.text.trim();
+      final paths = pathsIn(text).toList();
+      if (paths.length == 1 && paths.single.path == text) {
+        return offer(text, text);
+      }
+    }
+    return null;
+  }
+
+  /// [text], with each absolute or home path in it that names a file a
+  /// link that opens it.
+  void _withPaths(String text, List<InlineSpan> out) {
+    var from = 0;
+    for (final (:start, :path) in pathsIn(text)) {
+      final look = pathLink!(path);
+      if (look == null) continue;
+      if (start > from) out.add(TextSpan(text: text.substring(from, start)));
+      if (_fileGlyph(look, type.body) case final glyph?) out.add(glyph);
+      out.add(_linked(TextSpan(text: path, style: look.style), look));
+      from = start + path.length;
+    }
+    if (from < text.length) out.add(TextSpan(text: text.substring(from)));
   }
 
   /// A picture not shown in place, as words: on the web, a link to it,

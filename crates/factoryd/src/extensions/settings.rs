@@ -9,6 +9,9 @@
 //! RemoveSpeechModel) and the app dock's pins (PinApp). Everything else in
 //! Settings lives in the settings file, which admin agents edit.
 //!
+//! projects_group arranges projects into the sidebar's groups
+//! (`crate::project_groups`), through the app's own requests.
+//!
 //! Only admin agents get the tool, and it checks again when it runs. Where
 //! the push relay sends notifications stays the person's (Settings alone).
 
@@ -33,9 +36,9 @@ static MANIFEST: Manifest = Manifest {
     name: "Settings",
     icon: "gauge",
     #[cfg(target_os = "macos")]
-    description: "Lets an admin agent read and change the settings Claktory keeps outside the settings file, as you would in Settings: advanced diagnostics, keeping this Mac awake, notifications, the checklist's intervals, panes, the voice model and the app dock.",
+    description: "Lets an admin agent read and change the settings Claktory keeps outside the settings file, as you would in Settings: advanced diagnostics, keeping this Mac awake, notifications, the checklist's intervals, panes, the voice model and the app dock, and arrange projects into groups.",
     #[cfg(not(target_os = "macos"))]
-    description: "Lets an admin agent read and change the settings Claktory keeps outside the settings file, as you would in Settings: advanced diagnostics, notifications, the checklist's intervals, panes, the voice model and the app dock.",
+    description: "Lets an admin agent read and change the settings Claktory keeps outside the settings file, as you would in Settings: advanced diagnostics, notifications, the checklist's intervals, panes, the voice model and the app dock, and arrange projects into groups.",
     default_enabled: false,
     options: &[],
 };
@@ -51,6 +54,8 @@ const SETTINGS: &str = "Read or change the settings Claktory keeps outside the s
 - pin_app: the app dock: an installed app's id, pinned true (at position, 0 first; left out, last) or false.
 Once you've read a web page or a pipe, you can read these but not change them.";
 
+const PROJECTS_GROUP: &str = "Arrange projects into groups in the sidebar, when the person asks (\"put the shop's projects in a group\"): action create (name, and project to move into it at once; a new group goes first), rename (group, name), delete (group: its projects stay, outside any group), move (project, and group, or \"\" to take it out of its group) or order (group, and before: the group it goes before, or \"\" for last). Groups and projects are named by their name or id; the settings file's project_groups lists the groups in order, each with its projects. A group is arrangement only: messaging, leads, pipes, folders and archiving stay per project, and an archived project keeps its group.";
+
 impl Extension for Settings {
     fn manifest(&self) -> &'static Manifest {
         &MANIFEST
@@ -63,7 +68,7 @@ impl Extension for Settings {
         let person = inner.config.person();
         let awake = if cfg!(target_os = "macos") { " keeping this Mac awake," } else { "" };
         vec![PromptSection::static_text(format!(
-            "## Settings\n\nSome of Settings lives in factory.db, not the settings file: advanced diagnostics,{awake} notifications and each agent's Notify me, the checklist's intervals, the pane limit, the voice model and the app dock. Read and change those with the settings tool, never by editing the settings file or the database; change one only when {person} asks. Turning advanced diagnostics off deletes everything they kept: only when {person} explicitly asks.\n"
+            "## Settings\n\nSome of Settings lives in factory.db, not the settings file: advanced diagnostics,{awake} notifications and each agent's Notify me, the checklist's intervals, the pane limit, the voice model and the app dock. Read and change those with the settings tool, never by editing the settings file or the database; change one only when {person} asks. Turning advanced diagnostics off deletes everything they kept: only when {person} explicitly asks. Arrange projects into groups in the sidebar with projects_group, when {person} asks.\n"
         ))]
     }
 
@@ -122,7 +127,23 @@ impl Extension for Settings {
             },
             "additionalProperties": false,
         });
-        vec![async_tool(factory, agent, "settings", "Settings", SETTINGS, parameters, settings)]
+        let text = json!({"type": "string"});
+        let group = json!({
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": {"enum": ["create", "rename", "delete", "move", "order"]},
+                "group": text,
+                "name": text,
+                "project": text,
+                "before": text,
+            },
+            "additionalProperties": false,
+        });
+        vec![
+            async_tool(factory, agent, "settings", "Settings", SETTINGS, parameters, settings),
+            async_tool(factory, agent, "projects_group", "Group projects", PROJECTS_GROUP, group, group_projects),
+        ]
     }
 
     fn admin_default(&self) -> bool {
@@ -335,6 +356,100 @@ async fn apply(factory: &Arc<Factory>, change: Change) -> Result<String, String>
             Ok(format!("{} {}", pin.app_id, if pin.pinned { "pinned" } else { "unpinned" }))
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupArgs {
+    action: String,
+    #[serde(default)]
+    group: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    project: String,
+    #[serde(default)]
+    before: String,
+}
+
+/// projects_group: the admin agent arranges projects into groups, as the
+/// person asked, through the app's own requests.
+async fn group_projects(factory: Arc<Factory>, agent: String, args: GroupArgs) -> Result<ToolResult, String> {
+    use crate::project_groups as groups;
+    let (group, project, before) = {
+        let inner = factory.lock();
+        let caller = inner.config.agent(&agent).ok_or("Only an admin agent can arrange projects into groups.")?;
+        if !crate::proposals::is_admin(caller) {
+            return Err("Only an admin agent can arrange projects into groups; the person can, from a project's … menu.".to_owned());
+        }
+        let group = |wanted: &str| match wanted.trim() {
+            "" => Ok(None),
+            wanted => groups::find(&inner.config, wanted)
+                .map(|group| Some((group.id.clone(), group.name.clone())))
+                .ok_or_else(|| format!("There's no group \"{wanted}\" (the settings file's project_groups lists them).")),
+        };
+        let project = match args.project.trim() {
+            "" => None,
+            wanted => {
+                let found = inner.config.projects.iter().find(|project| project.id == wanted).or_else(|| {
+                    inner.config.projects.iter().find(|project| project.name.eq_ignore_ascii_case(wanted))
+                });
+                let found = found.ok_or_else(|| format!("There's no project \"{wanted}\"."))?;
+                Some((found.id.clone(), found.name.clone()))
+            }
+        };
+        (group(&args.group)?, project, group(&args.before)?)
+    };
+    let error = |error: crate::factory::RequestError| error.to_string();
+    let say_group = "Say which group.";
+    let said = match args.action.as_str() {
+        "create" => {
+            let (id, name) = project.unzip();
+            let made = groups::create(&factory, &args.name, id.as_deref().unwrap_or_default()).await.map_err(error)?;
+            match name {
+                Some(name) => format!("Made the group {}, first among the groups, and moved {name} to it.", made.name),
+                None => format!("Made the group {}, first among the groups. Move projects to it with action move.", made.name),
+            }
+        }
+        "rename" => {
+            let (id, _) = group.ok_or(say_group)?;
+            let (before, name) = groups::rename(&factory, &id, &args.name).await.map_err(error)?;
+            format!("Renamed the group {} to {name}.", before.name)
+        }
+        "delete" => {
+            let (id, _) = group.ok_or(say_group)?;
+            let (group, projects) = groups::delete(&factory, &id).await.map_err(error)?;
+            match projects {
+                0 => format!("Deleted the group {}; it had no projects.", group.name),
+                1 => format!("Deleted the group {}; its project stays, outside any group.", group.name),
+                projects => format!("Deleted the group {}; its {projects} projects stay, outside any group.", group.name),
+            }
+        }
+        "move" => {
+            let (project, name) = project.ok_or("Say which project.")?;
+            match group {
+                None => {
+                    groups::set(&factory, &project, "").await.map_err(error)?;
+                    format!("Moved {name} out of its group.")
+                }
+                Some((group, group_name)) => {
+                    groups::set(&factory, &project, &group).await.map_err(error)?;
+                    format!("Moved {name} to the group {group_name}.")
+                }
+            }
+        }
+        "order" => {
+            let (id, name) = group.ok_or(say_group)?;
+            let (before, before_name) = before.unzip();
+            groups::move_before(&factory, &id, before.as_deref().unwrap_or_default()).await.map_err(error)?;
+            match before_name {
+                Some(other) => format!("Put the group {name} before {other}."),
+                None => format!("Put the group {name} last."),
+            }
+        }
+        other => return Err(format!("There's no action \"{other}\": create, rename, delete, move or order.")),
+    };
+    Ok(ToolResult::text(said, json!({})))
 }
 
 /// The settings tool.

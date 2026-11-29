@@ -1,7 +1,8 @@
 // What the runner keeps on disk, checked on Windows itself: the app's
 // private folder (owner, protected DACL, junctions and loose DACLs refused or
 // tightened), user DPAPI round trips, the connection store's rules over the
-// real DpapiFile, and the plain JSON files. A console program with no
+// real DpapiFile, the plain JSON files, and which files Open in another app
+// hands to the default player. A console program with no
 // window, so it runs over ssh as the account under test.
 //
 // It works in the debug flavor's folder (%LOCALAPPDATA%\Claktory\app-debug):
@@ -31,6 +32,7 @@
 #include "file_store.h"
 #include "flavor.h"
 #include "utils.h"
+#include "video_opener.h"
 
 using claktory::ConnectionStore;
 using claktory::Json;
@@ -325,6 +327,44 @@ void JsonFileChecks() {
   Check(back.has_value() && *back == value, "and read back");
 }
 
+// Which files Open in another app hands to the default player
+// (video_opener.cpp): a video file that's there, never a folder or a link
+// named like a video.
+void VideoFiles() {
+  std::wstring folder = TestFolder() + L"\\smoke-videos";
+  RemoveTree(TestFolder());
+  ::CreateDirectoryW(TestFolder().c_str(), nullptr);
+  ::CreateDirectoryW(folder.c_str(), nullptr);
+  auto make = [](const std::wstring& path) {
+    HANDLE file = ::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file != INVALID_HANDLE_VALUE) ::CloseHandle(file);
+  };
+  std::string base = Utf8FromUtf16(folder.c_str());
+  make(folder + L"\\clip.mp4");
+  make(folder + L"\\run.bat");
+  ::CreateDirectoryW((folder + L"\\folder.mp4").c_str(), nullptr);
+  Check(IsVideoFileToOpen(base + "\\clip.mp4"), "a video file is opened");
+  Check(!IsVideoFileToOpen(base + "\\missing.mp4"),
+        "a video that isn't there isn't");
+  Check(!IsVideoFileToOpen(base + "\\folder.mp4"),
+        "nor a folder named like one");
+  Check(!IsVideoFileToOpen(base + "\\run.bat"), "nor a program");
+  bool linked = ::CreateSymbolicLinkW(
+                    (folder + L"\\link.mp4").c_str(),
+                    (folder + L"\\run.bat").c_str(),
+                    SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE) != FALSE;
+  if (linked) {
+    Check(!IsVideoFileToOpen(base + "\\link.mp4"),
+          "nor a link named like a video, to a program");
+  } else {
+    std::printf("SKIPPED: this account can't make a symlink (Developer Mode "
+                "off): the link row\n");
+    skipped = true;
+  }
+  RemoveTree(TestFolder());
+}
+
 struct Part {
   const char* name;
   void (*run)();
@@ -336,6 +376,7 @@ constexpr Part kParts[] = {
     {"folder-junction", FolderJunction},
     {"store", StoreChecks},
     {"json", JsonFileChecks},
+    {"video-files", VideoFiles},
 };
 
 }  // namespace

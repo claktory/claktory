@@ -313,8 +313,8 @@ void main() {
     expect(
       find.text(
         'On Windows? In Claktory on Studio, open Settings → Account, sign '
-        'out, then sign in with the same email. Then connect this Mac again '
-        'within 30 minutes.',
+        'out, then sign in with the same email. Then this Mac gets in within '
+        'a minute.',
       ),
       findsOneWidget,
     );

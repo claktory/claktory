@@ -10,6 +10,7 @@ import 'backend.dart';
 import 'card_answer.dart';
 import 'characters/character.dart';
 import 'claktory_identity.dart' show claktoryNameInText;
+import 'computers.dart' show computersUsing;
 import 'connectors.dart';
 import 'controls.dart';
 import 'decision.dart';
@@ -19,6 +20,7 @@ import 'extensions.dart' show logTime;
 import 'focus_mode.dart' show leaveFocusModeForAgent;
 import 'forms.dart';
 import 'identity.dart';
+import 'ipad/link_drag.dart' show LinkDrag;
 import 'mobile/drawer.dart' show largeText;
 import 'mobile/metrics.dart' show TypeScale;
 import 'mobile/presentation.dart' show showPanel;
@@ -689,6 +691,9 @@ class _SecretRowState extends State<_SecretRow> {
       if (secret.ownerAgentId.isNotEmpty)
         'Saved by ${_agentName(backend, secret.ownerAgentId)}',
       if (secret.askEachTime) 'Asks each time',
+      if (computersUsing(backend.workspace.workspace, secret)
+          case final computers when computers.isNotEmpty)
+        'Used on ${computers.join(', ')}',
     ].join(' · ');
     return Padding(
       padding: const EdgeInsets.only(bottom: Space.xs),
@@ -2359,6 +2364,9 @@ String secretRequestSummary(
   final name = request.newSecret.name.isNotEmpty
       ? request.newSecret.name
       : request.secretName;
+  if (request.signup) {
+    return 'Asks to make an account on ${loginSite(request)}';
+  }
   if (request.login) {
     return request.fittingSecretId.isNotEmpty
         ? 'Asks to use your ${request.fittingSecretName} on '
@@ -2455,6 +2463,7 @@ String loginSite(SecretRequest request) {
 /// One of the person's own logins (Use it) isn't "saved".
 String _loginOutcome(SecretRequest request, String given) {
   final site = loginSite(request);
+  if (request.signup) return _signupOutcome(request, site, given);
   final saved = request.added && given.isNotEmpty;
   return switch (request.loginOutcome) {
     SecretLoginOutcome.SECRET_LOGIN_OUTCOME_SIGNING_IN =>
@@ -2466,6 +2475,23 @@ String _loginOutcome(SecretRequest request, String given) {
           ? 'Saved as $given. $site asks for a code next.'
           : '$site asks for a code next.',
     _ => saved ? 'Saved as $given' : 'Gave $given',
+  };
+}
+
+/// A signup approved: the login Claktory saved is always new or the same
+/// one's new values, and how sending the site's form went.
+String _signupOutcome(SecretRequest request, String site, String given) {
+  final saved = given.isEmpty ? 'Saved' : 'Saved as $given';
+  return switch (request.loginOutcome) {
+    SecretLoginOutcome.SECRET_LOGIN_OUTCOME_SIGNING_IN =>
+      'Signing up on $site…',
+    SecretLoginOutcome.SECRET_LOGIN_OUTCOME_SIGNED_IN =>
+      given.isEmpty
+          ? 'Account made on $site'
+          : 'Account made on $site · Saved as $given',
+    SecretLoginOutcome.SECRET_LOGIN_OUTCOME_CODE_NEXT =>
+      '$saved. $site asks for a code next.',
+    _ => "$saved. It's not clear whether $site made the account.",
   };
 }
 
@@ -2697,6 +2723,12 @@ class _SecretRequestCardState extends State<SecretRequestCard>
   final _loginUser = TextEditingController();
   final _loginPassword = TextEditingController();
 
+  /// A signup's email or username: its agent's until the person changes
+  /// it.
+  late final _signupUser = TextEditingController(
+    text: widget.request.signupUsername,
+  );
+
   bool get _signingIn =>
       request.login &&
       request.loginOutcome ==
@@ -2746,6 +2778,12 @@ class _SecretRequestCardState extends State<SecretRequestCard>
             SecretLoginOutcome.SECRET_LOGIN_OUTCOME_REFUSED) {
       _loginPassword.clear();
     }
+    // The agent proposed another, and the person hadn't changed its first.
+    final proposed = widget.request.signupUsername;
+    if (proposed != old.request.signupUsername &&
+        _signupUser.text == old.request.signupUsername) {
+      _signupUser.text = proposed;
+    }
     // The agent changed what it asks for: the form starts from that.
     if (old.request.updatedMs != widget.request.updatedMs) {
       // Changed while words were typed (N4b): they stay, and the field
@@ -2792,6 +2830,7 @@ class _SecretRequestCardState extends State<SecretRequestCard>
     _comment.dispose();
     _commentFocus.dispose();
     _loginUser.dispose();
+    _signupUser.dispose();
     _loginPassword
       ..clear()
       ..dispose();
@@ -2828,6 +2867,8 @@ class _SecretRequestCardState extends State<SecretRequestCard>
         request.agentId,
         request.id,
         approve: true,
+        // The version the person read: a changed one is refused.
+        revision: request.revision,
         name: name,
         description: request.newSecret.description,
         comment: _comment.text.trim(),
@@ -2840,11 +2881,46 @@ class _SecretRequestCardState extends State<SecretRequestCard>
     });
   }
 
+  bool get _signupReady => _signupUser.text.trim().isNotEmpty;
+
+  /// Make account: the email or username shown, and the password's length;
+  /// Claktory makes the password itself.
+  Future<void> _signUp() async {
+    if (!_signupReady) {
+      _notSent();
+      return;
+    }
+    final name = _replaces ?? _name.text.trim();
+    if (name.isEmpty) {
+      setState(() {
+        _error = 'Enter a name for the login.';
+        _editing = true;
+      });
+      _notSent();
+      return;
+    }
+    await _decide(
+      () => AppScope.of(context).decideSecretRequest(
+        request.agentId,
+        request.id,
+        approve: true,
+        revision: request.revision,
+        name: name,
+        comment: _comment.text.trim(),
+        passwordLength: _length ?? 0,
+        entries: [
+          SecretEntry(variable: 'USERNAME', value: _signupUser.text.trim()),
+        ],
+      ),
+    );
+  }
+
   Future<void> _useLogin() => _decide(
     () => AppScope.of(context).decideSecretRequest(
       request.agentId,
       request.id,
       approve: true,
+      revision: request.revision,
       secretId: request.fittingSecretId,
       comment: _comment.text.trim(),
     ),
@@ -2890,9 +2966,14 @@ class _SecretRequestCardState extends State<SecretRequestCard>
   bool get _adminChooses =>
       request.adminAgentId.isNotEmpty && request.adminCanChoose;
 
-  /// An admin agent has Secrets, but can't choose for it now.
+  /// An admin agent has Secrets, but can't choose for it now. Decided, it
+  /// never can, so that's said only while it's still the admin agent's to
+  /// choose.
   bool get _adminBarred =>
-      request.adminAgentId.isNotEmpty && !request.adminCanChoose;
+      request.adminAgentId.isNotEmpty &&
+      !request.adminCanChoose &&
+      (request.state == SecretRequestState.SECRET_REQUEST_STATE_PENDING ||
+          request.state == SecretRequestState.SECRET_REQUEST_STATE_APPROVED);
 
   /// Where the answer stands: the secret chosen, or a new one;
   /// whether the admin agent makes it from a connected service ([derives]),
@@ -3053,6 +3134,7 @@ class _SecretRequestCardState extends State<SecretRequestCard>
         request.agentId,
         request.id,
         approve: true,
+        revision: request.revision,
         secretId: _names || adding ? '' : _chosen,
         name: adding ? _name.text.trim() : '',
         description: adding ? _description.text.trim() : '',
@@ -3088,6 +3170,7 @@ class _SecretRequestCardState extends State<SecretRequestCard>
         request.agentId,
         request.id,
         approve: true,
+        revision: request.revision,
         name: name,
         askEachTime: _askEach,
         comment: _comment.text.trim(),
@@ -3111,6 +3194,7 @@ class _SecretRequestCardState extends State<SecretRequestCard>
         request.agentId,
         request.id,
         approve: true,
+        revision: request.revision,
         name: name,
         askEachTime: _askEach,
         comment: _comment.text.trim(),
@@ -3214,6 +3298,7 @@ class _SecretRequestCardState extends State<SecretRequestCard>
         for (final value in _values) value.value,
         _loginUser,
         _loginPassword,
+        _signupUser,
       ]),
       builder: (context, _) {
         // Emptied, what the agent changed is no longer news over the field.
@@ -3242,6 +3327,21 @@ class _SecretRequestCardState extends State<SecretRequestCard>
   @override
   CardAnswer? answerNow() {
     if (!_waiting || widget.direct) return null;
+    if (request.signup) {
+      return CardAnswer(
+        key: 'agent:${request.agentId}/secret/${request.id}',
+        docked: bareInDock,
+        field: bareInDock ? _comment : null,
+        yes: 'Make account',
+        no: 'Dismiss',
+        busy: _deciding,
+        error: _error,
+        onYes: _deciding || !_signupReady ? null : () => _docked(_signUp),
+        onNo: _deciding
+            ? null
+            : (reason) => _docked(() => _dismiss(reason: reason)),
+      );
+    }
     if (request.login) {
       final fits = _fits;
       final Future<void> Function() yes = fits ? _useLogin : _signIn;
@@ -3416,19 +3516,19 @@ class _SecretRequestCardState extends State<SecretRequestCard>
     }
     String title;
     if (_imports) {
-      title = '$name asks to import ${importKind(request)}';
+      title = _asks(name, 'asks to import ${importKind(request)}');
     } else if (_generates) {
-      title = '$name asks for ${keyKind(request)}';
+      title = _asks(name, 'asks for ${keyKind(request)}');
     } else if (_collect) {
       title =
           '$adminName asks you to add a secret for $name: '
           '${request.newSecret.name}';
     } else if (_names) {
-      title = '$name asks for ${request.secretName}';
+      title = _asks(name, 'asks for ${request.secretName}');
     } else if (_approves) {
-      title = '$name needs a secret: ${request.newSecret.name}';
+      title = _asks(name, 'needs a secret: ${request.newSecret.name}');
     } else {
-      title = '$name asks for a secret: ${request.newSecret.name}';
+      title = _asks(name, 'asks for a secret: ${request.newSecret.name}');
     }
     // The names in it are the agent's words: what reorders text shows by
     // its code (proseCodes, Fugo).
@@ -3445,31 +3545,19 @@ class _SecretRequestCardState extends State<SecretRequestCard>
       _adding = closest == null;
       _chosen = closest?.id ?? '';
     }
-    return Container(
-      padding: const EdgeInsets.all(Space.l),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.06),
-        border: Border.all(
-          color: color.withValues(alpha: pending ? 0.55 : 0.25),
-        ),
-        borderRadius: BorderRadius.circular(Radii.panel),
-      ),
+    return _frame(
+      color: color,
+      pending: pending,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Row(
             children: [
-              if (shown != null) ...[
+              if (shown != null && !bare) ...[
                 AgentCharacter(agent: shown, size: 20),
                 const SizedBox(width: Space.xs + 2),
               ],
-              Flexible(
-                child: Text(
-                  title,
-                  style: TypeScale.of(context).caption
-                      .copyWith(color: color, fontWeight: FontWeight.w600),
-                ),
-              ),
+              Flexible(child: Text(title, style: _titleStyle(context, color))),
               // The agent changed what it asks for since it asked.
               if (pending && request.updatedMs > 0 && !_collect) ...[
                 const SizedBox(width: Space.s),
@@ -3524,6 +3612,43 @@ class _SecretRequestCardState extends State<SecretRequestCard>
     );
   }
 
+  /// What [agent] asks, [asks] said after its name; under a head or on a
+  /// stage that names it ([bare]), without it.
+  String _asks(String agent, String asks) =>
+      bare ? '${asks[0].toUpperCase()}${asks.substring(1)}' : '$agent $asks';
+
+  /// The card's own frame, in its agent's color; none under a head or
+  /// alone on a stage that says whose it is ([bare]).
+  Widget _frame({
+    required Color color,
+    required bool pending,
+    required Widget child,
+  }) => bare
+      ? child
+      : Container(
+          padding: const EdgeInsets.all(Space.l),
+          decoration: BoxDecoration(
+            color: color.withValues(alpha: 0.06),
+            border: Border.all(
+              color: color.withValues(alpha: pending ? 0.55 : 0.25),
+            ),
+            borderRadius: BorderRadius.circular(Radii.panel),
+          ),
+          child: child,
+        );
+
+  /// What it asks: an eyebrow in its agent's color in its own frame, the
+  /// card's title, bold in the text's, under a head ([bare]).
+  TextStyle _titleStyle(BuildContext context, Color color) {
+    final type = TypeScale.of(context);
+    return bare
+        ? type.body.copyWith(
+            color: Palette.of(context).text,
+            fontWeight: FontWeight.w600,
+          )
+        : type.caption.copyWith(color: color, fontWeight: FontWeight.w600);
+  }
+
   Widget _loginCard(
     BuildContext context,
     Palette palette,
@@ -3536,21 +3661,15 @@ class _SecretRequestCardState extends State<SecretRequestCard>
     final site = loginSite(request);
     final fits = _fits;
     const bold = TextStyle(fontWeight: FontWeight.w600);
-    return Container(
-      padding: const EdgeInsets.all(Space.l),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.06),
-        border: Border.all(
-          color: color.withValues(alpha: pending ? 0.55 : 0.25),
-        ),
-        borderRadius: BorderRadius.circular(Radii.panel),
-      ),
+    return _frame(
+      color: color,
+      pending: pending,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Row(
             children: [
-              if (agent != null) ...[
+              if (agent != null && !bare) ...[
                 AgentCharacter(agent: agent, size: 20),
                 const SizedBox(width: Space.xs + 2),
               ],
@@ -3559,7 +3678,14 @@ class _SecretRequestCardState extends State<SecretRequestCard>
               Flexible(
                 child: Text.rich(
                   TextSpan(
-                    children: fits
+                    children: request.signup
+                        ? [
+                            TextSpan(
+                              text: _asks(name, 'asks to make an account on '),
+                            ),
+                            TextSpan(text: site, style: bold),
+                          ]
+                        : fits
                         ? [
                             TextSpan(
                               text: proseCodes(
@@ -3570,7 +3696,7 @@ class _SecretRequestCardState extends State<SecretRequestCard>
                             const TextSpan(text: '?'),
                           ]
                         : [
-                            TextSpan(text: '$name asks to sign in to '),
+                            TextSpan(text: _asks(name, 'asks to sign in to ')),
                             TextSpan(text: site, style: bold),
                           ],
                   ),
@@ -3590,7 +3716,9 @@ class _SecretRequestCardState extends State<SecretRequestCard>
             ),
           ],
           const SizedBox(height: Space.m),
-          if (pending)
+          if (pending && request.signup)
+            ..._signup(context, palette, name, site)
+          else if (pending)
             ..._login(context, palette, name, site, fits)
           else
             ..._decided(palette, color, name),
@@ -3728,6 +3856,101 @@ class _SecretRequestCardState extends State<SecretRequestCard>
     ];
   }
 
+  /// An account for the agent to make: the email or username it proposed,
+  /// to change; the password Claktory makes, its length to choose; and
+  /// that making it accepts the site's terms.
+  List<Widget> _signup(
+    BuildContext context,
+    Palette palette,
+    String agent,
+    String site,
+  ) {
+    final type = TypeScale.of(context);
+    final email = request.signupEmail;
+    final lookalike =
+        request.lookalikeSecretName.isNotEmpty &&
+        request.lookalikeSite.isNotEmpty;
+    return [
+      if (lookalike) ...[
+        Text(
+          proseCodes(
+            'This page is $site, not ${request.lookalikeSite}. Your '
+            '${request.lookalikeSecretName} is for ${request.lookalikeSite}.',
+          ),
+          style: type.body.copyWith(color: palette.danger),
+        ),
+        const SizedBox(height: Space.m),
+      ],
+      Field(
+        label: email ? 'Email' : 'Username',
+        child: TextField(
+          controller: _signupUser,
+          kind: email ? InputKind.email : InputKind.text,
+          keyboardType: email ? TextInputType.emailAddress : null,
+          autocorrect: false,
+          textCapitalization: TextCapitalization.none,
+          textInputAction: TextInputAction.done,
+          onSubmitted: (_) {
+            if (_signupReady && !_deciding) unawaited(_signUp());
+          },
+          semanticsLabel: email ? 'Email for $site' : 'Username for $site',
+        ),
+      ),
+      _PasswordLength(
+        spec: request.password,
+        length: _passwordLength,
+        onChanged: _deciding
+            ? null
+            : (length) => setState(() => _length = length),
+      ),
+      const SizedBox(height: Space.m),
+      if (_replaces case final given?)
+        Text(
+          proseCodes(
+            'Trying again saves a new password in your $given, with this '
+            '${email ? 'email' : 'username'}.',
+          ),
+          style: type.caption.copyWith(color: palette.textMuted),
+        )
+      else if (_editing)
+        Field(
+          label: 'Name',
+          child: TextField(
+            controller: _name,
+            kind: InputKind.text,
+            semanticsLabel: 'Name',
+          ),
+        )
+      else
+        _summary(context, palette, const []),
+      const SizedBox(height: Space.xs),
+      Text(
+        "Making the account also accepts $site's terms for you.",
+        style: type.caption.copyWith(color: palette.textMuted),
+      ),
+      const SizedBox(height: Space.s),
+      CardAnswerBlock(
+        focus: _commentFocus,
+        field: (_) => _commentField(agent),
+        row: _loginRow(
+          agent,
+          site,
+          base:
+              'Claktory makes the password and types it on $site only. '
+              'No one ever sees it, $agent included.',
+          refused:
+              request.loginOutcome ==
+              SecretLoginOutcome.SECRET_LOGIN_OUTCOME_REFUSED,
+          primary: Button(
+            label: 'Make account',
+            primary: true,
+            onPressed: _deciding || !_signupReady ? null : _signUp,
+          ),
+        ),
+      ),
+    ];
+  }
+
   Widget _loginRow(
     String agent,
     String site, {
@@ -3746,6 +3969,11 @@ class _SecretRequestCardState extends State<SecretRequestCard>
       } else if (_error case final error?) {
         line = error;
         color = palette.danger;
+      } else if (refused && request.signup) {
+        line =
+            "$site didn't make the account. Check the "
+            "${request.signupEmail ? 'email' : 'username'} and try again.";
+        color = palette.danger;
       } else if (refused) {
         line = _replaces == null
             ? "$site didn't accept it. Check it and try again."
@@ -3759,7 +3987,11 @@ class _SecretRequestCardState extends State<SecretRequestCard>
         quietLine: !typed && !refused && _error == null && !_deciding,
         line: CardLine(line, color: color),
         quiet: [
-          Button(label: 'Dismiss', onPressed: _deciding ? null : _dismiss),
+          Button(
+            label: 'Dismiss',
+            filled: true,
+            onPressed: _deciding ? null : _dismiss,
+          ),
         ],
         primary: primary,
       );
@@ -4032,6 +4264,7 @@ class _SecretRequestCardState extends State<SecretRequestCard>
               ? null
               : Button(
                   label: 'Import only',
+                  filled: true,
                   onPressed: _deciding || blocked
                       ? null
                       : () => _import(give: false),
@@ -4111,6 +4344,7 @@ class _SecretRequestCardState extends State<SecretRequestCard>
           baseColor: palette.textMuted,
           second: Button(
             label: 'Add it here instead',
+            filled: true,
             onPressed: _deciding
                 ? null
                 : () => setState(() {
@@ -4188,9 +4422,14 @@ class _SecretRequestCardState extends State<SecretRequestCard>
       if (showsLink) ...[
         Align(
           alignment: AlignmentDirectional.centerStart,
-          child: Button(
+          child: LinkDrag(
+            url: Uri.parse(link),
             label: 'Get it on ${request.linkHost}',
-            onPressed: () => unawaited(openLink(context, Uri.parse(link))),
+            child: Button(
+              label: 'Get it on ${request.linkHost}',
+              filled: true,
+              onPressed: () => unawaited(openLink(context, Uri.parse(link))),
+            ),
           ),
         ),
         // The agent's words, quoted as its own, never as Claktory's
@@ -4261,7 +4500,11 @@ class _SecretRequestCardState extends State<SecretRequestCard>
           values: adding && !shape.leads,
           second: other == null || inPage
               ? null
-              : Button(label: other.label, onPressed: idle ? other.run : null),
+              : Button(
+                  label: other.label,
+                  filled: true,
+                  onPressed: idle ? other.run : null,
+                ),
           primary: primary,
         ),
       ),
@@ -4402,7 +4645,11 @@ class _SecretRequestCardState extends State<SecretRequestCard>
         line: CardLine(line, color: color),
         quiet: [
           // Its words go as the reason (N11): the agent reads them.
-          Button(label: 'Dismiss', onPressed: _deciding ? null : _dismiss),
+          Button(
+            label: 'Dismiss',
+            filled: true,
+            onPressed: _deciding ? null : _dismiss,
+          ),
           ?second,
         ],
         primary: primary,
@@ -4473,6 +4720,7 @@ class _SecretRequestCardState extends State<SecretRequestCard>
       request.agentId,
       request.id,
       approve: true,
+      revision: request.revision,
       approveOnly: true,
       comment: _comment.text.trim(),
     ),
@@ -4956,10 +5204,15 @@ class _PublicKeyState extends State<_PublicKey> {
           ),
           quiet: [
             if (opensLink(request))
-              Button(
+              LinkDrag(
+                url: Uri.parse(request.link),
                 label: 'Open ${request.linkHost}',
-                onPressed: () =>
-                    unawaited(openLink(context, Uri.parse(request.link))),
+                child: Button(
+                  label: 'Open ${request.linkHost}',
+                  filled: true,
+                  onPressed: () =>
+                      unawaited(openLink(context, Uri.parse(request.link))),
+                ),
               ),
           ],
           primary: Button(

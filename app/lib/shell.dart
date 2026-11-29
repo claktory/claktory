@@ -11,6 +11,7 @@ import 'app_dock.dart' show AppHandOver;
 import 'backend.dart' show Backend, fireAndLog;
 import 'characters/clock.dart';
 import 'changelog.dart';
+import 'errands/mac_browser.dart' show MacBrowserGuide;
 import 'chats.dart' show ChatView, selectedChat;
 import 'compatibility.dart';
 import 'connect_step.dart';
@@ -344,8 +345,9 @@ class _ShellState extends State<Shell> {
                 // which would otherwise repaint the whole window each frame.
                 Widget part(Widget child) => RepaintBoundary(child: child);
                 // Under a step: dimmed, and silent to VoiceOver.
-                Widget behind(Widget child) =>
-                    covered ? ExcludeSemantics(child: child) : child;
+                Widget behind(Widget child) => covered
+                    ? CoveredByStep(child: ExcludeSemantics(child: child))
+                    : child;
                 final railView = widget.rail;
                 final offered = updateOffered(
                   workspace,
@@ -600,7 +602,9 @@ class _ShellState extends State<Shell> {
           rail: isPhoneLayout(context) ? null : widget.rail,
           child: _BackAndForward(
             child: UpdateCheckOnReturn(
-              child: _WindowOverlay(builder: _buildSteps),
+              child: MacBrowserGuide(
+                child: _WindowOverlay(builder: _buildSteps),
+              ),
             ),
           ),
         ),

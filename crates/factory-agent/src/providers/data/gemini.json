@@ -18,7 +18,7 @@
         "cacheWrite": 0
       },
       "contextWindow": 1048576,
-      "maxTokens": 65536,
+      "maxTokens": 32768,
       "thinkingLevelMap": {
         "off": null,
         "minimal": "low"
@@ -42,7 +42,7 @@
         "cacheWrite": 0
       },
       "contextWindow": 1048576,
-      "maxTokens": 65536,
+      "maxTokens": 32768,
       "thinkingLevelMap": {
         "off": null,
         "minimal": "low"

@@ -10,18 +10,22 @@
 // What's unread is the backend's (Workspace.alerts); reading one sends
 // ReadAlerts, and it leaves for History. The app keeps only what this
 // page showed and read here, to mark it Read until the person leaves.
+import 'dart:async' show unawaited;
 import 'dart:math' as math;
 
+import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 import 'package:flutter/widgets.dart';
 
 import 'ask_card.dart' show cardTime;
+import 'mobile/haptics.dart' show Haptics;
+import 'mobile/presentation.dart' show SheetAction, showActions;
+import 'usage.dart' show formatAge;
 import 'backend.dart';
 import 'characters/character.dart';
 import 'controls.dart';
 import 'identity.dart';
 import 'inbox.dart' show NeedsYouItem, NeedsYouKind;
 import 'mobile/drawer.dart' show largeText;
-import 'mobile/metrics.dart' show Metrics;
 import 'name_role_line.dart';
 import 'protocol/factory/v1/factory.pb.dart';
 import 'scope.dart';
@@ -348,6 +352,24 @@ String alertRole(BuildContext context, String agentId) {
   return AppScope.of(context).workspace.agent(agentId)?.role.trim() ?? '';
 }
 
+/// Whose conversation [alert] opens: its agent's name now, or as sent.
+String alertAgentName(BuildContext context, Alert alert) =>
+    AppScope.of(context).workspace.agent(alert.agentId)?.name ??
+    alertFrom(alert);
+
+/// When [ms] was, exactly: "15:05", or "Yesterday 15:05".
+String _exactTime(BuildContext context, int ms) => cardTime(context, ms);
+
+/// How long ago [ms] was, as a screen reader says it: "5 minutes ago".
+String _spokenAge(int ms, DateTime now) {
+  final age = now.difference(DateTime.fromMillisecondsSinceEpoch(ms));
+  String unit(int n, String one) => n == 1 ? '1 $one ago' : '$n ${one}s ago';
+  if (age.inMinutes < 1) return 'just now';
+  if (age.inHours < 1) return unit(age.inMinutes, 'minute');
+  if (age.inDays < 1) return unit(age.inHours, 'hour');
+  return unit(age.inDays, 'day');
+}
+
 /// One alert: who and when (Urgent in danger), its title and words whole,
 /// and Mark as read, or Read once it is. Clicked, it opens its agent's
 /// conversation at it, which reads it.
@@ -399,14 +421,7 @@ class _AlertLine extends StatelessWidget {
       ],
     ];
     final when = <InlineSpan>[
-      if (sent > 0)
-        TextSpan(
-          text: '${sender ? ' · ' : ''}${cardTime(context, sent)}',
-          style: TextStyles.caption.copyWith(
-            color: palette.textFaint,
-            fontWeight: FontWeight.w400,
-          ),
-        ),
+      if (sent > 0) _when(context, sent, lead: sender ? ' · ' : ''),
     ];
     final words = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -446,14 +461,7 @@ class _AlertLine extends StatelessWidget {
                     ),
                 ],
                 if (sender) TextSpan(text: from),
-                if (sent > 0)
-                  TextSpan(
-                    text: '${sender ? ' · ' : ''}${cardTime(context, sent)}',
-                    style: TextStyles.caption.copyWith(
-                      color: palette.textFaint,
-                      fontWeight: FontWeight.w400,
-                    ),
-                  ),
+                if (sent > 0) _when(context, sent, lead: sender ? ' · ' : ''),
               ],
             ),
             style: TextStyles.label.copyWith(
@@ -556,19 +564,68 @@ class _AlertLine extends StatelessWidget {
         ],
       ),
     );
-    if (!opens) return row;
-    return Semantics(
-      button: true,
-      hint: 'Go to conversation',
-      child: Pressable(
-        onTap: () => _open(context),
-        builder: (context, hovered) => DecoratedBox(
-          decoration: BoxDecoration(
-            color: hovered ? palette.hover : null,
-            borderRadius: BorderRadius.circular(Radii.panel),
+    // Its age ticks, as the requests' do.
+    final ticking = Ticking(active: sent > 0, builder: (_, _) => row);
+    final markable = !read && here;
+    final readAction = markable
+        ? {const CustomSemanticsAction(label: 'Mark as read'): onRead}
+        : null;
+    if (!opens) {
+      return _SwipeToRead(
+        onRead: markable ? onRead : null,
+        child: Semantics(customSemanticsActions: readAction, child: ticking),
+      );
+    }
+    final agent = alertAgentName(context, alert);
+    return _SwipeToRead(
+      onRead: markable ? onRead : null,
+      child: HoverCard(
+        card: (context) => ValueListenableBuilder(
+          valueListenable: _onTime,
+          builder: (context, onTime, _) => Text(
+            onTime && sent > 0
+                ? _exactTime(context, sent)
+                : "Go to $agent's conversation",
+            style: TextStyles.caption.copyWith(color: palette.textMuted),
           ),
-          child: row,
         ),
+        child: Semantics(
+          button: true,
+          hint: "Opens $agent's conversation.",
+          customSemanticsActions: readAction,
+          child: Pressable(
+            onTap: () => _open(context),
+            builder: (context, hovered) => DecoratedBox(
+              decoration: BoxDecoration(
+                color: hovered ? palette.hover : null,
+                borderRadius: BorderRadius.circular(Radii.panel),
+              ),
+              child: ticking,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Whether the pointer is on the row's time: its tooltip says when
+  /// exactly, else where a click goes.
+  static final _onTime = ValueNotifier(false);
+
+  /// When it came, as the requests' ages read ("12 min ago"), the exact
+  /// time under the pointer and read out with it.
+  InlineSpan _when(BuildContext context, int sent, {required String lead}) {
+    final now = DateTime.now();
+    final age = formatAge(sent, now);
+    return TextSpan(
+      text: '$lead$age',
+      semanticsLabel:
+          ', ${_spokenAge(sent, now)}, ${_exactTime(context, sent)}',
+      onEnter: (_) => _onTime.value = true,
+      onExit: (_) => _onTime.value = false,
+      style: TextStyles.caption.copyWith(
+        color: Palette.of(context).textFaint,
+        fontWeight: FontWeight.w400,
       ),
     );
   }
@@ -617,8 +674,8 @@ class _ReadMark extends StatelessWidget {
   );
 }
 
-/// Mark as read: quiet words, no fill, on every device (Lucy: nothing here
-/// is decided, so it shouldn't look like a button to press), a finger's
+/// Mark as read, Mark all as read, a withheld alert's Go to conversation:
+/// small and filled, as every action a person can press looks, a finger's
 /// target where touch comes first.
 class _QuietButton extends StatelessWidget {
   const _QuietButton({required this.label, required this.onPressed});
@@ -627,33 +684,192 @@ class _QuietButton extends StatelessWidget {
   final VoidCallback onPressed;
 
   @override
+  Widget build(BuildContext context) =>
+      Button(label: label, filled: true, onPressed: onPressed);
+}
+
+/// The Alerts heading under the requests: "Alerts · 2", with Mark all as
+/// read once two or more alerts can be read here. It reads every alert
+/// [alerts] holds that this device can, never the urgent ones above, which
+/// each need a look. On a phone it asks first, as Mail does.
+class AlertsHeading extends StatelessWidget {
+  const AlertsHeading({super.key, required this.alerts, required this.onRead});
+
+  /// The section's unread alerts (none urgent).
+  final List<Alert> alerts;
+
+  /// Reads these.
+  final ValueChanged<List<Alert>> onRead;
+
+  @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
-    final touch = touchFirst(context);
-    return Semantics(
-      button: true,
-      label: label,
-      onTap: onPressed,
-      excludeSemantics: true,
-      child: Pressable(
-        onTap: onPressed,
-        builder: (context, hovered) => ConstrainedBox(
-          constraints: BoxConstraints(
-            minHeight: touch ? Metrics.of(context).target : 0,
-          ),
-          child: Align(
-            alignment: AlignmentDirectional.topStart,
-            widthFactor: 1,
-            heightFactor: 1,
-            child: Text(
-              label,
-              style: TextStyles.label.copyWith(
-                color: hovered ? palette.text : palette.textMuted,
-                fontWeight: FontWeight.w500,
+    final backend = AppScope.of(context);
+    final readable = [
+      for (final alert in alerts)
+        if (!alert.urgent && readableHere(backend, alert)) alert,
+    ];
+    final title = Semantics(
+      header: true,
+      child: Text(
+        alerts.isEmpty ? 'Alerts' : 'Alerts · ${alerts.length}',
+        style: TextStyles.label.copyWith(
+          color: palette.textMuted,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    );
+    if (readable.length < 2) return title;
+    final button = _QuietButton(
+      label: 'Mark all as read',
+      onPressed: () => unawaited(_readAll(context, readable)),
+    );
+    // At the largest text the button goes under the words.
+    if (largeText(context)) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        spacing: Space.xs,
+        children: [title, button],
+      );
+    }
+    return Row(
+      children: [
+        Expanded(child: title),
+        const SizedBox(width: Space.m),
+        button,
+      ],
+    );
+  }
+
+  Future<void> _readAll(BuildContext context, List<Alert> readable) async {
+    if (isPhoneLayout(context)) {
+      final sure = await showActions<bool>(
+        context,
+        actions: [SheetAction('Mark ${readable.length} alerts as read', true)],
+      );
+      if (sure != true) return;
+    }
+    onRead(readable);
+  }
+}
+
+/// An alert swiped leading to trailing marks it read, as Mail does, on a
+/// touch screen: a short swipe shows "Read", which a tap confirms; a full
+/// one reads it at once, felt as it passes the threshold. It starts only
+/// away from the screen's edge, which is Back's. Nothing where it can't be
+/// read here ([onRead] null), or with a pointer.
+class _SwipeToRead extends StatefulWidget {
+  const _SwipeToRead({required this.onRead, required this.child});
+
+  final VoidCallback? onRead;
+  final Widget child;
+
+  @override
+  State<_SwipeToRead> createState() => _SwipeToReadState();
+}
+
+/// How far from the screen's edge a swipe must start.
+const _swipeEdge = 24.0;
+
+/// How wide the "Read" action shows, swiped open.
+const _readWidth = 88.0;
+
+class _SwipeToReadState extends State<_SwipeToRead> {
+  var _offset = 0.0;
+  var _dragging = false;
+  var _past = false;
+
+  /// Whether this swipe began away from the edge.
+  var _counts = false;
+
+  double _full(BuildContext context) => context.size?.width ?? 400;
+
+  void _start(DragStartDetails details) {
+    _counts = details.globalPosition.dx > _swipeEdge;
+    _past = false;
+    if (_counts) setState(() => _dragging = true);
+  }
+
+  void _update(DragUpdateDetails details) {
+    if (!_counts) return;
+    final full = _full(context);
+    final offset = math.max(0.0, math.min(full, _offset + details.delta.dx));
+    final past = offset > full * 0.6;
+    if (past != _past) {
+      _past = past;
+      if (past) unawaited(Haptics.light());
+    }
+    setState(() => _offset = offset);
+  }
+
+  void _end(DragEndDetails details) {
+    if (!_counts) return;
+    _counts = false;
+    if (_past) {
+      setState(() {
+        _dragging = false;
+        _offset = _full(context);
+      });
+      widget.onRead?.call();
+      return;
+    }
+    setState(() {
+      _dragging = false;
+      _offset = _offset > _readWidth / 2 ? _readWidth : 0;
+    });
+  }
+
+  @override
+  void didUpdateWidget(_SwipeToRead old) {
+    super.didUpdateWidget(old);
+    if (widget.onRead == null) _offset = 0;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.onRead == null || !touchFirst(context)) return widget.child;
+    final palette = Palette.of(context);
+    final reduce = MediaQuery.disableAnimationsOf(context);
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onHorizontalDragStart: _start,
+      onHorizontalDragUpdate: _update,
+      onHorizontalDragEnd: _end,
+      child: Stack(
+        children: [
+          if (_offset > 0)
+            Positioned.fill(
+              child: ExcludeSemantics(
+                child: Pressable(
+                  onTap: () {
+                    setState(() => _offset = 0);
+                    widget.onRead?.call();
+                  },
+                  builder: (context, _) => Container(
+                    alignment: AlignmentDirectional.centerStart,
+                    padding: const EdgeInsets.only(left: Space.l),
+                    decoration: BoxDecoration(
+                      color: palette.signal.withValues(alpha: 0.18),
+                      borderRadius: BorderRadius.circular(Radii.panel),
+                    ),
+                    child: Text(
+                      'Read',
+                      style: TextStyles.label.copyWith(
+                        color: palette.text,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ),
               ),
             ),
+          AnimatedContainer(
+            duration: _dragging || reduce ? Duration.zero : Motion.fast,
+            curve: Curves.easeOut,
+            transform: Matrix4.translationValues(_offset, 0, 0),
+            child: ColoredBox(color: palette.canvas, child: widget.child),
           ),
-        ),
+        ],
       ),
     );
   }

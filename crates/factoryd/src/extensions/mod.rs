@@ -456,6 +456,14 @@ pub(crate) fn agent_list(agent: &AgentConfig, extension: &str, option: &str) -> 
     listed.into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
 }
 
+/// The agents `agent`'s list option names that count: those that exist,
+/// and are where that list reaches (`agents::counts`).
+pub(crate) fn agents_listed(config: &Config, agent: &AgentConfig, extension: &str, option: &str) -> Vec<String> {
+    let mut ids = agent_list(agent, extension, option);
+    ids.retain(|id| config.agent(id).is_some_and(|other| agents::counts(extension, option, agent, other)));
+    ids
+}
+
 /// Rejects settings Factory can't read, such as a switch that isn't true or false.
 pub(crate) fn validate(agent: &AgentConfig) -> Result<(), Invalid> {
     for (id, settings) in &agent.extensions {
@@ -543,6 +551,8 @@ pub(crate) fn catalog() -> Vec<v1::Extension> {
                 default_value: spec.default_on,
                 kind: kind.into(),
                 includes_project: spec.includes_project,
+                within_project: agents::within_project(manifest.id, spec.id),
+                includes_project_unless: agents::includes_project_unless(manifest.id, spec.id).to_owned(),
                 choices,
                 default_choice,
             });
@@ -562,7 +572,7 @@ pub(crate) fn catalog() -> Vec<v1::Extension> {
 }
 
 /// The agent's extensions with their effective values, for clients. Agent
-/// lists hold only agents that exist.
+/// lists hold only the agents that count.
 pub(crate) fn of_agent(config: &Config, agent: &AgentConfig) -> Vec<v1::AgentExtension> {
     let mut extensions = Vec::new();
     for unit in units() {
@@ -572,9 +582,7 @@ pub(crate) fn of_agent(config: &Config, agent: &AgentConfig) -> Vec<v1::AgentExt
             let value = match spec.kind {
                 OptionKind::Switch => v1::OptionValue { on: switch(agent, manifest.id, spec.id), ..Default::default() },
                 OptionKind::Agents => {
-                    let mut ids = agent_list(agent, manifest.id, spec.id);
-                    ids.retain(|id| config.agent(id).is_some());
-                    v1::OptionValue { agent_ids: ids, ..Default::default() }
+                    v1::OptionValue { agent_ids: agents_listed(config, agent, manifest.id, spec.id), ..Default::default() }
                 }
                 OptionKind::Choice { .. } => {
                     v1::OptionValue { choice: choice(agent, manifest.id, spec.id).to_owned(), ..Default::default() }
@@ -611,6 +619,23 @@ pub(crate) fn apply_change(config: &mut Config, agent_id: &str, change: &v1::Ext
             if config.agent(id).is_none() {
                 return Err(RequestError::UnknownAgent(id.clone()));
             }
+        }
+        let me = config.agent(agent_id).ok_or_else(|| RequestError::UnknownAgent(agent_id.to_owned()))?;
+        if let Some(other) =
+            value.agent_ids.iter().filter_map(|id| config.agent(id)).find(|other| !agents::counts(&change.id, spec.id, me, other))
+        {
+            let place =
+                me.project.as_deref().and_then(|project| config.project(project)).map_or("the workspace", |project| project.name.as_str());
+            let expected = if agents::within_project(&change.id, spec.id) {
+                format!("agents in its own project, {place}, and {} isn't", other.name)
+            } else {
+                format!("agents outside its own project, {place}, and {} is in it", other.name)
+            };
+            return Err(RequestError::Invalid(Invalid::BadExtensionSetting {
+                agent: agent_id.to_owned(),
+                setting: format!("{}.{}", change.id, spec.id),
+                expected,
+            }));
         }
         list = Some(value.agent_ids);
     }

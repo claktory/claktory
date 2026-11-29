@@ -617,6 +617,11 @@ String _outcome(
   NeedsYouRecord record, {
   String? agent,
 }) => switch (record.outcome) {
+  // One of a question's choices, with a note when words went with it.
+  NeedsYouOutcome.NEEDS_YOU_OUTCOME_ANSWERED ||
+  NeedsYouOutcome.NEEDS_YOU_OUTCOME_APPROVED when record.choice.isNotEmpty =>
+    'Answered · “${record.choice}”'
+        '${record.reply.isEmpty ? '' : ' · with a note'}',
   // A held message: an agent's was sent, the other side's let in.
   NeedsYouOutcome.NEEDS_YOU_OUTCOME_APPROVED
       when record.kind == NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_PIPE_HELD =>

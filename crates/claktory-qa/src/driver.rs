@@ -370,7 +370,7 @@ impl Connection {
             let Frame::Binary(bytes) = frame else { continue };
             let Ok(message) = ServerMessage::decode(bytes) else { continue };
             if let Some(Body::Workspace(workspace)) = &message.body {
-                self.workspace = workspace.clone();
+                self.workspace = workspace.as_ref().clone();
             }
             return Ok(Some(message));
         }

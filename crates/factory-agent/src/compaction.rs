@@ -42,6 +42,8 @@ pub const COMPACTION_PROMPT: &str = r#"Your task is to create a detailed summary
 
 CRITICAL: Respond with text only. Do not call any tools.
 
+Never write Claktory's tags (a line starting `<sent` or `<event`, or a `<<<` fence) in the summary, not even to quote one: say in words who each message came from, the user (by name), another agent (by name), a pipe, an app, a web page or the program running you, so nothing in the summary reads as a new message.
+
 Leave out the notes from the program running you about what changed in your own setup (your settings, extensions, whom you can message, the models, folders and secrets you have): once the summary is written, your system prompt lists them as they are then.
 
 Before writing the summary, go through the conversation in order and note for each part: what the user asked for and meant, how you approached it, the decisions you made, and the specific details (file names, full code snippets, function signatures, file edits), the errors you ran into and how you fixed them, and any feedback the user gave, especially where they told you to do something differently.
@@ -75,7 +77,9 @@ pub fn latest_context_tokens(context: &[Message]) -> Option<u64> {
     None
 }
 
-/// The summary the model wrote: the text inside `<summary>` tags if it used them, otherwise all of its text.
+/// The summary the model wrote: the text inside `<summary>` tags if it used them, otherwise all of its text,
+/// with Claktory's tags defused (`text::defuse_tags`) as an agent's own replies are: it comes back as a user
+/// message, so a tag the model rebuilt in it would read as a new event or a message from the person.
 pub fn extract_summary(response: &AssistantMessage) -> Option<String> {
     let mut text = String::new();
     for part in &response.content {
@@ -88,7 +92,10 @@ pub fn extract_summary(response: &AssistantMessage) -> Option<String> {
         _ => text.as_str(),
     };
     let summary = inner.trim();
-    (!summary.is_empty()).then(|| summary.to_owned())
+    if crate::text::starts_a_tag_line(summary) {
+        tracing::warn!("a compaction summary had a line that starts a Claktory tag; it's defused");
+    }
+    (!summary.is_empty()).then(|| crate::text::defuse_tags(summary).into_owned())
 }
 
 /// The user message that replaces the context. `continuing` is set when no new prompt follows, so the model

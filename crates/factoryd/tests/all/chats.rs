@@ -17,7 +17,7 @@ struct Chats {
 impl Chats {
     fn apply(&mut self, body: &Body) {
         match body {
-            Body::Workspace(workspace) => self.workspace = workspace.clone(),
+            Body::Workspace(workspace) => self.workspace = workspace.as_ref().clone(),
             Body::ChatTranscript(transcript) => {
                 self.chat = transcript.chat_id.clone();
                 self.entries = transcript.entries.clone();
@@ -337,7 +337,7 @@ async fn a_chat_proposes_to_rivet_who_gets_it_signed_with_the_chats_title() {
     chats.follow(&mut client, |chats| chats.settled(&id) && chats.only().title.starts_with("echo")).await;
     chats.ok(&mut client, rename(&id, "Fried chicken")).await;
     let wanted = "Matt wants a YouTube video on the history of fried chicken.";
-    let args = serde_json::json!({"message": wanted}).to_string();
+    let args = serde_json::json!({"title": "Make a video on fried chicken", "message": wanted}).to_string();
     chats.ok(&mut client, send(&id, &format!("call propose_to_rivet {args}"))).await;
     let proposal = |chats: &Chats| {
         chats.entries.iter().find_map(|entry| match &entry.kind {

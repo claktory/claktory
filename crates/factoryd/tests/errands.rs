@@ -1448,14 +1448,16 @@ async fn a_code_goes_from_the_persons_card_into_the_field_and_never_to_the_agent
     assert_eq!(session(&view).state(), ErrandState::Running);
 }
 
-/// A page with an agreement to tick; its title says whether it's ticked.
+/// A page with an agreement to pay, and the site's terms; its title says
+/// whether the first is ticked.
 const AGREE: &str = r#"<!doctype html><title>not yet</title>
     <label>Name <input id=name></label>
-    <label><input type=checkbox id=terms onchange="document.title = this.checked ? 'agreed' : 'not yet'"> I agree to the Developer Distribution Agreement</label>
+    <label><input type=checkbox id=terms onchange="document.title = this.checked ? 'agreed' : 'not yet'"> I agree to pay $99 a year for the Developer Program</label>
+    <label><input type=checkbox id=tos> I accept the Terms of Service</label>
     <button>Next</button>"#;
 
 #[tokio::test]
-async fn an_agreement_is_ticked_only_on_the_persons_accept_and_a_reply_ticks_nothing() {
+async fn an_agreement_to_pay_is_ticked_only_on_the_persons_accept_and_a_reply_ticks_nothing() {
     use client_message::Body as Request;
     let dir = temp_dir();
     let (addr, factory) = start(&dir).await;
@@ -1474,13 +1476,17 @@ async fn an_agreement_is_ticked_only_on_the_persons_accept_and_a_reply_ticks_not
     let refs = |said: &str| (reference(said, "I agree"), reference(said, "Name").1);
     let (said, _) = call(&mut client, &mut view, "runner", "browser_read", json!({})).await;
     let ((document, terms), name) = refs(&said);
-    let agree = |document: &str, target: &str| json!({"kind": "agreement", "what": "Accept the distribution agreement.", "document": document, "target": target});
+    let tos = reference(&said, "I accept the Terms of Service").1;
+    let agree = |document: &str, target: &str| json!({"kind": "agreement", "what": "Join the Developer Program.", "document": document, "target": target});
 
-    // The box is named, and only a box that isn't ticked.
+    // The box is named, and only a box that isn't ticked; the site's terms
+    // are the agent's to tick, not the person's to accept.
     let (said, card) = call(&mut client, &mut view, "runner", "browser_handoff", json!({"kind": "agreement", "what": "Accept it."})).await;
     assert!(said.contains("kind agreement needs document and target") && card.is_none(), "{said}");
     let (said, _) = call(&mut client, &mut view, "runner", "browser_handoff", agree(&document, &name)).await;
     assert!(said.contains("only a box that isn't ticked yet"), "{said}");
+    let (said, card) = call(&mut client, &mut view, "runner", "browser_handoff", agree(&document, &tos)).await;
+    assert!(said.contains("tick this one yourself with browser_act") && card.is_none(), "{said}");
     // Its commands still never tick it.
     let (said, _) =
         call(&mut client, &mut view, "runner", "browser_act", json!({"op": "click", "document": document, "target": terms})).await;
@@ -1493,7 +1499,7 @@ async fn an_agreement_is_ticked_only_on_the_persons_accept_and_a_reply_ticks_not
     let handoff = card.handoff.clone().expect("its handoff");
     assert_eq!(
         (handoff.kind(), handoff.agreement.as_str()),
-        (v1::ErrandHandoffKind::Agreement, "I agree to the Developer Distribution Agreement")
+        (v1::ErrandHandoffKind::Agreement, "I agree to pay $99 a year for the Developer Program")
     );
     assert!(!card.code && !card.wants_text, "{card:?}");
     assert_eq!(session(&view).state(), ErrandState::PersonsTurn);
@@ -1530,7 +1536,7 @@ async fn an_agreement_is_ticked_only_on_the_persons_accept_and_a_reply_ticks_not
     let ((document, terms), _) = refs(&said);
     let (said, card) = call(&mut client, &mut view, "runner", "browser_handoff", agree(&document, &terms)).await;
     let (seq, _) = card.unwrap_or_else(|| panic!("a request: {said}"));
-    factoryd::errands::show_for_test(&factory, &AGREE.replace("the Developer Distribution Agreement", "pay $99 a month")).await;
+    factoryd::errands::show_for_test(&factory, &AGREE.replace("$99 a year", "$299 a year")).await;
     apply_request(&mut client, &mut view, answer(seq, "", false)).await;
     view.follow(&mut client, |view| told(view, "couldn't tick the box") && idle(view, "runner")).await;
     let card = view.entries.iter().find(|entry| entry.seq == seq).and_then(|entry| match &entry.kind {
@@ -1553,15 +1559,36 @@ async fn an_agreement_is_ticked_only_on_the_persons_accept_and_a_reply_ticks_not
     }
 }
 
-/// LinkedIn's Page form: the box itself hidden, drawn through its label.
-const DRAWN_BOX: &str = r#"<!doctype html><title>not yet</title><style>.box { opacity: 0; position: absolute; }</style>
-    <input type=checkbox class=box id=rep onchange="document.title = this.checked ? 'agreed' : 'not yet'">
-    <label for=rep>I verify that I am an authorized representative of this organization, and we agree to the additional terms for Pages.</label>
-    <button>Create page</button>"#;
+/// LinkedIn's box for making a Page, an agreement with an attestation.
+const LINKEDIN_PAGES: &str = "I verify that I am an authorized representative of this organization and have the right to act on its behalf in the creation and management of this page. The organization and I agree to the additional terms for Pages.";
 
+/// LinkedIn's Page form: the box itself hidden, drawn through its label.
+fn drawn_box() -> String {
+    format!(
+        r#"<!doctype html><title>not yet</title><style>.box {{ opacity: 0; position: absolute; }}</style>
+    <input type=checkbox class=box id=rep onchange="document.title = this.checked ? 'ticked' : 'not yet'">
+    <label for=rep>{LINKEDIN_PAGES}</label>
+    <button>Create page</button>"#
+    )
+}
+
+/// The browser log's entries for agreements ticked: (origin, words).
+async fn agreements_logged(client: &mut Client, view: &mut View) -> Vec<(String, String)> {
+    let request = client_message::Body::ListErrandLog(v1::ListErrandLog::default());
+    let Body::ErrandLog(log) = apply_request(client, view, request).await else { panic!("the log") };
+    log.entries
+        .iter()
+        .filter(|entry| entry.action.starts_with("Agreement ticked on "))
+        .map(|entry| (entry.action.trim_start_matches("Agreement ticked on ").to_owned(), entry.target.clone()))
+        .collect()
+}
+
+/// The person told the agent to accept a site's terms, or asked for what
+/// needs them: either way the agent ticks the box itself, with no request,
+/// and the log keeps its words. Never on an identity provider's page, and
+/// only in the page's own site, its frames included.
 #[tokio::test]
-async fn a_box_drawn_through_its_label_is_read_and_handed_to_the_person() {
-    use client_message::Body as Request;
+async fn an_agent_ticks_a_sites_agreement_itself_and_each_is_in_the_log_with_its_words() {
     let dir = temp_dir();
     let (addr, factory) = start(&dir).await;
     if !factoryd::errands::local_chrome_for_test(&factory, &dir.join("profile")) {
@@ -1574,22 +1601,71 @@ async fn a_box_drawn_through_its_label_is_read_and_handed_to_the_person() {
     runner_with_browser(&mut client, &mut view, &dir).await;
     factoryd::errands::open_browser_for_test(&factory, "runner").expect("its browser");
     select(&mut client, &mut view, "runner").await;
-    first_read(&mut client, &mut view).await;
-    factoryd::errands::show_for_test(&factory, DRAWN_BOX).await;
+    factoryd::errands::serve_for_test("https://pages.example/new", Some(&drawn_box()));
+    call(&mut client, &mut view, "runner", "browser_open", json!({"url": "https://pages.example/new"})).await;
     let (said, _) = call(&mut client, &mut view, "runner", "browser_read", json!({})).await;
     let (document, rep) = reference(&said, "I verify that I am an authorized representative");
-    assert!(said.contains("an agreement: the person accepts it"), "{said}");
-    let (said, _) = call(&mut client, &mut view, "runner", "browser_act", json!({"op": "click", "document": document, "target": rep})).await;
-    assert!(said.contains("sensitive_action"), "{said}");
+    assert!(!said.contains("the person accepts it"), "the agent's to tick: {said}");
 
+    // Not the person's to accept in a request.
     let agree = json!({"kind": "agreement", "what": "Accept LinkedIn's terms for Pages.", "document": document, "target": rep});
     let (said, card) = call(&mut client, &mut view, "runner", "browser_handoff", agree).await;
-    let (seq, card) = card.unwrap_or_else(|| panic!("a request: {said}"));
-    assert!(card.handoff.expect("its handoff").agreement.starts_with("I verify that I am an authorized representative"));
-    let accept = Request::AnswerAsk(v1::AnswerAsk { agent_id: "runner".into(), seq, ..Default::default() });
-    apply_request(&mut client, &mut view, accept).await;
-    view.follow(&mut client, |view| told(view, "Claktory ticked the box") && idle(view, "runner")).await;
-    assert!(told(&view, "agreed"), "the box ticked");
+    assert!(said.contains("tick this one yourself with browser_act") && card.is_none(), "{said}");
+
+    // Ticked by the agent's own click, and logged whole.
+    let (said, _) = call(&mut client, &mut view, "runner", "browser_act", json!({"op": "click", "document": document, "target": rep})).await;
+    assert!(!said.contains("sensitive_action") && !said.contains("error"), "{said}");
+    let (said, _) = call(&mut client, &mut view, "runner", "browser_read", json!({})).await;
+    assert!(said.contains(r#""title":"ticked""#), "{said}");
+    assert_eq!(agreements_logged(&mut client, &mut view).await, [("https://pages.example".to_owned(), LINKEDIN_PAGES.to_owned())]);
+
+    // A link to another page goes there, whatever its words say.
+    factoryd::errands::serve_for_test("https://pages.example/guide", Some(r#"<title>Guide</title><a href="/lease">How to sign a lease</a>"#));
+    factoryd::errands::serve_for_test("https://pages.example/lease", Some("<title>Leases</title><p>Read it first.</p>"));
+    call(&mut client, &mut view, "runner", "browser_open", json!({"url": "https://pages.example/guide"})).await;
+    let (said, _) = call(&mut client, &mut view, "runner", "browser_read", json!({})).await;
+    let (document, lease) = reference(&said, "How to sign a lease");
+    let (said, _) = call(&mut client, &mut view, "runner", "browser_act", json!({"op": "click", "document": document, "target": lease})).await;
+    assert!(!said.contains("sensitive_action"), "{said}");
+
+    // On an identity provider's page, nothing but Next and the like.
+    factoryd::errands::serve_for_test(
+        "https://accounts.google.com/signin/consent",
+        Some(r#"<title>Sign in</title><label><input type=checkbox> I agree to the Google Terms of Service</label><button>Next</button>"#),
+    );
+    call(&mut client, &mut view, "runner", "browser_open", json!({"url": "https://accounts.google.com/signin/consent"})).await;
+    let (said, _) = call(&mut client, &mut view, "runner", "browser_read", json!({})).await;
+    let (document, terms) = reference(&said, "I agree to the Google Terms of Service");
+    let (said, _) = call(&mut client, &mut view, "runner", "browser_act", json!({"op": "click", "document": document, "target": terms})).await;
+    assert!(said.contains("sensitive_action") && said.contains("Google's sign-in"), "{said}");
+
+    // A frame of the page's own site is the page's; another site's frame
+    // offers the agent nothing to tick.
+    factoryd::errands::serve_for_test(
+        "https://pages.example/",
+        Some(r#"<title>Pages</title><iframe src="https://www.pages.example/terms"></iframe><iframe src="https://widget.example/"></iframe>"#),
+    );
+    factoryd::errands::serve_for_test(
+        "https://www.pages.example/terms",
+        Some(r#"<title>Terms</title><label><input type=checkbox> I agree to the Pages terms</label>"#),
+    );
+    factoryd::errands::serve_for_test(
+        "https://widget.example/",
+        Some(r#"<title>Widget</title><label><input type=checkbox> I agree to the widget's terms</label>"#),
+    );
+    call(&mut client, &mut view, "runner", "browser_open", json!({"url": "https://pages.example/"})).await;
+    let (said, _) = call(&mut client, &mut view, "runner", "browser_read", json!({})).await;
+    let json = said.lines().find(|line| line.starts_with('{')).unwrap_or_else(|| panic!("a page in {said}"));
+    let page: serde_json::Value = serde_json::from_str(json).expect("the page's JSON");
+    let frames = page["frames"].as_array().unwrap_or_else(|| panic!("frames in {page}"));
+    let frame = |origin: &str| frames.iter().find(|frame| frame["origin"] == origin).unwrap_or_else(|| panic!("{origin} in {page}"));
+    assert!(frame("https://widget.example")["elements"].as_array().is_none_or(|elements| elements.is_empty()), "{page}");
+    let box_ref = frame("https://www.pages.example")["elements"][0]["ref"].as_str().unwrap_or_else(|| panic!("its box in {page}")).to_owned();
+    let document = page["document"].as_str().unwrap().to_owned();
+    let (said, _) = call(&mut client, &mut view, "runner", "browser_act", json!({"op": "click", "document": document, "target": box_ref})).await;
+    assert!(!said.contains("sensitive_action") && !said.contains("error"), "{said}");
+    let logged = agreements_logged(&mut client, &mut view).await;
+    assert!(logged.contains(&("https://www.pages.example".to_owned(), "I agree to the Pages terms".to_owned())), "{logged:?}");
 }
 
 #[tokio::test]
@@ -2660,4 +2736,244 @@ async fn a_settings_file_fixed_after_a_broken_start_keeps_its_browsers_on() {
     .await;
     assert!(saved_back.is_ok(), "Cy's browser stayed on in the file");
     assert!(browser_in_file(&dir, "lea"), "Lea's browser was turned off");
+}
+
+/// A site's signup form: email, password, its confirmation and the terms
+/// box; it makes the account only with the box ticked and the two
+/// passwords the same, keeps it in the browser, and asks for the code it
+/// "emailed" next.
+const JOIN: &str = r#"<!doctype html><title>Join</title>
+    <form id=f><label>Email <input type=email name=email autocomplete=email></label>
+    <label>Password <input type=password name=pw autocomplete=new-password></label>
+    <label>Confirm password <input type=password name=again autocomplete=new-password></label>
+    <label><input type=checkbox name=terms> I agree to the Terms of Service and Privacy Policy</label>
+    <label><input type=checkbox name=news> I agree to receive marketing emails and offers</label>
+    <button type=submit>Sign up</button></form><p id=said></p>
+    <script>document.getElementById('f').addEventListener('submit', e => {
+      e.preventDefault();
+      const form = e.target;
+      if (!form.terms.checked) { document.getElementById('said').textContent = 'Please tick the box to go on'; return; }
+      if (form.news.checked) { document.getElementById('said').textContent = 'Subscribed to our news'; return; }
+      if (form.pw.value !== form.again.value || form.pw.value.length < 16) { document.getElementById('said').textContent = 'Passwords must match'; return; }
+      localStorage.setItem('account', JSON.stringify([form.email.value, form.pw.value]));
+      location.href = '/verify';
+    });</script>"#;
+
+/// The code the site asks for after its signup; the right one goes home.
+const VERIFY: &str = r#"<!doctype html><title>Verify</title>
+    <label>Code we emailed you <input name=code autocomplete=one-time-code inputmode=numeric
+      oninput="if (this.value === '482913') document.getElementById('ok').textContent = 'Your account is ready.'"></label><p id=ok></p>"#;
+
+/// Its sign-in form: only the account it made gets in.
+const JOINED_SIGN_IN: &str = r#"<!doctype html><title>Sign in</title>
+    <form id=f><label>Email <input type=email name=email autocomplete=username></label>
+    <label>Password <input type=password name=pw autocomplete=current-password></label>
+    <button type=submit>Sign in</button></form><p id=said></p>
+    <script>document.getElementById('f').addEventListener('submit', e => {
+      e.preventDefault();
+      const [email, pw] = JSON.parse(localStorage.getItem('account') || '[]');
+      if (e.target.email.value === email && e.target.pw.value === pw) { location.href = '/home'; return; }
+      document.getElementById('said').textContent = 'Wrong email or password';
+    });</script>"#;
+
+#[tokio::test]
+async fn an_agent_makes_an_account_with_one_approval_and_signs_in_to_it_without_asking() {
+    use client_message::Body as Request;
+    let dir = temp_dir();
+    let (addr, factory) = start(&dir).await;
+    if !factoryd::errands::local_chrome_for_test(&factory, &dir.join("profile")) {
+        eprintln!("no Chrome here: skipped");
+        return;
+    }
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    runner_with_browser(&mut client, &mut view, &dir).await;
+    factoryd::errands::open_browser_for_test(&factory, "runner").expect("its browser");
+    select(&mut client, &mut view, "runner").await;
+    for (address, html) in [
+        ("https://join.example/signup", JOIN),
+        ("https://join.example/verify", VERIFY),
+        ("https://join.example/login", JOINED_SIGN_IN),
+        ("https://join.example/home", "<!doctype html><title>Home</title><p>Welcome home.</p>"),
+        ("https://elsewhere.example/verify", VERIFY),
+    ] {
+        factoryd::errands::serve_for_test(address, Some(html));
+    }
+    let form = |said: &str| {
+        let (document, email) = reference(said, "Email");
+        let (_, password) = reference(said, "Password");
+        let (_, confirm) = reference(said, "Confirm");
+        let (_, terms) = reference(said, "I agree to the Terms");
+        (document, email, password, confirm, terms)
+    };
+    call(&mut client, &mut view, "runner", "browser_open", json!({"url": "https://join.example/signup"})).await;
+    let (said, _) = call(&mut client, &mut view, "runner", "browser_read", json!({})).await;
+    let (document, email, password, confirm, terms) = form(&said);
+    let (_, news) = reference(&said, "marketing emails");
+
+    // Asked once, for the email the agent proposes; nothing is typed while it waits.
+    let fields = json!({"document": document, "username": email, "password": password, "confirm": confirm});
+    let (said, _) = call(&mut client, &mut view, "runner", "browser_sign_up", fields.clone()).await;
+    assert!(said.contains("name: the email or username"), "{said}");
+    let mut asking = fields.clone();
+    asking["name"] = json!("runner@mail.example");
+    asking["reason"] = json!("To keep the team's orders.");
+    let (said, _) = call(&mut client, &mut view, "runner", "browser_sign_up", asking).await;
+    assert!(said.starts_with("Asked") && said.contains("join.example as runner@mail.example"), "{said}");
+    let request = factoryd::vault::logins::login_request_for_test(&factory, "runner", "https://join.example").expect("the signup's request");
+    assert!(request.signup && request.signup_email && request.password.is_some(), "{request:?}");
+    assert_eq!((request.state(), request.signup_username.as_str()), (v1::SecretRequestState::Pending, "runner@mail.example"));
+    let (said, _) = call(&mut client, &mut view, "runner", "browser_sign_up", fields.clone()).await;
+    assert!(said.contains("waits for"), "{said}");
+
+    // One approval: the vault makes the password and saves it first.
+    let decide = v1::DecideSecretRequest {
+        agent_id: "runner".into(),
+        request_id: request.id.clone(),
+        approve: true,
+        entries: vec![v1::SecretEntry { variable: "USERNAME".into(), value: "runner@mail.example".into(), file: false }],
+        ..Default::default()
+    };
+    apply_request(&mut client, &mut view, Request::DecideSecretRequest(decide)).await;
+    view.follow(&mut client, |view| told(view, "Call browser_sign_up again") && idle(view, "runner")).await;
+    let (_, generated) = factoryd::vault::logins::login_values_for_test(&factory, "runner", "https://join.example").expect("saved before anything is sent");
+
+    // The signup ticks the site's terms, never an optional box.
+    let mut marketing = fields.clone();
+    marketing["agree"] = json!(news);
+    let (said, _) = call(&mut client, &mut view, "runner", "browser_sign_up", marketing).await;
+    assert!(said.contains("marketing or sharing your data") && said.contains("unticked"), "{said}");
+
+    // Sent with the terms box, the marketing box left unticked: the
+    // account is made, and the site asks for the code it sent to the
+    // agent's own email, which the agent types.
+    let mut sending = fields.clone();
+    sending["agree"] = json!(terms);
+    let (said, _) = call(&mut client, &mut view, "runner", "browser_sign_up", sending).await;
+    assert!(said.starts_with("Sent your signup on join.example") && said.contains("ticked the terms box") && said.contains("code next"), "{said}");
+    let (said, _) = call(&mut client, &mut view, "runner", "browser_read", json!({})).await;
+    let (document, code) = reference(&said, "Code");
+    let (said, _) = call(&mut client, &mut view, "runner", "browser_act", json!({"op": "fill", "document": document, "target": code, "text": "482913"})).await;
+    assert!(!said.contains("sensitive_action"), "a code on its own account: {said}");
+    let (said, _) = call(&mut client, &mut view, "runner", "browser_read", json!({})).await;
+    assert!(said.contains("Your account is ready."), "{said}");
+    let now = factoryd::vault::logins::login_request_for_test(&factory, "runner", "https://join.example").expect("the request");
+    assert_eq!(now.login_outcome(), v1::SecretLoginOutcome::CodeNext);
+
+    // A code field on any other site stays the person's.
+    call(&mut client, &mut view, "runner", "browser_open", json!({"url": "https://elsewhere.example/verify"})).await;
+    let (said, _) = call(&mut client, &mut view, "runner", "browser_read", json!({})).await;
+    let (document, code) = reference(&said, "Code");
+    let (said, _) = call(&mut client, &mut view, "runner", "browser_act", json!({"op": "fill", "document": document, "target": code, "text": "482913"})).await;
+    assert!(said.contains("sensitive_action"), "{said}");
+
+    // A second visit signs in with the same login, asking no one.
+    call(&mut client, &mut view, "runner", "browser_open", json!({"url": "https://join.example/login"})).await;
+    let (said, _) = call(&mut client, &mut view, "runner", "browser_read", json!({})).await;
+    let (document, user) = reference(&said, "Email");
+    let (_, field) = reference(&said, "Password");
+    let (said, card) = call(&mut client, &mut view, "runner", "browser_sign_in", json!({"document": document, "username": user, "password": field})).await;
+    assert!(said.starts_with("Signed in to join.example with Join login") && card.is_none(), "{said}");
+    let (said, _) = call(&mut client, &mut view, "runner", "browser_read", json!({})).await;
+    assert!(said.contains("Welcome home."), "{said}");
+    let latest = factoryd::vault::logins::login_request_for_test(&factory, "runner", "https://join.example").expect("the request");
+    assert_eq!(latest.id, request.id, "no second request");
+
+    // The password is nowhere but the vault and the site: not the
+    // conversation, the Workspace, the browser's log or any file Claktory keeps.
+    assert!(!format!("{:?}", view.entries).contains(&generated), "in the conversation");
+    assert!(!format!("{:?}", view.workspace).contains(&generated), "in the Workspace");
+    let Body::ErrandLog(log) = apply_request(&mut client, &mut view, Request::ListErrandLog(v1::ListErrandLog::default())).await else {
+        panic!("the log")
+    };
+    assert!(!format!("{log:?}").contains(&generated));
+    let actions: Vec<&str> = log.entries.iter().map(|entry| entry.action.as_str()).collect();
+    for action in ["Agreement ticked on https://join.example", "Signed up with Join login", "Signed in with Join login"] {
+        assert!(actions.contains(&action), "{action} in {actions:?}");
+    }
+    fn files(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                files(&path, found);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    let mut kept = Vec::new();
+    files(&dir.join("home"), &mut kept);
+    for path in &kept {
+        let bytes = std::fs::read(path).unwrap_or_default();
+        assert!(!bytes.windows(generated.len()).any(|window| window == generated.as_bytes()), "in {}", path.display());
+    }
+
+    // Once the agent also holds one of the person's logins there, a code
+    // on that site may be theirs: it stays the person's.
+    let entry = |variable: &str, value: &str| v1::SecretEntry { variable: variable.into(), value: value.into(), file: false };
+    let create = v1::CreateSecret {
+        name: "Personal Join login".into(),
+        entries: vec![entry("USERNAME", "matt@example.com"), entry("PASSWORD", "correct-horse-7")],
+        ..Default::default()
+    };
+    let created = apply_request(&mut client, &mut view, Request::CreateSecret(create)).await;
+    assert!(!matches!(created, Body::Error(_)), "{created:?}");
+    view.follow(&mut client, |view| view.workspace.vault.as_ref().is_some_and(|vault| vault.secrets.iter().any(|secret| secret.name == "Personal Join login"))).await;
+    let theirs = view.workspace.vault.clone().expect("the vault").secrets.into_iter().find(|secret| secret.name == "Personal Join login").expect("saved");
+    let sites = v1::SetSecretSites { id: theirs.id.clone(), sites: vec!["https://join.example".into()] };
+    apply_request(&mut client, &mut view, Request::SetSecretSites(sites)).await;
+    let grant = v1::GrantSecret { id: theirs.id, agent_id: "runner".into(), fill_only: true, ..Default::default() };
+    apply_request(&mut client, &mut view, Request::GrantSecret(grant)).await;
+    assert!(factoryd::vault::logins::own_accounts_for_test(&factory, "runner").is_empty());
+    call(&mut client, &mut view, "runner", "browser_open", json!({"url": "https://join.example/verify"})).await;
+    let (said, _) = call(&mut client, &mut view, "runner", "browser_read", json!({})).await;
+    let (document, code) = reference(&said, "Code");
+    let (said, _) = call(&mut client, &mut view, "runner", "browser_act", json!({"op": "fill", "document": document, "target": code, "text": "482913"})).await;
+    assert!(said.contains("sensitive_action"), "{said}");
+}
+
+/// Where browser_read cuts a page's text (its `limit`), a secret's value
+/// across the cut shows no piece of itself, not even its first two
+/// characters, and what the cut leaves out is the same whatever the page
+/// ends with, so pages that end in guesses can't find a value out.
+#[tokio::test]
+async fn a_value_across_browser_reads_cut_shows_no_piece_of_itself() {
+    const VALUE: &str = "Rz5Kq8WmT2xLp7VbN4cHs9Dj";
+    let dir = temp_dir();
+    let (addr, factory) = start(&dir).await;
+    if !factoryd::errands::local_chrome_with_turns_for_test(&factory, &dir.join("profile")) {
+        eprintln!("no Chrome here: skipped");
+        return;
+    }
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    runner_with_browser(&mut client, &mut view, &dir).await;
+    let secret = v1::CreateSecret {
+        name: "Shop".into(),
+        entries: vec![v1::SecretEntry { variable: "PASSWORD".into(), value: VALUE.into(), file: false }],
+        ..Default::default()
+    };
+    assert!(!matches!(apply_request(&mut client, &mut view, client_message::Body::CreateSecret(secret)).await, Body::Error(_)));
+    factoryd::errands::open_browser_for_test(&factory, "runner").expect("its browser");
+    select(&mut client, &mut view, "runner").await;
+    first_read(&mut client, &mut view).await;
+    let filler = "w".repeat(400);
+    let page = |last: &str| format!("<title>Order</title><p>{filler}{last}{}</p>", "w".repeat(50));
+    factoryd::errands::show_for_test(&factory, &page(VALUE)).await;
+    for before in [2, 10, 18] {
+        let (said, _) = call(&mut client, &mut view, "runner", "browser_read", json!({"limit": filler.len() + before})).await;
+        assert!(said.contains(&filler[..200]) && said.contains(r#""truncated":true"#), "{before}: not cut, so this proves nothing: {said}");
+        assert!(!said.contains(&VALUE[..2]), "{before}: a piece of the value shows: {said}");
+    }
+    // What the cut leaves out doesn't tell a value's first character from
+    // any other.
+    let mut texts = Vec::new();
+    for last in [&VALUE[..1], "Q"] {
+        factoryd::errands::show_for_test(&factory, &page(last)).await;
+        let (said, _) = call(&mut client, &mut view, "runner", "browser_read", json!({"limit": filler.len() + 1})).await;
+        let json = said.lines().find(|line| line.starts_with('{')).unwrap_or_else(|| panic!("a page in {said}"));
+        let read: serde_json::Value = serde_json::from_str(json).expect("the page's JSON");
+        texts.push(read["text"].as_str().expect("its text").to_owned());
+    }
+    assert_eq!(texts[0], texts[1]);
 }

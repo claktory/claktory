@@ -148,8 +148,9 @@ class _AgentLine extends StatelessWidget {
     final palette = Palette.of(context);
     final agent = store.agent(id);
     final working = agent != null && atWork(agent);
-    // Held up by usage limits: what it waits for, in place of its role.
-    final wait = agent == null ? '' : usageWaitLine(agent);
+    // Held up by usage limits or its computer: what it waits for, in place
+    // of its role.
+    final wait = agent == null ? '' : agentWaitLine(agent, store.workspace);
     final String place;
     if (agent == null || agent.projectId == home) {
       place = '';

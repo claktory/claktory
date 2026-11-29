@@ -160,8 +160,11 @@ pub(crate) fn placed(factory: &crate::factory::Factory, config: &Config, agent: 
     if factory.pipes.curator(&agent.id) {
         return crate::pipes::curator::places(factory, &agent.id);
     }
-    match crate::pipes::quarantine::quarantine(factory, config, &agent.id) {
-        Some(quarantine) => quarantine.places(),
+    if let Some(quarantine) = crate::pipes::quarantine::quarantine(factory, config, &agent.id) {
+        return quarantine.places();
+    }
+    match factory.computers.there(factory, &agent.id) {
+        Some(there) => crate::computers::calls::places(factory, &there, config, agent),
         None => places(&factory.home, config, agent, &pipe_outboxes(factory, config, &agent.id)),
     }
 }
@@ -419,7 +422,7 @@ fn settings_note(
     tools: &[ToolSpec],
     current: &[ToolSpec],
 ) -> Option<(String, Vec<&'static str>)> {
-    use crate::extensions::{OptionKind, agent_list, enabled, switch};
+    use crate::extensions::{OptionKind, agents_listed, enabled, switch};
     let config = &inner.config;
     let then: serde_json::Value = serde_json::from_str(told).ok()?;
     let text = crate::transcript::text_fields(&then);
@@ -509,8 +512,11 @@ fn settings_note(
                         OptionKind::Switch if switch(&before, manifest.id, option.id) != switch(agent, manifest.id, option.id) => {
                             if switch(agent, manifest.id, option.id) { "on".to_owned() } else { "off".to_owned() }
                         }
-                        OptionKind::Agents if agent_list(&before, manifest.id, option.id) != agent_list(agent, manifest.id, option.id) => {
-                            let ids = agent_list(agent, manifest.id, option.id);
+                        OptionKind::Agents
+                            if agents_listed(config, &before, manifest.id, option.id)
+                                != agents_listed(config, agent, manifest.id, option.id) =>
+                        {
+                            let ids = agents_listed(config, agent, manifest.id, option.id);
                             if ids.is_empty() { "empty".to_owned() } else { ids.join(", ") }
                         }
                         _ => continue,
@@ -642,6 +648,9 @@ impl Factory {
                 self.broadcast_workspace(&inner);
                 return;
             }
+            if !crate::computers::held::before_run(&self, &id).await {
+                return;
+            }
             self.ensure_checkout(&id).await;
             self.start_over_if_asked(&id).await;
             let current = self.extension_specs(&id);
@@ -673,6 +682,9 @@ impl Factory {
     /// extension is on and there's none yet. It takes a while for a big
     /// folder; the agent waits, and works in its plain folder if it fails.
     async fn ensure_checkout(&self, id: &str) {
+        if self.computers.there(self, id).is_some() {
+            return self.ensure_checkout_there(id).await;
+        }
         let (checkout, epoch, name) = {
             let inner = self.lock();
             let Some(agent) = inner.config.agent(id) else { return };
@@ -711,6 +723,53 @@ impl Factory {
             Err(error) => (format!("Couldn't make {name}'s own checkout: {error}."), NoticeLevel::Error),
         };
         self.notice(id, epoch, text, level);
+    }
+
+    /// ensure_checkout for an agent on another computer: its checkout there
+    /// (`computers::checkouts`), main brought up to date at every run.
+    async fn ensure_checkout_there(&self, id: &str) {
+        use crate::computers::checkouts;
+        let (plan, made, epoch, name) = {
+            let inner = self.lock();
+            let Some(agent) = inner.config.agent(id) else { return };
+            let Some(plan) = checkouts::plan(self, &inner.config, agent) else { return };
+            if checkouts::failure(id).is_some() {
+                return;
+            }
+            let Some(runtime) = inner.agents.get(id).filter(|runtime| runtime.compact != Some(Reason::Idle)) else { return };
+            let made = checkouts::made(self, &plan);
+            (plan, made, runtime.epoch, agent.name.clone())
+        };
+        let computer = plan.there.name.clone();
+        if !made {
+            let text = format!(
+                "Making {name}'s own checkout of {} on {computer}, on the branch {}, so it works apart from other agents. It's made once. {name} starts as soon as it's ready.",
+                plan.checkout.repo.display(),
+                plan.checkout.branch,
+            );
+            self.notice(id, epoch, text, NoticeLevel::Info);
+        }
+        match (made, checkouts::ensure(self, &plan).await) {
+            (false, Ok(())) => {
+                self.notice(id, epoch, format!("{name}'s own checkout on {computer} is ready: {}.", plan.folder().display()), NoticeLevel::Info)
+            }
+            (false, Err(checkouts::Failed::Said(error))) => self.notice(
+                id,
+                epoch,
+                format!("Couldn't make {name}'s own checkout on {computer} ({error}), so it works in its project's folder there."),
+                NoticeLevel::Error,
+            ),
+            (false, Err(checkouts::Failed::Offline)) => self.notice(
+                id,
+                epoch,
+                format!("{computer} is offline, so {name}'s own checkout there isn't made yet: it's made when {name} next starts with {computer} online."),
+                NoticeLevel::Info,
+            ),
+            (true, Err(checkouts::Failed::Said(error))) => {
+                tracing::warn!(agent = id, %error, "could not bring main up to date on another computer");
+            }
+            (true, _) => {}
+        }
     }
 
     /// Takes everything queued, or marks the agent idle.
@@ -904,11 +963,16 @@ impl Factory {
             let agent = inner.config.agent(id)?.clone();
             let project = agent.project.as_deref().and_then(|project| inner.config.project(project).cloned());
             let quarantined = self.pipes.contained(id);
-            let (sections, pinned) = self.sections(&mut inner, id, &agent, &extensions_of(self, &agent));
+            let (mut sections, pinned) = self.sections(&mut inner, id, &agent, &extensions_of(self, &agent));
             // Quarantined, it messages no one and sees no project folder.
             let roster = if quarantined { BTreeMap::new() } else { crate::extensions::agents::roster(&inner.config, &agent) };
-            let folders = if quarantined { BTreeMap::new() } else { folder_lines(&inner.config, &agent) };
+            let there = self.computers.there(self, id);
+            // On another computer, the project's folders here aren't its.
+            let folders = if quarantined || there.is_some() { BTreeMap::new() } else { folder_lines(&inner.config, &agent) };
             let places = placed(self, &inner.config, &agent);
+            if let Some(there) = &there {
+                sections.push(crate::computers::calls::prompt_section(there, &places.folder));
+            }
             let settings = settings_key(&inner.config, &agent, &places.folder, self.pipes.quarantined(id), self.pipes.curator(id));
             let folder_name = if quarantined { None } else { inner.config.agent_folder(&agent).map(|folder| folder.name.clone()) };
             let compact_at = inner.config.compact_at(&agent);
@@ -934,7 +998,9 @@ impl Factory {
             secrets: &secrets,
             attribution,
         };
-        let system_prompt = system_prompt(&render, &places.folder, &self.home, &places.extra_dirs).await;
+        // Its instructions files and memory can hold a value: hidden once,
+        // as the frame is made, so the segment keeps it as it's sent.
+        let system_prompt = self.redaction_for(id).redact(&system_prompt(&render, &places.folder, &self.home, &places.extra_dirs).await);
         let frame = Frame {
             settings,
             system_prompt,
@@ -1001,7 +1067,9 @@ impl Factory {
         };
         let thinking_level = ThinkingLevel::parse(&job.agent.effort).unwrap_or(ThinkingLevel::High);
         let folder = &job.places.folder;
-        if let Err(error) = tokio::fs::create_dir_all(folder).await {
+        // On another computer, its worker makes its folder there.
+        let here = self.computers.there(self, id).is_none();
+        if here && let Err(error) = tokio::fs::create_dir_all(folder).await {
             let problem = format!("Can't use the folder {}: {error}", folder.display());
             self.unsent(id, &job.prompts, problem, NoticeLevel::Error);
             self.latch_failure(id, job.epoch, true);
@@ -1085,8 +1153,9 @@ impl Factory {
             compact_at: Some(job.compact_at),
             inbox: Some(self.inbox(id, job.epoch)),
             after_compaction: Some(after_compaction),
-            // Quarantined for a pipe, it has none.
-            secrets: (!self.pipes.contained(id)).then(|| self.secrets(id)),
+            // Quarantined for a pipe, it uses none, but values are hidden
+            // from it all the same.
+            secrets: Some(if self.pipes.contained(id) { self.hiding_only(id) } else { self.secrets(id) }),
             fallback_model,
         });
         agent.state.cache_ttl = job.cache_ttl;
@@ -1110,7 +1179,8 @@ impl Factory {
         }
         let images = agent.state.model.input.iter().any(|input| input == "image");
         let mut prompts = Vec::with_capacity(job.prompts.len());
-        for queued in job.prompts {
+        for mut queued in job.prompts {
+            crate::computers::files::copy_attachments(self, id, &mut queued.attachments).await;
             prompts.push(user_message(queued, images));
         }
         if let Some(reason) = job.compact {
@@ -1178,6 +1248,11 @@ impl Factory {
             return tools;
         }
         let mut tools = factory_agent::coding_tools(&places.folder, &places.extra_dirs, Some(self.background(id)));
+        // On another computer, its worker runs them there.
+        if let Some(there) = self.computers.there(self, id) {
+            let remote = crate::computers::calls::Remote { factory: Arc::downgrade(self), agent: id.to_owned(), computer: there.computer };
+            factory_agent::tools::elsewhere(&mut tools, Arc::new(remote));
+        }
         factory_agent::tools::read_only(&mut tools, &places.read_only);
         // ripgrep and jq are named only when the agent's commands will find them.
         factory_agent::tools::installed(&mut tools, &crate::update::agents_path(&self.home));
@@ -1530,7 +1605,7 @@ impl Factory {
                 let Some(factory) = factory else { return Arrived::default() };
                 let current = factory.extension_specs(&agent);
                 let images = factory.takes_images(&agent);
-                let messages = {
+                let mut arrived = {
                     let mut inner = factory.lock();
                     // Starting over, what came waits for the new conversation.
                     if inner.agents.get(&agent).is_none_or(|runtime| runtime.abort.is_none() || runtime.start_over.is_some()) {
@@ -1548,8 +1623,12 @@ impl Factory {
                         factory.took(runtime, &arrived, run);
                         factory.broadcast_workspace(&inner);
                     }
-                    arrived.into_iter().map(|queued| user_message(queued, images)).collect()
+                    arrived
                 };
+                for queued in &mut arrived {
+                    crate::computers::files::copy_attachments(&factory, &agent, &mut queued.attachments).await;
+                }
+                let messages = arrived.into_iter().map(|queued| user_message(queued, images)).collect();
                 // Its own settings apply from its next model call.
                 let settings = factory.settings_now(&agent, epoch).await;
                 Arrived { messages, settings }
@@ -1595,6 +1674,20 @@ impl Factory {
         }
     }
 
+    /// For a conversation that can't use secrets (an agent quarantined for a
+    /// pipe, a chat): values hidden from what it sees, as its view of the
+    /// vault hides them, and none to use or save.
+    pub(crate) fn hiding_only(&self, id: &str) -> factory_agent::Secrets {
+        let resolve: factory_agent::secrets::Resolve =
+            Arc::new(|_, _| Box::pin(async { Err("This conversation can't use secrets.".to_owned()) }));
+        let used: factory_agent::secrets::Used = Arc::new(|_| {});
+        let filter = match FILTER_EXECUTABLE.get() {
+            Some(factoryd) => vec![factoryd.clone().into_os_string(), "redact".into()],
+            None => Vec::new(),
+        };
+        factory_agent::Secrets { agent: id.to_owned(), resolve, used, redaction: self.redaction_for(id), filter, save: None, outlives: None }
+    }
+
     /// What the agent's bash needs for the vault's secrets: the values of the
     /// ones it's granted, a log of each use, and the redactor for output.
     fn secrets(self: &Arc<Self>, id: &str) -> factory_agent::Secrets {
@@ -1615,7 +1708,7 @@ impl Factory {
         let factory = Arc::downgrade(self);
         let used: factory_agent::secrets::Used = Arc::new(move |used| {
             if let Some(factory) = factory.upgrade() {
-                if let Err(error) = factory.vault.record_use(&used) {
+                if let Err(error) = factory.vault.record_use(&factory.redaction.current(), &used) {
                     tracing::error!(%error, "could not log a secret's use");
                 }
                 factory.broadcast_workspace(&factory.lock());
@@ -1647,7 +1740,8 @@ impl Factory {
             })
         });
         let save = Some(factory_agent::secrets::Save { check, store });
-        factory_agent::Secrets { agent: id.to_owned(), resolve, used, redaction: self.redaction_for(id), filter, save }
+        let outlives = Some(crate::pipes::agents::outlives(self));
+        factory_agent::Secrets { agent: id.to_owned(), resolve, used, redaction: self.redaction_for(id), filter, save, outlives }
     }
 }
 
@@ -1659,6 +1753,11 @@ static FILTER_EXECUTABLE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::ne
 /// Names the factoryd that filters the logs of commands with secrets.
 pub fn set_filter_executable(factoryd: PathBuf) {
     let _ = FILTER_EXECUTABLE.set(factoryd);
+}
+
+/// The factoryd `set_filter_executable` named, if any.
+pub(crate) fn filter_executable() -> Option<PathBuf> {
+    FILTER_EXECUTABLE.get().cloned()
 }
 
 async fn system_prompt(render: &Render<'_>, folder: &Path, home: &Home, extra_dirs: &[PathBuf]) -> String {

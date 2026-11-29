@@ -475,6 +475,52 @@ $Q limit qa1 --for 20                       # or let it reset by itself: Lea car
   (as in the integration tests QA runs on the Mac and simulators) shows the
   wait beside the agent, with Try now.
 
+## Fake OIDC issuer
+
+`qa-oidc` is a loopback-only stand-in for Google's sign-in in a disposable
+organization test. It does not sign into Claktory or enroll a device by
+itself, and it will never talk to Google. An org sign-in test build must be
+explicitly configured to trust this run's issuer and client ID. Production
+must not accept this override.
+
+```sh
+scripts/qa.sh --rev REV qa-oidc --redirect-uri http://127.0.0.1:19051/callback --secs 120
+```
+
+Start this as a bounded foreground process in the test client's network
+namespace (run it in the background from your test runner). Use a callback
+port owned by the test. The first JSON line gives `issuer`, `client_id`, and
+`redirect_uri`; leave off `--port` for an OS-assigned issuer port. It exits
+after `--secs` (default 300, max 900) or when stopped. It uses no home, account
+files, or log outside its one readiness line. If a test starts it in a
+networkless container, use that container's loopback for both endpoints.
+
+Discovery at `/.well-known/openid-configuration` advertises `/authorize`,
+`/token`, and `/jwks`. Send `response_type=code`, `scope=openid email`, the
+exact callback URL, `state`, the enrollment `nonce`, and an S256 PKCE
+challenge. `login_hint` selects a synthetic identity; omitting it uses
+`cto@org.example.test`. Other choices are `member@org.example.test`,
+`guest@outside.example.test`, and `unverified@org.example.test`. An identity's
+name never gives it grants: the Claktory must decide admission and roles.
+
+The issuer immediately redirects to the test callback with the code and the
+original state; there's no Google UI or account picker. `/token` takes a
+form body with `grant_type=authorization_code`, the same `client_id` and
+`redirect_uri`, the code, and the PKCE verifier. Codes are single-use and
+expire after a minute. A successful exchange returns a short-lived RS256 ID
+token, signed with the run's ephemeral key; `/jwks` gives its public key.
+The test client still checks state and Claktory still checks nonce and claims.
+Keep codes, tokens and callback URLs containing them out of evidence.
+
+## Relay outage probe
+
+`cargo test -p claktory-qa --test all relay_outage::` uses a disposable
+loopback relay and iroh endpoints with no external lookup. It verifies
+that a selected direct connection keeps delivering after the relay stops,
+a fresh dial succeeds with a usable direct address and peer key, and a
+fresh relay-only dial fails. This checks the underlying transport, not
+factoryd's session or pipe recovery and not a VPN.
+
 ## In a container
 
 `scripts/qa.sh --container COMMAND…` runs the same commands inside a Linux

@@ -49,6 +49,29 @@ void main() {
     handle.dispose();
   });
 
+  testWidgets("a Button beside words is named by its own label, the words "
+      'not joining it', (tester) async {
+    final handle = tester.ensureSemantics();
+    await tester.pumpWidget(
+      _app(
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text('iPad'),
+            Button(
+              label: 'Remove',
+              semanticLabel: 'Remove iPad',
+              onPressed: () {},
+            ),
+          ],
+        ),
+      ),
+    );
+    expect(tester.getSemantics(find.text('Remove')).label, 'Remove iPad');
+    expect(tester.getSemantics(find.text('iPad')).label, 'iPad');
+    handle.dispose();
+  });
+
   testWidgets("a TextField with a label says what it is, typed in or not, "
       'once, keeping its text actions', (tester) async {
     final handle = tester.ensureSemantics();

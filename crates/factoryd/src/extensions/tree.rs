@@ -41,6 +41,9 @@ impl Extension for Tree {
     }
 
     fn prompt(&self, factory: &Factory, inner: &Inner, agent: &AgentConfig) -> Vec<PromptSection> {
+        if let Some(plan) = crate::computers::checkouts::plan(factory, &inner.config, agent) {
+            return vec![PromptSection::static_text(crate::computers::checkouts::section(factory, &inner.config, agent, &plan, NEVER))];
+        }
         let source = crate::runner::source_folder(&factory.home, &inner.config, agent);
         vec![PromptSection::static_text(section(&factory.home, &agent.id, &source))]
     }
@@ -59,6 +62,10 @@ impl Extension for Tree {
         let handler: factory_agent::Handler = super::agent_handler(factory, agent, move |factory, agent, args| async move {
             let allow_rewinds = args.get("allow_rewinds").and_then(serde_json::Value::as_bool).unwrap_or(false);
             let factory = super::live(factory)?;
+            if factory.computers.there(&factory, &agent).is_some() {
+                let text = crate::computers::checkouts::land(&factory, &agent, allow_rewinds).await.map_err(factory_agent::Error::Other)?;
+                return Ok(ToolResult::text(text, json!({})));
+            }
             let checkout = {
                 let inner = factory.lock();
                 let me = super::caller(&inner.config, &agent).map_err(factory_agent::Error::Other)?;

@@ -441,7 +441,7 @@ impl Factory {
                     .ok_or_else(|| refused(format!("{} isn't one of this agent's uploads.", attachment.path)))?;
                 let size = std::fs::metadata(&real)?.len();
                 let name = real.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-                Ok(factory_agent::Attachment { path: attachment.path.clone(), name, size, mime: attachment.mime.clone() })
+                Ok(factory_agent::Attachment { path: attachment.path.clone(), name, size, mime: attachment.mime.clone(), there: String::new() })
             })
             .collect()
     }

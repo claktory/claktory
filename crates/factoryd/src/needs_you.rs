@@ -216,6 +216,8 @@ struct Row {
     handoff: Option<v1::ErrandHandoff>,
     action_error: String,
     codes_kept_as: String,
+    /// QUESTION answered with one of its choices: that choice.
+    choice: String,
     /// SEALED: the file.
     sealed_path: String,
     /// SERVER_JOIN: the request.
@@ -394,6 +396,7 @@ impl Row {
             handoff: None,
             action_error: String::new(),
             codes_kept_as: String::new(),
+            choice: String::new(),
             sealed_path: String::new(),
             server_join: None,
             name_then: String::new(),
@@ -529,7 +532,7 @@ fn from_factory(
 ) -> rusqlite::Result<()> {
     found.add(rows(
         db,
-        "SELECT id, agent, title, answer, state, created, decided, taint, review, body, replied, reason, revision, resolved, steps, action, action_error FROM asks
+        "SELECT id, agent, title, answer, state, created, decided, taint, review, body, replied, reason, revision, resolved, steps, action, action_error, choice FROM asks
          WHERE state IN ('answered', 'dismissed', 'withdrawn') AND decided >= ?1 AND decided < ?2 ORDER BY decided DESC LIMIT ?3",
         window,
         |row| {
@@ -567,19 +570,23 @@ fn from_factory(
                 found.handoff = Some(v1::ErrandHandoff { agreement: String::new(), ..handoff.wire() });
             }
             found.action_error = cut(&row.get::<_, String>(16)?, MAX_REPLY);
-            Ok(found.searched(&[&hide.redact(&row.get::<_, String>(9)?), &answer, &reason, &agents_title, &words]))
+            let choice = hide.redact(&row.get::<_, String>(17)?).into_owned();
+            found.choice = choice.clone();
+            Ok(found.searched(&[&hide.redact(&row.get::<_, String>(9)?), &answer, &reason, &agents_title, &words, &choice]))
         },
     )?);
     found.add(rows(
         db,
-        "SELECT id, agent, text, comment, state, created, decided, replied, reason, revision FROM proposals
+        "SELECT id, agent, text, comment, state, created, decided, replied, reason, revision, title FROM proposals
          WHERE state IN ('approved', 'dismissed', 'withdrawn') AND decided >= ?1 AND decided < ?2 ORDER BY decided DESC LIMIT ?3",
         window,
         |row| {
             let text = hide.redact(&row.get::<_, String>(2)?).into_owned();
             let outcome = withdrawn(row, 4, outcome(row, 4, 7, ("approved", Outcome::Approved), Outcome::Dismissed)?)?;
             let mut found = Row::new(Kind::Proposal, row.get::<_, i64>(0)?.to_string(), row.get(1)?, outcome, row.get(5)?, row.get(6)?);
-            found.title = cut(text.lines().find(|line| !line.trim().is_empty()).unwrap_or_default(), MAX_TITLE);
+            let title = hide.redact(&row.get::<_, String>(10)?).into_owned();
+            let title = if title.is_empty() { text.lines().find(|line| !line.trim().is_empty()).unwrap_or_default() } else { title.as_str() };
+            found.title = cut(title, MAX_TITLE);
             let comment = hide.redact(&row.get::<_, String>(3)?).into_owned();
             found.reply = cut(&comment, MAX_REPLY);
             let reason = hide.redact(&row.get::<_, String>(8)?).into_owned();
@@ -1418,6 +1425,7 @@ impl Factory {
                     handoff: row.handoff,
                     action_error: row.action_error,
                     codes_kept_as: row.codes_kept_as,
+                    choice: row.choice,
                     sealed_path: row.sealed_path,
                     server_join: row.server_join,
                 }

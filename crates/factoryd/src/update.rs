@@ -753,7 +753,13 @@ impl Factory {
         // The helpers first: the backend going in is what makes it count.
         let home = self.home.clone();
         let from = release.clone();
-        tokio::task::spawn_blocking(move || stage_helpers(&home, &from)).await.map_err(std::io::Error::other)??;
+        tokio::task::spawn_blocking(move || {
+            #[cfg(target_os = "macos")]
+            put_browser_app(&home, &from)?;
+            stage_helpers(&home, &from)
+        })
+        .await
+        .map_err(std::io::Error::other)??;
         let replaced = async {
             if supervised {
                 let running = tokio::fs::read(std::env::current_exe()?).await?;
@@ -1090,6 +1096,55 @@ fn stage_helper(carried: &Carried) -> std::io::Result<()> {
     put_executable(current, &std::fs::read(new)?)
 }
 
+#[cfg(target_os = "macos")]
+const BROWSER_APP: &str = crate::browser_host::MAC_BROWSER_APP;
+
+/// Before an update's backend goes in, on a Mac: the release's Claktory
+/// Browser.app replaces the one in `bin` whole, copied in beside it and
+/// renamed into place, the old one moved aside until then; on any failure
+/// the old one stays. None is kept for a roll-back: its daemon never runs
+/// older than it has run, so a roll-back leaves the newer one, which still
+/// answers the backend before it.
+#[cfg(target_os = "macos")]
+fn put_browser_app(home: &Home, release: &Path) -> std::io::Result<()> {
+    let new = release.join(BROWSER_APP);
+    if !new.is_dir() {
+        return Ok(());
+    }
+    let bin = home.root().join("bin");
+    let current = bin.join(BROWSER_APP);
+    let updating = bin.join(format!("{BROWSER_APP}.updating"));
+    let aside = bin.join(format!("{BROWSER_APP}.previous"));
+    remove_tree(&updating)?;
+    remove_tree(&aside)?;
+    std::fs::create_dir_all(&bin)?;
+    let copied = std::process::Command::new("/usr/bin/ditto").arg(&new).arg(&updating).status()?;
+    if !copied.success() {
+        let _ = remove_tree(&updating);
+        return Err(std::io::Error::other(format!("couldn't copy {BROWSER_APP} ({copied})")));
+    }
+    let had = current.exists();
+    if had {
+        std::fs::rename(&current, &aside)?;
+    }
+    if let Err(error) = std::fs::rename(&updating, &current) {
+        if had {
+            let _ = std::fs::rename(&aside, &current);
+        }
+        let _ = remove_tree(&updating);
+        return Err(error);
+    }
+    remove_tree(&aside)
+}
+
+#[cfg(target_os = "macos")]
+fn remove_tree(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        done => done,
+    }
+}
+
 /// Puts each previous copy back, if the update kept one; tries them all
 /// before reporting the first failure.
 fn restore_helpers(home: &Home) -> std::io::Result<()> {
@@ -1130,8 +1185,8 @@ pub fn heal_helpers(home: &Home) {
     crate::windows::tools::heal_and_sweep(home, &home.releases().join(VERSION));
 }
 
-/// The helpers and tools `release` carries that aren't installed, copied
-/// in; their names.
+/// The helpers and tools `release` carries that aren't installed, and on a
+/// Mac Claktory Browser.app, copied in; their names.
 fn heal(home: &Home, release: &Path) -> Vec<&'static str> {
     let mut healed = Vec::new();
     for Carried { name, new, current, .. } in carried(home, release) {
@@ -1141,6 +1196,13 @@ fn heal(home: &Home, release: &Path) -> Vec<&'static str> {
         match std::fs::read(&new).and_then(|bytes| put_executable(&current, &bytes)) {
             Ok(()) => healed.push(name),
             Err(error) => tracing::error!(%error, helper = name, "could not put in a helper the update left out"),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if release.join(BROWSER_APP).is_dir() && !home.root().join("bin").join(BROWSER_APP).exists() {
+        match put_browser_app(home, release) {
+            Ok(()) => healed.push(BROWSER_APP),
+            Err(error) => tracing::error!(%error, "could not put in Claktory Browser the update left out"),
         }
     }
     // With a tool put in (jq, after an update from a backend that knew
@@ -1363,6 +1425,45 @@ mod helpers_tests {
         // Once in, the next start has nothing to do; no release, nothing either.
         assert!(heal(&home, &dir.join("release")).is_empty());
         assert!(heal(&home, &dir.join("nowhere")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Claktory Browser.app an older backend's update left out goes in at
+    /// the next start; an update replaces it whole; a roll-back leaves the
+    /// newer one, since its daemon never runs older than it has run.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_update_replaces_claktory_browser_whole_and_a_roll_back_leaves_it() {
+        let (home, dir) = home("browser-app");
+        let release = dir.join("release");
+        let build = |marker: &str| {
+            let program = release.join(BROWSER_APP).join("Contents/MacOS");
+            std::fs::create_dir_all(&program).expect("bundle");
+            std::fs::write(program.join("claktory-browser"), marker).expect("program");
+        };
+        let installed = home.root().join("bin").join(BROWSER_APP);
+        let program = || read(&installed.join("Contents/MacOS/claktory-browser"));
+
+        build("browser 1");
+        assert_eq!(heal(&home, &release), [BROWSER_APP]);
+        assert_eq!(program().as_deref(), Some("browser 1"));
+        assert!(heal(&home, &release).is_empty(), "once in, left alone");
+
+        std::fs::write(installed.join("Contents/only-in-the-old-one"), "old").expect("old file");
+        std::fs::write(home.backend(), "backend 2").expect("backend");
+        std::fs::write(home.previous_backend(), "backend 1").expect("previous");
+        build("browser 2");
+        put_browser_app(&home, &release).expect("put in");
+        assert_eq!(program().as_deref(), Some("browser 2"));
+        assert!(!installed.join("Contents/only-in-the-old-one").exists(), "replaced whole");
+        let browsers: Vec<_> = std::fs::read_dir(home.root().join("bin")).expect("bin").filter_map(Result::ok).map(|entry| entry.file_name()).filter(|name| name.to_string_lossy().starts_with(BROWSER_APP)).collect();
+        assert_eq!(browsers, [std::ffi::OsString::from(BROWSER_APP)], "nothing beside it");
+
+        roll_back(&home, "It stopped.").expect("rolled back");
+        assert_eq!(read(&home.backend()).as_deref(), Some("backend 1"));
+        assert_eq!(program().as_deref(), Some("browser 2"), "the newer one stays");
+        put_browser_app(&home, &dir.join("nowhere")).expect("a release without one");
+        assert_eq!(program().as_deref(), Some("browser 2"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

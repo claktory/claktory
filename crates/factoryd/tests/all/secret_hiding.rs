@@ -5,9 +5,9 @@
 
 use std::path::Path;
 
-use crate::common::{Client, View, apply_request, create_agent, create_project, home, start, temp_dir};
-use crate::pipes::{call, idle};
-use factory_protocol::v1::{self, client_message, server_message::Body};
+use crate::common::{Client, NOTE_IN_THE_SUMMARY, View, apply_request, create_agent, create_project, home, send_message, start, temp_dir};
+use crate::pipes::{call, idle, select};
+use factory_protocol::v1::{self, client_message, entry::Kind, server_message::Body};
 
 /// The value, 20 characters, whose first two ("QZ") appear in nothing the
 /// tests write around it.
@@ -89,4 +89,68 @@ async fn a_value_in_an_answer_a_reply_or_a_question_is_kept_hidden() {
         asks.is_empty() && events.is_empty(),
         "the value is kept in a question or its answer: {asks:?}\nand in a checklist item's history: {events:?}"
     );
+}
+
+/// A value said before it was in the vault, then summarized by a model that
+/// copies it into the summary, is hidden in the summary as shown and as kept
+/// for the conversation that carries on from it.
+#[tokio::test]
+async fn a_value_said_before_it_was_in_the_vault_is_hidden_in_the_summary() {
+    let (dir, mut client, mut view) = site(false).await;
+    apply_request(&mut client, &mut view, select("ana")).await;
+    apply_request(&mut client, &mut view, send_message("ana", &format!("{NOTE_IN_THE_SUMMARY}{VALUE}"))).await;
+    view.follow(&mut client, |view| view.entries.len() >= 2 && idle(view, "ana")).await;
+    add_secret(&mut client, &mut view).await;
+    let compact = client_message::Body::RunCommand(v1::RunCommand { agent_id: "ana".into(), name: "compact".into(), args: String::new() });
+    assert!(matches!(apply_request(&mut client, &mut view, compact).await, Body::Ack(_)));
+    let summary = |view: &View| {
+        view.entries.iter().find_map(|entry| match &entry.kind {
+            Some(Kind::Compaction(compaction)) => Some(compaction.summary.clone()),
+            _ => None,
+        })
+    };
+    view.follow(&mut client, |view| summary(view).is_some() && idle(view, "ana")).await;
+    let shown = summary(&view).expect("the summary");
+    let kept = factoryd::transcript::segment_for_test(&home(&dir).agent_dir("ana"), 2).expect("the conversation after it").to_string();
+
+    assert!(shown.contains("earlier messages."), "{shown}");
+    assert!(!shown.contains(VALUE), "the summary shows the value: {shown}");
+    assert!(!kept.contains(VALUE), "the summary keeps the value for the conversation that carries on: {kept}");
+}
+
+/// Where read_file cuts what it shows (24,000 characters), a value across
+/// the cut shows no piece of itself, not even its first two characters.
+#[tokio::test]
+async fn a_value_across_read_files_cut_shows_no_piece_of_itself() {
+    let (dir, mut client, mut view) = site(true).await;
+    for before in [2, 10, 18] {
+        // "1: " comes before the line, then `before` characters of the
+        // value fit before the cut.
+        let filler = ".".repeat(factory_agent::tools::MAX_OUTPUT - 3 - before);
+        let name = format!("long-{before}.txt");
+        std::fs::write(dir.join("site").join(&name), format!("{filler}{VALUE}{}\n", ".".repeat(50))).expect("the file");
+        let read = call(&mut client, &mut view, "ana", "read_file", &serde_json::json!({"path": name}).to_string()).await;
+        assert!(
+            read.contains("[Output truncated."),
+            "{before}: not cut, so this proves nothing: {}",
+            &read[read.len().saturating_sub(200)..]
+        );
+        assert!(!read.contains(&VALUE[..2]), "{before}: a piece of the value shows: {}", &read[read.len().saturating_sub(200)..]);
+    }
+}
+
+/// Where edit_file shows the lines closest to a text it didn't find (each
+/// cut at 120 characters), a value across the cut shows no piece of itself.
+#[tokio::test]
+async fn a_value_across_edit_files_closest_lines_shows_no_piece_of_itself() {
+    let (dir, mut client, mut view) = site(true).await;
+    for before in [2, 10, 18] {
+        let name = format!("near-{before}.txt");
+        std::fs::write(dir.join("site").join(&name), format!("{}{VALUE}{}\n", "x".repeat(120 - before), "x".repeat(20))).expect("the file");
+        let edit =
+            serde_json::json!({"path": name, "edits": [{"oldText": format!("y{}", "x".repeat(110)), "newText": "z", "replaceAll": null}]});
+        let said = call(&mut client, &mut view, "ana", "edit_file", &edit.to_string()).await;
+        assert!(said.contains("closest lines"), "{before}: no closest lines shown, so this proves nothing: {said}");
+        assert!(!said.contains(&VALUE[..2]), "{before}: a piece of the value shows: {said}");
+    }
 }

@@ -11,6 +11,7 @@ mod accounts;
 mod admin_conversations;
 mod agent_safety;
 mod agents;
+mod allow_once;
 mod app_access;
 mod app_files;
 mod app_data;
@@ -28,6 +29,8 @@ mod aws;
 mod aws_stack;
 mod aws_template;
 mod browser_image_gate;
+#[cfg(target_os = "macos")]
+mod browser_runner_mac;
 mod build_caches;
 mod card_thread;
 mod card_update;
@@ -45,19 +48,31 @@ mod cloudflare;
 #[cfg(unix)]
 mod command_cards;
 mod commands;
+#[cfg(unix)]
+mod computer_cards;
+#[cfg(unix)]
+mod computer_resources;
+#[cfg(unix)]
+mod computer_ssh;
+#[cfg(unix)]
+mod computer_unreached;
+mod computers;
 mod comments;
 mod connectors;
 mod credit;
 mod database;
+mod delivery_gate;
 mod device_activity;
 mod device_allow;
 mod devices;
 mod diagnostics;
 mod engine;
+mod enroll;
 mod events;
 mod explorer;
 mod extensions;
 mod factory_manual;
+mod feed;
 mod find;
 mod fallback;
 mod focus_layout;
@@ -66,10 +81,12 @@ mod folders;
 mod fork;
 mod gemini;
 mod given_up;
+mod grants;
 mod grok;
 // Not on Windows: it ends tasks by their process groups; Windows' jobs are `common::cleanup`'s.
 #[cfg(unix)]
 mod harness;
+mod held_answers;
 mod hidden_characters;
 mod hidden_values;
 mod highlight;
@@ -82,9 +99,12 @@ mod image_files;
 mod image_generate;
 mod keep_awake;
 mod leads;
+mod links;
 mod login;
 mod logins;
 mod map;
+mod members;
+mod messaging_only;
 mod model_upgrades;
 mod models_ext;
 mod monitors;
@@ -138,6 +158,7 @@ mod pipes_spend;
 mod presentation;
 mod previews;
 mod project_brief;
+mod project_groups;
 mod project_order;
 mod projects_sidebar;
 mod proposal_grants;
@@ -179,6 +200,7 @@ mod slow_reads;
 // Not on Windows: its helper is stood in for by shell scripts.
 #[cfg(unix)]
 mod speech;
+mod stack;
 mod start_over;
 mod suggest_talk;
 mod supervisor;

@@ -280,6 +280,8 @@ async fn serve_via<S: Stream>(stream: S, factory: Arc<Factory>, via: Via) -> Res
     let held_transcript: (String, String);
     let (platform, app_version);
     let device_locale: (String, Vec<String>);
+    // A device of a person of this Claktory's organization: who it asks as.
+    let mut member = None;
     let hello_id = loop {
         let frame = socket.next().await;
         let message = match read(&mut socket, frame).await? {
@@ -307,10 +309,15 @@ async fn serve_via<S: Stream>(stream: S, factory: Arc<Factory>, via: Via) -> Res
             name: &hello.device_name,
             platform: &hello.platform,
             app_version: &hello.client_version,
+            org_pass: &hello.org_pass,
         };
         if let Some(peer) = &peer {
             let connected = match factory.authorize(&knock, peer).await {
                 Authorized::Connected(connected) => connected,
+                Authorized::Member(connected, person) => {
+                    member = Some(person);
+                    connected
+                }
                 Authorized::Pending(waiting) => {
                     // Remote access stays on until it's heard how this ends.
                     let _waiting = factory.waiting();
@@ -347,7 +354,7 @@ async fn serve_via<S: Stream>(stream: S, factory: Arc<Factory>, via: Via) -> Res
             tracing::info!(client_version = %hello.client_version, kind = ?kind, device = %connected.device.id, endpoint = %peer.endpoint_id, "device connected");
             account_key = Some(connected.device.account_key.clone()).filter(|key| !key.is_empty());
             device = connected;
-            authority = crate::authority::Authority::Person;
+            authority = if member.is_some() { crate::authority::Authority::Member } else { crate::authority::Authority::Person };
         } else if let Via::App(checked) = &via {
             // The app's socket: this computer's own app, by its code
             // signature, is the person. Why is in the log (the socket's
@@ -450,12 +457,13 @@ async fn serve_via<S: Stream>(stream: S, factory: Arc<Factory>, via: Via) -> Res
             crate::authority::Authority::LocalUncontained => crate::authority::not_on_windows().1.to_owned(),
             crate::authority::Authority::Tool => crate::authority::person_only().1.to_owned(),
             crate::authority::Authority::TestPerson => crate::authority::test_person_cannot_approve().to_owned(),
+            crate::authority::Authority::Member => crate::org::members::cannot_approve().to_owned(),
         },
     };
     send(&mut socket, hello_id, Body::Welcome(welcome)).await?;
     // A device on another machine; this computer's app and its commands
     // aren't.
-    let remote = person && !device.device.local;
+    let remote = (person && !device.device.local) || member.is_some();
     // Where the person's messages come from: a paired device by its name,
     // this computer's own app by the computer's.
     let from = if remote || authority == crate::authority::Authority::TestPerson {
@@ -509,6 +517,7 @@ async fn serve_via<S: Stream>(stream: S, factory: Arc<Factory>, via: Via) -> Res
         endpoint_id: peer.as_ref().map(|peer| peer.endpoint_id.clone()).unwrap_or_default(),
         account_key,
         authority,
+        member: member.map(|member| member.person),
         workspace_patches,
         workspace_revision,
         held_transcript,
@@ -603,6 +612,8 @@ struct Connection {
     /// The person's (a paired device, this computer's app), or an agent's
     /// command's, held to the tool allowlist.
     authority: crate::authority::Authority,
+    /// With `Authority::Member`: the person it asks as.
+    member: Option<claktory_link::Principal>,
     /// The app applies WorkspacePatch.
     workspace_patches: bool,
     /// The Workspace it holds (Hello.workspace_revision), to resume from.
@@ -642,6 +653,13 @@ struct Connection {
     activity_watch: crate::activity::Watch,
 }
 
+impl Connection {
+    /// Who answers, for an answer handled now or held (`crate::held`).
+    fn who(&self) -> crate::held::Who {
+        crate::held::Who { sent_from: self.sent_from.clone(), device_id: self.zoom_device.clone(), authority: self.authority.into() }
+    }
+}
+
 /// Requests in, events out, until the client leaves. `unpaired` is the
 /// device's: notified, the connection closes.
 async fn session<S: Stream>(
@@ -654,6 +672,8 @@ async fn session<S: Stream>(
 ) -> Result<(), ConnectionError> {
     let mut vault_session = crate::vault::requests::Session::new(connection.device.clone(), connection.zoom_device.clone());
     let mut reads = Reads::new(factory);
+    // How long its answers are held (SetAnswerHold); None until it says.
+    let mut answer_hold: Option<u32> = None;
     let (agent, revision) = &connection.held_transcript;
     let held = (!agent.is_empty() && !revision.is_empty()).then_some((agent.as_str(), revision.as_str()));
     let mut events = sync(socket, sent, factory, held).await?;
@@ -697,20 +717,41 @@ async fn session<S: Stream>(
                 // What it is for Device activity, named as things are before
                 // it changes them.
                 let described = message.body.as_ref().map(|body| crate::activity::describe(factory, body));
+                // The person's are held to their grants too (`crate::grants`):
+                // on a personal Claktory, its owner's `all`.
                 let refused = match connection.authority {
-                    crate::authority::Authority::Person => None,
+                    crate::authority::Authority::Person => {
+                        message.body.as_ref().and_then(|body| crate::grants::refused(factory, &crate::grants::Asker::Owner, body))
+                    }
                     crate::authority::Authority::Tool => {
                         message.body.as_ref().is_some_and(crate::authority::needs_person).then(crate::authority::person_only)
                     }
+                    // This computer's own programs acting as the person:
+                    // what they may send, then the person's grants.
                     crate::authority::Authority::LocalUncontained => message
                         .body
                         .as_ref()
                         .is_some_and(|body| !crate::authority::local_may(factory, body))
-                        .then(crate::authority::not_on_windows),
+                        .then(crate::authority::not_on_windows)
+                        .or_else(|| message.body.as_ref().and_then(|body| crate::grants::refused(factory, &crate::grants::Asker::Owner, body))),
                     crate::authority::Authority::TestPerson => match &message.body {
-                        Some(body) => crate::authority::test_person_may(factory, body).await.err().map(|why| (ErrorCode::PersonOnly, why)),
+                        Some(body) => match crate::authority::test_person_may(factory, body).await {
+                            Err(why) => Some((ErrorCode::PersonOnly, why)),
+                            Ok(()) => crate::grants::refused(factory, &crate::grants::Asker::Owner, body),
+                        },
                         None => None,
                     },
+                    // Its person's grants; nothing once it's being turned
+                    // away, even a request that came before the close.
+                    crate::authority::Authority::Member => {
+                        let closing = refusal.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some();
+                        match (&connection.member, &message.body) {
+                            (Some(person), Some(body)) if !closing => {
+                                crate::grants::refused(factory, &crate::grants::Asker::Person(person.clone()), body)
+                            }
+                            _ => Some(crate::grants::not_granted()),
+                        }
+                    }
                 };
                 if let Some((code, reason)) = refused {
                     if let Some(crate::activity::Described::Row(entry) | crate::activity::Described::Attempt(entry)) = &described {
@@ -757,8 +798,31 @@ async fn session<S: Stream>(
                 let reconnect = connection.remote
                     && crate::dm_device::reconnect_signed_in(factory, &connection.endpoint_id, connection.account_key.as_deref(), body.as_ref());
                 let is_read_alerts = matches!(body, Some(client_message::Body::ReadAlerts(_)));
-                let reply = handle(factory, body, &connection, &mut vault_session).await;
+                // An answer to a request waits a moment for Undo, from the person.
+                // Only once its app said it offers Undo (SetAnswerHold).
+                let holding = match (&body, answer_hold) {
+                    (Some(request), Some(_)) if connection.authority != crate::authority::Authority::Tool => crate::held::holds(request),
+                    _ => None,
+                };
+                let held_now = holding.is_some();
+                let reply = match (holding, body) {
+                    (Some(shown), Some(request)) => {
+                        // Its Device activity row comes at delivery, with how it went.
+                        let activity = match &described {
+                            Some(crate::activity::Described::Row(entry)) => Some((connection.activity.clone(), entry.clone(), false)),
+                            Some(crate::activity::Described::Attempt(entry)) => Some((connection.activity.clone(), entry.clone(), true)),
+                            _ => None,
+                        };
+                        Body::AnswerHeld(crate::held::hold(factory, request, shown, connection.who(), activity, answer_hold.unwrap_or(0)))
+                    }
+                    (_, Some(client_message::Body::SetAnswerHold(request))) => {
+                        answer_hold = Some(request.hold_ms);
+                        Body::Ack(v1::Ack {})
+                    }
+                    (_, body) => handle(factory, body, &connection, &mut vault_session).await,
+                };
                 match (&described, crate::activity::outcome(&reply, is_read_alerts)) {
+                    _ if held_now => {}
                     (Some(crate::activity::Described::Row(entry)), outcome) => crate::activity::record(factory, &connection.activity, entry, outcome),
                     (Some(crate::activity::Described::Attempt(entry)), outcome) if outcome != v1::ActivityOutcome::Done => {
                         crate::activity::record(factory, &connection.activity, entry, outcome);
@@ -822,7 +886,7 @@ async fn sync<S: Stream>(
     let snapshot = factory.connect_resuming(held).await;
     sent.reset();
     let pipe = snapshot.workspace.selected_pipe_id.clone();
-    let workspace = ServerMessage { reply_to: 0, body: Some(Body::Workspace(snapshot.workspace)), ..Default::default() };
+    let workspace = ServerMessage { reply_to: 0, body: Some(Body::Workspace(Box::new(snapshot.workspace))), ..Default::default() };
     forward(socket, sent, workspace.encode_to_vec().into()).await?;
     if let Some(transcript) = snapshot.transcript {
         let message = ServerMessage {
@@ -884,83 +948,136 @@ async fn flush<S: Stream>(
     }
 }
 
+/// A request's answer, on its way.
+type Handling<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Body> + Send + 'a>>;
+
 /// Answers a request. A remote device's requests are the same, except that
 /// it can't have an app bundle on this machine replaced.
-async fn handle(
-    factory: &Arc<Factory>,
+///
+/// Not async itself: a request that waits runs in its own boxed future
+/// (`boxed`, `acked`), so polling one never reserves stack for the others.
+/// In a debug build an async fn's poll frame holds every arm's temporaries
+/// at once, and this one has hundreds: a new request that waits goes
+/// through `boxed` or `acked` too, which the compiler holds it to.
+fn handle<'a>(
+    factory: &'a Arc<Factory>,
     body: Option<client_message::Body>,
-    connection: &Connection,
-    vault_session: &mut crate::vault::requests::Session,
-) -> Body {
+    connection: &'a Connection,
+    vault_session: &'a mut crate::vault::requests::Session,
+) -> Handling<'a> {
     let remote = connection.remote;
     use crate::vault::requests as vault;
     use client_message::Body as Request;
     let result = match body {
-        Some(Request::Hello(_)) => return error(ErrorCode::InvalidRequest, "already connected"),
+        Some(Request::Hello(_)) => return ready(error(ErrorCode::InvalidRequest, "already connected")),
         // Only a device's waiting connection takes back its request (`wait_to_be_allowed`).
         Some(Request::WithdrawPairing(_)) => {
-            return error(ErrorCode::InvalidRequest, "Only a device waiting to be allowed can take back its request.");
+            return ready(error(ErrorCode::InvalidRequest, "Only a device waiting to be allowed can take back its request."));
         }
-        Some(Request::CreateProject(request)) => factory.create_project(&request.name, &request.path).await,
-        Some(Request::CreateAgent(request)) => factory.create_agent(&request).await,
+        // Answers to requests: held for Undo first, when they're held
+        // (`crate::held`, in `session`), else at once.
+        Some(
+            request @ (Request::AnswerAsk(_)
+            | Request::DecideSecretApproval(_)
+            | Request::DecidePipeMessage(_)
+            | Request::ApprovePipe(_)
+            | Request::AcceptPipeIdentity(_)
+            | Request::DecidePipeReports(_)
+            | Request::DismissPipeStart(_)
+            | Request::DecideProposal(_)
+            | Request::DecideSuggestion(_)
+            | Request::DecideAppAccess(_)
+            | Request::DecideAppGrant(_)
+            | Request::DecideSecretRequest(_)
+            | Request::ApproveDevice(_)
+            | Request::DenyDevice(_)),
+        ) => return acked(move || async move { crate::held::answer_now(factory, request, &connection.who()).await }),
+        Some(Request::UndoAnswer(request)) => crate::held::undo(factory, &request, &connection.zoom_device),
+        // `session` keeps it, for the connection.
+        Some(Request::SetAnswerHold(_)) => Ok(()),
+        Some(Request::CreateProject(request)) => {
+            return acked(move || async move { factory.create_project(&request.name, &request.path).await });
+        }
+        Some(Request::CreateAgent(request)) if !request.computer_id.is_empty() => {
+            return acked(move || async move { crate::computers::create_there(factory, &request).await });
+        }
+        Some(Request::CreateAgent(request)) => return acked(move || async move { factory.create_agent(&request).await }),
+        Some(Request::AddComputer(request)) => {
+            return boxed(move || async move {
+                match crate::computers::add(factory, &request).await {
+                    Ok(join) => Body::ComputerJoin(join),
+                    Err(problem) => error(problem.code(), problem.to_string()),
+                }
+            });
+        }
+        Some(Request::RemoveComputer(request)) => crate::computers::remove(factory, &request.computer_id),
+        Some(Request::JoinComputerOverSsh(request)) => crate::computers::ssh::join(factory, &request.computer_id),
+        Some(Request::PlaceAgent(request)) => {
+            return ready(match crate::computers::moves::place(factory, &request) {
+                Ok(progress) => Body::PlacementProgress(progress),
+                Err(problem) => error(problem.code(), problem.to_string()),
+            });
+        }
         Some(Request::UpdateAgent(request)) => {
-            // `folder` (an absolute path) is deprecated and ignored.
-            let v1::UpdateAgent {
-                agent_id,
-                name,
-                prompt,
-                model,
-                effort,
-                project_id,
-                color,
-                extension,
-                placeholder,
-                folder: _,
-                folder_id,
-                avatar_shape,
-                // Faces are gone: ignored.
-                avatar_face: _,
-                role,
-                lead_id,
-                fallback_model,
-                notify,
-            } = request;
-            // A model its provider's list doesn't have is checked with the
-            // provider and added first (friend bug #14).
-            if let Some(model) = model.as_deref().filter(|model| !model.trim().is_empty())
-                && let Err(why) = crate::catalog::ensure(factory, model, crate::catalog::Check::WhenItCan).await
-            {
-                return error(ErrorCode::InvalidRequest, &why);
-            }
-            let person = factory.lock().config.person().to_owned();
-            let why = crate::usage_switch::by_person(&person, &connection.sent_from, "changed it");
-            let change = AgentChange {
-                name: name.as_deref(),
-                prompt: prompt.as_deref(),
-                model: model.as_deref(),
-                effort: effort.as_deref(),
-                project: project_id.as_deref(),
-                color: color.as_deref(),
-                extension: extension.as_ref(),
-                placeholder: placeholder.as_deref(),
-                folder: folder_id.as_deref(),
-                avatar_shape: avatar_shape.as_deref(),
-                role: role.as_deref(),
-                lead: lead_id.as_deref(),
-                fallback_model: fallback_model.as_deref(),
-                notify: notify.map(|mode| v1::NotifyMode::try_from(mode).unwrap_or_default()),
-                why: Some(&why),
-            };
-            // Another model than it had: a form saved as it was chooses nothing.
-            let before = factory.lock().config.agent(&agent_id).map(|agent| agent.model.clone());
-            let chosen = model.as_deref().is_some_and(|model| !model.trim().is_empty() && before.as_deref() != Some(model));
-            let updated = factory.update_agent(&agent_id, change).await;
-            if chosen && updated.is_ok() {
-                crate::upgrades::model_chosen(factory, &agent_id);
-            }
-            updated
+            return boxed(move || async move {
+                // `folder` (an absolute path) is deprecated and ignored.
+                let v1::UpdateAgent {
+                    agent_id,
+                    name,
+                    prompt,
+                    model,
+                    effort,
+                    project_id,
+                    color,
+                    extension,
+                    placeholder,
+                    folder: _,
+                    folder_id,
+                    avatar_shape,
+                    // Faces are gone: ignored.
+                    avatar_face: _,
+                    role,
+                    lead_id,
+                    fallback_model,
+                    notify,
+                } = request;
+                // A model its provider's list doesn't have is checked with the
+                // provider and added first.
+                if let Some(model) = model.as_deref().filter(|model| !model.trim().is_empty())
+                    && let Err(why) = crate::catalog::ensure(factory, model, crate::catalog::Check::WhenItCan).await
+                {
+                    return error(ErrorCode::InvalidRequest, &why);
+                }
+                let person = factory.lock().config.person().to_owned();
+                let why = crate::usage_switch::by_person(&person, &connection.sent_from, "changed it");
+                let change = AgentChange {
+                    name: name.as_deref(),
+                    prompt: prompt.as_deref(),
+                    model: model.as_deref(),
+                    effort: effort.as_deref(),
+                    project: project_id.as_deref(),
+                    color: color.as_deref(),
+                    extension: extension.as_ref(),
+                    placeholder: placeholder.as_deref(),
+                    folder: folder_id.as_deref(),
+                    avatar_shape: avatar_shape.as_deref(),
+                    role: role.as_deref(),
+                    lead: lead_id.as_deref(),
+                    fallback_model: fallback_model.as_deref(),
+                    notify: notify.map(|mode| v1::NotifyMode::try_from(mode).unwrap_or_default()),
+                    why: Some(&why),
+                };
+                // Another model than it had: a form saved as it was chooses nothing.
+                let before = factory.lock().config.agent(&agent_id).map(|agent| agent.model.clone());
+                let chosen = model.as_deref().is_some_and(|model| !model.trim().is_empty() && before.as_deref() != Some(model));
+                let updated = factory.update_agent(&agent_id, change).await;
+                if chosen && updated.is_ok() {
+                    crate::upgrades::model_chosen(factory, &agent_id);
+                }
+                acknowledge(updated)
+            });
         }
-        Some(Request::SelectAgent(request)) => factory.select_agent(&request.agent_id).await,
+        Some(Request::SelectAgent(request)) => return acked(move || async move { factory.select_agent(&request.agent_id).await }),
         Some(Request::SendMessage(request)) if request.voice && request.checklist_item != 0 => {
             Err(RequestError::Checklist("Type your reply. Voice messages can't be used here.".to_owned()))
         }
@@ -983,24 +1100,46 @@ async fn handle(
             Some(crate::activity::origin::Origin::of(&connection.activity)),
         ),
         Some(Request::StopAgent(request)) => factory.stop_agent(&request.agent_id),
-        Some(Request::DeleteAgent(request)) => factory.delete_agent(&request.agent_id).await,
-        Some(Request::UpdateProject(request)) => factory.update_project(&request).await,
+        Some(Request::DeleteAgent(request)) => return acked(move || async move { factory.delete_agent(&request.agent_id).await }),
+        Some(Request::UpdateProject(request)) => return acked(move || async move { factory.update_project(&request).await }),
         Some(Request::DeleteProject(request)) => {
-            let deleted = factory.delete_project(&request.project_id).await;
-            if deleted.is_ok() {
-                crate::pipes::project_gone(factory, &request.project_id);
-            }
-            deleted
+            return acked(move || async move {
+                let deleted = factory.delete_project(&request.project_id).await;
+                if deleted.is_ok() {
+                    crate::pipes::project_gone(factory, &request.project_id);
+                }
+                deleted
+            });
         }
-        Some(Request::UpdateSettings(request)) => factory.update_settings(request).await,
-        Some(Request::ShuffleAvatar(request)) => factory.shuffle_avatar(request).await,
+        Some(Request::UpdateSettings(request)) => {
+            return boxed(move || async move {
+                // An agent's command names the person only while no name is set
+                // (a server set up from a shell): it's in every agent's system
+                // prompt, so changing it is the person's.
+                if connection.authority == crate::authority::Authority::Tool
+                    && request.user_name.is_some()
+                    && factory.lock().config.user_name().is_some()
+                {
+                    return error(
+                        ErrorCode::PersonOnly,
+                        "Change your name in the Claktory app, in Settings → Profile. Commands in a terminal can only set it while it isn't set yet.",
+                    );
+                }
+                acknowledge(factory.update_settings(request).await)
+            });
+        }
+        Some(Request::ShuffleAvatar(request)) => return acked(move || async move { factory.shuffle_avatar(request).await }),
         Some(Request::ScreenOpened(answer)) => {
             crate::extensions::highlight::screen_opened(&answer.id, &connection.sent_from.device, answer.opened);
             Ok(())
         }
-        Some(Request::SetZoom(request)) => factory.set_zoom(&connection.zoom_device, request.zoom).await,
-        Some(Request::ConfirmDevice(request)) => factory.confirm_device(&connection.zoom_device, &connection.endpoint_id, &request).await,
-        Some(Request::RestoreSettings(_)) => factory.restore_settings().await,
+        Some(Request::SetZoom(request)) => {
+            return acked(move || async move { factory.set_zoom(&connection.zoom_device, request.zoom).await });
+        }
+        Some(Request::ConfirmDevice(request)) => {
+            return acked(move || async move { factory.confirm_device(&connection.zoom_device, &connection.endpoint_id, &request).await });
+        }
+        Some(Request::RestoreSettings(_)) => return acked(move || async move { factory.restore_settings().await }),
         Some(Request::CheckForUpdates(request)) if request.if_stale => {
             factory.check_if_stale();
             Ok(())
@@ -1008,153 +1147,193 @@ async fn handle(
         Some(Request::CheckForUpdates(_)) => factory.check_for_updates(),
         Some(Request::SetDiagnostics(request)) => crate::diagnostics::set(factory, &request),
         Some(Request::SendDiagnostics(request)) => crate::diagnostics::receive(factory, &connection.diagnostics, request),
-        Some(Request::AcceptPipeIdentity(request)) => crate::pipes::identity::accept_request(factory, &request),
         // Automated pipes (pipes-automation.md).
-        Some(Request::SetPipeForward(request)) => crate::pipes::handoff::set_forward_request(factory, &request).await,
-        Some(Request::SetReportReader(request)) => crate::pipes::handoff::set_reader_request(factory, &request).await,
+        Some(Request::SetPipeForward(request)) => {
+            return acked(move || async move { crate::pipes::handoff::set_forward_request(factory, &request).await });
+        }
+        Some(Request::SetReportReader(request)) => {
+            return acked(move || async move { crate::pipes::handoff::set_reader_request(factory, &request).await });
+        }
         Some(Request::SaveReportType(request)) => crate::pipes::handoff::save_type_request(factory, &request),
         Some(Request::DeleteReportType(request)) => crate::pipes::handoff::delete_type_request(factory, &request),
-        Some(Request::DecidePipeReports(request)) => {
-            crate::pipes::handoff::decide_waiting(factory, &request.pipe_id, request.send).map_err(RequestError::Remote)
-        }
         Some(Request::ListPipeReports(request)) => {
-            return answer(crate::pipes::handoff::list(factory, &request), Body::PipeReportPage);
+            return ready(answer(crate::pipes::handoff::list(factory, &request), Body::PipeReportPage));
         }
         // Direct messages end to end (dms-e2ee.md §2): this Claktory's leaf,
         // given only to the person's own devices, which are all that connect
         // here (a paired device, or this computer's app over its socket;
         // never an agent's command, which the allowlist refuses).
         Some(Request::DmLeafOffer(_) | Request::DmEnrollLeaf(_)) if !crate::user_apps::dms::preview() => {
-            return error(ErrorCode::InvalidRequest, "Direct messages aren't available in this Claktory yet.");
+            return ready(error(ErrorCode::InvalidRequest, "Direct messages aren't available in this Claktory yet."));
         }
         Some(Request::DmLeafOffer(_)) => {
-            return match crate::user_apps::dms::leaf::offer(factory) {
+            return ready(match crate::user_apps::dms::leaf::offer(factory) {
                 Ok(offer) => Body::DmLeafOffer(offer),
                 Err(why) => error(ErrorCode::InvalidRequest, why),
-            };
+            });
         }
         Some(Request::DmEnrollLeaf(request)) => {
-            return match crate::user_apps::dms::leaf::enroll(factory, &request) {
+            return ready(match crate::user_apps::dms::leaf::enroll(factory, &request) {
                 Ok(()) => Body::Ack(v1::Ack {}),
                 Err(why) => error(ErrorCode::InvalidRequest, why),
-            };
+            });
         }
         // A remote device's app is on another machine: its path means nothing here.
-        Some(Request::InstallUpdate(request)) => factory.install_update(if remote { "" } else { &request.app_path }).await,
-        Some(Request::FocusProject(request)) => factory.focus_project(&request.project_id).await,
+        Some(Request::InstallUpdate(request)) => {
+            return acked(move || async move { factory.install_update(if remote { "" } else { &request.app_path }).await });
+        }
+        Some(Request::FocusProject(request)) => return acked(move || async move { factory.focus_project(&request.project_id).await }),
         Some(Request::ExpandFolder(request)) => {
-            factory.expand_folder(&request.project_id, &request.folder_id, &request.agent_id, &request.path, request.expanded).await
+            return acked(move || async move {
+                factory.expand_folder(&request.project_id, &request.folder_id, &request.agent_id, &request.path, request.expanded).await
+            });
         }
-        Some(Request::ShowAllFiles(request)) => factory.show_all_files(&request.project_id, request.show_all).await,
-        Some(Request::OpenPanel(request)) => factory.open_panel(&request.agent_id, &request.extension_id).await,
+        Some(Request::ShowAllFiles(request)) => {
+            return acked(move || async move { factory.show_all_files(&request.project_id, request.show_all).await });
+        }
+        Some(Request::OpenPanel(request)) => {
+            return acked(move || async move { factory.open_panel(&request.agent_id, &request.extension_id).await });
+        }
         Some(Request::GetChecklist(request)) => {
-            return answer(crate::extensions::panel_of(factory, &request.agent_id, "checklist"), Body::ExtensionView);
+            return ready(answer(crate::extensions::panel_of(factory, &request.agent_id, "checklist"), Body::ExtensionView));
         }
-        Some(Request::ListTasks(request)) => return answer(crate::extensions::panel_of(factory, &request.agent_id, "tasks"), Body::ExtensionView),
+        Some(Request::ListTasks(request)) => {
+            return ready(answer(crate::extensions::panel_of(factory, &request.agent_id, "tasks"), Body::ExtensionView));
+        }
         Some(Request::ListDeviceActivity(request)) => {
             connection.activity_watch.set(&request);
-            return match crate::activity::list(factory, &request) {
+            return ready(match crate::activity::list(factory, &request) {
                 Ok(page) => Body::DeviceActivity(page),
                 Err(why) => error(ErrorCode::Internal, why),
-            };
+            });
         }
         Some(Request::ArrangeAgent(request)) => {
-            let v1::ArrangeAgent { agent_id, parent_id, before_id, project_id, folder_id, undoable } = request;
-            if undoable {
-                // Answered with what Undo puts back (`crate::arrange_undo`);
-                // without it, Ack, which an older app waits for.
-                let some = |text: &str| (!text.is_empty()).then(|| text.to_owned());
-                let (parent, before) = (some(&parent_id), some(&before_id));
-                let arranged = crate::arrange_undo::arrange(
-                    factory,
-                    &connection.binding,
-                    &agent_id,
-                    parent.as_deref(),
-                    before.as_deref(),
-                    project_id.as_deref(),
-                    folder_id.as_deref(),
-                )
-                .await;
-                return answer(arranged, Body::Arranged);
-            }
-            factory.arrange_agent(&agent_id, &parent_id, &before_id, project_id.as_deref(), folder_id.as_deref()).await
+            return boxed(move || async move {
+                let v1::ArrangeAgent { agent_id, parent_id, before_id, project_id, folder_id, undoable } = request;
+                if undoable {
+                    // Answered with what Undo puts back (`crate::arrange_undo`);
+                    // without it, Ack, which an older app waits for.
+                    let some = |text: &str| (!text.is_empty()).then(|| text.to_owned());
+                    let (parent, before) = (some(&parent_id), some(&before_id));
+                    let arranged = crate::arrange_undo::arrange(
+                        factory,
+                        &connection.binding,
+                        &agent_id,
+                        parent.as_deref(),
+                        before.as_deref(),
+                        project_id.as_deref(),
+                        folder_id.as_deref(),
+                    )
+                    .await;
+                    return answer(arranged, Body::Arranged);
+                }
+                acknowledge(factory.arrange_agent(&agent_id, &parent_id, &before_id, project_id.as_deref(), folder_id.as_deref()).await)
+            });
         }
-        Some(Request::RestoreArrangement(request)) => crate::arrange_undo::restore(factory, &connection.binding, &request.token).await,
-        Some(Request::PreviewArrange(request)) => return answer(crate::arrange_undo::preview(factory, &request), Body::ArrangePreview),
+        Some(Request::RestoreArrangement(request)) => {
+            return acked(move || async move { crate::arrange_undo::restore(factory, &connection.binding, &request.token).await });
+        }
+        Some(Request::PreviewArrange(request)) => {
+            return ready(answer(crate::arrange_undo::preview(factory, &request), Body::ArrangePreview));
+        }
         Some(Request::SetAgentCollapsed(request)) => factory.set_agent_collapsed(&request.agent_id, request.collapsed),
-        Some(Request::CreateFolder(request)) => factory.create_folder(&request.project_id, &request.name, &request.path).await,
-        Some(Request::UpdateFolder(request)) => {
-            let v1::UpdateFolder { project_id, folder_id, name, path, before_id } = request;
-            factory.update_folder(&project_id, &folder_id, name.as_deref(), path.as_deref(), before_id.as_deref()).await
+        Some(Request::CreateFolder(request)) => {
+            return acked(move || async move { factory.create_folder(&request.project_id, &request.name, &request.path).await });
         }
-        Some(Request::DeleteFolder(request)) => factory.delete_folder(&request.project_id, &request.folder_id).await,
-        Some(Request::SetHighlights(request)) => factory.set_highlights(request.on).await,
-        Some(Request::SetAttribution(request)) => factory.set_attribution(request.on).await,
-        Some(Request::SetShortcut(request)) => factory.set_shortcut(request).await,
+        Some(Request::UpdateFolder(request)) => {
+            return acked(move || async move {
+                let v1::UpdateFolder { project_id, folder_id, name, path, before_id } = request;
+                factory.update_folder(&project_id, &folder_id, name.as_deref(), path.as_deref(), before_id.as_deref()).await
+            });
+        }
+        Some(Request::DeleteFolder(request)) => {
+            return acked(move || async move { factory.delete_folder(&request.project_id, &request.folder_id).await });
+        }
+        Some(Request::SetHighlights(request)) => return acked(move || async move { factory.set_highlights(request.on).await }),
+        Some(Request::SetAttribution(request)) => return acked(move || async move { factory.set_attribution(request.on).await }),
+        Some(Request::SetShortcut(request)) => return acked(move || async move { factory.set_shortcut(request).await }),
         Some(Request::StopTask(request)) => factory.stop_task(&request.agent_id, &request.task_id),
         Some(Request::ChangeMonitor(request)) => factory.change_monitor(&request.agent_id, request.monitor_id, request.action()),
         Some(Request::SetFolderCollapsed(request)) => {
             factory.set_folder_collapsed(&request.project_id, &request.folder_id, request.collapsed)
         }
         Some(Request::SetProjectCollapsed(request)) => factory.set_project_collapsed(&request.project_id, request.collapsed),
-        Some(Request::RunCommand(request)) => factory.run_command(&request.agent_id, &request.name, &request.args).await,
-        Some(Request::StartLogin(request)) => factory.start_login(&request.provider_id, &request.method_id, request.add_account).await,
+        Some(Request::RunCommand(request)) => {
+            return acked(move || async move { factory.run_command(&request.agent_id, &request.name, &request.args).await });
+        }
+        Some(Request::StartLogin(request)) => {
+            return acked(move || async move { factory.start_login(&request.provider_id, &request.method_id, request.add_account).await });
+        }
         Some(Request::AnswerLogin(request)) => factory.answer_login(&request.text),
         Some(Request::CancelLogin(_)) => {
             factory.cancel_login();
             Ok(())
         }
-        Some(Request::SignOut(request)) => factory.sign_out(&request.provider_id, &request.account_id).await,
-        Some(Request::MoveAccount(request)) => factory.move_account(&request.provider_id, &request.account_id, request.position).await,
+        Some(Request::SignOut(request)) => {
+            return acked(move || async move { factory.sign_out(&request.provider_id, &request.account_id).await });
+        }
+        Some(Request::MoveAccount(request)) => {
+            return acked(move || async move { factory.move_account(&request.provider_id, &request.account_id, request.position).await });
+        }
         Some(Request::UpdateAccount(request)) => {
-            factory.update_account(&request.provider_id, &request.account_id, request.label.as_deref(), request.retry).await
+            return acked(move || async move {
+                factory.update_account(&request.provider_id, &request.account_id, request.label.as_deref(), request.retry).await
+            });
         }
         Some(Request::SetOnboarding(request)) => factory.set_onboarding(&request),
         Some(Request::ShowPairingCode(request)) => {
-            return match crate::extensions::devices::code(factory, &request.pairing_id).await {
-                Ok(code) => Body::PairingCode(code),
-                Err(problem) => error(problem.code(), problem.to_string()),
-            };
+            return boxed(move || async move {
+                match crate::extensions::devices::code(factory, &request.pairing_id).await {
+                    Ok(code) => Body::PairingCode(code),
+                    Err(problem) => error(problem.code(), problem.to_string()),
+                }
+            });
         }
         Some(Request::RequestAddDevice(request)) => {
-            return match crate::extensions::devices::request(factory, &request.name).await {
-                Ok(requested) => Body::AddDeviceRequested(requested),
-                Err(problem) => error(problem.code(), problem.to_string()),
-            };
+            return boxed(move || async move {
+                match crate::extensions::devices::request(factory, &request.name).await {
+                    Ok(requested) => Body::AddDeviceRequested(requested),
+                    Err(problem) => error(problem.code(), problem.to_string()),
+                }
+            });
         }
         Some(Request::CreatePairing(request)) => {
-            return match factory.create_pairing(&request.name).await {
-                Ok(code) => Body::PairingCode(code),
-                Err(problem) => error(problem.code(), problem.to_string()),
-            };
+            return boxed(move || async move {
+                match factory.create_pairing(&request.name).await {
+                    Ok(code) => Body::PairingCode(code),
+                    Err(problem) => error(problem.code(), problem.to_string()),
+                }
+            });
         }
         Some(Request::StartUpload(request)) => {
-            return match factory.start_upload(request) {
+            return ready(match factory.start_upload(request) {
                 Ok(progress) => Body::UploadProgress(progress),
                 Err(problem) => error(problem.code(), problem.to_string()),
-            };
+            });
         }
         Some(Request::UploadChunk(request)) => {
-            return match factory.upload_chunk(request) {
+            return ready(match factory.upload_chunk(request) {
                 Ok(progress) => Body::UploadProgress(progress),
                 Err(problem) => error(problem.code(), problem.to_string()),
-            };
+            });
         }
         Some(Request::FinishUpload(request)) => {
-            return match factory.finish_upload(request) {
+            return ready(match factory.finish_upload(request) {
                 Ok(uploaded) => Body::UploadedFile(uploaded),
                 Err(problem) => error(problem.code(), problem.to_string()),
-            };
+            });
         }
         Some(Request::CancelUpload(request)) => {
             factory.cancel_upload(&request);
             Ok(())
         }
         Some(Request::FetchApp(request)) => {
-            return match factory.fetch_app(&request.version, request.offset, request.max_bytes).await {
-                Ok(chunk) => Body::AppChunk(chunk),
-                Err(problem) => error(problem.code(), problem.to_string()),
-            };
+            return boxed(move || async move {
+                match factory.fetch_app(&request.version, request.offset, request.max_bytes).await {
+                    Ok(chunk) => Body::AppChunk(chunk),
+                    Err(problem) => error(problem.code(), problem.to_string()),
+                }
+            });
         }
         Some(
             Request::InstallLocalApp(_)
@@ -1165,59 +1344,63 @@ async fn handle(
             | Request::SetAppSecret(_)
             | Request::GrantAppSource(_)
             | Request::PinApp(_),
-        ) if !factory.apps.available() => return error(ErrorCode::InvalidRequest, "Apps aren't available in this Claktory yet."),
+        ) if !factory.apps.available() => return ready(error(ErrorCode::InvalidRequest, "Apps aren't available in this Claktory yet.")),
         Some(Request::InstallLocalApp(request)) => {
-            return match factory.install_local_app(&request).await {
-                Ok(Some(permissions)) => Body::AppPermissions(permissions),
-                Ok(None) => Body::Ack(v1::Ack {}),
-                Err(problem) => error(problem.code(), problem.to_string()),
-            };
+            return boxed(move || async move {
+                match factory.install_local_app(&request).await {
+                    Ok(Some(permissions)) => Body::AppPermissions(permissions),
+                    Ok(None) => Body::Ack(v1::Ack {}),
+                    Err(problem) => error(problem.code(), problem.to_string()),
+                }
+            });
         }
-        Some(Request::SetAppRunning(request)) => factory.set_app_running(&request).await,
-        Some(Request::UninstallApp(request)) => factory.uninstall_app(&request).await,
-        Some(Request::GrantApp(request)) => factory.grant_app(&request).await,
-        Some(Request::SubscribeApp(request)) => factory.subscribe_app(&request).await,
-        Some(Request::SetAppSecret(request)) => factory.set_app_secret(&request).await,
-        Some(Request::GrantAppSource(request)) => factory.grant_app_source(&request).await,
+        Some(Request::SetAppRunning(request)) => return acked(move || async move { factory.set_app_running(&request).await }),
+        Some(Request::UninstallApp(request)) => return acked(move || async move { factory.uninstall_app(&request).await }),
+        Some(Request::GrantApp(request)) => return acked(move || async move { factory.grant_app(&request).await }),
+        Some(Request::SubscribeApp(request)) => return acked(move || async move { factory.subscribe_app(&request).await }),
+        Some(Request::SetAppSecret(request)) => return acked(move || async move { factory.set_app_secret(&request).await }),
+        Some(Request::GrantAppSource(request)) => return acked(move || async move { factory.grant_app_source(&request).await }),
         Some(Request::PinApp(request)) => factory.pin_app(&request),
-        Some(Request::OpenAppView(request)) => return factory.open_app_view(&connection.views, &request),
-        Some(Request::AppViewAction(request)) => return factory.app_view_action(&request),
-        Some(Request::CloseAppView(request)) => return factory.close_app_view(&connection.views, &request.surface_id),
+        Some(Request::OpenAppView(request)) => return ready(factory.open_app_view(&connection.views, &request)),
+        Some(Request::AppViewAction(request)) => return ready(factory.app_view_action(&request)),
+        Some(Request::CloseAppView(request)) => return ready(factory.close_app_view(&connection.views, &request.surface_id)),
         Some(Request::ListNeedsYouHistory(request)) => {
-            return match factory.needs_you_history(&request).await {
-                Ok(history) => Body::NeedsYouHistory(history),
-                Err(problem) => error(problem.code(), problem.to_string()),
-            };
+            return boxed(move || async move {
+                match factory.needs_you_history(&request).await {
+                    Ok(history) => Body::NeedsYouHistory(history),
+                    Err(problem) => error(problem.code(), problem.to_string()),
+                }
+            });
         }
         Some(Request::ListMonitors(request)) => {
-            return match factory.list_monitors(&request) {
+            return ready(match factory.list_monitors(&request) {
                 Ok(list) => Body::MonitorList(list),
                 Err(problem) => error(problem.code(), problem.to_string()),
-            };
+            });
         }
         Some(Request::ListMonitorHistory(request)) => {
-            return match factory.monitor_history(&request) {
+            return ready(match factory.monitor_history(&request) {
                 Ok(history) => Body::MonitorHistory(history),
                 Err(problem) => error(problem.code(), problem.to_string()),
-            };
+            });
         }
         Some(Request::LoadUsage(request)) => {
-            return match factory.load_usage(&request) {
+            return ready(match factory.load_usage(&request) {
                 Ok(report) => Body::UsageReport(report),
                 Err(problem) => error(problem.code(), problem.to_string()),
-            };
+            });
         }
         Some(Request::ListThreads(request)) => {
-            return match factory.list_threads(&request.path) {
+            return ready(match factory.list_threads(&request.path) {
                 Ok(list) => Body::ThreadList(list),
                 Err(problem) => error(problem.code(), problem.to_string()),
-            };
+            });
         }
         Some(Request::CreateThread(request)) => {
-            return match factory.create_thread(&request) {
+            return ready(match factory.create_thread(&request) {
                 Ok(thread) => Body::Thread(thread),
                 Err(problem) => error(problem.code(), problem.to_string()),
-            };
+            });
         }
         Some(Request::ReplyThread(request)) => factory.reply_thread(&request),
         Some(Request::EditComment(request)) => factory.edit_comment(&request),
@@ -1226,133 +1409,168 @@ async fn handle(
         Some(Request::ReaddressThread(request)) => factory.readdress_thread(&request),
         Some(Request::ReattachThread(request)) => factory.reattach_thread(&request),
         Some(Request::SendComments(request)) => factory.send_comments(&request),
-        Some(Request::DecideSuggestion(request)) => factory.decide_suggestion(&request),
-        Some(Request::WatchFiles(request)) => factory.watch_files(&connection.files, &request.project_id).await,
+        Some(Request::WatchFiles(request)) => {
+            return acked(move || async move { factory.watch_files(&connection.files, &request.project_id).await });
+        }
         Some(Request::DiffReviewFile(request)) => {
-            return match crate::review_since::diff(factory, &request).await {
-                Ok(diff) => Body::ReviewFileDiff(diff),
-                Err(problem) => error(problem.code(), problem.to_string()),
-            };
+            return boxed(move || async move {
+                match crate::review_since::diff(factory, &request).await {
+                    Ok(diff) => Body::ReviewFileDiff(diff),
+                    Err(problem) => error(problem.code(), problem.to_string()),
+                }
+            });
         }
         Some(Request::LoadEntries(request)) => {
-            return match factory.load_entries(&request).await {
-                Ok(page) => Body::EntryPage(page),
-                Err(problem) => error(problem.code(), problem.to_string()),
-            };
+            return boxed(move || async move {
+                match factory.load_entries(&request).await {
+                    Ok(page) => Body::EntryPage(page),
+                    Err(problem) => error(problem.code(), problem.to_string()),
+                }
+            });
         }
         Some(Request::ListFolders(request)) => {
-            return match factory.list_folders(&request.path).await {
-                Ok(list) => Body::FolderList(list),
-                Err(problem) => error(problem.code(), problem.to_string()),
-            };
+            return boxed(move || async move {
+                match factory.list_folders(&request.path).await {
+                    Ok(list) => Body::FolderList(list),
+                    Err(problem) => error(problem.code(), problem.to_string()),
+                }
+            });
         }
         Some(Request::CreateVault(request)) => {
-            return answer(vault::create_vault_in(factory, vault_session, &request), Body::RecoveryKey);
+            return ready(answer(vault::create_vault_in(factory, vault_session, &request), Body::RecoveryKey));
         }
         Some(Request::UnlockVault(request)) => {
-            return answer(vault::unlock_in(factory, vault_session, &request.passphrase).await, Body::VaultSession);
+            return boxed(move || async move {
+                answer(vault::unlock_in(factory, vault_session, &request.passphrase).await, Body::VaultSession)
+            });
         }
         // Nothing to lock: requests need no proof.
-        Some(Request::LockVaultSession(_)) => return Body::VaultSession(vault_session.answer()),
+        Some(Request::LockVaultSession(_)) => return ready(Body::VaultSession(vault_session.answer())),
         Some(Request::ChangePassphrase(request)) => {
-            return answer(vault::change_passphrase_in(factory, vault_session, &request).await, Body::VaultSession);
+            return boxed(move || async move {
+                answer(vault::change_passphrase_in(factory, vault_session, &request).await, Body::VaultSession)
+            });
         }
         Some(Request::CreateSecret(request)) => vault::create_secret(factory, &request),
         Some(Request::UpdateSecret(request)) => vault::update_secret(factory, &request),
         Some(Request::SetSecretSites(request)) => vault::set_secret_sites(factory, &request),
         Some(Request::RevokeSecret(request)) => vault::revoke_secret(factory, &request),
         Some(Request::ImportEnv(request)) => vault::import_env(factory, &request),
-        Some(Request::PreviewEnv(request)) => return Body::EnvPreview(vault::preview_env(&request.text)),
-        Some(Request::ListSecretUses(request)) => return answer(vault::list_uses(factory, &request), Body::SecretUses),
+        Some(Request::PreviewEnv(request)) => return ready(Body::EnvPreview(vault::preview_env(&request.text))),
+        Some(Request::ListSecretUses(request)) => return ready(answer(vault::list_uses(factory, &request), Body::SecretUses)),
         Some(Request::DeleteSecret(request)) => {
-            return answer(vault::delete_secret(factory, vault_session, &request).await, Body::VaultSession);
+            return boxed(move || async move { answer(vault::delete_secret(factory, vault_session, &request).await, Body::VaultSession) });
         }
         Some(Request::GrantSecret(request)) => {
-            return answer(vault::grant_secret(factory, vault_session, &request).await, Body::VaultSession);
+            return boxed(move || async move { answer(vault::grant_secret(factory, vault_session, &request).await, Body::VaultSession) });
         }
         Some(Request::SetSecretAskEachTime(request)) => {
-            return answer(vault::set_ask_each_time(factory, vault_session, &request).await, Body::VaultSession);
+            return boxed(
+                move || async move { answer(vault::set_ask_each_time(factory, vault_session, &request).await, Body::VaultSession) },
+            );
         }
         Some(Request::RevealSecret(request)) => {
-            return answer(vault::reveal_secret(factory, vault_session, &request).await, Body::SecretValue);
+            return boxed(move || async move { answer(vault::reveal_secret(factory, vault_session, &request).await, Body::SecretValue) });
         }
         // The account's key, made on the device asking: the statement
         // for it to sign.
         Some(Request::NewRecoveryKey(request)) if !request.public_key.is_empty() => {
-            return answer(
+            return ready(answer(
                 crate::account::recovery::make(factory, connection.account_key.as_deref(), connection.remote, &request),
                 Body::RecoveryKeyToSign,
-            );
+            ));
         }
         Some(Request::NewRecoveryKey(request)) => {
-            return answer(vault::new_recovery_key(factory, vault_session, &request).await, Body::RecoveryKey);
+            return boxed(
+                move || async move { answer(vault::new_recovery_key(factory, vault_session, &request).await, Body::RecoveryKey) },
+            );
         }
         Some(Request::SetVaultLockedMode(request)) => {
-            return answer(vault::set_locked_mode(factory, vault_session, &request).await, Body::VaultSession);
+            return boxed(
+                move || async move { answer(vault::set_locked_mode(factory, vault_session, &request).await, Body::VaultSession) },
+            );
         }
-        Some(Request::DecideSecretRequest(request)) => vault::decide_request(factory, &request),
         Some(Request::AccountSignIn(request)) => {
-            let by = if connection.authority == crate::authority::Authority::LocalUncontained {
-                crate::account::SignInBy::WindowsApp
-            } else {
-                crate::account::SignInBy::Person
-            };
-            crate::account::sign_in(factory, &request.email, by).await
+            return acked(move || async move {
+                let by = if connection.authority == crate::authority::Authority::LocalUncontained {
+                    crate::account::SignInBy::WindowsApp
+                } else {
+                    crate::account::SignInBy::Person
+                };
+                crate::account::sign_in(factory, &request.email, by).await
+            });
         }
-        Some(Request::AccountVerify(request)) => crate::account::verify(factory, &request.code).await.map(|account_id| {
-            // Signed in on a paired device, it's that device's owner's (#365 R5).
-            if let Some(account_id) = account_id {
-                factory.confirm_signed_in_device(&connection.zoom_device, &connection.endpoint_id, &account_id);
-            }
-        }),
+        Some(Request::AccountVerify(request)) => {
+            return acked(move || async move {
+                crate::account::verify(factory, &request.code).await.map(|account_id| {
+                    // Signed in on a paired device, it's that device's owner's.
+                    if let Some(account_id) = account_id {
+                        factory.confirm_signed_in_device(&connection.zoom_device, &connection.endpoint_id, &account_id);
+                    }
+                })
+            });
+        }
         // The no-code setup: agents' commands, and the Windows app whose
         // token they can read, may ask only while this Claktory is being
         // set up (`tools_may_authorize`).
         Some(Request::AccountAuthorize(request)) => {
-            if connection.authority != crate::authority::Authority::Person && !crate::account::tools_may_authorize(factory) {
-                let (code, why) = crate::authority::person_only();
-                return error(code, why);
-            }
-            crate::account::authorize(factory, &request.email).await
+            return boxed(move || async move {
+                if connection.authority != crate::authority::Authority::Person && !crate::account::tools_may_authorize(factory) {
+                    let (code, why) = crate::authority::person_only();
+                    return error(code, why);
+                }
+                acknowledge(crate::account::authorize(factory, &request.email).await)
+            });
         }
         Some(Request::ProveAllowedDevice(request)) => {
             // It may be for approving a move from here: the service is
             // asked for approved moves often for a while.
             crate::account::moves::look_soon(factory);
-            return answer(
+            return ready(answer(
                 crate::account::allowed_device_word(factory, connection.account_key.as_deref(), connection.remote, &request.request_id),
                 |allowed| Body::AllowedDeviceWord(v1::AllowedDeviceWord { request_id: request.request_id.clone(), allowed }),
-            );
+            ));
         }
-        Some(Request::AccountResend(_)) => crate::account::resend(factory).await,
-        Some(Request::AccountSignInCancel(_)) => crate::account::cancel_sign_in(factory).await,
+        Some(Request::AccountResend(_)) => return acked(move || async move { crate::account::resend(factory).await }),
+        Some(Request::AccountSignInCancel(_)) => return acked(move || async move { crate::account::cancel_sign_in(factory).await }),
         // The account's recovery key, signed on the device that made it.
         Some(Request::PublishRecoveryKey(request)) => {
-            crate::account::recovery::publish(factory, connection.account_key.as_deref(), &request).await
+            return acked(
+                move || async move { crate::account::recovery::publish(factory, connection.account_key.as_deref(), &request).await },
+            );
         }
         Some(Request::UseRecoveryKey(_)) => {
-            crate::account::recovery::use_new(
-                factory,
-                &connection.zoom_device,
-                &connection.device,
-                connection.authority != crate::authority::Authority::Person,
-            )
-            .await
+            return acked(move || async move {
+                crate::account::recovery::use_new(
+                    factory,
+                    &connection.zoom_device,
+                    &connection.device,
+                    connection.authority != crate::authority::Authority::Person,
+                )
+                .await
+            });
         }
-        Some(Request::AccountSignOut(_)) => crate::account::sign_out(factory).await.map(|was_signed_in| {
-            if was_signed_in && connection.authority == crate::authority::Authority::LocalUncontained {
-                let name = factory.lock().config.claktory_name();
-                crate::authority::windows_app_did(factory, &format!("{name} signed out of your Claktory account"));
-            }
-        }),
+        Some(Request::AccountSignOut(_)) => {
+            return acked(move || async move {
+                // Said first: a device let in through the account is turned
+                // away by the sign-out itself, so it hears of it only while
+                // it's still connected.
+                if connection.authority == crate::authority::Authority::LocalUncontained && crate::account::signed_in(factory) {
+                    let name = factory.lock().config.claktory_name();
+                    crate::authority::windows_app_did(factory, &format!("{name} signed out of your Claktory account"));
+                }
+                crate::account::sign_out(factory).await
+            });
+        }
         Some(Request::SkipAccountSignIn(_)) => crate::account::skip(factory),
         // Pipes (#196): `crate::pipes`.
-        Some(Request::CreatePipeInvite(request)) => return answer(crate::pipes::create_invite(factory, &request).await, Body::PipeInvite),
-        Some(Request::ReadPipeInvite(request)) => return answer(crate::pipes::read_invite(&request.code), Body::PipeInvitePreview),
+        Some(Request::CreatePipeInvite(request)) => {
+            return boxed(move || async move { answer(crate::pipes::create_invite(factory, &request).await, Body::PipeInvite) });
+        }
+        Some(Request::ReadPipeInvite(request)) => return ready(answer(crate::pipes::read_invite(&request.code), Body::PipeInvitePreview)),
         Some(Request::AcceptPipeInvite(request)) => {
             crate::pipes::accept(factory, &request).inspect(|()| crate::chats::leave_for_pipe(factory))
         }
-        Some(Request::ApprovePipe(request)) => crate::pipes::approve(factory, &request).await,
         Some(Request::UpdatePipe(request)) => crate::pipes::update(factory, &request),
         Some(Request::CreatePipeGroup(request)) => {
             crate::pipes::groups::create(factory, &request.project_id, &request.name, &request.pipe_id).map(drop)
@@ -1360,29 +1578,40 @@ async fn handle(
         Some(Request::RenamePipeGroup(request)) => crate::pipes::groups::rename(factory, &request.group_id, &request.name).map(drop),
         Some(Request::DeletePipeGroup(request)) => crate::pipes::groups::delete(factory, &request.group_id).map(drop),
         Some(Request::SetPipeGroup(request)) => crate::pipes::groups::set(factory, &request.pipe_id, &request.group_id).map(drop),
-        Some(Request::SetPipeGroupCollapsed(request)) => {
-            crate::pipes::groups::set_collapsed(factory, &request.group_id, request.collapsed)
-        }
+        Some(Request::SetPipeGroupCollapsed(request)) => crate::pipes::groups::set_collapsed(factory, &request.group_id, request.collapsed),
+        Some(
+            request @ (Request::CreateProjectGroup(_)
+            | Request::RenameProjectGroup(_)
+            | Request::DeleteProjectGroup(_)
+            | Request::SetProjectGroup(_)
+            | Request::SetProjectGroupCollapsed(_)
+            | Request::MoveProjectGroup(_)),
+        ) => return acked(move || async move { crate::project_groups::request(factory, request).await }),
         Some(Request::SetPipeState(request)) => crate::pipes::set_pipe_state(factory, &request),
         Some(Request::SelectPipe(request)) => {
-            crate::pipes::select(factory, &request.pipe_id).await.inspect(|()| crate::chats::leave_for_pipe(factory))
+            return acked(move || async move {
+                crate::pipes::select(factory, &request.pipe_id).await.inspect(|()| crate::chats::leave_for_pipe(factory))
+            });
         }
         Some(Request::SendPipeMessage(request)) => crate::pipes::send_person(factory, &request),
-        Some(Request::DecidePipeMessage(request)) => crate::pipes::decide_message(factory, &request),
-        Some(Request::LoadPipeMessages(request)) => return answer(crate::pipes::load_messages(factory, &request), Body::PipeMessagePage),
-        Some(Request::DecideSecretApproval(request)) => crate::pipes::agents::decide(factory, &request).await,
-        Some(Request::AddPipeLiaison(request)) => crate::pipes::add_liaison(factory, &request).await,
-        Some(Request::DismissPipeStart(request)) => crate::pipes::start::dismiss(factory, &request),
-        Some(Request::DecideAppGrant(request)) => crate::user_apps::decide(factory, &request).await,
-        Some(Request::DecideAppAccess(request)) => crate::apps::access::decide(factory, &request).await,
-        Some(Request::UndoAppAccessChange(request)) => {
-            return match crate::apps::changes::undo(factory, &request).await {
-                Ok(undone) => Body::AppAccessUndone(undone),
-                Err(problem) => error(problem.code(), problem.to_string()),
-            };
+        Some(Request::LoadPipeMessages(request)) => {
+            return ready(answer(crate::pipes::load_messages(factory, &request), Body::PipeMessagePage));
         }
-        Some(Request::UndoModelChange(request)) => crate::extensions::models::undo(factory, &request, &connection.sent_from).await,
-        Some(Request::ListAppFiles(request)) => return answer(crate::apps::data::list_files(factory, &request).await, Body::AppFiles),
+        Some(Request::AddPipeLiaison(request)) => return acked(move || async move { crate::pipes::add_liaison(factory, &request).await }),
+        Some(Request::UndoAppAccessChange(request)) => {
+            return boxed(move || async move {
+                match crate::apps::changes::undo(factory, &request).await {
+                    Ok(undone) => Body::AppAccessUndone(undone),
+                    Err(problem) => error(problem.code(), problem.to_string()),
+                }
+            });
+        }
+        Some(Request::UndoModelChange(request)) => {
+            return acked(move || async move { crate::extensions::models::undo(factory, &request, &connection.sent_from).await });
+        }
+        Some(Request::ListAppFiles(request)) => {
+            return boxed(move || async move { answer(crate::apps::data::list_files(factory, &request).await, Body::AppFiles) });
+        }
         // Browser control: each binds to this connection itself, never to
         // anything the message says about who sent it.
         Some(Request::BrowserCapability(request)) => connection.browser.capability(&request),
@@ -1390,23 +1619,27 @@ async fn handle(
         Some(Request::BrowserResult(request)) => connection.browser.result(&request),
         Some(Request::BrowserHeartbeat(request)) => connection.browser.heartbeat(&request),
         Some(Request::BrowserStop(request)) => connection.browser.stop(&request),
-        Some(Request::ListBrowserLog(request)) => return answer(factory.browser_log(&request), Body::BrowserLog),
+        Some(Request::ListBrowserLog(request)) => return ready(answer(factory.browser_log(&request), Body::BrowserLog)),
         Some(Request::ClearBrowserLog(_)) => factory.clear_browser_log(),
         // Ink (#209 phase 3): `crate::ink`.
-        Some(Request::ReadInkBlob(request)) => return answer(factory.read_ink_blob(&request), Body::InkBlobData),
-        Some(Request::ListInkLayers(request)) => return answer(factory.list_ink_layers(&request), Body::InkLayerList),
+        Some(Request::ReadInkBlob(request)) => return ready(answer(factory.read_ink_blob(&request), Body::InkBlobData)),
+        Some(Request::ListInkLayers(request)) => return ready(answer(factory.list_ink_layers(&request), Body::InkLayerList)),
         Some(Request::SaveInkLayer(request)) => {
             let saver = crate::ink::layers::Saver { device_id: &connection.binding, device_kind: &connection.sent_from.kind };
-            return answer(factory.save_ink_layer(&request, &saver), Body::InkLayerSaved);
+            return ready(answer(factory.save_ink_layer(&request, &saver), Body::InkLayerSaved));
         }
         Some(Request::DeleteInkLayer(request)) => factory.delete_ink_layer(&request),
         Some(Request::SetPresentation(request)) => crate::presentation::set(factory, &connection.binding, &request),
-        Some(Request::CreateSketch(request)) => return answer(crate::sketch::create(factory, request).await, Body::SketchCreated),
+        Some(Request::CreateSketch(request)) => {
+            return boxed(move || async move { answer(crate::sketch::create(factory, request).await, Body::SketchCreated) });
+        }
         // Chats (#213): `crate::chats`.
         Some(Request::CreateChat(request)) => {
-            crate::chats::create(factory, &request.text, &request.client_id, Some(connection.sent_from.clone())).await
+            return acked(move || async move {
+                crate::chats::create(factory, &request.text, &request.client_id, Some(connection.sent_from.clone())).await
+            });
         }
-        Some(Request::SelectChat(request)) => crate::chats::select(factory, &request.chat_id).await,
+        Some(Request::SelectChat(request)) => return acked(move || async move { crate::chats::select(factory, &request.chat_id).await }),
         Some(Request::SendChatMessage(request)) if request.voice => crate::chats::send_voice(
             factory,
             &request.chat_id,
@@ -1423,35 +1656,47 @@ async fn handle(
         }
         Some(Request::StopChat(request)) => crate::chats::stop(factory, &request.chat_id),
         Some(Request::DeleteChat(request)) => crate::chats::delete(factory, &request.chat_id),
-        Some(Request::LoadChatEntries(request)) => return answer(crate::chats::load_entries(factory, &request).await, Body::ChatEntryPage),
+        Some(Request::LoadChatEntries(request)) => {
+            return boxed(move || async move { answer(crate::chats::load_entries(factory, &request).await, Body::ChatEntryPage) });
+        }
         Some(Request::SearchConversation(request)) => {
-            return answer(crate::find::search(factory, &request).await, Body::ConversationMatches);
+            return boxed(move || async move { answer(crate::find::search(factory, &request).await, Body::ConversationMatches) });
         }
         Some(Request::RenameChat(request)) => crate::chats::rename(factory, &request.chat_id, &request.title),
         Some(Request::SetChatModel(request)) => crate::chats::choose_model(factory, &request.chat_id, &request.model),
         Some(Request::SetKeepAwake(request)) => crate::keep_awake::set(factory, request.on),
-        Some(Request::RestoreBackendService(_)) => crate::service::restore(factory).await,
+        Some(Request::RestoreBackendService(_)) => return acked(move || async move { crate::service::restore(factory).await }),
         // Website sharing over pipes (pipes/shares.rs): the person's only.
-        Some(Request::SharePipeWebsite(request)) => crate::pipes::shares::share_request(factory, &request).await,
+        Some(Request::SharePipeWebsite(request)) => {
+            return acked(move || async move { crate::pipes::shares::share_request(factory, &request).await });
+        }
         Some(Request::StopPipeShare(request)) => crate::pipes::shares::stop(factory, &request),
         Some(Request::SetPipeShareExpiry(request)) => crate::pipes::shares::set_expiry(factory, &request),
         Some(Request::CheckPipeSharePort(request)) => {
-            return Body::PipeSharePort(crate::pipes::shares::check_port(factory, &request).await);
+            return boxed(move || async move { Body::PipeSharePort(crate::pipes::shares::check_port(factory, &request).await) });
         }
         // The receiving side's (pipes/share_listener.rs).
         Some(Request::OpenPipeShare(request)) => {
             let opened = crate::pipes::share_listener::open(factory, &request.share_id).map_err(RequestError::Command);
-            return answer(opened, |opened| {
-                Body::PipeShareOpened(v1::PipeShareOpened { share_id: request.share_id, url: opened.url, fallback_url: opened.fallback_url })
-            });
+            return ready(answer(opened, |opened| {
+                Body::PipeShareOpened(v1::PipeShareOpened {
+                    share_id: request.share_id,
+                    url: opened.url,
+                    fallback_url: opened.fallback_url,
+                })
+            }));
         }
         Some(Request::HidePipeShare(request)) => {
             crate::pipes::share_listener::set_hidden(factory, &request.share_id, request.hidden).map_err(RequestError::Command)
         }
         // Only this Mac's own app, by the connection's kind (its token),
         // never by where it comes from (friend bug #27).
-        Some(Request::StopEngine(request)) => crate::service::stop(factory, !connection.remote, request.quitting).await,
-        Some(Request::SetFileCache(request)) => factory.set_file_cache(&connection.zoom_device, request.bytes).await,
+        Some(Request::StopEngine(request)) => {
+            return acked(move || async move { crate::service::stop(factory, !connection.remote, request.quitting).await });
+        }
+        Some(Request::SetFileCache(request)) => {
+            return acked(move || async move { factory.set_file_cache(&connection.zoom_device, request.bytes).await });
+        }
         // This connection's own device, never one a request names (Fugo).
         Some(Request::SetFocusMode(request)) => crate::focus_mode::set(factory, &connection.zoom_device, request.on),
         Some(Request::SetFocusLayout(request)) => crate::focus_layout::set(factory, &connection.zoom_device, &request),
@@ -1463,27 +1708,27 @@ async fn handle(
         // A sealed version's copy (rivet_reach: Person).
         Some(Request::DeleteSealedCopy(request)) => crate::seals::delete_copy(factory, &request),
         // Pinned agents (rivet_reach: the settings file's pinned_agents).
-        Some(Request::PinAgent(request)) => crate::pins::pin(factory, &request).await,
-        Some(Request::UnpinAgent(request)) => crate::pins::unpin(factory, &request).await,
+        Some(Request::PinAgent(request)) => return acked(move || async move { crate::pins::pin(factory, &request).await }),
+        Some(Request::UnpinAgent(request)) => return acked(move || async move { crate::pins::unpin(factory, &request).await }),
         // macOS's protected places (item 12): the person's devices only
         // (rivet_reach: Person).
         Some(Request::CheckProtectedPlaces(request)) => {
-            crate::protected::checks_asked(factory, &request.roots).await;
-            Ok(())
+            return acked(move || async move {
+                crate::protected::checks_asked(factory, &request.roots).await;
+                Ok(())
+            });
         }
         Some(Request::DismissProtectedPlace(request)) => crate::protected::dismiss(factory, &request.root),
         // Answered in `session`, its snapshot first.
-        Some(Request::WatchTranscript(_)) => return error(ErrorCode::InvalidRequest, "watched in the session"),
+        Some(Request::WatchTranscript(_)) => return ready(error(ErrorCode::InvalidRequest, "watched in the session")),
         // History (#458): the person's devices only (rivet_reach: Person).
-        Some(Request::GetHistoryOverview(request)) => match crate::history::overview(factory, request).await {
-            Ok(overview) => return Body::HistoryOverview(overview),
-            Err(problem) => Err(problem),
-        },
-        Some(Request::GetHistoryEvents(request)) => match crate::history::page(factory, request).await {
-            Ok(page) => return Body::HistoryEvents(page),
-            Err(problem) => Err(problem),
-        },
-        Some(Request::WatchHistory(request)) => connection.history.set(request).await,
+        Some(Request::GetHistoryOverview(request)) => {
+            return boxed(move || async move { answer(crate::history::overview(factory, request).await, Body::HistoryOverview) });
+        }
+        Some(Request::GetHistoryEvents(request)) => {
+            return boxed(move || async move { answer(crate::history::page(factory, request).await, Body::HistoryEvents) });
+        }
+        Some(Request::WatchHistory(request)) => return acked(move || async move { connection.history.set(request).await }),
         // Claktory's browser (#435, `crate::browser_host`): the person's
         // devices only (rivet_reach: Person), never a tool or a pipe.
         Some(Request::WatchAgentBrowser(request)) => connection.agent_browser.watch(&request),
@@ -1497,56 +1742,78 @@ async fn handle(
         Some(Request::AgentTabFrameAck(request)) => connection.agent_browser.tab_ack(&request),
         Some(Request::AgentTabInput(request)) => connection.agent_browser.tab_input(&request),
         Some(Request::DeleteAgentBrowserData(request)) => connection.agent_browser.delete_data(&request.agent_id),
-        Some(Request::SetAgentBrowserLocale(request)) => crate::browser_host::locale::set(factory, &request).await,
+        Some(Request::SetAgentBrowserLocale(request)) => {
+            return acked(move || async move { crate::browser_host::locale::set(factory, &request).await });
+        }
         Some(Request::SetBrowserHours(request)) => crate::browser_hours::set(factory, &request),
-        Some(Request::SignOutAgentBrowserAccount(request)) => crate::errands::code::sign_out_request(factory, &request).await,
-        Some(Request::ListTimeZones(_)) => return Body::TimeZones(crate::browser_host::locale::time_zones()),
+        Some(
+            request @ (Request::SetUpMacBrowser(_)
+            | Request::CancelMacBrowserSetup(_)
+            | Request::RemoveMacBrowser(_)
+            | Request::TestMacBrowserAgain(_)
+            | Request::DismissMacBrowserOffer(_)),
+        ) => return acked(move || async move { crate::browser_host::mac_browser_request(factory, request).await }),
+        Some(Request::SignOutAgentBrowserAccount(request)) => {
+            return acked(move || async move { crate::errands::code::sign_out_request(factory, &request).await });
+        }
+        Some(Request::ListTimeZones(_)) => return ready(Body::TimeZones(crate::browser_host::locale::time_zones())),
         Some(Request::PreviewProjectFolder(request)) => {
             let path = factory.project_folder_preview(&request.name).map(|path| path.display().to_string()).unwrap_or_default();
-            return Body::ProjectFolderPreview(v1::ProjectFolderPreview { name: request.name.clone(), path });
+            return ready(Body::ProjectFolderPreview(v1::ProjectFolderPreview { name: request.name.clone(), path }));
         }
         // A recovery-codes card's codes (#435 W8b): to this connection only.
         Some(Request::ShowRecoveryCodes(request)) => {
-            return answer(crate::extensions::ask::show_recovery_codes(factory, &request).await, Body::RecoveryCodes);
+            return boxed(move || async move {
+                answer(crate::extensions::ask::show_recovery_codes(factory, &request).await, Body::RecoveryCodes)
+            });
         }
-        Some(Request::KeepRecoveryCodes(request)) => crate::extensions::ask::keep_recovery_codes(factory, &request).await,
+        Some(Request::KeepRecoveryCodes(request)) => {
+            return acked(move || async move { crate::extensions::ask::keep_recovery_codes(factory, &request).await });
+        }
         // Claktory's browser (`crate::errands`): the person's (rivet_reach).
         // Agents open their browser themselves since browser-simple, and
         // none is contained for it: an older app's requests are refused.
         Some(Request::OpenErrand(_)) => {
-            return error(ErrorCode::InvalidRequest, "Agents open Claktory's browser themselves now: turn on Browser in the agent's settings.");
+            return ready(error(
+                ErrorCode::InvalidRequest,
+                "Agents open Claktory's browser themselves now: turn on Browser in the agent's settings.",
+            ));
         }
-        Some(Request::ListErrandLog(request)) => return answer(crate::errands::log_request(factory, &request), Body::ErrandLog),
+        Some(Request::ListErrandLog(request)) => return ready(answer(crate::errands::log_request(factory, &request), Body::ErrandLog)),
         // The person opened a payment request's page on this device.
         Some(Request::PaymentOpened(request)) => crate::errands::handoff::opened(factory, &request),
         Some(Request::SetAgentContained(_)) => {
-            return error(ErrorCode::InvalidRequest, "Agents aren't kept apart for the browser any more: turn on Browser in the agent's settings.");
+            return ready(error(
+                ErrorCode::InvalidRequest,
+                "Agents aren't kept apart for the browser any more: turn on Browser in the agent's settings.",
+            ));
         }
         // Direct messages through the home (#451): `crate::dm_device`.
         // Each under the connection's own leaf only (E11-8 point 6).
         Some(Request::DmSend(request)) => match crate::dm_device::bound(connection.account_key.as_deref(), &request.leaf_id) {
-            Ok(()) => return crate::dm_device::send(factory, request),
+            Ok(()) => return ready(crate::dm_device::send(factory, request)),
             Err(refused) => Err(refused),
         },
         Some(Request::DmFollow(request)) => match crate::dm_device::bound(connection.account_key.as_deref(), &request.leaf_id) {
-            Ok(()) => return crate::dm_device::follow(factory, request, &connection.dms),
+            Ok(()) => return ready(crate::dm_device::follow(factory, request, &connection.dms)),
             Err(refused) => Err(refused),
         },
-        Some(Request::DmAck(request)) => {
-            crate::dm_device::bound(connection.account_key.as_deref(), &request.leaf_id).and_then(|()| crate::dm_device::ack(factory, request))
-        }
+        Some(Request::DmAck(request)) => crate::dm_device::bound(connection.account_key.as_deref(), &request.leaf_id)
+            .and_then(|()| crate::dm_device::ack(factory, request)),
         // Only for a connection signed in with an account key.
         Some(Request::DmRoutes(request)) => match crate::dm_device::signed_in(connection.account_key.as_deref()) {
-            Ok(()) => return crate::dm_device::routes(factory, request),
+            Ok(()) => return ready(crate::dm_device::routes(factory, request)),
             Err(refused) => Err(refused),
         },
         // Only this Mac's own app (its own device, either way in) turns it on.
-        Some(Request::SetLidClosed(request)) => {
-            crate::lid_closed::set(factory, !connection.remote, &request)
+        Some(Request::SetLidClosed(request)) => crate::lid_closed::set(factory, !connection.remote, &request),
+        Some(Request::RefreshModels(request)) => {
+            return acked(move || async move {
+                crate::catalog::refresh(factory, request.provider_id.trim())
+                    .await
+                    .map_err(|why| RequestError::Account(ErrorCode::InvalidRequest, why))
+            });
         }
-        Some(Request::RefreshModels(request)) => crate::catalog::refresh(factory, request.provider_id.trim())
-            .await
-            .map_err(|why| RequestError::Account(ErrorCode::InvalidRequest, why)),
         // Answered at once; what's stale is read meanwhile (friend bug #41).
         Some(Request::ProvidersShown(_)) => {
             let factory = factory.clone();
@@ -1555,9 +1822,13 @@ async fn handle(
             });
             Ok(())
         }
-        Some(Request::AddModel(request)) => crate::catalog::ensure(factory, &request.model, crate::catalog::Check::Always)
-            .await
-            .map_err(|why| RequestError::Account(ErrorCode::InvalidRequest, why)),
+        Some(Request::AddModel(request)) => {
+            return acked(move || async move {
+                crate::catalog::ensure(factory, &request.model, crate::catalog::Check::Always)
+                    .await
+                    .map_err(|why| RequestError::Account(ErrorCode::InvalidRequest, why))
+            });
+        }
         Some(Request::SecretRequestDone(request)) => crate::vault::requests::key_in_place(factory, &request),
         // Moving this Claktory (#217): `crate::move_run`.
         Some(Request::StartMove(request)) => crate::move_run::start(factory, &request.code),
@@ -1569,47 +1840,70 @@ async fn handle(
         Some(Request::RetryVoiceMessage(request)) => crate::speech::voice::retry(factory, &request.agent_id, request.message_id),
         Some(Request::DiscardVoiceMessage(request)) => crate::speech::voice::discard(factory, &request.agent_id, request.message_id),
         Some(Request::TranscribeAudio(request)) => crate::speech::dictation::request(factory, &request, &connection.dictations),
-        Some(Request::AnswerAsk(request)) => crate::extensions::ask::answer(factory, &request, &connection.sent_from.device).await,
         Some(Request::SetSpendCap(request)) => crate::pipes::spend::set_caps(factory, &request),
-        Some(Request::TryAgainNow(request)) => factory.try_again_now(&request.agent_id).await,
+        Some(Request::TryAgainNow(request)) => return acked(move || async move { factory.try_again_now(&request.agent_id).await }),
         Some(Request::ContinueOnAlternative(request)) => {
-            crate::usage_switch::continue_on(factory, &request.agent_id, request.all_waiting, request.expected_others, Some(&connection.sent_from))
+            return acked(move || async move {
+                crate::usage_switch::continue_on(
+                    factory,
+                    &request.agent_id,
+                    request.all_waiting,
+                    request.expected_others,
+                    Some(&connection.sent_from),
+                )
                 .await
+            });
         }
         Some(Request::SwitchBack(request)) => {
-            crate::usage_switch::switch_back(factory, &request.agent_id, request.all, request.expected_others, &connection.sent_from).await
+            return acked(move || async move {
+                crate::usage_switch::switch_back(factory, &request.agent_id, request.all, request.expected_others, &connection.sent_from)
+                    .await
+            });
         }
         Some(Request::SetUsageAutoContinue(request)) => crate::usage_switch::set_auto_continue(factory, request.on),
-        Some(Request::ReportReply(request)) => return answer(crate::account::reports::report(factory, request).await, Body::ReplyReport),
-        Some(Request::SetAccountService(request)) => crate::account::set_service(factory, &request.url).await,
+        Some(Request::ReportReply(request)) => {
+            return boxed(move || async move { answer(crate::account::reports::report(factory, request).await, Body::ReplyReport) });
+        }
+        Some(Request::SetAccountService(request)) => {
+            return acked(move || async move { crate::account::set_service(factory, &request.url).await });
+        }
         // Only this computer's own app signs in to the account through
         // this Claktory (#529): never a paired device.
         Some(Request::VouchDevice(request)) => {
-            if connection.remote || connection.zoom_device != crate::remote::LOCAL_DEVICE {
-                return error(ErrorCode::Unauthorized, "Only this computer's own Claktory app can sign in through this Claktory.");
-            }
-            return answer(crate::account::vouch::vouch(factory, &request).await, Body::DeviceVouched);
+            return boxed(move || async move {
+                if connection.remote || connection.zoom_device != crate::remote::LOCAL_DEVICE {
+                    return error(ErrorCode::Unauthorized, "Only this computer's own Claktory app can sign in through this Claktory.");
+                }
+                answer(crate::account::vouch::vouch(factory, &request).await, Body::DeviceVouched)
+            });
         }
-        Some(Request::ShowRecoveryKey(_)) => return answer(vault::show_recovery_key(factory, vault_session), Body::RecoveryKey),
-        Some(Request::CheckRecoveryKey(_)) => return answer(vault::check_recovery_key(factory, vault_session), Body::RecoveryKeyCheck),
+        Some(Request::ShowRecoveryKey(_)) => return ready(answer(vault::show_recovery_key(factory, vault_session), Body::RecoveryKey)),
+        Some(Request::CheckRecoveryKey(_)) => {
+            return ready(answer(vault::check_recovery_key(factory, vault_session), Body::RecoveryKeyCheck));
+        }
         Some(Request::ConfirmRecoveryKey(request)) => vault::confirm_recovery_key(factory, vault_session, &request),
-        Some(Request::DecideProposal(request)) => {
-            // A chat's proposal names the chat instead of an agent.
-            let from = if request.chat_id.is_empty() { &request.agent_id } else { &request.chat_id };
-            // The test person's decision reaches Rivet as its own, never as the person's.
-            let by = (connection.authority == crate::authority::Authority::TestPerson).then_some(&connection.sent_from);
-            crate::proposals::decide(factory, from, &request.proposal_id, request.approve, request.reply, &request.comment, request.revision, by)
-        }
         Some(Request::ClearBuildCache(request)) => {
             crate::extensions::tree::caches::clear_on_request(factory, &request.path).map(|_| ()).map_err(RequestError::BuildCache)
         }
         // session() reads them on their own (Reads); answered the same here.
-        Some(Request::ReadFile(request)) => return read_file(factory.home.root().to_owned(), request).await,
+        Some(Request::ReadFile(request)) => {
+            return boxed(move || async move { read_file(factory.home.root().to_owned(), Arc::downgrade(factory), request).await });
+        }
+        Some(Request::LinkRequest(request)) => {
+            return boxed(move || async move {
+                match crate::link::carry(factory, &connection.endpoint_id, request).await {
+                    Ok(frame) => Body::LinkResponse(v1::LinkResponse { frame }),
+                    Err((code, message)) => error(code, message),
+                }
+            });
+        }
         Some(Request::ResolveAgentPaths(request)) => {
-            return match crate::agent_paths::resolve(factory, request).await {
-                Ok(paths) => Body::AgentPaths(paths),
-                Err(problem) => error(problem.code(), problem.to_string()),
-            };
+            return boxed(move || async move {
+                match crate::agent_paths::resolve(factory, request).await {
+                    Ok(paths) => Body::AgentPaths(paths),
+                    Err(problem) => error(problem.code(), problem.to_string()),
+                }
+            });
         }
         Some(Request::SetLayout(request)) => {
             crate::extensions::viewer::set_layout(factory, &request.agent_id, request.root, request.focus.as_deref())
@@ -1617,53 +1911,66 @@ async fn handle(
         Some(Request::PaneOpened(request)) => crate::extensions::viewer::pane_opened(factory, &request.agent_id, &request.pane_id),
         // Going back in a conversation (friend bug #9): `crate::fork`.
         Some(Request::ForkConversation(request)) => {
-            crate::fork::fork(factory, &request.agent_id, request.seq, request.timestamp_ms, crate::fork::By::default()).await.map(drop)
+            return acked(move || async move {
+                crate::fork::fork(factory, &request.agent_id, request.seq, request.timestamp_ms, crate::fork::By::default()).await.map(drop)
+            });
         }
-        Some(Request::ListBranches(request)) => return answer(crate::fork::list(factory, &request.agent_id), Body::Branches),
+        Some(Request::ListBranches(request)) => return ready(answer(crate::fork::list(factory, &request.agent_id), Body::Branches)),
         Some(Request::SwitchBranch(request)) => {
-            crate::fork::switch(factory, &request.agent_id, &request.branch_id, crate::fork::By::default()).await.map(drop)
+            return acked(move || async move {
+                crate::fork::switch(factory, &request.agent_id, &request.branch_id, crate::fork::By::default()).await.map(drop)
+            });
         }
-        Some(Request::DeleteBranch(request)) => crate::fork::delete(factory, &request.agent_id, &request.branch_id).await,
+        Some(Request::DeleteBranch(request)) => {
+            return acked(move || async move { crate::fork::delete(factory, &request.agent_id, &request.branch_id).await });
+        }
         Some(Request::AddGoal(request)) => crate::extensions::checklist::person_add_goal(factory, &request),
         Some(Request::UpdateGoal(request)) => crate::extensions::checklist::person_update_goal(factory, &request),
         // Only a Claktory that moved away answers this (move_import::moved).
-        Some(Request::DeleteMovedCopy(_)) => return error(ErrorCode::InvalidRequest, "This Claktory hasn't moved to another computer."),
+        Some(Request::DeleteMovedCopy(_)) => {
+            return ready(error(ErrorCode::InvalidRequest, "This Claktory hasn't moved to another computer."));
+        }
         Some(Request::UnpairDevice(request)) => {
-            let removed = crate::remote::devices(&factory.home).ok().and_then(|devices| {
-                devices.into_iter().find(|device| !device.local && (device.id == request.device_id || device.name == request.device_id))
+            return acked(move || async move {
+                let removed = crate::remote::devices(&factory.home).ok().and_then(|devices| {
+                    devices.into_iter().find(|device| !device.local && (device.id == request.device_id || device.name == request.device_id))
+                });
+                let by = crate::remote::RemovedBy::App { device: &connection.zoom_device };
+                factory.unpair_device(&request.device_id, by).await.map(|()| {
+                    if let Some(removed) = removed.filter(|_| connection.authority == crate::authority::Authority::LocalUncontained) {
+                        let name = factory.lock().config.claktory_name();
+                        crate::authority::windows_app_did(factory, &format!("“{}” was removed on {name}", removed.name));
+                    }
+                })
             });
-            factory.unpair_device(&request.device_id).await.map(|()| {
-                if let Some(removed) = removed.filter(|_| connection.authority == crate::authority::Authority::LocalUncontained) {
-                    let name = factory.lock().config.claktory_name();
-                    crate::authority::windows_app_did(factory, &format!("“{}” was removed on {name}", removed.name));
-                }
-            })
         }
-        Some(Request::ApproveDevice(request)) => {
-            let tool = connection.authority == crate::authority::Authority::Tool;
-            let asker = crate::remote::Asker { device: connection.zoom_device.clone(), tool, from_terminal: tool && request.from_terminal };
-            factory.approve_device(&asker, &request.device_id, &request.number).await
+        Some(Request::DismissAllowNotice(request)) => {
+            return acked(move || async move { factory.dismiss_allow_notice(&request.device_id).await });
         }
-        Some(Request::DismissAllowNotice(request)) => factory.dismiss_allow_notice(&request.device_id).await,
         Some(Request::UnpairAccountKey(request)) => {
-            if crate::remote::is_account_key(&request.account_key) {
-                factory.unpair_account_key(&request.account_key, crate::remote::Removal::LockOut).await;
-                Ok(())
-            } else {
-                Err(RequestError::Account(ErrorCode::InvalidRequest, "That isn't a device's account key.".to_owned()))
-            }
+            return acked(move || async move {
+                if crate::remote::is_account_key(&request.account_key) {
+                    factory.unpair_account_key(&request.account_key, crate::remote::Removal::LockOut).await;
+                    Ok(())
+                } else {
+                    Err(RequestError::Account(ErrorCode::InvalidRequest, "That isn't a device's account key.".to_owned()))
+                }
+            });
         }
-        Some(Request::DenyDevice(request)) => factory.deny_device(&request.device_id).await,
-        Some(Request::CancelPairing(request)) => factory.cancel_pairing(&request.device_id).await,
+        Some(Request::CancelPairing(request)) => return acked(move || async move { factory.cancel_pairing(&request.device_id).await }),
         // Remote access is on while devices are paired: only the relays are set here.
-        Some(Request::SetRemoteAccess(request)) if request.set_relays => factory.set_relays(&request.relays).await,
+        Some(Request::SetRemoteAccess(request)) if request.set_relays => {
+            return acked(move || async move { factory.set_relays(&request.relays).await });
+        }
         Some(Request::SetRemoteAccess(_)) => Ok(()),
         // Empty, or from a newer client that this server doesn't know.
         Some(Request::StartConnect(request)) => {
-            return match factory.start_connect(&request, &connection.binding, &connection.sent_from.device).await {
-                Ok(started) => Body::ConnectStarted(started),
-                Err(problem) => error(problem.code(), problem.to_string()),
-            };
+            return boxed(move || async move {
+                match factory.start_connect(&request, &connection.binding, &connection.sent_from.device).await {
+                    Ok(started) => Body::ConnectStarted(started),
+                    Err(problem) => error(problem.code(), problem.to_string()),
+                }
+            });
         }
         Some(Request::FinishConnect(request)) => factory.finish_connect(&request, &connection.binding),
         Some(Request::CancelConnect(request)) => {
@@ -1672,24 +1979,30 @@ async fn handle(
         }
         Some(Request::DismissConnectProposal(request)) => crate::connectors::proposals::dismiss(factory, &request),
         Some(Request::ListConnectChoices(request)) => {
-            return match factory.connect_choices(&request.secret_id).await {
-                Ok(choices) => Body::ConnectChoices(choices),
-                Err(problem) => error(problem.code(), problem.to_string()),
-            };
+            return boxed(move || async move {
+                match factory.connect_choices(&request.secret_id).await {
+                    Ok(choices) => Body::ConnectChoices(choices),
+                    Err(problem) => error(problem.code(), problem.to_string()),
+                }
+            });
         }
         Some(Request::ListQuietCopies(request)) => {
-            return match crate::extensions::agents::provenance::list(factory, &request) {
+            return ready(match crate::extensions::agents::provenance::list(factory, &request) {
                 Ok(copies) => Body::QuietCopies(copies),
                 Err(problem) => error(problem.code(), problem.to_string()),
-            };
+            });
         }
-        Some(Request::DeriveSecret(request)) => factory.derive_secret(&request, "").await.map(|_| ()),
-        Some(Request::DisconnectService(request)) => factory.disconnect_service(&request.secret_id, request.revoke).await,
+        Some(Request::DeriveSecret(request)) => return acked(move || async move { factory.derive_secret(&request, "").await.map(|_| ()) }),
+        Some(Request::DisconnectService(request)) => {
+            return acked(move || async move { factory.disconnect_service(&request.secret_id, request.revoke).await });
+        }
         Some(Request::UseUsageReset(request)) => {
-            return match factory.use_usage_reset(&request.provider_id, &request.account_id, &request.reset_id).await {
-                Ok(answer) => Body::UsageResetAnswer(answer),
-                Err(problem) => error(problem.code(), problem.to_string()),
-            };
+            return boxed(move || async move {
+                match factory.use_usage_reset(&request.provider_id, &request.account_id, &request.reset_id).await {
+                    Ok(answer) => Body::UsageResetAnswer(answer),
+                    Err(problem) => error(problem.code(), problem.to_string()),
+                }
+            });
         }
         // Notifications: `crate::notify`.
         Some(Request::SetActive(request)) => {
@@ -1701,14 +2014,42 @@ async fn handle(
             factory.notifications_reported(&connection.zoom_device, request.notifications());
             Ok(())
         }
-        Some(Request::DismissNotificationsOffer(_)) => factory.dismiss_notifications_offer(&connection.zoom_device).await,
+        Some(Request::DismissNotificationsOffer(_)) => {
+            return acked(move || async move { factory.dismiss_notifications_offer(&connection.zoom_device).await });
+        }
         Some(Request::RegisterNotifications(request)) => crate::notify::push::register(factory, &connection.zoom_device, &request),
         Some(Request::SendTestNotification(_)) => {
             crate::notify::send_test(factory);
             Ok(())
         }
-        None => return error(ErrorCode::UnknownMessage, "unknown message"),
+        None => return ready(error(ErrorCode::UnknownMessage, "unknown message")),
     };
+    ready(acknowledge(result))
+}
+
+fn ready<'a>(body: Body) -> Handling<'a> {
+    Box::pin(std::future::ready(body))
+}
+
+/// A request that waits, made here rather than in `handle`, whose frame
+/// would otherwise keep a place for every such request's future.
+fn boxed<'a, Answering>(answering: impl FnOnce() -> Answering) -> Handling<'a>
+where
+    Answering: std::future::Future<Output = Body> + Send + 'a,
+{
+    Box::pin(answering())
+}
+
+/// A request that waits, answered with Ack or why not; as `boxed`.
+fn acked<'a, Answering>(answering: impl FnOnce() -> Answering) -> Handling<'a>
+where
+    Answering: std::future::Future<Output = Result<(), RequestError>> + Send + 'a,
+{
+    let answering = answering();
+    Box::pin(async move { acknowledge(answering.await) })
+}
+
+fn acknowledge(result: Result<(), RequestError>) -> Body {
     match result {
         Ok(()) => Body::Ack(v1::Ack {}),
         Err(problem) => error(problem.code(), problem.to_string()),
@@ -1727,13 +2068,20 @@ const READS_WAITING: usize = 256;
 struct Reads {
     /// Claktory's data folder, where previews are kept.
     data: PathBuf,
+    /// For files on another computer (ReadFile.computer_id).
+    factory: std::sync::Weak<Factory>,
     running: tokio::task::JoinSet<(u64, Body)>,
     waiting: VecDeque<(u64, v1::ReadFile)>,
 }
 
 impl Reads {
-    fn new(factory: &Factory) -> Reads {
-        Reads { data: factory.home.root().to_owned(), running: tokio::task::JoinSet::new(), waiting: VecDeque::new() }
+    fn new(factory: &Arc<Factory>) -> Reads {
+        Reads {
+            data: factory.home.root().to_owned(),
+            factory: Arc::downgrade(factory),
+            running: tokio::task::JoinSet::new(),
+            waiting: VecDeque::new(),
+        }
     }
 
     /// Starts reading request `id`, or keeps it for when a read ends. The
@@ -1752,7 +2100,8 @@ impl Reads {
 
     fn start(&mut self, id: u64, request: v1::ReadFile) {
         let data = self.data.clone();
-        self.running.spawn(async move { (id, read_file(data, request).await) });
+        let factory = self.factory.clone();
+        self.running.spawn(async move { (id, read_file(data, factory, request).await) });
     }
 
     /// The next read done: its request's id and answer. Waits for ever while
@@ -1774,8 +2123,15 @@ impl Reads {
     }
 }
 
-/// ReadFile's answer, read on a thread of its own.
-async fn read_file(data: PathBuf, request: v1::ReadFile) -> Body {
+/// ReadFile's answer, read on a thread of its own, or by the worker of the
+/// computer it's on.
+async fn read_file(data: PathBuf, factory: std::sync::Weak<Factory>, request: v1::ReadFile) -> Body {
+    if !request.computer_id.is_empty() {
+        let Some(factory) = factory.upgrade() else { return error(ErrorCode::Internal, "Claktory is stopping.".to_owned()) };
+        if !crate::computers::files::uploaded_here(&factory, &request.path) {
+            return Body::FileContent(crate::computers::files::read_there(&factory, &request.computer_id, &request).await);
+        }
+    }
     match tokio::task::spawn_blocking(move || crate::seals::read_requested(&data, &request)).await {
         Ok(content) => Body::FileContent(content),
         Err(problem) => error(ErrorCode::Internal, problem.to_string()),
@@ -1926,7 +2282,7 @@ async fn welcome_outdated_app<S: Stream>(mut socket: Socket<S>, reply_to: u64) -
     let welcome = Welcome { protocol_version: PROTOCOL_VERSION, server_version: SERVER_VERSION.to_owned(), ..Welcome::default() };
     send(&mut socket, reply_to, Body::Welcome(welcome)).await?;
     let workspace = v1::Workspace { version: crate::update::VERSION.to_owned(), ..v1::Workspace::default() };
-    send(&mut socket, 0, Body::Workspace(workspace)).await?;
+    send(&mut socket, 0, Body::Workspace(Box::new(workspace))).await?;
     loop {
         let frame = socket.next().await;
         match read(&mut socket, frame).await? {

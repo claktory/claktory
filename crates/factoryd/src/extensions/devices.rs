@@ -357,7 +357,7 @@ async fn list(factory: Arc<Factory>, _agent: String, _args: ListArgs) -> Result<
     Ok(ToolResult::text(text.trim_end().to_owned(), json!({})))
 }
 
-async fn remove(factory: Arc<Factory>, _agent: String, args: RemoveArgs) -> Result<ToolResult, String> {
+async fn remove(factory: Arc<Factory>, agent: String, args: RemoveArgs) -> Result<ToolResult, String> {
     let wanted = args.device.trim();
     let devices = remote::devices(&factory.home).map_err(|error| format!("Couldn't read the devices: {error}"))?;
     let by_id = devices.iter().find(|device| !device.local && device.id == wanted);
@@ -375,7 +375,7 @@ async fn remove(factory: Arc<Factory>, _agent: String, args: RemoveArgs) -> Resu
         factory.cancel_pairing(&device.id).await.map_err(|error| error.to_string())?;
         return Ok(ToolResult::text(format!("Cancelled adding {}: its code no longer works.", device.name), json!({})));
     }
-    factory.unpair_device(&device.id).await.map_err(|error| error.to_string())?;
+    factory.unpair_device(&device.id, crate::remote::RemovedBy::Agent { agent: &agent }).await.map_err(|error| error.to_string())?;
     Ok(ToolResult::text(format!("Removed {}: it can't connect to Claktory any more.", device.name), json!({})))
 }
 

@@ -88,7 +88,7 @@ CREATE TABLE show_all (project TEXT PRIMARY KEY);
 /// Changes to the schema since `SCHEMA`, in order: database version n+1 has
 /// the first n+1 of them. Older backends (after a rollback) ignore tables they
 /// don't know.
-const MIGRATIONS: [&str; 151] = [
+const MIGRATIONS: [&str; 162] = [
     "
 -- Agents with a run that finished or failed since the person last opened them.
 CREATE TABLE unseen (agent TEXT PRIMARY KEY);
@@ -325,6 +325,17 @@ ALTER TABLE tasks ADD COLUMN folder TEXT;
 ALTER TABLE tasks ADD COLUMN deadline INTEGER;
 ",
     crate::rehide::SCHEMA,
+    crate::proposal_grants::REVIEWED,
+    crate::pipes::BOUND,
+    crate::computers::SCHEMA,
+    crate::computers::checkouts::SCHEMA,
+    crate::proposals::TITLED,
+    crate::extensions::ask::CHOICES,
+    crate::rehide::PIPES,
+    crate::held::SCHEMA,
+    crate::rehide::FREE_PAGES,
+    crate::feed::SCHEMA,
+    crate::extensions::agents::unreached::SCHEMA,
 ];
 
 /// The database held (`Store::db`).
@@ -491,6 +502,9 @@ impl Store {
         let db = Connection::open(path)?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
+        // What's deleted or written over is zeroed, not left in free space
+        // where reading the file's bytes would find it (`crate::rehide`).
+        db.pragma_update(None, "secure_delete", "ON")?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         migrate(&db, SCHEMA, &MIGRATIONS)?;
         Ok(Store { db: Mutex::new(db), run_times: Mutex::new(None), calls: crate::calls::Calls::default() })
@@ -533,51 +547,23 @@ impl Store {
 
     /// Records a message for an agent; returns its id.
     pub(crate) fn add_message(&self, agent: &str, queued: &Queued) -> Result<i64, rusqlite::Error> {
-        let source = source_of(queued.event.as_ref());
-        let (sender, sender_id, summary) = match &queued.event {
-            None => ("", "", ""),
-            Some(event) => (event.from.as_str(), event.id.as_str(), event.summary.as_str()),
-        };
-        let sent_from = queued.sent_from.as_ref().and_then(|from| serde_json::to_string(from).ok());
-        let client_id = Some(queued.client_id.as_str()).filter(|id| !id.is_empty());
-        let attachments = Some(&queued.attachments).filter(|list| !list.is_empty()).and_then(|list| serde_json::to_string(list).ok());
-        let voice = queued.voice.as_ref().and_then(|voice| serde_json::to_string(voice).ok());
-        let checklist_item = queued.checklist_item.as_ref().and_then(|item| serde_json::to_string(item).ok());
-        // An agent's message: where it stands (`extensions::agents::provenance`).
-        let provenance = queued.event.as_ref().and_then(|event| event.provenance.as_ref());
-        let sent = queued.sent.as_ref();
-        let reply_to = provenance.map(|provenance| serde_json::json!(provenance.reply_to).to_string());
-        let intent = provenance.map(|provenance| provenance.intent.as_str());
-        // Sent quietly (`extensions::agents::quiet`): NULL when not.
-        let quiet = provenance.is_some_and(|provenance| provenance.quiet).then_some(1);
-        let origin = queued.origin.as_ref().map(crate::activity::origin::Origin::to_json);
-        let db = self.db();
-        db.execute(
-            "INSERT INTO messages (agent, source, sender, sender_id, summary, text, created, sent_from, client_id, attachments, voice, send_id, sender_run, reply_to, intent, taint, quiet, checklist_item, origin)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
-            params![
-                agent,
-                source,
-                sender,
-                sender_id,
-                summary,
-                queued.text,
-                queued.created,
-                sent_from,
-                client_id,
-                attachments,
-                voice,
-                sent.map(|sent| sent.send_id.as_str()),
-                sent.and_then(|sent| sent.sender_run),
-                reply_to,
-                intent,
-                sent.map(|sent| sent.taint.as_str()),
-                quiet,
-                checklist_item,
-                origin,
-            ],
-        )?;
-        Ok(db.last_insert_rowid())
+        insert_message(&self.db(), agent, queued)
+    }
+
+    /// `add_message`, with what `also` writes in the same transaction:
+    /// both, or neither.
+    pub(crate) fn add_message_with<E: From<rusqlite::Error>>(
+        &self,
+        agent: &str,
+        queued: &Queued,
+        also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), E>,
+    ) -> Result<i64, E> {
+        let mut db = self.db();
+        let transaction = db.transaction()?;
+        let id = insert_message(&transaction, agent, queued)?;
+        also(&transaction)?;
+        transaction.commit()?;
+        Ok(id)
     }
 
     /// A voice message's transcription changed: what was heard, and how.
@@ -885,6 +871,9 @@ impl Store {
             collapsed_projects: value("collapsed_projects")?
                 .map(|ids| ids.lines().filter(|id| !id.is_empty()).map(str::to_owned).collect())
                 .unwrap_or_default(),
+            collapsed_project_groups: value("collapsed_project_groups")?
+                .map(|ids| ids.lines().filter(|id| !id.is_empty()).map(str::to_owned).collect())
+                .unwrap_or_default(),
             projects_collapsed: value("projects_collapsed")?.as_deref() == Some("1"),
             chats_collapsed: value("chats_collapsed")?.as_deref() == Some("1"),
             max_open_panes: value("max_open_panes")?.and_then(|value| value.parse().ok()).unwrap_or(0),
@@ -935,6 +924,8 @@ impl Store {
         let max_open_panes = (state.max_open_panes != 0).then(|| state.max_open_panes.to_string());
         let collapsed_projects =
             (!state.collapsed_projects.is_empty()).then(|| state.collapsed_projects.iter().cloned().collect::<Vec<_>>().join("\n"));
+        let collapsed_project_groups = (!state.collapsed_project_groups.is_empty())
+            .then(|| state.collapsed_project_groups.iter().cloned().collect::<Vec<_>>().join("\n"));
         for (key, value) in [
             ("selected_agent", &state.selected_agent),
             ("focused_project", &state.focused_project),
@@ -943,6 +934,7 @@ impl Store {
             ("chats_collapsed", &chats_collapsed),
             ("max_open_panes", &max_open_panes),
             ("collapsed_projects", &collapsed_projects),
+            ("collapsed_project_groups", &collapsed_project_groups),
         ] {
             if let Some(value) = value {
                 transaction.execute("INSERT INTO state (key, value) VALUES (?1, ?2)", [key, value])?;
@@ -970,6 +962,54 @@ impl Store {
         }
         transaction.commit()
     }
+}
+
+/// Records `queued` for `agent` in `db`: its id.
+fn insert_message(db: &Connection, agent: &str, queued: &Queued) -> Result<i64, rusqlite::Error> {
+    let source = source_of(queued.event.as_ref());
+    let (sender, sender_id, summary) = match &queued.event {
+        None => ("", "", ""),
+        Some(event) => (event.from.as_str(), event.id.as_str(), event.summary.as_str()),
+    };
+    let sent_from = queued.sent_from.as_ref().and_then(|from| serde_json::to_string(from).ok());
+    let client_id = Some(queued.client_id.as_str()).filter(|id| !id.is_empty());
+    let attachments = Some(&queued.attachments).filter(|list| !list.is_empty()).and_then(|list| serde_json::to_string(list).ok());
+    let voice = queued.voice.as_ref().and_then(|voice| serde_json::to_string(voice).ok());
+    let checklist_item = queued.checklist_item.as_ref().and_then(|item| serde_json::to_string(item).ok());
+    // An agent's message: where it stands (`extensions::agents::provenance`).
+    let provenance = queued.event.as_ref().and_then(|event| event.provenance.as_ref());
+    let sent = queued.sent.as_ref();
+    let reply_to = provenance.map(|provenance| serde_json::json!(provenance.reply_to).to_string());
+    let intent = provenance.map(|provenance| provenance.intent.as_str());
+    // Sent quietly (`extensions::agents::quiet`): NULL when not.
+    let quiet = provenance.is_some_and(|provenance| provenance.quiet).then_some(1);
+    let origin = queued.origin.as_ref().map(crate::activity::origin::Origin::to_json);
+    db.execute(
+        "INSERT INTO messages (agent, source, sender, sender_id, summary, text, created, sent_from, client_id, attachments, voice, send_id, sender_run, reply_to, intent, taint, quiet, checklist_item, origin)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+        params![
+            agent,
+            source,
+            sender,
+            sender_id,
+            summary,
+            queued.text,
+            queued.created,
+            sent_from,
+            client_id,
+            attachments,
+            voice,
+            sent.map(|sent| sent.send_id.as_str()),
+            sent.and_then(|sent| sent.sender_run),
+            reply_to,
+            intent,
+            sent.map(|sent| sent.taint.as_str()),
+            quiet,
+            checklist_item,
+            origin,
+        ],
+    )?;
+    Ok(db.last_insert_rowid())
 }
 
 /// How messages.source names who a message is from.

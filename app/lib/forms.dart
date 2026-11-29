@@ -11,6 +11,7 @@ import 'characters/character.dart';
 import 'backend.dart';
 import 'explorer.dart' show shortPath;
 import 'approve_elsewhere.dart' show approvesElsewhere, browserElsewhereText;
+import 'computers.dart' show ComputerField;
 import 'controls.dart';
 import 'decision.dart' show QuietLink;
 import 'extension_about.dart' show hasExtensionView;
@@ -1725,6 +1726,7 @@ class _AgentFields extends StatelessWidget {
     this.projectNote,
     this.defaultPrompt = '',
     this.lead,
+    this.computer,
     this.fallback,
     this.appearance,
     required this.close,
@@ -1771,6 +1773,10 @@ class _AgentFields extends StatelessWidget {
 
   /// The Lead field, under where it works; only an existing agent has it.
   final Widget? lead;
+
+  /// The Computer field, under where it works, once this Claktory has
+  /// another computer ([ComputerField]).
+  final Widget? computer;
 
   /// The Fallback model field, under the model; only an existing agent
   /// has it.
@@ -1923,6 +1929,7 @@ class _AgentFields extends StatelessWidget {
           ),
         ),
         _where(context, pair),
+        ?computer,
         ?lead,
       ],
     );
@@ -2150,11 +2157,15 @@ class CreateAgentForm extends StatefulWidget {
     super.key,
     required this.projectId,
     required this.close,
+    this.computerId = '',
   });
 
   /// The project it's created in. New agents always go in a project.
   final String projectId;
   final VoidCallback close;
+
+  /// The computer chosen before the form opened; empty for Claktory's own.
+  final String computerId;
 
   @override
   State<CreateAgentForm> createState() => _CreateAgentFormState();
@@ -2166,6 +2177,9 @@ class _CreateAgentFormState extends State<CreateAgentForm> with _Submitting {
   final _prompt = TextEditingController();
   late var _project = widget.projectId;
   var _folder = '';
+
+  /// The computer it works on; empty for Claktory's own.
+  late var _computer = widget.computerId;
   var _model = '';
   var _effort = '';
   String? _color;
@@ -2187,6 +2201,7 @@ class _CreateAgentFormState extends State<CreateAgentForm> with _Submitting {
         CreateAgent(
           projectId: _project,
           folderId: _folder,
+          computerId: _computer,
           name: name,
           role: _role.text.trim(),
           prompt: _prompt.text.trim(),
@@ -2242,6 +2257,13 @@ class _CreateAgentFormState extends State<CreateAgentForm> with _Submitting {
               onSubmit: _submit,
               offerDefault: true,
               offerWorkspace: false,
+              computer: workspace.computers.isEmpty
+                  ? null
+                  : ComputerField(
+                      workspace: workspace,
+                      value: _computer,
+                      onChanged: (id) => setState(() => _computer = id),
+                    ),
               close: widget.close,
             ),
           ],
@@ -2333,6 +2355,9 @@ class _AgentSettingsFormState extends State<AgentSettingsForm>
   );
   late var _project = widget.agent.projectId;
   late var _folder = widget.agent.folderId;
+
+  /// The computer it works on, as chosen here; empty for Claktory's own.
+  late var _computer = widget.agent.computerId;
   late var _model = widget.agent.model;
   late var _effort = widget.agent.effort;
   late var _color = widget.agent.color;
@@ -2512,7 +2537,10 @@ class _AgentSettingsFormState extends State<AgentSettingsForm>
     return null;
   }
 
-  bool get _changed => _changes() != null || _extensionChanges().isNotEmpty;
+  bool get _changed =>
+      _changes() != null ||
+      _extensionChanges().isNotEmpty ||
+      _computer != widget.agent.computerId;
 
   void _submit() {
     if (!_changed || _name.text.trim().isEmpty || submitting) return;
@@ -2538,6 +2566,9 @@ class _AgentSettingsFormState extends State<AgentSettingsForm>
         await backend.updateAgent(
           UpdateAgent(agentId: id, extension_8: change),
         );
+      }
+      if (_computer != widget.agent.computerId) {
+        await backend.placeAgent(id, _computer);
       }
     }
 
@@ -2730,6 +2761,17 @@ class _AgentSettingsFormState extends State<AgentSettingsForm>
                       if (candidate.id == agent.id) candidate.defaultPrompt,
                   ].firstOrNull ??
                   agent.defaultPrompt,
+              computer:
+                  workspace.computers.isEmpty &&
+                      _current.computerId.isEmpty &&
+                      !_current.hasPlacement()
+                  ? null
+                  : ComputerField(
+                      workspace: workspace,
+                      agent: _current,
+                      value: _computer,
+                      onChanged: (id) => setState(() => _computer = id),
+                    ),
               lead: Field(
                 label: 'Lead',
                 note:
@@ -2969,6 +3011,9 @@ class _ExtensionSettings extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    bool unless(ExtensionOption option) =>
+        option.includesProjectUnless.isNotEmpty &&
+        value(option.includesProjectUnless).on;
     final palette = Palette.of(context);
     return LayoutBuilder(
       builder: (context, constraints) => Container(
@@ -3023,7 +3068,16 @@ class _ExtensionSettings extends StatelessWidget {
                         description: option.description,
                         workspace: workspace,
                         hidden: agentId,
-                        alwaysIn: option.includesProject ? projectId : null,
+                        // While its switch says otherwise, its own
+                        // project's agents don't all count here: they're
+                        // chosen elsewhere, so they're left out.
+                        alwaysIn: option.includesProject && !unless(option)
+                            ? projectId
+                            : null,
+                        outside: option.includesProject && unless(option)
+                            ? projectId
+                            : null,
+                        onlyIn: option.withinProject ? projectId : null,
                         chosen: value(option.id).agentIds,
                         onChanged: (ids) =>
                             onOption(option.id, OptionValue(agentIds: ids)),
@@ -3337,6 +3391,8 @@ class AgentListField extends StatefulWidget {
     required this.workspace,
     this.hidden = '',
     this.alwaysIn,
+    this.onlyIn,
+    this.outside,
     this.always = const {},
     required this.chosen,
     required this.onChanged,
@@ -3347,6 +3403,13 @@ class AgentListField extends StatefulWidget {
   final Workspace workspace;
   final String hidden;
   final String? alwaysIn;
+
+  /// The one project whose agents can be chosen; one listed from elsewhere
+  /// doesn't count, so it isn't shown.
+  final String? onlyIn;
+
+  /// The project whose agents can't be chosen here, nor count here.
+  final String? outside;
   final Set<String> always;
   final List<String> chosen;
   final ValueChanged<List<String>> onChanged;
@@ -3365,6 +3428,10 @@ class _AgentListFieldState extends State<AgentListField> {
   bool _inProject(Agent agent) =>
       widget.alwaysIn != null && agent.projectId == widget.alwaysIn;
 
+  bool _choosable(Agent agent) =>
+      (widget.onlyIn == null || agent.projectId == widget.onlyIn) &&
+      (widget.outside == null || agent.projectId != widget.outside);
+
   /// Agents that count without being chosen, and can't be taken out.
   bool _fixed(Agent agent) =>
       _inProject(agent) || widget.always.contains(agent.id);
@@ -3372,10 +3439,10 @@ class _AgentListFieldState extends State<AgentListField> {
   void _toggle(Agent agent) {
     final chosen = widget.chosen.toSet();
     if (!chosen.remove(agent.id)) chosen.add(agent.id);
-    // Kept in the sidebar's order.
+    // Kept in the sidebar's order, without any that couldn't count.
     widget.onChanged([
       for (final other in widget.workspace.agents)
-        if (chosen.contains(other.id)) other.id,
+        if (chosen.contains(other.id) && _choosable(other)) other.id,
     ]);
   }
 
@@ -3384,7 +3451,9 @@ class _AgentListFieldState extends State<AgentListField> {
     final palette = Palette.of(context);
     final chosen = [
       for (final agent in widget.workspace.agents)
-        if (widget.chosen.contains(agent.id) && agent.id != widget.hidden)
+        if (widget.chosen.contains(agent.id) &&
+            agent.id != widget.hidden &&
+            _choosable(agent))
           agent,
     ];
     return Column(
@@ -3441,7 +3510,8 @@ class _AgentListFieldState extends State<AgentListField> {
                           Expanded(
                             child: chosen.isEmpty
                                 ? Text(
-                                    widget.alwaysIn != null
+                                    widget.alwaysIn != null ||
+                                            widget.outside != null
                                         ? 'No one outside its project'
                                         : 'No one',
                                     style: TypeScale.of(context).body
@@ -3489,7 +3559,8 @@ class _AgentListFieldState extends State<AgentListField> {
     for (final (id, name, inPlace) in places) {
       final agents = [
         for (final agent in workspace.agents)
-          if (inPlace(agent) && agent.id != widget.hidden) agent,
+          if (inPlace(agent) && agent.id != widget.hidden && _choosable(agent))
+            agent,
       ];
       if (agents.isEmpty) continue;
       final own = widget.alwaysIn != null && id == widget.alwaysIn;

@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::errors::{AgentError, AgentFailure, Error};
-use crate::secrets::{Redaction, Redactor, SAVE_MOST, SaveAs, SecretUse, SecretVariable, Secrets, StreamRedactor};
+use crate::secrets::{Length, Redaction, Redactor, SAVE_MOST, SaveAs, SecretUse, SecretVariable, Secrets, StreamRedactor};
 use crate::text::{utf16_head, utf16_len, utf16_tail};
 use crate::tools::asking::Guard;
 use crate::tools::task_logs;
@@ -66,6 +66,8 @@ const POLL: Duration = Duration::from_millis(100);
 
 /// How much of a background task's output its finishing event carries.
 const FINISHED_TAIL: usize = 4_000;
+/// The most of a log read for its last FINISHED_TAIL characters.
+const TAIL_READ_MOST: u64 = 16 * 1024 * 1024;
 
 /// Lets bash run commands in the background. Each task writes its output
 /// straight to `<dir>/<id>.log` and its exit code to `<dir>/<id>.status`, so
@@ -200,8 +202,18 @@ impl Task {
         };
         let tail = log_tail(&self.log, redactor);
         let seconds = (self.started > 0).then(|| crate::clock::now_ms().saturating_sub(self.started) as f64 / 1000.0);
-        Finished { id: self.id, command: self.command, log: self.log, status, tail, seconds }
+        let short = short_command(&self.command, redactor);
+        Finished { id: self.id, command: self.command, short, log: self.log, status, tail, seconds }
     }
+}
+
+/// A command's first line for people (`Finished::short`): its values
+/// hidden, cut to 80 UTF-16 units, with "…" when there's more.
+pub fn short_command(command: &str, redactor: &Redactor) -> String {
+    let first = command.lines().next().unwrap_or_default();
+    let quoted = redactor.quote(first, Length::Utf16(80));
+    let more = quoted.cut || first.len() < command.trim_end().len();
+    if more { format!("{}…", quoted.text) } else { quoted.text }
 }
 
 /// A background task that ended.
@@ -209,6 +221,9 @@ impl Task {
 pub struct Finished {
     pub id: String,
     pub command: String,
+    /// Its first line for people, its values hidden, cut to 80 UTF-16
+    /// units, with "…" when there's more.
+    pub short: String,
     pub log: PathBuf,
     /// "exit 0", "signal SIGTERM", "timed out"…
     pub status: String,
@@ -229,10 +244,7 @@ impl Finished {
 
     /// One line for people.
     pub fn summary(&self) -> String {
-        let command = self.command.lines().next().unwrap_or_default();
-        let short = utf16_head(command, 80);
-        let more = if short.len() < self.command.trim_end().len() { "…" } else { "" };
-        format!("{} finished ({}): {short}{more}", self.id, self.ended())
+        format!("{} finished ({}): {}", self.id, self.ended(), self.short)
     }
 
     /// What the agent is told.
@@ -270,14 +282,13 @@ pub fn took(seconds: f64) -> String {
 const TASK_WRAPPER: &str = r#"bash --noprofile --norc -e -o pipefail -c "$1"; echo $? > "$2""#;
 
 /// As TASK_WRAPPER, for a command with secrets: its output goes to the log
-/// through the filter ($3 and its arguments), which hides their values; the
-/// values the filter gets aren't the command's.
+/// through the filter ($3 and its arguments), which hides their values. The
+/// values to hide come on the wrapper's standard input, one line that `cat`
+/// passes to the filter first, never in an environment another process of
+/// the person's could read; the command's own input is /dev/null.
 #[cfg(unix)]
-const FILTERED_TASK_WRAPPER: &str = concat!(
-    r#"( unset "#,
-    "CLAKTORY_REDACT",
-    r#"; exec bash --noprofile --norc -e -o pipefail -c "$1" ) 2>&1 | "${@:3}"; echo "${PIPESTATUS[0]}" > "$2""#
-);
+const FILTERED_TASK_WRAPPER: &str =
+    r#"{ cat; exec bash --noprofile --norc -e -o pipefail -c "$1" </dev/null 2>&1; } | "${@:3}"; echo "${PIPESTATUS[0]}" > "$2""#;
 
 /// When this computer last started, in ms since 1970; None if unknown.
 pub fn boot_time_ms() -> Option<u64> {
@@ -337,17 +348,29 @@ async fn capped(task: &Task) {
 
 /// The last FINISHED_TAIL characters of a log, reading only its end, with
 /// secrets hidden (before it's cut, so a value the cut would split is too).
+/// Values hidden as short labels shrink what's read, so it reads more until
+/// that's enough, up to `TAIL_READ_MOST`.
 fn log_tail(path: &Path, redactor: &Redactor) -> String {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut file) = std::fs::File::open(path) else { return String::new() };
     let length = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
-    let start = length.saturating_sub(FINISHED_TAIL as u64 * 4 + redactor.longest() as u64);
-    let mut bytes = Vec::new();
-    if file.seek(SeekFrom::Start(start)).and_then(|_| file.read_to_end(&mut bytes)).is_err() {
-        return String::new();
+    let mut read = FINISHED_TAIL as u64 * 4 + 2 * redactor.longest() as u64;
+    loop {
+        let start = length.saturating_sub(read);
+        let mut bytes = Vec::new();
+        if file.seek(SeekFrom::Start(start)).and_then(|_| file.read_to_end(&mut bytes)).is_err() {
+            return String::new();
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        if start == 0 {
+            return redactor.quote_end(&text, Length::Utf16(FINISHED_TAIL)).text;
+        }
+        let quoted = redactor.quote_end_of_cut(&text, Length::Utf16(FINISHED_TAIL));
+        if quoted.cut || read >= TAIL_READ_MOST {
+            return quoted.text;
+        }
+        read *= 2;
     }
-    let text = String::from_utf8_lossy(&bytes);
-    utf16_tail(&redactor.redact(&text), FINISHED_TAIL).to_owned()
 }
 
 /// Removes the folder of a command's secret files, if it has one.
@@ -401,6 +424,18 @@ impl Injected<'_> {
                 task,
                 started,
             });
+        }
+    }
+
+    /// As a foreground command ended (`pid`, its process group): stops
+    /// what it left running when that may not keep its secrets.
+    fn ended(&self, command: &str, pid: u32) {
+        if let Some(secrets) = self.secrets
+            && !self.names.is_empty()
+            && let Some(outlives) = &secrets.outlives
+            && !outlives(&secrets.agent, &self.names, command)
+        {
+            stop_group(pid);
         }
     }
 }
@@ -724,6 +759,7 @@ pub async fn run(
     let (child, pid) = spawn(cwd, &args.command, &environment)?;
     let guard = Guard::watch(pid, "", None);
     let ended = collect(child, pid, Some(foreground_timeout(args.timeout)), cancel, update, &injected.redactor).await?;
+    injected.ended(&args.command, pid);
     drop(files);
     injected.used(&args.command, None, started);
     let truncated = if ended.characters > utf16_len(&ended.tail) { "[Earlier output truncated]\n" } else { "" };
@@ -838,6 +874,7 @@ async fn run_saving(
     if stopped.is_some() {
         kill_group(pid, SIGKILL);
     }
+    injected.ended(&args.command, pid);
     drop(files);
     injected.used(&args.command, None, started);
     let status = exit.unwrap_or_default();
@@ -1156,6 +1193,7 @@ async fn run_logged(
     if stopped.is_some() {
         kill_group(pid, SIGKILL);
     }
+    injected.ended(&args.command, pid);
     read_more(&mut reader, &mut decoder, &mut redactor, &mut captured, update)?;
     let mut rest = redactor.push(&decoder.end());
     rest.push_str(&redactor.finish());
@@ -1171,12 +1209,18 @@ async fn run_logged(
     let (exit_code, exit_signal) = match recorded {
         Some(code) if code > 128 => (None, Some(signal_name(code - 128))),
         Some(code) => (Some(code), None),
-        None => (None, exit_signal(&status)),
+        // Its shell recorded nothing: what ran it (a sandbox that couldn't
+        // start, say) ended first, and says how.
+        None => match exit_signal(&status) {
+            Some(signal) => (None, Some(signal)),
+            None => (status.code(), None),
+        },
     };
     let state = match (stopped, &exit_signal, exit_code) {
         (Some(reason), _, _) => reason.to_owned(),
         (None, Some(signal), _) => ended_text(signal),
-        (None, None, code) => format!("exit {}", code.unwrap_or_default()),
+        (None, None, Some(code)) => format!("exit {code}"),
+        (None, None, None) => "not run".to_owned(),
     };
     // Short output comes back whole and its log goes; longer, the log stays
     // for the agent to read (its name then isn't reused).
@@ -1296,12 +1340,20 @@ fn spawn_wrapped(
             .args(["--noprofile", "--norc", "-c", wrapper, "factory-task", script])
             .arg(log.with_extension("status"))
             .envs(environment.iter().map(|(name, value)| (name, value.as_str())));
-        if let Some((program, values)) = filter {
-            command.args(program).env(crate::secrets::FILTER_VALUES, values.as_str());
+        if let Some((program, _)) = &filter {
+            command.args(*program);
         }
-        command.current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::from(file.try_clone()?)).stderr(Stdio::from(file)).process_group(0);
-        let child = command.spawn()?;
+        let input = if filter.is_some() { Stdio::piped() } else { Stdio::null() };
+        command.current_dir(cwd).stdin(input).stdout(Stdio::from(file.try_clone()?)).stderr(Stdio::from(file)).process_group(0);
+        let mut child = command.spawn()?;
         let pid = child.id().ok_or_else(|| std::io::Error::other("the shell was spawned without a pid"))?;
+        if let (Some((_, values)), Some(mut input)) = (filter, child.stdin.take()) {
+            tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                let _ = input.write_all(values.as_bytes()).await;
+                let _ = input.write_all(b"\n").await;
+            });
+        }
         (child, pid)
     };
     Guard::watch(pid, agent, Some(told));
@@ -1460,4 +1512,38 @@ async fn collect(
         exit_signal,
         state,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn variable(name: &str, value: String) -> SecretVariable {
+        SecretVariable { secret: name.into(), variable: name.into(), value: Zeroizing::new(value), file: false, public: false, binary: false }
+    }
+
+    /// Long values hidden as short labels shrink what was read, so the
+    /// shown tail can reach back to where the read began, maybe inside a
+    /// value: no piece of it shows, wherever the read or a cut after it
+    /// falls in the value.
+    #[test]
+    fn a_log_s_tail_shows_no_piece_of_a_value_its_read_began_in() {
+        let value: String = (0..200u32).map(|at| char::from(b"QZJ7wvq3KpL9mRt2YbNHcxe5"[(at * 7 % 24) as usize])).collect();
+        let long = "G".repeat(600);
+        let redactor = Redactor::new(&[variable("SHORT", value.clone()), variable("LONG", long.clone())]);
+        let longest = redactor.longest();
+        let dir = tempfile::tempdir().expect("dir");
+        let log = dir.path().join("task.log");
+        for window in (0..4).map(|values| FINISHED_TAIL * 4 + values * longest) {
+            for cut in [0, longest] {
+                let after = window - cut - 5 - value.len();
+                let printed = format!("{}{value}{}{}", "x".repeat(30_000), "z".repeat(after % long.len()), long.repeat(after / long.len()));
+                std::fs::write(&log, printed).expect("write");
+                let tail = log_tail(&log, &redactor);
+                assert!(tail.ends_with("[secret LONG/LONG]") || after < long.len(), "{window} {cut}: {tail}");
+                assert!(tail.contains("[secret SHORT/SHORT]"), "{window} {cut}: it read too little to show the value: {tail}");
+                assert!(!tail.contains(&value[value.len() - 8..]), "{window} {cut}: a piece of the value shows: {tail}");
+            }
+        }
+    }
 }

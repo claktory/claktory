@@ -389,6 +389,37 @@ async fn a_task_from_before_the_computer_restarted_has_ended_whatever_has_its_pi
     assert_eq!(done.summary(), "task-1 finished (the computer restarted): cargo build");
 }
 
+// The summary's 80 UTF-16 units cut the command after its value is
+// hidden, so a value across the cut shows no piece of itself.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_finished_tasks_summary_shows_no_piece_of_a_value_across_its_cut() {
+    use factory_agent::tools::bash::boot_time_ms;
+    const VALUE: &str = "QZJ7wvq3KpL9mRt2YbNH";
+    let boot = boot_time_ms().expect("this computer's boot time");
+    let variable = factory_agent::SecretVariable {
+        secret: "AWS".into(),
+        variable: "AWS_SECRET".into(),
+        value: zeroize::Zeroizing::new(VALUE.into()),
+        file: false,
+        public: false,
+        binary: false,
+    };
+    let redaction = factory_agent::Redaction::new(factory_agent::Redactor::new(&[variable]));
+    for before in [2, 10, 18] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("task-1.log");
+        std::fs::write(&log, "").expect("log");
+        let command = format!("echo {}{VALUE} done", "x".repeat(80 - 5 - before));
+        // SAFETY: getpgrp has no preconditions.
+        let pid = unsafe { libc::getpgrp() } as u32;
+        let task = factory_agent::Task { id: "task-1".into(), command, pid, log, started: boot - 60_000, folder: Default::default(), deadline: 0 };
+        let done = tokio::time::timeout(HANG, task.wait_detached(&redaction)).await.expect("at once");
+        let summary = done.summary();
+        assert!(summary.ends_with('…') && !summary.contains(&VALUE[..2]), "{before}: {summary}");
+    }
+}
+
 /// A shell loop that waits for `file` to appear, checking every 0.1 s, but
 /// for a minute at most: a test that fails, or ends, first never leaves it
 /// running.
@@ -633,6 +664,34 @@ async fn copying_a_repository_the_agent_works_in_or_reads_is_refused() {
     assert_eq!(error.failure().map(AgentFailure::kind), Some("bash-copies-repository"));
     assert!(error.to_string().contains("Claktory's Own checkout extension") && error.to_string().contains("git archive HEAD"), "{error}");
     assert!(!work.join("copy").exists());
+}
+
+#[test]
+fn the_scripts_a_command_runs_are_its_paths_and_its_interpreters_scripts() {
+    use factory_agent::tools::checks::scripts;
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(cwd.join("ops")).unwrap();
+    let at = |path: &str| cwd.join(path);
+    let cases: [(&str, Vec<std::path::PathBuf>); 14] = [
+        ("./deploy.sh --prod", vec![at("deploy.sh")]),
+        ("bin/tool > log 2>&1", vec![at("bin/tool")]),
+        ("python3 job.py --fast", vec![at("job.py")]),
+        ("python3.12 -u job.py", vec![at("job.py")]),
+        ("bash -e -o pipefail run.sh", vec![at("run.sh")]),
+        ("FOO=1 env -i BAR=2 node server.js", vec![at("server.js")]),
+        ("deno run --allow-net main.ts", vec![at("main.ts")]),
+        ("source env.sh && ./go", vec![at("env.sh"), at("go")]),
+        ("cd ops && sh deploy.sh; ./deploy.sh", vec![at("ops/deploy.sh")]),
+        ("make && ../up.sh", vec![dir.path().parent().unwrap().canonicalize().unwrap().join("up.sh")]),
+        ("bash -c './hidden.sh'", Vec::new()),
+        ("python3 -c 'print(1)'", Vec::new()),
+        ("node -e 'run()' other.js", Vec::new()),
+        ("aws s3 ls | grep logs", Vec::new()),
+    ];
+    for (command, expected) in cases {
+        assert_eq!(scripts(command, &cwd), expected, "{command}");
+    }
 }
 
 #[tokio::test]

@@ -9,6 +9,7 @@ import 'package:factory_app/highlights.dart' show HighlightStore;
 import 'package:factory_app/inbox.dart';
 import 'package:factory_app/keep_awake_card.dart'
     show KeepAwakeCard, keepAwakeAnswered;
+import 'package:factory_app/name_role_line.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/scope.dart';
 import 'package:factory_app/settings_shell.dart'
@@ -211,16 +212,22 @@ void main() {
         find.text("Keep your agents working while you're away?"),
         findsOneWidget,
       );
+      // Its head names the Mac; the question once under it, and what a
+      // yes does once it's opened.
       expect(
-        find.text(
-          'Agents keep working while this Mac is plugged in with its lid open.',
+        find.byWidgetPredicate(
+          (w) => w is NameRoleLine && w.name == 'This MacBook',
         ),
         findsOneWidget,
       );
+      const does =
+          'Agents keep working while this Mac is plugged in with its lid open.';
+      expect(find.text(does), findsNothing);
       await tester.tap(
         find.text("Keep your agents working while you're away?"),
       );
       await settle(tester);
+      expect(find.text(does), findsOneWidget);
       expect(
         find.text(
           'You can change this in Settings → General.',
@@ -342,6 +349,21 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('a Linux computer is "this computer", never "this Mac"', (
+    tester,
+  ) async {
+    await _settings(
+      tester,
+      _workspace(KeepAwake(available: true, laptop: true))..os = 'linux',
+    );
+    expect(
+      find.text('Keep this computer awake while agents work'),
+      findsOneWidget,
+    );
+    expect(find.text(_label), findsNothing);
+    expect(find.text(_note), findsOneWidget);
+  });
+
   testWidgets('a refused answer says why in the card', (tester) async {
     final harness = Harness(
       _workspace(KeepAwake(available: true, laptop: true, ask: true)),
@@ -373,6 +395,12 @@ void main() {
     await harness.show(tester, size: const Size(1200, 900));
     await settle(tester);
     harness.page.value = AppPage.inbox;
+    await settle(tester);
+    expect(
+      find.byWidgetPredicate((w) => w is NameRoleLine && w.name == 'Studio'),
+      findsOneWidget,
+    );
+    await tester.tap(find.text("Keep your agents working while you're away?"));
     await settle(tester);
     expect(
       find.text(

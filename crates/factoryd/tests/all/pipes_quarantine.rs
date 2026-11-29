@@ -397,3 +397,19 @@ async fn a_liaison_sends_a_file_the_person_attached_to_it_and_nothing_else() {
     })
     .await;
 }
+
+/// A liaison uses no secrets, but a value in the vault that reaches it (a
+/// file in its inbox, say) is hidden from it all the same.
+#[tokio::test]
+async fn a_liaison_sees_a_vault_value_hidden() {
+    let (dir, _factory, mut client, mut view, _pipe, _models) = with_liaison().await;
+    aws(&mut client, &mut view).await;
+    let inbox = inbox(&dir);
+    std::fs::create_dir_all(&inbox).expect("its inbox");
+    let file = inbox.join("note.txt");
+    std::fs::write(&file, "The key is wJalrXUtnFEMI-K7MDENG.\n").expect("a note");
+
+    let args = serde_json::json!({"path": file}).to_string();
+    let read = call(&mut client, &mut view, "liaison", "read_file", &args).await;
+    assert!(read.contains("[secret AWS/AWS_SECRET]") && !read.contains("wJalrXUtnFEMI"), "{read}");
+}

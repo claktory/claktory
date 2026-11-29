@@ -190,6 +190,8 @@ fn described(factory: Option<&Factory>, body: &Body) -> Described {
         | Body::LoadEntries(_)
         | Body::DiffReviewFile(_)
         | Body::ResolveAgentPaths(_)
+        // Carried to another Claktory, which records what it does.
+        | Body::LinkRequest(_)
         | Body::StartUpload(_)
         | Body::UploadChunk(_)
         | Body::FinishUpload(_)
@@ -227,6 +229,7 @@ fn described(factory: Option<&Factory>, body: &Body) -> Described {
         | Body::ListMonitors(_)
         | Body::ListMonitorHistory(_)
         | Body::SetPipeGroupCollapsed(_)
+        | Body::SetProjectGroupCollapsed(_)
         | Body::PaneOpened(_)
         | Body::ListBranches(_)
         | Body::RefreshModels(_)
@@ -268,14 +271,19 @@ fn described(factory: Option<&Factory>, body: &Body) -> Described {
         | Body::RestoreArrangement(_)
         | Body::DismissAllowNotice(_)
         | Body::DismissNotificationsOffer(_)
+        | Body::DismissMacBrowserOffer(_)
         | Body::ReattachThread(_)
         | Body::SetPipeGroup(_)
+        | Body::SetProjectGroup(_)
+        | Body::MoveProjectGroup(_)
         | Body::PinApp(_)
         | Body::PinAgent(_)
         | Body::UnpinAgent(_)
         | Body::ArrangeAgent(_)
         | Body::SetFocusMode(_)
-        | Body::SetFocusLayout(_) => Described::Nothing,
+        | Body::SetFocusLayout(_)
+        | Body::SetAnswerHold(_)
+        | Body::UndoAnswer(_) => Described::Nothing,
 
         // Opened: noted once in the session.
         Body::SelectAgent(request) => Described::Opened(agent_place(&request.agent_id), names.agent(&request.agent_id)),
@@ -778,6 +786,24 @@ fn described(factory: Option<&Factory>, body: &Body) -> Described {
             )
         }
 
+        // Computers agents are placed on.
+        Body::AddComputer(request) if !request.computer_id.is_empty() => {
+            row("computer-code", "Made a new code to join a computer", settings("computers"))
+        }
+        Body::AddComputer(_) => row("computer-add", "Added a computer for agents", settings("computers")),
+        Body::RemoveComputer(_) => row("computer-remove", "Removed a computer", settings("computers")),
+        Body::JoinComputerOverSsh(_) => row("computer-ssh", "Started joining a computer over ssh", settings("computers")),
+        Body::PlaceAgent(request) => {
+            let name = names.agent(&request.agent_id);
+            let line = match request.computer_id.as_str() {
+                "" => format!("Brought {name} back to this computer"),
+                _ => format!("Moved {name} to another computer"),
+            };
+            Described::Row(
+                Entry::new(format!("place:{}", request.agent_id), line).bold([name]).at(Place::new(Kind::AgentSettings, &request.agent_id)),
+            )
+        }
+
         // Devices and the account.
         Body::CreatePairing(_) => row("pairing", "Made a code to add a device", settings("devices")),
         Body::ShowPairingCode(_) => row("pairing-show", "Showed a code to add a device", settings("devices")),
@@ -962,6 +988,12 @@ fn described(factory: Option<&Factory>, body: &Body) -> Described {
         }
         Body::RenamePipeGroup(_) => row("pipe-group-rename", "Renamed a pipe group", Place::default()),
         Body::DeletePipeGroup(_) => row("pipe-group-delete", "Deleted a pipe group", Place::default()),
+        Body::CreateProjectGroup(request) => {
+            let name = request.name.clone();
+            Described::Row(Entry::new("project-group", format!("Made the project group {name}")).bold([name]))
+        }
+        Body::RenameProjectGroup(_) => row("project-group-rename", "Renamed a project group", Place::default()),
+        Body::DeleteProjectGroup(_) => row("project-group-delete", "Deleted a project group", Place::default()),
         Body::SharePipeWebsite(request) => {
             let name = request.name.clone();
             Described::Row(Entry::new(format!("share:{name}"), format!("Shared the website {name} through a pipe")).bold([name]))
@@ -1066,6 +1098,10 @@ fn described(factory: Option<&Factory>, body: &Body) -> Described {
             })
         }
         Body::ClearBrowserLog(_) => row("browser-log-clear", "Cleared the browser's log", Place::default()),
+        Body::SetUpMacBrowser(_) => row("mac-browser", "Set up the browser on this Mac", settings("claktory's browser")),
+        Body::CancelMacBrowserSetup(_) => row("mac-browser", "Cancelled setting up the browser on this Mac", settings("claktory's browser")),
+        Body::RemoveMacBrowser(_) => row("mac-browser", "Removed the browser from this Mac", settings("claktory's browser")),
+        Body::TestMacBrowserAgain(_) => row("mac-browser", "Tested the browser on this Mac again", settings("claktory's browser")),
         Body::SetBrowserHours(request) if request.agent_id.is_empty() => {
             row("browser-hours", "Changed browser hours", settings("claktory's browser"))
         }
@@ -1134,6 +1170,7 @@ mod tests {
         "CheckRecoveryKey",
         "CloseAppView",
         "DismissAllowNotice",
+        "DismissMacBrowserOffer",
         "DiffReviewFile",
         "DismissNotificationsOffer",
         "DmAck",
@@ -1150,6 +1187,7 @@ mod tests {
         "GetHistoryEvents",
         "GetHistoryOverview",
         "Hello",
+        "LinkRequest",
         "ListAppFiles",
         "ListBranches",
         "ListBrowserLog",
@@ -1170,6 +1208,7 @@ mod tests {
         "LoadEntries",
         "LoadPipeMessages",
         "LoadUsage",
+        "MoveProjectGroup",
         "OpenPanel",
         "PaneOpened",
         "PinAgent",
@@ -1191,6 +1230,7 @@ mod tests {
         "SetActive",
         "SetAgentBrowserLocale",
         "SetAgentCollapsed",
+        "SetAnswerHold",
         "SetFocusLayout",
         "SetFocusMode",
         "SetFolderCollapsed",
@@ -1200,11 +1240,14 @@ mod tests {
         "SetPipeGroupCollapsed",
         "SetPresentation",
         "SetProjectCollapsed",
+        "SetProjectGroup",
+        "SetProjectGroupCollapsed",
         "SetZoom",
         "ShowAllFiles",
         "SkipAccountSignIn",
         "StartUpload",
         "TranscribeAudio",
+        "UndoAnswer",
         "UnpinAgent",
         "UploadChunk",
         "WatchFiles",

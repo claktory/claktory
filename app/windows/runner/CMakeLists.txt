@@ -9,6 +9,7 @@ add_library(claktory_core STATIC
   "core/json.cpp"
   "core/launcher_plan.cpp"
   "core/links.cpp"
+  "core/media.cpp"
   "core/window_geometry.cpp"
 )
 apply_standard_settings(claktory_core)
@@ -37,6 +38,7 @@ add_executable(${BINARY_NAME} WIN32
   "sight_channel.cpp"
   "toast_activator.cpp"
   "utils.cpp"
+  "video_opener.cpp"
   "win32_window.cpp"
   "window_channel.cpp"
   "window_placement.cpp"
@@ -91,6 +93,7 @@ add_executable(windows_smoke EXCLUDE_FROM_ALL
   "app_paths.cpp"
   "file_store.cpp"
   "utils.cpp"
+  "video_opener.cpp"
 )
 apply_standard_settings(windows_smoke)
 target_compile_definitions(windows_smoke PRIVATE

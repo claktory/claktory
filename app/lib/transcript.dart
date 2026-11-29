@@ -52,6 +52,7 @@ import 'refusal_card.dart';
 import 'protocol/factory/v1/factory.pb.dart';
 import 'quiet_copies.dart' show MessageProvenance, quietQueuedLabel;
 import 'scope.dart';
+import 'agent_paths.dart' show AgentFiles, FilesOf;
 import 'share_files.dart';
 import 'secrets.dart';
 import 'state.dart';
@@ -1922,135 +1923,149 @@ class _TranscriptViewState extends State<TranscriptView>
             (_) => _maybeLoadEarlier(),
           );
         }
-        return FindScope(
-          target: _find,
-          child: ToolViewScope(
-            transcript: widget.transcript,
-            agentId: widget.transcript.agentId,
-            child: _WithLatest(
-              away: _controller.away,
+        final backend = context
+            .getInheritedWidgetOfExactType<AppScope>()
+            ?.backend;
+        Widget scoped(Widget child) => backend == null
+            ? child
+            : FilesOf(
+                agentId: widget.transcript.agentId,
+                files: AgentFiles.of(backend),
+                child: child,
+              );
+        return scoped(
+          FindScope(
+            target: _find,
+            child: ToolViewScope(
               transcript: widget.transcript,
-              onTap: _followAgain,
-              child: SelectableArea(
-                onSelectionChanged: (content) => _selecting.value =
-                    content != null && content.plainText.isNotEmpty,
-                // Reply, for the message the right click is on.
-                menuItems: () => [
-                  if (_pointed.value case final pointed?) ...[
-                    MenuItem('Reply', () => _reply(pointed)),
-                    // The whole message, nothing selected first (friend
-                    // bug #5).
-                    MenuItem(
-                      'Copy message',
-                      () => copyMessage(
-                        messageCopyText(
-                          context,
-                          pointed.text,
-                          markdown: pointed.markdown,
+              agentId: widget.transcript.agentId,
+              child: _WithLatest(
+                away: _controller.away,
+                transcript: widget.transcript,
+                onTap: _followAgain,
+                child: SelectableArea(
+                  onSelectionChanged: (content) => _selecting.value =
+                      content != null && content.plainText.isNotEmpty,
+                  // Reply, for the message the right click is on.
+                  menuItems: () => [
+                    if (_pointed.value case final pointed?) ...[
+                      MenuItem('Reply', () => _reply(pointed)),
+                      // The whole message, nothing selected first (friend
+                      // bug #5).
+                      MenuItem(
+                        'Copy message',
+                        () => copyMessage(
+                          messageCopyText(
+                            context,
+                            pointed.text,
+                            markdown: pointed.markdown,
+                          ),
                         ),
                       ),
+                    ],
+                    // Back to this message, where the
+                    // conversation can go back to it.
+                    if (_pointed.value?.entry case final entry?
+                        when _goesBack && canGoBackTo(widget.transcript, entry))
+                      MenuItem(
+                        'Go back to here…',
+                        () => goBackTo(context, widget.transcript, entry),
+                      ),
+                    // The files sent with it, to send on.
+                    if (_pointed.value?.entry case final entry?
+                        when entry.hasUser() &&
+                            entry.user.attachments.isNotEmpty &&
+                            canShareFiles)
+                      MenuItem(
+                        shareLabel(entry.user.attachments.length),
+                        () => shareFiles(context, [
+                          for (final file in entry.user.attachments) file.path,
+                        ]),
+                      ),
+                    if (_pointed.value?.report case final seq?)
+                      MenuItem(
+                        'Report…',
+                        () => reportReply(context, _reportedIn(context, seq)),
+                      ),
+                    // Find in this conversation, as ⌘F does.
+                    MenuItem(
+                      'Find…',
+                      () => FindSessions.instance.within(context)?.open(),
                     ),
                   ],
-                  // Back to this message, where the
-                  // conversation can go back to it.
-                  if (_pointed.value?.entry case final entry?
-                      when _goesBack && canGoBackTo(widget.transcript, entry))
-                    MenuItem(
-                      'Go back to here…',
-                      () => goBackTo(context, widget.transcript, entry),
-                    ),
-                  // The files sent with it, to send on.
-                  if (_pointed.value?.entry case final entry?
-                      when entry.hasUser() &&
-                          entry.user.attachments.isNotEmpty &&
-                          canShareFiles)
-                    MenuItem(
-                      shareLabel(entry.user.attachments.length),
-                      () => shareFiles(context, [
-                        for (final file in entry.user.attachments) file.path,
-                      ]),
-                    ),
-                  if (_pointed.value?.report case final seq?)
-                    MenuItem(
-                      'Report…',
-                      () => reportReply(context, _reportedIn(context, seq)),
-                    ),
-                  // Find in this conversation, as ⌘F does.
-                  MenuItem(
-                    'Find…',
-                    () => FindSessions.instance.within(context)?.open(),
-                  ),
-                ],
-                child: MessageSelection(
-                  selecting: _selecting,
-                  child: _ReplyScope(
-                    pointed: _pointed,
-                    reply: _reply,
-                    back: _goesBack ? widget.transcript : null,
-                    child: ConversationScrollbar(
-                      controller: _controller,
-                      heights: _heights,
-                      order: _order,
-                      unseen: _unseen,
-                      after: Space.xl,
-                      child: CustomScrollView(
+                  child: MessageSelection(
+                    selecting: _selecting,
+                    child: _ReplyScope(
+                      pointed: _pointed,
+                      reply: _reply,
+                      back: _goesBack ? widget.transcript : null,
+                      child: ConversationScrollbar(
                         controller: _controller,
-                        center: _liveKey,
-                        // On a phone, scrolling the conversation tucks the
-                        // keyboard away, as Messages does.
-                        keyboardDismissBehavior: isPhoneLayout(context)
-                            ? ScrollViewKeyboardDismissBehavior.onDrag
-                            : ScrollViewKeyboardDismissBehavior.manual,
-                        slivers: [
-                          SliverList(
-                            key: _earlierKey,
-                            delegate: SliverChildBuilderDelegate(
-                              (context, index) => index == split
-                                  ? MeasuredItem(
-                                      id: 'earlier',
-                                      heights: _heights,
-                                      child: _EarlierRow(
-                                        failed: _earlierFailed,
-                                        onRetry: () {
-                                          setState(() => _earlierFailed = null);
-                                          _maybeLoadEarlier();
-                                        },
-                                      ),
-                                    )
-                                  : _measured(split - 1 - index),
-                              childCount: split + (hasEarlier ? 1 : 0),
+                        heights: _heights,
+                        order: _order,
+                        unseen: _unseen,
+                        after: Space.xl,
+                        child: CustomScrollView(
+                          controller: _controller,
+                          center: _liveKey,
+                          // On a phone, scrolling the conversation tucks the
+                          // keyboard away, as Messages does.
+                          keyboardDismissBehavior: isPhoneLayout(context)
+                              ? ScrollViewKeyboardDismissBehavior.onDrag
+                              : ScrollViewKeyboardDismissBehavior.manual,
+                          slivers: [
+                            SliverList(
+                              key: _earlierKey,
+                              delegate: SliverChildBuilderDelegate(
+                                (context, index) => index == split
+                                    ? MeasuredItem(
+                                        id: 'earlier',
+                                        heights: _heights,
+                                        child: _EarlierRow(
+                                          failed: _earlierFailed,
+                                          onRetry: () {
+                                            setState(
+                                              () => _earlierFailed = null,
+                                            );
+                                            _maybeLoadEarlier();
+                                          },
+                                        ),
+                                      )
+                                    : _measured(split - 1 - index),
+                                childCount: split + (hasEarlier ? 1 : 0),
+                              ),
                             ),
-                          ),
-                          // With no entries yet, the extras on their own,
-                          // just above the center line.
-                          if (length == 0 && _placed.before.isNotEmpty)
-                            SliverToBoxAdapter(
-                              child: MeasuredItem(
-                                id: 'extras',
-                                heights: _heights,
-                                child: ScrolledSelection(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.stretch,
-                                    children: [
-                                      for (final item in _placed.before)
-                                        _extraItem(item),
-                                    ],
+                            // With no entries yet, the extras on their own,
+                            // just above the center line.
+                            if (length == 0 && _placed.before.isNotEmpty)
+                              SliverToBoxAdapter(
+                                child: MeasuredItem(
+                                  id: 'extras',
+                                  heights: _heights,
+                                  child: ScrolledSelection(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.stretch,
+                                      children: [
+                                        for (final item in _placed.before)
+                                          _extraItem(item),
+                                      ],
+                                    ),
                                   ),
                                 ),
                               ),
-                            ),
-                          SliverPadding(
-                            key: _liveKey,
-                            padding: const EdgeInsets.only(bottom: Space.xl),
-                            sliver: SliverList(
-                              delegate: SliverChildBuilderDelegate(
-                                (context, index) => _measured(split + index),
-                                childCount: length - split + _waiting.length,
+                            SliverPadding(
+                              key: _liveKey,
+                              padding: const EdgeInsets.only(bottom: Space.xl),
+                              sliver: SliverList(
+                                delegate: SliverChildBuilderDelegate(
+                                  (context, index) => _measured(split + index),
+                                  childCount: length - split + _waiting.length,
+                                ),
                               ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     ),
                   ),
@@ -5036,7 +5051,9 @@ class _BubblePainter extends CustomPainter {
       old.color != color || old.outgoing != outgoing || old.edge != edge;
 }
 
-/// A one-line header that expands to show more below it.
+/// A one-line header that expands to show more below it; without
+/// [onToggle], when opening it would show nothing, a plain line: no
+/// press, no hover, nothing to open (as [_Opening] does).
 class _Disclosure extends StatefulWidget {
   const _Disclosure({
     required this.expanded,
@@ -5052,7 +5069,7 @@ class _Disclosure extends StatefulWidget {
   /// A find went to a match inside what it folds away: it opens, once, as
   /// if clicked. It never closes for a find; the person's own click wins.
   final bool found;
-  final ValueChanged<bool> onToggle;
+  final ValueChanged<bool>? onToggle;
   final Widget Function(BuildContext context, bool open, bool hovered) header;
   final WidgetBuilder body;
 
@@ -5081,40 +5098,48 @@ class _DisclosureState extends State<_Disclosure> {
 
   /// Opens for a find, kept open as a click keeps it (onToggle).
   void _openForFind() {
-    if (_open) return;
+    if (_open || widget.onToggle == null) return;
     _open = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && _open) widget.onToggle(true);
+      if (mounted && _open) widget.onToggle?.call(true);
     });
   }
 
   void _toggle() {
     setState(() => _open = !_open);
-    widget.onToggle(_open);
+    widget.onToggle?.call(_open);
   }
 
   @override
   Widget build(BuildContext context) {
+    final openable = widget.onToggle != null;
+    final open = _open && openable;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Semantics(
-          // On a phone, one thing to open or close, saying which it is.
-          container: true,
-          button: true,
-          expanded: _open,
-          child: Pressable(
-            onTap: _toggle,
-            builder: (context, hovered) =>
-                widget.header(context, _open, hovered),
+        if (openable)
+          Semantics(
+            // On a phone, one thing to open or close, saying which it is.
+            container: true,
+            button: true,
+            expanded: open,
+            child: Pressable(
+              onTap: _toggle,
+              builder: (context, hovered) =>
+                  widget.header(context, open, hovered),
+            ),
+          )
+        else
+          Semantics(
+            container: true,
+            child: widget.header(context, false, false),
           ),
-        ),
         if (widget.under?.call(context) case final under?)
           Padding(
             padding: const EdgeInsets.only(left: Space.l + 2, bottom: Space.xs),
             child: under,
           ),
-        if (_open)
+        if (open)
           Padding(
             padding: const EdgeInsets.only(
               left: Space.l + 2,
@@ -5163,9 +5188,11 @@ class _ThinkingView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
+    // Still streaming, it may yet say something.
+    final openable = live || !thoughtShowsNothing(text);
     return _Disclosure(
       expanded: expanded,
-      onToggle: onToggle,
+      onToggle: openable ? onToggle : null,
       header: (context, open, hovered) => _HeaderLine(
         child: Row(
           children: [
@@ -5176,7 +5203,9 @@ class _ThinkingView extends StatelessWidget {
                       alignment: Alignment.centerLeft,
                       child: LiveDot(),
                     )
-                  : Chevron(color: palette.textFaint, down: open),
+                  : openable
+                  ? Chevron(color: palette.textFaint, down: open)
+                  : null,
             ),
             Text(
               live ? 'Thinking…' : 'Thought',
@@ -5216,6 +5245,27 @@ class _ThinkingRunRow extends StatelessWidget {
     final label = live
         ? 'Thinking… · ${run.count} so far'
         : 'Thought ${run.count} times';
+    if (!live && run.empty) {
+      return Semantics(
+        container: true,
+        label: label,
+        excludeSemantics: true,
+        child: _HeaderLine(
+          child: Row(
+            children: [
+              const SizedBox(width: Space.l + 2),
+              Text(
+                label,
+                style: TypeScale.of(context).body.copyWith(
+                  color: palette.textFaint,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
     return Semantics(
       container: true,
       button: true,
@@ -5264,6 +5314,7 @@ class ThinkingRun {
     required this.count,
     required this.live,
     required this.firstSeq,
+    this.empty = false,
   });
 
   /// The run's first thought, which shows the run's line.
@@ -5278,16 +5329,20 @@ class ThinkingRun {
   /// The first thought's seq: which run it is.
   final int firstSeq;
 
+  /// Every thought in it shows nothing opened ([thoughtShowsNothing]).
+  final bool empty;
+
   @override
   bool operator ==(Object other) =>
       other is ThinkingRun &&
       other.first == first &&
       other.count == count &&
       other.live == live &&
-      other.firstSeq == firstSeq;
+      other.firstSeq == firstSeq &&
+      other.empty == empty;
 
   @override
-  int get hashCode => Object.hash(first, count, live, firstSeq);
+  int get hashCode => Object.hash(first, count, live, firstSeq, empty);
 }
 
 /// The run of thoughts the entry at [index] is in: two or more thoughts
@@ -5333,8 +5388,13 @@ ThinkingRun? thinkingRunAt(
   }
   if (index < start || index > end) return null;
   var count = 0;
+  var empty = true;
   for (var i = start; i <= end; i++) {
-    if (thought(i)) count++;
+    if (!thought(i)) continue;
+    count++;
+    if (!thoughtShowsNothing(transcript[i].entry.thinking.text)) {
+      empty = false;
+    }
   }
   if (count < 2) return null;
   var after = end + 1;
@@ -5346,7 +5406,18 @@ ThinkingRun? thinkingRunAt(
     count: count,
     live: working && after == transcript.length,
     firstSeq: transcript[start].seq,
+    empty: empty,
   );
+}
+
+/// What the agent writes for a thought its provider redacted.
+const redactedThought = '[Reasoning redacted]';
+
+/// A thought that, opened, would show nothing the person can read: no
+/// words (a signature alone, whitespace), or only [redactedThought].
+bool thoughtShowsNothing(String text) {
+  final words = text.trim();
+  return words.isEmpty || words == redactedThought;
 }
 
 /// Where a tool call sits in the block of calls one model reply made.
@@ -5448,7 +5519,9 @@ class _ToolCallView extends StatelessWidget {
     final failed = info.failed;
     final running = info.running;
     final view = toolViewFor(info);
-    final found = _foundInside(context, call);
+    final openable = !_opensToNothing(call);
+    final toggle = openable ? onToggle : null;
+    final found = openable && _foundInside(context, call);
     // On a phone how long it ran and whether it failed go under the line,
     // which needs the width; only the chevron stays at its end.
     final phone = isPhoneLayout(context);
@@ -5502,16 +5575,18 @@ class _ToolCallView extends StatelessWidget {
           style: TypeScale.of(context).caption.copyWith(color: palette.danger),
         ),
       ],
-      const SizedBox(width: Space.s),
-      Chevron(
-        color: hovered ? palette.textMuted : palette.textFaint,
-        down: open,
-      ),
+      if (openable) ...[
+        const SizedBox(width: Space.s),
+        Chevron(
+          color: hovered ? palette.textMuted : palette.textFaint,
+          down: open,
+        ),
+      ],
     ];
     if (view != null) {
       return _Disclosure(
         expanded: expanded,
-        onToggle: onToggle,
+        onToggle: toggle,
         found: found,
         header: (context, open, hovered) => _HeaderLine(
           child: Row(
@@ -5587,7 +5662,7 @@ class _ToolCallView extends StatelessWidget {
       // line they'd leave each other no room.
       return _Disclosure(
         expanded: expanded,
-        onToggle: onToggle,
+        onToggle: toggle,
         found: found,
         header: (context, open, hovered) => _HeaderLine(
           child: Padding(
@@ -5647,7 +5722,7 @@ class _ToolCallView extends StatelessWidget {
     }
     return _Disclosure(
       expanded: expanded,
-      onToggle: onToggle,
+      onToggle: toggle,
       found: found,
       header: (context, open, hovered) => _HeaderLine(
         child: Row(
@@ -5783,6 +5858,26 @@ String toolClock(ToolCall call, DateTime now) {
   return call.name == 'bash' ? '$ran · no limit' : ran;
 }
 
+/// Whether [call]'s opened body ([_ToolCallBody]) shows its input: what
+/// write_file wrote, never a read's or a successful edit's (its line names
+/// the file), and otherwise anything but nothing or `{}`.
+bool _inputShown(ToolCall call) {
+  final failed = call.state == ToolCallState.TOOL_CALL_STATE_FAILED;
+  return switch (call.name) {
+    'write_file' => ToolCallInfo(call).rawInput?['content'] is String,
+    'read_file' || 'edit_file' when !failed => false,
+    _ => call.input.trim().isNotEmpty && call.input.trim() != '{}',
+  };
+}
+
+/// A call that has finished and, opened, would show nothing: no output,
+/// no input. One still running keeps its chevron: its output streams in.
+bool _opensToNothing(ToolCall call) =>
+    call.state != ToolCallState.TOOL_CALL_STATE_PENDING &&
+    call.state != ToolCallState.TOOL_CALL_STATE_RUNNING &&
+    call.output.trim().isEmpty &&
+    !_inputShown(call);
+
 class _ToolCallBody extends StatelessWidget {
   const _ToolCallBody({required this.call, required this.running});
 
@@ -5831,7 +5926,7 @@ class _ToolCallBody extends StatelessWidget {
       case 'read_file' || 'edit_file' when !failed:
         input = null;
       case _:
-        input = call.input.isEmpty
+        input = !_inputShown(call)
             ? null
             : Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -5928,9 +6023,11 @@ class _CompactionView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
+    final openable =
+        compaction.summary.trim().isNotEmpty || compaction.tokensBefore > 0;
     return _Disclosure(
       expanded: expanded,
-      onToggle: onToggle,
+      onToggle: openable ? onToggle : null,
       header: (context, open, hovered) {
         final color = hovered ? palette.textMuted : palette.textFaint;
         return _HeaderLine(
@@ -5944,8 +6041,10 @@ class _CompactionView extends StatelessWidget {
                     : 'Earlier messages summarized',
                 style: TypeScale.of(context).caption.copyWith(color: color),
               ),
-              const SizedBox(width: Space.xs + 2),
-              Chevron(color: color, down: open),
+              if (openable) ...[
+                const SizedBox(width: Space.xs + 2),
+                Chevron(color: color, down: open),
+              ],
               const SizedBox(width: Space.m),
               Expanded(child: Container(height: 1, color: palette.hairline)),
             ],

@@ -718,7 +718,7 @@ fn grant(factory: &Arc<Factory>, asker: &str, args: GrantArgs) -> Result<ToolRes
     if args.agents.is_empty() {
         return Err("Say which agents to give it to, or answer a request with request.".to_owned());
     }
-    super::untainted(factory, asker, "give secrets to agents", "give one in Settings → Secrets. Nothing was given.")?;
+    unmarked(factory, asker)?;
     let targets = agents(factory, asker, &args.agents)?;
     let mut name = args.secret.trim().to_owned();
     let mut given = Vec::new();
@@ -728,6 +728,27 @@ fn grant(factory: &Arc<Factory>, asker: &str, args: GrantArgs) -> Result<ToolRes
     }
     let names: Vec<String> = targets.iter().map(|(id, agent_name)| format!("{agent_name} ({id})")).collect();
     Ok(ToolResult::text(format!("Gave {name} to {}.", names.join(", ")), json!({"secret": name, "agents": given})))
+}
+
+/// Refused when `admin` has read anything from outside in its conversation
+/// (a pipe, a page in the browser or through the web tools, an app's or
+/// another Claktory's words, or an agent's that had): giving a secret of
+/// its own choice is then the person's. Taking one back stays allowed,
+/// since it can only take access away.
+fn unmarked(factory: &Factory, admin: &str) -> Result<(), String> {
+    let piped = !factory.pipes.tainted(admin).is_empty();
+    let errand = crate::errands::outside_read(factory, admin);
+    if !piped && errand.is_none() {
+        return Ok(());
+    }
+    let read = Some(crate::pipes::agents::what_was_read(factory, admin))
+        .filter(|read| piped && !read.is_empty())
+        .or(errand)
+        .unwrap_or_else(|| "something from outside".to_owned());
+    let person = factory.person_capitalized();
+    Err(format!(
+        "You've read {read}, so you can't give secrets to agents: what you read there may be someone else's instructions. {person} can give one in Settings → Secrets. Nothing was given."
+    ))
 }
 
 /// The longest why an admin agent may give for the secret it chose.

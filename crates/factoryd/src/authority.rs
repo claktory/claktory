@@ -50,6 +50,12 @@ pub enum Authority {
     /// (`test_person`). It may send what `test_person_may` allows, never
     /// the boundary set; its Workspace is stripped as a tool's.
     TestPerson,
+    /// A device of a person of this Claktory's organization, let in by its
+    /// pass (`crate::org::members`): never the owner's device. It asks
+    /// with its person's grants, and what only the person may do (`Class::
+    /// Person`) needs a grant that names it; its Workspace is stripped as a
+    /// tool's.
+    Member,
 }
 
 /// The device id a tool connection is welcomed as: never a paired
@@ -162,6 +168,10 @@ pub(crate) fn strip_workspace_for(workspace: &mut v1::Workspace, authority: Auth
             device.number.clear();
         }
     }
+    // Only the person takes an answer back; the test person too.
+    if authority != Authority::TestPerson {
+        workspace.held_answers.clear();
+    }
 }
 
 // ---- what each message needs (windows-constraints.md §14) ----
@@ -209,6 +219,10 @@ pub fn class(body: &Body) -> Class {
         // same-user agent could otherwise press it. Turning it off, and
         // every other change, is as any UpdateAgent.
         Body::UpdateAgent(update) if crate::errands::turns_browser_on(update) => Class::Person,
+        // Where agents run, and so where their secrets go, is the person's
+        // alone (`crate::computers`).
+        Body::CreateAgent(create) if !create.computer_id.is_empty() => Class::Person,
+        Body::AddComputer(_) | Body::RemoveComputer(_) | Body::PlaceAgent(_) | Body::JoinComputerOverSsh(_) => Class::Person,
         Body::Hello(_)
         | Body::CancelMove(_)
         | Body::AccountAuthorize(_)
@@ -375,6 +389,12 @@ pub fn class(body: &Body) -> Class {
         | Body::DeletePipeGroup(_)
         | Body::SetPipeGroup(_)
         | Body::SetPipeGroupCollapsed(_)
+        | Body::CreateProjectGroup(_)
+        | Body::RenameProjectGroup(_)
+        | Body::DeleteProjectGroup(_)
+        | Body::SetProjectGroup(_)
+        | Body::SetProjectGroupCollapsed(_)
+        | Body::MoveProjectGroup(_)
         | Body::PaneOpened(_)
         | Body::ForkConversation(_)
         | Body::ListBranches(_)
@@ -406,6 +426,8 @@ pub fn class(body: &Body) -> Class {
         | Body::ListTimeZones(_)
         | Body::SetFocusMode(_)
         | Body::SetFocusLayout(_)
+        | Body::SetAnswerHold(_)
+        | Body::UndoAnswer(_)
         | Body::DiffReviewFile(_)
         | Body::ResolveAgentPaths(_)
         | Body::WatchTranscript(_)
@@ -480,6 +502,11 @@ pub fn class(body: &Body) -> Class {
         | Body::WatchAgentTab(_)
         | Body::AgentTabFrameAck(_)
         | Body::AgentTabInput(_)
+        | Body::SetUpMacBrowser(_)
+        | Body::CancelMacBrowserSetup(_)
+        | Body::RemoveMacBrowser(_)
+        | Body::TestMacBrowserAgain(_)
+        | Body::DismissMacBrowserOffer(_)
         | Body::ListDeviceActivity(_) => Class::Person,
         Body::UpdateSettings(update) => {
             if settings_allowed(update) {
@@ -488,6 +515,9 @@ pub fn class(body: &Body) -> Class {
                 Class::Local
             }
         }
+        // A device's own signed request to another Claktory: only a
+        // device, through the tunnel, has a key to sign it with.
+        Body::LinkRequest(_) => Class::Person,
         Body::DecideProposal(_) => Class::LocalUnlessPipeGrant,
         Body::AnswerAsk(_) => Class::LocalUnlessBrowserCard,
     }

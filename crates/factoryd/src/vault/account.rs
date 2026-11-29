@@ -105,6 +105,12 @@ impl Vault {
         if inner.vmk.is_some() {
             return Ok(true);
         }
+        // Locked mode means only the person opens it, with their passphrase
+        // or recovery key: never the account, whose protector stays for when
+        // locked mode is turned off.
+        if inner.locked_mode {
+            return Err(VaultError::Invalid("Locked mode is on: open your secrets with your passphrase or recovery key.".to_owned()));
+        }
         let db = Self::db(&inner)?;
         let found: Option<(String, Vec<u8>)> = db
             .query_row("SELECT kind, sealed_vmk FROM protectors WHERE kind LIKE 'account:%' LIMIT 1", [], crate::store::row2)
@@ -194,5 +200,23 @@ mod tests {
         assert!(vault.is_open());
         let kinds: Vec<String> = vault.uses("", 0).expect("uses").into_iter().map(|used| used.kind).collect();
         assert_eq!(kinds, ["reveal", "recovery", "recovery"]);
+
+        // Locked mode turned on after signing in: the account's shares no
+        // longer open it, only the recovery key (or a passphrase) does.
+        vault.set_locked_mode(true).expect("locked mode");
+        drop(vault);
+        let vault = Vault::open_or_make(dir.join("vault"));
+        assert!(!vault.is_open());
+        assert!(vault.open_with_account(&shares).is_err(), "refused in locked mode");
+        assert!(!vault.is_open());
+        let (vault_id, protectors) = vault.protectors().expect("protectors");
+        vault.unlock(Vault::check(&vault_id, &protectors, &recovery).expect("the recovery key still opens it"));
+        // Locked mode off again: the account opens it after a restart.
+        vault.set_locked_mode(false).expect("off");
+        let _ = std::fs::remove_file(dir.join("vault/auto.key"));
+        drop(vault);
+        let vault = Vault::open_or_make(dir.join("vault"));
+        assert!(vault.open_with_account(&shares).expect("shares"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

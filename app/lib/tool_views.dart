@@ -8,6 +8,7 @@ import 'package:flutter/widgets.dart';
 import 'package:markdown/markdown.dart' as md;
 
 import 'agent_name.dart';
+import 'agent_paths.dart' show openAgentFile;
 import 'backend.dart' show RequestFailure, fireAndLog;
 import 'characters/character.dart';
 import 'controls.dart';
@@ -15,6 +16,7 @@ import 'errands/browser_agent.dart' show browserOpen;
 import 'errands/tab_screens.dart' show watchBrowser;
 import 'explorer.dart' show openFile, shortPath;
 import 'extensions.dart' show StatusMark, statusLabel;
+import 'files_on.dart';
 import 'find.dart' show FindHighlight;
 import 'forms.dart' show rivetIn;
 import 'identity.dart';
@@ -1999,50 +2001,6 @@ class _FileLine extends StatelessWidget {
   }
 }
 
-/// Opens [path] beside [agentId]'s conversation: over focus mode's stage
-/// when that shows, else in the pane it opened in ([pane]) while that
-/// still shows it, the pane that shows it now, or a new one; on a phone
-/// as a page over the conversation. A file already showing comes forward
-/// with a glow.
-void openAgentFile(
-  BuildContext context, {
-  required String agentId,
-  required String path,
-  String pane = '',
-}) {
-  final scope = context.getInheritedWidgetOfExactType<AppScope>();
-  if (scope == null) return;
-  final backend = scope.backend;
-  final agent = backend.workspace.agent(agentId);
-  if (agent == null) return;
-  if (openOverStage(context, path, agentId: agent.id)) return;
-  final root = layoutOf(agent);
-  // A later show in place of the oldest pane keeps the pane's id for
-  // another file or page (Needs you came forward).
-  final kept = pane.isEmpty ? null : find(root, pane);
-  final shown = kept != null && kept.hasLeaf() && kept.leaf.path == path
-      ? (root: root, paneId: pane)
-      : open(root, path);
-  final phone = context
-      .getInheritedWidgetOfExactType<PhoneRoutesScope>()
-      ?.routes;
-  if (phone != null &&
-      (identical(shown.root, root)
-          ? phone.showPane(agent.id, shown.paneId)
-          : phone.showFile(agent.id, path))) {
-    return;
-  }
-  if (identical(shown.root, root)) {
-    final key = 'pane:${agent.id}:${shown.paneId}';
-    // Brought forward even with highlights off (an iPad's hidden pane);
-    // it glows when they're on.
-    backend.highlights.pointedAt.value = (keys: [key], at: DateTime.now());
-    backend.highlights.glow(key, [agentColor(agent.color)]);
-    return;
-  }
-  fireAndLog(backend.setLayout(agent.id, shown.root));
-}
-
 /// The tool an agent opens its own browser with, for the person to watch.
 const browserWatchTool = 'browser_watch';
 
@@ -2160,7 +2118,7 @@ class MadeImage extends StatefulWidget {
   /// The most it takes either way.
   static const side = 320.0;
 
-  /// Pictures read, by path, the latest last: a conversation scrolled back
+  /// Pictures read, by computer and path, the latest last: a conversation scrolled back
   /// and forth doesn't read them again.
   static final _cache = <String, Uint8List>{};
   static const _kept = 40;
@@ -2174,38 +2132,35 @@ class _MadeImageState extends State<MadeImage> {
   String? _error;
 
   @override
-  void initState() {
-    super.initState();
-    final cached = MadeImage._cache.remove(widget.path);
-    if (cached != null) {
-      MadeImage._cache[widget.path] = cached;
-      _bytes = cached;
-    }
-  }
-
-  @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (_bytes == null && _error == null && !_reading) {
-      _reading = true;
-      unawaited(_read(MediaQuery.devicePixelRatioOf(context)));
+    if (_bytes != null || _error != null || _reading) return;
+    final computer = FilesOn.at(context);
+    final key = computer.isEmpty ? widget.path : '$computer:${widget.path}';
+    final cached = MadeImage._cache.remove(key);
+    if (cached != null) {
+      MadeImage._cache[key] = cached;
+      _bytes = cached;
+      return;
     }
+    _reading = true;
+    unawaited(_read(computer, key, MediaQuery.devicePixelRatioOf(context)));
   }
 
   var _reading = false;
 
-  Future<void> _read(double ratio) async {
+  Future<void> _read(String computer, String key, double ratio) async {
     final side = (MadeImage.side * ratio).round();
     final PreviewBox box = (width: side, height: side);
     try {
       final content = await AppScope.of(context)
-          .readFile(widget.path, preview: box);
+          .readFile(widget.path, computerId: computer, preview: box);
       if (content.error.isNotEmpty) throw RequestFailure(content.error);
       if (content.truncated) {
         throw const RequestFailure("This image is too big to show here.");
       }
       final bytes = Uint8List.fromList(content.data);
-      MadeImage._cache[widget.path] = bytes;
+      MadeImage._cache[key] = bytes;
       while (MadeImage._cache.length > MadeImage._kept) {
         MadeImage._cache.remove(MadeImage._cache.keys.first);
       }

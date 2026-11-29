@@ -64,7 +64,7 @@ fn vault() -> (Secrets, Arc<Mutex<Vec<SecretUse>>>) {
         let uses = uses.clone();
         Arc::new(move |used: SecretUse| uses.lock().push(used))
     };
-    (Secrets { agent: "june".into(), resolve, used, redaction, filter: Vec::new(), save: None }, uses)
+    (Secrets { agent: "june".into(), resolve, used, redaction, filter: Vec::new(), save: None, outlives: None }, uses)
 }
 
 fn text(result: &ToolResult) -> String {
@@ -328,7 +328,8 @@ async fn nothing_the_agent_sees_or_records_holds_a_value() {
 }
 
 /// A command with secrets writes its log through the filter, which gets the
-/// values to hide; the command itself doesn't see them there.
+/// values to hide (on its input, first, outside Windows; never in its
+/// environment there); the command itself doesn't see them there.
 #[tokio::test]
 async fn a_command_with_secrets_writes_its_log_through_the_filter() {
     let dir = tempfile::tempdir().unwrap();
@@ -338,7 +339,8 @@ async fn a_command_with_secrets_writes_its_log_through_the_filter() {
     // copies the output in capitals.
     #[cfg(unix)]
     {
-        secrets.filter = ["bash", "-c", "printf 'filter has %s\\n' \"${CLAKTORY_REDACT:+the values}\"; tr a-z A-Z"].map(Into::into).to_vec();
+        let program = "IFS= read -r values; printf 'filter has %s\\n' \"${values:+the values}${CLAKTORY_REDACT:+ in its environment}\"; tr a-z A-Z";
+        secrets.filter = ["bash", "-c", program].map(Into::into).to_vec();
     }
     // On Windows a native program, as factoryd's filter is: Git Bash can't
     // write to the log it's given, which is opened to append only.
@@ -544,4 +546,63 @@ async fn a_value_put_in_the_vault_after_it_was_said_is_sent_hidden_from_then_on(
     assert!(!rest.contains(LATER), "the value went to the model: {rest}");
     assert_eq!(rest.matches("[secret Later/LATER]").count(), 4, "said, noted, run and its output, each hidden: {rest}");
     assert_eq!(agent.state.messages[..3], said[..], "the conversation keeps what was said");
+}
+
+/// A value the model writes itself, in its reply and in a tool call's
+/// arguments, is kept, shown and sent back hidden; the tool still runs with
+/// what the model wrote.
+#[tokio::test]
+async fn a_value_the_model_writes_is_kept_hidden_but_its_tool_runs_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (secrets, _) = vault();
+    let tools = coding_tools(dir.path(), &[], None);
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = calls.clone();
+    let stream: StreamFn = Arc::new(move |model, context, _options| {
+        let (sink, stream) = event_stream();
+        let first = seen.lock().is_empty();
+        seen.lock().push(format!("{:?}", context.messages));
+        let content = if first {
+            vec![
+                AssistantPart::Text { text: format!("Writing {KEY} down."), text_signature: None },
+                AssistantPart::ToolCall {
+                    id: "a".into(),
+                    name: "write_file".into(),
+                    arguments: json!({"path": "key.txt", "content": KEY}),
+                    thought_signature: None,
+                },
+            ]
+        } else {
+            vec![AssistantPart::Text { text: "Done".into(), text_signature: None }]
+        };
+        let message = reply(model, content);
+        sink.push(StreamEvent::Done { reason: message.stop_reason, message });
+        Ok(stream)
+    });
+    let mut agent = Agent::new(AgentOptions {
+        system_prompt: "You are a coding agent.".into(),
+        model: luna(),
+        thinking_level: ThinkingLevel::Medium,
+        tools,
+        messages: Vec::new(),
+        stream,
+        session_id: Some("june".into()),
+        transform_context: None,
+        should_stop_after_turn: None,
+        before_tool_call: None,
+        compact_at: None,
+        inbox: None,
+        after_compaction: None,
+        secrets: Some(secrets),
+        fallback_model: None,
+    });
+    let events = crate::support::collect(&mut agent);
+    tokio::time::timeout(HANG, agent.prompt("Save the key")).await.expect("no hang").expect("ran");
+
+    assert_eq!(std::fs::read_to_string(dir.path().join("key.txt")).unwrap(), KEY, "the tool got what the model wrote");
+    let recorded = serde_json::to_string(&*events.lock()).unwrap() + &serde_json::to_string(&agent.state.messages).unwrap();
+    assert!(!recorded.contains(KEY), "{recorded}");
+    assert!(recorded.contains(&format!("Writing {HIDDEN} down.")), "the reply, hidden: {recorded}");
+    let sent_back = calls.lock().last().cloned().expect("a second request");
+    assert!(sent_back.contains("Writing") && !sent_back.contains(KEY), "the next request holds the value: {sent_back}");
 }

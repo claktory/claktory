@@ -237,7 +237,7 @@ async fn this_machines_end_of_the_tunnel_takes_no_apps_token_and_the_port_only_t
     assert!(matches!(&welcome, Body::Welcome(welcome) if welcome.device_id.is_empty()), "{welcome:?}");
     match next(&mut stranger).await {
         Some(Body::Workspace(workspace)) => {
-            assert_eq!(workspace, v1::Workspace { version: factoryd::update::VERSION.to_owned(), ..v1::Workspace::default() })
+            assert_eq!(*workspace, v1::Workspace { version: factoryd::update::VERSION.to_owned(), ..v1::Workspace::default() })
         }
         other => panic!("expected only the version, got {other:?}"),
     }

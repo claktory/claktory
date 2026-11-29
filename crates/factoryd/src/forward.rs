@@ -41,7 +41,7 @@ pub(crate) async fn serve(connection: Connection, factory: Weak<Factory>, endpoi
 
 /// Why a forward was turned down, as the device is told.
 fn refusal(factory: &Factory, endpoint_id: &str, port: Option<u16>) -> Result<(String, u16), String> {
-    let Some(device) = crate::remote::paired_device(&factory.home, endpoint_id) else {
+    let Some(device) = factory.device_by_key(endpoint_id) else {
         return Err("This device isn't paired with this computer.".to_owned());
     };
     let Some(port) = port.filter(|port| *port != 0) else {

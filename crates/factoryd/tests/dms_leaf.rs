@@ -1408,8 +1408,8 @@ async fn the_change_is_shown_and_seen(people: &mut People, channel: &str, old: c
     until("the Claktory never moved to Bo's new key", || factoryd::user_apps::dms::pinned_identity(&factory, "bo") == Some(new)).await;
 }
 
-/// Mike reads the conversation until it holds `text`.
-async fn mike_reads(people: &mut People, text: &str) {
+/// Mike reads the conversation until it holds `text`: what he read.
+async fn mike_reads(people: &mut People, text: &str) -> String {
     let conversation = people.conversation.clone();
     let People { client, view, .. } = people;
     select(client, view, "mike").await;
@@ -1423,6 +1423,7 @@ async fn mike_reads(people: &mut People, text: &str) {
         tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
     };
     assert!(read.contains(text), "{read}");
+    read
 }
 
 /// Bo starts over, and Matt's phone pins his new key afresh while this
@@ -1476,4 +1477,114 @@ async fn a_welcome_under_a_friends_new_key_waits_until_the_claktory_has_it() {
     bo.catch_up(&group).await;
     bo.post(&group, &people.conversation, people.generation, 1, "New phone, same Bo").await;
     mike_reads(&mut people, "New phone, same Bo").await;
+}
+
+/// Where Matt's signed list last placed this Claktory, as its home keeps
+/// it in the clear: "home", or "away:" and the home's endpoint.
+fn placed(dir: &Path) -> String {
+    rusqlite::Connection::open(dir.join("home/dm/home.db"))
+        .and_then(|db| db.query_row("SELECT value FROM meta WHERE name = 'placed'", [], |row| row.get::<_, Vec<u8>>(0)))
+        .map(|value| String::from_utf8_lossy(&value).into_owned())
+        .unwrap_or_default()
+}
+
+/// The last seq Matt's home gave `group`.
+fn home_last_seq(dir: &Path, group: &str) -> i64 {
+    let id = base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, group).expect("an id");
+    rusqlite::Connection::open(dir.join("home/dm/home.db"))
+        .and_then(|db| db.query_row("SELECT last_seq FROM groups WHERE group_id = ?1", [id], |row| row.get(0)))
+        .unwrap_or(0)
+}
+
+/// Back after Matt's home let go of what came in Bo's conversation while
+/// the leaf was stopped, the leaf can't read on there: it keeps what it
+/// read, which Mike still reads, and reads nothing more until a device adds
+/// it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversation_the_leaf_fell_too_far_behind_in_keeps_what_it_read() {
+    let mut people = people().await;
+    let (offer, _) = people.channel().await;
+    people.grant(&["dm.read"]).await;
+    let group = people.conversation_group().await;
+    people.add_leaf(&group, &offer).await;
+    people.bo.catch_up(&group).await;
+    let (conversation, generation) = (people.conversation.clone(), people.generation);
+    // Whole seconds at the service: past the grant's own.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    people.bo.post(&group, &conversation, generation, 1, "Before the leaf stopped").await;
+    mike_reads(&mut people, "Before the leaf stopped").await;
+
+    // Stopped, the leaf misses Bo's next message, and the home lets it go.
+    factoryd::user_apps::dms::stop_leaf(&people.factory);
+    let read = home_last_seq(&people.dir, &group);
+    people.bo.post(&group, &conversation, generation, 2, "While the leaf was stopped").await;
+    let dir = people.dir.clone();
+    until("the home never took Bo's message", || home_last_seq(&dir, &group) > read).await;
+    let home = rusqlite::Connection::open(people.dir.join("home/dm/home.db")).expect("the home's records");
+    let id = base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, &group).expect("an id");
+    home.execute("DELETE FROM log WHERE group_id = ?1", [&id]).expect("let go");
+    home.execute("UPDATE groups SET pruned_seq = last_seq WHERE group_id = ?1", [&id]).expect("let go");
+    drop(home);
+
+    people.restart().await;
+    let read = mike_reads(&mut people, "Before the leaf stopped").await;
+    assert!(!read.contains("While the leaf was stopped"), "{read}");
+    let joined = (conversation, "bo".to_owned());
+    assert!(factoryd::user_apps::dms::kept_groups(&people.factory).contains(&joined));
+}
+
+/// Matt starts over on his phone. Its rejoin of Bo's conversation takes this
+/// Claktory's leaf out with the old phone's, and its first lists name no
+/// home, so this Claktory, enrolled again under the new key, is away. Then
+/// the phone names it the home again, which numbers on past every seq it
+/// gave before, and adds its leaf to the conversation again. The leaf takes
+/// that Welcome in place of the state it had there: Mike still reads what
+/// Bo said before the start-over, and reads what Bo says after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_start_over_away_and_home_again_the_leaf_added_again_keeps_what_it_read() {
+    factoryd::user_apps::dms::set_rejoin_wait(std::time::Duration::from_millis(300));
+    let mut people = people().await;
+    let (offer, channel) = people.channel().await;
+    people.grant(&["dm.read"]).await;
+    let group = people.conversation_group().await;
+    people.add_leaf(&group, &offer).await;
+    people.bo.catch_up(&group).await;
+    let (conversation, generation) = (people.conversation.clone(), people.generation);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    people.bo.post(&group, &conversation, generation, 1, "Before the start-over").await;
+    mike_reads(&mut people, "Before the start-over").await;
+
+    // The start-over, its lists naming no home; Bo's device takes it in.
+    let matt = people.matt.clone();
+    let mut fresh = dm_device::Device::start_over(&people.phone, 3, &[people.phone.identity.public()]).await;
+    let home = fresh.home.take();
+    fresh.publish_keys().await;
+    fresh.pin(&people.bo);
+    fresh.rejoin(&channel, GroupKind::Channel { account: matt.clone(), claktory_id: offer.claktory_id.clone() }).await;
+    let (_, removed) = fresh.rejoin(&group, GroupKind::Conversation { people: [matt.clone(), "bo".to_owned()] }).await;
+    assert!(removed.is_some(), "the old phone's leaf and the Claktory's taken out");
+    people.bo.key_changed(&fresh);
+    people.bo.catch_up(&group).await;
+
+    // Enrolled again: away.
+    fresh.enroll(&mut people.client).await;
+    let factory = people.factory.clone();
+    let new = fresh.identity.public().0;
+    until("the leaf never took the new key", || factoryd::user_apps::dms::pinned_identity(&factory, &matt) == Some(new)).await;
+    let dir = people.dir.clone();
+    until("this Claktory never followed the list naming no home", || placed(&dir) == "away:").await;
+
+    // The home again, and the leaf added again to Bo's conversation.
+    fresh.home = home;
+    fresh.publish_keys().await;
+    until("this Claktory never became the home again", || placed(&dir) == "home").await;
+    fresh.route(&people.bo, &[&group]).await;
+    let packages = fresh.claim(&matt, &[&offer.leaf_id]).await;
+    fresh.add(&group, packages).await;
+    people.bo.refresh(&fresh);
+    people.bo.catch_up(&group).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    people.bo.post(&group, &conversation, generation, 2, "After the start-over").await;
+    let read = mike_reads(&mut people, "After the start-over").await;
+    assert!(read.contains("Before the start-over"), "{read}");
 }

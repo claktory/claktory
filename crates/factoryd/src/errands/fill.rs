@@ -181,6 +181,10 @@ fn https_origin(origin: &str) -> String {
 /// extension's, `sign_in`).
 pub(crate) const SIGN_IN_TOOL: &str = "browser_sign_in";
 
+#[path = "signup.rs"]
+mod signup;
+pub(crate) use signup::{SIGN_UP_TOOL, SignUp, sign_up};
+
 /// What the agent is told when the keyboard leaves the field mid-sign-in:
 /// never which character, nor how many went in.
 const MOVED: &str = "the page moved focus during sign-in; stopped";
@@ -622,6 +626,53 @@ const REFUSALS: &[&str] = &[
 const STILL_SIGNING_IN: &[&str] =
     &["login", "log-in", "logon", "signin", "sign-in", "sign_in", "auth", "checkpoint", "challenge", "verif", "two-factor", "two_factor", "2fa", "mfa", "captcha"];
 
+/// Words a site refuses a signup with, besides a login's.
+const SIGNUP_REFUSALS: &[&str] = &[
+    "already taken",
+    "already in use",
+    "already exists",
+    "already registered",
+    "already have an account",
+    "isn't available",
+    "is not available",
+    "too short",
+    "too weak",
+    "too common",
+    "must contain",
+    "must be at least",
+    "must include",
+];
+
+/// Words of an address's path that say it's still part of signing up.
+const STILL_SIGNING_UP: &[&str] = &["signup", "sign-up", "sign_up", "register", "registration", "join", "create-account", "create_account", "createaccount", "onboard"];
+
+/// Which form was sent: a sign-in's, or a signup's (browser_sign_up), which
+/// a site refuses with more words and leaves by more paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Form {
+    SignIn,
+    SignUp,
+}
+
+impl Form {
+    fn refused(self, was: &str, is: &str) -> bool {
+        let more = |words: &[&str]| words.iter().any(|words| is.matches(words).count() > was.matches(words).count());
+        more(REFUSALS) || (self == Form::SignUp && more(SIGNUP_REFUSALS))
+    }
+
+    fn still_on_its_way(self, path: &str) -> bool {
+        STILL_SIGNING_IN.iter().any(|words| path.contains(words)) || (self == Form::SignUp && STILL_SIGNING_UP.iter().any(|words| path.contains(words)))
+    }
+
+    /// The button that sends the form, when Enter didn't.
+    fn submit(self) -> &'static str {
+        match self {
+            Form::SignIn => SUBMIT,
+            Form::SignUp => SUBMIT_SIGN_UP,
+        }
+    }
+}
+
 /// An address without its fragment.
 fn without_fragment(url: &str) -> &str {
     url.split('#').next().unwrap_or(url)
@@ -629,14 +680,14 @@ fn without_fragment(url: &str) -> &str {
 
 /// What `now` says of a sign-in sent from the page `before` showed: None
 /// while it may still be on its way.
-fn after_sign_in(before: &After, now: &After) -> Option<Settled> {
+fn after_sign_in(before: &After, now: &After, form: Form) -> Option<Settled> {
     if now.code {
         return Some(Settled::CodeNext);
     }
     // New words, or the same said once more (a page that explains its own
     // errors beforehand, say).
     let (was, is) = (before.text.to_lowercase(), now.text.to_lowercase());
-    let refused = REFUSALS.iter().any(|words| is.matches(words).count() > was.matches(words).count());
+    let refused = form.refused(&was, &is);
     if now.passwords > 0 {
         return Some(if refused { Settled::Refused } else { Settled::Form });
     }
@@ -650,8 +701,7 @@ fn after_sign_in(before: &After, now: &After) -> Option<Settled> {
     if without_fragment(&now.url) == without_fragment(&before.url) {
         return Some(Settled::Asks(path));
     }
-    let lower = path.to_lowercase();
-    if STILL_SIGNING_IN.iter().any(|words| lower.contains(words)) {
+    if form.still_on_its_way(&path.to_lowercase()) {
         return Some(Settled::Asks(path));
     }
     Some(Settled::SignedIn)
@@ -685,8 +735,77 @@ const SUBMIT: &str = r#"function () {
     || null;
 }"#;
 
+/// `SUBMIT` for a signup's form: its submit button, else one named as a
+/// signup's is.
+const SUBMIT_SIGN_UP: &str = r#"function () {
+  const shown = (button) => { const box = button.getBoundingClientRect(); return box.width >= 1 && box.height >= 1; };
+  const scope = this.form || this.closest('form, [role=dialog], main') || document;
+  const buttons = Array.from(scope.querySelectorAll('button, input[type=submit], [role=button]')).filter(shown);
+  const named = (button) => (button.innerText || button.value || button.getAttribute('aria-label') || '').trim();
+  return buttons.find((button) => (button.type || '').toLowerCase() === 'submit' && this.form && button.form === this.form)
+    || buttons.find((button) => /^(sign up|create( an| my)? account|register|join|get started|continue|next|submit)$/i.test(named(button)))
+    || null;
+}"#;
+
 /// Why a field in a frame isn't signed in to.
 const FRAMED: &str = "Claktory signs in only into the page's own fields, never one in a frame: open the sign-in page itself with browser_open, or say in your reply that you couldn't sign in";
+
+/// The page's top frame, its https origin as the vault's sites spell it,
+/// and the fields `wanted` names (refs of `document`; None leaves one
+/// out), each checked to be the page's own and of its kind: never on
+/// Chrome's warning about an unsafe site, a password manager, a field in
+/// a frame, or a form that would put the password in the page's address.
+async fn login_fields(
+    page: &Arc<Page>,
+    hand: &mut super::reader::Hand<'_>,
+    document: &str,
+    wanted: &[(Option<&str>, Field)],
+) -> Result<(super::reader::Frame, String, Vec<LoginField>), String> {
+    let top = page.frame().await.map_err(|error| said(lost(error)))?;
+    if top.url.starts_with("chrome-error:") {
+        return Err(said(refused("unsafe_site", "Chrome warned this site is unsafe, so Claktory won't sign in here")));
+    }
+    if url::Url::parse(&top.url).is_ok_and(|url| super::fence::password_manager(&url)) {
+        return Err(said(refused("sensitive_action", super::fence::PASSWORD_MANAGERS)));
+    }
+    let origin = https_origin(&top.origin);
+    if origin.is_empty() || crate::browser::origin::canonical(&origin).is_err() {
+        return Err(said(refused("unsupported_target", "Claktory signs in only on https sites with a name, not this page")));
+    }
+    // Each field the page's own (the reader resolves only the top
+    // document's), and of its kind: never a password into another field.
+    let mut fields = Vec::new();
+    for &(target, wanted) in wanted {
+        let Some(target) = target else { continue };
+        if !page.in_a_frame(target) {
+            let _ = page.bring_clear(hand, target).await;
+        }
+        let (object, frame) = match page.element(document, target).await {
+            Ok(found) => found,
+            Err(_) if page.in_a_frame(target) => return Err(said(refused("unsupported_target", FRAMED))),
+            Err(why) => return Err(said(why)),
+        };
+        if frame.id != top.id || frame.loader != top.loader {
+            return Err(said(refused("stale_document", "the page changed: read it again")));
+        }
+        let typing = Typing { page, top: &top, origin: &origin };
+        let kind = typing.on(&object, LOGIN_FIELD, Vec::new()).await.map_err(said)?;
+        let field = match kind.as_str() {
+            Some("password") => Field::Password,
+            Some("username") => Field::Username,
+            Some("gone") => return Err(said(refused("stale_target", "the field went: read the page again"))),
+            _ => return Err(said(refused("unsupported_target", format!("{target} isn't a {} field", wanted.word())))),
+        };
+        if field != wanted {
+            return Err(said(refused("unsupported_target", format!("{target} isn't a {} field", wanted.word()))));
+        }
+        if field == Field::Password && typing.on(&object, SENDS_IN_ADDRESS, Vec::new()).await.map_err(said)? == true {
+            return Err(said(refused("unsupported_target", "this form would put the password in the page's address, so Claktory won't sign in here")));
+        }
+        fields.push(LoginField { object, field });
+    }
+    Ok((top, origin, fields))
+}
 
 /// browser_sign_in:
 /// signs `agent`'s browser in on `page`, whose username and password
@@ -719,49 +838,7 @@ pub(crate) async fn sign_in(
     if username.is_none() && password.is_none() {
         return Err(said(refused("invalid_arguments", "name the password field, the username field or both, as browser_read gave them")));
     }
-    let top = page.frame().await.map_err(|error| said(lost(error)))?;
-    if top.url.starts_with("chrome-error:") {
-        return Err(said(refused("unsafe_site", "Chrome warned this site is unsafe, so Claktory won't sign in here")));
-    }
-    if url::Url::parse(&top.url).is_ok_and(|url| super::fence::password_manager(&url)) {
-        return Err(said(refused("sensitive_action", super::fence::PASSWORD_MANAGERS)));
-    }
-    let origin = https_origin(&top.origin);
-    if origin.is_empty() || crate::browser::origin::canonical(&origin).is_err() {
-        return Err(said(refused("unsupported_target", "Claktory signs in only on https sites with a name, not this page")));
-    }
-    // Each field the page's own (the reader resolves only the top
-    // document's), and of its kind: never a password into another field.
-    let mut fields = Vec::new();
-    for (target, wanted) in [(username, Field::Username), (password, Field::Password)] {
-        let Some(target) = target else { continue };
-        if !page.in_a_frame(target) {
-            let _ = page.bring_clear(hand, target).await;
-        }
-        let (object, frame) = match page.element(document, target).await {
-            Ok(found) => found,
-            Err(_) if page.in_a_frame(target) => return Err(said(refused("unsupported_target", FRAMED))),
-            Err(why) => return Err(said(why)),
-        };
-        if frame.id != top.id || frame.loader != top.loader {
-            return Err(said(refused("stale_document", "the page changed: read it again")));
-        }
-        let typing = Typing { page, top: &top, origin: &origin };
-        let kind = typing.on(&object, LOGIN_FIELD, Vec::new()).await.map_err(said)?;
-        let field = match kind.as_str() {
-            Some("password") => Field::Password,
-            Some("username") => Field::Username,
-            Some("gone") => return Err(said(refused("stale_target", "the field went: read the page again"))),
-            _ => return Err(said(refused("unsupported_target", format!("{target} isn't a {} field", wanted.word())))),
-        };
-        if field != wanted {
-            return Err(said(refused("unsupported_target", format!("{target} isn't a {} field", wanted.word()))));
-        }
-        if field == Field::Password && typing.on(&object, SENDS_IN_ADDRESS, Vec::new()).await.map_err(said)? == true {
-            return Err(said(refused("unsupported_target", "this form would put the password in the page's address, so Claktory won't sign in here")));
-        }
-        fields.push(LoginField { object, field });
-    }
+    let (top, origin, fields) = login_fields(page, hand, document, &[(username, Field::Username), (password, Field::Password)]).await?;
     let (person, the_person) = {
         let inner = factory.lock();
         (inner.config.person_capitalized().to_owned(), inner.config.person().to_owned())
@@ -771,13 +848,18 @@ pub(crate) async fn sign_in(
     if let Some(waiting) = factory.vault.login_request(agent, &origin).map_err(|error| error.to_string())?
         && waiting.state() == factory_protocol::v1::SecretRequestState::Pending
     {
-        return Ok((
+        let said = if waiting.signup {
+            format!(
+                "Your account on {} waits for {the_person} on request {}. You're told when it's approved: then call {SIGN_UP_TOOL} again on the signup form.",
+                waiting.login_site, waiting.id
+            )
+        } else {
             format!(
                 "Your sign-in to {} waits for {the_person} on request {}. You're told when it's in: then call {SIGN_IN_TOOL} again.",
                 waiting.login_site, waiting.id
-            ),
-            Value::Null,
-        ));
+            )
+        };
+        return Ok((said, Value::Null));
     }
     let Some(login) = factory.vault.login_for(agent, &origin)? else {
         let (request, _) = factory
@@ -809,22 +891,17 @@ async fn type_login(
     login: &Fillable,
     person: &str,
 ) -> Result<(String, Value), String> {
-    use crate::vault::logins::{PASSWORD, USERNAME};
     use factory_protocol::v1::{SecretLoginOutcome, SecretRequestState};
     let site = crate::vault::logins::site_of(origin);
-    let value_of = |field: Field| {
-        login.values.iter().find(|value| match field {
-            Field::Password => value.variable == PASSWORD,
-            _ => value.variable == USERNAME || names_a_user(&value.variable),
-        })
-    };
+    let value_of = |field: Field| value_for(login, field);
     for field in fields {
         if value_of(field.field).is_none_or(|value| value.value.is_empty()) {
             return Err(format!("{} has no {}, so it can't fill this field.", login.name, field.field.word()));
         }
     }
-    // The card it was asked on, if any, says Signing in.
-    let card = factory.vault.login_request(agent, origin).ok().flatten().filter(|asked| asked.given_secret_id == login.id);
+    // The card it was asked on, if any, says Signing in; a signup's card
+    // keeps what its signup came to.
+    let card = factory.vault.login_request(agent, origin).ok().flatten().filter(|asked| asked.given_secret_id == login.id && !asked.signup);
     let outcome = |outcome: SecretLoginOutcome| {
         if let Some(asked) = &card {
             match factory.vault.set_login_outcome(&asked.id, outcome) {
@@ -845,46 +922,13 @@ async fn type_login(
         ..Default::default()
     };
     let typing = Typing { page, top, origin };
-    for field in fields {
-        let Some(value) = value_of(field.field) else { continue };
-        page.remember_filled(&field.object);
-        let typed = typing.type_value(hand, &field.object, &value.value).await;
-        let target = format!("{} field", field.field.word());
-        if let Err(stopped) = typed {
-            log::write(&factory.store, &entry(format!("Typed {} into the {target}", login.name), said(stopped.clone()), target.clone()));
+    let before = match type_fields(factory, agent, &errand, &typing, hand, fields, login).await {
+        Ok(before) => before,
+        Err(stopped) => {
             outcome(SecretLoginOutcome::Unspecified);
-            return Err(said(stopped));
+            return Err(stopped);
         }
-        // Where, never what or how much.
-        log::write(&factory.store, &entry(format!("Typed {} into the {target}", login.name), String::new(), target.clone()));
-        let detail = format!("typed into a {} field on {origin}", field.field.word());
-        if let Err(error) = factory.vault.record_fill(&login.id, agent, &errand, &detail) {
-            tracing::error!(%error, "a sign-in wasn't logged in the login's uses");
-        }
-    }
-    // Exactly what the login holds, or nothing is sent: a key the
-    // browser's keyboard turned into another character leaves the length
-    // right and the value wrong. Asked in the reader's world, yes or no.
-    for field in fields {
-        let Some(value) = value_of(field.field) else { continue };
-        if let Err(stopped) = typing.keep(hand, &field.object, &value.value).await {
-            log::write(&factory.store, &entry(format!("Typed {} into the {} field", login.name, field.field.word()), said(stopped.clone()), String::new()));
-            outcome(SecretLoginOutcome::Unspecified);
-            return Err(said(stopped));
-        }
-    }
-    // Sent as a person sends it: Enter in the last field, still holding the
-    // keyboard.
-    let last = fields.last().map(|field| field.object.as_str()).unwrap_or_default();
-    if typing.held(last).await.is_none() {
-        let stopped = typing.abort(last).await;
-        outcome(SecretLoginOutcome::Unspecified);
-        return Err(said(stopped));
-    }
-    let before = After::of(page).await.unwrap_or_default();
-    let pause = gap(hand);
-    hand.wait_until(std::time::Instant::now() + pause).await.map_err(said)?;
-    typing.press("Enter", "Enter", 13, "\r", hand).await.map_err(said)?;
+    };
     let password_field = fields.iter().find(|field| field.field == Field::Password);
     let Some(password_field) = password_field else {
         tokio::time::sleep(super::pace::settle(hand.rng)).await;
@@ -895,7 +939,7 @@ async fn type_login(
         ));
     };
     let password = value_of(Field::Password).map(|value| value.value.as_str()).unwrap_or_default();
-    let (settled, now) = settle(page, hand, &typing, &password_field.object, password, &before).await.map_err(said)?;
+    let (settled, now) = settle(page, hand, &typing, &password_field.object, password, &before, Form::SignIn).await.map_err(said)?;
     // Never its query or fragment: a sign-in's next address can carry a
     // token, or a form's values.
     let address = url::Url::parse(&now.url).map(|url| format!("{}{}", url.origin().ascii_serialization(), super::fence::path_of(&url))).unwrap_or_default();
@@ -983,6 +1027,75 @@ async fn type_login(
     }
 }
 
+/// The value of `login` that fills `field`: its PASSWORD, or its
+/// USERNAME (or a variable named for a user, such as EMAIL).
+fn value_for(login: &Fillable, field: Field) -> Option<&crate::vault::Value> {
+    use crate::vault::logins::{PASSWORD, USERNAME};
+    login.values.iter().find(|value| match field {
+        Field::Password => value.variable == PASSWORD,
+        Field::Username => value.variable == USERNAME || names_a_user(&value.variable),
+    })
+}
+
+/// Types `login`'s values into `fields` with real keys, checks each holds
+/// exactly its value, and presses Enter in the last as a person sends a
+/// form, still holding the keyboard. Logged where, never what or how
+/// much. The page as it was just before Enter, or why it stopped (what
+/// was typed in the field taken out).
+async fn type_fields(
+    factory: &Arc<Factory>,
+    agent: &str,
+    errand: &str,
+    typing: &Typing<'_>,
+    hand: &mut super::reader::Hand<'_>,
+    fields: &[LoginField],
+    login: &Fillable,
+) -> Result<After, String> {
+    let entry = |action: String, outcome: String, target: String| log::Entry {
+        errand: errand.to_owned(),
+        agent: agent.to_owned(),
+        origin: typing.origin.to_owned(),
+        action,
+        outcome,
+        target,
+        ..Default::default()
+    };
+    for field in fields {
+        let Some(value) = value_for(login, field.field) else { continue };
+        typing.page.remember_filled(&field.object);
+        let typed = typing.type_value(hand, &field.object, &value.value).await;
+        let target = format!("{} field", field.field.word());
+        if let Err(stopped) = typed {
+            log::write(&factory.store, &entry(format!("Typed {} into the {target}", login.name), said(stopped.clone()), target.clone()));
+            return Err(said(stopped));
+        }
+        log::write(&factory.store, &entry(format!("Typed {} into the {target}", login.name), String::new(), target.clone()));
+        let detail = format!("typed into a {} field on {}", field.field.word(), typing.origin);
+        if let Err(error) = factory.vault.record_fill(&login.id, agent, errand, &detail) {
+            tracing::error!(%error, "a sign-in wasn't logged in the login's uses");
+        }
+    }
+    // Exactly what the login holds, or nothing is sent: a key the
+    // browser's keyboard turned into another character leaves the length
+    // right and the value wrong. Asked in the reader's world, yes or no.
+    for field in fields {
+        let Some(value) = value_for(login, field.field) else { continue };
+        if let Err(stopped) = typing.keep(hand, &field.object, &value.value).await {
+            log::write(&factory.store, &entry(format!("Typed {} into the {} field", login.name, field.field.word()), said(stopped.clone()), String::new()));
+            return Err(said(stopped));
+        }
+    }
+    let last = fields.last().map(|field| field.object.as_str()).unwrap_or_default();
+    if typing.held(last).await.is_none() {
+        return Err(said(typing.abort(last).await));
+    }
+    let before = After::of(typing.page).await.unwrap_or_default();
+    let pause = gap(hand);
+    hand.wait_until(std::time::Instant::now() + pause).await.map_err(said)?;
+    typing.press("Enter", "Enter", 13, "\r", hand).await.map_err(said)?;
+    Ok(before)
+}
+
 /// What a sent sign-in came to.
 enum Seen {
     Settled(Settled),
@@ -1002,6 +1115,7 @@ async fn settle(
     password_field: &str,
     password: &str,
     before: &After,
+    form: Form,
 ) -> Result<(Seen, After), Refused> {
     let sent = std::time::Instant::now();
     let mut changed = sent;
@@ -1014,7 +1128,7 @@ async fn settle(
             return Ok((Seen::Check(who), now));
         }
         let Some(now) = After::of(page).await else { continue };
-        let judged = after_sign_in(before, &now);
+        let judged = after_sign_in(before, &now, form);
         let shape = (without_fragment(&now.url).to_owned(), now.passwords, judged.clone());
         if last.as_ref() != Some(&shape) {
             changed = std::time::Instant::now();
@@ -1027,8 +1141,8 @@ async fn settle(
         let unchanged = without_fragment(&now.url) == without_fragment(&before.url) && now.text == before.text;
         if !clicked && unchanged && sent.elapsed() >= ENTER_IGNORED && typing.kept(password_field, password).await {
             clicked = true;
-            if let Some(button) = typing.object(password_field, SUBMIT).await {
-                typing.press_on(hand, &button, "sign-in button").await?;
+            if let Some(button) = typing.object(password_field, form.submit()).await {
+                typing.press_on(hand, &button, "button that sends the form").await?;
                 changed = std::time::Instant::now();
             }
         }
@@ -1244,39 +1358,53 @@ mod tests {
         let login = "https://www.linkedin.com/login";
         let form = After { url: login.into(), ready: true, passwords: 1, text: "sign in\nforgot password?".into(), code: false };
         let at = |url: &str, passwords: u64, text: &str| After { url: url.into(), ready: true, passwords, text: text.into(), code: false };
-        assert_eq!(after_sign_in(&form, &at("https://www.linkedin.com/feed/", 0, "home")), Some(Settled::SignedIn));
-        assert_eq!(after_sign_in(&form, &at("https://x.com/home", 0, "for you")), Some(Settled::SignedIn));
+        assert_eq!(after_sign_in(&form, &at("https://www.linkedin.com/feed/", 0, "home"), Form::SignIn), Some(Settled::SignedIn));
+        assert_eq!(after_sign_in(&form, &at("https://x.com/home", 0, "for you"), Form::SignIn), Some(Settled::SignedIn));
         // Still on the sign-in page, with its form and no new words: not signed in.
-        assert_eq!(after_sign_in(&form, &form), Some(Settled::Form));
-        assert_eq!(after_sign_in(&form, &at("https://www.linkedin.com/checkpoint/lg/login-submit", 1, "sign in")), Some(Settled::Form));
+        assert_eq!(after_sign_in(&form, &form, Form::SignIn), Some(Settled::Form));
+        assert_eq!(after_sign_in(&form, &at("https://www.linkedin.com/checkpoint/lg/login-submit", 1, "sign in"), Form::SignIn), Some(Settled::Form));
         // The form again, now saying it's wrong.
         for refusal in ["wrong email or password. try again.", "that's not the right password", "login failed", "we couldn't sign you in.", "unrecognized username"] {
-            let refused = after_sign_in(&form, &at(login, 1, &format!("sign in\n{refusal}")));
+            let refused = after_sign_in(&form, &at(login, 1, &format!("sign in\n{refusal}")), Form::SignIn);
             assert!(matches!(refused, Some(Settled::Refused | Settled::Form)), "{refusal}");
         }
-        assert_eq!(after_sign_in(&form, &at(login, 1, "sign in\nwrong email or password. try again.")), Some(Settled::Refused));
+        assert_eq!(after_sign_in(&form, &at(login, 1, "sign in\nwrong email or password. try again."), Form::SignIn), Some(Settled::Refused));
         // Words a refusal uses that were on the form before it was sent say nothing.
         let said_before = At::with(&form, "sign in\ntry again later");
-        assert_eq!(after_sign_in(&said_before, &said_before), Some(Settled::Form));
+        assert_eq!(after_sign_in(&said_before, &said_before, Form::SignIn), Some(Settled::Form));
         // Unless said once more, as a page that explains its errors beforehand does.
         let explains = At::with(&form, "Test with an invalid password to see an error.");
         let invalid = At::with(&form, "Your password is invalid!\nTest with an invalid password to see an error.");
-        assert_eq!(after_sign_in(&explains, &invalid), Some(Settled::Refused));
+        assert_eq!(after_sign_in(&explains, &invalid, Form::SignIn), Some(Settled::Refused));
         let sauce = At::with(&form, "Epic sadface: Username and password do not match any user in this service");
-        assert_eq!(after_sign_in(&form, &sauce), Some(Settled::Refused));
+        assert_eq!(after_sign_in(&form, &sauce, Form::SignIn), Some(Settled::Refused));
         // The form went, but the site isn't signed in to yet: a check, a challenge, or the same page.
-        assert_eq!(after_sign_in(&form, &at("https://www.linkedin.com/checkpoint/challenge/AgF", 0, "let's do a quick security check")), Some(Settled::Asks("/checkpoint/challenge/AgF".into())));
-        assert_eq!(after_sign_in(&form, &at("https://www.linkedin.com/login#step2", 0, "")), Some(Settled::Asks("/login".into())));
-        assert_eq!(after_sign_in(&form, &at("https://accounts.shop.example/two-factor", 0, "")), Some(Settled::Asks("/two-factor".into())));
+        assert_eq!(after_sign_in(&form, &at("https://www.linkedin.com/checkpoint/challenge/AgF", 0, "let's do a quick security check"), Form::SignIn), Some(Settled::Asks("/checkpoint/challenge/AgF".into())));
+        assert_eq!(after_sign_in(&form, &at("https://www.linkedin.com/login#step2", 0, ""), Form::SignIn), Some(Settled::Asks("/login".into())));
+        assert_eq!(after_sign_in(&form, &at("https://accounts.shop.example/two-factor", 0, ""), Form::SignIn), Some(Settled::Asks("/two-factor".into())));
         // Another page, no form, with an error on it: never signed in.
         let erred = at("https://spa.example/welcome", 0, "wrong email or password.\ntry again");
-        assert_eq!(after_sign_in(&form, &erred), Some(Settled::Unsure("/welcome".into())));
+        assert_eq!(after_sign_in(&form, &erred, Form::SignIn), Some(Settled::Unsure("/welcome".into())));
         // A code asked for next.
         let code = After { code: true, ..at("https://x.com/i/flow/login", 0, "enter your code") };
-        assert_eq!(after_sign_in(&form, &code), Some(Settled::CodeNext));
+        assert_eq!(after_sign_in(&form, &code, Form::SignIn), Some(Settled::CodeNext));
         // Still loading.
         let loading = After { ready: false, ..at("https://www.linkedin.com/feed/", 0, "") };
-        assert_eq!(after_sign_in(&form, &loading), None);
+        assert_eq!(after_sign_in(&form, &loading, Form::SignIn), None);
+    }
+
+    #[test]
+    fn a_signup_is_refused_by_more_words_and_still_on_its_way_on_more_pages() {
+        let join = "https://shop.example/join";
+        let form = After { url: join.into(), ready: true, passwords: 2, text: "create your account".into(), code: false };
+        let at = |url: &str, passwords: u64, text: &str| After { url: url.into(), ready: true, passwords, text: text.into(), code: false };
+        let taken = at(join, 2, "create your account\nthat email is already in use");
+        assert_eq!(after_sign_in(&form, &taken, Form::SignUp), Some(Settled::Refused));
+        assert_eq!(after_sign_in(&form, &taken, Form::SignIn), Some(Settled::Form));
+        let next_step = at("https://shop.example/register/step-2", 0, "tell us about you");
+        assert_eq!(after_sign_in(&form, &next_step, Form::SignUp), Some(Settled::Asks("/register/step-2".into())));
+        assert_eq!(after_sign_in(&form, &next_step, Form::SignIn), Some(Settled::SignedIn));
+        assert_eq!(after_sign_in(&form, &at("https://shop.example/welcome", 0, "your account is ready"), Form::SignUp), Some(Settled::SignedIn));
     }
 
     /// A page as it was, with other words.

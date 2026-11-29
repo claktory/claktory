@@ -249,3 +249,21 @@ async fn the_host_binary_speaks_frames_on_stdio_and_ends_with_its_input() {
     let status = tokio::time::timeout(Duration::from_secs(10), host.wait()).await.expect("it ends").expect("status");
     assert!(status.success(), "{status}");
 }
+
+/// A host an app was approved for is reached only at a public address: a
+/// name that leads to this computer (as a name its owner points at
+/// 127.0.0.1 can), or this computer's own address named as a host, is
+/// refused before any connection, so no app reaches a service listening
+/// only here.
+#[tokio::test]
+async fn an_approved_host_that_leads_to_this_computer_is_never_reached() {
+    let dir = temp_dir("loopback");
+    let mut factoryd = Factoryd::start(quick()).await;
+    factoryd.load("web", &dir, |load| load.hosts = vec!["localhost".into(), "127.0.0.1".into(), "[::1]".into()]).await;
+    factoryd.start_app("web").await;
+    for here in ["https://localhost/x", "https://127.0.0.1/x", "https://[::1]/x"] {
+        let Body::CallResult(result) = factoryd.call("web", "fetch", here).await else { panic!("a result") };
+        let refused = ["ErrorCode::HttpRequestDenied", "ErrorCode::DestinationIpProhibited"].contains(&result.text.as_str());
+        assert!(result.is_error && refused, "{here}: {}", result.text);
+    }
+}

@@ -17,11 +17,17 @@ import 'tell_rivet.dart' show ErrorLine;
 /// with the lid open.
 const keepAwakeTitle = "Keep your agents working while you're away?";
 
-/// The Mac Claktory runs on: "this Mac" on that Mac itself, else its
-/// Claktory's name ("Studio"), since a phone isn't "this Mac".
+/// Whether [backend]'s Claktory runs on Linux: its Sleep rows say "this
+/// computer", and any of the person's devices turns its lid setting on.
+bool backendOnLinux(Backend backend) =>
+    backend.workspace.workspace.os == 'linux';
+
+/// The computer Claktory runs on: "this Mac" (or "this computer" on Linux)
+/// on that computer itself, else its Claktory's name ("Studio"), since a
+/// phone isn't "this Mac".
 String keepAwakeMac(Backend backend) =>
     backend.localBackend && backend.target == null
-    ? 'this Mac'
+    ? (backendOnLinux(backend) ? 'this computer' : 'this Mac')
     : claktoryName(backend);
 
 /// What a yes does: the line under the question's title, and how a yes
@@ -47,7 +53,8 @@ String keepAwakeAnswered(Backend backend, KeepAwake keep) {
   if (keep.on) return keepAwakeSummary(backend);
   final mac = keepAwakeMac(backend);
   // A Claktory's name as it was typed ("studio"), never capitalized.
-  return '${mac == 'this Mac' ? 'This Mac' : mac} sleeps as usual.';
+  final named = mac.startsWith('this ') ? 'T${mac.substring(1)}' : mac;
+  return '$named sleeps as usual.';
 }
 
 /// The answers: Keep it awake is SetKeepAwake on, Let it sleep off (as a
@@ -144,7 +151,9 @@ class _KeepAwakeCardState extends State<KeepAwakeCard> with PublishesAnswer {
           ErrorLine(
             "Couldn't keep ${keepAwakeMac(AppScope.of(context))} awake: "
             '$failure',
-            about: 'Keeping the Mac awake:',
+            about: backendOnLinux(AppScope.of(context))
+                ? 'Keeping the computer awake:'
+                : 'Keeping the Mac awake:',
           ),
         ],
       ],

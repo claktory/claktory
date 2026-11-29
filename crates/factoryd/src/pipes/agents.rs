@@ -405,7 +405,7 @@ fn withdraw(factory: &Arc<Factory>, agent: &str, args: WithdrawArgs) -> Result<T
             for seq in super::waiting(factory, &record.id) {
                 let Some(found) = super::message(factory, &record.id, seq) else { continue };
                 if found.state == MessageState::Held && found.author == Author::MyAgent && found.agent == agent {
-                    let quoted: String = found.text.chars().take(80).collect();
+                    let quoted = own_words(&factory.redaction_for(agent).current(), &found.text, 80);
                     held.push(format!("- {seq} on {}: {quoted}", called(record, agent)));
                 }
             }
@@ -1073,8 +1073,14 @@ fn tell_as(
     }
     let who = who.map_or_else(|| factory.person_capitalized(), str::to_owned);
     let summary = format!("{who} {what} on {}", called(record, agent));
-    let quoted: String = text.chars().take(500).collect();
+    let quoted = own_words(&factory.redaction_for(agent).current(), text, 500);
     factory.deliver_event(agent, format!("{summary}.{note}\n\nYour message:\n{quoted}"), event(summary));
+}
+
+/// An agent's own message as an event quotes it: its first `chars`
+/// characters, the vault's values hidden before the cut.
+fn own_words(redactor: &factory_agent::Redactor, text: &str, chars: usize) -> String {
+    redactor.quote(text, factory_agent::Length::Chars(chars)).text
 }
 
 /// Tells the agent that wrote a message the other side refused it, with
@@ -1084,7 +1090,7 @@ pub(crate) fn tell_refused(factory: &Arc<Factory>, agent: &str, record: &Record,
     if agent.is_empty() {
         return;
     }
-    let quoted: String = text.chars().take(500).collect();
+    let quoted = own_words(&factory.redaction_for(agent).current(), text, 500);
     if record.sends_only(agent) {
         // Nothing of theirs, not even who they say they are (#414).
         let summary = format!("The other side refused your message on {}", called(record, agent));
@@ -1337,7 +1343,8 @@ pub(crate) fn gate(factory: &Arc<Factory>, agent: &str) -> factory_agent::agent:
             }
             let command = args.get("command").and_then(Value::as_str).unwrap_or_default().to_owned();
             let background = args.get("run_in_background").and_then(Value::as_bool).unwrap_or(false);
-            if allowance(&factory, &agent, &names, &approved_as(&command, background)) {
+            let run = Run::new(&factory, &agent, command, background);
+            if allowance(&factory, &agent, &names, &run) {
                 // The vault gives ask-each-time secrets only to a command
                 // the person allowed, once: this one.
                 if !asking.is_empty() {
@@ -1345,9 +1352,152 @@ pub(crate) fn gate(factory: &Arc<Factory>, agent: &str) -> factory_agent::agent:
                 }
                 return None;
             }
-            Some(ask(&factory, &agent, names, &read, &asking, command, background))
+            Some(ask(&factory, &agent, names, &read, &asking, run))
         })
     })
+}
+
+/// What a foreground command with secrets may leave running after it ends:
+/// only what its card said keeps running, when the command could run only
+/// once the person allowed it (its agent read a web page through browser
+/// control, or one of its secrets asks each time); anything otherwise.
+pub(crate) fn outlives(factory: &Arc<Factory>) -> factory_agent::secrets::Outlives {
+    let weak = Arc::downgrade(factory);
+    Arc::new(move |agent, names, command| {
+        let Some(factory) = weak.upgrade() else { return true };
+        keeps_running(command, false) || (factory.pipes.tainted(agent).is_empty() && factory.vault.asking(names).is_empty())
+    })
+}
+
+/// How long an allowed use waits to be used, from the person's answer.
+const USE_WITHIN_MS: i64 = 3_600_000;
+
+/// A command with secrets as the person allows it: its text as they're
+/// shown it, whether it runs in the background, the folder it runs in and
+/// a digest of the script files it runs (`scripts_digest`). An approval
+/// holds only while all of them are the same.
+struct Run {
+    shown: String,
+    background: bool,
+    folder: String,
+    scripts: String,
+}
+
+impl Run {
+    fn new(factory: &Factory, agent: &str, shown: String, background: bool) -> Run {
+        let folder = {
+            let inner = factory.lock();
+            inner.config.agent(agent).map(|config| crate::runner::placed(factory, &inner.config, config).folder)
+        };
+        let scripts =
+            folder.as_deref().map(|folder| scripts_digest(&factory_agent::tools::checks::scripts(&shown, folder))).unwrap_or_default();
+        let folder = folder.map(|folder| folder.to_string_lossy().into_owned()).unwrap_or_default();
+        Run { shown, background, folder, scripts }
+    }
+
+    fn command(&self) -> String {
+        approved_as(&self.shown, self.background)
+    }
+}
+
+/// Tests: dates `agent`'s allowed uses `ms` earlier, sealed again, as if
+/// the person had answered then.
+#[cfg(feature = "test-hooks")]
+pub fn age_allowed_for_test(factory: &Factory, agent: &str, ms: i64) {
+    let rows: Vec<(i64, String, String, String, String, i64)> = {
+        let db = factory.store.db();
+        let mut statement = db
+            .prepare("SELECT id, secrets, command, folder, scripts, decided FROM pipe_secret_approvals WHERE agent = ?1 AND state = 'allowed' AND used = 0")
+            .expect("prepare");
+        statement
+            .query_map([agent], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)))
+            .expect("query")
+            .collect::<rusqlite::Result<_>>()
+            .expect("rows")
+    };
+    for (id, secrets, command, folder, scripts, decided) in rows {
+        let decided = decided - ms;
+        let row = Allowed { id, agent, secrets: &secrets, command: &command, folder: &folder, scripts: &scripts, decided };
+        let mac = row.seal(factory, false).expect("the vault is open");
+        factory
+            .store
+            .db()
+            .execute("UPDATE pipe_secret_approvals SET decided = ?2, mac = ?3 WHERE id = ?1", params![id, decided, mac])
+            .expect("aged");
+    }
+}
+
+/// A digest of the files at `paths`, each path with its contents (or none,
+/// when it isn't a file that can be read); "" for no paths.
+fn scripts_digest(paths: &[PathBuf]) -> String {
+    use sha2::{Digest, Sha256};
+    if paths.is_empty() {
+        return String::new();
+    }
+    let mut all = Sha256::new();
+    for path in paths {
+        let name = path.to_string_lossy();
+        all.update((name.len() as u64).to_le_bytes());
+        all.update(name.as_bytes());
+        all.update(file_digest(path).as_deref().unwrap_or(&[]));
+    }
+    crate::encoding::hex(&all.finalize())
+}
+
+fn file_digest(path: &Path) -> Option<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0u8; 65_536];
+    loop {
+        match file.read(&mut buffer).ok()? {
+            0 => return Some(digest.finalize().to_vec()),
+            read => digest.update(&buffer[..read]),
+        }
+    }
+}
+
+/// An allowed use as it's sealed (`Vault::seal_use`): every field that
+/// says what it allows, whether it was used included, so neither a row
+/// written outside Claktory nor one set back to unused allows anything.
+struct Allowed<'a> {
+    id: i64,
+    agent: &'a str,
+    secrets: &'a str,
+    command: &'a str,
+    folder: &'a str,
+    scripts: &'a str,
+    decided: i64,
+}
+
+impl Allowed<'_> {
+    fn fields(&self, used: bool) -> Vec<String> {
+        let (id, decided) = (self.id.to_string(), self.decided.to_string());
+        [
+            id.as_str(),
+            self.agent,
+            self.secrets,
+            self.command,
+            self.folder,
+            self.scripts,
+            decided.as_str(),
+            if used { "used" } else { "unused" },
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    }
+
+    fn seal(&self, factory: &Factory, used: bool) -> Option<Vec<u8>> {
+        factory.vault.seal_use(&self.fields(used).iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
+    fn sealed(&self, factory: &Factory, seal: &[u8]) -> bool {
+        factory.vault.sealed_use(&self.fields(false).iter().map(String::as_str).collect::<Vec<_>>(), seal)
+    }
 }
 
 /// A command as an approval is bound to it: run in the background too,
@@ -1369,37 +1519,49 @@ fn keeps_running(command: &str, background: bool) -> bool {
             .any(|word| matches!(word, "nohup" | "setsid" | "disown" | "daemonize" | "tmux" | "screen"))
 }
 
-/// Uses an approval the person gave for these secrets and exactly this
-/// command (the one they were shown, `approved_as`), once; false if none.
-fn allowance(factory: &Factory, agent: &str, names: &[String], command: &str) -> bool {
-    let db = factory.store.db();
-    let read = || -> rusqlite::Result<Vec<(i64, String)>> {
+/// An allowed use not used yet: its id, its secrets, when the person
+/// allowed it and its seal.
+type Waiting = (i64, String, i64, Vec<u8>);
+
+/// Uses an approval the person gave in the last hour for these secrets and
+/// exactly this run (the command they were shown, `approved_as`, in the
+/// same folder, its scripts unchanged), sealed by the vault, once; false if
+/// none.
+fn allowance(factory: &Factory, agent: &str, names: &[String], run: &Run) -> bool {
+    let command = run.command();
+    let read = || -> rusqlite::Result<Vec<Waiting>> {
+        let db = factory.store.db();
         let mut statement = db.prepare(
-            "SELECT id, secrets FROM pipe_secret_approvals WHERE agent = ?1 AND command = ?2 AND state = 'allowed' AND used = 0",
+            "SELECT id, secrets, decided, mac FROM pipe_secret_approvals
+             WHERE agent = ?1 AND command = ?2 AND folder = ?3 AND scripts = ?4 AND state = 'allowed' AND used = 0 AND decided >= ?5 AND mac IS NOT NULL",
         )?;
-        let rows = statement.query_map(params![agent, command], crate::store::row2)?;
+        let rows = statement.query_map(params![agent, command, run.folder, run.scripts, now_ms() - USE_WITHIN_MS], crate::store::row4)?;
         rows.collect()
     };
-    for (id, secrets) in read().unwrap_or_default() {
+    for (id, secrets, decided, mac) in read().unwrap_or_default() {
         let allowed: Vec<String> = serde_json::from_str(&secrets).unwrap_or_default();
-        if names.iter().all(|name| allowed.contains(name)) {
-            return db.execute("UPDATE pipe_secret_approvals SET used = 1 WHERE id = ?1 AND used = 0", [id]).unwrap_or(0) == 1;
+        if !names.iter().all(|name| allowed.contains(name)) {
+            continue;
         }
+        let row = Allowed { id, agent, secrets: &secrets, command: &command, folder: &run.folder, scripts: &run.scripts, decided };
+        if !row.sealed(factory, &mac) {
+            tracing::warn!(%agent, id, "an allowed use of secrets has no seal that checks, so it allows nothing");
+            continue;
+        }
+        let Some(used) = row.seal(factory, true) else { return false };
+        return factory
+            .store
+            .db()
+            .execute("UPDATE pipe_secret_approvals SET used = 1, mac = ?2 WHERE id = ?1 AND used = 0 AND mac = ?3", params![id, used, mac])
+            .unwrap_or(0)
+            == 1;
     }
     false
 }
 
 /// Asks the person to allow the command with these secrets once: it read
 /// a web page (`read`), or some of them (`asking`) ask each time.
-fn ask(
-    factory: &Factory,
-    agent: &str,
-    names: Vec<String>,
-    read: &[String],
-    asking: &[String],
-    command: String,
-    background: bool,
-) -> factory_agent::agent::Block {
+fn ask(factory: &Factory, agent: &str, names: Vec<String>, read: &[String], asking: &[String], run: Run) -> factory_agent::agent::Block {
     // Since #346 only a web page read through browser control marks an
     // agent; `pipes` stays in the record and the card's details, empty.
     let pipes: Vec<String> = Vec::new();
@@ -1418,9 +1580,8 @@ fn ask(
             names.join(", ")
         )
     };
-    let keeps = keeps_running(&command, background);
-    let shown = command;
-    let command = approved_as(&shown, background);
+    let keeps = keeps_running(&run.shown, run.background);
+    let command = run.command();
     let db = factory.store.db();
     let waiting: Option<i64> = db
         .query_row(
@@ -1437,8 +1598,8 @@ fn ask(
     }
     let created = now_ms();
     let made = db.execute(
-        "INSERT INTO pipe_secret_approvals (agent, secrets, pipes, command, state, created) VALUES (?1, ?2, ?3, ?4, 'pending', ?5)",
-        params![agent, secrets, serde_json::to_string(&pipes).unwrap_or_default(), command, created],
+        "INSERT INTO pipe_secret_approvals (agent, secrets, pipes, command, state, created, folder, scripts) VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7)",
+        params![agent, secrets, serde_json::to_string(&pipes).unwrap_or_default(), command, created, run.folder, run.scripts],
     );
     if let Err(error) = made {
         tracing::error!(%agent, %error, "could not ask for a secret's use");
@@ -1454,7 +1615,7 @@ fn ask(
         "taint": taint,
         "askEachTime": asking,
         "keepsRunning": keeps,
-        "command": shown,
+        "command": run.shown,
         "expiresMs": created + ANSWER_WITHIN_MS,
     });
     factory_agent::agent::Block { reason: Some(reason), terminate: false, details }
@@ -1541,12 +1702,18 @@ pub(crate) async fn decide(factory: &Arc<Factory>, request: &v1::DecideSecretApp
             _ => return Err(RequestError::Pipe("No such request in this agent's conversation.".to_owned())),
         }
     };
-    let row: Option<(String, String, i64)> = factory
+    let row: Option<(i64, String, String, i64, String, String, String)> = factory
         .store
         .db()
-        .query_row("SELECT state, secrets, created FROM pipe_secret_approvals WHERE id = ?1 AND agent = ?2", params![id, agent], crate::store::row3)
+        .query_row(
+            "SELECT id, state, secrets, created, command, folder, scripts FROM pipe_secret_approvals WHERE id = ?1 AND agent = ?2",
+            params![id, agent],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
+        )
         .optional()?;
-    let Some((state, secrets, created)) = row else { return Err(RequestError::Pipe("No such request.".to_owned())) };
+    let Some((key, state, secrets, created, command, folder, scripts)) = row else {
+        return Err(RequestError::Pipe("No such request.".to_owned()));
+    };
     if state != "pending" {
         return Err(RequestError::Pipe(format!("It was already {state}.")));
     }
@@ -1558,15 +1725,32 @@ pub(crate) async fn decide(factory: &Arc<Factory>, request: &v1::DecideSecretApp
     } else {
         "denied"
     };
+    let mac = if state == "allowed" {
+        crate::account::unlock_now(factory).await;
+        let row = Allowed { id: key, agent, secrets: &secrets, command: &command, folder: &folder, scripts: &scripts, decided: now };
+        let Some(mac) = row.seal(factory, false) else {
+            return Err(RequestError::Pipe(
+                "Your secrets are locked, so this can't be allowed yet. Unlock them in Settings → Secrets, then allow it.".to_owned(),
+            ));
+        };
+        Some(mac)
+    } else {
+        None
+    };
     let replied = request.reply && state == "denied";
+    // Claimed while it's still pending: of two decisions that cross, only
+    // the first is told to the agent.
+    let claimed = factory.store.db().execute(
+        "UPDATE pipe_secret_approvals SET state = ?2, decided = ?3, replied = ?4, mac = ?5 WHERE id = ?1 AND state = 'pending'",
+        params![id, state, now, replied, mac],
+    )?;
+    if claimed == 0 {
+        return Err(RequestError::Pipe("It was already decided.".to_owned()));
+    }
     if replied {
-        // Apart from the pipe tables (Fugo): the card and the history read it there.
+        // Apart from the pipe tables: the card and the history read it there.
         crate::needs_you::keep_note(factory, "secret_use", &id, comment);
     }
-    factory.store.db().execute(
-        "UPDATE pipe_secret_approvals SET state = ?2, decided = ?3, replied = ?4 WHERE id = ?1 AND state = 'pending'",
-        params![id, state, now, replied],
-    )?;
     {
         let mut inner = factory.lock();
         let entry = inner
@@ -1593,7 +1777,13 @@ pub(crate) async fn decide(factory: &Arc<Factory>, request: &v1::DecideSecretApp
     };
     let note = crate::decisions::note(&person, comment);
     let text = if state == "allowed" {
-        format!("{summary}: run the same command again, exactly as it was; any other command with them asks again.{note}")
+        let stopped = match command.strip_suffix("\0in the background") {
+            None if !keeps_running(&command, false) => " When it ends, Claktory stops anything it left running.",
+            _ => "",
+        };
+        format!(
+            "{summary}: run the same command again, exactly as it was, within the hour; any other command with them asks again, and so does this one if a script it runs changes.{stopped}{note}"
+        )
     } else if replied {
         format!("{summary}; nothing ran. They say:\n\n{comment}")
     } else {
@@ -1627,6 +1817,13 @@ pub(crate) fn retired(factory: &Arc<Factory>, retired: Vec<(String, Vec<String>)
 #[cfg(test)]
 mod tests {
     use super::Kind;
+
+    #[test]
+    fn an_agents_own_words_show_no_piece_of_a_value_across_the_cut() {
+        for cut in [80, 500] {
+            crate::straddle::no_piece_across(cut, |redactor, text| super::own_words(redactor, text, cut));
+        }
+    }
 
     /// Each kind reads back as itself, and a key without a known prefix is
     /// a pipe's: a conversation's or a site's own text never makes it

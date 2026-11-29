@@ -82,6 +82,11 @@ const OWN_APP: &str = "This is this computer's own Claktory. Open it as this com
 const ONLINE_WAIT: Duration = Duration::from_secs(5);
 /// This machine's own app, in devices.json.
 pub const LOCAL_DEVICE: &str = "local";
+
+/// What a device paired here hears on a Claktory in an organization, and
+/// who asks to pair one there.
+const NOT_THE_ORGANIZATIONS: &str =
+    "This Claktory belongs to an organization, which lets in its people's devices itself: sign in to your organization on this device instead.";
 /// What a turned-away connection is closed with.
 pub(crate) const REFUSED: u32 = 1;
 /// What an unpaired device's connection is closed with.
@@ -281,6 +286,10 @@ pub struct Device {
     /// Claktory's account.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pending_signed_in: bool,
+    /// The account that assertion was for, so this Claktory signing in
+    /// again to that account lets it in (`let_in_waiting`), never to another.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pending_account: String,
     /// What its app last said it is, from a Hello that named its system
     /// (Hello.device_kind, platform and client_version): counted, never
     /// named, in the account's check-ins (#119).
@@ -306,6 +315,15 @@ pub struct Device {
     /// key kept before.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub account_key_for: String,
+}
+
+/// Who removed a device with Remove, as the log says it.
+#[derive(Clone, Copy, Debug)]
+pub enum RemovedBy<'a> {
+    /// The app on the device with this id.
+    App { device: &'a str },
+    /// An agent's devices tool.
+    Agent { agent: &'a str },
 }
 
 /// Why a device's account key was removed (E11-8 point 6), as
@@ -984,6 +1002,7 @@ fn settle(home: &Home, device: &str, ended: Result<&Allower, Ended>) -> Result<(
     allowed.pending_kind = 0;
     allowed.pending_since = None;
     allowed.pending_signed_in = false;
+    allowed.pending_account.clear();
     allowed.code_expires = None;
     let (index, replaced) = replace_same_key(&mut devices, index);
     let allowed = devices[index].clone();
@@ -1062,6 +1081,7 @@ pub fn withdraw(home: &Home, device: &str, endpoint_id: &str) -> Result<(), Remo
         request.pending_kind = 0;
         request.pending_since = None;
         request.pending_signed_in = false;
+        request.pending_account.clear();
     }
     save_devices(home, &devices)
 }
@@ -1299,6 +1319,24 @@ impl Gate {
         if connection.alpn() == crate::dm_link::ALPN_DM {
             return self.dms.admits(&connection.remote_id().to_string());
         }
+        if connection.alpn() == crate::link::ALPN {
+            return self.factory.upgrade().is_some_and(|factory| factory.links.admits(&connection.remote_id().to_string()));
+        }
+        // A computer's worker comes only on its own ALPN, and never as a
+        // device, from this machine or not.
+        let Some(factory) = self.factory.upgrade() else { return false };
+        let key = connection.remote_id().to_string();
+        if connection.alpn() == crate::computers::ALPN {
+            return factory.computers.admits(&factory, &key);
+        }
+        if factory.computers.is_worker(&factory, &key) {
+            return false;
+        }
+        // On a Claktory in an organization, only the devices it lists.
+        if let Some(listed) = crate::org::members::admits(&factory, &key) {
+            return listed;
+        }
+        drop(factory);
         if from_this_machine(path_of(connection).1) || self.open.load(Ordering::Relaxed) {
             return true;
         }
@@ -1384,6 +1422,9 @@ struct Session {
     platform: String,
     /// Why it's closed, when it's turned away rather than unpaired.
     refusal: Refusal,
+    /// The pass it was let in with, on a Claktory in an organization
+    /// (`crate::org::members`); empty for any other.
+    org_pass: String,
 }
 
 /// What Factory keeps of remote access while it runs.
@@ -1478,6 +1519,9 @@ pub(crate) enum Authorized {
     /// It used a pairing code first, or came through the account, and waits
     /// for the person to allow it.
     Pending(Device),
+    /// A device of a person of this Claktory's organization, let in by its
+    /// pass: who it asks as.
+    Member(Connected, crate::org::members::Member),
     Refused,
     /// Turned away for a reason it can act on: the Error to answer with
     /// (its code and what to tell it).
@@ -1499,6 +1543,9 @@ pub(crate) struct Knock<'a> {
     /// platform is empty from apps before it, and from tools.
     pub platform: &'a str,
     pub app_version: &'a str,
+    /// Its pass from this Claktory's organization (Hello.org_pass), on a
+    /// Claktory in one; empty otherwise, and ignored elsewhere.
+    pub org_pass: &'a str,
 }
 
 /// How long after this Claktory signs in its first device may join through
@@ -1529,6 +1576,7 @@ fn let_in_first(device: &mut Device, endpoint_id: &str, account: &str, now: i64)
     device.pending_kind = 0;
     device.pending_since = None;
     device.pending_signed_in = false;
+    device.pending_account.clear();
     device.code_expires = None;
 }
 
@@ -1890,8 +1938,9 @@ fn admit(
                         let_in_first(device, &peer.endpoint_id, account, now);
                         found = Some(index);
                     }
-                    Some(Ok(_)) => {
+                    Some(Ok(account)) => {
                         device.pending_kind = knock.kind.into();
+                        device.pending_account.clone_from(account);
                         pending = Some(index);
                     }
                     _ => {}
@@ -1929,6 +1978,7 @@ fn admit(
                         device.pending_kind = knock.kind.into();
                         device.pending_since = Some(now);
                         device.pending_signed_in = true;
+                        device.pending_account.clone_from(account);
                         pending = Some(devices.len());
                     }
                     devices.push(device);
@@ -2140,6 +2190,9 @@ impl Factory {
     /// `Connected` goes. A key turned away is answered no sooner than a
     /// second after its last.
     pub(crate) async fn authorize(self: &Arc<Self>, knock: &Knock<'_>, peer: &Peer) -> Authorized {
+        if let Some(member) = Box::pin(self.authorize_member(knock, peer)).await {
+            return member;
+        }
         // Devices removed from the person's account are heard of first
         // (E11-8 point 6), when what was last heard is stale.
         if !peer.endpoint_id.is_empty() {
@@ -2335,12 +2388,108 @@ impl Factory {
         // Found through the account, it's in only while the account it
         // proved is this Claktory's (row 713, Fugo 49686): see `recheck`.
         let account = if device.discovered { proved.unwrap_or_else(|| device.confirmed_as.clone()) } else { String::new() };
-        Authorized::Connected(self.session(device, &peer.endpoint_id, account, knock.platform))
+        Authorized::Connected(self.session(device, &peer.endpoint_id, account, knock.platform, ""))
+    }
+
+    /// On a Claktory in an organization, who may come in with `knock`, and
+    /// how: only a device it lists, by its pass for the key the handshake
+    /// proved (`crate::org::members`). Nothing else counts there: no paired
+    /// device's token, account assertion or waiting code. None on a
+    /// Claktory in no organization.
+    async fn authorize_member(self: &Arc<Self>, knock: &Knock<'_>, peer: &Peer) -> Option<Authorized> {
+        let refusal = match crate::feed::pinned(self) {
+            Ok(None) => return None,
+            Err(_) => crate::org::members::unreadable(),
+            Ok(Some(_)) => match crate::org::members::check(self, &peer.endpoint_id, knock.org_pass) {
+                Ok(member) => {
+                    let device = Device {
+                        id: format!("org-{}", peer.endpoint_id),
+                        name: member.label(),
+                        endpoint_id: peer.endpoint_id.clone(),
+                        app_kind: knock.kind as i32,
+                        ..Device::default()
+                    };
+                    tracing::info!(endpoint = %peer.endpoint_id, "a device of the organization's came in with its pass");
+                    if let Some(expires) = member.expires {
+                        self.recheck_members_at(expires);
+                    }
+                    let connected = self.session(device, &peer.endpoint_id, String::new(), knock.platform, knock.org_pass);
+                    return Some(Authorized::Member(connected, member));
+                }
+                Err(refused) => {
+                    tracing::info!(endpoint = %peer.endpoint_id, ?refused, "turned away a device of the organization's");
+                    refused.error()
+                }
+            },
+        };
+        Some(self.turn_away(peer, false, refusal).await)
+    }
+
+    /// Checks again, as at their Hello, every session let in on a Claktory
+    /// in an organization, and closes each that fails, telling it why; and
+    /// every other session but this machine's own app's there. On a
+    /// Claktory in no organization, nothing.
+    pub(crate) fn recheck_members(&self) {
+        let pinned = crate::feed::pinned(self);
+        if matches!(pinned, Ok(None)) {
+            return;
+        }
+        // Codes still waiting let no one in here.
+        lock(&self.remote.codes).clear();
+        let sessions: Vec<(Arc<tokio::sync::Notify>, Refusal, String, String, bool)> = lock(&self.remote.connected)
+            .iter()
+            .flat_map(|(id, sessions)| {
+                sessions.iter().map(move |session| {
+                    let local = id == LOCAL_DEVICE && session.endpoint_id.is_empty();
+                    (session.closed.clone(), session.refusal.clone(), session.endpoint_id.clone(), session.org_pass.clone(), local)
+                })
+            })
+            .collect();
+        let mut closed = 0;
+        for (notify, why, endpoint, pass, local) in sessions {
+            if local {
+                continue;
+            }
+            let refusal = match &pinned {
+                Err(_) => crate::org::members::unreadable(),
+                Ok(_) if pass.is_empty() => {
+                    v1::Error { code: v1::ErrorCode::Unauthorized.into(), message: NOT_THE_ORGANIZATIONS.to_owned(), ..Default::default() }
+                }
+                Ok(_) => match crate::org::members::check(self, &endpoint, &pass) {
+                    Ok(_) => continue,
+                    Err(refused) => refused.error(),
+                },
+            };
+            let mut why = lock(&why);
+            if why.is_none() {
+                *why = Some(refusal);
+                notify.notify_one();
+                closed += 1;
+            }
+        }
+        if closed > 0 {
+            tracing::info!(closed, "closed the connections this Claktory's organization no longer lets in");
+        }
+    }
+
+    /// Checks the organization's devices' sessions again once a pass that
+    /// runs out at `expires` (unix seconds) stops working, clocks' skew
+    /// allowed for.
+    fn recheck_members_at(self: &Arc<Self>, expires: i64) {
+        let factory = Arc::downgrade(self);
+        let ends = expires.saturating_add(claktory_link::credentials::SKEW);
+        let wait = u64::try_from(ends.saturating_sub(now_ms() / 1000)).unwrap_or(0);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(wait.saturating_add(1))).await;
+            if let Some(factory) = factory.upgrade() {
+                factory.recheck_members();
+            }
+        });
     }
 
     /// A session of `device`'s, connected with key `endpoint_id`, counted
     /// as connected while it lives.
-    fn session(self: &Arc<Self>, device: Device, endpoint_id: &str, account: String, platform: &str) -> Connected {
+    fn session(self: &Arc<Self>, device: Device, endpoint_id: &str, account: String, platform: &str, org_pass: &str) -> Connected {
         let closed = Arc::new(tokio::sync::Notify::new());
         let refusal = Arc::new(Mutex::new(None));
         let session = Session {
@@ -2349,6 +2498,7 @@ impl Factory {
             account,
             platform: platform.to_owned(),
             refusal: refusal.clone(),
+            org_pass: org_pass.to_owned(),
         };
         lock(&self.remote.connected).entry(device.id.clone()).or_default().push(session);
         self.remote.sessions_changed.send_replace(());
@@ -2397,7 +2547,7 @@ impl Factory {
             tracing::warn!(%error, "could not note when this computer's app connected; it's let in all the same");
         }
         drop(changing);
-        Ok(self.session(devices.swap_remove(index), "", String::new(), knock.platform))
+        Ok(self.session(devices.swap_remove(index), "", String::new(), knock.platform, ""))
     }
 }
 
@@ -2582,6 +2732,47 @@ impl Factory {
         self.remote.waiting.fetch_add(1, Ordering::Relaxed);
         self.remote.wake.notify_one();
         Waiting { factory: Arc::downgrade(self) }
+    }
+
+    /// This Claktory signed in again with a code, to `account_id` (a Windows
+    /// PC's way to let a device in): the device that has waited longest
+    /// through that account is let in now, as the first, as its next Hello
+    /// would be, so a connection still waiting goes through by itself. Only
+    /// while no other device is in, as for the first device's window.
+    pub(crate) fn let_in_waiting(&self, account_id: &str) {
+        let now = now_ms();
+        let let_in = {
+            let _changing = devices_lock();
+            let mut devices = match devices(&self.home) {
+                Ok(devices) => devices,
+                Err(error) => {
+                    tracing::error!(%error, "could not read the paired devices to let a waiting one in");
+                    return;
+                }
+            };
+            if devices.iter().any(|device| !device.local && !device.endpoint_id.is_empty()) {
+                return;
+            }
+            let Some(device) = devices
+                .iter_mut()
+                .filter(|device| {
+                    device.discovered && device.is_pending(now) && device.pending_signed_in && device.pending_account == account_id
+                })
+                .min_by_key(|device| device.pending_since.unwrap_or(i64::MAX))
+            else {
+                return;
+            };
+            let endpoint = device.pending_endpoint_id.clone();
+            let_in_first(device, &endpoint, account_id, now);
+            let id = device.id.clone();
+            if let Err(error) = save_devices(&self.home, &devices) {
+                tracing::error!(%error, "could not let a waiting device in");
+                return;
+            }
+            id
+        };
+        tracing::info!(device = %let_in, "signed in again: the device waiting through the account is let in");
+        self.remote.pairing.notify_waiters();
     }
 
     /// Waits until a waiting device is allowed or its code ends, or a second.
@@ -2853,8 +3044,15 @@ impl Factory {
         let now = now_ms();
         let devices = match devices(&self.home) {
             Ok(devices) => {
-                let gone: Vec<String> =
-                    lock(&self.remote.connected).keys().filter(|id| !devices.iter().any(|device| &device.id == *id)).cloned().collect();
+                // The organization's devices are never paired: they're
+                // checked again by `recheck_members` instead.
+                let gone: Vec<String> = lock(&self.remote.connected)
+                    .iter()
+                    .filter(|(id, sessions)| {
+                        !devices.iter().any(|device| &device.id == *id) && !sessions.iter().all(|session| !session.org_pass.is_empty())
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
                 for id in gone {
                     self.close_device(&id, "");
                 }
@@ -3195,11 +3393,21 @@ impl Factory {
     /// code names the relay the tunnel reaches and the addresses it can be
     /// dialled at.
     pub async fn create_pairing(self: &Arc<Self>, name: &str) -> Result<v1::PairingCode, RequestError> {
+        self.pairs_devices()?;
         let (home, name) = (self.home.clone(), name.to_owned());
         let paired = tokio::task::spawn_blocking(move || pair(&home, &name)).await.map_err(std::io::Error::other)?;
         let (token, device) = paired.map_err(|error| RequestError::Remote(error.to_string()))?;
         let code = self.code_with(&token).await?;
         Ok(v1::PairingCode { link: pairing_link(&code), code, device_id: device.id })
+    }
+
+    /// Whether devices are paired here: only on a Claktory in no
+    /// organization, whose devices are the ones its people list names.
+    fn pairs_devices(&self) -> Result<(), RequestError> {
+        match crate::feed::pinned(self) {
+            Ok(None) => Ok(()),
+            _ => Err(RequestError::Remote(NOT_THE_ORGANIZATIONS.to_owned())),
+        }
     }
 
     /// The pairing code with `token`: remote access turns on, and the code
@@ -3267,6 +3475,7 @@ impl Factory {
     /// `created`) waits for it: the one made with it, or after a restart a
     /// new one. Err(NoPairingCode) once it no longer waits.
     pub(crate) async fn agent_pairing_code(self: &Arc<Self>, pairing: &str, id: &str, created: i64) -> Result<String, RequestError> {
+        self.pairs_devices()?;
         let gone = || RequestError::NoPairingCode("This code no longer works: the device was added, or adding it ended.".to_owned());
         let kept = lock(&self.remote.codes).get(pairing).cloned();
         let token = match kept {
@@ -3312,14 +3521,18 @@ impl Factory {
         tokio::task::spawn_blocking(move || list_folders(&path)).await.map_err(std::io::Error::other)?.map_err(RequestError::Remote)
     }
 
-    /// Unpairs a device, from the app: its connections close. Unpairing the
-    /// last one turns remote access off.
-    pub async fn unpair_device(&self, id: &str) -> Result<(), RequestError> {
+    /// Unpairs a device, from the app or an agent's tool: its connections
+    /// close. Unpairing the last one turns remote access off.
+    pub async fn unpair_device(&self, id: &str, by: RemovedBy<'_>) -> Result<(), RequestError> {
         let removed = match unpair(&self.home, id) {
             Ok(removed) => removed,
             Err(RemoteError::NoDevice(id)) => return Err(RequestError::UnknownDevice(id)),
             Err(error) => return Err(RequestError::Remote(error.to_string())),
         };
+        match by {
+            RemovedBy::App { device } => tracing::info!(device = %removed.id, from = %device, "a device was removed in an app"),
+            RemovedBy::Agent { agent } => tracing::info!(device = %removed.id, %agent, "a device was removed by an agent"),
+        }
         self.forget_devices(std::slice::from_ref(&removed), true).await;
         Ok(())
     }
@@ -3550,9 +3763,10 @@ fn sync_tunnel(factory: &Arc<Factory>) -> std::pin::Pin<Box<dyn Future<Output = 
         });
         let relays = factory.lock().config.remote.as_ref().map(|remote| remote.relays.clone()).unwrap_or_default();
         let waiting = factory.remote.waiting.load(Ordering::Relaxed) > 0;
-        let pipes = factory.remote.pipes.wants_tunnel(now_ms()) || factory.dm_link.wants_tunnel();
+        let pipes = factory.remote.pipes.wants_tunnel(now_ms()) || factory.dm_link.wants_tunnel() || factory.links.wants_tunnel();
         let open = factory.account_open();
-        let wanted = Wanted { on: remote_on(&devices, now_ms()) || waiting || pipes || open, relays };
+        let computers = factory.computers.wants_tunnel(factory);
+        let wanted = Wanted { on: remote_on(&devices, now_ms()) || waiting || pipes || open || computers, relays };
         let mut tunnel = factory.remote.tunnel.lock().await;
         let remote_as_wanted = match &tunnel.remote {
             Some((relays, ..)) => wanted.on && *relays == wanted.relays,
@@ -3784,6 +3998,8 @@ async fn bind(
                 ALPN_FORWARD.to_vec(),
                 crate::pipe_link::ALPN_PIPE.to_vec(),
                 crate::dm_link::ALPN_DM.to_vec(),
+                crate::computers::ALPN.to_vec(),
+                crate::link::ALPN.to_vec(),
             ])
             .hooks(Gate { home: home.clone(), pipes: pipes.clone(), dms: dms.clone(), open: open.clone(), factory: Arc::downgrade(factory) })
             .relay_mode(relay_mode)
@@ -3923,6 +4139,10 @@ async fn accept(endpoint: Endpoint, factory: Weak<Factory>) {
 /// the loopback port serves one, until the connection ends.
 async fn serve_link(connection: Connection, factory: Weak<Factory>, handshake: IncomingAddr) {
     let endpoint_id = connection.remote_id().to_string();
+    if connection.alpn() == crate::computers::ALPN {
+        crate::computers::serve(connection, factory).await;
+        return;
+    }
     let number = {
         let Some(strong) = factory.upgrade() else { return };
         let number = strong.remote.next_link.fetch_add(1, Ordering::Relaxed);
@@ -3937,6 +4157,11 @@ async fn serve_link(connection: Connection, factory: Weak<Factory>, handshake: I
     }
     if connection.alpn() == crate::dm_link::ALPN_DM {
         crate::dm_link::serve(connection, factory.clone()).await;
+        forget_link(&factory, &endpoint_id, number);
+        return;
+    }
+    if connection.alpn() == crate::link::ALPN {
+        crate::link::serve(connection, factory.clone()).await;
         forget_link(&factory, &endpoint_id, number);
         return;
     }
@@ -4048,6 +4273,23 @@ fn stats_line(connection: &Connection, endpoint: &str, when: &str) {
 }
 
 /// A tunnel connection that ended no longer needs closing on unpair.
+impl Factory {
+    /// After the links' trust changed (`crate::link::set_trust`): the
+    /// tunnel looks again at whether it should answer, and the
+    /// `claktory-link/1` connections of endpoints no longer trusted close.
+    pub(crate) fn links_trust_changed(&self) {
+        self.remote.wake.notify_one();
+        self.recheck_members();
+        for connections in lock(&self.remote.links).values() {
+            for (_, connection) in connections {
+                if connection.alpn() == crate::link::ALPN && !self.links.admits(&connection.remote_id().to_string()) {
+                    connection.close(REFUSED.into(), b"not trusted");
+                }
+            }
+        }
+    }
+}
+
 fn forget_link(factory: &Weak<Factory>, endpoint_id: &str, number: u64) {
     if let Some(strong) = factory.upgrade() {
         let mut links = lock(&strong.remote.links);
@@ -4065,6 +4307,23 @@ fn forget_link(factory: &Weak<Factory>, endpoint_id: &str, number: u64) {
 pub(crate) fn paired_device(home: &Home, endpoint_id: &str) -> Option<String> {
     let devices = devices(home).ok()?;
     devices.into_iter().find(|device| !device.endpoint_id.is_empty() && device.endpoint_id == endpoint_id).map(|device| device.id)
+}
+
+impl Factory {
+    /// The device whose key is `endpoint_id`, for what it asks beside its
+    /// sessions (forwarding a port): a paired device's id, or on a Claktory
+    /// in an organization, the device its pass let in, while it's
+    /// connected.
+    pub(crate) fn device_by_key(&self, endpoint_id: &str) -> Option<String> {
+        match crate::feed::pinned(self) {
+            Ok(None) => paired_device(&self.home, endpoint_id),
+            Ok(Some(_)) => lock(&self.remote.connected)
+                .iter()
+                .find(|(_, sessions)| sessions.iter().any(|session| session.endpoint_id == endpoint_id && !session.org_pass.is_empty()))
+                .map(|(id, _)| id.clone()),
+            Err(_) => None,
+        }
+    }
 }
 
 /// A stream on `claktory/2`: the bytes `claktory/1` carries, each way one
@@ -4253,7 +4512,7 @@ mod tests {
     }
 
     fn knock<'a>(token: &'a str, assertion: &'a str) -> Knock<'a> {
-        Knock { token, assertion, kind: v1::DeviceKind::Phone, name: "Matt's  iPhone", platform: "", app_version: "" }
+        Knock { token, assertion, kind: v1::DeviceKind::Phone, name: "Matt's  iPhone", platform: "", app_version: "", org_pass: "" }
     }
 
     fn tunnel(key: &str) -> Peer {

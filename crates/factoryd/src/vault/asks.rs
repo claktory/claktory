@@ -90,6 +90,40 @@ pub(crate) struct Login {
     /// SecretLoginOutcome, as its number.
     #[serde(default)]
     pub outcome: i32,
+    /// An account the agent makes on the site (browser_sign_up).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signup: Option<Signup>,
+}
+
+/// What a signup's card shows besides the login's (SecretRequest.signup,
+/// signup_username, signup_email).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub(crate) struct Signup {
+    /// The email or username: the agent's, then the one approved.
+    pub username: String,
+    /// The page's field asks for an email address.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub email: bool,
+}
+
+/// The longest email or username a signup takes.
+const MAX_USERNAME: usize = 254;
+
+/// The email or username an account is made with, checked: one line of
+/// plain text, at most 254 characters. `email` words the refusals.
+pub(crate) fn check_username(raw: &str, email: bool) -> Result<String, VaultError> {
+    let username = raw.trim();
+    if username.is_empty() {
+        let what = if email { "email" } else { "username" };
+        return Err(VaultError::Invalid(format!("Type the {what} for the new account.")));
+    }
+    if username.chars().count() > MAX_USERNAME {
+        return Err(VaultError::Invalid(format!("That's longer than {MAX_USERNAME} characters.")));
+    }
+    if username.chars().any(|c| c.is_control() || factory_agent::text::hidden(c)) || crate::card_text::unseen("", username).is_some() {
+        return Err(VaultError::Invalid("Type it as plain text, on one line.".to_owned()));
+    }
+    Ok(username.to_owned())
 }
 
 fn is_zero(value: &i64) -> bool {
@@ -215,7 +249,7 @@ fn state_of(state: &str) -> SecretRequestState {
 }
 
 const COLUMNS: &str =
-    "id, agent, secret, secret_name, new_secret, reason, state, decided, comment, given, given_name, updated, approved, admin, collecting, replied";
+    "id, agent, secret, secret_name, new_secret, reason, state, decided, comment, given, given_name, updated, approved, admin, collecting, replied, revision";
 
 fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<v1::SecretRequest> {
     let new_secret: String = row.get(4)?;
@@ -274,6 +308,7 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<v1::SecretRequest> {
         admin_agent_id: row.get(13)?,
         collecting: row.get(14)?,
         replied: row.get(15)?,
+        revision: u32::try_from(row.get::<_, i64>(16)?).unwrap_or(1),
         ..login_fields(login.as_ref())
     })
 }
@@ -288,6 +323,9 @@ fn login_fields(login: Option<&Login>) -> v1::SecretRequest {
         login: true,
         login_site: login.site.clone(),
         login_outcome: login.outcome,
+        signup: login.signup.is_some(),
+        signup_username: login.signup.as_ref().map(|signup| signup.username.clone()).unwrap_or_default(),
+        signup_email: login.signup.as_ref().is_some_and(|signup| signup.email),
         ..v1::SecretRequest::default()
     }
 }
@@ -295,7 +333,8 @@ fn login_fields(login: Option<&Login>) -> v1::SecretRequest {
 /// The login a request is for, from what the card shows.
 pub(crate) fn login_of(request: &v1::SecretRequest) -> Option<Login> {
     let origin = request.sites.first().filter(|_| request.login)?;
-    Some(Login { origin: origin.clone(), site: request.login_site.clone(), outcome: request.login_outcome })
+    let signup = request.signup.then(|| Signup { username: request.signup_username.clone(), email: request.signup_email });
+    Some(Login { origin: origin.clone(), site: request.login_site.clone(), outcome: request.login_outcome, signup })
 }
 
 /// Reads one request without changing its state or applying an ownership check.
@@ -405,12 +444,15 @@ pub(crate) fn collected(tool: &str, is_error: bool, details: &serde_json::Value)
     Some(request)
 }
 
-/// The entry a secrets_request or browser_sign_in result shows (called
+/// The entry a secrets_request, browser_sign_in or browser_sign_up result shows (called
 /// directly, or through extension_call), pending; None for any other
 /// result, or one that asked for nothing. A secrets_collect result (its
 /// details say `collect`) isn't a new request: `collected` reads those.
 pub(crate) fn requested(tool: &str, is_error: bool, details: &serde_json::Value) -> Option<v1::SecretRequest> {
-    if !matches!(tool, TOOL | crate::errands::fill::SIGN_IN_TOOL | "extension_call") || is_error || details.get("collect").is_some() {
+    if !matches!(tool, TOOL | crate::errands::fill::SIGN_IN_TOOL | crate::errands::fill::SIGN_UP_TOOL | "extension_call")
+        || is_error
+        || details.get("collect").is_some()
+    {
         return None;
     }
     parsed(details)
@@ -438,6 +480,7 @@ fn parsed(details: &serde_json::Value) -> Option<v1::SecretRequest> {
         new_secret,
         reason: text("reason"),
         state: SecretRequestState::Pending.into(),
+        revision: 1,
         admin_agent_id: text("admin"),
         generate: text("generate"),
         grant_to_nobody: details.get("nobody").and_then(serde_json::Value::as_bool).unwrap_or_default(),
@@ -479,14 +522,16 @@ fn parsed(details: &serde_json::Value) -> Option<v1::SecretRequest> {
 
 /// The requests waiting for the person, oldest first, each with when it
 /// was made or the agent last changed it (ms since 1970).
-fn pending(db: &Connection) -> Result<Vec<(v1::SecretRequest, i64)>, VaultError> {
+fn pending(db: &Connection) -> Result<Vec<(v1::SecretRequest, i64, i64)>, VaultError> {
     Ok(crate::store::query(
         db,
-        &format!("SELECT {COLUMNS}, MAX(created, updated) AS since FROM requests WHERE state = 'pending' ORDER BY created, id"),
+        &format!(
+            "SELECT {COLUMNS}, created AS made, MAX(created, updated) AS since FROM requests WHERE state = 'pending' ORDER BY created, id"
+        ),
         [],
-        // By name: COLUMNS grows (`replied`, #370), and an index here once
-        // read a new column as `since`, expiring every request in a minute.
-        |found| Ok((row(found)?, found.get("since")?)),
+        // By name: COLUMNS grows, and an index here once read a new column
+        // as `since`, expiring every request in a minute.
+        |found| Ok((row(found)?, found.get("made")?, found.get("since")?)),
     )?)
 }
 
@@ -699,7 +744,7 @@ impl Vault {
                 .into_iter()
                 .map(|name| WantedVariable { name: name.to_owned(), file: false })
                 .collect(),
-            login: Some(Login { origin: origin.to_owned(), site, outcome: outcome.into() }),
+            login: Some(Login { origin: origin.to_owned(), site, outcome: outcome.into(), signup: None }),
             ..Wanted::default()
         };
         let json = serde_json::to_string(&wanted).map_err(|error| VaultError::Invalid(error.to_string()))?;
@@ -715,6 +760,83 @@ impl Vault {
         Self::changed_request(&mut inner, &id).map(|request| (request, true))
     }
 
+    /// Records `agent`'s request to make an account on `origin`
+    /// (browser_sign_up): a login request as `ask_login`'s, for `signup`'s
+    /// email or username and a password the vault makes to `password`
+    /// when the person approves. One already waiting for the same origin
+    /// is answered instead of a second: (it, false).
+    pub(crate) fn ask_signup(
+        &self,
+        agent: &str,
+        made_by: &str,
+        origin: &str,
+        reason: &str,
+        signup: Signup,
+        password: &super::generate::Password,
+    ) -> Result<(v1::SecretRequest, bool), VaultError> {
+        let site = super::logins::site_of(origin);
+        if site.is_empty() {
+            return Err(VaultError::Invalid(format!("Claktory makes accounts only on https sites, not {origin}.")));
+        }
+        let reason = if reason.trim().is_empty() { format!("To make an account on {site}.") } else { check_reason(reason)? };
+        let username = check_username(&signup.username, signup.email)?;
+        let spec = super::generate::password_spec(password, 0)?;
+        if let Some(waiting) = self.login_request(agent, origin)?.filter(|found| found.state() == SecretRequestState::Pending) {
+            return Ok((waiting, false));
+        }
+        let name = super::logins::login_name(&site);
+        let wanted = Wanted {
+            name: name.clone(),
+            description: format!(
+                "Your login for {site}, for the account {made_by} made. Claktory made the password and types it only on {origin}."
+            ),
+            variables: [super::logins::USERNAME, super::logins::PASSWORD]
+                .into_iter()
+                .map(|name| WantedVariable { name: name.to_owned(), file: false })
+                .collect(),
+            password: Some(super::generate::password_ask(&spec)),
+            login: Some(Login {
+                origin: origin.to_owned(),
+                site,
+                outcome: v1::SecretLoginOutcome::Unspecified.into(),
+                signup: Some(Signup { username, email: signup.email }),
+            }),
+            ..Wanted::default()
+        };
+        let json = serde_json::to_string(&wanted).map_err(|error| VaultError::Invalid(error.to_string()))?;
+        let mut inner = self.lock();
+        let db = Self::db(&inner)?;
+        let id = format!("r{}", crypto::hex(&crypto::random::<4>()));
+        db.execute(
+            "INSERT INTO requests (id, agent, secret, secret_name, new_secret, reason, state, created, admin) VALUES (?1, ?2, '', ?3, ?4, ?5, 'pending', ?6, '')",
+            params![id, agent, name, json, reason, now_ms()],
+        )?;
+        Self::changed_request(&mut inner, &id).map(|request| (request, true))
+    }
+
+    /// Signup request `id` with its email or username, or the password it
+    /// makes, changed (each checked; None keeps it): the agent's, while
+    /// it waits, or the person's as they approve it. Returns it as it is now.
+    pub(crate) fn change_signup(
+        &self,
+        id: &str,
+        username: Option<&str>,
+        password: Option<&super::generate::Password>,
+    ) -> Result<v1::SecretRequest, VaultError> {
+        let email = self.wanted(id)?.login.and_then(|login| login.signup).map(|signup| signup.email);
+        let Some(email) = email else { return Err(VaultError::Invalid("This request isn't a signup's.".to_owned())) };
+        let username = username.map(|username| check_username(username, email)).transpose()?;
+        let password = password.map(|password| super::generate::password_spec(password, 0)).transpose()?;
+        self.change_wanted(id, |wanted| {
+            if let (Some(username), Some(signup)) = (username, wanted.login.as_mut().and_then(|login| login.signup.as_mut())) {
+                signup.username = username;
+            }
+            if let Some(spec) = password {
+                wanted.password = Some(super::generate::password_ask(&spec));
+            }
+        })
+    }
+
     /// `agent`'s latest request for its login to exactly `origin`, however
     /// it stands; None when it never asked.
     pub(crate) fn login_request(&self, agent: &str, origin: &str) -> Result<Option<v1::SecretRequest>, VaultError> {
@@ -727,6 +849,21 @@ impl Vault {
             row,
         )?;
         Ok(asked.into_iter().find(|request| request.login && request.sites.first().is_some_and(|site| site == origin)))
+    }
+
+    /// `agent`'s signups the person approved, newest first.
+    pub(crate) fn approved_signups(&self, agent: &str) -> Result<Vec<v1::SecretRequest>, VaultError> {
+        let inner = self.lock();
+        let Some(db) = &inner.db else { return Ok(Vec::new()) };
+        let asked: Vec<v1::SecretRequest> = crate::store::query(
+            db,
+            &format!(
+                "SELECT {COLUMNS} FROM requests WHERE agent = ?1 AND state = 'granted' AND new_secret LIKE '%\"signup\":%' ORDER BY created DESC, rowid DESC"
+            ),
+            [agent],
+            row,
+        )?;
+        Ok(asked.into_iter().filter(|request| request.signup && !request.given_secret_id.is_empty()).collect())
     }
 
     /// What filling login request `id`'s login did (SecretLoginOutcome);
@@ -937,6 +1074,14 @@ impl Vault {
     pub(crate) fn waiting_requests(&self) -> Result<Vec<(v1::SecretRequest, i64)>, VaultError> {
         let inner = self.lock();
         let Some(db) = &inner.db else { return Ok(Vec::new()) };
+        Ok(pending(db)?.into_iter().map(|(request, _, since)| (request, since)).collect())
+    }
+
+    /// The requests waiting for the person, each with when it was made and
+    /// when it was made or last changed.
+    pub(crate) fn waiting_since(&self) -> Result<Vec<(v1::SecretRequest, i64, i64)>, VaultError> {
+        let inner = self.lock();
+        let Some(db) = &inner.db else { return Ok(Vec::new()) };
         pending(db)
     }
 
@@ -1026,12 +1171,21 @@ impl Vault {
                 current.id
             )));
         }
+        if i64::from(current.revision) > crate::extensions::ask::MAX_UPDATES {
+            return Err(VaultError::Invalid(format!(
+                "You've changed request {} {} times, the most one request can be changed, so it wasn't changed again. If it no longer says what you need, withdraw it with secrets_request_cancel and ask again. Nothing was changed.",
+                current.id,
+                crate::extensions::ask::MAX_UPDATES
+            )));
+        }
         let json = serde_json::to_string(&wanted).map_err(|error| VaultError::Invalid(error.to_string()))?;
         let mut inner = self.lock();
         let db = Self::db(&inner)?;
+        // Only the version read here: one changed meanwhile isn't changed again.
         let changed = db.execute(
-            "UPDATE requests SET new_secret = ?3, reason = ?4, updated = ?5 WHERE id = ?1 AND agent = ?2 AND state = 'pending'",
-            params![id, agent, json, reason, now_ms()],
+            "UPDATE requests SET new_secret = ?3, reason = ?4, updated = ?5, revision = revision + 1
+             WHERE id = ?1 AND agent = ?2 AND state = 'pending' AND revision = ?6",
+            params![id, agent, json, reason, now_ms(), current.revision],
         )?;
         if changed == 0 {
             return Err(VaultError::Invalid(format!("Your request {id} isn't waiting any more.")));

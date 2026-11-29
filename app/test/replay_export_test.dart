@@ -2046,17 +2046,26 @@ void main() {
       video.dispose();
     });
 
-    test('the working count holds each value half a second at least', () {
+    /// [video]'s replay, frame by frame: what it counted working and what
+    /// the top block showed.
+    List<({int working, int shown})> countsOver(ReplayVideo video) {
+      final words = ShareWords(video.scene, const ReplayPrivacy());
+      return [
+        for (var i = 0; i < video.frames; i++)
+          if ((video..step(i, words)).part == ReplayPart.replay)
+            (working: video.working.working, shown: video.shownWorking),
+      ];
+    }
+
+    ReplayVideo withRuns(void Function(HistoryEvents events) runs) {
       final (:overview, :events) = momentsHistory();
-      // Rivet working on and off every hour from hour 10 to 20.
-      for (var m = 0; m < 10; m++) {
-        events
-          ..runNode.add(rivet)
-          ..runStart.add(Int64(m == 0 ? -20 * hour : hour))
-          ..runMs.add(Int64(30 * 60000));
-      }
+      events
+        ..runNode.clear()
+        ..runStart.clear()
+        ..runMs.clear();
+      runs(events);
       final timeline = HistoryTimeline.of(overview);
-      final video = ReplayVideo(
+      return ReplayVideo(
         HistoryController(_NoSource())
           ..timeline = timeline
           ..scene = HistoryScene.build(timeline)
@@ -2064,29 +2073,57 @@ void main() {
           ..loaded = true,
         length: ReplayLength.half,
       );
-      final words = ShareWords(video.scene, const ReplayPrivacy());
-      int? last;
-      int? raw;
-      var since = 0;
-      var changes = 0;
-      var flips = 0;
-      for (var i = 0; i < video.frames; i++) {
-        video.step(i, words);
-        if (video.part != ReplayPart.replay) continue;
-        if (raw != null && video.working.working != raw) flips++;
-        raw = video.working.working;
-        if (last != null && video.shownWorking != last) {
-          expect(
-            i - since,
-            greaterThanOrEqualTo(ReplayVideo.holdWorking * replayFps),
-          );
-          changes++;
-          since = i;
+    }
+
+    test('the working count rises at once and falls only after half a '
+        'second, so it never flickers down', () {
+      // Rivet working on and off every hour from hour 10 to 20.
+      final video = withRuns((events) {
+        for (var m = 0; m < 10; m++) {
+          events
+            ..runNode.add(rivet)
+            ..runStart.add(Int64(m == 0 ? 10 * hour : hour))
+            ..runMs.add(Int64(30 * 60000));
         }
-        last = video.shownWorking;
+      });
+      final counts = countsOver(video);
+      final hold = (ReplayVideo.holdWorking * replayFps).round();
+      var flips = 0;
+      var falls = 0;
+      for (var i = 1; i < counts.length; i++) {
+        final (:working, :shown) = counts[i];
+        // Never less than what works on the frame.
+        expect(shown, greaterThanOrEqualTo(working), reason: 'frame $i');
+        if (working != counts[i - 1].working) flips++;
+        if (shown < counts[i - 1].shown) {
+          falls++;
+          // Down only after counting fewer for the whole hold.
+          for (var k = i - hold; k <= i; k++) {
+            expect(counts[k].working, lessThan(counts[i - 1].shown));
+          }
+        }
       }
-      expect(changes, greaterThan(0));
-      expect(changes, lessThan(flips));
+      expect(falls, greaterThan(0));
+      expect(falls * 2, lessThanOrEqualTo(flips));
+      video.dispose();
+    });
+
+    test('work that comes and goes within a frame or two shows as it '
+        'happens', () {
+      // Only Rivet works: ten minutes every hour and a half, from hour 2.
+      final video = withRuns((events) {
+        for (var m = 0; m < 40; m++) {
+          events
+            ..runNode.add(rivet)
+            ..runStart.add(Int64(m == 0 ? 2 * hour : 90 * 60000))
+            ..runMs.add(Int64(10 * 60000));
+        }
+      });
+      final counts = countsOver(video);
+      expect(counts.where((count) => count.working > 0), isNotEmpty);
+      for (final (i, (:working, :shown)) in counts.indexed) {
+        expect(shown, greaterThanOrEqualTo(working), reason: 'frame $i');
+      }
       video.dispose();
     });
 

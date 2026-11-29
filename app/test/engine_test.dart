@@ -4,14 +4,18 @@
 // Claktory, Settings → General's choice and switch, and the first launch's
 // question.
 
-import 'package:factory_app/controls.dart' show Button, Select;
+import 'package:factory_app/controls.dart' show Button, Select, Toggle;
 import 'package:factory_app/engine.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/scope.dart';
 import 'package:factory_app/settings_view.dart' show stopEngineMessage;
 import 'package:factory_app/setup.dart';
+import 'package:factory_app/shell.dart';
+import 'package:factory_app/update.dart' show AppBuild;
+import 'package:factory_app/zoom.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'app_test.dart' show workspace;
@@ -200,6 +204,64 @@ void main() {
       harness.backend.workspace.apply(_workspace(stopping: true));
       await pumpFrames(tester);
       expect(find.text('Stopping…'), findsOneWidget);
+    });
+
+    testWidgets("once it's off the switch says so, though the last snapshot "
+        'said stopping', (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final harness = Harness(_workspace(stopping: true));
+      harness.backend.connected.value = false;
+      final channel = FakeSetupChannel(
+        results: {
+          'install --check': const InstallResult(result: 'stopped', held: true),
+          'install --start': const InstallResult(result: 'started'),
+        },
+      );
+      final setup = MacSetup(
+        channel: channel,
+        connected: harness.backend.connected,
+        reconnect: harness.backend.reconnectNow,
+      );
+      addTearDown(setup.dispose);
+      tester.view.physicalSize = const Size(1200, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      harness.page.value = AppPage.settings;
+      harness.backend.settingsSection.value = 'general';
+      await tester.pumpWidget(
+        WidgetsApp(
+          color: const Color(0xFF000000),
+          builder: (context, _) => SetupScope(
+            setup: setup,
+            child: AppScope(
+              backend: harness.backend,
+              login: harness.login,
+              page: harness.page,
+              appBuild: AppBuild(
+                version: 'v0.1.30',
+                bundlePath: '/x',
+                quit: () {},
+              ),
+              drafts: harness.drafts,
+              history: harness.history,
+              connections: harness.connections,
+              camera: harness.camera,
+              child: const AppZoom(child: Shell()),
+            ),
+          ),
+        ),
+      );
+      await setup.start();
+      await pumpFrames(tester);
+      expect(setup.stage, SetupStage.stopped);
+      expect(find.text('Claktory on this PC'), findsOneWidget);
+      expect(find.text('Stopping…'), findsNothing);
+      expect(find.text('Turned off'), findsOneWidget);
+      final toggle = tester.widget<Toggle>(
+        find.byWidgetPredicate((w) => w is Toggle && w.label == 'Turned off'),
+      );
+      expect(toggle.value, isFalse);
     });
 
     testWidgets('nothing where its service doesn\'t run it', (tester) async {

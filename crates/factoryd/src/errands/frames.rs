@@ -323,6 +323,7 @@ impl Page {
                 elements: Vec::new(),
                 overlay: None,
                 not_read: None,
+                text_cut: false,
             };
             if super::untouched(&listed.url) {
                 frame.not_read = Some(UNTOUCHED_WHY.to_owned());
@@ -331,6 +332,7 @@ impl Page {
                     Ok(read) => {
                         frame.title = Some(read.title);
                         frame.text = Some(read.text);
+                        frame.text_cut = read.truncated;
                         frame.elements = read.elements;
                     }
                     Err(_) => frame.not_read = Some("it couldn't be read".to_owned()),

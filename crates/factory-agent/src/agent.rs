@@ -554,14 +554,17 @@ impl Agent {
             }
             self.compact_if_needed(&mut context, fresh, mid_task, token).await?;
             first_turn = false;
-            let message = self.respond(&mut context, &mut produced, token).await?;
+            // The tools run with what the model wrote; everything else,
+            // the context included, keeps the reply with values hidden.
+            let reply = self.respond(&mut context, &mut produced, token).await?;
+            let message = self.hidden_reply(reply.clone());
             produced.push(assistant(message.clone()));
             if matches!(message.stop_reason, StopReason::Error | StopReason::Aborted) {
                 self.emit(AgentEvent::TurnEnd { message: assistant(message.clone()), tool_results: Vec::new() }).await?;
                 self.emit(AgentEvent::AgentEnd { messages: produced }).await?;
                 return Ok(());
             }
-            let calls: Vec<Call> = message
+            let calls: Vec<Call> = reply
                 .content
                 .iter()
                 .filter_map(|part| match part {
@@ -575,7 +578,7 @@ impl Agent {
                 // A "length" stop means every call may carry truncated
                 // arguments, and a forged tag that what they do may rest on
                 // it: fail them all instead of executing them.
-                let (results, stop) = self.run_tool_calls(&calls, token, Unrun::of(&message)).await?;
+                let (results, stop) = self.run_tool_calls(&calls, token, Unrun::of(&reply)).await?;
                 for result in results {
                     context.push(result.clone());
                     produced.push(result.clone());
@@ -745,7 +748,7 @@ impl Agent {
                 && !token.is_cancelled()
             {
                 context.pop();
-                self.emit(AgentEvent::Waiting { message: assistant(message.clone()), until_ms }).await?;
+                self.emit(AgentEvent::Waiting { message: assistant(self.hidden_reply(message.clone())), until_ms }).await?;
                 if self.wait_out(&message, token).await? {
                     tracing::info!(until_ms, "waited out the accounts' usage limits");
                     attempt = 0;
@@ -766,8 +769,9 @@ impl Agent {
             {
                 self.refusals_retried += 1;
                 context.pop();
-                self.emit(AgentEvent::MessageEnd { message: assistant(message.clone()) }).await?;
-                produced.push(assistant(message.clone()));
+                let hidden = self.hidden_reply(message.clone());
+                self.emit(AgentEvent::MessageEnd { message: assistant(hidden.clone()) }).await?;
+                produced.push(assistant(hidden));
                 tracing::info!(category = refusal.shown_category(), fallback = %fallback.id, "retrying a refused step on the fallback model");
                 self.pending_fallback_note = Some(format!(
                     "Your model, {}, declined this step ({}): {} The answer came from {} instead; your next step runs on {} again.",
@@ -806,7 +810,7 @@ impl Agent {
                     && !token.is_cancelled()
                 {
                     context.pop();
-                    self.emit(AgentEvent::Waiting { message: assistant(message.clone()), until_ms: None }).await?;
+                    self.emit(AgentEvent::Waiting { message: assistant(self.hidden_reply(message.clone())), until_ms: None }).await?;
                     let why = message.error_message.clone().unwrap_or_default();
                     let waited = tokio::select! {
                         waited = wait(why, asked) => waited,
@@ -838,13 +842,17 @@ impl Agent {
                     // that never came would mislead.
                     self.pending_fallback_note = None;
                 }
-                self.emit(AgentEvent::MessageEnd { message: assistant(message.clone()) }).await?;
+                let hidden = self.hidden_reply(message.clone());
+                if let Some(Message::Assistant(last)) = context.last_mut() {
+                    *last = hidden.clone();
+                }
+                self.emit(AgentEvent::MessageEnd { message: assistant(hidden) }).await?;
                 return Ok(message);
             };
             context.pop();
             let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
             tracing::warn!(attempt, delay_ms, error = message.error_message.as_deref(), "retrying model response");
-            self.emit(AgentEvent::Retrying { message: assistant(message), attempt, delay_ms }).await?;
+            self.emit(AgentEvent::Retrying { message: assistant(self.hidden_reply(message)), attempt, delay_ms }).await?;
             pause(delay, token).await?;
         }
     }
@@ -908,9 +916,14 @@ impl Agent {
         // The summary is asked for after the context exactly as it was sent,
         // so the request reads it all from the prompt cache.
         let (summary, usage) = self.summarize(context, token).await?;
+        // A value the vault holds now is hidden in what the next context
+        // starts from, though it was in this one as written (it came into
+        // the vault after it showed).
+        let summary = self.hidden(summary);
         // Notes only for the old context, such as what changed in the agent's
         // settings, which the next context's setup carries anyway.
         kept.retain(|message| !is_transient(message));
+        kept.iter_mut().for_each(|message| self.hide_in(message));
         let mut messages = vec![summary_message(&summary, mid_task, reason, now_ms())];
         messages.extend(kept);
         context.clone_from(&messages);
@@ -979,7 +992,7 @@ impl Agent {
                 StreamEvent::Start { partial } => {
                     context.push(assistant(partial.clone()));
                     added = true;
-                    self.emit(AgentEvent::MessageStart { message: assistant(partial) }).await?;
+                    self.emit(AgentEvent::MessageStart { message: assistant(self.hidden_reply(partial)) }).await?;
                 }
                 StreamEvent::Done { mut message, .. } | StreamEvent::Error { error: mut message, .. } => {
                     keep_own(&mut message);
@@ -989,7 +1002,7 @@ impl Agent {
                         }
                     } else {
                         context.push(assistant(message.clone()));
-                        self.emit(AgentEvent::MessageStart { message: assistant(message.clone()) }).await?;
+                        self.emit(AgentEvent::MessageStart { message: assistant(self.hidden_reply(message.clone())) }).await?;
                     }
                     return Ok(message);
                 }
@@ -1035,8 +1048,11 @@ impl Agent {
             // Set before the call shows as started, so whoever sees it start can detach it.
             let detach = CancellationToken::new();
             *self.detaching.0.lock() = Some(detach.clone());
-            self.emit(AgentEvent::ToolExecutionStart { tool_call_id: id.clone(), tool_name: name.clone(), args: arguments.clone() })
-                .await?;
+            let mut shown = arguments.clone();
+            if let Some(secrets) = &self.secrets {
+                secrets.redaction.current().redact_value(&mut shown);
+            }
+            self.emit(AgentEvent::ToolExecutionStart { tool_call_id: id.clone(), tool_name: name.clone(), args: shown }).await?;
             let (result, is_error) = if let Some(unrun) = unrun {
                 (ToolResult::error(unrun.result(name)), true)
             } else {
@@ -1130,6 +1146,33 @@ impl Agent {
             // macOS refusing a protected folder says so.
             Err(error) => (crate::tools::protected::refused(&error).unwrap_or_else(|| ToolResult::error(error.to_string())), true),
         })
+    }
+
+    /// `text` with secret values hidden.
+    fn hidden(&self, text: String) -> String {
+        match &self.secrets {
+            Some(secrets) => match secrets.redaction.current().redact(&text) {
+                std::borrow::Cow::Owned(hidden) => hidden,
+                std::borrow::Cow::Borrowed(_) => text,
+            },
+            None => text,
+        }
+    }
+
+    /// A model's reply with secret values hidden in its text and its tool
+    /// calls' arguments, as it's kept and shown; its thinking as it came.
+    fn hidden_reply(&self, mut reply: AssistantMessage) -> AssistantMessage {
+        if let Some(secrets) = &self.secrets {
+            secrets.redaction.current().redact_reply(&mut reply);
+        }
+        reply
+    }
+
+    /// Hides secret values in a message carried into a new context.
+    fn hide_in(&self, message: &mut Message) {
+        if let Some(secrets) = &self.secrets {
+            secrets.redaction.current().redact_message(message);
+        }
     }
 
     /// Hides secret values in a tool's result.

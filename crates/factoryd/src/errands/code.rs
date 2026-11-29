@@ -9,11 +9,12 @@
 //!   keeps it (the card's answer is stored empty, never in the Workspace,
 //!   the transcript or the log).
 //!
-//! - **An agreement** (R12.2, Fugo 40593): the agent names the box, the
-//!   person reads its words on a card, fenced as the site's, and Accept has
-//!   Claktory tick only that box, if the page is the same and the box still
-//!   says the same and isn't ticked. A reply ticks nothing and goes to the
-//!   agent.
+//! - **An agreement to pay, to sign or to a debit** (any other the agent
+//!   ticks itself, logged): the agent names the box,
+//!   the person reads its words on a card, fenced as the site's, and Accept
+//!   has Claktory tick only that box, if the page is the same and the box
+//!   still says the same and isn't ticked. A reply ticks nothing and goes
+//!   to the agent.
 //!
 //! - **Signing out of a site** asks the agent's own browser
 //!   (`Browser::sign_out_site`): done at once, or, while a session drives
@@ -84,7 +85,7 @@ pub(crate) static ANY_ORIGIN_FOR_TEST: Mutex<Vec<std::sync::Weak<Factory>>> = Mu
 /// Whether the node (in the reader's world) is a box to tick that isn't
 /// ticked yet: a checkbox or radio input, or an element with the role of
 /// one (or a switch); connected and enabled.
-const BOX: &str = r#"function () {
+pub(crate) const BOX: &str = r#"function () {
   if (!this.isConnected || this.ownerDocument !== document) return false;
   if (this instanceof HTMLInputElement) {
     const type = (this.type || '').toLowerCase();
@@ -94,25 +95,17 @@ const BOX: &str = r#"function () {
   return ['checkbox', 'radio', 'switch'].includes(role) && this.getAttribute('aria-disabled') !== 'true' && this.getAttribute('aria-checked') !== 'true';
 }"#;
 
-/// The words a box says, as the person reads them: its labels, the label
-/// around it, aria-labelledby or aria-label; never a value.
-const BOX_WORDS: &str = r#"function () {
-  const text = (el) => (el.innerText || el.textContent || '');
-  const by = this.getAttribute('aria-labelledby');
-  if (by) {
-    const parts = by.split(/\s+/).map((id) => document.getElementById(id)).filter(Boolean).map(text).join(' ');
-    if (parts.trim()) return parts;
-  }
-  if (this.labels && this.labels.length) return Array.from(this.labels).map(text).join(' ');
-  const around = this.closest('label');
-  if (around) return text(around);
-  return this.getAttribute('aria-label') || (this instanceof HTMLInputElement ? '' : text(this));
-}"#;
+/// The function giving the words a box says, as the person reads them:
+/// every source of them, its visible label first
+/// (`reader::CONTROL_STATE`); never a value.
+pub(crate) fn box_words() -> String {
+    format!("function () {{ const state = ({}).call(this); return state ? state.words : ''; }}", super::reader::CONTROL_STATE)
+}
 
 /// Ticks the box (its words and state checked just before), as a click on
 /// it (dispatched: the reader's world's click() does nothing): whether it's
 /// ticked after.
-const TICK: &str = r#"function () {
+pub(crate) const TICK: &str = r#"function () {
   if (!this.isConnected || this.ownerDocument !== document) return false;
   this.scrollIntoView({block: 'center'});
   this.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, composed: true, view: window}));
@@ -303,13 +296,19 @@ pub(crate) async fn hand_agreement(
     }
     let words = at
         .page
-        .call("Runtime.callFunctionOn", json!({"objectId": at.object, "functionDeclaration": BOX_WORDS, "returnByValue": true}))
+        .call("Runtime.callFunctionOn", json!({"objectId": at.object, "functionDeclaration": box_words(), "returnByValue": true}))
         .await
         .ok()
         .and_then(|answer| answer["result"]["value"].as_str().map(|words| super::handoff::plain_line(words, WORDS_MAX)))
         .unwrap_or_default();
     if words.is_empty() {
         return Err(super::said(("unsupported_target".to_owned(), "this box says nothing the person could read and agree to".to_owned())));
+    }
+    if !super::reader::binds(&words) {
+        return Err(super::said((
+            "unsupported_target".to_owned(),
+            "only an agreement to pay, to sign or to a debit is the person's to accept: tick this one yourself with browser_act if what you were asked needs it (required terms, say), and leave it unticked if it's optional (marketing, sharing data) and they didn't ask for it".to_owned(),
+        )));
     }
     let title = format!("{} asks you to agree", at.host);
     let body = format!(
@@ -791,7 +790,7 @@ pub(crate) async fn tick(factory: &Factory, handoff: &HandoffRow) -> Result<Resu
         Err(why) => Err(why),
         Ok((page, object, words)) => {
             let now = page
-                .call("Runtime.callFunctionOn", json!({"objectId": object, "functionDeclaration": BOX_WORDS, "returnByValue": true}))
+                .call("Runtime.callFunctionOn", json!({"objectId": object, "functionDeclaration": box_words(), "returnByValue": true}))
                 .await
                 .ok()
                 .and_then(|answer| answer["result"]["value"].as_str().map(|now| super::handoff::plain_line(now, WORDS_MAX)));
@@ -857,7 +856,12 @@ pub(crate) async fn answered(factory: &Arc<Factory>, agent: &str, handoff: &Hand
     record.state = v1::ErrandState::Running as i32;
     record.handoff = None;
     factory.save_errand(record, None);
-    log::write(&factory.store, &log::Entry { errand: errand.id.clone(), origin: handoff.origin.clone(), action: logged, outcome: why, ..Default::default() });
+    let ticked = agreement && !replied && outcome.is_ok();
+    let words = if ticked { handoff.agreement.clone() } else { String::new() };
+    log::write(
+        &factory.store,
+        &log::Entry { errand: errand.id.clone(), origin: handoff.origin.clone(), action: logged, outcome: why, target: words, agreement: ticked, ..Default::default() },
+    );
     let page = match factory.errand_step(agent, super::Step::Read { limit: 4096 }).await {
         Ok((page, _)) => format!("The page is now:\n{page}"),
         Err(why) => format!("Reading the page didn't work ({why}): read it with browser_read."),

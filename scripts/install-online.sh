@@ -61,12 +61,36 @@
 #                 or not:
 #                   bash -c "$(curl -fsSL <channel>/install.sh)" -- --receive --email EMAIL --json </dev/null
 #                 The moved Claktory keeps its own account and devices.
+#   --worker VERSION
+#                 make this computer one a Claktory's agents can be placed on
+#                 (a worker), with the line that Claktory shows when you add a
+#                 computer: it brings the join code on stdin, never in the
+#                 arguments.
+#                   bash -c "$(curl -fsSL <channel>/install.sh)" -- --worker vX.Y.Z <<'CLAKTORY'
+#                   <join code>
+#                   CLAKTORY
+#                 Installs only factoryd and its tools, at exactly VERSION
+#                 (home's), from that release's signed manifest, into
+#                 ~/.claktory-worker (releases/VERSION, with bin/factoryd and
+#                 bin/tools linking to it); joins with `factoryd worker
+#                 --join`; then keeps `factoryd worker` running as a
+#                 LaunchAgent (com.claktory.worker) or a systemd user service
+#                 (claktory-worker.service). Never as root. Running it again
+#                 joins again, with a new key. Exit codes: 0 joined and
+#                 running, 3 refused, 1 failed, 4 joined but not running.
 #   FACTORY_UPDATE_URL=<manifest url>  another channel, such as a file:// one
 #   install-online.sh --download-only DIR   only download and check the
 #                                           release, into DIR/<version>
 #
 # factoryd, the backend's command, ends up on PATH: a link in ~/.local/bin,
 # or /usr/local/bin when run as root.
+
+# Under sh (dash on Debian and Ubuntu) nothing below would work: say so before
+# anything is parsed that sh can't read.
+if [ -z "${BASH_VERSION:-}" ]; then
+  echo "This installer needs bash: run the line again with bash, as in  bash -c \"\$(curl -fsSL https://claktory.com/install.sh)\"" >&2
+  exit 3
+fi
 set -euo pipefail
 
 # Filled in by scripts/publish.sh.
@@ -126,6 +150,11 @@ macos_number() {
 main() {
   local url="${FACTORY_UPDATE_URL:-$MANIFEST_URL}" download_only="" app_only=false import_bundle="" receive=false email="" show_code=false
   local import_maps=()
+  if [[ "${1:-}" == --worker ]]; then
+    (($# == 2)) || stop usage 3 "--worker takes only the version of the Claktory to join: run the line that Claktory showed you, as it is."
+    install_worker "$url" "$2"
+    return
+  fi
   while (($#)); do
     case "$1" in
       --yes) YES=true ;;
@@ -153,7 +182,8 @@ main() {
         shift
         ;;
       --show-code) show_code=true ;;
-      *) stop usage 3 "install.sh doesn't know $1. It takes --yes, --json, --app-only, --email EMAIL, --show-code, --import BUNDLE [--map OLD=NEW], --receive and --download-only DIR." ;;
+      --worker) stop usage 3 "--worker goes alone, with the version of the Claktory to join: run the line that Claktory showed you, as it is." ;;
+      *) stop usage 3 "install.sh doesn't know $1. It takes --yes, --json, --app-only, --email EMAIL, --show-code, --import BUNDLE [--map OLD=NEW], --receive, --worker VERSION and --download-only DIR." ;;
     esac
     shift
   done
@@ -533,6 +563,292 @@ install_app_only() {
   fi
   $JSON && printf '{"ok":true,"app":%s,"version":"%s"}\n' "$(json_string "$app")" "$version"
   return 0
+}
+
+# The release keys factoryd pins (crates/factoryd/src/channel.rs,
+# RELEASE_KEYS; scripts/publish.sh refuses to upload this file when they
+# differ): "<id> <base64 ed25519 public key>" per line.
+RELEASE_KEYS='claktory-release-1 1XSGB3t02Vb1Jy23RSfzXk+lF+vGynERpSbLzd6ZlbU=
+claktory-release-recovery-1 aGdAkbnB7pkB/dRRfPnkFKfKyWzPs+cF7FVHMlb7JpM='
+
+# Whether SIG (the sidecar, "<key id>:<base64 signature>") is a pinned
+# key's ed25519 signature of FILE's exact bytes, as factoryd checks it: with
+# OpenSSL 3 or later, or else Python 3 (a Mac's openssl can't check ed25519 ones).
+manifest_signed() {
+  local file="$1" sig="$2" id signature key
+  id="$(cut -d: -f1 "$sig")"
+  signature="$(cut -d: -f2- "$sig" | tr -d ' \n\r')"
+  key="$(awk -v id="$id" '$1 == id { print $2 }' <<<"$RELEASE_KEYS")"
+  [[ -n "$key" && -n "$signature" ]] || return 1
+  if openssl version 2>/dev/null | grep -Eq '^OpenSSL ([3-9]|[1-9][0-9])\.'; then
+    # The key as DER: the fixed SubjectPublicKeyInfo prefix for ed25519, then its 32 bytes.
+    { printf '\060\052\060\005\006\003\053\145\160\003\041\000'; base64 -d <<<"$key"; } >"$work/key.der" 2>/dev/null || return 1
+    base64 -d <<<"$signature" >"$work/sig.bin" 2>/dev/null || return 1
+    openssl pkey -pubin -inform DER -in "$work/key.der" -out "$work/key.pem" 2>/dev/null &&
+      openssl pkeyutl -verify -pubin -inkey "$work/key.pem" -rawin -in "$file" -sigfile "$work/sig.bin" >/dev/null 2>&1
+  elif python3 -c 'import hashlib' 2>/dev/null; then
+    python3 - "$file" "$key" "$signature" <<'PY'
+import base64, hashlib, sys
+# RFC 8032's ed25519 verification, in extended coordinates.
+p = 2**255 - 19
+L = 2**252 + 27742317777372353535851937790883648493
+d = -121665 * pow(121666, p - 2, p) % p
+I = pow(2, (p - 1) // 4, p)
+def recover_x(y, sign):
+    xx = (y * y - 1) * pow(d * y * y + 1, p - 2, p) % p
+    x = pow(xx, (p + 3) // 8, p)
+    if (x * x - xx) % p:
+        x = x * I % p
+    if (x * x - xx) % p or (x == 0 and sign):
+        return None
+    return p - x if x & 1 != sign else x
+def point(b):
+    if len(b) != 32:
+        return None
+    y = int.from_bytes(b, "little")
+    sign, y = y >> 255, y & ((1 << 255) - 1)
+    x = recover_x(y, sign) if y < p else None
+    return None if x is None else (x, y, 1, x * y % p)
+def add(P, Q):
+    a = (P[1] - P[0]) * (Q[1] - Q[0]) % p
+    b = (P[1] + P[0]) * (Q[1] + Q[0]) % p
+    c = 2 * d * P[3] * Q[3] % p
+    e = 2 * P[2] * Q[2] % p
+    E, F, G, H = b - a, e - c, e + c, b + a
+    return (E * F % p, G * H % p, F * G % p, E * H % p)
+def times(s, P):
+    Q = (0, 1, 1, 0)
+    while s:
+        if s & 1:
+            Q = add(Q, P)
+        P, s = add(P, P), s >> 1
+    return Q
+def same(P, Q):
+    return (P[0] * Q[2] - Q[0] * P[2]) % p == 0 and (P[1] * Q[2] - Q[1] * P[2]) % p == 0
+by = 4 * pow(5, p - 2, p) % p
+B = (recover_x(by, 0), by, 1, recover_x(by, 0) * by % p)
+message = open(sys.argv[1], "rb").read()
+public, signature = base64.b64decode(sys.argv[2]), base64.b64decode(sys.argv[3])
+A, R = point(public), point(signature[:32])
+S = int.from_bytes(signature[32:], "little")
+if A is None or R is None or len(signature) != 64 or S >= L:
+    sys.exit(1)
+h = int.from_bytes(hashlib.sha512(signature[:32] + public + message).digest(), "little") % L
+sys.exit(0 if same(times(S, B), add(R, times(h, A))) else 1)
+PY
+  else
+    refuse "checking the release's signature needs OpenSSL 3 or Python 3, and this computer has neither."
+  fi
+}
+
+# --worker VERSION: factoryd at home's VERSION in ~/.claktory-worker, joined
+# with the code on stdin, then kept running as a service.
+install_worker() {
+  local url="$1" version="$2" os arch dir="$HOME/.claktory-worker" code
+  [[ "$version" =~ ^v?[A-Za-z0-9.-]+$ ]] || stop usage 3 "--worker takes the version of the Claktory to join, like v0.1.31: run the line that Claktory showed you, as it is."
+  [[ "$(id -u)" != 0 ]] || refuse "a computer joins as the user its agents will work as, never root: run the line again as that user."
+  os="$(uname -s)" arch="$(uname -m)"
+  case "$os:$arch" in
+    Darwin:arm64) ;;
+    Darwin:*) refuse "Claktory runs on Macs with Apple silicon, and this Mac is $arch." ;;
+    Linux:x86_64 | Linux:amd64) arch=x86_64 ;;
+    Linux:aarch64 | Linux:arm64) arch=aarch64 ;;
+    Linux:*) refuse "Claktory runs on x86_64 and aarch64 Linux, and this machine is $arch." ;;
+    *) refuse "a computer for agents runs macOS or Linux." ;;
+  esac
+  command -v git >/dev/null || refuse "agents need git on this computer: install it first$([[ "$os" == Darwin ]] && echo " (xcode-select --install)"), then run the line again."
+  if [[ "$os" == Linux ]]; then
+    command -v systemctl >/dev/null || refuse "it needs systemd, to keep the worker running."
+    export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+    systemctl --user show-environment >/dev/null 2>&1 ||
+      refuse "systemd doesn't run a session for $(id -un) (systemctl --user doesn't answer). Log in over ssh or a terminal, not su or sudo, and run the line again."
+  fi
+  # The code: one line on stdin, never echoed, never an argument.
+  ! $SCRIPT_ON_STDIN || stop usage 3 "--worker reads its join code on stdin, and piped into bash that's the script itself: run the line that Claktory showed you, as it is."
+  if [[ -t 0 ]]; then
+    IFS= read -r -s -p "The join code Claktory showed you: " code || code=""
+    echo >&2
+  else
+    IFS= read -r code || true
+  fi
+  code="${code//[$'\r\t ']/}"
+  [[ -n "$code" ]] || stop usage 3 "no join code came with the line: copy the whole line from Claktory again, through to CLAKTORY."
+
+  [[ -n "$url" ]] || fail "this installer doesn't know where releases are published (set FACTORY_UPDATE_URL)."
+  # Home's own version, never just the newest: a GitHub channel's other
+  # releases are beside its latest one.
+  local dev_channel=false
+  if [[ "$version" == dev ]]; then
+    dev_channel=true
+    # A dev Claktory's builds are published only to a test channel in a folder.
+    [[ "$url" == file://* ]] || refuse "this is a dev build of Claktory: its agents' computers install from a test channel (FACTORY_UPDATE_URL=file://…/latest.json)."
+  else
+    url="$(sed -E "s#/releases/latest/download/#/releases/download/$version/#" <<<"$url")"
+  fi
+  work="$(mktemp -d)"
+  trap 'rm -rf "$work"' EXIT
+  say "Reading $url"
+  curl -fsSL --proto '=https,file' "$url" -o "$work/latest.json" || fail "couldn't read $url: is $version a published release?"
+  if [[ "$url" != file://* ]]; then
+    curl -fsSL --proto '=https' "$url.sig" -o "$work/latest.json.sig" || fail "couldn't read the release's signature, $url.sig."
+    manifest_signed "$work/latest.json" "$work/latest.json.sig" ||
+      fail "the release's manifest isn't signed by Claktory, so nothing was installed."
+  fi
+  local got tarball sha256 size
+  if [[ "$os" == Linux ]]; then
+    got="$(top_field version "$work/latest.json")"
+    local build
+    build="$(grep "^    \"$arch\": {" "$work/latest.json" || true)"
+    tarball="$(linux_field url "$build")" sha256="$(linux_field sha256 "$build")" size="$(linux_field size "$build")"
+  else
+    field() { plutil -extract "$1" raw -o - "$work/latest.json" 2>/dev/null || true; }
+    got="$(field version)" tarball="$(field url)" sha256="$(field sha256)" size="$(field size)"
+  fi
+  $dev_channel || [[ "$got" == "$version" ]] || fail "the manifest at $url is for ${got:-no version}, not $version."
+  if $dev_channel; then
+    [[ "$got" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || fail "the test channel's manifest has no usable version."
+    version="$got"
+  fi
+  [[ -n "$tarball" && -n "$sha256" ]] || refuse "Claktory $version has no build for $os $arch."
+
+  say "Downloading Claktory $version"
+  curl -fsSL --proto '=https,file' "$tarball" -o "$work/download" || fail "couldn't download $tarball"
+  [[ -z "$size" || "$(file_size "$work/download")" == "$size" ]] || fail "the download's size doesn't match the manifest."
+  [[ "$(file_sha256 "$work/download")" == "$(tr 'A-F' 'a-f' <<<"$sha256")" ]] || fail "the download doesn't match the manifest's SHA-256."
+  mkdir -p "$work/release"
+  if [[ "$os" == Linux ]]; then
+    tar -xzf "$work/download" -C "$work/release" factoryd tools 2>/dev/null || tar -xzf "$work/download" -C "$work/release"
+  else
+    # The whole tarball: factoryd and tools are stored as hard links to the
+    # app's copies inside it, which a selective extract can't resolve.
+    /usr/bin/tar -xf "$work/download" -C "$work/release" || fail "couldn't unpack the release."
+  fi
+  [[ -f "$work/release/factoryd" && -d "$work/release/tools" ]] || fail "the release is incomplete."
+  if [[ "$os" == Darwin ]]; then
+    local program
+    for program in "$work/release/factoryd" "$work/release/tools/"*; do
+      [[ -f "$program" && -x "$program" ]] || continue
+      if $dev_channel; then
+        codesign --verify --strict "$program" 2>/dev/null || fail "$(basename "$program")'s signature doesn't verify."
+      else
+        # Any Apple-anchored signer: the signed manifest's SHA-256 is what
+        # proves the download is Claktory's, and the team ID stays out of
+        # this public script.
+        codesign --verify --strict -R='anchor apple generic' "$program" 2>/dev/null || fail "$(basename "$program")'s signature doesn't verify."
+      fi
+    done
+  fi
+
+  # Its own folder, the worker's: private, as the worker keeps it.
+  # An agent that ran here before could have made these links, to have the
+  # removals below delete somewhere else.
+  local part
+  for part in "$dir" "$dir/releases" "$dir/bin"; do
+    [[ ! -L "$part" ]] || fail "$part is a link, not a folder: nothing was installed."
+  done
+  (umask 077 && mkdir -p "$dir/releases" "$dir/bin")
+  chmod 700 "$dir"
+  rm -rf -- "$dir/releases/$version.new" "$dir/releases/$version"
+  mkdir -p "$dir/releases/$version.new"
+  mv "$work/release/factoryd" "$work/release/tools" "$dir/releases/$version.new/"
+  mv "$dir/releases/$version.new" "$dir/releases/$version"
+  ln -sfn "../releases/$version/factoryd" "$dir/bin/factoryd"
+  ln -sfn "../releases/$version/tools" "$dir/bin/tools"
+
+  # On Ubuntu, containing agents' commands needs the person's permission once
+  # for this factoryd: it prints the command when it does.
+  local setup
+  if [[ "$os" == Linux ]] && setup="$("$dir/bin/factoryd" sandboxed --apparmor-setup 2>/dev/null)" && [[ -n "$setup" ]]; then
+    local contained=false answer=""
+    if [[ -r /dev/tty ]]; then
+      read -r -p "Claktory keeps agents' commands contained. Ubuntu needs your permission once for that: allow it now? [Y/n] " answer </dev/tty >&2 || answer=n
+      if [[ ! "$answer" =~ ^[Nn] ]] && sh -c "$setup" </dev/tty >&2 && "$dir/bin/factoryd" sandboxed --probe >/dev/null 2>&1; then
+        contained=true
+      fi
+    fi
+    $contained || say "Agents' commands on this computer aren't contained until you allow it. Settings → Security in Claktory shows how."
+  fi
+
+  # A computer joining again gets a new key: the old worker stops first.
+  local label=com.claktory.worker plist="$HOME/Library/LaunchAgents/com.claktory.worker.plist" unit="$HOME/.config/systemd/user/claktory-worker.service"
+  if [[ "$os" == Darwin ]]; then
+    launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+  else
+    systemctl --user stop claktory-worker.service 2>/dev/null || true
+  fi
+  say "Joining your Claktory"
+  local joined status=0
+  joined="$(printf '%s\n' "$code" | "$dir/bin/factoryd" worker --join 2>"$work/join.err")" || status=$?
+  code=""
+  if ((status != 0)); then
+    local why
+    why="$({ grep -v '^$' "$work/join.err" || true; } | grep -v ' INFO \| DEBUG ' | tail -n 1)"
+    stop join_failed 1 "${why:-Joining your Claktory stopped ($status).}"
+  fi
+
+  local path="$dir/bin/tools:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  if [[ "$os" == Darwin ]]; then
+    path="$dir/bin/tools:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    mkdir -p "$(dirname "$plist")"
+    cat >"$plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$label</string>
+  <key>ProgramArguments</key><array><string>$dir/bin/factoryd</string><string>worker</string></array>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>$path</string></dict>
+  <key>WorkingDirectory</key><string>$dir</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>StandardOutPath</key><string>$dir/worker.log</string>
+  <key>StandardErrorPath</key><string>$dir/worker.log</string>
+</dict>
+</plist>
+EOF
+    launchctl enable "gui/$(id -u)/$label" 2>/dev/null || true
+    launchctl bootstrap "gui/$(id -u)" "$plist" 2>"$work/launchctl.err" ||
+      stop not_running 4 "This computer joined, but its worker didn't start: $(tail -n 1 "$work/launchctl.err"). Sign in to this Mac's desktop once, then run the line again."
+  else
+    mkdir -p "$(dirname "$unit")"
+    cat >"$unit" <<EOF
+[Unit]
+Description=Claktory worker: runs a Claktory's agents placed on this computer
+After=network-online.target
+
+[Service]
+ExecStart=$dir/bin/factoryd worker
+Environment=PATH=$path
+WorkingDirectory=$dir
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+EOF
+    systemctl --user daemon-reload
+    systemctl --user enable claktory-worker.service >/dev/null 2>&1
+    systemctl --user restart claktory-worker.service ||
+      stop not_running 4 "This computer joined, but its worker didn't start: see  journalctl --user -u claktory-worker"
+    # Without lingering, systemd stops the user's services when they log out.
+    [[ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" == yes ]] ||
+      loginctl enable-linger "$(id -un)" 2>/dev/null ||
+      say "The worker stops when you log out until lingering is on for you: sudo loginctl enable-linger $(id -un)"
+  fi
+  local _ running=false
+  for _ in $(seq 20); do
+    sleep 0.5
+    if [[ "$os" == Darwin ]]; then
+      launchctl print "gui/$(id -u)/$label" 2>/dev/null | grep -q 'state = running' && running=true
+    else
+      systemctl --user is-active --quiet claktory-worker.service && running=true
+    fi
+    $running && break
+  done
+  $running || stop not_running 4 "This computer joined, but its worker isn't running. Its log: $([[ "$os" == Darwin ]] && echo "$dir/worker.log" || echo "journalctl --user -u claktory-worker")"
+  say "${joined:-Joined.}"
+  say "The worker keeps running here, and starts again with the computer."
 }
 
 # Only once the whole script has arrived, when it's piped into bash.

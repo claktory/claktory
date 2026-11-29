@@ -306,10 +306,17 @@ async fn a_stopped_browser_ends_even_while_an_errand_holds_its_connection() {
     live_view_on(&dir);
     let (addr, factory) = start(&dir).await;
     let url = page().await;
-    let held = factoryd::browser_host::connect_for_test(&factory, "errand-1", Some(url.clone())).await.expect("driven");
+    let mut held = factoryd::browser_host::drive_for_test(&factory, "errand-1", Some(url.clone())).await.expect("driven");
     // What it's signed in to reaches errands (errand_open says it): read
     // again as the errand ends, once the page has set its cookie.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    let set = |answer: serde_json::Value| answer["result"]["cookies"].as_array().into_iter().flatten().any(|cookie| cookie["name"] == "sid" && cookie["value"] == "1");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !set(held.call("Storage.getCookies", serde_json::json!({})).await) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the page set its cookie");
     factoryd::browser_host::end_for_test(&factory, "errand-1");
     tokio::time::timeout(Duration::from_secs(10), async {
         while !factoryd::browser_host::errands_signed_in_for_test(&factory).contains(&"https://127.0.0.1".to_owned()) {

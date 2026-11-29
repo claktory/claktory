@@ -427,13 +427,26 @@ void main() {
           version: '2026.11.18-1700',
           app: '2026.11.18-1600',
         );
+        harness.backend.workspace.apply(
+          harness.backend.workspace.workspace.deepCopy()
+            ..agents.add(
+              Agent(id: 'rivet', name: 'Rivet', modelAvailable: true),
+            ),
+        );
+        await tester.pump();
         harness.updater.fails = "the download is damaged";
         await tester.tap(find.text('Update'));
         await tester.pump(const Duration(milliseconds: 500));
+        // This app's own step, in a system's words: what to do, the words
+        // kept for Rivet.
         expect(
-          find.text("Couldn't update: the download is damaged"),
+          find.text("Couldn't update. Try again, or ask Rivet to fix it."),
           findsOneWidget,
         );
+        expect(find.textContaining('the download is damaged'), findsNothing);
+        await tester.tap(find.text('Ask Rivet to fix'));
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(harness.drafts.of('rivet'), contains('the download is damaged'));
         expect(find.textContaining('Checking'), findsNothing);
         expect(harness.quits, 0);
 

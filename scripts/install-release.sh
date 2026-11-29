@@ -15,6 +15,9 @@
 #                               under Privacy & Security → Developer Tools.
 #                               (Releases made before it had one install the
 #                               bare ~/.factory/bin/factoryd-supervisor.)
+#   ~/.factory/bin/Claktory Browser.app  the browser's daemon, which factoryd
+#                               registers with launchd when the person turns
+#                               on the browser on this Mac
 #   ~/Applications/Factory.app  the app
 #
 #   install-release.sh RELEASE_DIR [--open]
@@ -115,6 +118,14 @@ else
   chmod 755 "$BIN-supervisor.new"
   mv -f "$BIN-supervisor.new" "$BIN-supervisor"
   SUPERVISOR="$BIN-supervisor"
+fi
+# The browser's daemon, as an app factoryd registers with launchd (releases
+# before it have none): the whole bundle at once, since launchd starts the
+# daemon from this path.
+if [[ -d "$RELEASE/Claktory Browser.app" ]]; then
+  rm -rf "$HOME_DIR/bin/Claktory Browser.app.new"
+  ditto "$RELEASE/Claktory Browser.app" "$HOME_DIR/bin/Claktory Browser.app.new"
+  swap_in "$HOME_DIR/bin/Claktory Browser.app.new" "$HOME_DIR/bin/Claktory Browser.app"
 fi
 # A fresh install isn't an update on trial.
 rm -f "$HOME_DIR/bin/trial.json"

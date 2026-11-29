@@ -7,6 +7,7 @@
 
 import 'package:factory_app/controls.dart' show Toggle;
 import 'package:factory_app/identity.dart' show Palette;
+import 'package:factory_app/forms.dart' show FormFrame;
 import 'package:factory_app/lid_closed.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/scope.dart';
@@ -51,9 +52,12 @@ Future<Harness> _settings(
   WidgetTester tester,
   KeepAwake keep, {
   bool localBackend = true,
+  String os = '',
 }) async {
   final harness = Harness(
-    _workspace(keep)..settings.name = 'Studio',
+    _workspace(keep)
+      ..settings.name = 'Studio'
+      ..os = os,
     localBackend: localBackend,
   );
   await harness.show(tester, size: const Size(1200, 1600));
@@ -92,7 +96,14 @@ void main() {
       ),
       findsOneWidget,
     );
-    expect(find.text(lidClosedQuestionBag), findsOneWidget);
+    expect(
+      find.text(
+        "Don't put it in a bag while it's on: a Mac that stays awake with its "
+        "lid closed gets hot. Claktory lets it sleep as soon as it's "
+        'unplugged, and when it gets too hot.',
+      ),
+      findsOneWidget,
+    );
     // Nothing installed: no password.
     expect(find.textContaining('password'), findsNothing);
 
@@ -221,6 +232,41 @@ void main() {
     expect(find.text(lidClosedQuestionTitle), findsNothing);
     expect([for (final each in _told(harness)) each.on], [false]);
   }, variant: _mac);
+
+  testWidgets('a Linux laptop: any device turns it on, asking its own '
+      'question there, in words for a computer', (tester) async {
+    final harness = await _settings(
+      tester,
+      _laptop(),
+      localBackend: false,
+      os: 'linux',
+    );
+    expect(find.text(lidClosedFromMac), findsNothing);
+    expect(find.text(lidClosedNote), findsOneWidget);
+    expect(_toggle(tester).onChanged, isNotNull);
+    await tester.tap(find.text(lidClosedLabel));
+    await settle(tester);
+    expect(find.text(lidClosedQuestionTitle), findsOneWidget);
+    expect(
+      find.text(
+        "Studio stays awake while agents work and it's plugged in, even "
+        'with its lid closed.',
+      ),
+      findsOneWidget,
+    );
+    expect(find.textContaining('a laptop that stays awake'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(FormFrame),
+        matching: find.textContaining('Mac'),
+      ),
+      findsNothing,
+    );
+    expect(_told(harness), isEmpty, reason: 'asked first');
+    await tester.tap(find.text('Turn on'));
+    await settle(tester);
+    expect(_told(harness).single.on, isTrue);
+  });
 
   testWidgets('from another device it shows where it stands; it turns on '
       'only from the Mac, and off from anywhere', (tester) async {
@@ -374,14 +420,9 @@ void main() {
     await settle(tester);
     await settle(tester);
     const title = "This Mac can't sleep with its lid closed right now.";
+    // Under the Mac's head, the title; opened, what fixes it.
     expect(find.text(title), findsWidgets);
-    expect(
-      find.text(
-        'In Terminal on Studio, run sudo pmset -a disablesleep 0, or restart '
-        'it.',
-      ),
-      findsOneWidget,
-    );
+    expect(find.text('sudo pmset -a disablesleep 0'), findsNothing);
     await tester.tap(find.text(title).first);
     await settle(tester);
     await tester.pump(const Duration(seconds: 1));
@@ -390,7 +431,6 @@ void main() {
 
     await harness.apply(tester, _workspace(_laptop()));
     await settle(tester);
-    expect(find.text(title), findsWidgets);
     expect(find.text('It can sleep again.'), findsWidgets);
     expect(find.text('Copy'), findsNothing);
   }, variant: _mac);

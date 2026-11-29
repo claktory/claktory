@@ -152,7 +152,7 @@ async fn until(client: &mut Client, first: v1::Workspace, done: impl Fn(&v1::Wor
 async fn wait_for(client: &mut Client, done: impl Fn(&v1::Workspace) -> bool) -> v1::Workspace {
     client
         .wait_for(|body| match body {
-            Body::Workspace(workspace) if done(workspace) => Some(workspace.clone()),
+            Body::Workspace(workspace) if done(workspace) => Some(workspace.as_ref().clone()),
             _ => None,
         })
         .await

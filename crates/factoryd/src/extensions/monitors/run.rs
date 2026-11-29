@@ -149,7 +149,7 @@ pub(super) struct Live {
 }
 
 /// A file's size and modification time, by path.
-type Snapshot = BTreeMap<String, (u64, i64)>;
+pub(crate) type Snapshot = BTreeMap<String, (u64, i64)>;
 
 /// What the scheduler needs to know about an agent.
 struct Agent {
@@ -160,6 +160,9 @@ struct Agent {
     /// An admin agent, which hears of every pipe; else only of its project's.
     admin: bool,
     project: Option<String>,
+    /// The computer it's placed on, if it's on one: its checks, files and
+    /// watches are that computer's.
+    there: Option<crate::computers::There>,
 }
 
 /// Runs the monitors for as long as Factory runs.
@@ -187,15 +190,23 @@ async fn tick_once(factory: &Arc<Factory>) -> rusqlite::Result<()> {
                 continue;
             }
             let agent = match inner.config.agent(&monitor.agent) {
-                Some(config) => Agent {
-                    // Paused while its project is archived.
-                    on: crate::extensions::enabled(config, super::ID) && !inner.config.archived(config),
-                    running: inner.agents.get(&config.id).is_some_and(|runtime| runtime.running),
-                    folder: crate::runner::places(&factory.home, &inner.config, config, &[]).folder,
-                    admin: crate::proposals::is_admin(config),
-                    project: config.project.clone(),
-                },
-                None => Agent { on: false, running: false, folder: PathBuf::new(), admin: false, project: None },
+                Some(config) => {
+                    let there = factory.computers.there(factory, &config.id);
+                    let folder = match &there {
+                        Some(there) => crate::computers::calls::places(factory, there, &inner.config, config).folder,
+                        None => crate::runner::places(&factory.home, &inner.config, config, &[]).folder,
+                    };
+                    Agent {
+                        // Paused while its project is archived.
+                        on: crate::extensions::enabled(config, super::ID) && !inner.config.archived(config),
+                        running: inner.agents.get(&config.id).is_some_and(|runtime| runtime.running),
+                        folder,
+                        admin: crate::proposals::is_admin(config),
+                        project: config.project.clone(),
+                        there,
+                    }
+                }
+                None => Agent { on: false, running: false, folder: PathBuf::new(), admin: false, project: None, there: None },
             };
             agents.insert(monitor.agent.clone(), agent);
         }
@@ -207,7 +218,7 @@ async fn tick_once(factory: &Arc<Factory>) -> rusqlite::Result<()> {
             // Kept, but quiet: its process stops until it's back.
             if monitor.cursor.pid.is_some() {
                 stop_process(factory, &monitor);
-                monitor.cursor.pid = None;
+                monitor.cursor.stopped();
                 save(&factory.store, &monitor, now, "", None, true)?;
             }
             continue;
@@ -229,8 +240,11 @@ async fn tick_once(factory: &Arc<Factory>) -> rusqlite::Result<()> {
         match monitor.when.clone() {
             When::At { .. } | When::Every { .. } | When::Cron { .. } => time(factory, &mut monitor, agent, now)?,
             When::Check { .. } => check(factory, &monitor, agent, now),
-            When::Files { paths, glob } => files(factory, &mut monitor, &paths, glob.as_deref(), now).await?,
-            When::Watch { command, pattern, .. } => watch(factory, &mut monitor, agent, &command, pattern.as_deref(), now)?,
+            When::Files { paths, glob } => files(factory, &mut monitor, agent, &paths, glob.as_deref(), now).await?,
+            When::Watch { command, pattern, .. } => match &agent.there {
+                Some(there) => watch_there(factory, &mut monitor, agent, there, &command, pattern.as_deref(), now).await?,
+                None => watch(factory, &mut monitor, agent, &command, pattern.as_deref(), now)?,
+            },
             When::Pipes { pipes, on } => pipes::poll(factory, &mut monitor, agent, &pipes, &on, now)?,
         }
     }
@@ -299,7 +313,7 @@ fn trigger(factory: &Arc<Factory>, monitor: &mut Monitor, trigger: Trigger, now:
     if fired_since(&factory.store, &monitor.agent, now - BUDGET_WINDOW)? >= BUDGET {
         let reason = format!("your monitors fired {BUDGET} times in the last hour");
         stop_process(factory, monitor);
-        monitor.cursor.pid = None;
+        monitor.cursor.stopped();
         monitor.status = Status::Paused;
         monitor.reason.clone_from(&reason);
         monitor.carry.clear();
@@ -386,7 +400,7 @@ fn notice(factory: &Arc<Factory>, monitor: &Monitor, what: &str, text: String) {
 /// Ends the monitor (done, or in error with a notice saying why).
 fn end(factory: &Arc<Factory>, monitor: &mut Monitor, status: Status, reason: &str, now: i64) -> rusqlite::Result<()> {
     stop_process(factory, monitor);
-    monitor.cursor.pid = None;
+    monitor.cursor.stopped();
     monitor.status = status;
     reason.clone_into(&mut monitor.reason);
     monitor.next_due = None;
@@ -434,7 +448,7 @@ fn time(factory: &Arc<Factory>, monitor: &mut Monitor, agent: &Agent, now: i64) 
     });
     let cause = match &monitor.when {
         When::At { at } => format!("at {}", when::local(*at, now)),
-        when => when.describe(now),
+        when => when.describe(&factory.redaction_for(&monitor.agent).current(), now),
     };
     // Counted from this fire, so missed times fire once, not once each.
     monitor.next_due = monitor.when.next(now);
@@ -443,7 +457,7 @@ fn time(factory: &Arc<Factory>, monitor: &mut Monitor, agent: &Agent, now: i64) 
 }
 
 /// The result of running a check's command.
-enum CheckRun {
+pub(crate) enum CheckRun {
     Ran {
         code: Option<i32>,
         output: String,
@@ -452,6 +466,8 @@ enum CheckRun {
     Failed(String),
     /// Not run, its secrets held from its agent for now (`hold`).
     Held(Hold),
+    /// Not run: its agent's computer is offline. Tried again in its time.
+    Offline,
 }
 
 fn check(factory: &Arc<Factory>, monitor: &Monitor, agent: &Agent, now: i64) {
@@ -476,11 +492,12 @@ fn check(factory: &Arc<Factory>, monitor: &Monitor, agent: &Agent, now: i64) {
     let (secrets, own) = (secrets.clone(), monitor.created_by == monitor.agent);
     let dir = secrets_dir(&factory, monitor);
     let path = crate::update::agents_path(&factory.home);
+    let there = agent.there.as_ref().map(|there| there.computer.clone());
     tokio::spawn(async move {
-        let run = if secrets.is_empty() {
-            run_check(&agent_id, &folder, &command, since, &path, &[]).await
-        } else {
-            run_with_secrets(&factory, &agent_id, id, &command, &secrets, own, (&folder, dir), since).await
+        let run = match (secrets.is_empty(), &there) {
+            (true, None) => run_check(&agent_id, &folder, &command, since, &path, &[]).await,
+            (true, Some(computer)) => crate::computers::calls::check(&factory, computer, &agent_id, &folder, &command, since, &[]).await,
+            (false, _) => run_with_secrets(&factory, &agent_id, id, &command, &secrets, own, (&folder, dir), since, there.as_deref()).await,
         };
         if let Some(live) = factory.monitors.live().get_mut(&(agent_id.clone(), id)) {
             live.checking = false;
@@ -503,7 +520,7 @@ fn secrets_dir(factory: &Factory, monitor: &Monitor) -> PathBuf {
 /// have been changed since); or it's contained (a pipe's liaison, a
 /// curator), which has no secrets. Refused while it's set; held, not
 /// failed, while it runs, until that ends.
-pub(super) enum Hold {
+pub(crate) enum Hold {
     Read(String),
     Contained,
 }
@@ -567,6 +584,7 @@ async fn run_with_secrets(
     own: bool,
     (folder, dir): (&Path, PathBuf),
     since: i64,
+    there: Option<&str>,
 ) -> CheckRun {
     if !own {
         return CheckRun::Failed("only its own agent can set a check that uses secrets".to_owned());
@@ -586,11 +604,6 @@ async fn run_with_secrets(
         Ok(variables) => variables,
         Err(reason) => return CheckRun::Failed(format!("its secrets couldn't be had: {reason}")),
     };
-    let files = SecretFiles(dir);
-    let environment = match files.environment(&variables) {
-        Ok(environment) => environment,
-        Err(error) => return CheckRun::Failed(format!("its secrets' files couldn't be written: {error}")),
-    };
     let now = factory.monitors.now();
     let log = factory.monitors.live().get_mut(&(agent.to_owned(), id)).is_some_and(|live| {
         let due = live.secrets_logged.is_none_or(|logged| now - logged >= 60 * MINUTE);
@@ -607,14 +620,23 @@ async fn run_with_secrets(
             task: None,
             started: u64::try_from(now).unwrap_or_default(),
         };
-        if let Err(error) = factory.vault.record_use(&used) {
+        if let Err(error) = factory.vault.record_use(&factory.redaction.current(), &used) {
             tracing::error!(%error, "could not log a secret's use");
         }
         factory.broadcast_workspace(&factory.lock());
     }
-    let run = run_check(agent, folder, command, since, &crate::update::agents_path(&factory.home), &environment).await;
-    drop(environment);
-    drop(files);
+    let run = match there {
+        // Its secrets go with the call; nothing of them is written here.
+        Some(computer) => crate::computers::calls::check(factory, computer, agent, folder, command, since, &variables).await,
+        None => {
+            let files = SecretFiles(dir);
+            let environment = match files.environment(&variables) {
+                Ok(environment) => environment,
+                Err(error) => return CheckRun::Failed(format!("its secrets' files couldn't be written: {error}")),
+            };
+            run_check(agent, folder, command, since, &crate::update::agents_path(&factory.home), &environment).await
+        }
+    };
     let CheckRun::Ran { code, output } = run else { return run };
     let redactor = factory.redaction_for(agent).current().with(&variables);
     // Cut at the most it reads, its end may be part of a value: that goes.
@@ -667,7 +689,14 @@ impl Drop for SecretFiles {
 /// was set), in seconds since 1970, the agents' PATH (`path`) and
 /// `environment` (its secrets', which win). What asks who you are in it
 /// (sudo…) is stopped, and said in its output (`factory_agent::tools::asking`).
-async fn run_check(agent: &str, folder: &Path, command: &str, last_fired: i64, path: &str, environment: &[(String, Zeroizing<String>)]) -> CheckRun {
+pub(crate) async fn run_check(
+    agent: &str,
+    folder: &Path,
+    command: &str,
+    last_fired: i64,
+    path: &str,
+    environment: &[(String, Zeroizing<String>)],
+) -> CheckRun {
     use tokio::io::AsyncReadExt;
     // Claktory's own Git Bash on Windows, in a job of its own, as agents'
     // commands are (`factory_agent::windows::shell`).
@@ -756,6 +785,7 @@ fn checked(factory: &Arc<Factory>, agent: &str, id: u32, run: CheckRun) -> rusql
             }
             return Ok(());
         }
+        CheckRun::Offline => return save(&factory.store, &monitor, now, "", None, true).map(drop),
         CheckRun::Failed(reason) => {
             monitor.cursor.failures += 1;
             if monitor.cursor.failures >= CHECK_FAILURES {
@@ -800,7 +830,7 @@ fn hash(text: &str) -> String {
 }
 
 /// Where a files monitor keeps the files as it last fired on them.
-fn baseline_path(factory: &Factory, monitor: &Monitor) -> PathBuf {
+pub(super) fn baseline_path(factory: &Factory, monitor: &Monitor) -> PathBuf {
     factory.home.agent_dir(&monitor.agent).join("monitors").join(format!("m{}.files.json", monitor.id))
 }
 
@@ -831,7 +861,7 @@ fn write_baseline(path: &Path, files: &Snapshot) {
 
 /// The files under `paths` (folders recursively, leaving out what
 /// .gitignore and .factoryignore list), at most `FILES_ENTRIES`.
-fn snapshot(paths: &[String], glob: Option<&str>) -> Snapshot {
+pub(crate) fn snapshot(paths: &[String], glob: Option<&str>) -> Snapshot {
     let matcher = glob.and_then(|glob| globset::Glob::new(glob).ok()).map(|glob| glob.compile_matcher());
     let mut files = Snapshot::new();
     let stamp = |metadata: &std::fs::Metadata| {
@@ -892,7 +922,14 @@ fn differences(before: &Snapshot, after: &Snapshot) -> String {
     text.join("\n")
 }
 
-async fn files(factory: &Arc<Factory>, monitor: &mut Monitor, paths: &[String], glob: Option<&str>, now: i64) -> rusqlite::Result<()> {
+async fn files(
+    factory: &Arc<Factory>,
+    monitor: &mut Monitor,
+    agent: &Agent,
+    paths: &[String],
+    glob: Option<&str>,
+    now: i64,
+) -> rusqlite::Result<()> {
     let key = (monitor.agent.clone(), monitor.id);
     {
         let mut live = factory.monitors.live();
@@ -902,8 +939,19 @@ async fn files(factory: &Arc<Factory>, monitor: &mut Monitor, paths: &[String], 
         }
         entry.last_poll = now;
     }
-    let (paths, glob) = (paths.to_vec(), glob.map(str::to_owned));
-    let Ok(current) = tokio::task::spawn_blocking(move || snapshot(&paths, glob.as_deref())).await else { return Ok(()) };
+    let current = match &agent.there {
+        Some(there) => {
+            let Some(current) = crate::computers::calls::snapshot(factory, &there.computer, &monitor.agent, paths, glob).await else {
+                return Ok(());
+            };
+            current
+        }
+        None => {
+            let (paths, glob) = (paths.to_vec(), glob.map(str::to_owned));
+            let Ok(current) = tokio::task::spawn_blocking(move || snapshot(&paths, glob.as_deref())).await else { return Ok(()) };
+            current
+        }
+    };
     let path = baseline_path(factory, monitor);
     let Some(baseline) = read_baseline(&path) else {
         write_baseline(&path, &current);
@@ -943,7 +991,7 @@ fn watch_log(factory: &Factory, monitor: &Monitor) -> PathBuf {
 /// Whether the watch's process, started at `started` (ms since 1970), has
 /// ended: a restart of the computer since then ended it, whatever process
 /// has its pid now.
-fn process_ended(pid: u32, started: Option<i64>, log: &Path) -> bool {
+pub(crate) fn process_ended(pid: u32, started: Option<i64>, log: &Path) -> bool {
     use factory_agent::tools::bash::{group_alive, started_before_boot};
     log.with_extension("status").exists() || started_before_boot(started.unwrap_or(0).max(0) as u64) || !group_alive(pid)
 }
@@ -957,18 +1005,12 @@ fn watch(
     now: i64,
 ) -> rusqlite::Result<()> {
     let log = watch_log(factory, monitor);
+    let shown = log.display().to_string();
     match monitor.cursor.pid {
         Some(pid) if process_ended(pid, monitor.cursor.started, &log) => {
-            let ran = now - monitor.cursor.started.unwrap_or(now);
-            monitor.cursor.quick_runs = if ran < QUICK_RUN { monitor.cursor.quick_runs + 1 } else { 0 };
-            monitor.cursor.pid = None;
-            if monitor.cursor.quick_runs >= QUICK_RUNS {
-                let reason = format!("its command ended {QUICK_RUNS} times within a minute of starting (see {})", log.display());
-                return end(factory, monitor, Status::Error, &reason, now);
+            if restart_later(factory, monitor, now, &shown)? {
+                return Ok(());
             }
-            let backoff = (SECOND << monitor.cursor.quick_runs.min(16)).min(MAX_BACKOFF);
-            monitor.cursor.restart_at = Some(now + backoff);
-            save(&factory.store, monitor, now, "", None, true)?;
         }
         Some(_) => {}
         None if monitor.cursor.restart_at.is_none_or(|at| at <= now) => {
@@ -1000,27 +1042,122 @@ fn watch(
     }
     let size = std::fs::metadata(&log).map_or(0, |metadata| metadata.len());
     if size > MAX_LOG {
-        let reason = format!("its command wrote over 50 MB; filter its output, e.g. with `grep --line-buffered` (log: {})", log.display());
-        return end(factory, monitor, Status::Error, &reason, now);
+        return too_much(factory, monitor, &shown, now);
     }
+    let from = read_from(factory, monitor, size);
+    let (lines, read_to) = read_lines(&log, from, size);
+    batch(factory, monitor, lines, read_to, pattern, &shown, now)
+}
+
+/// A watch for an agent on another computer: its process runs there, kept
+/// by its worker, and its lines come from its log there.
+async fn watch_there(
+    factory: &Arc<Factory>,
+    monitor: &mut Monitor,
+    agent: &Agent,
+    there: &crate::computers::There,
+    command: &str,
+    pattern: Option<&str>,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let shown = there.root.join("agents").join(&monitor.agent).join("monitors").join(format!("m{}.log", monitor.id)).display().to_string();
+    let start = monitor.cursor.computer.is_none() && monitor.cursor.restart_at.is_none_or(|at| at <= now);
+    let from = read_from(factory, monitor, u64::MAX);
+    let Some(state) =
+        crate::computers::calls::watch_poll(factory, &there.computer, &monitor.agent, monitor.id, command, &agent.folder, start, from)
+            .await
+    else {
+        // Offline: its process there carries on, and is read once it's back.
+        return Ok(());
+    };
+    if let Some(error) = state.error {
+        return end(factory, monitor, Status::Error, &error, now);
+    }
+    match (monitor.cursor.computer.is_some(), state.running, state.started) {
+        (_, true, true) | (false, true, false) => {
+            monitor.cursor.computer = Some(there.computer.clone());
+            monitor.cursor.pid = None;
+            if state.started {
+                monitor.cursor.started = Some(now);
+            }
+            monitor.cursor.restart_at = None;
+            if !save(&factory.store, monitor, now, "", None, true)? {
+                crate::computers::calls::stop_watch(factory, &there.computer, &monitor.agent, monitor.id);
+                return Ok(());
+            }
+        }
+        (true, false, _) if restart_later(factory, monitor, now, &shown)? => return Ok(()),
+        _ => {}
+    }
+    if state.size > MAX_LOG {
+        return too_much(factory, monitor, &shown, now);
+    }
+    let from = read_from(factory, monitor, state.size);
+    let read_to = if state.read_to < from { from } else { state.read_to };
+    batch(factory, monitor, state.lines, read_to, pattern, &shown, now)
+}
+
+/// The watch's process ended: it starts again after a while, longer each
+/// time it ends quickly, or the monitor ends when it keeps ending within a
+/// minute. Whether the monitor ended.
+fn restart_later(factory: &Arc<Factory>, monitor: &mut Monitor, now: i64, log: &str) -> rusqlite::Result<bool> {
+    let ran = now - monitor.cursor.started.unwrap_or(now);
+    monitor.cursor.quick_runs = if ran < QUICK_RUN { monitor.cursor.quick_runs + 1 } else { 0 };
+    monitor.cursor.stopped();
+    if monitor.cursor.quick_runs >= QUICK_RUNS {
+        let reason = format!("its command ended {QUICK_RUNS} times within a minute of starting (see {log})");
+        end(factory, monitor, Status::Error, &reason, now)?;
+        return Ok(true);
+    }
+    let backoff = (SECOND << monitor.cursor.quick_runs.min(16)).min(MAX_BACKOFF);
+    monitor.cursor.restart_at = Some(now + backoff);
+    save(&factory.store, monitor, now, "", None, true)?;
+    Ok(false)
+}
+
+fn too_much(factory: &Arc<Factory>, monitor: &mut Monitor, log: &str, now: i64) -> rusqlite::Result<()> {
+    let reason = format!("its command wrote over 50 MB; filter its output, e.g. with `grep --line-buffered` (log: {log})");
+    end(factory, monitor, Status::Error, &reason, now)
+}
+
+/// Where the watch's log is read from next: where it was read to, or its
+/// start when it's shorter than that now (cut short).
+fn read_from(factory: &Factory, monitor: &mut Monitor, size: u64) -> u64 {
+    let mut live = factory.monitors.live();
+    let entry = live.entry((monitor.agent.clone(), monitor.id)).or_default();
+    let from = entry.read_to.unwrap_or(monitor.cursor.offset);
+    if size < from {
+        // The log was cut short; start over.
+        monitor.cursor.offset = 0;
+        entry.read_to = Some(0);
+        return 0;
+    }
+    from
+}
+
+/// The watch's new lines, read to `read_to`: batched, and fired on once a
+/// batch closes (full, or quiet for a while).
+fn batch(
+    factory: &Arc<Factory>,
+    monitor: &mut Monitor,
+    lines: Vec<String>,
+    read_to: u64,
+    pattern: Option<&str>,
+    log: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
     let key = (monitor.agent.clone(), monitor.id);
     let closed = {
         let mut live = factory.monitors.live();
         let entry = live.entry(key).or_default();
-        let mut from = entry.read_to.unwrap_or(monitor.cursor.offset);
-        if size < from {
-            // The log was cut short; start over.
-            from = 0;
-            monitor.cursor.offset = 0;
-        }
-        let (lines, read_to) = read_lines(&log, from, size);
         entry.read_to = Some(read_to);
         let matcher = pattern.and_then(|pattern| regex::Regex::new(pattern).ok());
+        let redactor = factory.redaction_for(&monitor.agent).current();
         for line in lines {
             if matcher.as_ref().is_some_and(|matcher| !matcher.is_match(&line)) {
                 continue;
             }
-            let line: String = line.chars().take(LINE_CHARS).collect();
+            let line = watched_line(&redactor, &line);
             entry.batch_bytes += line.len() + 1;
             entry.batch.push(line);
             entry.last_line = now;
@@ -1046,13 +1183,13 @@ fn watch(
         Some(pattern) => format!("{count} new line{} matching \"{pattern}\"", if count == 1 { "" } else { "s" }),
         None => format!("{count} new line{}", if count == 1 { "" } else { "s" }),
     };
-    let what = format!("{}\nFull log: {}", tail(&lines.join("\n"), WHAT_CHARS), log.display());
+    let what = format!("{}\nFull log: {log}", tail(&lines.join("\n"), WHAT_CHARS));
     trigger(factory, monitor, Trigger { cause, what, late: None, last: false, by: String::new() }, now)
 }
 
 /// The whole lines of `log` from byte `from`, at most `READ_CHUNK` bytes,
 /// and where they end.
-fn read_lines(log: &Path, from: u64, size: u64) -> (Vec<String>, u64) {
+pub(crate) fn read_lines(log: &Path, from: u64, size: u64) -> (Vec<String>, u64) {
     use std::io::{Read, Seek, SeekFrom};
     if size <= from {
         return (Vec::new(), from);
@@ -1082,6 +1219,8 @@ pub(super) fn added(factory: &Factory, agent: &str, id: u32) {
     let Ok(found) = query(&factory.store, &Query { agent: Some(agent), id: Some(id), active: true, ..Query::default() }) else { return };
     let Some(monitor) = found.into_iter().next() else { return };
     match &monitor.when {
+        // On another computer, its first look there is its baseline.
+        When::Files { .. } if factory.computers.there(factory, agent).is_some() => {}
         When::Files { paths, glob } => write_baseline(&baseline_path(factory, &monitor), &snapshot(paths, glob.as_deref())),
         When::Pipes { pipes, .. } => pipes::baseline(factory, monitor.clone(), pipes),
         _ => {}
@@ -1096,8 +1235,11 @@ pub(super) fn fire_by_hand(factory: &Arc<Factory>, monitor: &mut Monitor, actor:
 
 /// Stops a watch's process, if it has one running (one from before the
 /// computer restarted is gone, and its pid may be another's now).
-pub(crate) fn stop_process(_factory: &Factory, monitor: &Monitor) {
+pub(crate) fn stop_process(factory: &Factory, monitor: &Monitor) {
     use factory_agent::tools::bash::{started_before_boot, stop_group};
+    if let (When::Watch { .. }, Some(computer)) = (&monitor.when, &monitor.cursor.computer) {
+        crate::computers::calls::stop_watch(factory, computer, &monitor.agent, monitor.id);
+    }
     if let (When::Watch { .. }, Some(pid)) = (&monitor.when, monitor.cursor.pid)
         && !started_before_boot(monitor.cursor.started.unwrap_or(0).max(0) as u64)
     {
@@ -1110,8 +1252,19 @@ pub(super) fn forget_live(factory: &Factory, monitor: &Monitor) {
     factory.monitors.live().remove(&(monitor.agent.clone(), monitor.id));
 }
 
+/// A watched command's line as its monitor fires with it: cut to
+/// `LINE_CHARS` after the vault's values are hidden.
+fn watched_line(redactor: &factory_agent::Redactor, line: &str) -> String {
+    redactor.quote(line, factory_agent::Length::Chars(LINE_CHARS)).text
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_watched_line_shows_no_piece_of_a_value_across_the_cut() {
+        crate::straddle::no_piece_across(super::LINE_CHARS, super::watched_line);
+    }
+
     use super::*;
 
     #[test]

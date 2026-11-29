@@ -201,7 +201,10 @@ fn main() -> ExitCode {
     factoryd::windows::handoff::seal();
     // A command's log filter (see factory_agent::secrets::filter_main): one
     // per command with secrets, so it starts lean, without a runtime or logs.
+    // It holds the command's values, so first it dumps no core and, on
+    // Linux, can't be read by the person's other processes.
     if std::env::args().nth(1).as_deref() == Some("redact") {
+        factoryd::vault::memory::harden();
         return factory_agent::secrets::filter_main();
     }
     // Claktory's browser runner (#435): its stdout is the wire to factoryd,
@@ -259,6 +262,11 @@ fn main() -> ExitCode {
         let dev = args.iter().any(|arg| arg == "--dev");
         let rest: Vec<String> = args[at + 1..].iter().filter(|arg| *arg != "--dev").cloned().collect();
         return factoryd::vault::backup::main(dev, &rest);
+    }
+    // A computer this Claktory's agents are placed on: the worker logs to
+    // stderr, and its own folder is all it keeps.
+    if args.first().is_some_and(|arg| arg == "worker") {
+        return factoryd::computers::worker::main(&args[1..]);
     }
     // The commands for setting Claktory up from a shell, with --json: they
     // talk to the running backend, and print one JSON line, so no logs.
@@ -1123,6 +1131,8 @@ async fn serve(instance: Instance, handed: Option<factoryd::vault::handoff::Hand
     factory.stall_for_test();
     // A move a restart interrupted while copying carries on.
     factoryd::move_run::resume(&factory);
+    // Answers held for Undo when Claktory stopped go now, or when due.
+    factoryd::held::resume(&factory);
     // Factories installed from published releases download newer ones.
     if let Some(url) = factoryd::channel::url() {
         tracing::info!(%url, "checking for releases");

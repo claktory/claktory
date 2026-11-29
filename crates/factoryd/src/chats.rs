@@ -421,7 +421,7 @@ pub(crate) fn send_voice(
 pub(crate) fn heard(factory: &Factory, id: &str, text: &str) {
     touch(factory, id, |meta| {
         if meta.title.is_empty() {
-            meta.title = opening_words(text);
+            meta.title = opening_words(&factory.redaction.current(), text);
         }
     });
 }
@@ -455,7 +455,7 @@ fn send_once(
     touch(factory, id, |meta| {
         // Until the model titles it: its opening words.
         if meta.title.is_empty() {
-            meta.title = opening_words(text);
+            meta.title = opening_words(&factory.redaction.current(), text);
         }
     });
     let queued = Queued { client_id: client_id.to_owned(), ..Queued::from_person(text, sent_from) };
@@ -485,16 +485,22 @@ fn save(factory: &Factory, meta: &Meta) {
     }
 }
 
-/// The first words of a message, as a title until there's a better one.
-fn opening_words(text: &str) -> String {
+/// The first words of a message, as a title until there's a better one:
+/// the vault's values hidden before it's cut, and a "[secret …]" label
+/// kept whole or left out.
+fn opening_words(redactor: &factory_agent::Redactor, text: &str) -> String {
     const MOST: usize = 40;
     let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
-    if line.chars().count() <= MOST {
-        return line.to_owned();
+    let quoted = redactor.quote(line, factory_agent::Length::Chars(MOST));
+    if !quoted.cut {
+        return quoted.text;
     }
-    let mut cut: String = line.chars().take(MOST).collect();
+    let mut cut = quoted.text;
     if let Some(space) = cut.rfind(' ').filter(|space| *space > MOST / 2) {
         cut.truncate(space);
+        if let Some(open) = cut.rfind("[secret").filter(|open| !cut[*open..].contains(']')) {
+            cut.truncate(open);
+        }
     }
     format!("{}…", cut.trim_end_matches([' ', ',', '.', ';', ':']))
 }
@@ -842,7 +848,7 @@ async fn execute(factory: &Arc<Factory>, id: &str, job: Job) {
         compact_at: Some(job.compact_at),
         inbox: Some(factory.inbox(id, job.epoch)),
         after_compaction: Some(after_compaction),
-        secrets: None,
+        secrets: Some(factory.hiding_only(id)),
         fallback_model: None,
     });
     agent.state.cache_ttl = job.cache_ttl;
@@ -914,7 +920,8 @@ async fn title(factory: &Arc<Factory>, id: &str) {
     };
     let (Some(asked), Some(answered)) = (asked, answered) else { return };
     let Some(model) = factory.models.resolve(&meta.model) else { return };
-    let clip = |text: &str, most: usize| text.chars().take(most).collect::<String>();
+    let redactor = factory.redaction.current();
+    let clip = |text: &str, most: usize| redactor.quote(text, factory_agent::Length::Chars(most)).text;
     let context = factory_agent::stream::LlmContext {
         system_prompt: Some(TITLE_PROMPT.to_owned()),
         messages: vec![Message::User(factory_agent::UserMessage::text(
@@ -939,7 +946,7 @@ async fn title(factory: &Arc<Factory>, id: &str) {
         tracing::info!(chat = %id, "no title from the model; its opening words stay");
         return;
     };
-    let title = clean_title(&written);
+    let title = clean_title(&factory.redaction.current(), &written);
     if title.is_empty() {
         return;
     }
@@ -968,13 +975,13 @@ fn said(reply: &factory_agent::AssistantMessage) -> String {
 }
 
 /// The model's title as shown: one line, no quotes or ending stop, short.
-fn clean_title(written: &str) -> String {
+fn clean_title(redactor: &factory_agent::Redactor, written: &str) -> String {
     let line = written.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
     let line = line.trim_start_matches(|c: char| c == '#' || c == '*' || c.is_whitespace());
     let line = line.strip_prefix("Title:").unwrap_or(line).trim();
     let line = line.trim_matches(|c: char| matches!(c, '"' | '\'' | '“' | '”' | '«' | '»' | '*' | '`'));
     let line = line.trim_end_matches(['.', '!', '?', ':']).trim();
-    line.chars().take(80).collect()
+    redactor.quote(line, factory_agent::Length::Chars(80)).text
 }
 
 /// Agents' and chats' runs share the store's records: what was waiting for
@@ -997,14 +1004,24 @@ mod tests {
 
     #[test]
     fn a_title_is_one_short_clean_line() {
-        assert_eq!(clean_title("\"History of Fried Chicken.\"\n"), "History of Fried Chicken");
-        assert_eq!(clean_title("Title: Sourdough starter care"), "Sourdough starter care");
-        assert_eq!(clean_title("**Polish tax deadlines**"), "Polish tax deadlines");
-        assert_eq!(opening_words("  what's the history of fried chicken?"), "what's the history of fried chicken?");
+        let redactor = factory_agent::Redactor::default();
+        assert_eq!(clean_title(&redactor, "\"History of Fried Chicken.\"\n"), "History of Fried Chicken");
+        assert_eq!(clean_title(&redactor, "Title: Sourdough starter care"), "Sourdough starter care");
+        assert_eq!(clean_title(&redactor, "**Polish tax deadlines**"), "Polish tax deadlines");
+        assert_eq!(opening_words(&redactor, "  what's the history of fried chicken?"), "what's the history of fried chicken?");
         assert_eq!(
-            opening_words("Could you tell me everything about the long history of fried chicken in the American South"),
+            opening_words(&redactor, "Could you tell me everything about the long history of fried chicken in the American South"),
             "Could you tell me everything about the…"
         );
         assert!(is_chat("chat:3") && !is_chat("chat-3"));
+    }
+
+    #[test]
+    fn a_title_shows_no_piece_of_a_value_across_the_cut() {
+        crate::straddle::no_piece_across(80, clean_title);
+        crate::straddle::no_piece_across(40, opening_words);
+        let redactor = crate::straddle::redactor();
+        let words = format!("Please store the key {} for me", crate::straddle::VALUE);
+        assert_eq!(opening_words(&redactor, &words), "Please store the key…");
     }
 }

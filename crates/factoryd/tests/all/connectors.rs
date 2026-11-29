@@ -557,6 +557,46 @@ async fn a_pasted_token_is_checked_with_what_the_flow_kept_when_it_started() {
     assert_eq!(vault(&view).secrets[0].name, "Pasty (matt@example.com)");
 }
 
+/// Deleting a connection stops the tasks that started with a secret made
+/// from it, as deleting that secret itself does.
+#[tokio::test]
+async fn deleting_a_connection_stops_the_tasks_of_the_secrets_made_from_it() {
+    let dir = temp_dir();
+    let (addr, factory) = start_with(&dir, Scripted::signed_in()).await;
+    factory.set_vault_passphrase_cost("argon2id m=1024 t=1 p=1");
+    factory.add_connector(Arc::new(Demo::paste()), &[]);
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    apply_request(&mut client, &mut view, create_project("Site", &dir.join("site"))).await;
+    apply_request(&mut client, &mut view, create_agent("site", "Builder", "")).await;
+    let start = Request::StartConnect(v1::StartConnect { connector_id: "pasty".into(), ..Default::default() });
+    let Body::ConnectStarted(started) = apply_request(&mut client, &mut view, start).await else { panic!("expected a start") };
+    let paste = Request::FinishConnect(v1::FinishConnect { flow_id: started.flow_id.clone(), callback_url: String::new(), token: "good-token".into() });
+    ok(&mut client, &mut view, paste).await;
+    view.follow(&mut client, |view| flow(view, &started.flow_id).is_some_and(|flow| flow.state() == ConnectFlowState::Connected)).await;
+    let connection = vault(&view).secrets[0].id.clone();
+    let derive = Request::DeriveSecret(v1::DeriveSecret {
+        secret_id: connection.clone(),
+        name: "Pasty DNS".into(),
+        permissions: vec!["dns-edit".into()],
+        resources: vec!["acme.com".into()],
+        ..Default::default()
+    });
+    ok(&mut client, &mut view, derive).await;
+    let made = vault(&view).secrets.into_iter().find(|secret| secret.name == "Pasty DNS").expect("the secret made").id;
+    apply_request(&mut client, &mut view, Request::GrantSecret(v1::GrantSecret { id: made, agent_id: "builder".into(), proof: None, fill_only: false })).await;
+    let command = r#"{"command":"sleep 60","run_in_background":true,"secrets":["Pasty DNS"]}"#;
+    assert!(call(&mut client, &mut view, "builder", "bash", command).await.starts_with("Started task-1"));
+
+    let deleted = client.request(Request::DeleteSecret(v1::DeleteSecret { id: connection, proof: None })).await;
+    assert!(matches!(deleted.body, Body::VaultSession(_)), "{:?}", deleted.body);
+    view.follow(&mut client, |view| {
+        describe(&view.entries).iter().any(|line| line.contains("task-1 finished (stopped by the person, ")) && idle(view, "builder")
+    })
+    .await;
+    assert!(vault(&view).secrets.is_empty());
+}
+
 /// Submit: a comment instead of Connect or Dismiss is a reply.
 /// Nothing is connected, and the agent gets the person's words.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -769,7 +769,7 @@ struct ChatSeen {
 impl ChatSeen {
     fn apply(&mut self, body: &Body) {
         match body {
-            Body::Workspace(workspace) => self.workspace = workspace.clone(),
+            Body::Workspace(workspace) => self.workspace = workspace.as_ref().clone(),
             Body::ChatQueuedMessages(queued) => self.queued = queued.messages.clone(),
             _ => {}
         }

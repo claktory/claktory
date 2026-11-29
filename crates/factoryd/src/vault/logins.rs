@@ -147,6 +147,40 @@ impl Vault {
         read().map_err(|error| error.to_string())
     }
 
+    /// The origins of `agent`'s own accounts: where it holds the login a
+    /// signup of its own made (browser_sign_up, approved), still bound
+    /// there, and no other login: on a site where it also holds one of
+    /// the person's, a code may be the person's. Empty while the vault is
+    /// locked.
+    pub(crate) fn own_accounts(&self, agent: &str) -> Vec<String> {
+        let Ok(signups) = self.approved_signups(agent) else { return Vec::new() };
+        let inner = self.lock();
+        let (Ok(key), Ok(db)) = (Self::grant_key(&inner), Self::db(&inner)) else { return Vec::new() };
+        let held: Result<Vec<(String, String)>, VaultError> = crate::store::query(
+            db,
+            "SELECT secrets.id, secrets.kind FROM grants JOIN secrets ON secrets.id = grants.secret WHERE grants.agent = ?1 AND secrets.sites != ''",
+            [agent],
+            crate::store::row2,
+        )
+        .map_err(Into::into);
+        let Ok(held) = held else { return Vec::new() };
+        let held: Vec<(String, Vec<String>)> = held
+            .into_iter()
+            .filter(|(id, kind)| kind != connections::KIND_CONNECTION && Self::grant_of(&inner, &key, id, agent).ok().flatten().is_some())
+            .filter_map(|(id, _)| Self::sites_of(&inner, &key, &id).ok().map(|sites| (id, sites)))
+            .collect();
+        let mut origins: Vec<String> = Vec::new();
+        for signup in signups {
+            let Some(origin) = signup.sites.first() else { continue };
+            let mut there = held.iter().filter(|(_, sites)| sites.contains(origin)).map(|(id, _)| id);
+            let only_its_own = there.clone().any(|id| *id == signup.given_secret_id) && there.all(|id| *id == signup.given_secret_id);
+            if only_its_own && !origins.contains(origin) {
+                origins.push(origin.clone());
+            }
+        }
+        origins
+    }
+
     /// The vault's secrets whose sites hold exactly `origin` (their MAC
     /// checking), that `agent` doesn't hold: (id, name), changed last
     /// first. What "One of yours fits" offers.
@@ -217,6 +251,38 @@ pub fn login_request_for_test(factory: &crate::factory::Factory, agent: &str, or
     Some(super::requests::fitted(factory, request))
 }
 
+/// For tests: `agent`'s browser asks to make an account on `origin` as
+/// `username`, as browser_sign_up does on a signup form there with an
+/// email field, with the vault's default password.
+pub fn ask_signup_for_test(
+    factory: &crate::factory::Factory,
+    agent: &str,
+    origin: &str,
+    username: &str,
+) -> factory_protocol::v1::SecretRequest {
+    let signup = super::asks::Signup { username: username.to_owned(), email: true };
+    let (request, _) = factory.vault.ask_signup(agent, &factory.agent_name(agent), origin, "", signup, &Default::default()).expect("asked");
+    factory.vault_changed();
+    request
+}
+
+/// For tests: the username and the password of the login `agent` holds
+/// for `origin`, to look for the password where it must never be.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn login_values_for_test(factory: &crate::factory::Factory, agent: &str, origin: &str) -> Option<(String, String)> {
+    let login = factory.vault.login_for(agent, origin).ok()??;
+    let value = |variable: &str| {
+        login.values.iter().find(|value| value.variable == variable).map(|value| value.value.to_string()).unwrap_or_default()
+    };
+    Some((value(USERNAME), value(PASSWORD)))
+}
+
+/// For tests: the origins of `agent`'s own accounts.
+pub fn own_accounts_for_test(factory: &crate::factory::Factory, agent: &str) -> Vec<String> {
+    factory.vault.own_accounts(agent)
+}
+
 /// For tests: what a sign-in with request `id`'s login did.
 pub fn login_outcome_for_test(factory: &crate::factory::Factory, id: &str, outcome: factory_protocol::v1::SecretLoginOutcome) {
     let now = factory.vault.set_login_outcome(id, outcome).expect("kept");
@@ -240,12 +306,12 @@ mod tests {
         let page = "https://practice.expandtesting.com/login as practice with SuperSecretPassword!";
         let shown = "https://practice.expandtesting.com/login as practice with [secret Practice login/PASSWORD]";
         // Hidden for every agent, and for the command that was given it.
-        assert_eq!(factory_agent::Redactor::new(&vault.every_variable()).redact(page), shown);
+        assert_eq!(factory_agent::Redactor::new(&vault.every_variable().expect("read")).redact(page), shown);
         let given = vault.resolve("bo", &["Practice login".to_owned()]).expect("resolved");
         assert_eq!(factory_agent::Redactor::default().with(&given).redact(page), shown);
         // The same username in a secret that's no login is a secret like any other.
         vault.create_secret("Practice API", "", &[value(USERNAME, "practice")], "").expect("secret");
-        let hidden = factory_agent::Redactor::new(&vault.every_variable()).redact(page).into_owned();
+        let hidden = factory_agent::Redactor::new(&vault.every_variable().expect("read")).redact(page).into_owned();
         assert!(hidden.contains("[secret Practice API/USERNAME]"), "{hidden}");
         let _ = std::fs::remove_dir_all(dir);
     }

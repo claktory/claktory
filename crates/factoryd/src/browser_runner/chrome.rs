@@ -21,7 +21,44 @@ use super::wire::{MAX_CDP, Mode};
 use super::xvfb::{Display, above_stdio, pipe};
 
 /// The PATH the screen and Chrome run with.
+#[cfg(not(target_os = "macos"))]
 pub(crate) const PATH: &str = "/usr/bin:/bin:/run/current-system/sw/bin";
+#[cfg(target_os = "macos")]
+pub(crate) const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// Chrome's managed policy: pages kept off the local network, no sign-in
+/// to Chrome itself or sync, so a site's sign-in stays that site's
+/// cookies, no warning bar for the runner's fixed flags, and Chrome never
+/// filling or saving a card or an address itself, nor saving a password
+/// into the profile (logins live only in the vault), and Safe Browsing on
+/// with no way past its warning (a flagged page is only ever Chrome's
+/// error page). No page records from the microphone or camera, whatever
+/// the profile says: Chrome's silent speaker and microphone are there only
+/// to be listed, as a person's computer lists its own. Third-party cookies
+/// are left as Chrome has them by default, on: a browser that blocks them
+/// stands out, and sign-ins that go through another site's frame need
+/// them; each agent's profile holds only its own sign-ins.
+/// LocalNetworkAccessRestrictionsEnabled is for Chromes before 158, which
+/// call it unknown. On Linux the runner writes it in its own mount
+/// namespace; on a Mac the browser's daemon writes it as the browser
+/// user's managed preferences, and the runner checks it's forced before
+/// every start.
+pub(crate) const POLICY: &str = r#"{"LocalNetworkAccessRestrictionsEnabled": true, "LocalNetworkAccessBlockedForUrls": ["*"], "BrowserSignin": 0, "SyncDisabled": true, "CommandLineFlagSecurityWarningsEnabled": false, "AutofillCreditCardEnabled": false, "AutofillAddressEnabled": false, "PasswordManagerEnabled": false, "SafeBrowsingProtectionLevel": 1, "DisableSafeBrowsingProceedAnyway": true, "AudioCaptureAllowed": false, "VideoCaptureAllowed": false}"#;
+
+/// The Mac's policy: `POLICY`, and Chrome's own DNS client off, so it
+/// resolves names through the system (mDNSResponder, root's) and the
+/// browser user needs no DNS of its own, the router's included.
+#[cfg(target_os = "macos")]
+pub(crate) fn mac_policy() -> serde_json::Map<String, serde_json::Value> {
+    let mut policy: serde_json::Map<String, serde_json::Value> = serde_json::from_str(POLICY).unwrap_or_default();
+    policy.insert("BuiltInDnsClientEnabled".to_owned(), serde_json::Value::Bool(false));
+    policy
+}
+
+/// Where the browser's daemon installs Google Chrome on a Mac: root's, so
+/// the browser's user can't change it.
+#[cfg(target_os = "macos")]
+pub(crate) const MAC_CHROME: &str = "/Library/Application Support/Claktory/Browser/Google Chrome.app/Contents/MacOS/Google Chrome";
 
 /// How long Chrome has to quit when asked as a person would, then when
 /// told to (SIGTERM), before it's killed.
@@ -58,7 +95,7 @@ const NEVER: [&str; 15] = [
 /// Every flag the runner gives Chrome, by its exact text or, ending in
 /// `=`, its name (the value is the runner's own: the profile, the window,
 /// the language). `arguments` refuses anything else.
-const ALLOWED: [&str; 16] = [
+const ALLOWED: [&str; 19] = [
     "--user-data-dir=",
     "--disk-cache-dir=",
     "--no-first-run",
@@ -75,7 +112,29 @@ const ALLOWED: [&str; 16] = [
     NO_PROMPTS,
     "--remote-debugging-pipe",
     AUTOMATION_HIDDEN,
+    HEADLESS,
+    MOCK_KEYCHAIN,
+    "--user-agent=",
 ];
+
+/// On a Mac, Chrome runs in its own headless mode: no window, Dock icon or
+/// focus, and no session on the screen at all, so the browser's user never
+/// touches the person's. It's the same Chrome as a windowed one, rendering
+/// on the Mac's own graphics.
+const HEADLESS: &str = "--headless=new";
+/// A headless Chrome's user agent: the one Chrome on a Mac sends in a
+/// window, from its own major version. Headless, Chrome names itself
+/// HeadlessChrome there (its client hints' brands are its own either way),
+/// which sites read as a bot.
+fn user_agent(version: &str) -> Result<String, String> {
+    let major = version.split('.').next().filter(|major| !major.is_empty() && major.len() <= 4 && major.bytes().all(|byte| byte.is_ascii_digit()));
+    let major = major.ok_or_else(|| format!("couldn't read Chrome's version ({version:?}), so it didn't start"))?;
+    Ok(format!("--user-agent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"))
+}
+
+/// The browser's user has no login keychain unlocked (it never logs in):
+/// Chrome keeps its passwords' key in its profile instead of asking for one.
+const MOCK_KEYCHAIN: &str = "--use-mock-keychain";
 
 /// A speaker and a microphone, both ALSA's null device: whatever plays
 /// goes nowhere and the microphone records only silence. With no sound
@@ -121,7 +180,21 @@ pub(crate) fn find(names: &[&str]) -> Option<PathBuf> {
 }
 
 /// Google Chrome where it's installed: Google's package first, then the
-/// names it goes by on PATH (NixOS's), then Chromium.
+/// names it goes by on PATH (NixOS's), then Chromium. On a Mac, the copy
+/// the browser's daemon installed, root's.
+#[cfg(target_os = "macos")]
+pub(crate) fn binary() -> Result<PathBuf, String> {
+    if super::uncontained() {
+        return crate::errands::cdp::find_chrome().ok_or_else(|| "no Chrome on this Mac to run uncontained".to_owned());
+    }
+    let binary = PathBuf::from(MAC_CHROME);
+    if !binary.is_file() {
+        return Err("Google Chrome isn't installed for Claktory's browser: set it up again".to_owned());
+    }
+    Ok(binary)
+}
+
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn binary() -> Result<PathBuf, String> {
     let found = find(&["/opt/google/chrome/chrome", "google-chrome-stable", "google-chrome", "chromium"])
         .ok_or_else(|| "Google Chrome isn't installed: run Claktory's browser setup".to_owned())?;
@@ -284,13 +357,16 @@ pub(crate) fn prepare_preferences(profile: &Path, person: &Person, mode: Mode) -
 /// What a launch needs.
 pub(crate) struct Launch<'a> {
     pub binary: &'a Path,
+    /// Its version ("158.0.8127.88"), for a headless Chrome's user agent.
+    pub version: &'a str,
     /// Chrome's user data folder, inside the kept profile.
     pub profile: &'a Path,
     /// The profile's HOME, for fontconfig's cache and the like.
     pub home: &'a Path,
     /// The runner's private folder (TMPDIR, the screen's cookie).
     pub tmp: &'a Path,
-    pub display: &'a Display,
+    /// The private screen; None for a headless Chrome (a Mac's).
+    pub display: Option<&'a Display>,
     pub person: &'a Person,
     pub mode: Mode,
     pub url: Option<&'a str>,
@@ -298,6 +374,13 @@ pub(crate) struct Launch<'a> {
     pub height: u16,
     /// Landlock's rules, made beforehand: the child only applies them.
     pub fence: Option<&'a OwnedFd>,
+}
+
+/// Whether Chrome gets its DevTools pipe: driven, or headless, where the
+/// runner itself shows the page and takes the person's input over it (and
+/// passes nothing of factoryd's while undriven).
+fn piped(launch: &Launch<'_>) -> bool {
+    launch.mode == Mode::Driven || launch.display.is_none()
 }
 
 /// Whether `flag` is on the runner's list (`ALLOWED`).
@@ -363,9 +446,19 @@ pub(crate) fn arguments(launch: &Launch<'_>) -> Result<Vec<OsString>, String> {
         MICROPHONE.into(),
         NO_PROMPTS.into(),
     ];
-    if launch.mode == Mode::Driven {
+    if launch.display.is_none() {
+        // A Mac's real graphics and sound: no SwiftShader, and its own
+        // speakers and microphone, refused to pages by the profile all the
+        // same.
+        arguments.retain(|argument| !["--enable-unsafe-swiftshader", SPEAKERS, MICROPHONE].iter().any(|flag| argument == flag));
+        arguments.extend([HEADLESS.into(), MOCK_KEYCHAIN.into()]);
+        arguments.push(user_agent(launch.version)?.into());
+    }
+    if piped(launch) {
         arguments.push("--remote-debugging-pipe".into());
         arguments.push(AUTOMATION_HIDDEN.into());
+    }
+    if launch.mode == Mode::Driven {
         arguments.push("--".into());
         arguments.push("about:blank".into());
     } else if let Some(url) = launch.url {
@@ -446,7 +539,13 @@ impl Chrome {
     /// Starts Chrome, reporting what it says on its pipe and its end as
     /// `events` tagged `generation`.
     pub fn launch(launch: &Launch<'_>, events: Sender<Event>, generation: u64) -> Result<Chrome, String> {
-        let arguments = arguments(launch)?;
+        let mut arguments = arguments(launch)?;
+        // Uncontained (a debug build's tests, inside agents' own sandbox,
+        // where Chrome can't start its own), Chrome runs without it.
+        if super::uncontained() {
+            let at = arguments.iter().position(|argument| argument == "--").unwrap_or(arguments.len());
+            arguments.insert(at, "--no-sandbox".into());
+        }
         // Never a Chrome without the namespace's own policy (Fugo 49031).
         #[cfg(target_os = "linux")]
         super::namespace::policy_in_place()?;
@@ -458,11 +557,11 @@ impl Chrome {
         let log = File::create(launch.tmp.join("chrome.log")).map_err(|error| format!("couldn't make Chrome's log: {error}"))?;
         let log_too = log.try_clone().map_err(|error| format!("couldn't make Chrome's log: {error}"))?;
         let mut command = Command::new(launch.binary);
+        command.args(&arguments).env_clear();
+        if let Some(display) = launch.display {
+            command.env("DISPLAY", display.name()).env("XAUTHORITY", &display.cookie_path);
+        }
         command
-            .args(&arguments)
-            .env_clear()
-            .env("DISPLAY", launch.display.name())
-            .env("XAUTHORITY", &launch.display.cookie_path)
             .env("HOME", launch.home)
             .env("TMPDIR", launch.tmp)
             .env("PATH", PATH)
@@ -474,15 +573,14 @@ impl Chrome {
         if let Some(folder) = &launch.person.zone_folder {
             command.env("TZDIR", folder);
         }
-        // Driven: two pipes, Chrome's ends at 3 (it reads) and 4 (it
-        // writes). Undriven: none, so nothing can drive it (Fugo 36536).
-        let pipes = match launch.mode {
-            Mode::Driven => {
-                let (chrome_reads, we_write) = pipe()?;
-                let (we_read, chrome_writes) = pipe()?;
-                Some((above_stdio(chrome_reads)?, we_write, we_read, above_stdio(chrome_writes)?))
-            }
-            Mode::Undriven => None,
+        // Piped: two pipes, Chrome's ends at 3 (it reads) and 4 (it
+        // writes). Undriven on a screen: none, so nothing can drive it.
+        let pipes = if piped(launch) {
+            let (chrome_reads, we_write) = pipe()?;
+            let (we_read, chrome_writes) = pipe()?;
+            Some((above_stdio(chrome_reads)?, we_write, we_read, above_stdio(chrome_writes)?))
+        } else {
+            None
         };
         let ends = pipes.as_ref().map(|(reads, _, _, writes)| (reads.as_raw_fd(), writes.as_raw_fd()));
         let fence = launch.fence.map(AsRawFd::as_raw_fd);
@@ -520,6 +618,13 @@ impl Chrome {
         self.pid
     }
 
+    /// Another handle on its DevTools pipe, for the runner's own calls (a
+    /// headless Chrome's live view); None without a pipe.
+    #[cfg(target_os = "macos")]
+    pub fn pipe(&self) -> Option<File> {
+        self.to_chrome.as_ref().and_then(|to_chrome| to_chrome.try_clone().ok())
+    }
+
     /// One DevTools message to Chrome; Err when it's undriven or gone.
     pub fn send(&mut self, message: &[u8]) -> Result<(), String> {
         let Some(to_chrome) = &mut self.to_chrome else {
@@ -544,7 +649,7 @@ impl Chrome {
     /// Browser.close; undriven, each window asked to close, as its close
     /// button does, since there's no window manager to give a Quit
     /// shortcut focus. Then SIGTERM, then SIGKILL. Says which did it.
-    pub fn quit(&mut self, display: &Display) -> &'static str {
+    pub fn quit(&mut self, display: Option<&Display>) -> &'static str {
         if self.ended() {
             return "ended";
         }
@@ -552,7 +657,7 @@ impl Chrome {
             if self.send(CLOSE).is_ok() && self.wait(QUIT) {
                 return "quit";
             }
-        } else {
+        } else if let Some(display) = display {
             // Asked again each second: a window that wasn't up yet (Chrome
             // just started) or a second one opened meanwhile closes too.
             let deadline = std::time::Instant::now() + QUIT;
@@ -665,12 +770,17 @@ mod tests {
     use super::*;
 
     fn launch<'a>(display: &'a Display, mode: Mode, url: Option<&'a str>) -> Launch<'a> {
+        Launch { display: Some(display), ..headless(mode, url) }
+    }
+
+    fn headless<'a>(mode: Mode, url: Option<&'a str>) -> Launch<'a> {
         Launch {
             binary: Path::new("/opt/google/chrome/chrome"),
+            version: "158.0.8127.88",
             profile: Path::new("/var/lib/claktory-browser/profiles/u1000-claktory/chrome"),
             home: Path::new("/var/lib/claktory-browser/profiles/u1000-claktory/home"),
             tmp: Path::new("/tmp/claktory-browser-x"),
-            display,
+            display: None,
             person: Box::leak(Box::new(Person { languages: vec!["en-GB".into(), "en".into()], ..Person::default() })),
             mode,
             url,
@@ -813,5 +923,44 @@ mod tests {
             assert!(arguments(&launch(&display, Mode::Undriven, Some(url))).is_err(), "{url}");
         }
         assert_eq!(checked_url("HTTPS://Example.com").unwrap(), "https://example.com/");
+    }
+
+    /// A Mac's headless Chrome keeps its pipe in both modes (the runner
+    /// shows the page and takes the person's input over it), hides
+    /// webdriver in both, renders on the Mac's own graphics rather than
+    /// SwiftShader, and still opens only the page the person asked for.
+    #[test]
+    fn a_headless_chrome_is_always_piped_on_the_macs_own_graphics() {
+        let strings = |launch: &Launch<'_>| -> Vec<String> { arguments(launch).unwrap().iter().map(|argument| argument.to_string_lossy().into_owned()).collect() };
+        let driven = strings(&headless(Mode::Driven, Some("https://example.com/")));
+        let undriven = strings(&headless(Mode::Undriven, Some("https://example.com/")));
+        for every in [&driven, &undriven] {
+            for flag in ["--remote-debugging-pipe", AUTOMATION_HIDDEN, HEADLESS, MOCK_KEYCHAIN, NO_PROMPTS] {
+                assert!(every.contains(&flag.to_owned()), "{flag}");
+            }
+            for flag in ["--enable-unsafe-swiftshader", SPEAKERS, MICROPHONE] {
+                assert!(!every.contains(&flag.to_owned()), "{flag}");
+            }
+            for flag in every.iter().take_while(|argument| *argument != "--") {
+                assert!(allowed(flag), "{flag}");
+            }
+        }
+        assert_eq!(&driven[driven.len() - 2..], ["--", "about:blank"]);
+        assert_eq!(&undriven[undriven.len() - 2..], ["--", "https://example.com/"]);
+        for every in [&driven, &undriven] {
+            let agents: Vec<&String> = every.iter().filter(|flag| flag.starts_with("--user-agent=")).collect();
+            assert_eq!(
+                agents,
+                ["--user-agent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"],
+                "a windowed Chrome's, never HeadlessChrome"
+            );
+        }
+        let unknown = Launch { version: "", ..headless(Mode::Driven, None) };
+        assert!(arguments(&unknown).is_err(), "no user agent it can't vouch for");
+        // A screen's Chrome is neither.
+        let display = Display { number: 10, cookie_path: PathBuf::from("/tmp/x/Xauthority"), cookie: [0; 16] };
+        let screen = strings(&launch(&display, Mode::Driven, None));
+        assert!(!screen.contains(&HEADLESS.to_owned()) && !screen.contains(&MOCK_KEYCHAIN.to_owned()));
+        assert!(!screen.iter().any(|flag| flag.starts_with("--user-agent=")), "a windowed Chrome keeps its own");
     }
 }

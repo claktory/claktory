@@ -120,6 +120,12 @@ if [[ "${CLAKTORY_BROWSER_HOST:-}" == 1 && "$RELEASES" == "$HOME/.factory/releas
   echo "CLAKTORY_BROWSER_HOST=1 is for rehearsals (--out DIR) until browser control passes B6b" >&2
   exit 1
 fi
+# The same for Claktory Browser.app, the browser's daemon on the Mac's own
+# graphics, until its run on a clean Mac has passed.
+if [[ "${CLAKTORY_BROWSER_APP:-}" == 1 && "$RELEASES" == "$HOME/.factory/releases" ]]; then
+  echo "CLAKTORY_BROWSER_APP=1 is for rehearsals (--out DIR) until Claktory Browser.app has passed its run on a clean Mac" >&2
+  exit 1
+fi
 if $SERVICE_BUILD; then
   # The service's checkout is already exactly the commit: an export of it,
   # out of a bundle git checked (scripts/build-service.sh), with no target/.
@@ -342,6 +348,9 @@ else
   # in a rehearsal (--out DIR), never in a release people get by default.
   if [[ "${CLAKTORY_BROWSER_HOST:-}" == 1 ]]; then
     add_browser_host "$partial/$APP_NAME" real release
+  fi
+  if [[ "${CLAKTORY_BROWSER_APP:-}" == 1 ]]; then
+    make_browser_app "$partial" "$BACKEND/claktory-browser"
   fi
   # Nothing in it may name this Mac (its home, user, host or checkouts).
   check_no_traces "$partial"

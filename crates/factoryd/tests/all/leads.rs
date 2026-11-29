@@ -125,7 +125,7 @@ async fn a_lead_sees_how_its_team_is_set_up_and_no_one_else_does() {
         &format!("Model: {MODEL}, effort off"),
         "Lead: Sam (sam)",
         "Now: idle",
-        "- Messaging (agents): on; reachable on, admin off, see_map off, also []",
+        "- Messaging (agents): on; reachable on, admin off, see_map off, in_project_only off, in_project [], also []",
         "- Checklist (checklist): off",
         "Secrets: none",
         "Monitors: none",

@@ -175,7 +175,7 @@ pub(crate) fn store(factory: &Factory, agent: &str, save: &SaveAs, parents: &[St
     if value.iter().all(u8::is_ascii_whitespace) {
         return Err("The command printed nothing to save, so nothing was saved.".to_owned());
     }
-    let mut others = factory.vault.every_variable();
+    let mut others = factory.vault.every_variable().map_err(|error| format!("Claktory couldn't read the vault to check it ({error}). {nothing}"))?;
     others.extend(factory.broker.hidden(&factory.vault));
     if Vault::holds_another(value, &others) {
         return Err(ANOTHER.to_owned());

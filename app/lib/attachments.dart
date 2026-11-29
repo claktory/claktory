@@ -801,12 +801,12 @@ class AttachmentChip extends StatelessWidget {
                   Pressable(
                     onTap: onRemove,
                     builder: (context, hovered) => Semantics(
-                      // Under a finger its own element, or the chip's
-                      // others merge into it.
-                      container: finger,
+                      // Its own element, or the chip's others merge into
+                      // it.
+                      container: true,
                       button: true,
                       label: 'Remove $name',
-                      onTap: finger ? onRemove : null,
+                      onTap: onRemove,
                       child: SizedBox.square(
                         dimension: finger ? Touch.target : 24,
                         child: Center(

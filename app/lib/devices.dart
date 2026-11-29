@@ -236,99 +236,112 @@ class _DeviceRowState extends State<_DeviceRow> with SettingRequests {
       if (deviceActivityAvailable(AppScope.of(context).workspace.workspace))
         Button(
           label: 'Activity',
+          semanticLabel: '${device.name} activity',
           onPressed: () => openDeviceActivity(context, device: device.id),
         ),
       // On Windows, another device only, with an alert on every device
       // (approve_elsewhere.dart): a lost one would otherwise keep a phone
       // from joining as the first device.
       if (!approvesElsewhere || !widget.thisDevice)
-        Button(label: 'Remove', onPressed: _unpair),
+        Button(
+          label: 'Remove',
+          semanticLabel: 'Remove ${device.name}',
+          onPressed: _unpair,
+        ),
     ];
-    return Container(
-      padding: const EdgeInsets.symmetric(vertical: Space.s),
-      decoration: BoxDecoration(
-        border: Border(bottom: BorderSide(color: palette.hairline)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              SizedBox(
-                width: Space.l,
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  // Connected now: the live signal dot.
-                  child: Dot(
-                    color: device.connected
-                        ? palette.signal
-                        : palette.textFaint,
+    // One item to a screen reader, its words read together and its buttons
+    // inside it.
+    return Semantics(
+      container: true,
+      explicitChildNodes: true,
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: Space.s),
+        decoration: BoxDecoration(
+          border: Border(bottom: BorderSide(color: palette.hairline)),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                SizedBox(
+                  width: Space.l,
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    // Connected now: the live signal dot.
+                    child: Dot(
+                      color: device.connected
+                          ? palette.signal
+                          : palette.textFaint,
+                    ),
                   ),
                 ),
-              ),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text.rich(
-                      TextSpan(
-                        children: [
+                Expanded(
+                  child: MergeSemantics(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text.rich(
                           TextSpan(
-                            text: device.name,
-                            style: TypeScale.of(context).label
-                                .copyWith(color: palette.text),
+                            children: [
+                              TextSpan(
+                                text: device.name,
+                                style: TypeScale.of(context).label
+                                    .copyWith(color: palette.text),
+                              ),
+                              if (widget.thisDevice)
+                                TextSpan(
+                                  text: '  This device',
+                                  style: TypeScale.of(context).caption
+                                      .copyWith(color: palette.textMuted),
+                                ),
+                            ],
                           ),
-                          if (widget.thisDevice)
-                            TextSpan(
-                              text: '  This device',
-                              style: TypeScale.of(context).caption
-                                  .copyWith(color: palette.textMuted),
-                            ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      details,
-                      style: TypeScale.of(context).caption.copyWith(
-                        color: device.connected
-                            ? palette.textMuted
-                            : palette.textFaint,
-                      ),
-                    ),
-                    if (confirmBy != null)
-                      Text(
-                        late
-                            ? "Not confirmed: it can't connect until it's "
-                                  'confirmed'
-                            : 'Not confirmed yet · confirm by '
-                                  '${deadlineDay(confirmBy, widget.now)}',
-                        style: TypeScale.of(context).caption.copyWith(
-                          color: late ? palette.danger : palette.textMuted,
                         ),
-                      ),
+                        const SizedBox(height: 2),
+                        Text(
+                          details,
+                          style: TypeScale.of(context).caption.copyWith(
+                            color: device.connected
+                                ? palette.textMuted
+                                : palette.textFaint,
+                          ),
+                        ),
+                        if (confirmBy != null)
+                          Text(
+                            late
+                                ? "Not confirmed: it can't connect until it's "
+                                      'confirmed'
+                                : 'Not confirmed yet · confirm by '
+                                      '${deadlineDay(confirmBy, widget.now)}',
+                            style: TypeScale.of(context).caption.copyWith(
+                              color: late ? palette.danger : palette.textMuted,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+                if (!stacked)
+                  for (final (i, action) in actions.indexed) ...[
+                    SizedBox(width: i == 0 ? Space.m : Space.s),
+                    action,
                   ],
+              ],
+            ),
+            // At large text sizes the buttons go under the words.
+            if (stacked)
+              Padding(
+                padding: const EdgeInsets.only(left: Space.l, top: Space.s),
+                child: Wrap(
+                  spacing: Space.s,
+                  runSpacing: Space.s,
+                  children: actions,
                 ),
               ),
-              if (!stacked)
-                for (final (i, action) in actions.indexed) ...[
-                  SizedBox(width: i == 0 ? Space.m : Space.s),
-                  action,
-                ],
-            ],
-          ),
-          // At large text sizes the buttons go under the words.
-          if (stacked)
-            Padding(
-              padding: const EdgeInsets.only(left: Space.l, top: Space.s),
-              child: Wrap(
-                spacing: Space.s,
-                runSpacing: Space.s,
-                children: actions,
-              ),
-            ),
-          failureLine(palette),
-        ],
+            failureLine(palette),
+          ],
+        ),
       ),
     );
   }

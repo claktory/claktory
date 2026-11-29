@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::errors::{AgentError, AgentFailure, Error, FsError};
+use crate::secrets::{Length, Redactor};
 use crate::text::utf16_len;
 use crate::tools::bounded;
 use crate::types::ToolResult;
@@ -110,7 +111,7 @@ struct ReadArgs {
     limit: Option<u64>,
 }
 
-pub async fn read_file(cwd: &Path, args: &Value, cancel: &CancellationToken) -> Result<ToolResult, Error> {
+pub async fn read_file(cwd: &Path, args: &Value, cancel: &CancellationToken, redactor: &Redactor) -> Result<ToolResult, Error> {
     let args: ReadArgs = serde_json::from_value(args.clone())?;
     let offset = args.offset.unwrap_or(1) as usize;
     let limit = args.limit.unwrap_or(200) as usize;
@@ -121,7 +122,7 @@ pub async fn read_file(cwd: &Path, args: &Value, cancel: &CancellationToken) -> 
     let end = lines.len().min(offset - 1 + limit);
     let shown: Vec<String> =
         lines.get(offset - 1..end).unwrap_or(&[]).iter().enumerate().map(|(i, line)| format!("{}: {line}", offset + i)).collect();
-    let text = format!("{}\n[Lines {offset}-{end} of {}]", bounded(&shown.join("\n")), lines.len());
+    let text = format!("{}\n[Lines {offset}-{end} of {}]", bounded(redactor, &shown.join("\n")), lines.len());
     Ok(ToolResult::text(text, json!({"path": args.path, "absolute": target, "offset": offset, "end": end, "totalLines": lines.len()})))
 }
 
@@ -217,7 +218,7 @@ fn dice(a: &[(char, char)], b: &[(char, char)]) -> f64 {
     if a.is_empty() || b.is_empty() { 0.0 } else { 2.0 * shared as f64 / (a.len() + b.len()) as f64 }
 }
 
-fn not_found(lines: &[Line], old: &str) -> String {
+fn not_found(lines: &[Line], old: &str, redactor: &Redactor) -> String {
     let mut reason = String::from("oldText not found");
     let Some(first) = old.split('\n').find(|line| !line.trim().is_empty()) else { return reason };
     let wanted = bigrams(first);
@@ -231,10 +232,7 @@ fn not_found(lines: &[Line], old: &str) -> String {
     let shown: Vec<String> = close
         .into_iter()
         .take(3)
-        .map(|(_, number, line)| {
-            let clipped: String = line.chars().take(120).collect();
-            format!("\n  {number}: {clipped}{}", if clipped.len() < line.len() { "…" } else { "" })
-        })
+        .map(|(_, number, line)| format!("\n  {number}: {}", redactor.quote(line, Length::Chars(120)).with_ellipsis()))
         .collect();
     if !shown.is_empty() {
         reason.push_str("; closest lines:");
@@ -254,13 +252,13 @@ fn ambiguous(lines: &[Line], ranges: &[Range<usize>], qualifier: &str, advice: &
 }
 
 /// The ranges `old` replaces, and whether they matched only after ignoring whitespace.
-fn locate(original: &str, lines: &[Line], old: &str, replace_all: bool) -> Result<(Vec<Range<usize>>, bool), String> {
+fn locate(original: &str, lines: &[Line], old: &str, replace_all: bool, redactor: &Redactor) -> Result<(Vec<Range<usize>>, bool), String> {
     if old.is_empty() {
         return Err("oldText is empty".into());
     }
     if replace_all {
         let ranges: Vec<Range<usize>> = original.match_indices(old).map(|(start, _)| start..start + old.len()).collect();
-        return if ranges.is_empty() { Err(not_found(lines, old)) } else { Ok((ranges, false)) };
+        return if ranges.is_empty() { Err(not_found(lines, old, redactor)) } else { Ok((ranges, false)) };
     }
     let ranges: Vec<Range<usize>> = occurrences(original, old).into_iter().map(|start| start..start + old.len()).collect();
     match ranges.len() {
@@ -269,20 +267,20 @@ fn locate(original: &str, lines: &[Line], old: &str, replace_all: bool) -> Resul
         _ => return Err(ambiguous(lines, &ranges, "", "add surrounding context or set replaceAll")),
     }
     if old.trim().is_empty() {
-        return Err(not_found(lines, old));
+        return Err(not_found(lines, old, redactor));
     }
     let mut spans = line_windows(lines, old, str::trim_end);
     if spans.len() != 1 {
         spans = line_windows(lines, old, str::trim);
     }
     match spans.len() {
-        0 => Err(not_found(lines, old)),
+        0 => Err(not_found(lines, old, redactor)),
         1 => Ok((spans, true)),
         _ => Err(ambiguous(lines, &spans, " after ignoring whitespace", "add surrounding context")),
     }
 }
 
-pub async fn edit_file(cwd: &Path, args: &Value, cancel: &CancellationToken) -> Result<ToolResult, Error> {
+pub async fn edit_file(cwd: &Path, args: &Value, cancel: &CancellationToken, redactor: &Redactor) -> Result<ToolResult, Error> {
     let args: EditArgs = serde_json::from_value(args.clone())?;
     let target = workspace_path(cwd, &args.path).await?;
     aborted(cancel)?;
@@ -294,7 +292,7 @@ pub async fn edit_file(cwd: &Path, args: &Value, cancel: &CancellationToken) -> 
     let mut loose = Vec::new();
     let mut replacements = Vec::new();
     for (index, edit) in args.edits.iter().enumerate() {
-        match locate(&original, &lines, &edit.old_text.replace("\r\n", "\n"), edit.replace_all == Some(true)) {
+        match locate(&original, &lines, &edit.old_text.replace("\r\n", "\n"), edit.replace_all == Some(true), redactor) {
             Ok((ranges, whitespace)) => {
                 if whitespace {
                     loose.push(format!("edits[{index}]"));
@@ -328,7 +326,7 @@ pub async fn edit_file(cwd: &Path, args: &Value, cancel: &CancellationToken) -> 
     }
     tokio::fs::write(&target, &after).await.map_err(|error| Error::fs(error, "open", &target))?;
     let diff = crate::tools::diff::two_files_patch(&args.path, &args.path, &before, &after);
-    let mut text = bounded(&diff);
+    let mut text = bounded(redactor, &diff);
     if !loose.is_empty() {
         text = format!("{} matched only after ignoring whitespace.\n{text}", loose.join(", "));
     }

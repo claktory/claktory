@@ -4,11 +4,15 @@
 // menu's Check for Updates…; and the Version row saying when it last
 // checked and how often it does.
 
+import 'dart:async';
+
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/scope.dart';
 import 'package:factory_app/sidebar.dart' show Sidebar;
 import 'package:factory_app/update.dart';
 import 'package:factory_app/zoom.dart' show AppZoom;
+import 'package:factory_app/focus_mode.dart' show focusModeOf, setFocusMode;
+import 'package:factory_app/controls.dart' show showModal;
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -159,6 +163,40 @@ void main() {
     await tester.pump(const Duration(seconds: 2));
   });
 
+  testWidgets("the Claktory menu's Settings… opens Settings, leaving focus "
+      'mode; never over a dialog', (tester) async {
+    final harness = await _mac(
+      tester,
+      focusedOn('', version: '2026.11.18-1700', latest: '2026.11.18-1700'),
+    );
+    Future<void> settings() async {
+      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        AppZoom.menu.name,
+        AppZoom.menu.codec.encodeMethodCall(const MethodCall('openSettings')),
+        (_) {},
+      );
+      await settle(tester);
+    }
+
+    setFocusMode(harness.backend, true);
+    await settle(tester);
+    await settings();
+    expect(focusModeOf(harness.backend).value, isFalse);
+    expect(harness.page.value, AppPage.settings);
+
+    harness.page.value = AppPage.agent;
+    await settle(tester);
+    unawaited(
+      showModal(
+        tester.element(find.byType(Sidebar)),
+        (context, close) => const Text('A dialog'),
+      ),
+    );
+    await settle(tester);
+    await settings();
+    expect(harness.page.value, AppPage.agent);
+  });
+
   testWidgets('the Version row says when it last checked, and how often it '
       'does', (tester) async {
     final workspace =
@@ -228,5 +266,67 @@ void main() {
     await away(const Duration(minutes: 20));
     expect(checks(), hasLength(1));
     expect(checks().single.checkForUpdates.ifStale, isTrue);
+  });
+
+  testWidgets('back after 15 minutes while the Claktory is still '
+      'reconnecting, it is asked once it connects, once; leaving again '
+      'first keeps the long absence', (tester) async {
+    var now = DateTime(2026, 11, 28, 9);
+    final harness = Harness(
+      focusedOn('', version: '2026.11.18-1700', latest: '2026.11.18-1700'),
+    );
+    await harness.show(
+      tester,
+      home: UpdateCheckOnReturn(now: () => now, child: const SizedBox()),
+    );
+    await settle(tester);
+    List<ClientMessage> checks() => [
+      for (final message in harness.backend.sent)
+        if (message.hasCheckForUpdates()) message,
+    ];
+    void leave() {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    }
+
+    Future<void> back() async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+    }
+
+    leave();
+    harness.backend.connected.value = false;
+    now = now.add(const Duration(minutes: 20));
+    await back();
+    expect(checks(), isEmpty);
+    harness.backend.connected.value = true;
+    await tester.pump();
+    expect(checks(), hasLength(1));
+    expect(checks().single.checkForUpdates.ifStale, isTrue);
+    harness.backend.connected.value = false;
+    harness.backend.connected.value = true;
+    await tester.pump();
+    expect(checks(), hasLength(1));
+
+    leave();
+    harness.backend.connected.value = false;
+    now = now.add(const Duration(minutes: 20));
+    await back();
+    leave();
+    now = now.add(const Duration(minutes: 1));
+    harness.backend.connected.value = true;
+    await tester.pump();
+    expect(checks(), hasLength(1));
+    await back();
+    expect(checks(), hasLength(2));
+
+    leave();
+    harness.backend.connected.value = false;
+    now = now.add(const Duration(minutes: 3));
+    await back();
+    harness.backend.connected.value = true;
+    await tester.pump();
+    expect(checks(), hasLength(2));
   });
 }

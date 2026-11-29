@@ -13,6 +13,7 @@
 #include "core/command_line.h"
 #include "core/launcher_plan.h"
 #include "core/links.h"
+#include "core/media.h"
 #include "core/window_geometry.h"
 
 using claktory::ConnectionStore;
@@ -466,6 +467,31 @@ void AStartFromALinkCarriesNothingElse() {
   CHECK(own.size() == 3 && own[0] == "--after" && own[2] == "-Embedding");
 }
 
+// ---- Videos opened in another app ----
+
+void OnlyALocalVideoIsOpenedElsewhere() {
+  using claktory::IsVideoToOpen;
+  CHECK(IsVideoToOpen("C:\\Users\\me\\clips\\river.mp4"));
+  CHECK(IsVideoToOpen("D:/work/River Trip.MOV"));
+  CHECK(IsVideoToOpen("c:\\a\\b.final.m4v"));
+  // Anything that could run a program, or isn't a file on this PC.
+  CHECK(!IsVideoToOpen("C:\\Users\\me\\setup.exe"));
+  CHECK(!IsVideoToOpen("C:\\Users\\me\\river.mp4.exe"));
+  CHECK(!IsVideoToOpen("C:\\Users\\me\\river.mp4\\..\\run.bat"));
+  CHECK(!IsVideoToOpen("C:\\Users\\me\\notes.exe:clip.mp4"));
+  CHECK(!IsVideoToOpen("\\\\server\\share\\river.mp4"));
+  CHECK(!IsVideoToOpen("\\\\?\\C:\\river.mp4"));
+  CHECK(!IsVideoToOpen("river.mp4"));
+  CHECK(!IsVideoToOpen("C:river.mp4"));
+  CHECK(!IsVideoToOpen("/home/me/river.mp4"));
+  CHECK(!IsVideoToOpen("C:\\clips\\river.mp4 "));
+  CHECK(!IsVideoToOpen("C:\\clips\\river.mp4."));
+  CHECK(!IsVideoToOpen("C:\\clips\\river\n.mp4"));
+  CHECK(!IsVideoToOpen("C:\\clips.mp4\\river"));
+  CHECK(!IsVideoToOpen("C:\\clips\\.mp4\\"));
+  CHECK(!IsVideoToOpen(""));
+}
+
 }  // namespace
 
 int main() {
@@ -493,6 +519,7 @@ int main() {
   LauncherDeletesOnlyVersionsNeitherPointerNames();
   OnlyTheAppsLinksAreTaken();
   AStartFromALinkCarriesNothingElse();
+  OnlyALocalVideoIsOpenedElsewhere();
   std::printf("%d checks, %d failed\n", checks, failures);
   return failures == 0 ? 0 : 1;
 }

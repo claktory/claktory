@@ -1103,6 +1103,7 @@ pub(crate) fn reply_target(factory: &Factory, receiver: &str, checklist: &str, i
         });
     }
     let label = if receiver == checklist { format!("#{id}") } else { format!("{}#{id}", name(checklist)) };
+    let text = factory.redaction_for(receiver).current().redact(&text).into_owned();
     Ok(factory_agent::ChecklistItemRef { agent: checklist.to_owned(), id, label, text })
 }
 

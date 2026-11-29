@@ -236,11 +236,14 @@ async fn an_agents_message_is_sent_only_once_the_person_approves_exactly_it() {
     .await
     .expect("a notification");
     assert_eq!((note.title.as_str(), note.body.as_str(), note.agent_id.as_str()), ("Mike", "Wants to send a message to a friend", "mike"));
-    // The text is nowhere but sealed: not at the service, not in factory.db.
-    for file in ["apps.db", "home/factory.db"] {
-        let bytes = std::fs::read(dir.join(file)).unwrap_or_default();
-        assert!(!String::from_utf8_lossy(&bytes).contains("canary-dm-send"), "the text is in {file}");
-    }
+    // The text is nowhere but sealed: not at the service, not in the
+    // leaf's store, and in factory.db only in Mike's own conversation, the
+    // call he wrote it in.
+    let bytes = std::fs::read(dir.join("apps.db")).unwrap_or_default();
+    assert!(!String::from_utf8_lossy(&bytes).contains("canary-dm-send"), "the text is in apps.db");
+    assert_eq!(holding_rows(&dir.join("home/dm/leaf.db"), "canary-dm-send"), Vec::<(String, String)>::new(), "in the leaf's store");
+    let rows = holding_rows(&dir.join("home/factory.db"), "canary-dm-send");
+    assert!(!rows.is_empty() && rows.iter().all(|row| *row == ("messages".to_owned(), "mike".to_owned())), "{rows:?}");
 
     // Matt's phone opens it: from this Claktory's certified leaf, bound to
     // the conversation, its generation and Mike.
@@ -374,4 +377,38 @@ async fn group_for(tablet: &mut dm_device::Device, phone: &mut dm_device::Device
     let joined = tablet.join_welcomes(|_| people.clone()).await;
     assert_eq!(joined, [group.to_owned()]);
     group.to_owned()
+}
+
+/// The rows of every table of the database at `path`, read through SQLite
+/// (its write-ahead log too), with a text or blob holding `text`: each
+/// one's table and its `agent`, '' for a table without one.
+fn holding_rows(path: &std::path::Path, text: &str) -> Vec<(String, String)> {
+    let db = rusqlite::Connection::open(path).expect("the database");
+    let tables: Vec<String> = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .expect("its tables")
+        .query_map([], |row| row.get(0))
+        .expect("its tables")
+        .collect::<Result<_, _>>()
+        .expect("its tables");
+    let mut found = Vec::new();
+    for table in tables {
+        let mut rows = db.prepare(&format!("SELECT * FROM \"{table}\"")).expect("a table");
+        let agent = rows.column_names().position(|name| name == "agent");
+        let columns = rows.column_count();
+        let mut read = rows.query([]).expect("its rows");
+        while let Some(row) = read.next().expect("a row") {
+            let holds = (0..columns).any(|at| match row.get_ref(at).expect("a value") {
+                rusqlite::types::ValueRef::Text(bytes) | rusqlite::types::ValueRef::Blob(bytes) => {
+                    bytes.windows(text.len()).any(|window| window == text.as_bytes())
+                }
+                _ => false,
+            });
+            if holds {
+                let owner = agent.and_then(|at| row.get::<_, String>(at).ok()).unwrap_or_default();
+                found.push((table.clone(), owner));
+            }
+        }
+    }
+    found
 }

@@ -325,5 +325,9 @@ fi
 
 # What Claktory's setup check will see.
 echo "Claktory's browser is set up for $person: $(google-chrome-stable --version 2>/dev/null || echo 'Chrome: not found'), user claktory-browser, the policy and the firewall (nft table inet claktory_browser)."
-abi="$(cat /sys/kernel/security/lsm 2>/dev/null | tr ',' '\n' | grep -c '^landlock$' || true)"
-[[ "$abi" == 1 ]] || say "note: Landlock isn't among this kernel's security modules (/sys/kernel/security/lsm); Claktory refuses to run its browser without it"
+if [[ -r /sys/kernel/security/lsm ]]; then
+  abi="$(tr ',' '\n' </sys/kernel/security/lsm | grep -c '^landlock$' || true)"
+  [[ "$abi" == 1 ]] || say "note: Landlock isn't among this kernel's security modules (/sys/kernel/security/lsm); Claktory refuses to run its browser without it"
+else
+  say "note: couldn't check for Landlock here (/sys/kernel/security isn't mounted, as in a container); Claktory's browser checks it itself before each start and won't run without it"
+fi

@@ -106,8 +106,12 @@ impl Extension for Tasks {
         let tasks = tasks
             .into_iter()
             .map(|task| v1::BackgroundTask {
-                // The log on disk holds whatever the command printed.
-                log_tail: factory.redaction.redact(&log_tail(&task.log)),
+                // The log on disk holds whatever the command printed. One
+                // on another computer is that computer's: never read here.
+                log_tail: match crate::computers::calls::runs_there(factory, &task.agent, &task.task) {
+                    Some(_) => String::new(),
+                    None => factory.redaction.redact(&log_tail(&task.log)),
+                },
                 id: task.task,
                 agent_id: task.agent,
                 command: task.command,
@@ -185,11 +189,13 @@ fn run_list(factory: &Factory, asker: &str, args: serde_json::Value) -> Result<T
     let all = args.all.unwrap_or(false);
     let now = now_ms();
     let tasks = listed(factory, whose.as_deref(), all, now)?;
+    // Each command as its writer reads it (`Factory::redaction_for`).
+    let redactor = |task: &TaskRow| factory.redaction_for(&task.agent).current();
     let shown: Vec<_> = tasks
         .iter()
         .map(|task| {
-            let mut shown =
-                json!({"task": task.task, "agent": task.agent, "command": short(&task.command), "running": task.ended.is_none()});
+            let command = short(&redactor(task), &task.command);
+            let mut shown = json!({"task": task.task, "agent": task.agent, "command": command, "running": task.ended.is_none()});
             if let Some(status) = &task.status {
                 shown["status"] = json!(status);
             }
@@ -205,7 +211,7 @@ fn run_list(factory: &Factory, asker: &str, args: serde_json::Value) -> Result<T
         };
         return Ok(ToolResult::text(said, details));
     }
-    Ok(ToolResult::text(tasks.iter().map(|task| line(task, now)).collect::<Vec<_>>().join("\n"), details))
+    Ok(ToolResult::text(tasks.iter().map(|task| line(&redactor(task), task, now)).collect::<Vec<_>>().join("\n"), details))
 }
 
 /// Whose tasks `asker` asks about: Some(agent), or None for everyone's.
@@ -240,19 +246,20 @@ fn listed(factory: &Factory, agent: Option<&str>, all: bool, now: i64) -> Result
 }
 
 /// "task-3 builder: npm run dev — running 26h", or "— exit 0 after 4m".
-fn line(task: &TaskRow, now: i64) -> String {
+fn line(redactor: &factory_agent::Redactor, task: &TaskRow, now: i64) -> String {
     let state = match (&task.status, task.ended) {
         (Some(status), Some(ended)) => format!("{status} after {}", span(ended - task.started)),
         _ => format!("running {}", span(now - task.started)),
     };
-    format!("{} {}: {} — {state}", task.task, task.agent, short(&task.command))
+    format!("{} {}: {} — {state}", task.task, task.agent, short(redactor, &task.command))
 }
 
-/// The command's first line, cut to 80 characters.
-fn short(command: &str) -> String {
+/// The command's first line, cut to 80 characters after the vault's
+/// values are hidden.
+fn short(redactor: &factory_agent::Redactor, command: &str) -> String {
     let first = command.lines().next().unwrap_or_default().trim();
-    let cut: String = first.chars().take(80).collect();
-    if cut.len() < command.trim().len() { format!("{cut}…") } else { cut }
+    let quoted = redactor.quote(first, factory_agent::Length::Chars(80));
+    if quoted.cut || first.len() < command.trim().len() { format!("{}…", quoted.text) } else { quoted.text }
 }
 
 /// "<1m", "4m", "26h", "3d".
@@ -296,6 +303,12 @@ pub(crate) fn stop(factory: &Factory, agent: &str, task: &str, by: &str) -> Resu
     let Some(found) = running.into_iter().find(|row| row.task == task) else {
         return Err(format!("{agent} has no running task \"{task}\"."));
     };
+    // One on another computer is stopped there, by its worker.
+    if let Some(computer) = crate::computers::calls::runs_there(factory, agent, task) {
+        crate::computers::calls::stop_task(factory, &computer, agent, task)?;
+        factory.lock().stopping.insert((agent.to_owned(), task.to_owned()), by.to_owned());
+        return Ok(());
+    }
     factory.lock().stopping.insert((agent.to_owned(), task.to_owned()), by.to_owned());
     factory_agent::tools::bash::stop_group(found.pid);
     Ok(())
@@ -389,7 +402,7 @@ fn alert(factory: &Arc<Factory>) -> rusqlite::Result<()> {
         let text = format!(
             "{owner}'s {} `{}` has been running {} (log: {}).",
             task.task,
-            short(&task.command),
+            short(&factory.redaction_for(&task.agent).current(), &task.command),
             span(now - task.started),
             task.log
         );
@@ -418,8 +431,14 @@ mod tests {
             ended: None,
             status: None,
         };
-        assert_eq!(line(&task, 26 * 3_600_000), "task-3 builder: npm run dev… — running 26h");
+        let redactor = factory_agent::Redactor::default();
+        assert_eq!(line(&redactor, &task, 26 * 3_600_000), "task-3 builder: npm run dev… — running 26h");
         let done = TaskRow { ended: Some(4 * 60_000), status: Some("exit 0".into()), command: "cargo test".into(), ..task };
-        assert_eq!(line(&done, 0), "task-3 builder: cargo test — exit 0 after 4m");
+        assert_eq!(line(&redactor, &done, 0), "task-3 builder: cargo test — exit 0 after 4m");
+    }
+
+    #[test]
+    fn a_tasks_command_shows_no_piece_of_a_value_across_the_cut() {
+        crate::straddle::no_piece_across(80, short);
     }
 }

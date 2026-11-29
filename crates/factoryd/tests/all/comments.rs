@@ -694,3 +694,42 @@ async fn a_picture_a_shown_markdown_file_shows_is_watched_with_it() {
     .await;
     assert!(!changed.sha256.is_empty() && changed.by_agent_id.is_empty(), "{changed:?}");
 }
+
+/// A review card's file is watched while the card waits, as a pane's is:
+/// an app showing it only on focus mode's stage hears of a change within
+/// a look or two, with no pane open.
+#[tokio::test]
+async fn a_waiting_review_s_file_is_watched_without_a_pane() {
+    let dir = temp_dir();
+    let (addr, _factory) = start_with(&dir, Scripted::signed_in()).await;
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    apply_request(&mut client, &mut view, create_project("Site", &dir.join("site"))).await;
+    apply_request(&mut client, &mut view, create_agent("site", "Writer", "")).await;
+    let select = client_message::Body::SelectAgent(v1::SelectAgent { agent_id: "writer".into() });
+    apply_request(&mut client, &mut view, select).await;
+    std::fs::write(dir.join("site/report.md"), "# Report\n\nFirst draft.\n").expect("write");
+    let asked = call(&mut client, &mut view, "writer", r#"call ask_person {"title":"Read the report","body":"Is it clear?","review":"report.md"}"#).await;
+    let review = view
+        .entries
+        .iter()
+        .find_map(|entry| match &entry.kind {
+            Some(v1::entry::Kind::AskPerson(ask)) => Some(ask.review_path.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no card: {asked}"));
+    assert!(review.ends_with("report.md"), "{review}");
+
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    std::fs::write(dir.join("site/report.md"), "# Report\n\nSecond draft, longer.\n").expect("write");
+    let changed = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        until(&mut client, &mut view, |body| match body {
+            Body::FileChanged(changed) if changed.path == review => Some(changed.clone()),
+            _ => None,
+        }),
+    )
+    .await
+    .expect("told within a few looks, not at the card's own revision");
+    assert!(!changed.sha256.is_empty() && changed.by_agent_id.is_empty(), "{changed:?}");
+}

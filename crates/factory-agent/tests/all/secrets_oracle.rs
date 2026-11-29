@@ -63,7 +63,7 @@ fn secrets() -> Secrets {
     let resolve: Resolve =
         Arc::new(|_, names| Box::pin(async move { Err(format!("{} isn't granted to you.", names.first().cloned().unwrap_or_default())) }));
     let used = Arc::new(|_: SecretUse| {});
-    Secrets { agent: "june".into(), resolve, used, redaction, filter: Vec::new(), save: None }
+    Secrets { agent: "june".into(), resolve, used, redaction, filter: Vec::new(), save: None, outlives: None }
 }
 
 fn text(result: &ToolResult) -> String {

@@ -356,9 +356,9 @@ mod linux {
             assert!(copy.write_at(b"x", 0).is_err(), "written");
             assert!(copy.set_len(1).is_err(), "cut");
             assert!(copy.set_len(100).is_err(), "grown");
-            let mut back = Vec::new();
-            (&copy).read_to_end(&mut back).unwrap();
-            assert_eq!(back, b"runner bytes");
+            let mut back = [0u8; 13];
+            assert_eq!(copy.read_at(&mut back, 0).unwrap(), 12);
+            assert_eq!(&back[..12], b"runner bytes");
             let link = dir.join("link");
             std::os::unix::fs::symlink(&runner, &link).unwrap();
             assert!(Sealed::copy(&link).is_err(), "a link isn't followed");

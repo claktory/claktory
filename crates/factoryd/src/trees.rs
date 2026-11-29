@@ -380,7 +380,7 @@ pub(crate) fn git_command(dir: &Path) -> Command {
 }
 
 /// Runs git in `dir`; its output, trimmed, or what it said went wrong.
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let output = git_command(dir).args(args).env("GIT_TERMINAL_PROMPT", "0").output().map_err(|error| format!("Can't run git: {error}"))?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
@@ -457,19 +457,25 @@ pub(crate) fn land(checkout: &Checkout, allow_rewinds: bool) -> Result<String, S
         return Err(format!("The main checkout, {}, isn't on a branch, so there's nothing to land on.", checkout.repo.display()));
     };
     let tip = git(&checkout.tree, &["rev-parse", "HEAD"])?;
-    let before = git(&checkout.repo, &["rev-parse", "HEAD"])?;
+    land_tip(&checkout.repo, &main, &tip, allow_rewinds)
+}
+
+/// Lands the commit `tip`, which the repository holds: fast-forwards its
+/// main checkout's branch, `main`, to it, as `land` does.
+pub(crate) fn land_tip(repo: &Path, main: &str, tip: &str, allow_rewinds: bool) -> Result<String, String> {
+    let before = git(repo, &["rev-parse", "HEAD"])?;
     if tip == before {
         return Ok(format!("Nothing to land: {main} is already at your branch's tip."));
     }
-    if git(&checkout.repo, &["merge-base", "--is-ancestor", &tip, &before]).is_ok() {
+    if git(repo, &["merge-base", "--is-ancestor", tip, &before]).is_ok() {
         return Ok(format!("Nothing to land: your branch's commits are already in {main}."));
     }
-    if git(&checkout.repo, &["merge-base", "--is-ancestor", &before, &tip]).is_err() {
+    if git(repo, &["merge-base", "--is-ancestor", &before, tip]).is_err() {
         return Err(format!(
             "{main} has moved on since your branch left it. Rebase onto it first (git rebase {main}), test, then land again."
         ));
     }
-    let rewound = rewinds(&checkout.repo, &before, &tip)?;
+    let rewound = rewinds(repo, &before, tip)?;
     if !rewound.is_empty() && !allow_rewinds {
         let mut list: Vec<String> = rewound.iter().take(REWINDS_SHOWN).map(|path| format!("- {path}")).collect();
         if rewound.len() > REWINDS_SHOWN {
@@ -481,10 +487,10 @@ pub(crate) fn land(checkout: &Checkout, allow_rewinds: bool) -> Result<String, S
             list.join("\n")
         ));
     }
-    let count = git(&checkout.repo, &["rev-list", "--count", &format!("{before}..{tip}")])?;
-    git(&checkout.repo, &["merge", "--ff-only", "-q", &tip]).map_err(|said| format!("git refused to fast-forward {main}: {said}"))?;
+    let count = git(repo, &["rev-list", "--count", &format!("{before}..{tip}")])?;
+    git(repo, &["merge", "--ff-only", "-q", tip]).map_err(|said| format!("git refused to fast-forward {main}: {said}"))?;
     let s = if count == "1" { "" } else { "s" };
-    Ok(format!("Landed {count} commit{s} on {main} in {}: {}..{}.", checkout.repo.display(), short(&before), short(&tip)))
+    Ok(format!("Landed {count} commit{s} on {main} in {}: {}..{}.", repo.display(), short(&before), short(tip)))
 }
 
 fn short(sha: &str) -> &str {
@@ -518,6 +524,19 @@ pub(crate) fn remove(checkout: &Checkout) -> Result<Option<String>, String> {
     let _ = std::fs::remove_dir_all(&checkout.tree);
     let _ = std::fs::remove_file(checkout.record_path());
     Ok(None)
+}
+
+/// Removes the checkout whatever it holds, keeping its branch: its work
+/// went with its agent to another computer.
+pub(crate) fn discard(checkout: &Checkout) -> Result<(), String> {
+    let path = checkout.tree.to_string_lossy();
+    let _ = git(&checkout.repo, &["worktree", "remove", "--force", &path]);
+    std::fs::remove_dir_all(&checkout.tree)
+        .or_else(ignore_missing)
+        .map_err(|error| format!("Can't clear {}: {error}", checkout.tree.display()))?;
+    let _ = std::fs::remove_file(checkout.record_path());
+    let _ = git(&checkout.repo, &["worktree", "prune"]);
+    Ok(())
 }
 
 /// Every checkout `agent` has, of any repository.

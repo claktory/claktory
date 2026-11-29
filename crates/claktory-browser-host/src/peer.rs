@@ -38,7 +38,26 @@ pub fn quoted(text: &str) -> Result<String, String> {
 }
 
 #[cfg(target_os = "macos")]
-pub use mac::{check, of_path, own};
+pub use mac::{audit, check, of_path, own, satisfies};
+
+/// Who a socket's peer is, from its audit token: the process (its pid and
+/// the pid's version, which a reused pid never has) and the user it runs
+/// as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Audit {
+    pub pid: i32,
+    pub pidversion: i32,
+    pub euid: u32,
+}
+
+impl Audit {
+    /// Read from a token's eight words: auid, euid, egid, ruid, rgid, pid,
+    /// asid, pidversion.
+    pub fn of_token(token: &[u8; 32]) -> Audit {
+        let word = |at: usize| u32::from_ne_bytes([token[at * 4], token[at * 4 + 1], token[at * 4 + 2], token[at * 4 + 3]]);
+        Audit { pid: word(5) as i32, pidversion: word(7) as i32, euid: word(1) }
+    }
+}
 
 #[cfg(target_os = "macos")]
 mod mac {
@@ -149,6 +168,29 @@ mod mac {
         signature
     }
 
+    /// Who's on the other end of `socket`.
+    pub fn audit(socket: &impl AsRawFd) -> Result<Audit, String> {
+        Ok(Audit::of_token(&audit_token(socket)?))
+    }
+
+    /// Whether the code at `path` is validly signed, whole, and meets
+    /// `requirement_text`.
+    pub fn satisfies(path: &Path, requirement_text: &str) -> Result<(), String> {
+        let requirement = requirement(requirement_text)?;
+        let url = CFURL::from_path(path, path.is_dir()).ok_or_else(|| format!("{} isn't a path", path.display()))?;
+        let mut code: SecStaticCodeRef = std::ptr::null();
+        let status = unsafe { SecStaticCodeCreateWithPath(url.as_concrete_TypeRef(), 0, &mut code) };
+        if status != 0 || code.is_null() {
+            return Err(format!("no code at {} (OSStatus {status})", path.display()));
+        }
+        let code = Owned(code);
+        let status = unsafe { SecStaticCodeCheckValidity(code.0, STATIC_CHECK, requirement.0) };
+        if status != 0 {
+            return Err(format!("{} isn't signed as it must be (OSStatus {status})", path.display()));
+        }
+        Ok(())
+    }
+
     /// This process's own signature.
     pub fn own() -> Result<Signature, String> {
         let mut code: SecCodeRef = std::ptr::null();
@@ -211,6 +253,16 @@ pub fn check(_socket: &impl AsRawFd, _requirement: &str) -> Result<Signature, St
 }
 
 #[cfg(not(target_os = "macos"))]
+pub fn audit(_socket: &impl AsRawFd) -> Result<Audit, String> {
+    Err("the browser helper works only on macOS".into())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn satisfies(_path: &Path, _requirement: &str) -> Result<(), String> {
+    Err("the browser helper works only on macOS".into())
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn own() -> Result<Signature, String> {
     Err("the browser helper works only on macOS".into())
 }
@@ -218,4 +270,28 @@ pub fn own() -> Result<Signature, String> {
 #[cfg(not(target_os = "macos"))]
 pub fn of_path(_path: &Path) -> Result<Signature, String> {
     Err("the browser helper works only on macOS".into())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    /// The peer of a socket is named by its process and user, as the
+    /// kernel says them.
+    #[test]
+    fn a_peers_audit_names_its_process_and_user() {
+        let (one, _other) = std::os::unix::net::UnixStream::pair().unwrap();
+        let audit = audit(&one).unwrap();
+        // SAFETY: getpid and geteuid can't fail.
+        let (pid, euid) = unsafe { (libc::getpid(), libc::geteuid()) };
+        assert_eq!((audit.pid, audit.euid), (pid, euid));
+        assert!(audit.pidversion != 0);
+    }
+
+    #[test]
+    fn code_on_disk_meets_a_requirement_or_is_refused() {
+        satisfies(Path::new("/bin/ls"), "anchor apple").unwrap();
+        assert!(satisfies(Path::new("/bin/ls"), "anchor apple generic and identifier \"com.example.other\"").is_err());
+        assert!(satisfies(Path::new("/nowhere/at/all"), "anchor apple").is_err());
+    }
 }

@@ -4,10 +4,14 @@
 // or nothing, with the digest shown) and Decline (DecideAppAccess), and each
 // decided state.
 import 'package:factory_app/app_access_card.dart';
+import 'package:factory_app/card_answer.dart' show UnderHead;
 import 'package:factory_app/controls.dart' show Button;
+import 'package:factory_app/decision.dart' show DecisionComment;
+import 'package:factory_app/identity.dart' show Radii;
 import 'package:factory_app/inbox.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:fixnum/fixnum.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -212,6 +216,46 @@ void main() {
     expect(find.text('Decline'), findsOneWidget);
   });
 
+  testWidgets('under a head that names Rivet: no frame of its own and no '
+      'Rivet suggests, what it asks first', (tester) async {
+    final harness = Harness(_workspace());
+    await harness.show(
+      tester,
+      home: Align(
+        alignment: Alignment.topLeft,
+        child: SizedBox(
+          width: 440,
+          height: 1200,
+          child: SingleChildScrollView(
+            child: UnderHead(
+              child: waitingCard(
+                Entry(seq: Int64(12), appAccess: _access()),
+                agentId: 'rivet',
+              )!,
+            ),
+          ),
+        ),
+      ),
+    );
+    await settle(tester);
+    expect(find.text('Rivet suggests'), findsNothing);
+    expect(
+      find.text('Let Charts read Activity, and let Mike use it?'),
+      findsOneWidget,
+    );
+    final framed = find.descendant(
+      of: find.byType(AppAccessCard),
+      matching: find.byWidgetPredicate(
+        (widget) =>
+            widget is Container &&
+            widget.decoration is BoxDecoration &&
+            (widget.decoration! as BoxDecoration).borderRadius ==
+                BorderRadius.circular(Radii.panel),
+      ),
+    );
+    expect(framed, findsNothing);
+  });
+
   testWidgets('a private source is marked, and with the internet in reach the '
       'card says it could leave this computer', (tester) async {
     await _card(
@@ -298,6 +342,32 @@ void main() {
     expect(decide.approve, isFalse);
     expect(decide.digest, isEmpty);
     expect(decide.comment, 'Only Activity, please.');
+  });
+
+  testWidgets('on an iPad its field is as tall as a line, Reply too, and '
+      'Approve is in reach under it', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    try {
+      final harness = Harness(_workspace());
+      harness.backend.transcript.load(
+        Transcript(
+          agentId: 'rivet',
+          entries: [Entry(seq: Int64(12), appAccess: _access())],
+        ),
+      );
+      await harness.show(tester, size: const Size(1032, 1376));
+      await settle(tester);
+      final reply = find.widgetWithText(Button, 'Reply');
+      expect(tester.getSize(reply).height, lessThan(100));
+      expect(
+        tester.getSize(find.byType(DecisionComment)).height,
+        lessThan(200),
+      );
+      await _tap(tester, 'Approve');
+      expect(harness.last.decideAppAccess.approve, isTrue);
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+    }
   });
 
   testWidgets('Return in the comment is Reply, never Approve', (tester) async {

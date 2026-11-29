@@ -20,8 +20,15 @@ pub(crate) async fn resolve(factory: &Factory, request: v1::ResolveAgentPaths) -
         let agent = inner.config.agent(&request.agent_id).ok_or_else(|| RequestError::UnknownAgent(request.agent_id.clone()))?;
         crate::runner::placed(factory, &inner.config, agent).folder
     };
-    let home = std::env::home_dir();
     let written: Vec<String> = request.paths.into_iter().take(MOST).collect();
+    if let Some(there) = factory.computers.there(factory, &request.agent_id) {
+        let agent = &request.agent_id;
+        let missing = |written: &String| v1::AgentPath { written: written.clone(), ..v1::AgentPath::default() };
+        let paths = crate::computers::files::resolve_there(factory, &there.computer, agent, &folder, written.clone()).await;
+        let paths = paths.unwrap_or_else(|| written.iter().map(missing).collect());
+        return Ok(v1::AgentPaths { agent_id: request.agent_id, paths });
+    }
+    let home = std::env::home_dir();
     let paths = tokio::task::spawn_blocking(move || {
         written
             .into_iter()
@@ -38,7 +45,7 @@ pub(crate) async fn resolve(factory: &Factory, request: v1::ResolveAgentPaths) -
 
 /// Where `written` is, from `folder`, and what's there; nothing when
 /// nothing is.
-fn found(folder: &Path, home: Option<&Path>, written: &str) -> (String, v1::AgentPathKind) {
+pub(crate) fn found(folder: &Path, home: Option<&Path>, written: &str) -> (String, v1::AgentPathKind) {
     let nothing = (String::new(), v1::AgentPathKind::Missing);
     let written = written.trim();
     if written.is_empty() || written.len() > LONGEST {

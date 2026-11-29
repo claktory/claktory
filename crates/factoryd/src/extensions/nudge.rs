@@ -178,8 +178,8 @@ fn check_in(factory: &Arc<Factory>, checked_in: &mut HashMap<String, i64>) -> ru
                 .iter()
                 .take(NAMED)
                 .map(|goal| match progress.get(&goal.id).filter(|(_, all)| *all > 0) {
-                    Some((done, all)) => format!("G{} {} ({done}/{all} done)", goal.id, clip(&goal.text, 60)),
-                    None => format!("G{} {} (no items yet)", goal.id, clip(&goal.text, 60)),
+                    Some((done, all)) => format!("G{} {} ({done}/{all} done)", goal.id, clip(&factory.redaction_for(&id).current(), &goal.text, 60)),
+                    None => format!("G{} {} (no items yet)", goal.id, clip(&factory.redaction_for(&id).current(), &goal.text, 60)),
                 })
                 .collect();
             let more = if open_goals.len() > NAMED { format!(", +{} more", open_goals.len() - NAMED) } else { String::new() };
@@ -195,7 +195,7 @@ fn check_in(factory: &Arc<Factory>, checked_in: &mut HashMap<String, i64>) -> ru
                         Status::Blocked => " (blocked)",
                         _ => "",
                     };
-                    format!("#{} {}{state}", item.id, clip(&item.text, 60))
+                    format!("#{} {}{state}", item.id, clip(&factory.redaction_for(&id).current(), &item.text, 60))
                 })
                 .collect();
             let more = if total > NAMED { format!(", +{} more", total - NAMED) } else { String::new() };
@@ -301,7 +301,7 @@ fn remind_owner(factory: &Arc<Factory>, owning: &str, items: &[Blocked], person:
         .take(NAMED)
         .map(|(agent, _, id, text)| {
             let whose = if agent == owning { String::new() } else { format!(" on {}'s checklist", checklist::name_of(factory, agent)) };
-            format!("#{id}{whose} {}", clip(text, 60))
+            format!("#{id}{whose} {}", clip(&factory.redaction_for(owning).current(), text, 60))
         })
         .collect();
     let mut text = format!(
@@ -419,7 +419,7 @@ fn check_stale(factory: &Arc<Factory>) -> rusqlite::Result<()> {
         let mine = own.remove(&agent).unwrap_or_default();
         let theirs = team.remove(&agent).unwrap_or_default();
         let free = free_agents(factory, &agent, now, minute)?;
-        let (text, summary) = stale_text(factory, &mine, &theirs, &free, now, minute);
+        let (text, summary) = stale_text(factory, &factory.redaction_for(&agent).current(), &mine, &theirs, &free, now, minute);
         tracing::info!(agent = %agent, own = mine.len(), team = theirs.len(), "listing an agent's stale work");
         factory.deliver_event(&agent, text, host_event(summary));
         factory
@@ -471,13 +471,13 @@ fn age(minutes: i64) -> String {
 }
 
 /// The stale-work event: its text and summary.
-fn stale_text(factory: &Factory, mine: &[Stale], theirs: &[Stale], free: &[String], now: i64, minute: i64) -> (String, String) {
+fn stale_text(factory: &Factory, redactor: &factory_agent::Redactor, mine: &[Stale], theirs: &[Stale], free: &[String], now: i64, minute: i64) -> (String, String) {
     let line = |item: &Stale, whose: bool| {
         let owner = if item.owner.is_empty() { "no owner".to_owned() } else { format!("owner {}", checklist::name_of(factory, &item.owner)) };
         let on = if whose { format!("{}'s ", checklist::name_of(factory, &item.agent)) } else { String::new() };
         // Another agent's item is named, never quoted: its text is that
         // agent's words, which the lead reads from the item itself.
-        let text = if whose { String::new() } else { format!(" {}", clip(&item.text, 60)) };
+        let text = if whose { String::new() } else { format!(" {}", clip(redactor, &item.text, 60)) };
         format!(
             "{on}#{}{text} ({}, {}, {owner})",
             item.id,
@@ -640,7 +640,7 @@ fn check(
         }
         let mut text =
             format!("You have {total} outstanding item{} and nothing is due to wake you soon: ", if total == 1 { "" } else { "s" });
-        let named: Vec<String> = items.iter().take(NAMED).map(|item| format!("#{} {}", item.id, clip(&item.text, 60))).collect();
+        let named: Vec<String> = items.iter().take(NAMED).map(|item| format!("#{} {}", item.id, clip(&factory.redaction_for(&id).current(), &item.text, 60))).collect();
         text.push_str(&named.join(", "));
         if total > NAMED {
             let _ = write!(text, ", +{} more", total - NAMED);
@@ -666,7 +666,7 @@ fn remind_stuck(factory: &Arc<Factory>, agent: &str, items: &[checklist::Item], 
         return;
     }
     let count = still.len();
-    let named: Vec<String> = still.iter().take(NAMED).map(|item| format!("#{} {}", item.id, clip(&item.text, 60))).collect();
+    let named: Vec<String> = still.iter().take(NAMED).map(|item| format!("#{} {}", item.id, clip(&factory.redaction_for(agent).current(), &item.text, 60))).collect();
     let mut text = format!(
         "{count} of your outstanding items {} changed for a day, though their owners are working: {}",
         if count == 1 { "hasn't" } else { "haven't" },
@@ -694,9 +694,16 @@ fn running_tasks(factory: &Factory, agent: &str) -> rusqlite::Result<bool> {
     Ok(running > 0)
 }
 
-fn clip(text: &str, chars: usize) -> String {
-    match text.char_indices().nth(chars) {
-        Some((end, _)) => format!("{}…", &text[..end]),
-        None => text.to_owned(),
+/// `text`'s first `chars` characters, with "…" when there were more: the
+/// vault's values hidden first, so a value across the cut shows no piece.
+fn clip(redactor: &factory_agent::Redactor, text: &str, chars: usize) -> String {
+    redactor.quote(text, factory_agent::Length::Chars(chars)).with_ellipsis()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_clipped_item_shows_no_piece_of_a_value_across_the_cut() {
+        crate::straddle::no_piece_across(60, |redactor, text| super::clip(redactor, text, 60));
     }
 }

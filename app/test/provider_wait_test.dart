@@ -5,6 +5,8 @@
 // in… when there's no other provider. On a Mac and on a phone.
 import 'package:factory_app/controls.dart' show Button;
 import 'package:factory_app/inbox.dart';
+import 'package:factory_app/mobile/needs_you_phone.dart' show phoneThumbDockKey;
+import 'package:factory_app/name_role_line.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/provider_wait_card.dart';
 import 'package:factory_app/scope.dart' show AppPage;
@@ -78,8 +80,15 @@ Future<Harness> _open(
   await settle(tester);
   harness.page.value = AppPage.inbox;
   await settle(tester);
-  expect(find.text('Claude usage limit reached'), findsOneWidget);
-  await _tap(tester, 'Claude usage limit reached');
+  // Its head: the provider, then what it's about, quietly; who waits under
+  // it.
+  expect(
+    find.byWidgetPredicate(
+      (w) => w is NameRoleLine && w.name == 'Claude' && w.role == 'usage limit',
+    ),
+    findsOneWidget,
+  );
+  await _tap(tester, 'Builder and Kai wait until it resets at Fri 18:00.');
   // On an iPhone it opens alone, over the list: in once it's slid.
   await settle(tester);
   expect(find.byType(ProviderWaitCard), findsOneWidget);
@@ -249,11 +258,20 @@ void main() {
     );
   });
 
-  testWidgets('on an iPhone the thumb row is Try now and the yes; the '
+  Finder inDock(String label) => find.descendant(
+    of: find.byKey(phoneThumbDockKey),
+    matching: find.text(label),
+  );
+  Finder inCard(String label) => find.descendant(
+    of: find.byType(ProviderWaitCard),
+    matching: find.text(label),
+  );
+
+  testWidgets('on an iPhone the yes is at the foot, under the thumb; the '
       'reset is a full-width button in the page', (tester) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
-    await _open(
+    final harness = await _open(
       tester,
       _snapshot(
         alternative: _openRouter,
@@ -263,25 +281,27 @@ void main() {
       ),
       size: const Size(390, 844),
     );
-    Rect box(String label) => tester.getRect(
-      find.ancestor(of: find.text(label), matching: find.byType(Button)).first,
-    );
-    final reset = box('Use 5-hour reset…');
-    final tryNow = box('Try now');
-    final yes = box('Continue on OpenRouter');
     final card = tester.getRect(find.byType(ProviderWaitCard));
+    final reset = tester.getRect(
+      find.ancestor(
+        of: inCard('Use 5-hour reset…'),
+        matching: find.byType(Button),
+      ),
+    );
     expect(reset.width, moreOrLessEquals(card.width, epsilon: 1));
     expect(reset.height, greaterThanOrEqualTo(50));
-    expect(reset.bottom, lessThanOrEqualTo(tryNow.top), reason: 'above');
-    expect(
-      yes.top > tryNow.top || yes.left > tryNow.right,
-      isTrue,
-      reason: 'the yes after Try now, nearest the thumb',
-    );
+    expect(inDock('Continue on OpenRouter'), findsOneWidget);
+    expect(inCard('Continue on OpenRouter'), findsNothing);
+    // Try now is the foot's too, never a second copy in the card.
+    expect(inCard('Try now'), findsNothing);
+    await tester.tap(inDock('Continue on OpenRouter'));
+    await settle(tester);
+    await _tap(tester, 'Both');
+    expect(harness.last.continueOnAlternative.allWaiting, isTrue);
   });
 
-  testWidgets('on an iPhone with no other provider, the thumb row is Try '
-      'now and the reset; Sign in… is in the page', (tester) async {
+  testWidgets('on an iPhone with no other provider, the reset is the yes at '
+      'the foot; Sign in… is in the page', (tester) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
     await _open(
@@ -294,18 +314,13 @@ void main() {
       ),
       size: const Size(390, 844),
     );
-    Rect box(String label) => tester.getRect(
-      find.ancestor(of: find.text(label), matching: find.byType(Button)).first,
-    );
-    expect(button(tester, 'Use weekly reset…').primary, isTrue);
-    final signIn = box('Sign in…');
+    expect(inDock('Use weekly reset…'), findsOneWidget);
+    expect(inCard('Use weekly reset…'), findsNothing);
     final card = tester.getRect(find.byType(ProviderWaitCard));
-    expect(signIn.width, moreOrLessEquals(card.width, epsilon: 1));
-    expect(signIn.bottom, lessThanOrEqualTo(box('Try now').top));
-    expect(
-      box('Use weekly reset…').top,
-      greaterThanOrEqualTo(box('Try now').top),
+    final signIn = tester.getRect(
+      find.ancestor(of: inCard('Sign in…'), matching: find.byType(Button)),
     );
+    expect(signIn.width, moreOrLessEquals(card.width, epsilon: 1));
   });
 
   testWidgets('on an iPhone SE at the largest text it fits, buttons under '
@@ -325,11 +340,7 @@ void main() {
       size: const Size(320, 568),
     );
     expect(tester.takeException(), isNull);
-    for (final label in [
-      'Continue on OpenRouter',
-      'Use 5-hour reset…',
-      'Try now',
-    ]) {
+    for (final label in ['Continue on OpenRouter', 'Use 5-hour reset…']) {
       final rect = tester.getRect(find.text(label));
       expect(rect.right, lessThanOrEqualTo(320), reason: label);
     }

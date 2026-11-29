@@ -43,6 +43,9 @@
 #   --no-x86_64 with the aarch64 Linux build only, made on this Mac: x86_64
 #               Linux backends keep the release they have, and a new
 #               x86_64 Linux install is refused until a release has one
+#   FACTORY_LINUX_PREBUILT=DIR takes the Linux binaries scripts/prebuild-linux.sh
+#               built ahead for this release's source, backend version and
+#               channel, instead of building them while publishing
 #   --built     publishes the release already built (the newest in
 #               ~/.factory/releases, or ~/.factory-dev's with --dev) instead
 #               of building one: so a release can be built and signed first,
@@ -484,17 +487,29 @@ LINUX_JSON=""
 for arch in ${LINUX[@]+"${LINUX[@]}"}; do
   build="$STAGE/linux-$arch"
   mkdir -p "$build"
-  FACTORY_LINUX_SRC="$SRC" FACTORY_VERSION="$BACKEND_VERSION" FACTORY_UPDATE_URL="$MANIFEST_URL" "$ROOT/scripts/build-linux.sh" "$arch" "$build/factoryd"
-  FACTORY_LINUX_SRC="$SRC" "$ROOT/scripts/build-linux.sh" "$arch" "$build/claktory-apps" claktory-apps
-  FACTORY_LINUX_SRC="$SRC" "$ROOT/scripts/build-linux.sh" "$arch" "$build/claktory-speech" claktory-speech
+  # Built ahead (scripts/prebuild-linux.sh), only for this release's own
+  # source, backend version and channel.
+  prebuilt="${FACTORY_LINUX_PREBUILT:+$FACTORY_LINUX_PREBUILT/linux-$arch}"
+  if [[ -n "$prebuilt" ]]; then
+    [[ "$(cat "$prebuilt/built-for" 2>/dev/null)" == "$(git -C "$ROOT" rev-parse "${SOURCE:-HEAD}^{commit}") $BACKEND_VERSION $MANIFEST_URL" ]] ||
+      { echo "$prebuilt wasn't built for this release's source, backend version and channel" >&2; exit 1; }
+    cp "$prebuilt/factoryd" "$prebuilt/claktory-apps" "$prebuilt/claktory-speech" "$build/"
+  else
+    FACTORY_LINUX_SRC="$SRC" FACTORY_VERSION="$BACKEND_VERSION" FACTORY_UPDATE_URL="$MANIFEST_URL" "$ROOT/scripts/build-linux.sh" "$arch" "$build/factoryd"
+    FACTORY_LINUX_SRC="$SRC" "$ROOT/scripts/build-linux.sh" "$arch" "$build/claktory-apps" claktory-apps
+    FACTORY_LINUX_SRC="$SRC" "$ROOT/scripts/build-linux.sh" "$arch" "$build/claktory-speech" claktory-speech
+  fi
   check_no_qa_provider "$build/factoryd" || exit 1
   cp "$RELEASE/backend-version" "$RELEASE/CHANGELOG.md" "$build/"
   [[ ! -d "$RELEASE/apps" ]] || cp -R "$RELEASE/apps" "$build/apps"
   # ripgrep and jq, from the release's own pins (its source's build-rg.sh
   # and build-jq.sh), each when the Mac release has it.
   if [[ ${#TOOLS_DIR[@]} -gt 0 ]]; then
-    [[ ! -f "$RELEASE/tools/rg" ]] || "$SRC/scripts/build-rg.sh" linux "$arch" "$build/tools/rg"
-    [[ ! -f "$RELEASE/tools/jq" ]] || "$SRC/scripts/build-jq.sh" linux "$arch" "$build/tools/jq"
+    for tool in rg jq; do
+      [[ -f "$RELEASE/tools/$tool" ]] || continue
+      if [[ -n "$prebuilt" ]]; then mkdir -p "$build/tools" && cp "$prebuilt/tools/$tool" "$build/tools/$tool"
+      else "$SRC/scripts/build-$tool.sh" linux "$arch" "$build/tools/$tool"; fi
+    done
     cp -R "$RELEASE/tools/LICENSES" "$build/tools/LICENSES"
   fi
   # claktory-wsl beside factoryd too (#490), under the name updates put in
@@ -598,6 +613,11 @@ sign_manifest "$STAGE/latest.json"
 
 sed "s|^MANIFEST_URL=\"\"\$|MANIFEST_URL=\"$MANIFEST_URL\"|" "$SRC/scripts/install-online.sh" >"$STAGE/install.sh"
 grep -q "^MANIFEST_URL=\"$MANIFEST_URL\"\$" "$STAGE/install.sh" || { echo "couldn't fill in install.sh" >&2; exit 1; }
+# install.sh --worker checks signatures against its own copy of factoryd's
+# pinned release keys: the same keys, or a worker could never install.
+diff <(sed -n 's/^ *("\(claktory-release[^"]*\)", "\([^"]*\)"),$/\1 \2/p' "$SRC/crates/factoryd/src/channel.rs") \
+  <(sed -n "/^RELEASE_KEYS='/,/'\$/p" "$STAGE/install.sh" | sed -e "s/^RELEASE_KEYS='//" -e "s/'\$//") >/dev/null ||
+  { echo "install.sh's RELEASE_KEYS differ from factoryd's (crates/factoryd/src/channel.rs): make them the same" >&2; exit 1; }
 
 if [[ -n "$REPO" ]]; then
   # Against today's advisories, not the build's: one published since stops it.

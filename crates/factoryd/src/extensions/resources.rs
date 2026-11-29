@@ -20,7 +20,7 @@
 //! alert that matters to Claktory, Claktory notifies the person itself.
 
 mod disk;
-mod sample;
+pub(crate) mod sample;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -81,7 +81,7 @@ const PROMPT_LOOK: &str = "## Resources
 The resources tool shows how this machine and Claktory use its processors, memory and disk: the whole machine, Claktory's own processes (its backend and app, agents' background tasks and monitors' watches), the other programs using the most memory, and what Claktory's data and projects take on disk. Use it when the machine matters to your task. Rivet watches the machine's health and tells the person when memory or disk runs short, so you aren't told; raise it only when it blocks your own work or you caused it. Never stop, kill or delete anything yourself unless the person asks you to.
 ";
 
-const ABOUT: &str = "How this machine and Claktory use its resources, in a few lines: processors, memory, swap and free disk; Claktory's processes; the other programs using the most memory; alerts in effect. `detail`: \"processes\" (every process group of Claktory's and the top others), \"disk\" (each volume, and what Claktory's data, agents and projects take) or \"history\" (the last hour, every 5 minutes). `clear_cache`: the path of a build cache (shown under detail \"disk\") to clear now, only when the person asks: it's moved aside and deleted, and the next build there is cold.";
+const ABOUT: &str = "How this machine and Claktory use its resources, in a few lines: processors, memory, swap and free disk; Claktory's processes; the other programs using the most memory; alerts in effect. `detail`: \"processes\" (every process group of Claktory's and the top others), \"disk\" (each volume, and what Claktory's data, agents and projects take) or \"history\" (the last hour, every 5 minutes). `clear_cache`: the path of a build cache (shown under detail \"disk\") to clear now, only when the person asks: it's moved aside and deleted, and the next build there is cold. `computer`: the id or name of a computer agents are placed on, for its numbers as it last reported them (about once a minute while it's connected) instead of this machine's.";
 
 /// Check for updates now, as Settings' button does.
 pub(crate) const UPDATES_TOOL: &str = "updates_check";
@@ -199,6 +199,8 @@ pub(crate) struct State {
     /// Percent of one core that counts as a full one, as f32 bits.
     full_core: std::sync::atomic::AtomicU32,
     now: Mutex<Now>,
+    /// The last sample of each computer agents are placed on.
+    pub(crate) computers: crate::computers::resources::Samples,
 }
 
 impl Default for State {
@@ -209,6 +211,7 @@ impl Default for State {
             stray_ms: AtomicU64::new(u64::try_from(STRAY.as_millis()).unwrap_or(u64::MAX)),
             full_core: std::sync::atomic::AtomicU32::new(sample::FULL_CORE.to_bits()),
             now: Mutex::default(),
+            computers: Default::default(),
         }
     }
 }
@@ -272,13 +275,12 @@ fn percent(part: u64, whole: u64) -> f64 {
     if whole == 0 { 0.0 } else { part as f64 * 100.0 / whole as f64 }
 }
 
-fn short(command: &str) -> String {
+/// A command's first line, cut to 60 characters after the vault's values
+/// are hidden.
+fn short(redactor: &factory_agent::Redactor, command: &str) -> String {
     let line = command.lines().next().unwrap_or_default();
-    if line.chars().count() > 60 || command.contains('\n') {
-        format!("{}…", line.chars().take(60).collect::<String>())
-    } else {
-        line.to_owned()
-    }
+    let quoted = redactor.quote(line, factory_agent::Length::Chars(60));
+    if quoted.cut || command.contains('\n') { format!("{}…", quoted.text) } else { quoted.text }
 }
 
 fn ago(ms: i64) -> String {
@@ -317,9 +319,10 @@ fn known(factory: &Factory) -> sample::Known {
     let app = if factory.home.root().file_name().is_some_and(|name| name == ".factory-dev") { "Factory Dev.app" } else { "Factory.app" };
     let mut groups = Vec::new();
     match factory.store.running_tasks() {
+        // Each command as its writer reads it (`Factory::redaction_for`).
         Ok(tasks) => groups.extend(tasks.into_iter().map(|(agent, task)| sample::Group {
             pgid: task.pid,
-            label: format!("{} `{}`", task.id, short(&task.command)),
+            label: format!("{} `{}`", task.id, short(&factory.redaction_for(&agent).current(), &task.command)),
             kind: "task",
             agent,
         })),
@@ -493,7 +496,9 @@ fn processors(machine: &v1::Machine) -> Result<String, String> {
 /// said once per crossing, a crossing ends only once it's clearly back
 /// (`RAM_BACK`…), and one soon after the last isn't said again unless
 /// clearly worse (`tell_again`). `working`: agents working now.
+#[allow(clippy::too_many_arguments)]
 fn check(
+    redactor: &factory_agent::Redactor,
     now: &mut Now,
     lines: &ResourcesConfig,
     config: &Config,
@@ -676,7 +681,7 @@ fn check(
             continue;
         }
         let (pid, started) = process.id;
-        let command = if process.command.is_empty() { String::new() } else { format!(", `{}`", short(&process.command)) };
+        let command = if process.command.is_empty() { String::new() } else { format!(", `{}`", short(redactor, &process.command)) };
         let since = i64::try_from(started).map_or_else(|_| String::new(), |started| {
             format!(", started {}", crate::transcript::local_time(started * 1000, "%b %-d %H:%M"))
         });
@@ -757,7 +762,8 @@ fn record(factory: &Arc<Factory>, sampled: sample::Sample) {
         now.factory = sampled.factory;
         now.others = sampled.others;
         let stray = (factory.resources.stray_ms(), f32::from_bits(factory.resources.full_core.load(Ordering::Relaxed)));
-        let said = check(&mut now, &lines, &config, &sampled.busy, &sampled.alive, stray, working);
+        // A process no agent started: only what every agent's view hides.
+        let said = check(&factory.redaction_for("").current(), &mut now, &lines, &config, &sampled.busy, &sampled.alive, stray, working);
         let changed = now.alerts.len() != before.len() || now.alerts.iter().zip(&before).any(|((about, _), was)| about != was);
         let keep = changed || std::mem::take(&mut now.unkept);
         (said, keep.then(|| now.alerts.clone()))
@@ -964,6 +970,7 @@ pub(crate) async fn monitor(factory: Weak<Factory>) {
         sampler = back;
         let Some(strong) = factory.upgrade() else { return };
         record(&strong, sampled);
+        tokio::spawn(crate::computers::resources::sample_all(strong));
     }
 }
 
@@ -1038,6 +1045,8 @@ struct Args {
     detail: Option<String>,
     #[serde(default)]
     clear_cache: Option<String>,
+    #[serde(default)]
+    computer: Option<String>,
 }
 
 fn machine_line(machine: &v1::Machine) -> String {
@@ -1079,6 +1088,9 @@ fn run(factory: &Factory, _agent: &str, args: Value) -> Result<String, String> {
     if let Some(path) = args.clear_cache.as_deref().filter(|path| !path.trim().is_empty()) {
         return super::tree::caches::clear_on_request(factory, path);
     }
+    if let Some(computer) = args.computer.as_deref().map(str::trim).filter(|computer| !computer.is_empty()) {
+        return computer_lines(factory, computer);
+    }
     let config = factory.lock().config.clone();
     let now = factory.resources.now();
     if let Some(error) = &now.error {
@@ -1102,7 +1114,12 @@ fn run(factory: &Factory, _agent: &str, args: Value) -> Result<String, String> {
                     let _ = writeln!(out, "Alert: {}.", text.split(". ").next().unwrap_or(text).trim_end_matches('.'));
                 }
             }
-            let _ = write!(out, "Sampled {}. More: detail \"processes\", \"disk\" or \"history\".", ago(now.sampled));
+            for computer in factory.computers.view(factory) {
+                if let Some((sampled, _)) = crate::computers::resources::sampled(factory, &computer.id) {
+                    let _ = writeln!(out, "On {} ({}): {}", computer.name, computer.id, machine_line(&sampled.machine()).trim_start_matches("Machine: "));
+                }
+            }
+            let _ = write!(out, "Sampled {}. More: detail \"processes\", \"disk\" or \"history\", or a computer's.", ago(now.sampled));
         }
         "processes" => {
             let _ = writeln!(out, "{}", machine_line(&now.machine));
@@ -1171,6 +1188,34 @@ fn run(factory: &Factory, _agent: &str, args: Value) -> Result<String, String> {
     Ok(out.trim_end().to_owned())
 }
 
+/// What a computer agents are placed on last said of itself.
+fn computer_lines(factory: &Factory, asked: &str) -> Result<String, String> {
+    let computers = factory.computers.view(factory);
+    let Some(computer) = computers.iter().find(|computer| computer.id == asked).or_else(|| computers.iter().find(|computer| computer.name.eq_ignore_ascii_case(asked)))
+    else {
+        let known: Vec<String> = computers.iter().map(|computer| format!("{} ({})", computer.name, computer.id)).collect();
+        return Err(match known.is_empty() {
+            true => format!("There's no computer \"{asked}\": no agent can be placed on another computer yet."),
+            false => format!("There's no computer \"{asked}\". The computers are {}.", known.join(", ")),
+        });
+    };
+    let Some((sampled, at)) = crate::computers::resources::sampled(factory, &computer.id) else {
+        return Err(match computer.state == v1::ComputerState::Connected as i32 {
+            true => format!("{} hasn't said how it's doing yet; ask again in a minute.", computer.name),
+            false => format!("{} isn't connected, so there are no numbers from it.", computer.name),
+        });
+    };
+    let mut out = String::new();
+    let _ = writeln!(out, "{} ({}), as it reported itself: {}", computer.name, computer.id, machine_line(&sampled.machine()).trim_start_matches("Machine: "));
+    let _ = writeln!(out, "Programs using the most memory there (CPU: 100% is one core):");
+    for program in &sampled.programs {
+        let count = if program.processes > 1 { format!(", {} processes", program.processes) } else { String::new() };
+        let _ = writeln!(out, "- {}: {}, CPU {:.0}%{count}", program.label, size(program.memory), program.cpu_percent);
+    }
+    let _ = write!(out, "Sampled {}.", ago(at));
+    Ok(out)
+}
+
 impl Extension for Resources {
     fn manifest(&self) -> &'static Manifest {
         &MANIFEST
@@ -1191,6 +1236,7 @@ impl Extension for Resources {
             "properties": {
                 "detail": {"type": "string", "enum": ["processes", "disk", "history"]},
                 "clear_cache": {"type": "string"},
+                "computer": {"type": "string"},
             },
             "additionalProperties": false,
         });
@@ -1231,6 +1277,11 @@ mod tests {
     use super::{Config, Now, ResourcesConfig, Said, check, disk_name, sample, v1};
     use std::collections::HashSet;
 
+    #[test]
+    fn a_command_shows_no_piece_of_a_value_across_the_cut() {
+        crate::straddle::no_piece_across(60, super::short);
+    }
+
     const HOUR: (i64, f32) = (3_600_000, sample::FULL_CORE);
 
     /// A process `cat` busy in a sample at `minute` with `cpu_ms` used so
@@ -1249,7 +1300,7 @@ mod tests {
             })
             .into_iter()
             .collect();
-        check(now, &lines, &config, &hot, alive, HOUR, 0).into_iter().map(|said| said.text).collect()
+        check(&factory_agent::Redactor::default(), now, &lines, &config, &hot, alive, HOUR, 0).into_iter().map(|said| said.text).collect()
     }
 
     const CAT: (u32, u64) = (3063, 1_795_000_000);
@@ -1317,7 +1368,7 @@ mod tests {
         let lines = ResourcesConfig { ram_percent: 90, disk_free_gb: 0, cpu_percent: 0, ..ResourcesConfig::default() };
         machine(now, minute, used, ours, 20.0);
         let alive: HashSet<(u32, u64)> = hot.iter().map(|busy| busy.id).collect();
-        check(now, &lines, &Config::default(), hot, &alive, HOUR, working)
+        check(&factory_agent::Redactor::default(), now, &lines, &Config::default(), hot, &alive, HOUR, working)
     }
 
     /// Memory short because of another program, with room left, is noted
@@ -1424,7 +1475,7 @@ mod tests {
         for minute in 0..=61 {
             machine(&mut now, minute, 8 * GB, GB, 20.0);
             let hot = [busy(400, minute, sample::Origin::Agent(id.clone()))];
-            told.extend(check(&mut now, &lines, &config, &hot, &HashSet::from([hot[0].id]), HOUR, 0));
+            told.extend(check(&factory_agent::Redactor::default(), &mut now, &lines, &config, &hot, &HashSet::from([hot[0].id]), HOUR, 0));
         }
         assert_eq!(told.len(), 1);
         assert!(told[0].relevant && told[0].text.contains("Claktory causes it: it was left over from a command Lea ran."), "{}", told[0].text);

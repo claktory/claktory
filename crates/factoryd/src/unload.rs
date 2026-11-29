@@ -66,6 +66,7 @@ fn quiet(runtime: &Runtime) -> bool {
         && runtime.taken.is_empty()
         && runtime.compact.is_none()
         && runtime.usage_wait.is_none()
+        && runtime.computer_wait.is_none()
         && runtime.locked_since == 0
         && runtime.network_since == 0
 }

@@ -396,6 +396,10 @@ pub fn tool_token(addr: SocketAddr) -> String {
     std::fs::read_to_string(home.root().join("tool-token")).expect("the tool token").trim().to_owned()
 }
 
+/// What `Scripted` copies into a summary when a message of the
+/// conversation holds it: the word after it.
+pub const NOTE_IN_THE_SUMMARY: &str = "Note in the summary: ";
+
 /// A provider with one model, which answers "echo: <the prompt>" (Claktory's
 /// tags in it defused, as a kept reply's are) streamed in two pieces and reports 1200 tokens of context. Asked for a summary, it
 /// writes one. A prompt ending in "hang" never gets an answer.
@@ -693,10 +697,22 @@ impl Models for Scripted {
                         _ => String::new(),
                     })
                     .collect();
+                // A detail it's asked to keep, as a model copies one from
+                // the conversation into its summary.
+                let noted: String = texts
+                    .iter()
+                    .filter_map(|text| text.split_once(NOTE_IN_THE_SUMMARY))
+                    .filter_map(|(_, rest)| rest.split(|c: char| c.is_whitespace() || c == '<').next())
+                    .map(|word| format!(" {word}"))
+                    .collect();
                 *compacted.lock().expect("lock") = texts.join("\n");
-                format!("<summary>{} earlier messages.</summary>", context.messages.len() - 1)
+                format!("<summary>{} earlier messages.{noted}</summary>", context.messages.len() - 1)
             } else if prompt.starts_with("done: ") {
                 prompt.clone()
+            } else if let Some(said) = prompt.strip_prefix("say ").and_then(|said| serde_json::from_str::<String>(said).ok()) {
+                // "say <JSON string>" replies with that string, its escapes
+                // decoded, as a model writes what it was never told.
+                said
             } else {
                 // A real model never writes Claktory's own tags back: the
                 // echo has them defused, as Claktory keeps a reply (G7).
@@ -909,7 +925,7 @@ impl Client {
             other => panic!("expected welcome, got {other:?}"),
         }
         let workspace = match client.receive().await.body {
-            Some(Body::Workspace(workspace)) => workspace,
+            Some(Body::Workspace(workspace)) => *workspace,
             other => panic!("expected workspace, got {other:?}"),
         };
         let transcript = if workspace.selected_agent_id.is_empty() {
@@ -933,6 +949,11 @@ impl Client {
     }
 
     pub async fn receive(&mut self) -> ServerMessage {
+        self.receive_within(WAIT).await.expect("timed out waiting for the server")
+    }
+
+    /// The next message, if one comes within `wait`.
+    pub async fn receive_within(&mut self, wait: Duration) -> Option<ServerMessage> {
         let next = async {
             loop {
                 match self.socket.next().await.expect("server closed the connection").expect("read") {
@@ -941,7 +962,7 @@ impl Client {
                 }
             }
         };
-        tokio::time::timeout(WAIT, next).await.expect("timed out waiting for the server")
+        tokio::time::timeout(wait, next).await.ok()
     }
 
     /// Sends a request and collects everything up to its answer.
@@ -1010,7 +1031,7 @@ pub fn last_workspace(events: &[ServerMessage]) -> Option<&v1::Workspace> {
     let mut found = None;
     for event in events {
         if let Some(Body::Workspace(workspace)) = &event.body {
-            found = Some(workspace);
+            found = Some(workspace.as_ref());
         }
     }
     found
@@ -1085,6 +1106,7 @@ pub fn create_agent(project_id: &str, name: &str, prompt: &str) -> client_messag
         folder_id: String::new(),
         role: String::new(),
         lead_id: String::new(),
+        computer_id: String::new(),
     })
 }
 
@@ -1171,7 +1193,7 @@ impl View {
 impl View {
     pub fn apply(&mut self, body: &Body) {
         match body {
-            Body::Workspace(workspace) => self.workspace = workspace.clone(),
+            Body::Workspace(workspace) => self.workspace = workspace.as_ref().clone(),
             Body::WorkspacePatch(patch) => self.workspace = apply_patch(&self.workspace, patch),
             Body::Explorer(explorer) => {
                 self.explorer = Some(explorer.clone());
@@ -1233,6 +1255,19 @@ impl View {
         while !done(self) {
             let message = client.receive().await;
             self.take(message);
+        }
+    }
+
+    /// `follow`, for what may take longer than one message's wait with
+    /// nothing said meanwhile (a connection between two Claktories that
+    /// retries its dial on a busy machine): until `done` holds, or `wait`
+    /// passes in all.
+    pub async fn follow_within(&mut self, client: &mut Client, wait: Duration, mut done: impl FnMut(&View) -> bool) {
+        let until = tokio::time::Instant::now() + wait;
+        while !done(self) {
+            let left = until.saturating_duration_since(tokio::time::Instant::now());
+            let message = client.receive_within(left).await;
+            self.take(message.unwrap_or_else(|| panic!("not there within {wait:?}")));
         }
     }
 

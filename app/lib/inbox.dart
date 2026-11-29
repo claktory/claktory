@@ -25,6 +25,7 @@ import 'account_join.dart'
         joinsWaiting,
         watchJoins;
 import 'app_access_card.dart' show AppAccessCard, appAccessSummary;
+import 'card_answer.dart' show UnderHead;
 import 'app_grant_card.dart' show AppGrantCard, appGrantSummary;
 import 'approve_elsewhere.dart' show approvesElsewhere;
 import 'ask_card.dart';
@@ -41,9 +42,10 @@ import 'browser/session.dart' show browserHost;
 import 'characters/character.dart';
 import 'checklist_reply.dart' show showChecklistItem;
 import 'chats.dart' show ChatGlyph, chatTitle, openChat;
-import 'claktory_identity.dart' show claktoryNameInText;
+import 'claktory_identity.dart' show claktoryName;
 import 'connectors.dart' show ConnectProposalCard, serviceName;
 import 'controls.dart';
+import 'decision.dart' show CardLine, CardRow;
 import 'find.dart';
 import 'forms.dart' show archivedProjectOf, rivetIn;
 import 'highlights.dart' show Glow;
@@ -72,6 +74,7 @@ import 'pipes.dart';
 import 'protected_place_item.dart';
 import 'protocol/factory/v1/factory.pb.dart';
 import 'provider_wait_card.dart';
+import 'review_tile.dart' show ReviewRowButton, openReviewOf, showsReviewButton;
 import 'recovery_key.dart' show SaveRecoveryKeyForm;
 import 'scope.dart';
 import 'selection.dart' show CopyShape, SelectableArea, SelectionPane;
@@ -83,7 +86,7 @@ import 'secrets.dart'
         secretRequestSummary;
 import 'transcript.dart' show ProposalCard, deviceGlyph;
 import 'usage.dart' show UsageRing, formatAge;
-import 'visible_codes.dart' show proseCodes;
+import 'visible_codes.dart' show nameInText, proseCodes;
 import 'waiting.dart' show NeedsYouMark;
 
 /// What a thing that waits for the person is.
@@ -653,6 +656,28 @@ String signInAgainText(Provider provider, Account account) {
   return "$who's sign-in expired. "
       '${others ? 'Agents use your other accounts meanwhile.' : 'Agents on its models wait until you sign in.'}';
 }
+
+/// Since when one of Claktory's own items has waited, in ms since 1970, as
+/// the backend first saw it raised; 0 when it doesn't say (raised before
+/// it kept the time, or not Claktory's own), which shows no time.
+int claktoryItemSince(
+  Workspace workspace,
+  NeedsYouItem item,
+) => switch (item.kind) {
+  NeedsYouKind.providerWait =>
+    providerWaitOf(workspace, item.providerId)?.sinceMs.toInt() ?? 0,
+  NeedsYouKind.signIn =>
+    signInOf(workspace, item)?.account.signInAgainMs.toInt() ?? 0,
+  NeedsYouKind.vault => workspace.vault.agentsWaitingSinceMs.toInt(),
+  NeedsYouKind.recoveryKey =>
+    workspace.vault.recoveryKeyUnconfirmedSinceMs.toInt(),
+  NeedsYouKind.keepAwake => workspace.keepAwake.askSinceMs.toInt(),
+  NeedsYouKind.lidStuck => workspace.keepAwake.lidClosedStuckSinceMs.toInt(),
+  NeedsYouKind.backendService => workspace.backendService.byHandSinceMs.toInt(),
+  NeedsYouKind.protectedPlace =>
+    protectedPlaceAt(workspace, item.sessionId)?.needsYouSinceMs.toInt() ?? 0,
+  _ => 0,
+};
 
 /// Whether what began waiting at [ms] has waited a day or more by [now]:
 /// its age then stands out.
@@ -2004,7 +2029,7 @@ class _Bubble extends StatelessWidget with _ItemParts {
         dmSendsOf(workspace, item).firstOrNull?.createdMs.toInt() ?? 0,
       NeedsYouKind.device =>
         pendingDeviceOf(workspace, item)?.requestedMs.toInt() ?? 0,
-      _ => 0,
+      _ => claktoryItemSince(workspace, item),
     };
     final updated =
         (item.kind == NeedsYouKind.entry || item.kind == NeedsYouKind.chat) &&
@@ -2025,14 +2050,34 @@ class _Bubble extends StatelessWidget with _ItemParts {
       ),
     );
     final phone = isPhoneLayout(context);
-    final dismissButton = ConstrainedBox(
-      // A finger's target on a touch screen.
+    final reviews = waiting && !open && showsReviewButton(entry);
+    // A finger's target on a touch screen.
+    Widget touchPill(Widget button) => ConstrainedBox(
       constraints: BoxConstraints(
         minHeight: phone ? Touch.target : 0,
         minWidth: phone ? Touch.target : 0,
       ),
-      child: Button(label: 'Dismiss', filled: true, onPressed: dismiss),
+      child: button,
     );
+    final dismissButton = touchPill(
+      Button(label: 'Dismiss', filled: true, onPressed: dismiss),
+    );
+    // Signs in, unlocks or saves the key at a click, with nothing to read
+    // first: the row says what the click does, where a chevron would say
+    // it opens.
+    final acts = waiting && item.isAction;
+    final actButton = acts
+        ? touchPill(
+            ExcludeSemantics(
+              child: Button(
+                key: const ValueKey('needs-you-act'),
+                label: needsYouActionLabel(item),
+                filled: true,
+                onPressed: () => actOnNeedsYouItem(context, item),
+              ),
+            ),
+          )
+        : null;
     // A pipe's own item asks as the pipe, beside the other side's name
     // ("Acme launch · Ana's Claktory"), and opened goes to the pipe from its
     // head.
@@ -2043,8 +2088,22 @@ class _Bubble extends StatelessWidget with _ItemParts {
                 pipe.peer.ownerName.isNotEmpty)
         ? pipePeerClaktory(pipe)
         : '';
-    final goToPipe = open && pipe != null;
-    void toPipe() => openNeedsYouItem(context, item);
+    // Opened, the row is the card's head: where it's asked from, a click
+    // away (card 1's Go to conversation), in place of a link under it.
+    final goTo = !open
+        ? null
+        : switch (item.kind) {
+            _ when item.isPipe => 'Go to pipe',
+            NeedsYouKind.entry when liaisonOf != null => 'Go to pipe',
+            NeedsYouKind.entry || NeedsYouKind.browser => 'Go to conversation',
+            NeedsYouKind.chat => 'Go to chat',
+            NeedsYouKind.providerWait
+                when _providerWait?.agentIds.isEmpty ?? false =>
+              'Go to chat',
+            NeedsYouKind.providerWait => 'Go to conversation',
+            _ => null,
+          };
+    void go() => openNeedsYouItem(context, item);
     final header = LayoutBuilder(
       builder: (context, constraints) {
         // A phone, or an iPad pane too narrow for the words: the arrow
@@ -2052,33 +2111,49 @@ class _Bubble extends StatelessWidget with _ItemParts {
         // with room, the words go under the title rather than squeezing the
         // name.
         final narrow = phone || constraints.maxWidth < 400;
-        final goToBeside = !goToPipe
+        final goToBeside = goTo == null
             ? null
             : narrow
             ? GlyphButton(
-                key: const ValueKey('needs-you-go-to-pipe'),
-                label: 'Go to pipe',
+                key: const ValueKey('needs-you-go-to'),
+                label: goTo,
                 active: false,
-                onTap: toPipe,
+                onTap: go,
                 glyph: (color) => _ArrowGlyph(color: color),
               )
             : large
             ? null
             : Button(
-                key: const ValueKey('needs-you-go-to-pipe'),
-                label: 'Go to pipe',
+                key: const ValueKey('needs-you-go-to'),
+                label: goTo,
                 filled: true,
                 glyph: (color) => _ArrowGlyph(color: color),
-                onPressed: toPipe,
+                onPressed: go,
               );
-        final goToUnder = goToPipe && !narrow && large;
-        return Semantics(
+        final goToUnder = goTo != null && !narrow && large;
+        // A closed review row's own Review, one click to the file; under
+        // the title at large text, or in a pane too narrow beside it (a
+        // phone's list keeps it beside, as a pill).
+        final pill = dismissable
+            ? dismissButton
+            : reviews
+            ? ReviewRowButton(item: item, entry: entry!)
+            : actButton;
+        final answeredUnder = !waiting && (large || goToBeside != null);
+        final pillUnder =
+            large || (reviews && !phone && constraints.maxWidth < 400);
+        final row = Semantics(
           // Its own element, which VoiceOver's focus can be put on.
           container: true,
           button: true,
-          expanded: open,
+          expanded: item.isAction ? null : open,
           customSemanticsActions: dismissable
               ? {const CustomSemanticsAction(label: 'Dismiss'): dismiss}
+              : reviews
+              ? {
+                  const CustomSemanticsAction(label: 'Review'): () =>
+                      openReviewOf(context, item, entry!),
+                }
               : null,
           child: Pressable(
             onTap: onToggle,
@@ -2096,11 +2171,12 @@ class _Bubble extends StatelessWidget with _ItemParts {
                   // Who asks is said once, by the line beside it (Zucchero
                   // 48776: "Lea, Lea, Project Manager").
                   ExcludeSemantics(
+                    // Opened, a head's 28: who asks, over its card.
                     child: SizedBox.square(
-                      dimension: 24,
+                      dimension: open ? 28 : 24,
                       child: Center(
                         child: agent != null
-                            ? AgentCharacter(agent: agent, size: 24)
+                            ? AgentCharacter(agent: agent, size: open ? 28 : 24)
                             : item.kind == NeedsYouKind.providerWait
                             // The provider's own circle, its ring as full as it is.
                             ? switch (_providerWait) {
@@ -2238,7 +2314,9 @@ class _Bubble extends StatelessWidget with _ItemParts {
                             ),
                           ),
                         ),
-                        if (what.isNotEmpty)
+                        // Opened, a card that says what it asks itself
+                        // has its title once, there.
+                        if (what.isNotEmpty && !(open && _titledCard))
                           Text.rich(
                             FindHighlight.markText(
                               context,
@@ -2254,38 +2332,40 @@ class _Bubble extends StatelessWidget with _ItemParts {
                             // Dismiss pill, a proposal's title runs to 3 lines.
                             maxLines: large
                                 ? null
-                                : (open || (phone && dismissable) ? 3 : 2),
+                                : (open || (phone && (dismissable || reviews))
+                                      ? 3
+                                      : 2),
                             overflow: large ? null : TextOverflow.ellipsis,
                           ),
                         // At large text, the pill under the title: beside it
                         // there's no room.
-                        if (large && dismissable) ...[
+                        if (pillUnder && pill != null) ...[
                           const SizedBox(height: Space.xs),
-                          dismissButton,
+                          pill,
                         ],
                         if (goToUnder) ...[
                           const SizedBox(height: Space.xs),
                           Button(
-                            key: const ValueKey('needs-you-go-to-pipe'),
-                            label: 'Go to pipe',
+                            key: const ValueKey('needs-you-go-to'),
+                            label: goTo,
                             filled: true,
                             glyph: (color) => _ArrowGlyph(color: color),
-                            onPressed: toPipe,
+                            onPressed: go,
                           ),
                         ],
-                        // At large text, under what it asked: beside it
-                        // there's no room.
-                        if (large && !waiting) answered,
+                        // At large text, or beside Go to, under what it
+                        // asked: beside it there's no room.
+                        if (answeredUnder) answered,
                       ],
                     ),
                   ),
                   const SizedBox(width: Space.s),
-                  if (dismissable && !large)
+                  if (pill != null && !pillUnder)
                     Padding(
                       padding: const EdgeInsets.only(right: Space.s),
-                      child: dismissButton,
+                      child: pill,
                     )
-                  else if (waiting || large)
+                  else if (waiting || answeredUnder)
                     const SizedBox.shrink()
                   else
                     Padding(
@@ -2297,15 +2377,16 @@ class _Bubble extends StatelessWidget with _ItemParts {
                       padding: const EdgeInsets.only(right: Space.s),
                       child: goToBeside,
                     ),
-                  AnimatedRotation(
-                    turns: open ? 0.25 : 0,
-                    duration: Motion.fast,
-                    curve: Curves.easeOut,
-                    child: Chevron(
-                      color: hovered ? palette.textMuted : palette.textFaint,
-                      down: false,
+                  if (!item.isAction)
+                    AnimatedRotation(
+                      turns: open ? 0.25 : 0,
+                      duration: Motion.fast,
+                      curve: Curves.easeOut,
+                      child: Chevron(
+                        color: hovered ? palette.textMuted : palette.textFaint,
+                        down: false,
+                      ),
                     ),
-                  ),
                   if (!waiting) ...[
                     const SizedBox(width: Space.xs),
                     _RemoveAnswered(
@@ -2322,6 +2403,16 @@ class _Bubble extends StatelessWidget with _ItemParts {
               ),
             ),
           ),
+        );
+        if (!acts) return row;
+        // One button, read as what it does, then why.
+        return Semantics(
+          container: true,
+          button: true,
+          label: '${needsYouActionLabel(item).replaceAll('…', '')}. $what',
+          onTap: () => actOnNeedsYouItem(context, item),
+          excludeSemantics: true,
+          child: row,
         );
       },
     );
@@ -2351,64 +2442,38 @@ class _Bubble extends StatelessWidget with _ItemParts {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    NeedsYouCard(
-                      item: item,
-                      entry: entry,
-                      message: message,
-                      failed: failed,
-                      workspace: workspace,
+                    // The row above is its head: the card has no frame
+                    // or eyebrow of its own.
+                    UnderHead(
+                      child: NeedsYouCard(
+                        item: item,
+                        entry: entry,
+                        message: message,
+                        failed: failed,
+                        workspace: workspace,
+                      ),
                     ),
-                    // A move's card is all there is to it, and a device's
-                    // and keeping the Mac awake's, and a message to a
-                    // friend's has Go to chat on it.
-                    // A pipe's goes to it from its head.
-                    if (!item.isPipe &&
-                        item.kind != NeedsYouKind.move &&
-                        item.kind != NeedsYouKind.device &&
-                        item.kind != NeedsYouKind.keepAwake &&
-                        item.kind != NeedsYouKind.backendService &&
-                        item.kind != NeedsYouKind.lidStuck &&
-                        item.kind != NeedsYouKind.protectedPlace &&
-                        item.kind != NeedsYouKind.join &&
-                        item.kind != NeedsYouKind.dmSend) ...[
+                    // The checklist item the card asks about, glowing in
+                    // its checklist beside the conversation.
+                    if (_cardItems.firstOrNull case final about?) ...[
                       const SizedBox(height: Space.s),
-                      Wrap(
-                        spacing: Space.l,
-                        children: [
-                          _OpenLink(
-                            label: switch (item.kind) {
-                              NeedsYouKind.entry when liaisonOf != null =>
-                                'Go to pipe',
-                              NeedsYouKind.entry ||
-                              NeedsYouKind.browser => 'Go to conversation',
-                              NeedsYouKind.chat => 'Go to chat',
-                              NeedsYouKind.providerWait
-                                  when _providerWait?.agentIds.isEmpty ??
-                                      false =>
-                                'Go to chat',
-                              NeedsYouKind.providerWait => 'Go to conversation',
-                              _ => 'Go to pipe',
-                            },
-                            onTap: () => openNeedsYouItem(context, item),
-                          ),
-                          // The checklist item the card asks about, glowing
-                          // in its checklist beside the conversation.
-                          if (_cardItems.firstOrNull case final about?)
-                            _OpenLink(
-                              label: 'Show in checklist',
-                              onTap: () {
-                                final backend = AppScope.of(context);
-                                AppScope.closePage(context);
-                                fireAndLog(
-                                  showChecklistItem(
-                                    backend,
-                                    about.checklistAgentId,
-                                    about.item.item,
-                                  ),
-                                );
-                              },
-                            ),
-                        ],
+                      Align(
+                        alignment: AlignmentDirectional.centerStart,
+                        child: Button(
+                          label: 'Show in checklist',
+                          filled: true,
+                          onPressed: () {
+                            final backend = AppScope.of(context);
+                            AppScope.closePage(context);
+                            fireAndLog(
+                              showChecklistItem(
+                                backend,
+                                about.checklistAgentId,
+                                about.item.item,
+                              ),
+                            );
+                          },
+                        ),
                       ),
                     ],
                   ],
@@ -2571,6 +2636,19 @@ mixin _ItemParts {
 
   ProviderWait? get _providerWait => providerWaitOf(workspace, item.providerId);
 
+  /// Whether its card, opened, shows what it asks as its own title.
+  bool get _titledCard => switch (item.kind) {
+    NeedsYouKind.entry ||
+    NeedsYouKind.chat ||
+    NeedsYouKind.pipeApproval ||
+    NeedsYouKind.pipeIdentity ||
+    NeedsYouKind.pipeLoop ||
+    NeedsYouKind.pipeHeld ||
+    NeedsYouKind.pipeUnanswered ||
+    NeedsYouKind.device => true,
+    _ => false,
+  };
+
   MoveStatus get _move =>
       moveStatusOf(workspace.hasMove() ? workspace.move : null);
 
@@ -2596,6 +2674,25 @@ mixin _ItemParts {
   /// liaison, which asks as its pipe's.
   String get _role {
     final agent = _agent;
+    switch (item.kind) {
+      // Claktory's own: what about it, beside its name ("Claude · usage
+      // limit", "Anthropic · Matt's account"); the secrets and their key
+      // name the Claktory they're on when it has a name of its own, since
+      // each has its own key.
+      case NeedsYouKind.providerWait:
+        final wait = providerWaitOf(workspace, item.providerId);
+        return wait == null
+            ? ''
+            : wait.credit
+            ? 'out of credit'
+            : 'usage limit';
+      case NeedsYouKind.signIn:
+        return signInOf(workspace, item)?.account.label.trim() ?? '';
+      case NeedsYouKind.vault || NeedsYouKind.recoveryKey:
+        final name = workspace.settings.name.trim();
+        return name.isEmpty ? '' : nameInText(name);
+      default:
+    }
     if (agent == null || _liaisonOf != null) return '';
     return switch (item.kind) {
       NeedsYouKind.entry ||
@@ -2624,27 +2721,26 @@ mixin _ItemParts {
     final pipe = _pipe;
     final liaisonOf = _liaisonOf;
     final signIn = signInOf(workspace, item);
+    // Claktory's own requests name what they're about, as an agent's name
+    // its agent: the provider, the secrets, this Mac, the place.
     final who = item.kind == NeedsYouKind.providerWait
-        ? providerWaitOf(workspace, item.providerId)?.title ?? ''
+        ? providerWaitOf(workspace, item.providerId)?.providerName ??
+              'Usage limit'
         : item.kind == NeedsYouKind.signIn
-        ? 'Sign in to ${signIn?.provider.name ?? 'your provider'} again'
+        ? signIn?.provider.name ?? 'Sign in again'
         : item.kind == NeedsYouKind.vault
-        // Named, since each Claktory has its own key, even on one account
-        // (Matt's two Claktories, Bruno 45499).
-        ? 'Unlock the secrets on ${claktoryNameInText(backend)} with its '
-              'recovery key'
+        ? 'Secrets'
         : item.kind == NeedsYouKind.recoveryKey
-        ? 'Save the recovery key for ${claktoryNameInText(backend)}'
+        ? 'Recovery key'
         : item.kind == NeedsYouKind.device
         ? 'Allow a new device?'
-        : item.kind == NeedsYouKind.keepAwake
-        ? keepAwakeTitle
-        : item.kind == NeedsYouKind.backendService
-        ? backendServiceTitle
-        : item.kind == NeedsYouKind.lidStuck
-        ? lidClosedStuck(backend)
+        : item.kind == NeedsYouKind.keepAwake ||
+              item.kind == NeedsYouKind.backendService ||
+              item.kind == NeedsYouKind.lidStuck
+        ? thisComputerHead(backend)
         : item.kind == NeedsYouKind.protectedPlace
-        ? protectedPlaceTitle(protectedPlaceAt(workspace, item.sessionId))
+        ? protectedPlaceAt(workspace, item.sessionId)?.name ??
+              protectedPlaceTitle(null)
         : item.kind == NeedsYouKind.join
         ? joinWords(backend, item.sessionId).who
         : item.isAlert
@@ -2677,7 +2773,7 @@ mixin _ItemParts {
             ? 'Waiting for your approval'
             : '${pipePeerName(pipe, start: true)} wants to connect';
       case NeedsYouKind.pipeLoop:
-        return 'Paused: agents kept talking on their own';
+        return pipeLoopTitle;
       case NeedsYouKind.pipeIdentity:
         return pipe == null
             ? 'Another account now'
@@ -2709,12 +2805,10 @@ mixin _ItemParts {
         return why.isEmpty ? 'Agents are waiting for your secrets.' : why;
       case NeedsYouKind.recoveryKey:
         // Never shown or saved on Windows (approve_elsewhere.dart): the
-        // row says where (Hermes 53678).
+        // row says where.
         return approvesElsewhere
-            ? 'Your way back into your secrets if you ever lose access. '
-                  'To save it, use your phone, tablet or Mac.'
-            : 'Your way back into your secrets if you ever lose access. '
-                  'Save it in a password manager, then confirm you have it.';
+            ? '$recoveryKeyLine To save it, use your phone, tablet or Mac.'
+            : recoveryKeyLine;
       case NeedsYouKind.dmSend:
         return dmSendSummary(workspace, item);
       case NeedsYouKind.providerWait:
@@ -2725,25 +2819,23 @@ mixin _ItemParts {
         return device == null
             ? 'No longer waiting'
             : '${deviceCallingItself(device)} wants to connect';
+      // Under its head, the question once; opened, the card says the rest.
       case NeedsYouKind.keepAwake:
         final keep = workspace.keepAwake;
-        return keep.ask
-            ? keepAwakeSummary(backend)
-            : keepAwakeAnswered(backend, keep);
+        return keep.ask ? keepAwakeTitle : keepAwakeAnswered(backend, keep);
       case NeedsYouKind.backendService:
         return backendByHand(workspace)
-            ? backendServiceSummary(workspace.backendService)
+            ? backendServiceTitle
             : 'Claktory runs in the background again.';
       case NeedsYouKind.lidStuck:
-        final keep = workspace.keepAwake;
-        final fix = keep.lidClosedFix.replaceAll('`', '');
-        return keep.lidClosed != LidClosedState.LID_CLOSED_STUCK || fix.isEmpty
+        return workspace.keepAwake.lidClosed != LidClosedState.LID_CLOSED_STUCK
             ? 'It can sleep again.'
-            : fix;
+            : lidClosedStuck(backend);
       case NeedsYouKind.protectedPlace:
-        return protectedPlaceSummary(
-          protectedPlaceAt(workspace, item.sessionId),
-        );
+        final place = protectedPlaceAt(workspace, item.sessionId);
+        return place != null && place.needsYou
+            ? protectedPlaceTitle(place)
+            : protectedPlaceSummary(place);
       case NeedsYouKind.join:
         return joinWords(backend, item.sessionId).what;
       case NeedsYouKind.browser:
@@ -2780,6 +2872,21 @@ class _Words with _ItemParts {
 String needsYouRole(Workspace workspace, NeedsYouItem item) =>
     _Words(item, workspace)._role;
 
+/// What the recovery key is for, on its row.
+const recoveryKeyLine = "It opens your secrets if you ever can't.";
+
+/// Who asks for this computer's own requests (keep it awake, the
+/// background service, the lid): this Mac, or the Claktory's name when
+/// this device shows another computer's.
+String thisComputerHead(Backend backend) {
+  if (!backend.localBackend || backend.target != null) {
+    return claktoryName(backend);
+  }
+  return backend.workspace.workspace.keepAwake.laptop
+      ? 'This MacBook'
+      : 'This Mac';
+}
+
 /// [who] ([needsYouWords]) cut where its agent's role goes beside its
 /// name (§3.10): "June" + "Project Manager" + " · 3 alerts". With no role
 /// to show, [who] whole and nothing beside it.
@@ -2789,6 +2896,10 @@ String needsYouRole(Workspace workspace, NeedsYouItem item) =>
   String who,
 ) {
   final role = needsYouRole(workspace, item);
+  // Claktory's own: [who] is all the name.
+  if (item.agentId.isEmpty && role.isNotEmpty && !item.isAlert) {
+    return (name: who, role: role, after: '');
+  }
   final name = workspace.agents
       .where((agent) => agent.id == item.agentId)
       .firstOrNull
@@ -2889,7 +3000,7 @@ class NeedsYouCard extends StatelessWidget with _ItemParts {
             color: failed == null ? null : palette.danger,
           );
         }
-        return PipeMessageView(pipe: pipe, message: message);
+        return PipeHeldCard(pipe: pipe, message: message);
       case NeedsYouKind.pipeUnanswered:
         final message = this.message;
         if (pipe == null) return line('This pipe was deleted.');
@@ -2899,26 +3010,7 @@ class NeedsYouCard extends StatelessWidget with _ItemParts {
             color: failed == null ? null : palette.danger,
           );
         }
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            PipeMessageView(pipe: pipe, message: message),
-            // Answered by no agent until one leads the pipe.
-            if (pipe.leadId.isEmpty &&
-                pipe.state != PipeState.PIPE_STATE_CLOSED) ...[
-              const SizedBox(height: Space.s),
-              line(pipeChooseLead),
-              const SizedBox(height: Space.xs),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: Button(
-                  label: 'Pipe settings…',
-                  onPressed: () => showPipeSettings(context, pipe),
-                ),
-              ),
-            ],
-          ],
-        );
+        return PipeUnansweredCard(pipe: pipe, message: message);
       case NeedsYouKind.signIn ||
           NeedsYouKind.vault ||
           NeedsYouKind.recoveryKey:
@@ -2933,12 +3025,36 @@ class NeedsYouCard extends StatelessWidget with _ItemParts {
         if (!keep.ask) {
           return line(keepAwakeAnswered(AppScope.of(context), keep));
         }
-        return const KeepAwakeCard();
+        // What a yes does, then the answers; the question is its head's.
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              keepAwakeSummary(AppScope.of(context)),
+              style: TypeScale.of(context).body
+                  .copyWith(color: palette.textMuted),
+            ),
+            const SizedBox(height: Space.s),
+            const KeepAwakeCard(),
+          ],
+        );
       case NeedsYouKind.backendService:
         if (!backendByHand(workspace)) {
           return line('Claktory runs in the background again.');
         }
-        return const BackendServiceRestore();
+        final service = workspace.backendService;
+        if (service.canRestore || service.restoring) {
+          return const BackendServiceRestore();
+        }
+        // With no Restore, the way it's repaired.
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const BackendServiceRestore(),
+            const SizedBox(height: Space.s),
+            line(backendServiceSummary(service), color: palette.textMuted),
+          ],
+        );
       case NeedsYouKind.lidStuck:
         final keep = workspace.keepAwake;
         if (keep.lidClosed != LidClosedState.LID_CLOSED_STUCK) {
@@ -2949,7 +3065,20 @@ class NeedsYouCard extends StatelessWidget with _ItemParts {
         final place = protectedPlaceAt(workspace, item.sessionId);
         if (place == null) return line('No longer needs you.');
         if (!place.needsYou) return line(protectedPlaceEnded(place));
-        return ProtectedPlaceCard(place: place);
+        if (place.text.isEmpty) return ProtectedPlaceCard(place: place);
+        // What it keeps from whom, then the answers.
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              place.text,
+              style: TypeScale.of(context).body
+                  .copyWith(color: palette.textMuted),
+            ),
+            const SizedBox(height: Space.s),
+            ProtectedPlaceCard(place: place),
+          ],
+        );
       case NeedsYouKind.join:
         // It says how it ended itself.
         return AccountJoinCard(id: item.sessionId);
@@ -2957,14 +3086,14 @@ class NeedsYouCard extends StatelessWidget with _ItemParts {
         final move = _move;
         if (!MoveConfirmCard.shows(move)) {
           if (!move.active) return line('This move ended.');
-          // Follow it: General, at the move (Lucy's Settings spec §5).
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              line('This move is under way.'),
-              _OpenLink(
+          // Follow it: General, at the move.
+          return CardRow(
+            line: CardLine('This move is under way.', color: palette.textMuted),
+            quiet: [
+              Button(
                 label: 'Follow it',
-                onTap: () => AppScope.openSettingsAt(
+                filled: true,
+                onPressed: () => AppScope.openSettingsAt(
                   context,
                   'general',
                   setting: 'move',
@@ -2984,22 +3113,18 @@ class NeedsYouCard extends StatelessWidget with _ItemParts {
         // Never its text here: it's read and sent only in the chat, where
         // Send and Don't send sit above the box. Go to chat goes there in
         // one tap: opening it is the action.
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            line(
-              sends.length > 1
-                  ? 'Read them in the chat, then send them there.'
-                  : 'Read it in the chat, then send it there.',
-              color: palette.textMuted,
-            ),
-            const SizedBox(height: Space.s),
-            Button(
-              label: 'Go to chat',
-              primary: true,
-              onPressed: () => openNeedsYouItem(context, item),
-            ),
-          ],
+        return CardRow(
+          line: CardLine(
+            sends.length > 1
+                ? 'Read them in the chat, then send them there.'
+                : 'Read it in the chat, then send it there.',
+            color: palette.textMuted,
+          ),
+          primary: Button(
+            label: 'Go to chat',
+            primary: true,
+            onPressed: () => openNeedsYouItem(context, item),
+          ),
         );
       case NeedsYouKind.device:
         // Keyed by the device, so how it ended stays once it's gone.
@@ -3204,52 +3329,6 @@ class _ArrowPainter extends CustomPainter {
   bool shouldRepaint(_ArrowPainter old) => old.color != color;
 }
 
-/// A quiet link under an open bubble's card.
-class _OpenLink extends StatelessWidget {
-  const _OpenLink({required this.label, required this.onTap});
-
-  final String label;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = Palette.of(context);
-    // Underlined at rest, so it reads as something to click before the
-    // pointer finds it, and where there's no pointer at all; a finger's
-    // height on a touch screen.
-    return Semantics(
-      button: true,
-      child: Pressable(
-        onTap: onTap,
-        builder: (context, hovered) {
-          final color = hovered ? palette.text : palette.textMuted;
-          return ConstrainedBox(
-            constraints: BoxConstraints(
-              minHeight: touchFirst(context) ? Metrics.of(context).target : 0,
-            ),
-            child: Align(
-              alignment: AlignmentDirectional.centerStart,
-              widthFactor: 1,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: Space.xs),
-                child: Text(
-                  label,
-                  style: TypeScale.of(context).caption.copyWith(
-                    color: color,
-                    fontWeight: FontWeight.w500,
-                    decoration: TextDecoration.underline,
-                    decorationColor: color,
-                  ),
-                ),
-              ),
-            ),
-          );
-        },
-      ),
-    );
-  }
-}
-
 /// What a waiting card in [entry] asks, in a line; [agentId] is whose
 /// conversation shows it. It names a decision in an agent's or a device's
 /// words, so what reorders them shows by its code (proseCodes, Fugo).
@@ -3372,6 +3451,11 @@ class NeedsYouChip extends StatefulWidget {
   /// dropping them down under the chip.
   final VoidCallback? onOpen;
 
+  /// Folds the drop-down [context] sits in, if it's open: something in it
+  /// opened elsewhere (a file as a pane), which the drop-down would cover.
+  static void foldAround(BuildContext context) =>
+      context.findAncestorStateOfType<_NeedsYouChipState>()?._foldIfOpen();
+
   @override
   State<NeedsYouChip> createState() => _NeedsYouChipState();
 }
@@ -3411,6 +3495,10 @@ class _NeedsYouChipState extends State<NeedsYouChip> {
     }
     _beforeClick = null;
     setState(() => _open = !_open);
+  }
+
+  void _foldIfOpen() {
+    if (_open && widget.onOpen == null) _toggle();
   }
 
   @override

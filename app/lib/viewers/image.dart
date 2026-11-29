@@ -721,9 +721,10 @@ class _ImageViewerState extends State<ImageViewer>
                     primaryKey(LogicalKeyboardKey.add): _zoomIn,
                     primaryKey(LogicalKeyboardKey.minus): _zoomOut,
                     primaryKey(LogicalKeyboardKey.digit0): _fitNow,
-                    const SingleActivator(LogicalKeyboardKey.escape): () {
-                      if (_marking) _toggleMarking();
-                    },
+                    // Picking a spot, Esc stops it; otherwise it's the page's.
+                    if (_marking)
+                      const SingleActivator(LogicalKeyboardKey.escape):
+                          _toggleMarking,
                   },
                   child: Focus(
                     focusNode: _focus,

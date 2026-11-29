@@ -172,7 +172,7 @@ pub(crate) fn pipes(mut child: tokio::process::Child, signer: Option<Signer>) ->
 }
 
 /// The runner's frames, each checked against its cap before it's read.
-async fn frames_out(mut stdout: tokio::process::ChildStdout, from_runner: mpsc::Sender<(Channel, Vec<u8>)>) {
+pub(crate) async fn frames_out(mut stdout: impl tokio::io::AsyncRead + Unpin, from_runner: mpsc::Sender<(Channel, Vec<u8>)>) {
     loop {
         let mut head = [0u8; wire::HEADER];
         if stdout.read_exact(&mut head).await.is_err() {

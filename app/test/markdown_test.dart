@@ -140,7 +140,11 @@ Heading
       Directionality(
         textDirection: TextDirection.ltr,
         child: MediaQuery(
-          data: MediaQueryData(platformBrightness: brightness),
+          // A computer's window: by touch, links have no underline.
+          data: MediaQueryData(
+            platformBrightness: brightness,
+            size: const Size(1200, 900),
+          ),
           child: Overlay(initialEntries: [OverlayEntry(builder: (_) => child)]),
         ),
       ),

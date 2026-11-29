@@ -281,6 +281,32 @@ void main() {
       );
     });
 
+    testWidgets("a task on another computer says its output can't show "
+        'here yet', (tester) async {
+      final snapshot = tasksWorkspace()
+        ..computers.add(
+          Computer(
+            id: 'c1',
+            name: 'build-box',
+            state: ComputerState.COMPUTER_STATE_CONNECTED,
+          ),
+        );
+      snapshot.agents.first.computerId = 'c1';
+      final harness = Harness(snapshot);
+      harness.backend.extensionView.apply(
+        tasksView([_task(startedAgo: const Duration(seconds: 10))]),
+      );
+      await harness.show(tester);
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.tap(inPanel(find.text('npm run dev')));
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(
+        inPanel(find.text("On build-box: its output can't show here yet")),
+        findsOneWidget,
+      );
+      expect(inPanel(find.text('No output yet')), findsNothing);
+    });
+
     testWidgets('a running task ticks', (tester) async {
       final made = DateTime.now();
       await show(tester, [_task(startedAgo: const Duration(seconds: 10))]);

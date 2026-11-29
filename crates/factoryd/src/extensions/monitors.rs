@@ -15,7 +15,7 @@
 //! app.
 
 mod overview;
-mod run;
+pub(crate) mod run;
 pub(crate) mod when;
 
 use std::fmt::Write as _;
@@ -179,6 +179,10 @@ pub(crate) struct Cursor {
     /// A watch's process group while it runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    /// The computer a watch's process runs on, for an agent placed on one:
+    /// its worker keeps the process, and `pid` stays unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computer: Option<String>,
     /// When the watch's process started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<i64>,
@@ -205,6 +209,14 @@ pub(crate) struct Cursor {
     /// shows up open was opened meanwhile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pipes_seen_at: Option<i64>,
+}
+
+impl Cursor {
+    /// Its watch's process stopped, wherever it ran.
+    pub(crate) fn stopped(&mut self) {
+        self.pid = None;
+        self.computer = None;
+    }
 }
 
 /// A monitor as it is now.
@@ -302,7 +314,7 @@ pub(crate) struct New {
 }
 
 /// Adds monitors, all or none; returns their ids.
-pub(crate) fn add(store: &Store, actor: &str, monitors: &[New], now: i64) -> rusqlite::Result<Vec<u32>> {
+pub(crate) fn add(store: &Store, redactor: &factory_agent::Redactor, actor: &str, monitors: &[New], now: i64) -> rusqlite::Result<Vec<u32>> {
     let mut db = store.db();
     let transaction = db.transaction()?;
     let mut ids = Vec::new();
@@ -329,7 +341,7 @@ pub(crate) fn add(store: &Store, actor: &str, monitors: &[New], now: i64) -> rus
                 monitor.when.kind()
             ],
         )?;
-        record(&transaction, &monitor.agent, id, now, actor, "created", &monitor.when.describe(now))?;
+        record(&transaction, &monitor.agent, id, now, actor, "created", &monitor.when.describe(redactor, now))?;
         ids.push(id);
     }
     transaction.commit()?;
@@ -402,6 +414,31 @@ pub(crate) fn waiting(store: &Store, agent: &str, id: u32) -> rusqlite::Result<b
         )
         .optional()
         .map(|found| found.is_some())
+}
+
+/// An agent moved to another computer, or home: its watches' processes
+/// stop where they ran and start again where it is now, and its files
+/// monitors look at the files there afresh.
+pub(crate) fn moved(factory: &Factory, agent: &str) -> rusqlite::Result<()> {
+    let _processes = factory.monitors.processes();
+    let now = factory.monitors.now();
+    for mut monitor in query(&factory.store, &Query { agent: Some(agent), ..Query::default() })? {
+        match monitor.when {
+            When::Watch { .. } => {
+                run::stop_process(factory, &monitor);
+                monitor.cursor.stopped();
+                monitor.cursor.offset = 0;
+                save(&factory.store, &monitor, now, "", None, false)?;
+                run::forget_live(factory, &monitor);
+            }
+            When::Files { .. } => {
+                let _ = std::fs::remove_file(run::baseline_path(factory, &monitor));
+                run::forget_live(factory, &monitor);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// An agent is gone: its monitors go, and their processes stop.
@@ -498,7 +535,7 @@ impl Extension for Monitors {
             tracing::error!(%error, "could not read monitors for the panel");
             Default::default()
         });
-        let monitors = monitors.iter().map(|monitor| to_proto(monitor, now)).collect();
+        let monitors = monitors.iter().map(|monitor| to_proto(&factory.redaction.current(), monitor, now)).collect();
         Some(v1::ExtensionView {
             extension_id: ID.to_owned(),
             agent_id: agent.to_owned(),
@@ -508,7 +545,7 @@ impl Extension for Monitors {
     }
 }
 
-fn to_proto(monitor: &Monitor, now: i64) -> v1::Monitor {
+fn to_proto(redactor: &factory_agent::Redactor, monitor: &Monitor, now: i64) -> v1::Monitor {
     let state = match monitor.status {
         Status::Active => v1::MonitorState::Active,
         Status::Paused => v1::MonitorState::Paused,
@@ -521,7 +558,7 @@ fn to_proto(monitor: &Monitor, now: i64) -> v1::Monitor {
         id: monitor.id,
         name: monitor.name.clone(),
         prompt: monitor.prompt.clone(),
-        when: monitor.when.describe(now),
+        when: monitor.when.describe(redactor, now),
         kind: monitor.when.kind().to_owned(),
         state: state.into(),
         reason: monitor.reason.clone(),
@@ -678,7 +715,11 @@ fn add_monitors(factory: &Arc<Factory>, asker: &str, wanted: Vec<AddOne>) -> Res
             if prompt.is_empty() || prompt.chars().count() > MAX_PROMPT {
                 return Err(fail(format!("prompt must be 1 to {MAX_PROMPT} characters; got {}.", prompt.chars().count())));
             }
-            let folder = crate::runner::places(&factory.home, &inner.config, config, &[]).folder;
+            // Its paths are where it works: on its computer when it's on one.
+            let folder = match factory.computers.there(factory, &config.id) {
+                Some(there) => crate::computers::calls::places(factory, &there, &inner.config, config).folder,
+                None => crate::runner::places(&factory.home, &inner.config, config, &[]).folder,
+            };
             let (mut when, next_due) = when::parse(&one.when, &folder, now).map_err(fail)?;
             if let When::Pipes { pipes: names, .. } = &mut when {
                 *names = resolve_pipes(&pipes, &inner.config, asker, config, names).map_err(fail)?;
@@ -733,7 +774,7 @@ fn add_monitors(factory: &Arc<Factory>, asker: &str, wanted: Vec<AddOne>) -> Res
             return Err(format!("{whose} {running} watch monitors; at most {MAX_WATCHES}, since each runs a process. Nothing was added."));
         }
     }
-    let ids = add(&factory.store, asker, &new, now).map_err(db_error)?;
+    let ids = add(&factory.store, &factory.redaction.current(), asker, &new, now).map_err(db_error)?;
     // They keep the device the run that made them was asked from.
     if let Some(origin) = crate::activity::origin::of_run(factory, asker) {
         let name = factory.lock().config.agent(asker).map_or_else(|| asker.to_owned(), |agent| agent.name.clone());
@@ -756,7 +797,7 @@ fn add_monitors(factory: &Arc<Factory>, asker: &str, wanted: Vec<AddOne>) -> Res
             (When::Files { .. } | When::Pipes { .. }, _) => "; watching from now".to_owned(),
             _ => "; starting it now".to_owned(),
         };
-        let schedule = monitor.when.describe(now);
+        let schedule = monitor.when.describe(&factory.redaction_for(asker).current(), now);
         lines.push(format!("Added m{id}{whose} \"{}\": {schedule}{first}.", monitor.name));
         let mut shown = json!({"id": format!("m{id}"), "agent": monitor.agent, "name": monitor.name, "schedule": schedule});
         if let Some(due) = monitor.next_due {
@@ -838,7 +879,8 @@ fn list(factory: &Factory, agent: &str, all: bool) -> Result<(String, usize), St
     let ended_since = all.then_some(now - ENDED_LISTED_MS);
     let monitors = query(&factory.store, &Query { agent: Some(agent), ended_since, ..Query::default() }).map_err(db_error)?;
     let person = factory.lock().config.person().to_owned();
-    let mut lines: Vec<String> = monitors.iter().map(|monitor| line(monitor, agent, &person, now)).collect();
+    let redactor = factory.redaction_for(agent).current();
+    let mut lines: Vec<String> = monitors.iter().map(|monitor| line(&redactor, monitor, agent, &person, now)).collect();
     lines.extend(builtins(&factory.store, &factory.lock().config, agent).map_err(db_error)?);
     if lines.is_empty() {
         return Ok(("No monitors.".to_owned(), 0));
@@ -852,12 +894,13 @@ pub(crate) fn lines(factory: &Factory, agent: &str) -> Result<Vec<String>, Strin
     let now = factory.monitors.now();
     let monitors = query(&factory.store, &Query { agent: Some(agent), ..Query::default() }).map_err(db_error)?;
     let person = factory.lock().config.person().to_owned();
-    Ok(monitors.iter().map(|monitor| line(monitor, agent, &person, now)).collect())
+    let redactor = factory.redaction_for(agent).current();
+    Ok(monitors.iter().map(|monitor| line(&redactor, monitor, agent, &person, now)).collect())
 }
 
 /// "m3 deploy check — check `gh run view…` every 5m, fires on match \"success\" · next 14:10 · fired 0".
-fn line(monitor: &Monitor, agent: &str, person: &str, now: i64) -> String {
-    let mut line = format!("m{} {} — {}", monitor.id, monitor.name, monitor.when.describe(now));
+fn line(redactor: &factory_agent::Redactor, monitor: &Monitor, agent: &str, person: &str, now: i64) -> String {
+    let mut line = format!("m{} {} — {}", monitor.id, monitor.name, monitor.when.describe(redactor, now));
     match monitor.status {
         Status::Active => {
             if let Some(due) = monitor.next_due {
@@ -995,13 +1038,13 @@ pub(crate) fn change(factory: &Arc<Factory>, agent: &str, actor: &str, changes: 
                 run::stop_process(factory, &monitor);
                 monitor.status = Status::Paused;
                 monitor.reason = by.clone();
-                monitor.cursor.pid = None;
+                monitor.cursor.stopped();
             }
             Action::Cancel => {
                 run::stop_process(factory, &monitor);
                 monitor.status = Status::Cancelled;
                 monitor.reason = by.clone();
-                monitor.cursor.pid = None;
+                monitor.cursor.stopped();
             }
             Action::Resume => {
                 monitor.status = Status::Active;

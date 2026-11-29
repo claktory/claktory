@@ -78,8 +78,9 @@ void main() {
       '"Restarting…" until the app is back, and the item goes', (tester) async {
     final harness = await _needsYou(tester, _byHand());
     expect(find.text(_reason), findsOneWidget);
+    // The question once, under its head; Restore says the rest.
     expect(
-      find.text('Restore it so it starts again by itself.'),
+      find.text("Claktory isn't running in the background"),
       findsOneWidget,
     );
     // No conversation: the card is all there is.

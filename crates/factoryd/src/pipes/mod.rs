@@ -121,6 +121,16 @@ pub(crate) const SHARE_LINES: &str = "
 ALTER TABLE pipe_messages ADD COLUMN share TEXT NOT NULL DEFAULT '';
 ";
 
+/// The migration that binds an allowed use of secrets to what it runs as
+/// well as its command: the folder it runs in and a digest of the script
+/// files it runs (`agents::bound`), and seals it with the vault's key
+/// (`mac`), so a row written outside Claktory allows nothing.
+pub(crate) const BOUND: &str = "
+ALTER TABLE pipe_secret_approvals ADD COLUMN folder TEXT NOT NULL DEFAULT '';
+ALTER TABLE pipe_secret_approvals ADD COLUMN scripts TEXT NOT NULL DEFAULT '';
+ALTER TABLE pipe_secret_approvals ADD COLUMN mac BLOB;
+";
+
 /// A pipe's state, as `v1::PipeState`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -750,7 +760,7 @@ impl Author {
         }
     }
 
-    fn parse(text: &str) -> Author {
+    pub(crate) fn parse(text: &str) -> Author {
         match text {
             "their_agent" => Author::TheirAgent,
             "their_person" => Author::TheirPerson,
@@ -1020,6 +1030,26 @@ fn sent_back(factory: &Factory, pipe: &str, seq: u64) {
         shown(factory, pipe, &message);
     }
     factory.broadcast_workspace(&factory.lock());
+}
+
+/// Claims held message `seq` of `pipe` for one decision: moves it from
+/// `from` to `to` only while it's still `from`, so of two decisions that
+/// cross (two devices, or the person and its agent taking it back) only
+/// one acts. False: another got there first.
+fn claim(factory: &Factory, pipe: &str, seq: u64, from: MessageState, to: MessageState) -> bool {
+    factory
+        .store
+        .db()
+        .execute(
+            "UPDATE pipe_messages SET state = ?4 WHERE pipe = ?1 AND seq = ?2 AND state = ?3",
+            params![pipe, i64::try_from(seq).unwrap_or(i64::MAX), from.as_str(), to.as_str()],
+        )
+        .is_ok_and(|claimed| claimed == 1)
+}
+
+/// What a decision that lost its claim is told.
+fn already_decided() -> RequestError {
+    RequestError::Pipe("This message isn't waiting any more: it was already decided.".to_owned())
 }
 
 pub(crate) fn message(factory: &Factory, pipe: &str, seq: u64) -> Option<Message> {
@@ -2587,6 +2617,9 @@ pub(crate) fn decide_message(factory: &Arc<Factory>, request: &v1::DecidePipeMes
         if message.state != MessageState::Held {
             return Err(RequestError::Pipe("Only a message your agent wrote can go back to it with a reply.".to_owned()));
         }
+        if !claim(factory, &record.id, message.seq, MessageState::Held, MessageState::Discarded) {
+            return Err(already_decided());
+        }
         // The reply is kept for the history first: the card shows it from there.
         let kind = crate::needs_you::PipeDecision::Held;
         crate::needs_you::pipe_decided(factory, &record.id, message.seq, kind, &message.agent, false, comment, message.created);
@@ -2608,6 +2641,9 @@ pub(crate) fn decide_message(factory: &Arc<Factory>, request: &v1::DecidePipeMes
             if record.state != State::Open {
                 return Err(RequestError::Pipe(not_open(&record)));
             }
+            if !claim(factory, &record.id, message.seq, MessageState::Held, MessageState::Queued) {
+                return Err(already_decided());
+            }
             if !record.sends_only(&message.agent) {
                 count_for_loop(factory, &record.id, Author::MyAgent, &message.text);
             }
@@ -2618,10 +2654,16 @@ pub(crate) fn decide_message(factory: &Arc<Factory>, request: &v1::DecidePipeMes
             }
         }
         (MessageState::Held, false) => {
+            if !claim(factory, &record.id, message.seq, MessageState::Held, MessageState::Discarded) {
+                return Err(already_decided());
+            }
             set_state(factory, &record.id, message.seq, MessageState::Discarded, None);
             agents::tell_discarded(factory, &message.agent, &record, &message.text, &note);
         }
         (MessageState::HeldIncoming, true) => {
+            if !claim(factory, &record.id, message.seq, MessageState::HeldIncoming, MessageState::Received) {
+                return Err(already_decided());
+            }
             // Its files go to the inbox only now.
             if !message.files.is_empty()
                 && let Some(inbox) = folder(factory, &record).map(|folder| folder.join("inbox"))
@@ -2646,6 +2688,9 @@ pub(crate) fn decide_message(factory: &Arc<Factory>, request: &v1::DecidePipeMes
             agents::wake(factory, &record.id);
         }
         (MessageState::HeldIncoming, false) => {
+            if !claim(factory, &record.id, message.seq, MessageState::HeldIncoming, MessageState::Discarded) {
+                return Err(already_decided());
+            }
             forget_held(&message);
             set_files(factory, &record.id, message.seq, &[]);
             set_state(factory, &record.id, message.seq, MessageState::Discarded, None);

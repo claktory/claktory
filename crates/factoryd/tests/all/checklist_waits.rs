@@ -209,7 +209,7 @@ async fn an_item_waiting_on_another_opens_again_when_that_one_is_done() {
     for (tool, args) in [
         ("ask_person", r#"{"title":"Ship it?","body":"The release.","item":"Lead#1"}"#),
         ("secrets_request", r#"{"name":"Key","reason":"To ship.","item":"Lead#1"}"#),
-        ("propose_to_rivet", r#"{"message":"Ship it.","item":"Lead#1"}"#),
+        ("propose_to_rivet", r#"{"title":"Ship it","message":"Ship it.","item":"Lead#1"}"#),
     ] {
         let refused = call(&mut client, &mut view, "worker", tool, args).await;
         assert!(refused.contains("item: Lead#1 is on Lead's checklist and isn't yours: ask Lead to ask, or have it assigned to you. Nothing was"), "{tool}: {refused}");
@@ -492,7 +492,7 @@ async fn a_request_for_a_secret_or_a_proposal_about_an_item_shows_as_it_in_needs
     assert!(!said.contains("Needs you"), "{said}");
     call(&mut client, &mut view, "worker", "checklist_update", r#"{"updates":[{"id":2,"status":"blocked","waits_on":"person_decision"}]}"#)
         .await;
-    let propose = r#"{"message":"Site needs a second backend agent."}"#;
+    let propose = r#"{"title":"Add a backend agent to Site","message":"Site needs a second backend agent."}"#;
     let proposed = call(&mut client, &mut view, "worker", "propose_to_rivet", propose).await;
     assert!(proposed.starts_with("Proposed; the person will approve or dismiss it. Its id is "), "{proposed}");
     assert!(
@@ -672,7 +672,7 @@ async fn an_item_done_or_dropped_names_the_cards_still_waiting_about_it() {
     let asked = call(&mut client, &mut view, "worker", "ask_person", r#"{"title":"Deploy now?","body":"It's ready.","item":"1"}"#).await;
     let question = id(&asked);
     let proposed =
-        call(&mut client, &mut view, "worker", "propose_to_rivet", r#"{"message":"Site needs a second backend agent.","item":"2"}"#).await;
+        call(&mut client, &mut view, "worker", "propose_to_rivet", r#"{"title":"Add a backend agent to Site","message":"Site needs a second backend agent.","item":"2"}"#).await;
     let proposal = id(&proposed);
     view.follow(&mut client, |view| view.agent("worker").waiting_seqs.len() == 2).await;
 

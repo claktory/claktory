@@ -2,8 +2,9 @@
 //! extension's reader, `browser-extension/src/content.js`, included as it
 //! is and run in an isolated world of the errand's page, which the page can
 //! neither see nor call. Its refusal rules and escaping hold as they do in
-//! the person's Chrome; on top of them, agreement checkboxes are the
-//! person's (§4) and clicks are the browser's own input, as a person's are.
+//! the person's Chrome; on top of them, an agreement that binds the person
+//! as a payment does is theirs, every agreement ticked is logged, and
+//! clicks are the browser's own input, as a person's are.
 //!
 //! What it answers is read as strictly as the extension's
 //! (`browser::schema`): the page is hostile.
@@ -109,17 +110,195 @@ const CHECK: &str = r#"(() => {
   return '';
 })()"#;
 
-/// Words on a checkbox that make it an agreement: the person accepts it,
-/// never an agent (§4). A heuristic, as the reader's own rules are.
-fn agreement(words: &str) -> bool {
+/// Whether the field (in the reader's world) takes a code that verifies
+/// an account: a text, telephone or number field, not masked, marked for a
+/// one-time code or named for a code or a verification; never one named
+/// for a card, a bank account, a password, a passkey or a PIN.
+const ACCOUNT_CODE: &str = r#"function () {
+  if (!(this instanceof HTMLInputElement) || !this.isConnected || this.ownerDocument !== document || this.disabled || this.readOnly) return false;
+  if (!['text', 'tel', 'number'].includes((this.type || 'text').toLowerCase())) return false;
+  const tokens = (this.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/);
+  if (tokens.some((token) => token.startsWith('cc-') || token.endsWith('password'))) return false;
+  const security = getComputedStyle(this).webkitTextSecurity;
+  if (security && security !== 'none') return false;
+  const text = (el) => (el ? el.innerText || el.textContent || '' : '');
+  const group = this.closest('[role=group],fieldset');
+  const words = [
+    Array.from(this.labels || []).map(text).join(' '),
+    this.getAttribute('aria-label') || '', this.placeholder || '', this.name || '', this.id || '',
+    group ? (group.getAttribute('aria-label') || '') + ' ' + text(group.querySelector('legend')) : '',
+  ].join(' ');
+  if (/card|cvc|cvv|csc|iban|account number|routing|expir|password|passkey|social security|ssn|\bpin\b/i.test(words)) return false;
+  return tokens.includes('one-time-code') || /code|verif|one-time|otp/i.test(words);
+}"#;
+
+/// Words on a control that make it an agreement. An agent may accept one
+/// as part of what the person asked, unless it [`binds`] them. A heuristic,
+/// as the reader's own rules are.
+pub(crate) fn agreement(words: &str) -> bool {
     let words = words.to_lowercase();
     ["i agree", "agree to", "accept", "terms", "agreement", "consent"].iter().any(|word| words.contains(word))
 }
 
-/// Why an agreement checkbox isn't the agent's.
-pub(crate) const AGREEMENT: &str = "an agreement: the person accepts it (browser_handoff, kind \"agreement\")";
+/// Words of an agreement that bind the person as a payment does: to pay,
+/// to sign a document or to a debit from their account, in the languages
+/// sites most often use. Such an agreement stays the person's. A heuristic
+/// over words, erring toward the person.
+pub(crate) fn binds(words: &str) -> bool {
+    let words = words.to_lowercase();
+    let pays = [
+        "pay",
+        "charge",
+        "billing",
+        "bill ",
+        "subscription",
+        "subscribe",
+        "fee",
+        "price",
+        "purchase",
+        "trial",
+        "renew",
+        "$",
+        "€",
+        "£",
+        "¥",
+        "abonn",
+        "suscrip",
+        "abbonam",
+        "zahl",
+        "kosten",
+        "paiement",
+        "pago",
+        "prix",
+        "precio",
+        "preis",
+        "essai",
+    ];
+    pays.iter().any(|word| words.contains(word)) || signs_or_debits(&words)
+}
 
-/// Roles a box the person ticks to agree may have.
+/// Words that sign a document or set up a debit from the person's account,
+/// as whole words, so a designer, a confirmation or Feedback isn't one.
+pub(crate) fn signs_or_debits(words: &str) -> bool {
+    let words = words.to_lowercase();
+    let starts = [
+        "signatur",
+        "esign",
+        "signer",
+        "signez",
+        "unterschr",
+        "unterzeichn",
+        "firma",
+        "debit",
+        "lastschrift",
+        "prélèvement",
+        "prelevement",
+        "addebit",
+        "domiciliaci",
+    ];
+    let tokens: Vec<&str> = words.split(|c: char| !c.is_alphanumeric()).filter(|token| !token.is_empty()).collect();
+    tokens.iter().enumerate().any(|(n, token)| {
+        starts.iter().any(|start| token.starts_with(start))
+            || matches!(*token, "mandate" | "mandates" | "mandat" | "mandato")
+            // To sign, but not to sign up, in or on.
+            || (matches!(*token, "sign" | "signs" | "signed" | "signing")
+                && !matches!(tokens.get(n + 1).copied(), Some("up" | "in" | "on" | "out" | "into" | "off" | "me")))
+    })
+}
+
+/// Why a box that pays, signs or sets up a debit isn't the agent's.
+pub(crate) const AGREEMENT: &str =
+    "an agreement to pay, to sign or to a debit: the person accepts it (browser_handoff, kind \"agreement\")";
+
+/// Why another control that pays, signs or sets up a debit ("Agree and
+/// subscribe", "Adopt and Sign", "Confirm mandate") isn't the agent's.
+pub(crate) const AGREEMENT_TO_PAY: &str = "it agrees to pay, to sign or to a debit: the person's (browser_handoff, kind \"payment\")";
+
+/// Why an agreement in a frame of another site (an ad, a widget) is never
+/// accepted.
+const ANOTHER_SITES_AGREEMENT: &str = "an agreement in a frame of another site: neither yours nor Claktory's to accept";
+
+/// The control an agent's click may agree with, called on the element
+/// clicked: the box it ticks (itself, or the box whose label or
+/// aria-labelledby it's inside), else itself; all the words that box says
+/// (its visible label first, then its own text, aria-labelledby and
+/// aria-label, each once: the read's name stops at 200 characters and
+/// takes only one of them), whether it's ticked now, whether it's a box
+/// and the one clicked, and whether it's a link that goes nowhere (its
+/// href empty or `#…`, so what acts is the page's own code).
+pub(crate) const CONTROL_STATE: &str = r#"function () {
+  if (!this.isConnected) return null;
+  const text = (node) => (node.innerText || node.textContent || '');
+  const tickable = (el) => el instanceof HTMLInputElement
+    ? ['checkbox', 'radio'].includes((el.type || '').toLowerCase())
+    : ['checkbox', 'radio', 'switch'].includes((el.getAttribute('role') || '').toLowerCase());
+  const says = (el) => {
+    const parts = [];
+    if (el.labels) for (const label of el.labels) parts.push(text(label));
+    const around = el.closest('label');
+    if (around) parts.push(text(around));
+    if (!(el instanceof HTMLInputElement)) parts.push(text(el));
+    for (const id of (el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean)) {
+      const by = document.getElementById(id);
+      if (by) parts.push(text(by));
+    }
+    parts.push(el.getAttribute('aria-label') || '');
+    const kept = [];
+    for (const part of parts.map((part) => part.trim()).filter(Boolean)) if (!kept.includes(part)) kept.push(part);
+    return kept.join(' ').slice(0, 20000);
+  };
+  let box = tickable(this) ? this : null;
+  const label = box ? null : this.closest('label');
+  if (label && label.control && tickable(label.control)) box = label.control;
+  for (let at = this; at && !box; at = at.parentElement) {
+    if (!at.id) continue;
+    box = Array.from(document.querySelectorAll('[aria-labelledby]'))
+      .find((el) => tickable(el) && el.getAttribute('aria-labelledby').split(/\s+/).includes(at.id)) || null;
+  }
+  const el = box || this;
+  const ticked = el instanceof HTMLInputElement ? el.checked : el.getAttribute('aria-checked') === 'true';
+  const link = this.closest('a');
+  const href = link ? (link.getAttribute('href') || '').trim() : null;
+  return {words: says(el), ticked, box: !!box, own: box === this, inert: href !== null && (href === '' || href.startsWith('#'))};
+}"#;
+
+/// What [`CONTROL_STATE`] says of a clicked element.
+struct Control {
+    words: String,
+    ticked: bool,
+    /// It ticks a box: itself, or one it labels.
+    box_: bool,
+    /// It's that box itself.
+    own: bool,
+    /// A link that goes nowhere: a button in disguise.
+    inert: bool,
+}
+
+/// An agreement an agent's click accepts, as checked before the click.
+struct Agreeing {
+    /// Its words, one line, at most [`super::log::AGREEMENT_MAX`] characters.
+    words: String,
+    /// The origin of its frame; None in the page itself.
+    frame: Option<String>,
+    /// Whether it was ticked already: a click then unticks it.
+    ticked: bool,
+    /// The box is what's clicked, not something in its label.
+    own: bool,
+}
+
+/// A button that agrees as it's pressed ("Agree and continue", "Accept").
+fn agreeing_button(role: &str, words: &str) -> bool {
+    let words = words.to_lowercase();
+    role == "button" && ["agree", "accept", "consent"].iter().any(|word| words.contains(word))
+}
+
+/// Roles of a control that acts as it's pressed, which may sign or set up
+/// a debit ("Adopt and Sign", "Confirm mandate"). Links only go somewhere.
+fn acts(role: &str) -> bool {
+    matches!(role, "button" | "menuitem" | "menuitemcheckbox" | "menuitemradio" | "option" | "tab")
+}
+
+/// Roles a box ticked to agree may have.
 fn tickable(role: &str) -> bool {
     matches!(role, "checkbox" | "switch" | "radio")
 }
@@ -156,6 +335,10 @@ pub(crate) struct Page {
     /// Where the errand may turn on two-step sign-in, as the person
     /// approved (`super::code::two_step_refusal`).
     two_step: std::sync::Mutex<Vec<String>>,
+    /// The origins of the errand agent's own accounts, made with
+    /// browser_sign_up (`crate::vault::Vault::own_accounts`): where a code
+    /// field takes a code the agent read in its own email.
+    own_accounts: std::sync::Mutex<Vec<String>>,
     /// What dismiss cleared: (document, what it was), so one that comes
     /// back isn't dismissed again in a loop (Fugo 40527).
     dismissed: Mutex<Vec<(String, String)>>,
@@ -170,6 +353,10 @@ pub(crate) struct Page {
     /// The fields Claktory typed a login into, as the reader's world holds
     /// them: blacked out of every screenshot, whatever they show.
     filled: std::sync::Mutex<Vec<String>>,
+    /// Agreements the agent's clicks ticked since the step began: (the
+    /// origin of their frame, None in the page itself; their words), for
+    /// the browser log.
+    agreed: std::sync::Mutex<Vec<(Option<String>, String)>>,
 }
 
 impl Page {
@@ -180,12 +367,20 @@ impl Page {
             world: Mutex::new(None),
             documents: AtomicU64::new(0),
             two_step: std::sync::Mutex::new(Vec::new()),
+            own_accounts: std::sync::Mutex::new(Vec::new()),
             dismissed: Mutex::new(Vec::new()),
             frame_refs: Mutex::default(),
             frame_sessions: Mutex::default(),
             frame_worlds: Mutex::default(),
             filled: std::sync::Mutex::default(),
+            agreed: std::sync::Mutex::default(),
         }
+    }
+
+    /// The agreements the agent's clicks ticked since this was last asked:
+    /// (the origin of their frame, None in the page itself; their words).
+    pub(crate) fn take_agreed(&self) -> Vec<(Option<String>, String)> {
+        std::mem::take(&mut *crate::locking::lock(&self.agreed))
     }
 
     /// Claktory typed a login into `object`.
@@ -210,6 +405,38 @@ impl Page {
     /// Where the person approved two-step sign-in.
     fn two_step(&self) -> Vec<String> {
         crate::locking::lock(&self.two_step).clone()
+    }
+
+    /// Where the errand agent's own accounts are now.
+    pub(crate) fn set_own_accounts(&self, origins: Vec<String>) {
+        *crate::locking::lock(&self.own_accounts) = origins;
+    }
+
+    /// Whether `text` goes into a code field the reader keeps from the
+    /// agent (`target` of `document`) because it's a code the agent read in
+    /// its own email for its own account: the page's own field, at the
+    /// origin of an account it made (`set_own_accounts`), one that takes a
+    /// code to verify it (`ACCOUNT_CODE`), and a code's characters only.
+    /// Everywhere else a code field stays the person's.
+    async fn takes_own_code(&self, document: &str, target: &str, text: &str) -> bool {
+        let code = !text.is_empty()
+            && text.chars().count() <= super::code::CODE_MAX
+            && text.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '-');
+        if !code || self.in_a_frame(target) {
+            return false;
+        }
+        let Ok(top) = self.frame().await else { return false };
+        let origin = url::Url::parse(&top.origin).ok().filter(|url| url.scheme() == "https").map(|url| url.origin().ascii_serialization());
+        if !origin.is_some_and(|origin| crate::locking::lock(&self.own_accounts).contains(&origin)) {
+            return false;
+        }
+        let Ok((object, frame)) = self.element(document, target).await else { return false };
+        if frame.id != top.id || frame.loader != top.loader {
+            return false;
+        }
+        self.call("Runtime.callFunctionOn", json!({"objectId": object, "functionDeclaration": ACCOUNT_CODE, "returnByValue": true}))
+            .await
+            .is_ok_and(|answer| answer["result"]["value"] == true)
     }
 
     /// The agent's tab, attached and brought to the front: the one shown
@@ -638,25 +865,69 @@ impl Page {
     /// a fill of `text`: still the element read, where it was, not covered
     /// and not off-limits.
     pub(super) async fn validated(&self, document: &str, target: &str, kind: &str, text: &str) -> Result<frames::Place, (String, String)> {
+        self.checked(document, target, kind, text).await.map(|(place, _)| place)
+    }
+
+    /// [`Self::validated`], and the agreement the click or fill would
+    /// accept, if it's one: never one that binds the person as a payment
+    /// does, or one in a frame of another site.
+    async fn checked(
+        &self,
+        document: &str,
+        target: &str,
+        kind: &str,
+        text: &str,
+    ) -> Result<(frames::Place, Option<Agreeing>), (String, String)> {
         let place = self.place_of(document, target).await?;
         let described = self.ask_on(place.session.as_deref(), place.context, json!({"op": "describe", "kind": kind, "target": target, "text": text})).await?;
         let described: Value = serde_json::from_str(&described).map_err(|_| unreadable())?;
         if let Some(error) = described["error"].as_str() {
+            if error == "sensitive_action" && kind == "fill" && self.takes_own_code(document, target, text).await {
+                return Ok((place, None));
+            }
             let why = described["why"].as_str().unwrap_or_default();
             return Err(failed(error, why));
         }
         let action = &described["action"];
         let words = format!("{} {}", action["name"].as_str().unwrap_or(""), action["shows"].as_str().unwrap_or(""));
-        if tickable(action["role"].as_str().unwrap_or("")) && agreement(&words) {
-            return Err(("sensitive_action".to_owned(), AGREEMENT.to_owned()));
-        }
+        let role = action["role"].as_str().unwrap_or("");
         // On an identity provider's sign-in, only Next and the like (#435
         // W6): a target in a child frame passes its own frame's origin, and
         // false.
+        let top = self.frame().await.map_err(gone)?;
         let (origin, main_frame) = match self.frame_origin(target) {
             Some(origin) => (origin, false),
-            None => (self.frame().await.map_err(gone)?.origin, true),
+            None => (top.origin.clone(), true),
         };
+        // What a click ticks or presses, read whole: the read's name stops
+        // short and takes one source of words, and what binds may be at
+        // the end or in another.
+        let mut agreeing = None;
+        if kind == "click" {
+            let control = self.control(&place, target).await;
+            let whole = format!("{} {words}", control.as_ref().map_or("", |control| control.words.as_str()));
+            let boxed = tickable(role) || control.as_ref().is_some_and(|control| control.box_);
+            let button = agreeing_button(role, &words);
+            if boxed && binds(&whole) {
+                return Err(("sensitive_action".to_owned(), AGREEMENT.to_owned()));
+            }
+            let presses = acts(role) || control.as_ref().is_some_and(|control| control.inert);
+            if (button && binds(&whole)) || (presses && signs_or_debits(&whole)) {
+                return Err(("sensitive_action".to_owned(), AGREEMENT_TO_PAY.to_owned()));
+            }
+            if (boxed && agreement(&whole)) || button {
+                if !main_frame && !frames::same_site(&top.url, &origin) {
+                    return Err(("sensitive_action".to_owned(), ANOTHER_SITES_AGREEMENT.to_owned()));
+                }
+                let shown = control.as_ref().map(|control| control.words.as_str()).filter(|said| !said.trim().is_empty()).unwrap_or(&words);
+                agreeing = boxed.then(|| Agreeing {
+                    words: super::handoff::plain_line(shown, super::log::AGREEMENT_MAX),
+                    frame: (!main_frame).then(|| origin.clone()),
+                    ticked: control.as_ref().is_some_and(|control| control.ticked),
+                    own: control.as_ref().is_none_or(|control| control.own),
+                });
+            }
+        }
         // Two-step sign-in (#435 W8b): only where the person approved it,
         // and never an authenticator, security key or passkey.
         if let Some(why) = super::code::two_step_refusal(&words, &origin, &self.two_step()) {
@@ -665,7 +936,38 @@ impl Page {
         if let Some(refused) = super::fill::on_identity_provider(&origin, main_frame, kind, action) {
             return Err(refused);
         }
-        Ok(place)
+        Ok((place, agreeing))
+    }
+
+    /// What clicking `target` ticks or presses ([`CONTROL_STATE`]), from
+    /// the reader's world where it was read; None when that can't be told.
+    async fn control(&self, place: &frames::Place, target: &str) -> Option<Control> {
+        let value = self.on_target(place, target, CONTROL_STATE).await?;
+        Some(Control {
+            words: value["words"].as_str()?.to_owned(),
+            ticked: value["ticked"].as_bool()?,
+            box_: value["box"].as_bool()?,
+            own: value["own"].as_bool()?,
+            inert: value["inert"].as_bool()?,
+        })
+    }
+
+    /// What `function` answers called on `target`, in the reader's world
+    /// where it was read; None when it can't be called.
+    async fn on_target(&self, place: &frames::Place, target: &str, function: &str) -> Option<Value> {
+        self.op_at(place, json!({"op": "element", "target": target})).await.ok()?;
+        let expression = format!(
+            "(() => {{ const el = globalThis.__claktoryElement; globalThis.__claktoryElement = null; return el ? ({function}).call(el) : null; }})()"
+        );
+        let answer = self
+            .call_on(
+                place.session.as_deref(),
+                "Runtime.evaluate",
+                json!({"expression": expression, "contextId": place.context, "returnByValue": true}),
+            )
+            .await
+            .ok()?;
+        Some(answer["result"]["value"].clone())
     }
 
     /// Why a click on `target` is refused before anything else: it leaves,
@@ -697,7 +999,7 @@ impl Page {
                 if !self.in_a_frame(target) {
                     let _ = self.bring_clear(hand, target).await;
                 }
-                let place = self.validated(document, target, "click", "").await?;
+                let (place, agreeing) = self.checked(document, target, "click", "").await?;
                 let link = self.op_at(&place, json!({"op": "tab_link", "target": target})).await?;
                 match link["href"].as_str() {
                     // Claktory's browser keeps to the tab it drives, where
@@ -705,7 +1007,21 @@ impl Page {
                     Some(address) => {
                         super::fence::go(self, address).await?;
                     }
-                    None => self.click(hand, &place, target).await?,
+                    None => {
+                        self.click(hand, &place, target).await?;
+                        // Ticked, not unticked: in the log with its words.
+                        if let Some(agreeing) = agreeing.filter(|agreeing| !agreeing.ticked) {
+                            let mut ticked = self.control(&place, target).await.is_none_or(|control| control.ticked);
+                            // A box drawn through its label, itself
+                            // hidden, is ticked as its label would.
+                            if !ticked && agreeing.own {
+                                ticked = self.on_target(&place, target, super::code::TICK).await == Some(Value::Bool(true));
+                            }
+                            if ticked {
+                                crate::locking::lock(&self.agreed).push((agreeing.frame, agreeing.words));
+                            }
+                        }
+                    }
                 }
                 schema::answer(op, r#"{"done":true}"#).map_err(|_| unreadable())
             }
@@ -1446,14 +1762,18 @@ fn failed_after((error, why): (String, String), done: usize, of: usize) -> (Stri
     (error, format!("{why}, after {done} of {of} characters were typed: read the page and look at the field; Claktory doesn't type them again"))
 }
 
-/// Agreement checkboxes, and controls that turn on two-step sign-in where
-/// the person didn't approve it (#435 W8b), marked as the person's: on a
-/// page or frame of `origin`.
+/// Agreements to pay, to sign or to a debit, and controls that turn on
+/// two-step sign-in where the person didn't approve it, marked as the
+/// person's: on a page or frame of `origin`.
 fn mark_sensitive(elements: &mut [schema::Element], origin: &str, approved: &[String]) {
     for element in elements {
         let words = format!("{} {}", element.name, element.shows.as_deref().unwrap_or(""));
-        if element.sensitive.is_none() && tickable(&element.role) && agreement(&words) {
-            element.sensitive = Some(AGREEMENT.to_owned());
+        if element.sensitive.is_none() {
+            if tickable(&element.role) && binds(&words) {
+                element.sensitive = Some(AGREEMENT.to_owned());
+            } else if (agreeing_button(&element.role, &words) && binds(&words)) || (acts(&element.role) && signs_or_debits(&words)) {
+                element.sensitive = Some(AGREEMENT_TO_PAY.to_owned());
+            }
         }
         if let Some(why) = element.sensitive.is_none().then(|| super::code::two_step_refusal(&words, origin, approved)).flatten() {
             element.sensitive = Some(why.to_owned());
@@ -1680,14 +2000,129 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn agreements_are_the_persons() {
-        for words in ["I agree to the Developer Distribution Agreement", "Accept the terms", "I consent to processing"] {
+    fn an_agreement_to_pay_to_sign_or_to_a_debit_binds_the_person_and_no_other_does() {
+        for words in ["I agree to the Developer Distribution Agreement", "Accept the terms", "I consent to processing", LINKEDIN_PAGES] {
             assert!(agreement(words), "{words}");
+            assert!(!binds(words), "{words}");
         }
         for words in ["Organization", "Remember me", "Developer account type"] {
             assert!(!agreement(words), "{words}");
         }
+        for words in [
+            "By signing up, I agree to the Terms",
+            "Agree & sign in",
+            "I accept the terms and the confirmation email",
+            "I accept the designer's terms",
+            "I accept the mandatory terms",
+        ] {
+            assert!(!binds(words), "{words}");
+        }
+        for words in [
+            "I agree to be charged $9.99 a month after my trial",
+            "J'accepte l'abonnement",
+            "I agree to sign this lease electronically",
+            "I accept the e-sign disclosure",
+            "I agree to use my electronic signature",
+            "Ich stimme der Unterschrift zu",
+            "Acepto firmar el contrato",
+            "I authorize this direct debit",
+            "I accept the SEPA mandate",
+            "Ich erteile ein SEPA-Lastschriftmandat",
+            "J'autorise le prélèvement",
+            "Autorizzo l'addebito",
+            "Acepto la domiciliación bancaria",
+        ] {
+            assert!(binds(words), "{words}");
+        }
+        for words in ["Adopt and Sign", "Sign", "Sign here", "Set up Direct Debit", "Confirm mandate"] {
+            assert!(signs_or_debits(words), "{words}");
+        }
+        for words in ["Sign in", "Sign me up", "Feedback", "Coffee prices", "Mandatory fields"] {
+            assert!(!signs_or_debits(words), "{words}");
+        }
         assert!(tickable("checkbox") && !tickable("button"));
+        assert!(acts("tab") && !acts("link"));
+        assert!(
+            agreeing_button("button", "Agree and subscribe")
+                && !agreeing_button("button", "View terms")
+                && !agreeing_button("link", "Accept")
+        );
+    }
+
+    /// LinkedIn's box for making a Page: an agreement with an attestation.
+    const LINKEDIN_PAGES: &str = "I verify that I am an authorized representative of this organization and have the right to act on its behalf in the creation and management of this page. The organization and I agree to the additional terms for Pages.";
+
+    #[tokio::test]
+    async fn an_agent_ticks_an_agreement_in_the_log_but_never_one_to_pay_sign_or_debit() {
+        let long = format!("I agree to the Terms of Service. {} You will be charged $5 a month.", "We keep your data safe. ".repeat(12));
+        let html = format!(
+            r#"<!doctype html><title>Join</title>
+            <label><input type=checkbox id=terms> {LINKEDIN_PAGES}</label>
+            <label><input type=checkbox id=pay> I agree to pay $99 a year for the Developer Program</label>
+            <label><input type=checkbox id=sign> I agree to sign this lease electronically</label>
+            <label><input type=checkbox id=long> {long}</label>
+            <button onclick="document.title = 'subscribed'">Agree and subscribe</button>
+            <label><input type=checkbox id=debit> I authorize this direct debit</label>
+            <label><input type=checkbox id=charge> Charge my card $49 each month</label>
+            <span id=benign>I accept the terms</span>
+            <label><input type=checkbox id=hidden aria-labelledby=benign> and agree to a $500 annual charge</label>
+            <label><input type=checkbox id=inner> I agree to pay $20 a month <span role=button tabindex=0>Yes, that's fine</span></label>
+            <button onclick="document.title = 'pressed'">Adopt and Sign</button><button onclick="document.title = 'pressed'">Sign</button>
+            <button onclick="document.title = 'pressed'">Sign here</button><button onclick="document.title = 'pressed'">Set up Direct Debit</button>
+            <button onclick="document.title = 'pressed'">Confirm mandate</button><a href='#' onclick="document.title = 'pressed'">Sign now</a>
+            <button onclick="document.title += ' in'">Sign in</button><button onclick="document.title += ' feedback'">Feedback</button>"#
+        );
+        let Some((_local, page, profile)) = page_with(&html).await else { return };
+        let mut hands = TestHand::new();
+        let Ok(Answer::Page(read)) = page.read(4096).await else { panic!("a page") };
+        assert!(element(&read, "I verify").sensitive.is_none());
+        assert_eq!(element(&read, "I agree to pay").sensitive.as_deref(), Some(AGREEMENT));
+        assert_eq!(element(&read, "I agree to sign").sensitive.as_deref(), Some(AGREEMENT));
+        assert_eq!(element(&read, "Agree and subscribe").sensitive.as_deref(), Some(AGREEMENT_TO_PAY));
+        let click = |name: &str| Op::on_element(&read.document, 0, &element(&read, name).reference, None).unwrap();
+
+        // Ticked, and its whole words logged; unticked, nothing logged.
+        let clicked = page.act(&mut hands.hand(), &click("I verify")).await;
+        assert!(matches!(clicked, Ok(Answer::Clicked(_))), "{clicked:?}");
+        assert_eq!(seen(&page, "document.getElementById('terms').checked").await, true);
+        let agreed = page.take_agreed();
+        assert_eq!(agreed.iter().map(|(_, words)| words.as_str()).collect::<Vec<_>>(), [LINKEDIN_PAGES]);
+        page.act(&mut hands.hand(), &click("I verify")).await.unwrap();
+        assert!(page.take_agreed().is_empty());
+
+        // What binds is refused: read past the name's 200 characters, from
+        // every source of a box's words, agreement words or not, and from
+        // what's inside its label; and a press that signs or sets up a debit.
+        let named = |name: &str| {
+            let element =
+                read.elements.iter().find(|element| element.name == name).unwrap_or_else(|| panic!("{name} in {:?}", read.elements));
+            Op::on_element(&read.document, 0, &element.reference, None).unwrap()
+        };
+        for name in [
+            "I agree to pay",
+            "I agree to sign",
+            "Agree and subscribe",
+            "We keep your data safe",
+            "I authorize this direct debit",
+            "Charge my card",
+            "I accept the terms",
+            "Yes, that's fine",
+        ] {
+            let refused = page.act(&mut hands.hand(), &click(name)).await.unwrap_err();
+            assert_eq!(refused.0, "sensitive_action", "{name}: {refused:?}");
+        }
+        for name in ["Adopt and Sign", "Sign", "Sign here", "Set up Direct Debit", "Confirm mandate", "Sign now"] {
+            let refused = page.act(&mut hands.hand(), &named(name)).await.unwrap_err();
+            assert_eq!(refused, ("sensitive_action".to_owned(), AGREEMENT_TO_PAY.to_owned()), "{name}");
+        }
+        assert_eq!(seen(&page, "document.querySelectorAll('input:checked').length").await, 0);
+        assert_eq!(seen(&page, "document.title").await, "Join");
+        for name in ["Sign in", "Feedback"] {
+            page.act(&mut hands.hand(), &named(name)).await.unwrap_or_else(|refused| panic!("{name}: {refused:?}"));
+        }
+        assert_eq!(seen(&page, "document.title").await, "Join in feedback");
+        assert!(page.take_agreed().is_empty());
+        let _ = std::fs::remove_dir_all(&profile);
     }
 
     /// A real headless Chrome's page, with `html` as its document: None
@@ -1768,14 +2203,10 @@ pub(crate) mod tests {
         let Ok(Answer::Page(read)) = page.read(4096).await else { panic!("a page") };
         assert!(read.text.contains("Organization") && read.title == "Sign up", "{read:?}");
         assert_eq!(element(&read, "Password").sensitive.as_deref(), Some("password"));
-        assert_eq!(element(&read, "I agree").sensitive.as_deref(), Some(AGREEMENT));
+        assert!(element(&read, "I agree").sensitive.is_none());
         assert!(element(&read, "Next").sensitive.is_none());
         let document = read.document.clone();
 
-        // The agreement is refused, read or not.
-        let terms = element(&read, "I agree").reference.clone();
-        let refused = page.act(&mut hands.hand(), &Op::on_element(&document, 0, &terms, None).unwrap()).await.unwrap_err();
-        assert_eq!(refused.0, "sensitive_action");
         let password = element(&read, "Password").reference.clone();
         let refused = page.act(&mut hands.hand(), &Op::on_element(&document, 0, &password, Some("hunter2")).unwrap()).await.unwrap_err();
         assert_eq!(refused.0, "sensitive_action");
@@ -1857,6 +2288,30 @@ pub(crate) mod tests {
         assert!(matches!(filled, Ok(Answer::Filled(schema::Filled { took: true, .. }))), "{filled:?}");
         assert_eq!(seen(&page, "document.getElementById('site').value").await, "https://copium.example");
         let _ = std::fs::remove_dir_all(&profile);
+    }
+
+    /// A dialog that holds the keyboard itself, or in its scrolling box, as
+    /// accessible dialogs do when they open: the wheel still turns that box,
+    /// and its last field is reached.
+    #[tokio::test]
+    async fn the_wheel_turns_a_dialogs_box_while_the_dialog_holds_the_keyboard() {
+        for focused in ["document.querySelector('[role=dialog]')", "document.getElementById('content')"] {
+            let Some((_local, page, profile)) = page_with(CONTACT).await else { return };
+            let focus = format!("{focused}.tabIndex = -1; {focused}.focus(); document.activeElement === {focused}");
+            assert_eq!(seen(&page, &focus).await, true);
+            let mut hands = TestHand::new();
+            let scrolled = page.scroll(&mut hands.hand(), schema::Direction::Down, 1).await;
+            assert!(matches!(scrolled, Ok(Answer::Scrolled(_))), "{focused}: {scrolled:?}");
+            assert_eq!(seen(&page, "document.getElementById('content').scrollTop > 50 && scrollY == 0").await, true, "{focused}");
+            page.call("Runtime.evaluate", json!({"expression": "document.getElementById('content').scrollTop = 0"})).await.unwrap();
+
+            let Ok(Answer::Page(read)) = page.read(4096).await else { panic!("a page") };
+            let site = element(&read, "Company website").reference.clone();
+            let filled = page.act(&mut hands.hand(), &Op::on_element(&read.document, 0, &site, Some("https://copium.example")).unwrap()).await;
+            assert!(matches!(filled, Ok(Answer::Filled(schema::Filled { took: true, .. }))), "{focused}: {filled:?}");
+            assert_eq!(seen(&page, "document.getElementById('site').value").await, "https://copium.example");
+            let _ = std::fs::remove_dir_all(&profile);
+        }
     }
 
     /// Chrome itself refuses an errand's permission prompts, with nothing

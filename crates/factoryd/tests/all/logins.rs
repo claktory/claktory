@@ -213,3 +213,67 @@ async fn a_website_login_is_never_given_for_commands_on_a_request() {
     assert_eq!(grants(&secret(&view, "X login")), [("bo".to_owned(), false)]);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A signup's login: the vault makes the password when the person approves
+/// it with the email they choose, saved for its site and fill-only before
+/// anything is sent; nothing typed on a card makes it, and a refusal asks
+/// again on the same request, whose approval replaces the same login's
+/// values.
+#[tokio::test]
+async fn a_signups_password_is_made_by_the_vault_and_saved_before_anything_is_sent() {
+    use factoryd::vault::logins::{ask_signup_for_test, login_values_for_test, own_accounts_for_test};
+    let dir = temp_dir();
+    let (mut client, mut view, factory) = team(&dir).await;
+    let asked = ask_signup_for_test(&factory, "yukako", "https://x.com", "yukako@mail.example");
+    assert!(asked.login && asked.signup && asked.signup_email && asked.fill_only, "{asked:?}");
+    assert_eq!((asked.signup_username.as_str(), asked.login_site.as_str(), asked.secret_name.as_str()), ("yukako@mail.example", "x.com", "X login"));
+    let spec = asked.password.clone().expect("the password it makes");
+    assert!(spec.bits >= 80.0 && spec.shortest < spec.longest, "{spec:?}");
+    assert_eq!(ask_signup_for_test(&factory, "yukako", "https://x.com", "other@mail.example").id, asked.id, "asked once");
+    assert!(own_accounts_for_test(&factory, "yukako").is_empty());
+
+    // The vault makes the password: a typed one (an older app's login
+    // card), one of the person's own logins, or no email isn't approved.
+    let username = |value: &str| vec![entry("USERNAME", value)];
+    for (decision, refusal) in [
+        (decide("yukako", &asked.id, login("typed-by-hand")), "Claktory makes this account's password itself"),
+        (v1::DecideSecretRequest { secret_id: "X login".into(), ..decide("yukako", &asked.id, Vec::new()) }, "makes a new account"),
+        (decide("yukako", &asked.id, username("  ")), "Type the email for the new account."),
+        (decide("yukako", &asked.id, username("two\nlines")), "plain text, on one line"),
+        (v1::DecideSecretRequest { approve_only: true, ..decide("yukako", &asked.id, Vec::new()) }, "yours to give"),
+    ] {
+        let refused = client.request(Request::DecideSecretRequest(decision)).await;
+        assert!(error(&refused.body).contains(refusal), "{refusal}: {:?}", refused.body);
+    }
+    assert!(vault(&view).secrets.iter().all(|secret| secret.name != "X login"), "nothing saved");
+
+    // Approved with the person's own email and a longer password.
+    let longer = spec.shortest + 4;
+    let approve = v1::DecideSecretRequest { password_length: longer, ..decide("yukako", &asked.id, username("matt+x@mail.example")) };
+    apply_request(&mut client, &mut view, Request::DecideSecretRequest(approve)).await;
+    let saved = secret(&view, "X login");
+    assert_eq!(saved.sites, ["https://x.com"]);
+    assert_eq!(grants(&saved), [("yukako".to_owned(), true)]);
+    let now = login_request_for_test(&factory, "yukako", "https://x.com").expect("the request");
+    assert_eq!((now.state(), now.login_outcome(), now.given_secret_id.as_str()), (SecretRequestState::Granted, SecretLoginOutcome::SigningIn, saved.id.as_str()));
+    assert_eq!((now.signup_username.as_str(), now.fitting_secret_id.as_str()), ("matt+x@mail.example", ""));
+    let (user, password) = login_values_for_test(&factory, "yukako", "https://x.com").expect("the login");
+    assert_eq!((user.as_str(), password.chars().count() as u32), ("matt+x@mail.example", longer));
+    assert_eq!(own_accounts_for_test(&factory, "yukako"), ["https://x.com"]);
+    apply_request(&mut client, &mut view, Request::SelectAgent(v1::SelectAgent { agent_id: "yukako".into() })).await;
+    view.follow(&mut client, |view| describe(&view.entries).iter().any(|line| line.contains("Call browser_sign_up again"))).await;
+    assert!(!format!("{:?}", view.entries).contains(&password) && !format!("{:?}", view.workspace).contains(&password), "the password shown");
+
+    // The site refused it: the same request waits again, and approving it
+    // replaces the same login's values with a new password.
+    login_outcome_for_test(&factory, &asked.id, SecretLoginOutcome::Refused);
+    let refused = login_request_for_test(&factory, "yukako", "https://x.com").expect("the request");
+    assert_eq!((refused.id.as_str(), refused.state()), (asked.id.as_str(), SecretRequestState::Pending));
+    apply_request(&mut client, &mut view, Request::DecideSecretRequest(decide("yukako", &asked.id, username("matt+x2@mail.example")))).await;
+    let logins: Vec<v1::SecretInfo> = vault(&view).secrets.into_iter().filter(|secret| secret.name.starts_with("X login")).collect();
+    assert_eq!((logins.len(), logins[0].id.as_str(), logins[0].version), (1, saved.id.as_str(), 2), "{logins:?}");
+    let (user, again) = login_values_for_test(&factory, "yukako", "https://x.com").expect("the login");
+    assert_eq!(user, "matt+x2@mail.example");
+    assert_ne!(again, password);
+    let _ = std::fs::remove_dir_all(dir);
+}

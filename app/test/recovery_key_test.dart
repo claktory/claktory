@@ -2,6 +2,7 @@
 // key isn't confirmed (VaultState.recovery_key_unconfirmed); the sheet
 // shows the key only when asked, then has one group of it typed back.
 import 'package:factory_app/inbox.dart';
+import 'package:factory_app/name_role_line.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/recovery_key.dart';
 import 'package:factory_app/scope.dart';
@@ -36,6 +37,11 @@ Future<Harness> _open(
   return harness;
 }
 
+/// Needs you's row for the key, by its head.
+final _row = find.byWidgetPredicate(
+  (w) => w is NameRoleLine && w.name == 'Recovery key',
+);
+
 void main() {
   test('Needs you has it exactly while the key is unconfirmed', () {
     expect(needsYouItems(_workspace()).map((item) => item.kind), [
@@ -48,8 +54,8 @@ void main() {
       'it is typed back, and it goes from every device', (tester) async {
     final harness = await _open(tester);
     final backend = harness.backend;
-    expect(find.text('Save the recovery key for nixos'), findsOneWidget);
-    await tester.tap(find.text('Save the recovery key for nixos'));
+    expect(_row, findsOneWidget);
+    await tester.tap(_row);
     await settle(tester);
     expect(find.byType(SaveRecoveryKeyForm), findsOneWidget);
     // Not asked for until the person does.
@@ -84,14 +90,14 @@ void main() {
 
     // The backend says so everywhere: the item goes.
     await harness.apply(tester, _workspace(unconfirmed: false));
-    expect(find.text('Save the recovery key for nixos'), findsNothing);
+    expect(_row, findsNothing);
   });
 
   testWidgets('a wrong group says why, as the backend does, and can be '
       'typed again; Back starts over', (tester) async {
     final harness = await _open(tester);
     final backend = harness.backend;
-    await tester.tap(find.text('Save the recovery key for nixos'));
+    await tester.tap(_row);
     await settle(tester);
     await tester.tap(find.text("I've saved it"));
     await settle(tester);
@@ -120,7 +126,7 @@ void main() {
     try {
       await _open(tester, size: const Size(375, 667));
       // Needs you on an iPhone lists it first: its row saves it.
-      await tester.tap(find.text('Save the recovery key for nixos'));
+      await tester.tap(_row);
       await settle(tester);
       await tester.ensureVisible(find.text('Show recovery key'));
       await settle(tester);
@@ -186,7 +192,7 @@ void main() {
 
     Future<Harness> shown(WidgetTester tester) async {
       final harness = await _open(tester);
-      await tester.tap(find.text('Save the recovery key for nixos'));
+      await tester.tap(_row);
       await settle(tester);
       await tester.tap(find.text('Show recovery key'));
       await settle(tester);
@@ -263,7 +269,7 @@ void main() {
       debugDefaultTargetPlatformOverride = TargetPlatform.windows;
       try {
         await _open(tester);
-        await tester.tap(find.text('Save the recovery key for nixos'));
+        await tester.tap(_row);
         await settle(tester);
         expect(find.text('Show recovery key'), findsNothing);
         expect(find.text('Download'), findsNothing);

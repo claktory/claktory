@@ -304,8 +304,10 @@ pub(crate) fn stop_leftovers_but(home: &crate::home::Home, spare: &dyn Fn(&str, 
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let Ok(db) = rusqlite::Connection::open_with_flags(home.db_path(), flags) else { return };
     let mut groups: Vec<(u32, i64)> = Vec::new();
-    if let Ok(mut statement) = db.prepare("SELECT pid, started, agent, command FROM tasks WHERE ended IS NULL")
-        && let Ok(rows) = statement.query_map([], crate::store::row4::<i64, i64, String, String>)
+    if let Ok(mut statement) = db.prepare(
+        // A task on another computer is kept with no pid (0): its worker stops it.
+        "SELECT pid, started, agent, command FROM tasks WHERE ended IS NULL AND pid > 1",
+    ) && let Ok(rows) = statement.query_map([], crate::store::row4::<i64, i64, String, String>)
     {
         groups.extend(
             rows.filter_map(Result::ok)

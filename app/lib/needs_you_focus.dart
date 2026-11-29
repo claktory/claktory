@@ -30,7 +30,7 @@ import 'backend.dart';
 import 'characters/character.dart';
 import 'chats.dart' show ChatMessageTarget, ChatScope, chatColor;
 import 'claktory_identity.dart' show claktoryName, claktoryNameInText;
-import 'command_card.dart' show commandSummary;
+import 'command_card.dart' show CommandRunsShown, commandSummary;
 import 'controls.dart';
 import 'focus_layout.dart';
 import 'focus_mode.dart'
@@ -50,6 +50,7 @@ import 'dictation.dart'
 import 'decision.dart' show QuietLink;
 import 'identity.dart';
 import 'markdown.dart' show Markdown, markdownToPlain;
+import 'held_answers.dart';
 import 'inbox.dart';
 import 'name_role_line.dart';
 import 'layout.dart' show viewerKindFor, viewerLeaf;
@@ -67,6 +68,7 @@ import 'needs_you_history.dart'
         historyPage,
         historyWhere,
         historyWho;
+import 'files_on.dart';
 import 'needs_you_hold.dart' show HeldBox, NewAbovePill;
 import 'mobile/metrics.dart';
 import 'pane_chrome.dart' show PaneChrome;
@@ -209,6 +211,7 @@ class FocusSession extends ChangeNotifier {
     backend.needsYouCard.addListener(_sync);
     backend.workspace.addListener(_sync);
     this.entries.addListener(_sync);
+    backend.heldHere.addListener(_heldChanged);
     _sync();
   }
 
@@ -263,6 +266,103 @@ class FocusSession extends ChangeNotifier {
   String? get receipt => _receipt;
   String? _receipt;
   String? _receiptKey;
+
+  /// The answer the receipt shows is held by its Claktory (Undo): until it
+  /// goes, Undo (and ⌘Z) takes it back.
+  bool get receiptUndoes => _receiptHeld != null;
+  HeldHere? _receiptHeld;
+
+  /// A card whose answer was taken back here: shown again once it waits.
+  String? _undone;
+
+  /// Undo: takes back the answer the receipt shows, while it's held. Its
+  /// request waits again, as it was, and comes back on the stage; its
+  /// agent never hears of it. Gone already, the receipt says so.
+  Future<void> undo() async {
+    final held = _receiptHeld;
+    final key = _receiptKey;
+    if (held == null || key == null || _disposed) return;
+    _receiptHeld = null;
+    notifyListeners();
+    try {
+      await backend.undoAnswer(held.id);
+    } on RequestFailure catch (failure) {
+      if (_disposed) return;
+      _say(failure is AlreadySent ? alreadySentWords : failure.message);
+      return;
+    }
+    if (_disposed) return;
+    _wordsBack(key, held.request);
+    _receiptTimer?.cancel();
+    _receipt = null;
+    _receiptKey = null;
+    if (_outcomes.remove(key) != null) _answered--;
+    _acted.remove(key);
+    _undone = key;
+    if (_waiting.contains(key)) _backAfterUndo();
+    notifyListeners();
+  }
+
+  /// Its Claktory's word that it holds an answer made here can come after
+  /// the card stopped waiting: the receipt showing that card's end then
+  /// gets its Undo, worded as the answer sent says.
+  void _heldChanged() {
+    final key = _receiptKey;
+    if (_disposed || key == null || _receipt == null || _receiptHeld != null) {
+      return;
+    }
+    final item = _items[key];
+    final outcome = _outcomes[key];
+    if (item == null || outcome == null || !outcome.here || outcome.replied) {
+      return;
+    }
+    final held = heldAnswerTo(backend, item);
+    if (held == null) return;
+    _outcomes[key] = FocusOutcome(
+      FocusOutcomeState.ended,
+      focusEnded(
+        heldCopy(entries.entryOf(item), held.request),
+        here: true,
+        who: focusWho(backend.workspace.workspace, item),
+      ),
+      here: true,
+    );
+    _showReceipt(key);
+    notifyListeners();
+  }
+
+  /// What was typed with an answer taken back, in its card's field again.
+  void _wordsBack(String key, ClientMessage request) {
+    final item = _items[key];
+    final text = request.hasAnswerAsk() ? request.answerAsk.text : '';
+    if (item == null || text.isEmpty) return;
+    final entry = entries.entryOf(item);
+    if (entry == null || !entry.hasAskPerson()) return;
+    final owner = item.agentId.isNotEmpty ? item.agentId : item.chatId;
+    final field = CardDrafts.of(backend)
+        .field(cardKey(owner, entry.askPerson.id));
+    if (field.text.trim().isEmpty) field.text = text;
+  }
+
+  void _backAfterUndo() {
+    final key = _undone;
+    if (key == null || !_waiting.contains(key)) return;
+    _undone = null;
+    _pinned = true;
+    _setCurrent(key);
+  }
+
+  /// The receipt's line says [words] for [focusReceiptFor].
+  void _say(String words) {
+    _receipt = words;
+    _receiptTimer?.cancel();
+    _receiptTimer = Timer(focusReceiptFor, () {
+      if (_disposed) return;
+      _receipt = null;
+      notifyListeners();
+    });
+    notifyListeners();
+  }
 
   /// The queue shows History, what the person already decided, in place
   /// of what waits: its tabs.
@@ -496,6 +596,7 @@ class FocusSession extends ChangeNotifier {
   /// ([CardAnswer.pressTwice], Execute) the first ⌘↩ only arms the second
   /// for [focusPressAgainWithin] ([pressAgain]); a click runs it at once.
   Future<void> yes({bool byKey = false}) async {
+    if (keptYes) return doneKept();
     final key = _current;
     final answer = this.answer.value;
     if (key == null || answer == null || !answerable) return;
@@ -527,6 +628,22 @@ class FocusSession extends ChangeNotifier {
         !answer.wantsText &&
         run != answer.onYes;
     await _send(key, run);
+  }
+
+  /// The card showing no longer waits but keeps a yes of its own (an
+  /// Execute run's Done): its foot's button, and ⌘↩.
+  bool get keptYes {
+    final key = _current;
+    return key != null && !_waiting.contains(key) && focusKeptYes(answer.value);
+  }
+
+  /// [keptYes] pressed: what its card says, once, then on to the next.
+  Future<void> doneKept() async {
+    final key = _current;
+    final run = answer.value?.onYes;
+    if (!keptYes || run == null) return;
+    await run();
+    if (!_disposed && _current == key) next();
   }
 
   /// Reply (the field's pill, Return, ⌘R): what's typed or said goes as
@@ -564,6 +681,33 @@ class FocusSession extends ChangeNotifier {
     }
     _saidNo.remove(key);
     _resolvedHere.add(key);
+    _replies[key] = false;
+    await _send(key, run);
+  }
+
+  /// 1–9: the card's choice [index] ([CardAnswer.choices]). A question's
+  /// choice answers it, with what's typed or said as the comment, as its
+  /// yes would; a secret request's only chooses, sending nothing.
+  Future<void> pick(int index) async {
+    final key = _current;
+    final answer = this.answer.value;
+    if (key == null || answer == null || index >= answer.choices.length) {
+      return;
+    }
+    final choice = answer.choices[index];
+    final run = choice.answer;
+    if (run == null) {
+      choice.choose();
+      return;
+    }
+    if (!answerable) return;
+    if (!await _wordsFirst(answer, FocusAnswer.yes) ||
+        _disposed ||
+        _current != key) {
+      return;
+    }
+    _saidNo.remove(key);
+    _resolvedHere.remove(key);
     _replies[key] = false;
     await _send(key, run);
   }
@@ -901,7 +1045,9 @@ class FocusSession extends ChangeNotifier {
     final entry = item == null ? null : entries.entryOf(item);
     if (entry == null || !entry.hasAskPerson()) return;
     final path = entry.askPerson.reviewPath;
-    if (path.isNotEmpty) await fetchAhead(backend, path);
+    // Another computer's files aren't kept on this device.
+    final away = backend.workspace.agent(item!.agentId)?.computerId ?? '';
+    if (path.isNotEmpty && away.isEmpty) await fetchAhead(backend, path);
   }
 
   /// What waits changed, or a card came in: new ones join the order, ones
@@ -930,8 +1076,13 @@ class FocusSession extends ChangeNotifier {
       final here =
           acted != null &&
           _now().difference(acted) < const Duration(minutes: 2);
+      // Held by its Claktory for Undo, its card still reads as waiting:
+      // worded as the answer sent says.
+      final held = here ? heldAnswerTo(backend, item) : null;
       final ended = focusEnded(
-        entries.entryOf(item),
+        held == null
+            ? entries.entryOf(item)
+            : heldCopy(entries.entryOf(item), held.request),
         here: here,
         who: focusWho(workspace, item),
         alert: item.isAlert,
@@ -956,7 +1107,11 @@ class FocusSession extends ChangeNotifier {
       // A card with something to show once answered (a pipe invite's
       // code) stays until the person moves on, and so does one replied
       // to, for its agent's answer.
-      final keep = answer.value?.keep ?? false;
+      // A run from here is held before its Execute goes, so it stays even
+      // when the card's answer saying so hasn't reached the dock yet.
+      final keep =
+          (answer.value?.keep ?? false) ||
+          CommandRunsShown.of(backend).shows(key);
       if (key == _current && here && !keep && !replied) {
         _moveOn(key, keys);
       }
@@ -1030,6 +1185,8 @@ class FocusSession extends ChangeNotifier {
     }
     _replied = {for (final item in replied) item.key};
     _waiting = keys;
+    _backAfterUndo();
+    _heldChanged();
     // A card dropped from the order once it's no longer anything's (its
     // agent deleted): nothing to show of it.
     _order.removeWhere((key) {
@@ -1079,15 +1236,28 @@ class FocusSession extends ChangeNotifier {
           before.isNotEmpty &&
           before != shape &&
           _waiting.contains(current)) {
-        _changedAt = _now();
-        _guardTimer?.cancel();
-        _guardTimer = Timer(focusChangeGuard, () {
-          _guardTimer = null;
-          if (!_disposed) notifyListeners();
-        });
+        _guard();
       }
       _shapes[current] = shape;
     }
+    notifyListeners();
+  }
+
+  /// The current card's yes and no take nothing for [focusChangeGuard].
+  void _guard() {
+    _changedAt = _now();
+    _guardTimer?.cancel();
+    _guardTimer = Timer(focusChangeGuard, () {
+      _guardTimer = null;
+      if (!_disposed) notifyListeners();
+    });
+  }
+
+  /// The file [key] asks to have reviewed shows other words on the stage
+  /// than a moment ago: its yes and no wait, as for a card changed (§8).
+  void reviewFileChanged(String key) {
+    if (_disposed || key != _current || !_waiting.contains(key)) return;
+    _guard();
     notifyListeners();
   }
 
@@ -1166,10 +1336,15 @@ class FocusSession extends ChangeNotifier {
     final words = _outcomes[key]?.words ?? '';
     final who = item == null ? '' : focusWho(backend.workspace.workspace, item);
     _receipt = who.isEmpty ? words : '$words · $who';
+    // Held: it stays, with Undo, until the answer goes.
+    final held = item == null ? null : heldAnswerTo(backend, item);
+    final left = held?.deliverAt.difference(DateTime.now());
+    _receiptHeld = left != null && left > Duration.zero ? held : null;
     _receiptTimer?.cancel();
-    _receiptTimer = Timer(focusReceiptFor, () {
+    _receiptTimer = Timer(_receiptHeld == null ? focusReceiptFor : left!, () {
       if (_disposed) return;
       _receipt = null;
+      _receiptHeld = null;
       notifyListeners();
     });
   }
@@ -1188,7 +1363,10 @@ class FocusSession extends ChangeNotifier {
     _receiptTimer?.cancel();
     backend.workspace.removeListener(_sync);
     entries.removeListener(_sync);
+    backend.heldHere.removeListener(_heldChanged);
     for (final key in _order) {
+      // The sitting over: a run shown in it leaves Needs you, as Done would.
+      CommandRunsShown.of(backend).done(key);
       entries.release(key);
     }
     super.dispose();
@@ -1252,6 +1430,25 @@ String focusWho(Workspace workspace, NeedsYouItem item) {
 /// "Answered on another device"; [here] when it was this device's answer,
 /// [who] whose card it was. [saidNo]: its no went from here, while the
 /// card held may still read as it was before the answer.
+/// [entry] as it reads once [request], held for Undo, has gone: its
+/// question answered, dismissed or answered with a choice. As it is for
+/// any other answer.
+Entry? heldCopy(Entry? entry, ClientMessage request) {
+  if (entry == null || !entry.hasAskPerson() || !request.hasAnswerAsk()) {
+    return entry;
+  }
+  final answer = request.answerAsk;
+  if (answer.reply || answer.resolve || answer.hasStep()) return entry;
+  final copy = entry.deepCopy();
+  copy.askPerson
+    ..state = answer.dismiss
+        ? AskPersonState.ASK_PERSON_STATE_DISMISSED
+        : AskPersonState.ASK_PERSON_STATE_ANSWERED
+    ..choice = answer.choice
+    ..answer = answer.text;
+  return copy;
+}
+
 String focusEnded(
   Entry? entry, {
   required bool here,
@@ -2885,7 +3082,13 @@ class _StageViewerState extends State<StageViewer> {
               agentId: item?.agentId ?? '',
               child: ReviewAnswering(
                 answering: answers,
-                child: Builder(builder: (context) => viewerBody(context, leaf)),
+                child: FilesOn.agent(
+                  AppScope.of(context).workspace
+                      .agent(widget.agentId ?? widget.review?.agentId ?? ''),
+                  child: Builder(
+                    builder: (context) => viewerBody(context, leaf),
+                  ),
+                ),
               ),
             ),
           ),
@@ -3870,9 +4073,25 @@ class _ReviewRoomState extends State<_ReviewRoom> {
   /// in the moment before the stage reads it again.
   late int _rendered = widget.card.askPerson.revision;
 
-  /// The viewer read [shownPath] as it is now, under the card's [revision].
-  void _shown(String shownPath, String path, int revision) {
-    if (shownPath != path || revision <= _rendered) return;
+  /// What the stage's file held when it last showed it as it was.
+  String? _shownSha;
+
+  /// The viewer read [shownPath] as it is now, holding [sha], under the
+  /// card's [revision].
+  void _shown(String shownPath, String path, String sha, int revision) {
+    if (shownPath != path) return;
+    final before = _shownSha;
+    _shownSha = sha;
+    // Other words on the stage, or the card's new version shown at last
+    // (its read may come well after the card changed, and an older
+    // Claktory says no hash): the hold counts from what the person sees.
+    if (before != null && before != sha || revision > _rendered) {
+      final key = widget.item.key;
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => widget.session.reviewFileChanged(key),
+      );
+    }
+    if (revision <= _rendered) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && revision > _rendered) {
         setState(() => _rendered = revision);
@@ -3949,8 +4168,12 @@ class _ReviewRoomState extends State<_ReviewRoom> {
           child: KeyedSubtree(
             key: ValueKey(('review-file', ask.revision)),
             child: FileShownScope(
-              onShown: (shownPath, _) => _shown(shownPath, path, revision),
-              child: viewerBody(context, leaf),
+              onShown: (shownPath, sha) =>
+                  _shown(shownPath, path, sha, revision),
+              child: FilesOn.agent(
+                AppScope.of(context).workspace.agent(widget.item.agentId),
+                child: viewerBody(context, leaf),
+              ),
             ),
           ),
         );
@@ -4512,34 +4735,64 @@ class _EndedFoot extends StatelessWidget {
   final BoxConstraints column;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ValueListenableBuilder(
+    // Its card's answer changes as its run goes, the stage staying as it is.
+    valueListenable: session.answer,
+    builder: (context, _, _) => _foot(context),
+  );
+
+  Widget _foot(BuildContext context) {
     final palette = Palette.of(context);
     final type = TypeScale.of(context);
     final touch = touchFirst(context);
-    final next = Button(
-      label: 'Next',
-      primary: true,
-      onPressed: session.current == null ? null : session.next,
-    );
+    // A card that keeps a yes of its own once answered (an Execute run's
+    // Done): its line and its yes, which goes on to the next too.
+    final kept = session.keptYes ? session.answer.value : null;
+    // Its run held from here, its Done not come from the card yet: nothing
+    // to read or press for that moment, rather than how it ended and Next.
+    final coming =
+        kept == null && CommandRunsShown.of(session.backend).shows(item.key);
+    final next = kept != null
+        ? Button(
+            label: kept.yes,
+            primary: true,
+            onPressed: () => unawaited(session.doneKept()),
+          )
+        : Button(
+            label: 'Next',
+            primary: true,
+            onPressed: session.current == null || coming ? null : session.next,
+          );
     return _pinned(
       context,
       key: const ValueKey('focus-ended'),
       column: column,
-      child: Row(
-        children: [
-          if (session.answeringNow(item)) ...[
-            const LiveDot(),
-            const SizedBox(width: Space.xs + 2),
-          ],
-          Expanded(
-            child: Text(
-              words,
-              style: type.label.copyWith(color: palette.textMuted),
+      child: Visibility(
+        visible: !coming,
+        maintainSize: true,
+        maintainAnimation: true,
+        maintainState: true,
+        child: Row(
+          children: [
+            if (session.answeringNow(item)) ...[
+              const LiveDot(),
+              const SizedBox(width: Space.xs + 2),
+            ],
+            Expanded(
+              child: Text(
+                kept?.line ?? words,
+                style: type.label.copyWith(color: palette.textMuted),
+              ),
             ),
-          ),
-          const SizedBox(width: Space.m),
-          touch ? next : focusTip('Next · J', next),
-        ],
+            const SizedBox(width: Space.m),
+            touch
+                ? next
+                : focusTip(
+                    kept != null ? '${kept.yes} · ⌘↩' : 'Next · J',
+                    next,
+                  ),
+          ],
+        ),
       ),
     );
   }
@@ -5092,7 +5345,8 @@ String? focusDockLine(
 }
 
 /// The receipt of an accepted answer at the stage's foot, for two seconds:
-/// "Approved · June".
+/// "Approved · June". An answer its Claktory holds keeps it until it goes,
+/// with Undo (⌘Z).
 class _Receipt extends StatelessWidget {
   const _Receipt({required this.session});
 
@@ -5102,18 +5356,42 @@ class _Receipt extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
     final receipt = session.receipt;
+    final undoes = session.receiptUndoes;
+    final touch = touchFirst(context);
+    final undo = Button(
+      label: 'Undo',
+      onPressed: () => unawaited(session.undo()),
+    );
     return AnimatedSwitcher(
       duration: Motion.fast,
       child: receipt == null
           ? const SizedBox(key: ValueKey('none'), height: Space.xl)
-          : SizedBox(
-              key: ValueKey(receipt),
-              height: Space.xl,
+          : ConstrainedBox(
+              key: ValueKey((receipt, undoes)),
+              constraints: const BoxConstraints(minHeight: Space.xl),
               child: Center(
-                child: Text(
-                  receipt,
-                  style: TypeScale.of(context).caption
-                      .copyWith(color: palette.textMuted),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Flexible(
+                      child: Semantics(
+                        liveRegion: true,
+                        child: Text(
+                          receipt,
+                          semanticsLabel: undoes
+                              ? '$receipt. You can undo this for a few '
+                                    'seconds.'
+                              : null,
+                          style: TypeScale.of(context).caption
+                              .copyWith(color: palette.textMuted),
+                        ),
+                      ),
+                    ),
+                    if (undoes) ...[
+                      const SizedBox(width: Space.s),
+                      touch ? undo : focusTip('Undo · ⌘Z', undo),
+                    ],
+                  ],
                 ),
               ),
             ),
@@ -5543,7 +5821,9 @@ List<FocusCommand> focusCommands(
           ? 'Submit'
           : answer.yes,
       activator: const SingleActivator(LogicalKeyboardKey.enter, meta: true),
-      run: answerable && FocusSession.yesOf(answer) != null
+      run: session.keptYes
+          ? () => unawaited(session.doneKept())
+          : answerable && FocusSession.yesOf(answer) != null
           ? () => unawaited(session.yes(byKey: true))
           : null,
     ),
@@ -5623,6 +5903,9 @@ List<FocusCommand> focusCommands(
   ];
 }
 
+/// ⌘Z: Undo, while the receipt offers it and no field has the keys.
+const focusUndoKey = SingleActivator(LogicalKeyboardKey.keyZ, meta: true);
+
 /// ⌘R: Reply, from anywhere in focus mode, as in Mail.
 const focusReplyKey = SingleActivator(LogicalKeyboardKey.keyR, meta: true);
 
@@ -5696,10 +5979,31 @@ class _FocusKeysState extends State<FocusKeys> {
   FocusSession get _session => widget.session;
 
   @override
+  void initState() {
+    super.initState();
+    FocusManager.instance.addListener(_focusMoved);
+  }
+
+  @override
   void dispose() {
+    FocusManager.instance.removeListener(_focusMoved);
     _holdTimer?.cancel();
     _focus.dispose();
     super.dispose();
+  }
+
+  /// The keys fell out of focus mode to the window (the field that had
+  /// them went with its card): they come back here, so its keys still
+  /// work without a click first.
+  void _focusMoved() {
+    bool out(FocusNode? primary) =>
+        primary == null || _focus.ancestors.contains(primary);
+    if (!out(FocusManager.instance.primaryFocus)) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && out(FocusManager.instance.primaryFocus)) {
+        _focus.requestFocus();
+      }
+    });
   }
 
   static bool _isYes(LogicalKeyboardKey key) =>
@@ -5738,7 +6042,9 @@ class _FocusKeysState extends State<FocusKeys> {
     // In a field with words, ⌘⌫ deletes to the line's start, as everywhere
     // on a Mac; in an empty one it has nothing to delete, so it's the no.
     if (no && focusFieldHasWords) return KeyEventResult.ignored;
-    if (!_session.answerable) return KeyEventResult.handled;
+    if (!_session.answerable && !(yes && _session.keptYes)) {
+      return KeyEventResult.handled;
+    }
     _down = key;
     _holdTimer?.cancel();
     final say = _session.say;
@@ -5770,12 +6076,8 @@ class _FocusKeysState extends State<FocusKeys> {
 
   final _focus = FocusNode(debugLabel: 'Focus mode');
 
-  /// 1–9: on a card with choices (which secret), that choice, sending
-  /// nothing (§5.1).
-  void _digit(int index) {
-    final choices = _session.answer.value?.choices ?? const [];
-    if (index < choices.length) choices[index].choose();
-  }
+  /// 1–9: on a card with choices, that choice ([FocusSession.pick]).
+  void _digit(int index) => unawaited(_session.pick(index));
 
   @override
   Widget build(BuildContext context) {
@@ -5814,6 +6116,10 @@ class _FocusKeysState extends State<FocusKeys> {
             if (!focusFieldHasWords) session.toggleConversationOpen();
           },
           focusResolveKey: () => unawaited(session.resolve()),
+          // A field's own ⌘Z undoes its typing.
+          focusUndoKey: () {
+            if (!focusFieldHasKeys) unawaited(session.undo());
+          },
           const SingleActivator(
             LogicalKeyboardKey.arrowDown,
             meta: true,
@@ -5853,3 +6159,11 @@ class _FocusKeysState extends State<FocusKeys> {
 
 /// Which of a card's answers was pressed.
 enum FocusAnswer { yes, no, reply, resolve }
+
+/// [answer] keeps a yes of its own to press once its card stops waiting
+/// (an Execute run's Done).
+bool focusKeptYes(CardAnswer? answer) =>
+    answer != null &&
+    answer.keep &&
+    answer.yes.isNotEmpty &&
+    answer.onYes != null;

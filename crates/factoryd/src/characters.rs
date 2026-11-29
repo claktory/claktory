@@ -108,10 +108,10 @@ pub(crate) struct Facts {
 /// no model, failed, news, asleep, idle.
 pub(crate) fn mood(facts: Facts, now: i64, sleep_after: Duration) -> Mood {
     if facts.running {
-        if facts.tool {
-            Mood::Working
-        } else if facts.waiting {
+        if facts.waiting {
             Mood::Asleep
+        } else if facts.tool {
+            Mood::Working
         } else {
             Mood::Thinking
         }
@@ -224,7 +224,7 @@ impl Factory {
         Facts {
             running: runtime.is_some_and(|runtime| runtime.running),
             tool: runtime.is_some_and(|runtime| runtime.doing.is_some()),
-            waiting: runtime.is_some_and(|runtime| runtime.usage_wait.is_some()),
+            waiting: runtime.is_some_and(|runtime| runtime.usage_wait.is_some() || runtime.computer_wait.is_some()),
             model_available: inner.models.iter().any(|model| model.id == agent.model),
             unseen: inner.state.unseen.contains(&agent.id),
             // One not seen yet (just added) became idle now.
