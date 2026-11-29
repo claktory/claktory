@@ -202,9 +202,10 @@ class _ConnectModelState extends State<ConnectModel> {
         .firstOrNull;
     final claude = withMethod('anthropic', 'oauth');
     final chatGpt = withMethod('openai-codex', 'oauth');
-    final keys = workspace.providers.any(
-      (p) => p.methods.any((m) => m.id == 'api_key'),
-    );
+    final keys = [
+      for (final p in workspace.providers)
+        if (p.methods.any((m) => m.id == 'api_key')) p.name,
+    ];
     return [
       ..._heading(
         context,
@@ -228,10 +229,10 @@ class _ConnectModelState extends State<ConnectModel> {
           providerId: 'openai-codex',
           onTap: () => _start(chatGpt, 'oauth'),
         ),
-      if (keys)
+      if (keys.isNotEmpty)
         _Choice(
           title: 'Use an API key',
-          note: 'From Anthropic, OpenAI or OpenRouter',
+          note: keyNote(keys),
           onTap: () => setState(() {
             _keys = true;
             _failure = null;
@@ -471,3 +472,13 @@ class _MarkPainter extends CustomPainter {
   bool shouldRepaint(_MarkPainter old) =>
       old.mark != mark || old.color != color;
 }
+
+/// Under Use an API key: where a key can be from, as the list after it
+/// offers them.
+String keyNote(List<String> providers) => switch (providers) {
+  [final one] => 'From $one',
+  _ when providers.length <= 4 =>
+    'From ${providers.take(providers.length - 1).join(', ')} or '
+        '${providers.last}',
+  _ => 'From ${providers.take(3).join(', ')} and others',
+};

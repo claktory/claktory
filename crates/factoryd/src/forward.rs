@@ -8,15 +8,20 @@
 //! Each bidirectional stream on such a connection is one TCP connection.
 //! The device sends `port <N>\n`; Claktory answers `ok\n` and then passes
 //! the bytes both ways untouched, half-closes included, or `no <sentence>\n`
-//! and ends the stream. Only a paired device that was allowed may forward
-//! (checked again for every stream, so unpairing stops it), never to
+//! and ends the stream. Only a paired device that was allowed may forward,
+//! or on a Claktory in an organization a device its pass let in whose
+//! person may `use` it (each checked again for every stream, so unpairing
+//! or a grant taken back stops it), never to
 //! Claktory's own port, and only to 127.0.0.1 or [::1]. Each forward is
-//! logged with its device, port and size, never what it carried.
+//! logged with its device, port and size, never what it carried; a device
+//! of the organization's also leaves a row in Device activity, with the
+//! port.
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Weak;
 use std::time::Duration;
 
+use factory_protocol::v1;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -39,18 +44,58 @@ pub(crate) async fn serve(connection: Connection, factory: Weak<Factory>, endpoi
     }
 }
 
-/// Why a forward was turned down, as the device is told.
+/// Why a forward was turned down, as the device is told. A device of the
+/// organization's is checked again, and what it reached, or was refused,
+/// goes in its Device activity.
 fn refusal(factory: &Factory, endpoint_id: &str, port: Option<u16>) -> Result<(String, u16), String> {
-    let Some(device) = factory.device_by_key(endpoint_id) else {
+    let Some(holder) = factory.device_by_key(endpoint_id) else {
         return Err("This device isn't paired with this computer.".to_owned());
     };
+    let checked = checked(factory, port);
+    if let crate::remote::KeyHolder::Member { device, pass } = &holder {
+        let member = crate::org::members::check(factory, endpoint_id, pass);
+        let may = member.as_ref().is_ok_and(|member| may_use(factory, &member.person));
+        if let Ok(member) = &member {
+            let outcome = match (may, &checked) {
+                (false, _) => v1::ActivityOutcome::NotAllowed,
+                (true, Ok(_)) => v1::ActivityOutcome::Done,
+                (true, Err(_)) => v1::ActivityOutcome::Failed,
+            };
+            note(factory, device, member, port, outcome);
+        }
+        if !may {
+            return Err("You don't have access to this Claktory, so this sign-in can't finish here.".to_owned());
+        }
+    }
+    checked.map(|port| (holder.device().to_owned(), port))
+}
+
+/// The port asked for, if it's one that may be reached.
+fn checked(factory: &Factory, port: Option<u16>) -> Result<u16, String> {
     let Some(port) = port.filter(|port| *port != 0) else {
         return Err("That isn't a port.".to_owned());
     };
     if factory.remote.listener_port() == Some(port) {
         return Err(format!("Port {port} is Claktory's own."));
     }
-    Ok((device, port))
+    Ok(port)
+}
+
+/// Whether `person` may `use` this Claktory, which reaches this machine's
+/// localhost already (RunCommand): what forwarding needs.
+fn may_use(factory: &Factory, person: &claktory_link::Principal) -> bool {
+    let Some(here) = crate::link::here(factory) else { return false };
+    crate::grants::caller_may(factory, person, crate::grants::Permission::Use, &claktory_link::Place::Claktory(here))
+        == crate::grants::Decision::Allowed
+}
+
+/// A device of the organization's forwarding to `port`, in its Device
+/// activity, so its person's Claktory shows what was reached.
+fn note(factory: &Factory, device: &str, member: &crate::org::members::Member, port: Option<u16>, outcome: v1::ActivityOutcome) {
+    let what = port.map_or_else(|| "a port".to_owned(), |port| format!("port {port}"));
+    let entry = crate::activity::Entry::new(format!("forward:{what}"), format!("Reached {what} on this computer"));
+    let actor = crate::activity::Actor { device_id: crate::activity::device_id(device), device_name: member.label(), session_id: 0 };
+    crate::activity::record(factory, &actor, &entry, outcome);
 }
 
 async fn forward(factory: Weak<Factory>, endpoint_id: &str, mut send: SendStream, mut receive: RecvStream) {

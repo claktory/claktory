@@ -790,9 +790,11 @@ class FilesTree extends StatelessWidget {
     final store = AppScope.of(context).workspace;
     for (final root in explorer.folders) {
       final first = rows.isEmpty;
-      // An agent's own checkout (Own checkout) after the project's folders.
-      final checkout = root.agentId.isNotEmpty;
-      final owner = checkout ? store.agent(root.agentId) : null;
+      // After the project's folders, an agent's own checkout (Own
+      // checkout), or the folder it works in on another computer.
+      final agent = root.agentId.isNotEmpty;
+      final checkout = agent && root.branch.isNotEmpty;
+      final owner = agent ? store.agent(root.agentId) : null;
       final computer = root.computerId.isEmpty
           ? null
           : store.workspace.computers
@@ -800,9 +802,11 @@ class FilesTree extends StatelessWidget {
                 .firstOrNull;
       rows.add(
         () => _RootHeading(
-          name: checkout
+          name: !agent
+              ? names[root.folderId] ?? root.folderId
+              : checkout
               ? "${owner?.name ?? root.agentId}'s checkout"
-              : names[root.folderId] ?? root.folderId,
+              : "${owner?.name ?? root.agentId}'s folder",
           path: root.path,
           branch: checkout ? root.branch : '',
           computer: computer == null ? '' : computerName(computer),

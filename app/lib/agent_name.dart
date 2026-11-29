@@ -17,12 +17,18 @@ class NameOverRole extends StatelessWidget {
     required this.style,
     required this.roleColor,
     this.trailing,
+    this.roleLines = 1,
   });
 
   final String name;
   final String role;
   final TextStyle style;
   final Color roleColor;
+
+  /// How many lines the role may take before it's cut; null for all it
+  /// needs, as what an agent waits for, whose end (when it stops waiting)
+  /// matters.
+  final int? roleLines;
 
   /// After the name on its line, such as the agent's project.
   final Widget? trailing;
@@ -52,8 +58,8 @@ class NameOverRole extends StatelessWidget {
         line,
         Text(
           role,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
+          maxLines: roleLines,
+          overflow: roleLines == null ? null : TextOverflow.ellipsis,
           style: roleStyle(roleColor),
         ),
       ],

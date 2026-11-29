@@ -93,6 +93,14 @@ pub(crate) struct Login {
     /// An account the agent makes on the site (browser_sign_up).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signup: Option<Signup>,
+    /// When Claktory made a signup's login itself, with no card for the
+    /// person (`requests::make_signup`; ms); 0 for any other.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cardless_ms: i64,
+    /// When such a signup was tried again after the site refused it, its
+    /// login's values replaced in place (ms), the last day's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retried_ms: Vec<i64>,
 }
 
 /// What a signup's card shows besides the login's (SecretRequest.signup,
@@ -334,7 +342,14 @@ fn login_fields(login: Option<&Login>) -> v1::SecretRequest {
 pub(crate) fn login_of(request: &v1::SecretRequest) -> Option<Login> {
     let origin = request.sites.first().filter(|_| request.login)?;
     let signup = request.signup.then(|| Signup { username: request.signup_username.clone(), email: request.signup_email });
-    Some(Login { origin: origin.clone(), site: request.login_site.clone(), outcome: request.login_outcome, signup })
+    Some(Login {
+        origin: origin.clone(),
+        site: request.login_site.clone(),
+        outcome: request.login_outcome,
+        signup,
+        cardless_ms: 0,
+        retried_ms: Vec::new(),
+    })
 }
 
 /// Reads one request without changing its state or applying an ownership check.
@@ -744,7 +759,14 @@ impl Vault {
                 .into_iter()
                 .map(|name| WantedVariable { name: name.to_owned(), file: false })
                 .collect(),
-            login: Some(Login { origin: origin.to_owned(), site, outcome: outcome.into(), signup: None }),
+            login: Some(Login {
+                origin: origin.to_owned(),
+                site,
+                outcome: outcome.into(),
+                signup: None,
+                cardless_ms: 0,
+                retried_ms: Vec::new(),
+            }),
             ..Wanted::default()
         };
         let json = serde_json::to_string(&wanted).map_err(|error| VaultError::Invalid(error.to_string()))?;
@@ -778,12 +800,50 @@ impl Vault {
         if site.is_empty() {
             return Err(VaultError::Invalid(format!("Claktory makes accounts only on https sites, not {origin}.")));
         }
-        let reason = if reason.trim().is_empty() { format!("To make an account on {site}.") } else { check_reason(reason)? };
-        let username = check_username(&signup.username, signup.email)?;
-        let spec = super::generate::password_spec(password, 0)?;
+        if !reason.trim().is_empty() {
+            check_reason(reason)?;
+        }
+        check_username(&signup.username, signup.email)?;
+        super::generate::password_spec(password, 0)?;
         if let Some(waiting) = self.login_request(agent, origin)?.filter(|found| found.state() == SecretRequestState::Pending) {
             return Ok((waiting, false));
         }
+        self.insert_signup(agent, made_by, origin, reason, signup, password, 0).map(|request| (request, true))
+    }
+
+    /// Records `agent`'s signup on `origin` that Claktory makes the login
+    /// for itself, with no card (`requests::make_signup`): pending until
+    /// that login is made, marked as made now.
+    pub(crate) fn record_cardless_signup(
+        &self,
+        agent: &str,
+        made_by: &str,
+        origin: &str,
+        reason: &str,
+        signup: Signup,
+        password: &super::generate::Password,
+    ) -> Result<v1::SecretRequest, VaultError> {
+        self.insert_signup(agent, made_by, origin, reason, signup, password, now_ms())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_signup(
+        &self,
+        agent: &str,
+        made_by: &str,
+        origin: &str,
+        reason: &str,
+        signup: Signup,
+        password: &super::generate::Password,
+        cardless_ms: i64,
+    ) -> Result<v1::SecretRequest, VaultError> {
+        let site = super::logins::site_of(origin);
+        if site.is_empty() {
+            return Err(VaultError::Invalid(format!("Claktory makes accounts only on https sites, not {origin}.")));
+        }
+        let reason = if reason.trim().is_empty() { format!("To make an account on {site}.") } else { check_reason(reason)? };
+        let username = check_username(&signup.username, signup.email)?;
+        let spec = super::generate::password_spec(password, 0)?;
         let name = super::logins::login_name(&site);
         let wanted = Wanted {
             name: name.clone(),
@@ -800,6 +860,8 @@ impl Vault {
                 site,
                 outcome: v1::SecretLoginOutcome::Unspecified.into(),
                 signup: Some(Signup { username, email: signup.email }),
+                cardless_ms,
+                retried_ms: Vec::new(),
             }),
             ..Wanted::default()
         };
@@ -811,7 +873,7 @@ impl Vault {
             "INSERT INTO requests (id, agent, secret, secret_name, new_secret, reason, state, created, admin) VALUES (?1, ?2, '', ?3, ?4, ?5, 'pending', ?6, '')",
             params![id, agent, name, json, reason, now_ms()],
         )?;
-        Self::changed_request(&mut inner, &id).map(|request| (request, true))
+        Self::changed_request(&mut inner, &id)
     }
 
     /// Signup request `id` with its email or username, or the password it
@@ -866,16 +928,94 @@ impl Vault {
         Ok(asked.into_iter().filter(|request| request.signup && !request.given_secret_id.is_empty()).collect())
     }
 
+    /// The signups Claktory made the login for itself (`agent`'s, or
+    /// everyone's for None), newest first, each with when it was made (ms).
+    pub(crate) fn cardless_signups(&self, agent: Option<&str>) -> Result<Vec<(v1::SecretRequest, i64)>, VaultError> {
+        let inner = self.lock();
+        let Some(db) = &inner.db else { return Ok(Vec::new()) };
+        let found: Vec<(v1::SecretRequest, String)> = crate::store::query(
+            db,
+            &format!(
+                "SELECT {COLUMNS}, new_secret AS wanted FROM requests WHERE (?1 = '' OR agent = ?1) AND new_secret LIKE '%\"cardless_ms\":%' ORDER BY created DESC, rowid DESC"
+            ),
+            [agent.unwrap_or_default()],
+            |found| Ok((row(found)?, found.get("wanted")?)),
+        )?;
+        Ok(found
+            .into_iter()
+            .filter_map(|(request, json)| {
+                let made = serde_json::from_str::<Wanted>(&json).ok()?.login?.cardless_ms;
+                (made != 0).then_some((request, made))
+            })
+            .collect())
+    }
+
+    /// What counts against `agent`'s cardless signups a day, newest first
+    /// (ms): each one made, and each time one was tried again past the
+    /// first `free_retries` within `day_ms` of `now`.
+    pub(crate) fn cardless_uses(&self, agent: &str, now: i64, day_ms: i64, free_retries: usize) -> Result<Vec<i64>, VaultError> {
+        let inner = self.lock();
+        let Some(db) = &inner.db else { return Ok(Vec::new()) };
+        let wanted: Vec<String> = crate::store::query(
+            db,
+            "SELECT new_secret FROM requests WHERE agent = ?1 AND new_secret LIKE '%\"cardless_ms\":%'",
+            [agent],
+            |found| found.get(0),
+        )?;
+        let mut uses: Vec<i64> = Vec::new();
+        for login in wanted.iter().filter_map(|json| serde_json::from_str::<Wanted>(json).ok()?.login) {
+            if login.cardless_ms == 0 {
+                continue;
+            }
+            uses.push(login.cardless_ms);
+            let mut retried: Vec<i64> = login.retried_ms.into_iter().filter(|at| *at > now - day_ms).collect();
+            retried.sort_unstable();
+            uses.extend(retried.into_iter().skip(free_retries));
+        }
+        uses.sort_unstable_by(|one, other| other.cmp(one));
+        Ok(uses)
+    }
+
+    /// When cardless signup `id` was tried again, the last day's (ms).
+    pub(crate) fn signup_retries(&self, id: &str) -> Result<Vec<i64>, VaultError> {
+        Ok(self.wanted(id)?.login.map(|login| login.retried_ms).unwrap_or_default())
+    }
+
+    /// Notes that cardless signup `id` was tried again now, keeping only
+    /// the last `day_ms` of such tries.
+    pub(crate) fn note_signup_retry(&self, id: &str, now: i64, day_ms: i64) -> Result<(), VaultError> {
+        self.change_wanted(id, |wanted| {
+            if let Some(login) = wanted.login.as_mut() {
+                login.retried_ms.retain(|at| *at > now - day_ms);
+                login.retried_ms.push(now);
+            }
+        })
+        .map(drop)
+    }
+
+    /// Forgets request `id`: a cardless signup whose login couldn't be
+    /// made, so nothing of it waits for anyone.
+    pub(crate) fn forget_request(&self, id: &str) -> Result<(), VaultError> {
+        let mut inner = self.lock();
+        Self::db(&inner)?.execute("DELETE FROM requests WHERE id = ?1", [id])?;
+        inner.state = None;
+        Ok(())
+    }
+
     /// What filling login request `id`'s login did (SecretLoginOutcome);
     /// REFUSED opens it again, waiting for the person, the login it was
     /// given kept so Sign in replaces its values. Returns it as it is now.
     pub(crate) fn set_login_outcome(&self, id: &str, outcome: v1::SecretLoginOutcome) -> Result<v1::SecretRequest, VaultError> {
+        let mut cardless = false;
         let changed = self.change_wanted(id, |wanted| {
             if let Some(login) = wanted.login.as_mut() {
                 login.outcome = outcome.into();
+                cardless = login.cardless_ms != 0;
             }
         })?;
-        if outcome != v1::SecretLoginOutcome::Refused || changed.state() == SecretRequestState::Pending {
+        // A signup Claktory made without a card stays its own when the site
+        // refuses it: the agent tries again with another name or password.
+        if outcome != v1::SecretLoginOutcome::Refused || changed.state() == SecretRequestState::Pending || cardless {
             return Ok(changed);
         }
         let mut inner = self.lock();

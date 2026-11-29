@@ -25,15 +25,12 @@ pub fn personal_only(body: &Body) -> bool {
 /// The permission `body` needs.
 pub fn permission_of(body: &Body) -> Permission {
     match body {
-        // The connection itself: its hello, what it shows and where it's woken.
+        // The connection itself: its hello, whether it's in use, its zoom.
         Body::Hello(_)
         | Body::LinkRequest(_)
         | Body::SetActive(_)
         | Body::SetAnswerHold(_)
-        | Body::ScreenOpened(_)
-        | Body::PaneOpened(_)
         | Body::SetZoom(_)
-        | Body::RegisterNotifications(_)
         | Body::DismissNotificationsOffer(_) => Permission::Enter,
         // Devices: pairing, allowing, confirming and removing them, and what they did.
         Body::CreatePairing(_)
@@ -83,7 +80,7 @@ pub fn permission_of(body: &Body) -> Permission {
         | Body::LoadPipeMessages(_)
         | Body::ListPipeReports(_) => Permission::Pipes,
         // Installing an update.
-        Body::InstallUpdate(_) => Permission::Updates,
+        Body::InstallUpdate(_) | Body::CheckForUpdates(_) => Permission::Updates,
         // The Claktory itself: its account, the vault's passphrase and recovery keys, moves, and agents' containment.
         Body::AccountSignIn(_)
         | Body::AccountVerify(_)
@@ -118,11 +115,25 @@ pub fn permission_of(body: &Body) -> Permission {
         | Body::JoinComputerOverSsh(_)
         | Body::RemoveComputer(_)
         | Body::PlaceAgent(_)
+        | Body::DecideComputerRequest(_)
         // The browser on the Mac itself: set up on the machine it runs on.
         | Body::SetUpMacBrowser(_)
         | Body::CancelMacBrowserSetup(_)
         | Body::RemoveMacBrowser(_)
-        | Body::TestMacBrowserAgain(_) => Permission::Custody,
+        | Body::TestMacBrowserAgain(_)
+        | Body::DismissMacBrowserOffer(_)
+        // The machine itself: on an organization's Claktory its computer
+        // and container are the organization's.
+        | Body::SetKeepAwake(_)
+        | Body::SetLidClosed(_)
+        | Body::RestoreBackendService(_)
+        | Body::StopEngine(_)
+        | Body::SetDiagnostics(_)
+        | Body::SendDiagnostics(_)
+        | Body::CheckProtectedPlaces(_)
+        | Body::DismissProtectedPlace(_)
+        | Body::RestoreSettings(_) => Permission::Custody,
+        Body::UpdateSettings(update) => settings_permission(update),
         // Everything else an owner does.
         Body::ListDeviceActivity(_)
         | Body::CreateProject(_)
@@ -134,8 +145,6 @@ pub fn permission_of(body: &Body) -> Permission {
         | Body::DeleteAgent(_)
         | Body::DeleteProject(_)
         | Body::UpdateProject(_)
-        | Body::UpdateSettings(_)
-        | Body::RestoreSettings(_)
         | Body::FocusProject(_)
         | Body::ExpandFolder(_)
         | Body::ShowAllFiles(_)
@@ -176,6 +185,7 @@ pub fn permission_of(body: &Body) -> Permission {
         | Body::ListThreads(_)
         | Body::CreateThread(_)
         | Body::ReplyThread(_)
+        | Body::SeeThreadComments(_)
         | Body::EditComment(_)
         | Body::DeleteComment(_)
         | Body::SetThreadStatus(_)
@@ -240,11 +250,8 @@ pub fn permission_of(body: &Body) -> Permission {
         | Body::DeleteInkLayer(_)
         | Body::SetPresentation(_)
         | Body::CreateSketch(_)
-        | Body::CheckForUpdates(_)
         | Body::DmLeafOffer(_)
         | Body::DmEnrollLeaf(_)
-        | Body::SetDiagnostics(_)
-        | Body::SendDiagnostics(_)
         | Body::ReportReply(_)
         | Body::SaveReportType(_)
         | Body::DeleteReportType(_)
@@ -258,7 +265,6 @@ pub fn permission_of(body: &Body) -> Permission {
         | Body::UndoModelChange(_)
         | Body::ListAppFiles(_)
         | Body::SetChatModel(_)
-        | Body::SetKeepAwake(_)
         | Body::SecretRequestDone(_)
         | Body::ListMonitors(_)
         | Body::ListMonitorHistory(_)
@@ -267,11 +273,8 @@ pub fn permission_of(body: &Body) -> Permission {
         | Body::SwitchBranch(_)
         | Body::DeleteBranch(_)
         | Body::SetUsageAutoContinue(_)
-        | Body::SetLidClosed(_)
         | Body::RefreshModels(_)
         | Body::AddModel(_)
-        | Body::RestoreBackendService(_)
-        | Body::StopEngine(_)
         | Body::SetFileCache(_)
         | Body::DmSend(_)
         | Body::DmFollow(_)
@@ -300,9 +303,6 @@ pub fn permission_of(body: &Body) -> Permission {
         | Body::ReadAlerts(_)
         | Body::PinAgent(_)
         | Body::UnpinAgent(_)
-        | Body::DismissMacBrowserOffer(_)
-        | Body::CheckProtectedPlaces(_)
-        | Body::DismissProtectedPlace(_)
         | Body::SetProjectCollapsed(_)
         | Body::UndoAnswer(_)
         | Body::CreateProjectGroup(_)
@@ -325,6 +325,88 @@ pub fn permission_of(body: &Body) -> Permission {
         | Body::DiffReviewFile(_)
         | Body::SetFocusLayout(_)
         | Body::SetBrowserHours(_)
-        | Body::ResolveAgentPaths(_) => Permission::Use,
+        | Body::ResolveAgentPaths(_)
+        // What its viewers open, and the notifications it's sent: what
+        // only `use` shows.
+        | Body::ScreenOpened(_)
+        | Body::PaneOpened(_)
+        | Body::RegisterNotifications(_) => Permission::Use,
+    }
+}
+
+/// What an UpdateSettings needs: custody when it sets any of the machine's
+/// settings, the Claktory's name (an organization names its Claktories)
+/// or a push relay of its own (one that could drop everyone's pushes),
+/// else use (the person's own).
+fn settings_permission(update: &factory_protocol::v1::UpdateSettings) -> Permission {
+    let factory_protocol::v1::UpdateSettings {
+        default_model: _,
+        default_effort: _,
+        compact_at_tokens: _,
+        ram_percent,
+        disk_free_gb,
+        disk_free_percent,
+        cpu_percent,
+        sidebar_width: _,
+        panel_width: _,
+        build_cache_gb,
+        build_cache_floor_gb,
+        user_name: _,
+        vault_unlock_minutes,
+        idle_compaction: _,
+        idle_compaction_short_cache: _,
+        cache_ttl: _,
+        name,
+        color: _,
+        default_fallback_model: _,
+        projects_collapsed: _,
+        chats_collapsed: _,
+        max_open_panes: _,
+        notifications,
+        checklist: _,
+        notification_change,
+        when_app_quits,
+        resource_alerts_to_admins,
+        resource_alert_agents,
+        signup_email: _,
+    } = update;
+    let own_relay = |relay: &str| !relay.trim().is_empty();
+    let custody = name.is_some()
+        || notifications.as_ref().is_some_and(|notifications| own_relay(&notifications.relay))
+        || notification_change.as_ref().and_then(|change| change.relay.as_deref()).is_some_and(own_relay)
+        || ram_percent.is_some()
+        || disk_free_gb.is_some()
+        || disk_free_percent.is_some()
+        || cpu_percent.is_some()
+        || build_cache_gb.is_some()
+        || build_cache_floor_gb.is_some()
+        || vault_unlock_minutes.is_some()
+        || when_app_quits.is_some()
+        || resource_alerts_to_admins.is_some()
+        || resource_alert_agents.is_some();
+    if custody { Permission::Custody } else { Permission::Use }
+}
+
+#[cfg(test)]
+mod tests {
+    use factory_protocol::v1;
+
+    use super::*;
+
+    #[test]
+    fn settings_that_reach_the_machine_the_claktorys_name_or_the_pushes_are_custody() {
+        let needs = |update: v1::UpdateSettings| permission_of(&Body::UpdateSettings(update));
+        let relay = |relay: &str| v1::NotificationSettings { relay: relay.into(), ..Default::default() };
+        let change = |relay: &str| v1::NotificationSettingsChange { relay: Some(relay.into()), ..Default::default() };
+        assert_eq!(needs(v1::UpdateSettings { user_name: Some("Ana".into()), color: Some("blue".into()), ..Default::default() }), Permission::Use);
+        assert_eq!(needs(v1::UpdateSettings { name: Some("Studio".into()), ..Default::default() }), Permission::Custody);
+        assert_eq!(needs(v1::UpdateSettings { user_name: Some("Ana".into()), ram_percent: Some(80), ..Default::default() }), Permission::Custody);
+        assert_eq!(needs(v1::UpdateSettings { build_cache_floor_gb: Some(30.0), ..Default::default() }), Permission::Custody);
+        assert_eq!(needs(v1::UpdateSettings { notifications: Some(relay("")), ..Default::default() }), Permission::Use);
+        assert_eq!(needs(v1::UpdateSettings { notifications: Some(relay("https://push.example.com")), ..Default::default() }), Permission::Custody);
+        assert_eq!(needs(v1::UpdateSettings { notification_change: Some(change(" ")), ..Default::default() }), Permission::Use);
+        assert_eq!(needs(v1::UpdateSettings { notification_change: Some(change("https://push.example.com")), ..Default::default() }), Permission::Custody);
+        let alerts = v1::NotificationSettingsChange { alerts: Some(false), ..Default::default() };
+        assert_eq!(needs(v1::UpdateSettings { notification_change: Some(alerts), ..Default::default() }), Permission::Use);
     }
 }

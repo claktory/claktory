@@ -176,3 +176,6 @@ pub use factory::Factory;
 #[doc(hidden)]
 pub use history::{counted_for_test as history_counted_for_test, warm_for_test as history_warm_for_test};
 pub use runner::set_filter_executable;
+
+#[cfg(test)]
+mod test_dir;

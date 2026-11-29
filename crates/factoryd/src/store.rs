@@ -88,7 +88,7 @@ CREATE TABLE show_all (project TEXT PRIMARY KEY);
 /// Changes to the schema since `SCHEMA`, in order: database version n+1 has
 /// the first n+1 of them. Older backends (after a rollback) ignore tables they
 /// don't know.
-const MIGRATIONS: [&str; 162] = [
+const MIGRATIONS: [&str; 167] = [
     "
 -- Agents with a run that finished or failed since the person last opened them.
 CREATE TABLE unseen (agent TEXT PRIMARY KEY);
@@ -336,6 +336,11 @@ ALTER TABLE tasks ADD COLUMN deadline INTEGER;
     crate::rehide::FREE_PAGES,
     crate::feed::SCHEMA,
     crate::extensions::agents::unreached::SCHEMA,
+    crate::org::door::SCHEMA,
+    crate::annotations::ON_COMPUTERS,
+    crate::annotations::RESOLVED_AND_SEEN,
+    crate::computers::requests::SCHEMA,
+    crate::computers::checkouts::NAMED,
 ];
 
 /// The database held (`Store::db`).
@@ -1077,11 +1082,25 @@ mod tests {
     }
 
     fn path() -> std::path::PathBuf {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("factoryd-store-{}-{}-{n}", std::process::id(), now_ms()));
-        std::fs::create_dir_all(&dir).expect("dir");
-        dir.join("factory.db")
+        crate::test_dir::create(&std::env::temp_dir()).join("factory.db")
+    }
+
+    #[test]
+    fn a_panicking_test_leaves_no_database_or_sidecars() {
+        if std::env::var_os("FACTORYD_TEST_KEEP").is_some() {
+            return;
+        }
+        let (send, receive) = std::sync::mpsc::channel();
+        let run = std::thread::spawn(move || {
+            let path = path();
+            let store = Store::open(&path).expect("store");
+            send.send(path.clone()).expect("path received");
+            store.db().execute("CREATE TABLE fixture (id INTEGER)", []).expect("write to the store");
+            panic!("test failed");
+        });
+        let path = receive.recv().expect("test path");
+        assert!(run.join().is_err());
+        assert!(!path.parent().expect("fixture directory").exists());
     }
 
     /// What run_times keeps in memory is what the table says, step by step.

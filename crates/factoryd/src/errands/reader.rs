@@ -27,6 +27,9 @@ use crate::browser::schema::{self, Answer, Op};
 
 /// The reader, as the extension ships it.
 const CONTENT: &str = include_str!("../../../../browser-extension/src/content.js");
+/// The longest pause between keys typed into a list for it to jump to an
+/// option: lists start over after about a second.
+const TYPE_AHEAD_GAP: Duration = Duration::from_millis(600);
 
 /// The isolated world's name.
 const WORLD: &str = "claktory-errand";
@@ -1219,6 +1222,9 @@ impl Page {
             ));
         }
         let aimed = self.op_at(&place, json!({"op": "aim", "target": target})).await?;
+        if aimed["field"] == "select" {
+            return self.choose(hand, op, &place, &aimed, target, text).await;
+        }
         if lines && !matches!(aimed["field"].as_str(), Some("textarea" | "editable")) {
             return Err((
                 "unsupported_target".to_owned(),
@@ -1270,6 +1276,43 @@ impl Page {
         // rules), then what the field holds is read back.
         tokio::time::sleep(Duration::from_millis(u64::from(hand.rng.whole(150, 400)))).await;
         let typed = self.op_at(&place, json!({"op": "typed", "target": target, "text": text})).await?;
+        schema::answer(op, &typed.to_string()).map_err(|_| unreadable())
+    }
+
+    /// A list (a `<select>`) set to the option `text` names, as a person
+    /// picks one: clicked open, the start of the option's name typed (the
+    /// list jumps to it), Enter to close it, then read back.
+    async fn choose(&self, hand: &mut Hand<'_>, op: &Op, place: &frames::Place, aimed: &Value, target: &str, text: &str) -> Result<Answer, (String, String)> {
+        let choice = self.op_at(place, json!({"op": "choice", "target": target, "text": text})).await?;
+        let keys = choice["keys"].as_str().unwrap_or_default().to_owned();
+        let spot = self.spot(place, aimed).await?;
+        let at = self.point_in(hand, &spot, target).await?;
+        self.press(hand, &spot, target, at).await?;
+        let pause = pace::hover(hand.rng);
+        hand.wait_until(Instant::now() + pause).await?;
+        if self.focus_held(place, target).await.is_err() {
+            return Err(("unsupported_target".to_owned(), "the list didn't take the keyboard when clicked: the person picks it".to_owned()));
+        }
+        let mut typist = pace::Typist::new(hand.person, hand.rng);
+        let mut next = Instant::now();
+        for grapheme in keys.graphemes(true) {
+            hand.wait_until(next).await?;
+            self.focus_held(place, target).await?;
+            let held = pace::key_hold(hand.rng, hand.person);
+            let down = Instant::now();
+            let lead = Duration::from_millis(u64::from(hand.rng.whole(25, 70)));
+            if let Err(error) = self.type_one(grapheme, held, lead).await {
+                return Err(("outcome_unknown".to_owned(), format!("a key may not have gone through ({error})")));
+            }
+            next = down + typist.gap(hand.rng, grapheme, held).min(TYPE_AHEAD_GAP);
+        }
+        hand.wait_until(next).await?;
+        self.focus_held(place, target).await?;
+        if let Err(error) = self.press_key("Enter", "Enter", 13, pace::key_hold(hand.rng, hand.person)).await {
+            return Err(("outcome_unknown".to_owned(), format!("the list may not have closed ({error})")));
+        }
+        tokio::time::sleep(Duration::from_millis(u64::from(hand.rng.whole(150, 400)))).await;
+        let typed = self.op_at(place, json!({"op": "typed", "target": target, "text": text})).await?;
         schema::answer(op, &typed.to_string()).map_err(|_| unreadable())
     }
 
@@ -1835,11 +1878,10 @@ pub(crate) mod tests {
 
     /// A local headless Chrome and a connection to it: None where there's
     /// no Chrome.
-    fn chrome(name: &str) -> Option<(super::super::cdp::Local, Arc<Cdp>, std::path::PathBuf)> {
+    fn chrome() -> Option<(super::super::cdp::Local, Arc<Cdp>, std::path::PathBuf)> {
         use super::super::cdp::{Local, Transport, find_chrome};
         let chrome = find_chrome()?;
-        let profile = std::env::temp_dir().join(format!("factoryd-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&profile).unwrap();
+        let profile = crate::test_dir::create(&std::env::temp_dir());
         let local = Local::start(&chrome, &profile).unwrap();
         let cdp = Arc::new(Cdp::new(local.connect().unwrap()));
         Some((local, cdp, profile))
@@ -1879,7 +1921,7 @@ pub(crate) mod tests {
     /// read or moved.
     #[tokio::test]
     async fn the_page_driven_is_the_errands_never_another_sites_tab_in_front() {
-        let Some((local, cdp, profile)) = chrome("shown") else { return };
+        let Some((local, cdp, _profile)) = chrome() else { return };
         let mail = first_to(&cdp, MAIL).await;
         let made = cdp.call("Target.createTarget", json!({"url": "about:blank", "background": true}), None).await.unwrap();
         let blank = made["targetId"].as_str().unwrap().to_owned();
@@ -1892,7 +1934,6 @@ pub(crate) mod tests {
         assert!(now.iter().any(|(id, _, attached)| *id == blank && *attached), "{now:?}");
         assert!(now.iter().any(|(id, url, attached)| *id == mail && url == MAIL && !*attached), "the mail untouched: {now:?}");
         drop(local);
-        let _ = std::fs::remove_dir_all(&profile);
     }
 
     #[tokio::test]
@@ -1903,7 +1944,7 @@ pub(crate) mod tests {
             <div style="height:0;overflow:hidden"><p>Folded away</p></div>
             <div aria-hidden="true" style="display:contents"><p>Not for anyone</p></div>
             <footer>Footer</footer>"#;
-        let Some((_local, page, profile)) = page_with(html).await else { return };
+        let Some((_local, page, _profile)) = page_with(html).await else { return };
         let Ok(Answer::Page(read)) = page.read(4096).await else { panic!("a page") };
         for shown in ["Sign in", "Wrong email or password.", "Keep me signed in", "Footer"] {
             assert!(read.text.contains(shown), "{shown} in {:?}", read.text);
@@ -1911,13 +1952,12 @@ pub(crate) mod tests {
         for hidden in ["Folded away", "Not for anyone"] {
             assert!(!read.text.contains(hidden), "{hidden} in {:?}", read.text);
         }
-        let _ = std::fs::remove_dir_all(&profile);
     }
 
     /// Only a tab it may not drive: a new blank one, the other left alone.
     #[tokio::test]
     async fn with_only_another_sites_tab_a_new_blank_one_is_driven() {
-        let Some((local, cdp, profile)) = chrome("shown-new") else { return };
+        let Some((local, cdp, _profile)) = chrome() else { return };
         let mail = first_to(&cdp, MAIL).await;
         let page = Page::shown(cdp.clone(), None).await.unwrap();
         assert_eq!(page.frame().await.unwrap().url, "about:blank");
@@ -1925,21 +1965,19 @@ pub(crate) mod tests {
         assert_eq!(now.len(), 2, "{now:?}");
         assert!(now.iter().any(|(id, url, attached)| *id == mail && url == MAIL && !*attached), "{now:?}");
         drop(local);
-        let _ = std::fs::remove_dir_all(&profile);
     }
 
     /// A blank tab is given the keyboard in its page, not its address bar,
     /// before any site loads in it.
     #[tokio::test]
     async fn a_blank_tab_is_given_the_focus() {
-        let Some((local, cdp, profile)) = chrome("shown-focus") else { return };
+        let Some((local, cdp, _profile)) = chrome() else { return };
         let page = Page::shown(cdp.clone(), None).await.unwrap();
         assert_eq!(page.frame().await.unwrap().url, "about:blank");
         assert_eq!(page.in_world("document.hasFocus()").await.unwrap(), json!(false), "its address bar has it");
         page.focus_if_blank().await;
         assert_eq!(page.in_world("document.hasFocus()").await.unwrap(), json!(true));
         drop(local);
-        let _ = std::fs::remove_dir_all(&profile);
     }
 
     /// Just relaunched, Chrome lists the tabs it restores a moment later:
@@ -1947,7 +1985,7 @@ pub(crate) mod tests {
     /// (Ghiaccio 38596).
     #[tokio::test]
     async fn a_tab_restored_a_moment_later_is_driven_not_a_new_one() {
-        let Some((local, cdp, profile)) = chrome("shown-restored") else { return };
+        let Some((local, cdp, _profile)) = chrome() else { return };
         let mail = first_to(&cdp, MAIL).await;
         let later = cdp.clone();
         let restored = tokio::spawn(async move {
@@ -1963,13 +2001,12 @@ pub(crate) mod tests {
         assert_eq!(now.len(), 2, "no new tab: {now:?}");
         assert!(now.iter().any(|(id, url, attached)| *id == mail && url == MAIL && !*attached), "{now:?}");
         drop(local);
-        let _ = std::fs::remove_dir_all(&profile);
     }
 
     /// Among the agent's own, the tab shown beats a hidden one.
     #[tokio::test]
     async fn among_blank_tabs_the_one_shown_is_driven() {
-        let Some((local, cdp, profile)) = chrome("shown-blank") else { return };
+        let Some((local, cdp, _profile)) = chrome() else { return };
         let first = pages(&cdp).await[0].0.clone();
         let made = cdp.call("Target.createTarget", json!({"url": "about:blank", "background": true}), None).await.unwrap();
         let hidden = made["targetId"].as_str().unwrap().to_owned();
@@ -1980,13 +2017,12 @@ pub(crate) mod tests {
         assert_eq!(now.iter().filter(|(_, _, attached)| *attached).count(), 1, "the other let go: {now:?}");
         assert!(driven == first && driven != hidden, "{driven} of {first} and {hidden}");
         drop(local);
-        let _ = std::fs::remove_dir_all(&profile);
     }
 
     /// The reader won't read a tab that went where the browser doesn't go.
     #[tokio::test]
     async fn a_tab_on_another_site_is_elsewhere() {
-        let Some((_local, page, profile)) = page_with(FORM).await else { return };
+        let Some((_local, page, _profile)) = page_with(FORM).await else { return };
         assert_eq!(page.elsewhere().await.unwrap(), None, "blank, the reader's own");
         let frame = page.frame().await.unwrap();
         page.call("Page.navigate", json!({"url": MAIL, "frameId": frame.id})).await.unwrap();
@@ -1996,7 +2032,6 @@ pub(crate) mod tests {
         }
         let there = page.elsewhere().await.unwrap().expect("elsewhere");
         assert!(there.starts_with("data:text/html"), "{there}");
-        let _ = std::fs::remove_dir_all(&profile);
     }
 
     #[test]
@@ -2072,7 +2107,7 @@ pub(crate) mod tests {
             <button onclick="document.title = 'pressed'">Confirm mandate</button><a href='#' onclick="document.title = 'pressed'">Sign now</a>
             <button onclick="document.title += ' in'">Sign in</button><button onclick="document.title += ' feedback'">Feedback</button>"#
         );
-        let Some((_local, page, profile)) = page_with(&html).await else { return };
+        let Some((_local, page, _profile)) = page_with(&html).await else { return };
         let mut hands = TestHand::new();
         let Ok(Answer::Page(read)) = page.read(4096).await else { panic!("a page") };
         assert!(element(&read, "I verify").sensitive.is_none());
@@ -2122,7 +2157,6 @@ pub(crate) mod tests {
         }
         assert_eq!(seen(&page, "document.title").await, "Join in feedback");
         assert!(page.take_agreed().is_empty());
-        let _ = std::fs::remove_dir_all(&profile);
     }
 
     /// A real headless Chrome's page, with `html` as its document: None
@@ -2131,10 +2165,7 @@ pub(crate) mod tests {
         use super::super::cdp::{Local, Transport, find_chrome};
         let chrome = find_chrome()?;
         room_for_chromes();
-        static N: AtomicU64 = AtomicU64::new(0);
-        let profile =
-            std::env::temp_dir().join(format!("factoryd-reader-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-        std::fs::create_dir_all(&profile).unwrap();
+        let profile = crate::test_dir::create(&std::env::temp_dir());
         let local = Local::start(&chrome, &profile).unwrap();
         let cdp = Arc::new(Cdp::new(local.connect().unwrap()));
         let targets = cdp.call("Target.getTargets", json!({}), None).await.unwrap();
@@ -2198,7 +2229,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_reader_reads_a_page_and_keeps_the_persons_controls_from_the_agent() {
-        let Some((_local, page, profile)) = page_with(FORM).await else { return };
+        let Some((_local, page, _profile)) = page_with(FORM).await else { return };
         let mut hands = TestHand::new();
         let Ok(Answer::Page(read)) = page.read(4096).await else { panic!("a page") };
         assert!(read.text.contains("Organization") && read.title == "Sign up", "{read:?}");
@@ -2230,7 +2261,6 @@ pub(crate) mod tests {
         // A ref of another document is stale.
         let stale = page.act(&mut hands.hand(), &Op::on_element("d999", 0, &next, None).unwrap()).await.unwrap_err();
         assert_eq!(stale.0, "stale_document");
-        let _ = std::fs::remove_dir_all(&profile);
     }
 
     /// A box the page hides and draws through its label is read as the
@@ -2240,7 +2270,7 @@ pub(crate) mod tests {
         let html = r#"<!doctype html><title>Sign in</title><style>.box { opacity: 0; position: absolute; }</style>
             <input type=checkbox class=box id=keep onchange="document.title = 'kept ' + this.checked">
             <label for=keep>Keep me signed in</label>"#;
-        let Some((_local, page, profile)) = page_with(html).await else { return };
+        let Some((_local, page, _profile)) = page_with(html).await else { return };
         let mut hands = TestHand::new();
         let Ok(Answer::Page(read)) = page.read(4096).await else { panic!("a page") };
         let keep = element(&read, "Keep me signed in");
@@ -2249,7 +2279,6 @@ pub(crate) mod tests {
         let clicked = page.act(&mut hands.hand(), &Op::on_element(&read.document, 0, &target, None).unwrap()).await;
         assert!(matches!(clicked, Ok(Answer::Clicked(_))), "{clicked:?}");
         assert_eq!(seen(&page, "document.title").await, "kept true");
-        let _ = std::fs::remove_dir_all(&profile);
     }
 
     /// LinkedIn's Edit contact info: a modal dialog over a page kept from
@@ -2274,7 +2303,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_wheel_turns_a_dialogs_own_box_and_brings_its_fields_into_view() {
-        let Some((_local, page, profile)) = page_with(CONTACT).await else { return };
+        let Some((_local, page, _profile)) = page_with(CONTACT).await else { return };
         let mut hands = TestHand::new();
         let scrolled = page.scroll(&mut hands.hand(), schema::Direction::Down, 1).await.unwrap();
         let Answer::Scrolled(scrolled) = scrolled else { panic!("scrolled") };
@@ -2287,7 +2316,6 @@ pub(crate) mod tests {
         let filled = page.act(&mut hands.hand(), &Op::on_element(&read.document, 0, &site, Some("https://copium.example")).unwrap()).await;
         assert!(matches!(filled, Ok(Answer::Filled(schema::Filled { took: true, .. }))), "{filled:?}");
         assert_eq!(seen(&page, "document.getElementById('site').value").await, "https://copium.example");
-        let _ = std::fs::remove_dir_all(&profile);
     }
 
     /// A dialog that holds the keyboard itself, or in its scrolling box, as
@@ -2296,7 +2324,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_wheel_turns_a_dialogs_box_while_the_dialog_holds_the_keyboard() {
         for focused in ["document.querySelector('[role=dialog]')", "document.getElementById('content')"] {
-            let Some((_local, page, profile)) = page_with(CONTACT).await else { return };
+            let Some((_local, page, _profile)) = page_with(CONTACT).await else { return };
             let focus = format!("{focused}.tabIndex = -1; {focused}.focus(); document.activeElement === {focused}");
             assert_eq!(seen(&page, &focus).await, true);
             let mut hands = TestHand::new();
@@ -2310,8 +2338,43 @@ pub(crate) mod tests {
             let filled = page.act(&mut hands.hand(), &Op::on_element(&read.document, 0, &site, Some("https://copium.example")).unwrap()).await;
             assert!(matches!(filled, Ok(Answer::Filled(schema::Filled { took: true, .. }))), "{focused}: {filled:?}");
             assert_eq!(seen(&page, "document.getElementById('site').value").await, "https://copium.example");
-            let _ = std::fs::remove_dir_all(&profile);
         }
+    }
+
+    /// LinkedIn's Create a Page form: lists of choices. A fill names the
+    /// option as a person reads it (the dash typed as any dash): the list is
+    /// clicked open, the option's first letters typed, Enter closes it, and
+    /// the page hears it as a person's choice. An option it doesn't have is
+    /// refused with the ones it has; a click on a list says to fill it.
+    #[tokio::test]
+    async fn a_fill_chooses_a_lists_option_as_a_person_picks_it() {
+        let html = RECORDED.to_owned()
+            + r#"<form onsubmit="events.push({kind: 'submit'}); return false">
+              <label>Organization size <select id=size><option>Select size</option><option>0-1 employees</option><option>2-10 employees</option><option>11-50 employees</option><option disabled>Retired</option></select></label>
+              <label>Organization type <select id=type><option>Select type</option><option>Public company</option><option>Privately held</option><option>Partnership</option></select></label>
+            </form><script>for (const list of document.querySelectorAll('select')) list.addEventListener('change', (e) => events.push({kind: 'change', trusted: e.isTrusted, field: list.id}));</script>"#;
+        let Some((_local, page, profile)) = page_with(&html).await else { return };
+        let mut hands = TestHand::new();
+        let Ok(Answer::Page(read)) = page.read(4096).await else { panic!("a page") };
+        for (list, option) in [("Organization size", "2–10 employees"), ("Organization type", "privately held")] {
+            let target = element(&read, list).reference.clone();
+            let chosen = page.act(&mut hands.hand(), &Op::on_element(&read.document, 0, &target, Some(option)).unwrap()).await;
+            assert!(matches!(chosen, Ok(Answer::Filled(schema::Filled { took: true, .. }))), "{list}: {chosen:?}");
+        }
+        assert_eq!(seen(&page, "[size.value, type.value].join('|')").await, "2-10 employees|Privately held");
+        // "Pr" for "Privately held" passes "Public company" on the way, as
+        // a person's typing does.
+        let heard = seen(&page, "JSON.stringify([...new Set(events.filter(e => e.kind == 'change' || e.kind == 'submit').map(e => e.kind + ':' + e.field + ':' + e.trusted))])").await;
+        assert_eq!(heard, r#"["change:size:true","change:type:true"]"#, "heard as a person's, nothing sent");
+
+        let size = element(&read, "Organization size").reference.clone();
+        let refused = page.act(&mut hands.hand(), &Op::on_element(&read.document, 0, &size, Some("Retired")).unwrap()).await.unwrap_err();
+        assert_eq!(refused.0, "unsupported_target");
+        assert!(refused.1.contains(r#"its options are "Select size", "0-1 employees", "2-10 employees", "11-50 employees""#), "{refused:?}");
+        let clicked = page.act(&mut hands.hand(), &Op::on_element(&read.document, 0, &size, None).unwrap()).await.unwrap_err();
+        assert!(clicked.1.contains("chosen from with fill"), "{clicked:?}");
+        assert_eq!(seen(&page, "size.value").await, "2-10 employees", "left as chosen");
+        let _ = std::fs::remove_dir_all(&profile);
     }
 
     /// Chrome itself refuses an errand's permission prompts, with nothing
@@ -2326,7 +2389,7 @@ pub(crate) mod tests {
             <button>Share your screen</button>
             <button>Paste from clipboard</button>
             <button onclick="navigator.mediaDevices.getDisplayMedia()">Present</button>"#;
-        let Some((_local, page, profile)) = page_with(html).await else { return };
+        let Some((_local, page, _profile)) = page_with(html).await else { return };
         let mut hands = TestHand::new();
         for name in ["Location", "Turn on alerts", "Remind me"] {
             let Ok(Answer::Page(read)) = page.read(4096).await else { panic!("a page") };
@@ -2341,7 +2404,6 @@ pub(crate) mod tests {
             let refused = page.act(&mut hands.hand(), &Op::on_element(&read.document, 0, &target, None).unwrap()).await.unwrap_err();
             assert_eq!(refused.0, "sensitive_action", "{name}");
         }
-        let _ = std::fs::remove_dir_all(&profile);
     }
 
     /// What the page saw of the input, as its own script records it.
@@ -2366,7 +2428,7 @@ pub(crate) mod tests {
             <label>Company <input id=company type=text style="height:30px"></label><div style="height:3000px">Long</div>
             <div id=ad style="position:fixed;left:0;right:0;bottom:0;height:120px;background:#fc0">An ad</div>
             <script>document.getElementById('spacer').style.height = (innerHeight - 80) + 'px';</script>"#;
-        let Some((_local, page, profile)) = page_with(html).await else { return };
+        let Some((_local, page, _profile)) = page_with(html).await else { return };
         let mut hands = TestHand::new();
         let Ok(Answer::Page(read)) = page.read(4096).await else { panic!("a page") };
         let covered = seen(&page, "(() => { const r = document.getElementById('company').getBoundingClientRect(); return document.elementFromPoint(r.left + 5, r.top + r.height / 2).id; })()").await;
@@ -2376,7 +2438,6 @@ pub(crate) mod tests {
         assert!(matches!(filled, Answer::Filled(ref filled) if filled.done), "{filled:?}");
         assert_eq!(seen(&page, "document.getElementById('company').value").await, "typed");
         assert!(seen(&page, "scrollY").await.as_f64().unwrap() > 0.0, "the wheel turned");
-        let _ = std::fs::remove_dir_all(profile);
     }
 
     #[tokio::test]
@@ -2385,7 +2446,7 @@ pub(crate) mod tests {
             r#"{RECORDED}<label>Name <input id=name value="Old name"></label><label>About <textarea id=about></textarea></label>
             <button id=next onclick="document.title = 'clicked ' + event.isTrusted">Next</button><div style="height:4000px">Long</div>"#
         );
-        let Some((_local, page, profile)) = page_with(&html).await else { return };
+        let Some((_local, page, _profile)) = page_with(&html).await else { return };
         let mut hands = TestHand::new();
         let Ok(Answer::Page(read)) = page.read(4096).await else { panic!("a page") };
         let document = read.document.clone();
@@ -2438,7 +2499,6 @@ pub(crate) mod tests {
         let spots = seen(&page, "[...new Set(events.filter(e => e.kind == 'wheel').map(e => e.x + ',' + e.y))]").await;
         let spots: Vec<(f64, f64)> = spots.as_array().unwrap().iter().map(|spot| spot.as_str().unwrap().split_once(',').map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap())).unwrap()).collect();
         assert!(spots.len() > 1 && spots.iter().all(|at| (at.0 - spots[0].0).hypot(at.1 - spots[0].1) <= 18.0), "{spots:?}");
-        let _ = std::fs::remove_dir_all(&profile);
     }
 
     /// A mouse reports about every 8 ms however long Chrome takes to answer
@@ -2449,7 +2509,7 @@ pub(crate) mod tests {
     async fn the_mouse_reports_at_a_mouses_rate_not_the_pages() {
         let html = r#"<script>window.at = []; addEventListener('pointermove', (e) => at.push(e.timeStamp), true);</script>
             <div style="height:2000px">Far</div>"#;
-        let Some((_local, page, profile)) = page_with(html).await else { return };
+        let Some((_local, page, _profile)) = page_with(html).await else { return };
         let mut hands = TestHand::new();
         let view = page.view().await.unwrap();
         for to in [(view.0 - 20.0, view.1 - 20.0), (20.0, 20.0)] {
@@ -2458,7 +2518,6 @@ pub(crate) mod tests {
         let median = seen(&page, "(() => { const g = at.slice(1).map((t, i) => t - at[i]).filter(g => g < 100).sort((a, b) => a - b); return g[g.length >> 1]; })()").await;
         let count = seen(&page, "at.length").await;
         assert!(median.as_f64().is_some_and(|median| (6.0..11.0).contains(&median)), "median gap {median} ms over {count} moves");
-        let _ = std::fs::remove_dir_all(&profile);
     }
 
     /// The field loses the keyboard mid-word (the page moves it): typing
@@ -2468,7 +2527,7 @@ pub(crate) mod tests {
     async fn typing_stops_when_the_field_loses_the_keyboard() {
         let html = r#"<label>Name <input id=name></label><label>Other <input id=other></label>
             <script>let n = 0; document.getElementById('name').addEventListener('keydown', () => { if (++n == 3) document.getElementById('other').focus(); });</script>"#;
-        let Some((_local, page, profile)) = page_with(html).await else { return };
+        let Some((_local, page, _profile)) = page_with(html).await else { return };
         let mut hands = TestHand::new();
         let Ok(Answer::Page(read)) = page.read(4096).await else { panic!("a page") };
         let name = element(&read, "Name").reference.clone();
@@ -2478,7 +2537,6 @@ pub(crate) mod tests {
         assert!(refused.1.contains("after 2 of 6 characters") && refused.1.contains("doesn't type them again"), "{}", refused.1);
         let other = seen(&page, "document.getElementById('other').value").await;
         assert!(other.as_str().unwrap().chars().count() <= 1, "{other}");
-        let _ = std::fs::remove_dir_all(&profile);
     }
 
     /// Every key keys.rs maps, typed into a field, with Ctrl+A over what it
@@ -2487,7 +2545,7 @@ pub(crate) mod tests {
     /// stay as they were, and the field holds exactly the text.
     #[tokio::test]
     async fn no_key_typed_reaches_the_browsers_own_shortcuts() {
-        let Some((_local, page, profile)) = page_with(r#"<label>Everything <input id=all value="was here"></label>"#).await else { return };
+        let Some((_local, page, _profile)) = page_with(r#"<label>Everything <input id=all value="was here"></label>"#).await else { return };
         let mut hands = TestHand::new();
         let targets = |cdp: Arc<Cdp>| async move {
             let listed = cdp.call("Target.getTargets", json!({}), None).await.unwrap();
@@ -2530,14 +2588,13 @@ pub(crate) mod tests {
         assert_eq!(after, before, "no tab, window or Chrome page opened");
         assert!(after.iter().all(|target| !target.starts_with("page chrome://")), "{after:?}");
         assert_eq!(window(&page).await, bounds, "the window as it was");
-        let _ = std::fs::remove_dir_all(&profile);
     }
 
     /// Stopped mid-step (the person's Stop or turn): no more input.
     #[tokio::test]
     async fn a_step_stops_at_its_next_event_once_the_errand_may_not_drive() {
         let html = format!("{RECORDED}<label>Name <input id=name></label>");
-        let Some((_local, page, profile)) = page_with(&html).await else { return };
+        let Some((_local, page, _profile)) = page_with(&html).await else { return };
         let Ok(Answer::Page(read)) = page.read(4096).await else { panic!("a page") };
         let name = element(&read, "Name").reference.clone();
         let checks = std::sync::atomic::AtomicUsize::new(0);
@@ -2553,7 +2610,6 @@ pub(crate) mod tests {
         assert_eq!(seen(&page, "events.length").await, after, "nothing more");
         let typed = seen(&page, "document.getElementById('name').value").await;
         assert!(typed.as_str().unwrap().len() < "A longer name than twenty checks".len(), "{typed}");
-        let _ = std::fs::remove_dir_all(&profile);
     }
 
     /// The wheel never turns over a field or a box that scrolls itself:
@@ -2561,12 +2617,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_wheel_turns_only_where_it_changes_nothing_but_the_page() {
         let html = r#"<textarea style="position:fixed;inset:0;width:100%;height:100%"></textarea><div style="height:4000px"></div>"#;
-        let Some((_local, page, profile)) = page_with(html).await else { return };
+        let Some((_local, page, _profile)) = page_with(html).await else { return };
         let mut hands = TestHand::new();
         let refused = page.scroll(&mut hands.hand(), schema::Direction::Down, 1).await.unwrap_err();
         assert_eq!(refused.0, "unsupported_target", "{refused:?}");
         assert_eq!(seen(&page, "scrollY").await, 0);
-        let _ = std::fs::remove_dir_all(&profile);
     }
 
     /// In a long reading pause the mouse drifts a little once, now and
@@ -2574,7 +2629,7 @@ pub(crate) mod tests {
     /// stays still.
     #[tokio::test]
     async fn a_reading_pause_now_and_then_drifts_the_mouse_from_where_it_is() {
-        let Some((_local, page, profile)) = page_with(RECORDED).await else { return };
+        let Some((_local, page, _profile)) = page_with(RECORDED).await else { return };
         let left = Duration::from_millis(4500);
         let seed = (0..).find(|seed| pace::drift(&mut pace::Rng::seeded(*seed), left).is_some()).unwrap();
         let leased = std::cell::Cell::new(None);
@@ -2596,12 +2651,11 @@ pub(crate) mod tests {
         assert!(leased.get().is_some_and(|until: Duration| until >= DRIFT_SPARE + Duration::from_millis(400)), "{:?}", leased.get());
         let end = hands.pointer.unwrap();
         assert!((19.0..=121.0).contains(&(end.0 - start.0).hypot(end.1 - start.1)), "{end:?}");
-        let _ = std::fs::remove_dir_all(&profile);
     }
 
     #[tokio::test]
     async fn a_check_that_the_visitor_is_a_person_is_recognised() {
-        let Some((_local, page, profile)) = page_with("<title>Just a moment...</title><p>Checking your browser</p>").await else { return };
+        let Some((_local, page, _profile)) = page_with("<title>Just a moment...</title><p>Checking your browser</p>").await else { return };
         assert_eq!(page.check().await.as_deref(), Some("cloudflare"));
         let frame = page.frame().await.unwrap();
         let turnstile = r#"<form><iframe src="https://challenges.cloudflare.com/cdn-cgi/challenge-platform/x"></iframe></form>"#;
@@ -2621,7 +2675,6 @@ pub(crate) mod tests {
             <div role="dialog"><p>We use cookies</p><button>Accept all</button></div>"#;
         page.call("Page.setDocumentContent", json!({"frameId": frame.id, "html": passed})).await.unwrap();
         assert_eq!(page.check().await, None);
-        let _ = std::fs::remove_dir_all(&profile);
     }
 
     /// #435 W8b (Fugo 40691): recovery codes are withheld whole, text and
@@ -2635,7 +2688,7 @@ pub(crate) mod tests {
             <div id=codes><ul><li>a8f2-91kd</li><li>c3m9-2wle</li><li>k1vv-o3ds</li></ul>
             <ul><li>7bq1-x0pe</li><li>p0za-77rt</li><li>u8yn-41bc</li></ul><button>Copy u8yn-41bc</button></div>
             <p>Order 1234 shipped on 2026-11-02.</p><button>Continue</button>"#;
-        let Some((_local, page, profile)) = page_with(codes).await else { return };
+        let Some((_local, page, _profile)) = page_with(codes).await else { return };
         let Ok(Answer::Page(read)) = page.read(4096).await else { panic!("a page") };
         let block = element(&read, "recovery codes (withheld)");
         assert_eq!(block.sensitive.as_deref(), Some("recovery codes: the person's (browser_handoff, kind recovery_codes)"));
@@ -2744,7 +2797,6 @@ pub(crate) mod tests {
         page.call("Page.setDocumentContent", json!({"frameId": frame.id, "html": orders})).await.unwrap();
         let Ok(Answer::Page(plain)) = page.read(4096).await else { panic!("a page") };
         assert!(plain.text.contains("1004") && plain.elements.is_empty(), "{plain:?}");
-        let _ = std::fs::remove_dir_all(&profile);
     }
 
     #[test]

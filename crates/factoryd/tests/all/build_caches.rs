@@ -1,7 +1,8 @@
-//! Build caches stay bounded on their own: over the budget, an agent's
-//! checkout's caches (a Rust target/, node_modules/…) and a project folder's
-//! are cleared while nothing works there, and the agent hears of it at its
-//! next run. Nothing else git ignores is ever touched.
+//! Build caches stay bounded on their own: while the disk has less free
+//! than the floor, an agent's checkout's caches (a Rust target/,
+//! node_modules/…) and a project folder's are cleared while nothing works
+//! there, and the agent hears of it at its next run; above it, they're
+//! kept. Nothing else git ignores is ever touched.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -43,8 +44,15 @@ async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
     panic!("{what} never happened");
 }
 
+/// What the tests' disk takes: big enough that the floor is the setting.
+const DISK: u64 = 1_000_000_000_000;
+
+/// The floor `setup` sets: 100 MB.
+const FLOOR: u64 = 100_000_000;
+
 /// A repository with a Rust crate, a project on it and its agent Builder,
-/// whose checkout is made by a first run; the budget is 1 MB.
+/// whose checkout is made by a first run; the budget is 1 MB, the floor 100
+/// MB, and the disk has nothing free.
 async fn setup(dir: &Path) -> (std::sync::Arc<factoryd::Factory>, Client, View, PathBuf, PathBuf) {
     let repo = dir.join("site");
     std::fs::create_dir_all(&repo).expect("repo");
@@ -62,10 +70,12 @@ async fn setup(dir: &Path) -> (std::sync::Arc<factoryd::Factory>, Client, View, 
     let tree_on = v1::ExtensionChange { id: "tree".into(), enabled: Some(true), ..Default::default() };
     let update = v1::UpdateAgent { agent_id: "builder".into(), extension: Some(tree_on), ..Default::default() };
     apply_request(&mut client, &mut view, client_message::Body::UpdateAgent(update)).await;
-    let budget = v1::UpdateSettings { build_cache_gb: Some(0.001), ..Default::default() };
+    let budget = v1::UpdateSettings { build_cache_gb: Some(0.001), build_cache_floor_gb: Some(0.1), ..Default::default() };
     let reply = apply_request(&mut client, &mut view, client_message::Body::UpdateSettings(budget)).await;
     assert!(matches!(reply, Body::Ack(_)), "{reply:?}");
-    assert_eq!(view.workspace.settings.as_ref().map(|settings| settings.build_cache_gb), Some(0.001));
+    let settings = view.workspace.settings.as_ref().expect("settings");
+    assert_eq!((settings.build_cache_gb, settings.build_cache_floor_gb), (0.001, 0.1));
+    factory.set_build_cache_disk(DISK, 0);
     apply_request(&mut client, &mut view, send_message("builder", "hello")).await;
     view.follow(&mut client, |view| idle(view, "builder")).await;
     let tree = dir.join("home/trees/builder/site");
@@ -87,7 +97,7 @@ fn told(view: &View) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn caches_over_budget_are_cleared_while_idle_and_nothing_else_is_touched() {
+async fn below_the_floor_caches_are_cleared_while_idle_and_nothing_else_is_touched() {
     let dir = temp_dir();
     let (factory, mut client, mut view, repo, tree) = setup(&dir).await;
     // Builds in the checkout and in the main folder; things git ignores that
@@ -97,14 +107,11 @@ async fn caches_over_budget_are_cleared_while_idle_and_nothing_else_is_touched()
     built(&tree.join("data/keep.csv"), 3_000_000);
     built(&tree.join("build/out.html"), 3_000_000);
     built(&tree.join(".env"), 10);
-    // Under the budget: kept.
-    std::fs::write(tree.join("package.json"), "{}").expect("package");
-    built(&tree.join("node_modules/tiny/index.js"), 1_000);
 
     factory.set_build_cache_every(Duration::from_millis(100));
     eventually("clearing the checkout's target", || !tree.join("target").exists()).await;
     eventually("clearing the main folder's target", || !repo.join("target").exists()).await;
-    for kept in ["data/keep.csv", "build/out.html", ".env", "node_modules/tiny/index.js", "Cargo.toml"] {
+    for kept in ["data/keep.csv", "build/out.html", ".env", "Cargo.toml"] {
         assert!(tree.join(kept).exists(), "{kept} is left");
     }
     let trash = dir.join("home/trash");
@@ -195,8 +202,9 @@ async fn the_dev_claktory_keeps_to_its_own_data_folder() {
         built(&path.join("target/debug/big"), 2_000_000);
         apply_request(&mut client, &mut view, create_project(name, path)).await;
     }
-    let budget = v1::UpdateSettings { build_cache_gb: Some(0.001), ..Default::default() };
-    apply_request(&mut client, &mut view, client_message::Body::UpdateSettings(budget)).await;
+    factory.set_build_cache_disk(DISK, 0);
+    let floor = v1::UpdateSettings { build_cache_floor_gb: Some(0.1), ..Default::default() };
+    apply_request(&mut client, &mut view, client_message::Body::UpdateSettings(floor)).await;
 
     factory.set_build_cache_every(Duration::from_millis(100));
     eventually("clearing the target in its data folder", || !inside.join("target").exists()).await;
@@ -283,24 +291,46 @@ fn rust_build(target: &Path) {
     built(&target.join(".rustc_info.json"), 10);
 }
 
-/// Over the budget, a Rust target loses its incremental state first, and is
-/// left once that's enough: the next build there isn't a cold one.
+/// Makes everything from `path` up to `top` look `age` old.
+fn aged(path: &Path, top: &Path, age: Duration) {
+    let then = SystemTime::now() - age;
+    for at in path.ancestors() {
+        if let Ok(file) = crate::common::open_to_date(at) {
+            let _ = file.set_modified(then);
+        }
+        if at == top {
+            break;
+        }
+    }
+}
+
+/// Above the floor, a checkout keeps its build however far over the budget
+/// it is; below it, the cache written longest ago where nothing works goes
+/// first, and only as much as brings the disk back above the floor.
 #[tokio::test]
-async fn a_rust_target_is_trimmed_before_it_is_cleared() {
+async fn caches_are_kept_above_the_floor_and_below_it_the_least_recently_written_goes_first() {
     let dir = temp_dir();
-    let (factory, mut client, mut view, _repo, tree) = setup(&dir).await;
+    let (factory, mut client, mut view, repo, tree) = setup(&dir).await;
+    factory.set_build_cache_disk(DISK, FLOOR * 2);
     let target = tree.join("target");
-    built(&target.join("debug/incremental/site-1/s-1/dep-graph.bin"), 2_000_000);
-    built(&target.join("debug/small"), 100_000);
-    built(&target.join(".rustc_info.json"), 10);
+    rust_build(&target);
+    built(&repo.join("target/debug/big"), 12_000_000);
+    aged(&repo.join("target/debug/big"), &repo.join("target"), Duration::from_secs(2 * 3600));
     factory.set_build_cache_every(Duration::from_millis(50));
-    eventually("trimming the target", || !target.join("debug/incremental").exists()).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(target.join("debug/incremental").exists() && target.join("debug/big").exists(), "kept above the floor, over the budget");
+    assert!(repo.join("target/debug/big").exists(), "kept above the floor, over the budget");
+
+    // Just below: the main folder's target, written longest ago, goes, and
+    // that's enough.
+    factory.set_build_cache_disk(DISK, FLOOR - 1_000_000);
+    eventually("clearing the cache written longest ago", || !repo.join("target").exists()).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(target.join("debug/small").exists(), "under the budget once trimmed: kept");
+    assert!(target.join("debug/incremental").exists() && target.join("debug/big").exists(), "back above the floor: kept");
     factory.set_build_cache_every(Duration::from_secs(3600));
     apply_request(&mut client, &mut view, send_message("builder", "build it")).await;
     view.follow(&mut client, |view| idle(view, "builder")).await;
-    assert!(told(&view).is_empty(), "a trim isn't announced: {:?}", told(&view));
+    assert!(told(&view).is_empty(), "Builder's cache wasn't cleared: {:?}", told(&view));
 }
 
 /// A busy agent nearly always has a background task or a watch running, and

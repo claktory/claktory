@@ -79,6 +79,12 @@ void main() {
         updateNote: note,
       ),
     );
+    // It opens: Approve doesn't wait on it.
+    harness.backend.files['/w/merch.md'] = FileContent(
+      path: '/w/merch.md',
+      size: Int64(1),
+      data: '#'.codeUnits,
+    );
     await harness.show(tester);
     await settle(tester);
     expect(_inCard(find.textContaining('Updated · ')), findsOneWidget);

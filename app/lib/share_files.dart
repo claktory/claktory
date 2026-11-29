@@ -152,6 +152,14 @@ Future<void> _sweep({required Duration cutShort}) async {
   }
 }
 
+/// A new folder of its own, for files fetched to go somewhere: Share…,
+/// Download, or a file dragged out of an iPad's window. One left without
+/// the sent mark goes at the next launch ([sweepSharedFiles]).
+Directory newShareFolder() => Directory(
+  '${_shares.path}/${DateTime.now().microsecondsSinceEpoch}-'
+  '${math.Random().nextInt(1 << 30)}',
+);
+
 /// Fetches [paths] from the Claktory and opens the share sheet for them,
 /// pointing at [from] (the button or row, in global coordinates) on an
 /// iPad and the Mac. What was fetched is deleted when the person cancels
@@ -167,10 +175,7 @@ Future<bool> shareFiles(
   // cut short an hour ago isn't still being made.
   await _sweep(cutShort: const Duration(hours: 1));
   if (!context.mounted) return false;
-  final folder = Directory(
-    '${_shares.path}/${DateTime.now().microsecondsSinceEpoch}-'
-    '${math.Random().nextInt(1 << 30)}',
-  );
+  final folder = newShareFolder();
   List<_Fetched>? fetched;
   var sent = false;
   final runs = <Future<void>>[];
@@ -231,10 +236,7 @@ Future<List<File>?> downloadFiles(
   if (paths.isEmpty || !canDownloadFiles) return null;
   await _sweep(cutShort: const Duration(hours: 1));
   if (!context.mounted) return null;
-  final folder = Directory(
-    '${_shares.path}/${DateTime.now().microsecondsSinceEpoch}-'
-    '${math.Random().nextInt(1 << 30)}',
-  );
+  final folder = newShareFolder();
   List<File>? saved;
   final runs = <Future<void>>[];
   try {
@@ -583,6 +585,117 @@ class ShareHold extends StatelessWidget {
   }
 }
 
+/// One file of the Claktory's fetched whole into [into], as Share… and
+/// Download fetch it: from this device's copy when that's still the file,
+/// else a piece at a time, each in pieces sized to the link. Run again
+/// after a read was given up on, it carries on from the last whole piece;
+/// the file changing while it comes starts it over, the new version.
+class OriginalFetch {
+  OriginalFetch(this.path, this.into, {this.computerId = ''});
+
+  final String path;
+  final File into;
+
+  /// The computer it's on; empty for the Claktory's own.
+  final String computerId;
+
+  /// How much has come, shown: it runs ahead of [written] while a piece
+  /// comes.
+  var received = 0;
+
+  /// How much of it is in [into]: where a read carries on from.
+  var written = 0;
+
+  /// Its size, version and kind, once the first piece says.
+  var size = 0;
+  var sha256 = '';
+  var mime = '';
+
+  /// Fetches the rest of it, [onChange] whenever more has come, until it's
+  /// all in [into] or [cancelled] says to stop. Throws [RequestFailure]
+  /// when the Claktory can't give it, and [FileSystemException] when this
+  /// device can't keep it.
+  Future<void> run(
+    Backend backend, {
+    VoidCallback? onChange,
+    bool Function()? cancelled,
+  }) async {
+    bool stop() => cancelled?.call() ?? false;
+    await into.parent.create(recursive: true);
+    // Kept on this device and still the file: from there. Another
+    // computer's files aren't kept on this device.
+    if (written == 0 && computerId.isEmpty) {
+      final found = await FileCache.of(backend)
+          ?.lookup(backend, path, [originalVariant]);
+      if (stop()) return;
+      if (found != null && found.current) {
+        try {
+          await found.kept.file.copy(into.path);
+          size = written = received = found.kept.bytes;
+          sha256 = found.kept.sha256;
+          mime = found.kept.content.mime;
+          onChange?.call();
+          return;
+        } on FileSystemException {
+          // Gone meanwhile: read it.
+        }
+      }
+    }
+    final sink = into.openWrite(
+      mode: written == 0 ? FileMode.write : FileMode.append,
+    );
+    var changed = false;
+    try {
+      while (size == 0 || written < size) {
+        if (stop()) return;
+        final at = written;
+        final piece = await backend.readFile(
+          path,
+          computerId: computerId,
+          offset: at,
+          maxBytes: _piece,
+          expectedSha256: sha256,
+          onProgress: (through, size) {
+            if (stop()) return;
+            received = math.max(received, math.min(through, size));
+            this.size = size;
+            onChange?.call();
+          },
+        );
+        if (stop()) return;
+        if (piece.error == 'changed') {
+          // Changed while it came: from the start, the new version.
+          changed = true;
+          break;
+        }
+        if (piece.error.isNotEmpty) throw RequestFailure(piece.error);
+        if (piece.offset.toInt() != at ||
+            (piece.data.isEmpty && piece.size > 0)) {
+          throw const RequestFailure(
+            "To share files, update the Claktory you're connected to.",
+          );
+        }
+        sink.add(piece.data);
+        written = at + piece.data.length;
+        received = written;
+        size = piece.size.toInt();
+        if (sha256.isEmpty) sha256 = piece.sha256;
+        if (mime.isEmpty) mime = piece.mime;
+        onChange?.call();
+        if (piece.data.isEmpty) break;
+      }
+    } finally {
+      await sink.close();
+    }
+    if (changed && !stop()) {
+      received = written = size = 0;
+      sha256 = mime = '';
+      onChange?.call();
+      await run(backend, onChange: onChange, cancelled: cancelled);
+    }
+  }
+}
+
 typedef _Fetched = ({File file, String mime});
 
 /// Fetching the files to share, one after another: each one's name, how
@@ -617,17 +730,9 @@ class _FetchingState extends State<_Fetching> {
   var _started = false;
   final _done = <_Fetched>[];
 
-  /// The file coming now: which, how much of it is written, its size and
-  /// version (what a read from the middle asks for).
+  /// The file coming now: which, and how far it got.
   var _index = 0;
-  var _received = 0;
-
-  /// How much of it is in the file: where a read carries on from. What
-  /// [_received] shows runs ahead of it while a piece comes.
-  var _written = 0;
-  var _size = 0;
-  var _sha256 = '';
-  var _mime = '';
+  late var _now = _fetchFor(0);
   String? _error;
   var _cancelled = false;
 
@@ -676,20 +781,25 @@ class _FetchingState extends State<_Fetching> {
 
   String _name(String path) => shareName(path);
 
-  File get _file =>
-      File('${widget.folder.path}/$_index/${_name(widget.paths[_index])}');
+  OriginalFetch _fetchFor(int index) => OriginalFetch(
+    widget.paths[index],
+    File('${widget.folder.path}/$index/${_name(widget.paths[index])}'),
+  );
 
   Future<void> _fetch() async {
     if (_error != null) setState(() => _error = null);
     try {
       while (_index < widget.paths.length) {
-        await _fetchOne();
+        await _now.run(
+          _backend,
+          onChange: () => setState(() {}),
+          cancelled: () => _cancelled || !mounted,
+        );
         if (_cancelled || !mounted) return;
-        _done.add((file: _file, mime: _mime));
+        _done.add((file: _now.into, mime: _now.mime));
         setState(() {
           _index++;
-          _received = _written = _size = 0;
-          _sha256 = _mime = '';
+          if (_index < widget.paths.length) _now = _fetchFor(_index);
         });
       }
       widget.onDone(_done);
@@ -702,95 +812,16 @@ class _FetchingState extends State<_Fetching> {
           _error = failure.message == "Can't reach your Claktory right now."
               ? 'Not connected to ${claktoryName(_backend)}.'
               : failure.message;
-          _received = _written;
+          _now.received = _now.written;
         });
       }
     } on FileSystemException catch (error) {
       if (mounted && !_cancelled) {
         setState(() {
           _error = "Couldn't save it on this device: ${error.message}";
-          _received = _written;
+          _now.received = _now.written;
         });
       }
-    }
-  }
-
-  /// The file at [_index], from [_written] on: a piece at a time, each
-  /// in pieces sized to the link.
-  Future<void> _fetchOne() async {
-    final path = widget.paths[_index];
-    final file = _file;
-    await file.parent.create(recursive: true);
-    // Kept on this device and still the file: from there.
-    if (_written == 0) {
-      final found = await FileCache.of(_backend)
-          ?.lookup(_backend, path, [originalVariant]);
-      if (_cancelled || !mounted) return;
-      if (found != null && found.current) {
-        try {
-          await found.kept.file.copy(file.path);
-          setState(() {
-            _size = _written = _received = found.kept.bytes;
-            _sha256 = found.kept.sha256;
-            _mime = found.kept.content.mime;
-          });
-          return;
-        } on FileSystemException {
-          // Gone meanwhile: read it.
-        }
-      }
-    }
-    final sink = file.openWrite(
-      mode: _written == 0 ? FileMode.write : FileMode.append,
-    );
-    var changed = false;
-    try {
-      while (_size == 0 || _written < _size) {
-        if (_cancelled || !mounted) return;
-        final at = _written;
-        final piece = await _backend.readFile(
-          path,
-          offset: at,
-          maxBytes: _piece,
-          expectedSha256: _sha256,
-          onProgress: (through, size) {
-            if (!mounted || _cancelled) return;
-            setState(() {
-              _received = math.max(_received, math.min(through, size));
-              _size = size;
-            });
-          },
-        );
-        if (_cancelled || !mounted) return;
-        if (piece.error == 'changed') {
-          // Changed while it came: from the start, the new version.
-          changed = true;
-          break;
-        }
-        if (piece.error.isNotEmpty) throw RequestFailure(piece.error);
-        if (piece.offset.toInt() != at ||
-            (piece.data.isEmpty && piece.size > 0)) {
-          throw const RequestFailure(
-            "To share files, update the Claktory you're connected to.",
-          );
-        }
-        sink.add(piece.data);
-        _written = at + piece.data.length;
-        setState(() {
-          _received = _written;
-          _size = piece.size.toInt();
-          if (_sha256.isEmpty) _sha256 = piece.sha256;
-          if (_mime.isEmpty) _mime = piece.mime;
-        });
-        if (piece.data.isEmpty) break;
-      }
-    } finally {
-      await sink.close();
-    }
-    if (changed && mounted && !_cancelled) {
-      setState(() => _received = _written = _size = 0);
-      _sha256 = _mime = '';
-      await _fetchOne();
     }
   }
 
@@ -812,12 +843,12 @@ class _FetchingState extends State<_Fetching> {
       fields: [
         // Failed before anything came (offline from the start): only the
         // error, not an empty bar under it.
-        if (_error == null || _size > 0)
+        if (_error == null || _now.size > 0)
           LoadingProgress(
             name: many ? _name(paths[index]) : null,
             label: 'Loading…',
-            received: _received,
-            size: _size,
+            received: _now.received,
+            size: _now.size,
             // Given up on, it says so and nothing else ("carries on
             // from here" beside it).
             connected: _error == null ? _backend.connected : _given,

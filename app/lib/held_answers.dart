@@ -2,6 +2,8 @@
 // Claktory for a few seconds before it goes (Backend.heldHere), matched to
 // the Needs you item it answers, so whatever shows that item's end can
 // offer Undo.
+import 'package:flutter/widgets.dart';
+
 import 'backend.dart';
 import 'inbox.dart' show NeedsYouItem, NeedsYouKind;
 import 'protocol/factory/v1/factory.pb.dart';
@@ -39,3 +41,29 @@ bool heldAnswers(HeldAnswer held, NeedsYouItem item) => switch (item.kind) {
   NeedsYouKind.device => held.targetId == item.sessionId,
   _ => false,
 };
+
+/// How long a Claktory holds this device's answers for Undo: long enough
+/// to see the receipt and change one's mind, and longer while a screen
+/// reader reads it out.
+Duration answerHoldFor({required bool screenReader}) =>
+    Duration(seconds: screenReader ? 30 : 6);
+
+/// Asks each of [backends] to hold this device's answers for Undo, for
+/// [answerHoldFor] as the screen reader is on or off now.
+class AnswerHolds extends StatelessWidget {
+  const AnswerHolds({super.key, required this.backends, required this.child});
+
+  final List<Backend> backends;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final hold = answerHoldFor(
+      screenReader: MediaQuery.accessibleNavigationOf(context),
+    );
+    for (final backend in backends) {
+      backend.setAnswerHold(hold);
+    }
+    return child;
+  }
+}

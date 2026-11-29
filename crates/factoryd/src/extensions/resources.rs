@@ -1154,12 +1154,15 @@ fn run(factory: &Factory, _agent: &str, args: Value) -> Result<String, String> {
             }
             let _ = writeln!(
                 out,
-                "Measured {} (every 20 minutes). Checkouts are copy-on-write clones, so most of their bytes are shared. Build caches over {} in a checkout or project folder are cleared on their own while nothing works there; clear_cache clears one now.",
+                "Measured {} (every 20 minutes). Checkouts are copy-on-write clones, so most of their bytes are shared. {} clear_cache clears one now.",
                 ago(now.measured),
-                if config.resources.build_cache_gb > 0.0 {
-                    gb((config.resources.build_cache_gb * 1e9) as u64)
+                if config.resources.build_cache_floor_gb > 0.0 {
+                    format!(
+                        "Build caches are cleared on their own only while a volume has less than {} free (or 15% of it, if that's less): first those where nothing works, written longest ago first.",
+                        gb((config.resources.build_cache_floor_gb * 1e9) as u64)
+                    )
                 } else {
-                    "the budget (none set)".to_owned()
+                    "Build caches are never cleared on their own (no floor set).".to_owned()
                 }
             );
             for row in &now.disk {

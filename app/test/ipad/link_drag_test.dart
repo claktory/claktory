@@ -1,12 +1,19 @@
 // A link button an iPad can drag out (LinkDrag): the native side is told
 // where it is as it moves (a scroll), and nothing while it's covered, gone
 // or not a web address; a tap still opens it; anywhere but an iPad
-// nothing's told at all.
+// nothing's told at all. A file's tile (FileDrag) is told by its path, and
+// the file is fetched only once a drop asks for it, with how much has
+// come, into a folder of its own; cancelled, nothing of it stays.
+import 'dart:async';
+import 'dart:io';
+
 import 'package:factory_app/ipad/link_drag.dart';
 import 'package:factory_app/mobile/device.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
+import 'package:factory_app/share_files.dart' show debugSharesFolder;
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -17,12 +24,20 @@ import 'as_ipad.dart';
 class _Native {
   List<Map<Object?, Object?>> links = const [];
   var told = 0;
+  final progress = <(int, int)>[];
 }
 
 _Native _listen(WidgetTester tester) {
   final native = _Native();
   final messenger = tester.binding.defaultBinaryMessenger;
   messenger.setMockMethodCallHandler(LinkDrags.channel, (call) async {
+    if (call.method == 'fetchProgress') {
+      final arguments = call.arguments as Map;
+      native.progress.add((
+        arguments['received'] as int,
+        arguments['size'] as int,
+      ));
+    }
     if (call.method == 'setLinks') {
       native
         ..links = [
@@ -241,5 +256,176 @@ void main() {
     expect(native.links, hasLength(1));
     expect(native.links.single['url'], 'https://analytics.google.com/web');
     expect(native.links.single['label'], 'Open analytics.google.com');
+  });
+
+  group('a file', () {
+    const path = '/Users/me/bakery/menu.md';
+    late Directory shares;
+    setUp(() {
+      shares = Directory.systemTemp.createTempSync('drag-test-');
+      debugSharesFolder = shares;
+    });
+    tearDown(() {
+      debugSharesFolder = null;
+      if (shares.existsSync()) shares.deleteSync(recursive: true);
+    });
+
+    Future<Harness> showFile(
+      WidgetTester tester, {
+      VoidCallback? onLongPress,
+      String computerId = '',
+    }) async {
+      asIPad();
+      final harness = Harness(Workspace());
+      harness.backend.files[path] = FileContent(
+        path: path,
+        mime: 'text/markdown',
+        size: Int64(6),
+        data: '# Menu'.codeUnits,
+        sha256: 'v1',
+      );
+      await harness.show(
+        tester,
+        size: const Size(800, 600),
+        home: Align(
+          alignment: Alignment.topLeft,
+          child: FileDrag(
+            path: path,
+            computerId: computerId,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onLongPress: onLongPress,
+              child: const SizedBox(width: 300, height: 56),
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 150));
+      return harness;
+    }
+
+    /// What the app answers the native side's [method], once it has.
+    Future<Object?> send(String method, Object arguments) {
+      const codec = StandardMethodCodec();
+      final reply = Completer<ByteData?>();
+      unawaited(
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .handlePlatformMessage(
+              LinkDrags.channel.name,
+              codec.encodeMethodCall(MethodCall(method, arguments)),
+              reply.complete,
+            ),
+      );
+      return reply.future.then(
+        (data) => data == null ? null : codec.decodeEnvelope(data),
+      );
+    }
+
+    /// Lets the disk and the reads work until [done].
+    Future<void> work(WidgetTester tester, bool Function() done) async {
+      for (var i = 0; i < 200 && !done(); i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+      expect(done(), isTrue, reason: 'It never came to that.');
+    }
+
+    /// [future]'s value or error, once it's come.
+    Future<Object?> settled(WidgetTester tester, Future<Object?> future) async {
+      Object? value;
+      Object? error;
+      var done = false;
+      unawaited(
+        future
+            .then((v) => value = v, onError: (Object e) => error = e)
+            .whenComplete(() => done = true),
+      );
+      await work(tester, () => done);
+      if (error != null) throw error!;
+      return value;
+    }
+
+    Iterable<ReadFile> reads(Harness harness) => harness.backend.sent
+        .where((message) => message.hasReadFile())
+        .map((message) => message.readFile);
+
+    testWidgets("it's told by its path and name; nothing's fetched until a "
+        'drop asks, then the whole file, with how much has come', (
+      tester,
+    ) async {
+      final native = _listen(tester);
+      final harness = await showFile(tester);
+      expect(native.links.single['path'], path);
+      expect(native.links.single['label'], 'menu.md');
+      expect(native.links.single.containsKey('url'), isFalse);
+      expect(reads(harness), isEmpty);
+      final local = await settled(
+        tester,
+        send('fetchFile', {'ticket': 1, 'path': path}),
+      );
+      expect(reads(harness), isNotEmpty);
+      final file = File(local! as String);
+      expect(file.readAsStringSync(), '# Menu');
+      expect(file.parent.parent.path, shares.path);
+      expect(native.progress.last, (6, 6));
+    });
+
+    testWidgets("another computer's file is read from that computer", (
+      tester,
+    ) async {
+      _listen(tester);
+      final harness = await showFile(tester, computerId: 'mini');
+      await settled(tester, send('fetchFile', {'ticket': 4, 'path': path}));
+      expect(reads(harness), isNotEmpty);
+      expect(reads(harness).map((read) => read.computerId).toSet(), {'mini'});
+    });
+
+    testWidgets('a drop cancelled while it comes leaves nothing behind', (
+      tester,
+    ) async {
+      _listen(tester);
+      final harness = await showFile(tester);
+      final held = Completer<void>();
+      harness.backend.holdRead = (_) => held.future;
+      final fetched = send('fetchFile', {'ticket': 2, 'path': path});
+      await work(tester, () => reads(harness).isNotEmpty);
+      await settled(tester, send('cancelFetch', 2));
+      held.complete();
+      await expectLater(
+        settled(tester, fetched),
+        throwsA(
+          isA<PlatformException>().having((e) => e.code, 'code', 'cancelled'),
+        ),
+      );
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 100)),
+      );
+      expect(shares.listSync(), isEmpty);
+    });
+
+    testWidgets("a file no longer shown can't be fetched", (tester) async {
+      _listen(tester);
+      await showFile(tester);
+      await expectLater(
+        settled(
+          tester,
+          send('fetchFile', {'ticket': 3, 'path': '/elsewhere.md'}),
+        ),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'gone')),
+      );
+    });
+
+    testWidgets("a hold still reaches the tile's own long press: the lift "
+        "is the system's, outside Flutter's gestures", (tester) async {
+      final native = _listen(tester);
+      var held = 0;
+      await showFile(tester, onLongPress: () => held++);
+      expect(native.links, hasLength(1));
+      await tester.longPress(find.byType(FileDrag));
+      await tester.pump(const Duration(milliseconds: 150));
+      expect(held, 1);
+    });
   });
 }

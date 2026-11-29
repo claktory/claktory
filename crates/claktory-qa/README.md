@@ -489,7 +489,11 @@ scripts/qa.sh --rev REV qa-oidc --redirect-uri http://127.0.0.1:19051/callback -
 
 Start this as a bounded foreground process in the test client's network
 namespace (run it in the background from your test runner). Use a callback
-port owned by the test. The first JSON line gives `issuer`, `client_id`, and
+port owned by the test for an HTTP callback. For Sign in with Google in
+an Apple Simulator test, pass `--redirect-uri
+com.googleusercontent.apps.claktory-qa:/oauth2redirect` instead. This is the
+only accepted custom-scheme callback; it doesn't change the issuer's
+loopback listener. The first JSON line gives `issuer`, `client_id`, and
 `redirect_uri`; leave off `--port` for an OS-assigned issuer port. It exits
 after `--secs` (default 300, max 900) or when stopped. It uses no home, account
 files, or log outside its one readiness line. If a test starts it in a

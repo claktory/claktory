@@ -48,7 +48,7 @@ const DEVICE_SIGNS: &str = "a device's request to another Claktory is signed wit
 const ALERTS: &str = "reading an alert is the person's: an agent never clears one from their Needs you (Bruno 44235)";
 const OFFER: &str = "what a device offers the person is theirs to dismiss, on that device";
 const PROTECTED: &str = "macOS's Files and Folders prompts and their Needs you items are the person's: an agent never brings a prompt up nor clears one (item 12, Bruno 45729)";
-const COMPUTERS: &str = "where agents run, and so where their secrets go, is the person's alone";
+const COMPUTERS: &str = "removing a computer, and with it what its agents had there, is the person's alone";
 const WAITING: &str = "a waiting device's own request: only that device takes it back, on its waiting connection (#603)";
 const SEALED: &str = "a sealed version's copy is the person's to delete: an agent's tools never change a seal";
 const ACTIVITY: &str = "Device activity is the person's record of what their devices did: never an agent's or a pipe's";
@@ -198,7 +198,10 @@ pub(crate) fn reach(body: &Body) -> Vec<Reach> {
         Body::UnpairDevice(_) | Body::CancelPairing(_) => vec![Tool(&["devices_remove"])],
         // A move hands over everything: with the account the person
         // approves it on their device, and without one they type the code.
-        Body::AddComputer(_) | Body::RemoveComputer(_) | Body::PlaceAgent(_) | Body::JoinComputerOverSsh(_) => vec![Person(COMPUTERS)],
+        // On a card the person approves (`crate::computers::requests`).
+        Body::AddComputer(_) | Body::JoinComputerOverSsh(_) => vec![Tool(&["computers_add"])],
+        Body::PlaceAgent(_) => vec![Tool(&["computers_place"])],
+        Body::RemoveComputer(_) => vec![Person(COMPUTERS)],
         Body::StartMove(_) => vec![Person("only the person starts a move, which hands over everything")],
         Body::CancelMove(_) => vec![Tool(&["move_cancel"])],
         Body::CreatePipeInvite(_) => vec![Tool(&["pipes_invite"])],
@@ -265,6 +268,7 @@ pub(crate) fn reach(body: &Body) -> Vec<Reach> {
         | Body::DismissConnectProposal(_)
         | Body::DecideAppGrant(_)
         | Body::DecideAppAccess(_)
+        | Body::DecideComputerRequest(_)
         | Body::UndoAppAccessChange(_)
         | Body::UndoModelChange(_)
         | Body::DecideSuggestion(_)
@@ -304,6 +308,7 @@ pub(crate) fn reach(body: &Body) -> Vec<Reach> {
         | Body::SendPipeMessage(_)
         | Body::CreateThread(_)
         | Body::ReplyThread(_)
+        | Body::SeeThreadComments(_)
         | Body::EditComment(_)
         | Body::DeleteComment(_)
         | Body::SetThreadStatus(_)
@@ -419,6 +424,7 @@ fn update_settings(request: &v1::UpdateSettings) -> Vec<Reach> {
         sidebar_width: _,
         panel_width: _,
         build_cache_gb: _,
+        build_cache_floor_gb: _,
         user_name: _,
         vault_unlock_minutes: _,
         idle_compaction: _,
@@ -436,6 +442,7 @@ fn update_settings(request: &v1::UpdateSettings) -> Vec<Reach> {
         when_app_quits: _,
         resource_alerts_to_admins: _,
         resource_alert_agents: _,
+        signup_email: _,
     } = request;
     vec![
         Config(&[
@@ -448,11 +455,13 @@ fn update_settings(request: &v1::UpdateSettings) -> Vec<Reach> {
             "resources.disk_free_percent",
             "resources.cpu_percent",
             "resources.build_cache_gb",
+            "resources.build_cache_floor_gb",
             "resources.alerts_to_admins",
             "resources.alert_agents",
             "display.sidebar_width",
             "display.panel_width",
             "user.name",
+            "user.signup_email",
             "compaction.idle",
             "compaction.idle_short_cache",
             "prompt_cache",

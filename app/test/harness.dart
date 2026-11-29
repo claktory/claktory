@@ -2414,6 +2414,54 @@ class RecordingBackend extends Backend {
   );
 
   @override
+  Future<void> createProjectGroup(String name, {String projectId = ''}) =>
+      _record(
+        ClientMessage(
+          createProjectGroup: CreateProjectGroup(
+            name: name,
+            projectId: projectId,
+          ),
+        ),
+      );
+
+  @override
+  Future<void> renameProjectGroup(String groupId, String name) => _record(
+    ClientMessage(
+      renameProjectGroup: RenameProjectGroup(groupId: groupId, name: name),
+    ),
+  );
+
+  @override
+  Future<void> deleteProjectGroup(String groupId) => _record(
+    ClientMessage(deleteProjectGroup: DeleteProjectGroup(groupId: groupId)),
+  );
+
+  @override
+  Future<void> setProjectGroup(String projectId, String groupId) => _record(
+    ClientMessage(
+      setProjectGroup: SetProjectGroup(projectId: projectId, groupId: groupId),
+    ),
+  );
+
+  @override
+  Future<void> setProjectGroupCollapsed(String groupId, bool collapsed) =>
+      _record(
+        ClientMessage(
+          setProjectGroupCollapsed: SetProjectGroupCollapsed(
+            groupId: groupId,
+            collapsed: collapsed,
+          ),
+        ),
+      );
+
+  @override
+  Future<void> moveProjectGroup(String groupId, String beforeId) => _record(
+    ClientMessage(
+      moveProjectGroup: MoveProjectGroup(groupId: groupId, beforeId: beforeId),
+    ),
+  );
+
+  @override
   Future<void> setPipeGroup(String pipeId, String groupId) => _record(
     ClientMessage(
       setPipeGroup: SetPipeGroup(pipeId: pipeId, groupId: groupId),
@@ -2747,6 +2795,34 @@ class RecordingBackend extends Backend {
       ),
     ),
   );
+
+  /// What an approved [decideComputerRequest] answers: the line to run on
+  /// a computer added without ssh; null for the rest.
+  ComputerJoin? computerRequestJoin;
+
+  @override
+  Future<ComputerJoin?> decideComputerRequest(
+    String agentId,
+    int seq, {
+    required bool approve,
+    required String digest,
+    String comment = '',
+    bool reply = false,
+  }) async {
+    await _record(
+      ClientMessage(
+        decideComputerRequest: DecideComputerRequest(
+          agentId: agentId,
+          seq: Int64(seq),
+          approve: approve,
+          comment: comment,
+          digest: approve ? digest : '',
+          reply: reply,
+        ),
+      ),
+    );
+    return approve ? computerRequestJoin : null;
+  }
 
   // Chats (#213).
 
@@ -3090,14 +3166,24 @@ Future<void> openFromMore(WidgetTester tester, String label) async {
   await tester.pump(const Duration(milliseconds: 400));
 }
 
-/// The sidebar's "+" buttons that set something up, by asking Rivet: New
-/// project, New agent in a project.
+/// The sidebar's "+" buttons that set something up: the Projects
+/// heading's (its menu's New project… asks Rivet, [tapNewProject]), and New
+/// agent in a project.
 Finder askRivetButtons() => find.byWidgetPredicate(
   (widget) =>
       widget is Semantics &&
-      (widget.properties.label == 'New project' ||
+      (widget.properties.label == 'New project or group' ||
           (widget.properties.label?.startsWith('New agent in ') ?? false)),
 );
+
+/// The Projects heading's "+", then its New project…: asks Rivet, or opens
+/// the form.
+Future<void> tapNewProject(WidgetTester tester) async {
+  await tester.tap(askRivetButtons().first);
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 400));
+  await tester.tap(find.text('New project…').last);
+}
 
 /// A camera for tests: [access] is what it answers, [granting] what asking
 /// for it gets; [scan] reads a code as if the camera saw it.

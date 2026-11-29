@@ -1036,6 +1036,24 @@ class _ThumbDockState extends State<_ThumbDock> {
     await _session.reply();
   }
 
+  /// A hardware keyboard's Return, as on a Mac's stage: Reply where the
+  /// card has one; else its yes when the words are its answer (or it's a
+  /// legacy Submit). On an empty field it does nothing, so a stray Return
+  /// never approves.
+  void _return(CardAnswer answer) {
+    if (!_session.keysAnswerable) return;
+    if (answer.onReply != null) {
+      if (focusCanReply(answer)) unawaited(_reply());
+      return;
+    }
+    final written =
+        answer.wantsText && (answer.field?.text.trim().isNotEmpty ?? false);
+    if (answer.typed || written) {
+      unawaited(Haptics.light());
+      unawaited(_session.yes(byKey: true));
+    }
+  }
+
   /// The no, at once: what's typed or said goes with it as the person's
   /// comment.
   Future<void> _no(CardAnswer answer) async {
@@ -1167,16 +1185,13 @@ class _ThumbDockState extends State<_ThumbDock> {
                   focusNode: _focus,
                   instead: replyPill,
                   keep: DictationFor('focus/${widget.item.key}', placeholder),
-                  // A hardware keyboard's Return replies (Shift-Return is
-                  // a new line); the on-screen one types a new line.
+                  // A hardware keyboard's Return sends what's typed
+                  // (Shift-Return is a new line); the on-screen one types a
+                  // new line.
                   child: CallbackShortcuts(
                     bindings: {
-                      if (replies)
-                        const SingleActivator(LogicalKeyboardKey.enter): () {
-                          if (answerable && focusCanReply(answer)) {
-                            unawaited(_reply());
-                          }
-                        },
+                      const SingleActivator(LogicalKeyboardKey.enter): () =>
+                          _return(answer),
                     },
                     child: TextField(
                       controller: field,

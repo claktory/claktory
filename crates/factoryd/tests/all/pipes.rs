@@ -464,6 +464,56 @@ async fn a_web_readers_messages_and_copies_record_what_it_read() {
     assert_eq!(pipes::taint_of_for_test(&factory, "bo"), "{}");
 }
 
+// A file swapped after its message was checked, even for a link to
+// Claktory's own files, goes as it was checked: the transport gets the
+// bytes read and scanned at pipe_send, never the path read again.
+#[cfg(unix)]
+#[tokio::test]
+async fn hostile_a_file_swapped_after_the_check_goes_as_checked() {
+    let (dir, factory, mut client, mut view, pipe) = setup(true).await;
+    let private = crate::common::home(&dir).root().join("private-for-test.txt");
+    std::fs::write(&private, "PRIVATE").expect("file");
+    let report = outbox(&dir).join("report.txt");
+    std::fs::write(&report, "all green").expect("file");
+    let held = call(&mut client, &mut view, "lea", "pipe_send", r#"{"text": "Report.", "files": ["report.txt"]}"#).await;
+    assert!(held.starts_with("Held for"), "{held}");
+    let kept = crate::common::home(&dir).root().join("pipes").join("out").join(&pipe);
+    assert_eq!(std::fs::read_dir(&kept).expect("kept while it waits").count(), 1);
+    let swapped = report.clone();
+    pipes::on_transmit_for_test(&pipe, move || {
+        std::fs::remove_file(&swapped).expect("removed");
+        std::os::unix::fs::symlink(&private, &swapped).expect("linked");
+    });
+    let seq = pipes::messages_for_test(&factory, &pipe).pop().expect("it").seq;
+    let send = v1::DecidePipeMessage { pipe_id: pipe.clone(), seq, allow: true, ..Default::default() };
+    apply_request(&mut client, &mut view, client_message::Body::DecidePipeMessage(send)).await;
+    assert_eq!(pipes::transmitted_for_test(&pipe), Some(vec![b"all green".to_vec()]));
+    assert_eq!(std::fs::read_dir(&kept).map_or(0, Iterator::count), 0, "gone once it went");
+}
+
+// factoryd reads a pipe's files for the agent, so never through a link,
+// nor a file with another name, nor one of Claktory's own: each is
+// refused at pipe_send, and nothing reaches the transport.
+#[cfg(unix)]
+#[tokio::test]
+async fn hostile_a_link_in_the_outbox_never_sends_claktorys_files() {
+    let (dir, factory, mut client, mut view, pipe) = setup(false).await;
+    let private = crate::common::home(&dir).root().join("private-for-test.txt");
+    std::fs::write(&private, "PRIVATE").expect("file");
+    let outbox = outbox(&dir);
+    std::os::unix::fs::symlink(&private, outbox.join("notes.txt")).expect("linked");
+    let linked = call(&mut client, &mut view, "lea", "pipe_send", r#"{"text": "Notes.", "files": ["notes.txt"]}"#).await;
+    assert!(linked.starts_with("Not sent:") && linked.contains("is a symbolic link"), "{linked}");
+    std::fs::hard_link(&private, outbox.join("copy.txt")).expect("hard link");
+    let named = call(&mut client, &mut view, "lea", "pipe_send", r#"{"text": "Copy.", "files": ["copy.txt"]}"#).await;
+    assert!(named.contains("has other names on this computer (hard links)"), "{named}");
+    let args = serde_json::json!({"text": "Itself.", "files": [private]}).to_string();
+    let own = call(&mut client, &mut view, "lea", "pipe_send", &args).await;
+    assert!(own.contains("is one of Claktory's own files, which never go through a pipe"), "{own}");
+    assert!(pipes::messages_for_test(&factory, &pipe).iter().all(|message| message.files.is_empty()));
+    assert_eq!(pipes::transmitted_for_test(&pipe), None);
+}
+
 // P4: a held message's file is checked again when the person sends it.
 #[tokio::test]
 async fn hostile_a_held_file_changed_after_review_isnt_rescanned() {
@@ -887,4 +937,111 @@ async fn nothing_goes_through_a_pipe_while_the_persons_secrets_are_locked() {
     let named =
         call(&mut client, &mut view, "lea", "pipe_send", &serde_json::json!({"text": format!("The key is {VALUE}.")}).to_string()).await;
     assert!(named.starts_with("Refused: it contains the secret AWS."), "{named}");
+}
+
+/// Lea's message, holding a value, waits in the pipe's queue while the
+/// agents' looping paused it; meanwhile the person saves the value as a
+/// secret (given to Lea when `given`) and continues the pipe. The message
+/// as it is then, and how many messages still wait to go.
+async fn continued_with_a_new_secret(given: bool) -> (v1::PipeMessage, i64) {
+    const VALUE: &str = "Kx9mPq2RvT7wLz4N";
+    let (dir, factory, mut client, mut view, pipe) = setup(false).await;
+    factoryd::pipe_link::pin_for_test(&factory, &pipe, "peer-endpoint");
+    let sent =
+        call(&mut client, &mut view, "lea", "pipe_send", &serde_json::json!({"text": format!("The code is {VALUE}.")}).to_string()).await;
+    let waiting = pipes::messages_for_test(&factory, &pipe).into_iter().find(|message| message.text.contains(VALUE)).expect("the message");
+    assert_eq!(waiting.state(), v1::PipeMessageState::Queued, "it didn't wait in the queue, so this proves nothing: {sent}");
+    for _ in 0..3 {
+        pipes::count_for_loop_for_test(&factory, &pipe, "their_agent", "The same message, again and again, for the third time now.");
+    }
+    view.follow(&mut client, |view| pipe_of(view, &pipe).paused() == v1::PipePause::Loop).await;
+    let secret = v1::CreateSecret {
+        name: "Code".into(),
+        entries: vec![v1::SecretEntry { variable: "CODE".into(), value: VALUE.into(), file: false }],
+        ..Default::default()
+    };
+    assert!(!matches!(
+        apply_request(&mut client, &mut view, client_message::Body::CreateSecret(secret)).await,
+        v1::server_message::Body::Error(_)
+    ));
+    if given {
+        let id = view.workspace.vault.clone().expect("vault").secrets[0].id.clone();
+        let grant = v1::GrantSecret { id, agent_id: "lea".into(), proof: None, fill_only: false };
+        let granted = apply_request(&mut client, &mut view, client_message::Body::GrantSecret(grant)).await;
+        assert!(!matches!(granted, v1::server_message::Body::Error(_)), "{granted:?}");
+    }
+    let resume = v1::SetPipeState { pipe_id: pipe.clone(), action: v1::PipeAction::Resume.into() };
+    let resumed = apply_request(&mut client, &mut view, client_message::Body::SetPipeState(resume)).await;
+    assert!(!matches!(resumed, v1::server_message::Body::Error(_)), "the person couldn't continue the pipe: {resumed:?}");
+
+    let left = pipes::messages_for_test(&factory, &pipe).into_iter().find(|message| message.seq == waiting.seq).expect("the message");
+    let db = rusqlite::Connection::open(crate::common::home(&dir).db_path()).expect("factory.db");
+    let queued: i64 = db
+        .query_row("SELECT COUNT(*) FROM pipe_outbox WHERE pipe = ?1 AND control = 0", [&pipe], |row| row.get(0))
+        .expect("the pipe's queue");
+    (left, queued)
+}
+
+/// A message waiting out a pause is checked again when it leaves: a value
+/// saved as a secret meanwhile keeps it from going. Its agent wasn't given
+/// that secret, so it waits for the person, saying why, as it would have
+/// when it was sent.
+#[tokio::test]
+async fn a_message_waiting_out_a_pause_is_checked_again_when_it_leaves() {
+    let (left, queued) = continued_with_a_new_secret(false).await;
+    assert_eq!(queued, 0, "a message holding a secret still waits to go to the other side");
+    assert!(
+        left.state() == v1::PipeMessageState::Held && left.note.contains("wasn't given"),
+        "a message holding a secret went on once the pipe was continued: {left:?}"
+    );
+}
+
+/// The same with a secret its agent was given: it's refused, saying which.
+#[tokio::test]
+async fn a_message_waiting_out_a_pause_with_a_secret_its_agent_has_is_refused_when_it_leaves() {
+    let (left, queued) = continued_with_a_new_secret(true).await;
+    assert_eq!(queued, 0, "a message holding a secret still waits to go to the other side");
+    assert!(
+        left.state() == v1::PipeMessageState::Refused && left.note == "It contains your secret Code.",
+        "a message holding a secret went on once the pipe was continued: {left:?}"
+    );
+}
+
+/// A waiting message whose frame can't be read never goes, and shows as not
+/// sent, saying why, rather than waiting forever.
+#[tokio::test]
+async fn a_waiting_message_that_cant_be_read_shows_as_not_sent() {
+    let (dir, factory, mut client, mut view, pipe) = setup(false).await;
+    factoryd::pipe_link::pin_for_test(&factory, &pipe, "peer-endpoint");
+    let sent = call(&mut client, &mut view, "lea", "pipe_send", &serde_json::json!({"text": "Launch is Friday."}).to_string()).await;
+    let waiting = pipes::messages_for_test(&factory, &pipe).into_iter().find(|message| message.text == "Launch is Friday.").expect("the message");
+    assert_eq!(waiting.state(), v1::PipeMessageState::Queued, "it didn't wait in the queue, so this proves nothing: {sent}");
+    let db = rusqlite::Connection::open(crate::common::home(&dir).db_path()).expect("factory.db");
+    db.execute("UPDATE pipe_outbox SET frame = x'00' WHERE pipe = ?1 AND control = 0", [&pipe]).expect("a frame spoiled");
+    for action in [v1::PipeAction::Pause, v1::PipeAction::Resume] {
+        let change = v1::SetPipeState { pipe_id: pipe.clone(), action: action.into() };
+        let changed = apply_request(&mut client, &mut view, client_message::Body::SetPipeState(change)).await;
+        assert!(!matches!(changed, v1::server_message::Body::Error(_)), "{action:?}: {changed:?}");
+    }
+
+    let left = pipes::messages_for_test(&factory, &pipe).into_iter().find(|message| message.seq == waiting.seq).expect("the message");
+    let queued: i64 = db
+        .query_row("SELECT COUNT(*) FROM pipe_outbox WHERE pipe = ?1 AND control = 0", [&pipe], |row| row.get(0))
+        .expect("the pipe's queue");
+    assert_eq!(queued, 0, "the unreadable frame still waits to go");
+    assert!(left.state() == v1::PipeMessageState::Refused && left.note.contains("couldn't be read"), "{left:?}");
+}
+
+/// A message for a Claktory that can't be reached waits to go, and its
+/// agent is told so, not that it was sent.
+#[tokio::test]
+async fn a_message_for_a_claktory_that_cant_be_reached_says_it_waits_to_go() {
+    let (_dir, factory, mut client, mut view, pipe) = setup(false).await;
+    factoryd::pipe_link::pin_for_test(&factory, &pipe, "peer-endpoint");
+    // Not tried yet is not away.
+    let sent = call(&mut client, &mut view, "lea", "pipe_send", &serde_json::json!({"text": "Launch is Friday."}).to_string()).await;
+    assert_eq!(sent, "Sent to Ana's Claktory.");
+    factoryd::pipe_link::set_away_for_test(&factory, &pipe, "No answer.");
+    let said = call(&mut client, &mut view, "lea", "pipe_send", &serde_json::json!({"text": "And the docs too."}).to_string()).await;
+    assert_eq!(said, "Waiting to go: Ana's Claktory can't be reached right now. Your message goes once it's back.");
 }

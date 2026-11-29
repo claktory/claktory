@@ -381,7 +381,8 @@ pub(crate) fn reload(home: &Home, job: &Job, new: &Path) -> std::io::Result<()> 
 /// never stands in for a failed update), then moves the job to the
 /// release's supervisor, or updates its plist, if it needs it. `port`: the
 /// backend's, which the new supervisor's backend must answer on.
-pub async fn update(home: Home, port: u16) {
+/// `restarting`: called just before the restart that makes.
+pub async fn update(home: Home, port: u16, restarting: impl FnOnce() + Send) {
     if !cfg!(target_os = "macos") || std::env::var_os(crate::update::SUPERVISED).is_none() {
         return;
     }
@@ -403,6 +404,7 @@ pub async fn update(home: Home, port: u16) {
     match supervisor {
         Ok(Some(Ok(Some(new)))) => {
             tracing::info!(plist = %job.plist.display(), "moving Factory's LaunchAgent to the release's supervisor; the backend restarts once");
+            restarting();
             if let Err(error) = switch_supervisor(&home, &job, &new, port) {
                 tracing::error!(%error, "could not move Factory's LaunchAgent to the new supervisor");
             }
@@ -422,6 +424,7 @@ pub async fn update(home: Home, port: u16) {
     match prepared {
         Ok(Some(Ok(Some(new)))) => {
             tracing::info!(plist = %job.plist.display(), "updating Factory's LaunchAgent; the backend restarts once");
+            restarting();
             if let Err(error) = reload(&home, &job, &new) {
                 tracing::error!(%error, "could not reload Factory's LaunchAgent");
             }
@@ -436,10 +439,7 @@ mod tests {
     use super::*;
 
     fn temp() -> PathBuf {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("factoryd-launch-agent-{}-{next}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_dir::create(&std::env::temp_dir());
         std::fs::create_dir_all(dir.join("home/bin")).expect("dir");
         dir
     }

@@ -22,7 +22,7 @@ import '../update.dart'
     show
         AndroidAppUpdateHost,
         AndroidUpdateNotice,
-        UpdateFootBox,
+        UpdateBox,
         UpdateOffer,
         updateReadyText;
 import 'back.dart';
@@ -689,6 +689,13 @@ class _EdgeDrag extends HorizontalDragGestureRecognizer {
 /// 44pt high, like a tab bar's buttons.
 const _appStripTextScale = 1.35;
 
+/// The update offered, pinned at the drawer's foot.
+const drawerUpdateKey = ValueKey('drawer-update');
+
+/// A phone shorter than this (an SE's 568 or 667 points) keeps its drawer's
+/// update box to its own rows.
+const _shortPhone = 700.0;
+
 /// How much of the drawer's height its top (the Claktory's name, the
 /// Claktories row and the apps) may take before it scrolls within that.
 const _topShare = 0.4;
@@ -879,22 +886,6 @@ class _DrawerPanelState extends State<_DrawerPanel> {
                                           Space.xs,
                                         ),
                                       ),
-                                      // A new Claktory, ready to install. A
-                                      // phone has no banner over the
-                                      // conversation, and the list's foot is
-                                      // out of sight past every agent, so it
-                                      // goes here, under the name; at the
-                                      // largest sizes, a row under the top.
-                                      if (!large)
-                                        const UpdateFootBox(
-                                          padding:
-                                              EdgeInsetsDirectional.fromSTEB(
-                                                Space.s,
-                                                Space.xs,
-                                                Space.s,
-                                                Space.xs,
-                                              ),
-                                        ),
                                     ],
                                   ),
                                 ),
@@ -944,6 +935,33 @@ class _DrawerPanelState extends State<_DrawerPanel> {
                             },
                           ),
                         ),
+                        // A new Claktory, ready to install: pinned
+                        // at the foot, under the thumb, outside the
+                        // list's scroll (a phone has no banner over the
+                        // conversation). Not while the keyboard is up for
+                        // the search; at the largest sizes, a row under
+                        // the top instead.
+                        if (!large && keyboard == 0)
+                          UpdateOffer(
+                            builder: (context, offer) => Padding(
+                              key: drawerUpdateKey,
+                              padding: const EdgeInsets.fromLTRB(
+                                Space.s,
+                                Space.xs,
+                                Space.s,
+                                Space.s,
+                              ),
+                              // On a short phone (an SE) what Update leaves
+                              // as it is folds to a caption line each, so
+                              // the list keeps its room.
+                              child: UpdateBox(
+                                offer: offer,
+                                foldBehind:
+                                    MediaQuery.sizeOf(context).height <
+                                    _shortPhone,
+                              ),
+                            ),
+                          ),
                       ],
                     ),
                   ),

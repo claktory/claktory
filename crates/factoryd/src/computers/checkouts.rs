@@ -10,6 +10,14 @@
 //! too, checked object by object as git fetches it into the main checkout's
 //! repository, and lands it as any checkout's (`trees::land_tip`).
 //!
+//! Home's other branches go there too, to a worker that keeps them
+//! (`repos::BRANCHES`), as `refs/remotes/home/*`: those of the agents with
+//! checkouts there, and those an agent named (`NAMED`: tree_fetch, or the
+//! branch it lands on), never the rest of the repository's. `tree_land`
+//! lands on main or on a branch it names (`trees::land_onto`), and brings
+//! the agent's other branches there home under `refs/claktory/fetched/<agent>/`,
+//! where nothing but Claktory writes.
+//!
 //! Which agents have one there is kept in factory.db (`SCHEMA`); a checkout
 //! that couldn't be made isn't tried again until Claktory restarts.
 
@@ -36,8 +44,26 @@ CREATE TABLE remote_checkouts (
 );
 ";
 
+pub(crate) const NAMED: &str = "
+-- Branches of the main checkout's repository an agent with a checkout on
+-- another computer asked to have there: with tree_fetch, or by landing on it.
+CREATE TABLE remote_branches (
+    agent TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    PRIMARY KEY (agent, branch)
+);
+";
+
 /// The most a branch a worker sends home may hold, in bytes.
 pub(super) const LAND_MOST: u64 = 2 * 1024 * 1024 * 1024;
+
+/// The most of an agent's other branches there that come home.
+const OTHERS_MOST: usize = 200;
+
+/// Where an agent's other branches there are, here.
+fn fetched_refs(agent: &str) -> String {
+    format!("refs/claktory/fetched/{agent}/")
+}
 
 /// An agent's checkout there, made or not.
 pub(crate) struct Plan {
@@ -128,13 +154,18 @@ fn set_failure(agent: &str, why: Option<String>) {
 /// Forgets `agent`'s checkouts there: it was deleted, or came home.
 pub(crate) fn forget(factory: &Factory, agent: &str) {
     set_failure(agent, None);
-    if let Err(error) = factory.store.db().execute("DELETE FROM remote_checkouts WHERE agent = ?1", [agent]) {
+    let db = factory.store.db();
+    let forgotten = db
+        .execute("DELETE FROM remote_checkouts WHERE agent = ?1", [agent])
+        .and_then(|_| db.execute("DELETE FROM remote_branches WHERE agent = ?1", [agent]));
+    if let Err(error) = forgotten {
         tracing::error!(%error, agent, "could not forget an agent's checkout on another computer");
     }
 }
 
 /// Forgets the checkouts on a computer that was removed.
 pub(crate) fn forget_computer(db: &rusqlite::Connection, computer: &str) -> rusqlite::Result<usize> {
+    db.execute("DELETE FROM remote_branches WHERE agent IN (SELECT agent FROM remote_checkouts WHERE computer = ?1)", [computer])?;
     db.execute("DELETE FROM remote_checkouts WHERE computer = ?1", [computer])
 }
 
@@ -161,6 +192,7 @@ pub(crate) async fn ensure(factory: &Factory, plan: &Plan) -> Result<(), Failed>
     let main = main_branch(plan).await?;
     sync_main(factory, &connection, plan, &main).await?;
     if made(factory, plan) {
+        sync_branches_or_say(factory, &connection, plan, &main).await;
         return Ok(());
     }
     let request = wire::Request::Worktree {
@@ -168,7 +200,7 @@ pub(crate) async fn ensure(factory: &Factory, plan: &Plan) -> Result<(), Failed>
         agent: plan.agent.clone(),
         name: plan.name.clone(),
         branch: plan.checkout.branch.clone(),
-        main,
+        main: main.clone(),
     };
     let made = async {
         let (mut send, mut receive) = connection.open_bi().await.map_err(|error| error.to_string())?;
@@ -190,7 +222,128 @@ pub(crate) async fn ensure(factory: &Factory, plan: &Plan) -> Result<(), Failed>
             params![plan.agent, plan.there.computer, plan.repo()],
         )
         .map_err(|error| Failed::Said(error.to_string()))?;
+    sync_branches_or_say(factory, &connection, plan, &main).await;
     Ok(())
+}
+
+/// `sync_branches` before a run: what fails is logged, and the run goes on
+/// with home's branches there as they were.
+async fn sync_branches_or_say(factory: &Factory, connection: &Connection, plan: &Plan, main: &str) {
+    if let Err(error) = sync_branches(factory, connection, plan, main).await {
+        tracing::warn!(agent = plan.agent, computer = plan.there.computer, error, "could not bring home's branches to another computer");
+    }
+}
+
+/// The branches of the main checkout's repository home sends there: those
+/// of `placed`, and those the agents with checkouts of it there named
+/// (`NAMED`).
+fn wanted(factory: &Factory, plan: &Plan, main: &str) -> Vec<String> {
+    let named = there_listed(
+        factory,
+        plan,
+        "SELECT branch FROM remote_branches WHERE agent IN \
+         (SELECT agent FROM remote_checkouts WHERE computer = ?1 AND repo = ?2 AND agent != ?3 UNION SELECT ?3)",
+    );
+    let mut wanted: Vec<String> =
+        placed(factory, plan, main).into_iter().chain(named.into_iter().filter(|name| repos::plain_branch(name))).collect();
+    wanted.sort();
+    wanted.dedup();
+    wanted
+}
+
+/// Main and the branches of the agents with checkouts of the main
+/// checkout's repository there, this one's included.
+fn placed(factory: &Factory, plan: &Plan, main: &str) -> Vec<String> {
+    let prefix = plan.checkout.branch.rsplit_once('/').map_or("factory", |(prefix, _)| prefix);
+    let agents =
+        there_listed(factory, plan, "SELECT agent FROM remote_checkouts WHERE computer = ?1 AND repo = ?2 AND agent != ?3 UNION SELECT ?3");
+    std::iter::once(main.to_owned()).chain(agents.iter().map(|agent| format!("{prefix}/{agent}"))).collect()
+}
+
+/// One column of what `sql` finds, given the computer, the repository and
+/// the agent.
+fn there_listed(factory: &Factory, plan: &Plan, sql: &str) -> Vec<String> {
+    let db = factory.store.db();
+    let rows = db.prepare(sql).and_then(|mut statement| {
+        statement
+            .query_map(params![plan.there.computer, plan.repo(), plan.agent], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()
+    });
+    rows.unwrap_or_else(|error| {
+        tracing::error!(%error, "could not read the branches an agent's computer has");
+        Vec::new()
+    })
+}
+
+/// Brings home's branches there that its agents need (`wanted`), as
+/// `refs/remotes/home/*`, and no others: a bundle of what the repository
+/// there lacks, when it lacks anything. Nothing for a worker that keeps
+/// only main.
+pub(super) async fn sync_branches(factory: &Factory, connection: &Connection, plan: &Plan, main: &str) -> Result<(), String> {
+    if factory.computers.git_there(factory, &plan.there.computer) < repos::BRANCHES {
+        return Ok(());
+    }
+    let wanted = wanted(factory, plan, main);
+    let state: wire::RepoState =
+        ask(connection, &wire::Request::RepoState { repo: plan.key.clone(), main: main.to_owned(), branch: plan.checkout.branch.clone() })
+            .await?;
+    let repo = plan.checkout.repo.clone();
+    let file = repos::temporary(&factory.home.root().join("computers"), "branches")?;
+    let packed = {
+        let (repo, file) = (repo.clone(), file.clone());
+        tokio::task::spawn_blocking(move || pack_branches(&repo, &wanted, &state, &file)).await.map_err(|error| error.to_string())?
+    };
+    let sent = match packed {
+        Ok(None) => Ok(()),
+        Ok(Some((heads, bundle))) => async {
+            let (mut send, mut receive) = connection.open_bi().await.map_err(|error| error.to_string())?;
+            wire::write(&mut send, &wire::Request::RepoHeads { repo: plan.key.clone(), heads, bundle }).await?;
+            if bundle {
+                wire::send_file(&mut send, &file).await?;
+            } else {
+                let _ = send.finish();
+            }
+            wire::read::<wire::Answer>(&mut receive, wire::SMALL).await?.into_result()
+        }
+        .await
+        .map_err(|why| format!("Home's branches didn't reach {}: {why}", plan.there.name)),
+        Err(why) => Err(why),
+    };
+    let _ = std::fs::remove_file(&file);
+    sent
+}
+
+/// The branches `wanted` here and, when the repository there (`state`)
+/// lacks any of their commits, a bundle of what it lacks in `file`; None
+/// when it has them as they are here already.
+fn pack_branches(repo: &Path, wanted: &[String], state: &wire::RepoState, file: &Path) -> Result<Option<(Vec<wire::Head>, bool)>, String> {
+    let heads: Vec<wire::Head> = repos::listed(repo, "refs/heads/").into_iter().filter(|head| wanted.contains(&head.name)).collect();
+    if heads == state.home {
+        return Ok(None);
+    }
+    let theirs: Vec<String> = state
+        .home
+        .iter()
+        .chain(&state.local)
+        .map(|head| head.id.clone())
+        .chain(state.main.clone())
+        .filter(|id| repos::commit_id(id))
+        .collect();
+    let known = repos::held(repo, &theirs)?;
+    let not: Vec<String> = known.iter().map(|id| format!("^{id}")).collect();
+    let mut lacking = vec!["rev-list", "-n", "1"];
+    lacking.extend(heads.iter().map(|head| head.id.as_str()));
+    lacking.extend(not.iter().map(String::as_str));
+    if heads.is_empty() || git(repo, &lacking)?.is_empty() {
+        return Ok(Some((heads, false)));
+    }
+    let path = file.to_str().ok_or("Claktory's folder isn't a path git takes.")?;
+    let refs: Vec<String> = heads.iter().map(|head| format!("refs/heads/{}", head.name)).collect();
+    let mut args = vec!["bundle", "create", "-q", path];
+    args.extend(refs.iter().map(String::as_str));
+    args.extend(not.iter().map(String::as_str));
+    git(repo, &args)?;
+    Ok(Some((heads, true)))
 }
 
 /// The main checkout's branch here.
@@ -263,8 +416,10 @@ fn bundle_main(repo: &Path, main: &str, file: &Path, there: Option<&str>) -> Res
 }
 
 /// tree_land for a placed agent: brings main there up to date, brings the
-/// agent's branch home and lands it on the main checkout's branch.
-pub(crate) async fn land(factory: &Factory, agent: &str, allow_rewinds: bool) -> Result<String, String> {
+/// agent's branch home and lands it on the main checkout's branch, or on
+/// the branch `onto`; then its other branches there come home too
+/// (`bring_others`).
+pub(crate) async fn land(factory: &Factory, agent: &str, onto: Option<&str>, allow_rewinds: bool) -> Result<String, String> {
     let plan = {
         let inner = factory.lock();
         let me = inner.config.agent(agent).ok_or("You have no checkout of your own to land.")?;
@@ -278,15 +433,23 @@ pub(crate) async fn land(factory: &Factory, agent: &str, allow_rewinds: bool) ->
         Offline::Away => {
             format!("{name} is offline, so your branch can't come to Claktory's computer to land. Land again once {name} is back.")
         }
-        Offline::OtherVersion => format!("{name} runs another version of Claktory until it updates. Land again once it has."),
+        Offline::OtherVersion => format!("{name} runs a newer version of Claktory than this one. Update Claktory, then land again."),
         Offline::Removed => format!("{name} was removed from Claktory."),
     })?;
     let main = main_branch(&plan).await.map_err(said)?;
+    let onto = onto.filter(|onto| *onto != main.as_str());
+    if let Some(onto) = onto {
+        if !repos::plain_branch(onto) {
+            return Err(format!("{onto} isn't a branch name tree_land lands on."));
+        }
+        name_branches(factory, agent, &[onto.to_owned()])?;
+    }
     let main_tip = sync_main(factory, &connection, &plan, &main).await.map_err(said)?;
+    sync_branches(factory, &connection, &plan, &main).await?;
     let branch = &plan.checkout.branch;
     let state: wire::RepoState =
         ask(&connection, &wire::Request::RepoState { repo: plan.key.clone(), main: main.clone(), branch: branch.clone() }).await?;
-    let Some(tip) = state.branch.filter(|tip| repos::commit_id(tip)) else {
+    let Some(tip) = state.branch.clone().filter(|tip| repos::commit_id(tip)) else {
         return Err(format!("Your branch, {branch}, isn't in the repository on {name}."));
     };
     let repo = plan.checkout.repo.clone();
@@ -297,7 +460,148 @@ pub(crate) async fn land(factory: &Factory, agent: &str, allow_rewinds: bool) ->
             .map_err(|error| error.to_string())?
     };
     let tip = if have { tip } else { fetch_branch(factory, &connection, &plan, &main_tip).await? };
-    tokio::task::spawn_blocking(move || trees::land_tip(&repo, &main, &tip, allow_rewinds)).await.map_err(|error| error.to_string())?
+    let landed = {
+        let (repo, main, onto) = (repo.clone(), main.clone(), onto.map(str::to_owned));
+        tokio::task::spawn_blocking(move || match onto {
+            Some(onto) => trees::land_onto(&repo, &onto, &tip, allow_rewinds, &format!("home/{onto}")),
+            None => trees::land_tip(&repo, &main, &tip, allow_rewinds),
+        })
+        .await
+        .map_err(|error| error.to_string())??
+    };
+    let others = match bring_others(factory, &connection, &plan, &main, &state).await {
+        Ok(others) if others.is_empty() => String::new(),
+        Ok(others) => format!(
+            "\n\nYour other branches on {name} are on Claktory's computer too, under {}: {}.",
+            fetched_refs(agent),
+            others.join(", ")
+        ),
+        Err(why) => format!("\n\nYour other branches on {name} didn't come to Claktory's computer: {why}"),
+    };
+    Ok(format!("{landed}{others}"))
+}
+
+/// Keeps the branches `names` coming to the computer `agent` works on, as
+/// `home/<branch>` there (`sync_branches`).
+fn name_branches(factory: &Factory, agent: &str, names: &[String]) -> Result<(), String> {
+    let db = factory.store.db();
+    for name in names {
+        db.execute("INSERT OR IGNORE INTO remote_branches (agent, branch) VALUES (?1, ?2)", params![agent, name])
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+/// tree_fetch for a placed agent: home's branches `names` (each one the
+/// main checkout's repository has) come there now and each time it starts
+/// working, with main, its own and the other branches it named. What it
+/// can use there.
+pub(crate) async fn fetch(factory: &Factory, agent: &str, names: &[String]) -> Result<String, String> {
+    let plan = {
+        let inner = factory.lock();
+        let me = inner.config.agent(agent).ok_or("You have no checkout of your own.")?;
+        plan(factory, &inner.config, me)
+    };
+    let Some(plan) = plan.filter(|plan| made(factory, plan)) else {
+        return Err("You have no checkout of your own on another computer.".to_owned());
+    };
+    let name = &plan.there.name;
+    if let Some(odd) = names.iter().find(|branch| !repos::plain_branch(branch)) {
+        return Err(format!("{odd} isn't a branch name Claktory sends to another computer."));
+    }
+    let missing: Vec<String> = {
+        let (repo, names) = (plan.checkout.repo.clone(), names.to_vec());
+        tokio::task::spawn_blocking(move || {
+            let heads = repos::listed(&repo, "refs/heads/");
+            names.into_iter().filter(|branch| !heads.iter().any(|head| head.name == *branch)).collect()
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    };
+    if !missing.is_empty() {
+        return Err(format!("There's no branch {} in {}.", missing.join(", "), plan.checkout.repo.display()));
+    }
+    if factory.computers.git_there(factory, &plan.there.computer) < repos::BRANCHES {
+        return Err(format!("{name} runs a version of Claktory that keeps only main. It takes other branches once it updates."));
+    }
+    let connection =
+        factory.computers.link(factory, &plan.there.computer).map_err(|_| format!("{name} is offline, so no branch can go there now."))?;
+    name_branches(factory, agent, names)?;
+    let main = main_branch(&plan).await.map_err(said)?;
+    sync_main(factory, &connection, &plan, &main).await.map_err(said)?;
+    sync_branches(factory, &connection, &plan, &main).await?;
+    let state: wire::RepoState =
+        ask(&connection, &wire::Request::RepoState { repo: plan.key.clone(), main: main.clone(), branch: plan.checkout.branch.clone() })
+            .await?;
+    let there: Vec<String> = state.home.iter().map(|head| format!("home/{}", head.name)).collect();
+    Ok(format!("Up to date on {name}, in your checkout's repository: {}.", there.join(", ")))
+}
+
+/// Brings the agent's other branches there home, under `fetched_refs`,
+/// and no others there: the branches of the repository there (`state`)
+/// that aren't main, its own, another placed agent's, or behind home's
+/// branch of the same name, at most `OTHERS_MOST`. Their names.
+pub(super) async fn bring_others(
+    factory: &Factory,
+    connection: &Connection,
+    plan: &Plan,
+    main: &str,
+    state: &wire::RepoState,
+) -> Result<Vec<String>, String> {
+    if factory.computers.git_there(factory, &plan.there.computer) < repos::BRANCHES {
+        return Ok(Vec::new());
+    }
+    let placed = placed(factory, plan, main);
+    let candidates: Vec<wire::Head> = state
+        .local
+        .iter()
+        .filter(|head| repos::plain_branch(&head.name) && repos::commit_id(&head.id))
+        .filter(|head| !placed.contains(&head.name))
+        .take(OTHERS_MOST)
+        .cloned()
+        .collect();
+    let repo = plan.checkout.repo.clone();
+    let (others, lacking) = {
+        let repo = repo.clone();
+        tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let others: Vec<wire::Head> = candidates
+                .into_iter()
+                .filter(|head| git(&repo, &["merge-base", "--is-ancestor", &head.id, &format!("refs/heads/{}", head.name)]).is_err())
+                .collect();
+            let ids: Vec<String> = others.iter().map(|head| head.id.clone()).collect();
+            let held = repos::held(&repo, &ids)?;
+            let lacking: Vec<String> = others.iter().filter(|head| !held.contains(&head.id)).map(|head| head.name.clone()).collect();
+            Ok((others, lacking))
+        })
+        .await
+        .map_err(|error| error.to_string())??
+    };
+    if let Some((first, also)) = lacking.split_first() {
+        let not: Vec<String> = state.main.iter().cloned().collect();
+        let file = repos::temporary(&factory.home.root().join("computers"), "branches")?;
+        let received = async {
+            let (mut send, mut receive) = connection.open_bi().await.map_err(|error| error.to_string())?;
+            let request = wire::Request::Bundle { repo: plan.key.clone(), branch: first.clone(), not, also: also.to_vec() };
+            wire::write(&mut send, &request).await?;
+            let _ = send.finish();
+            wire::read::<wire::Answer>(&mut receive, wire::SMALL).await?.into_result()?;
+            wire::receive_file(&mut receive, &file, LAND_MOST).await
+        }
+        .await;
+        let taken = match received {
+            Ok(()) => {
+                let (repo, file) = (repo.clone(), file.clone());
+                tokio::task::spawn_blocking(move || repos::take_objects(&repo, &file)).await.map_err(|error| error.to_string())?
+            }
+            Err(why) => Err(why),
+        };
+        let _ = std::fs::remove_file(&file);
+        taken?;
+    }
+    let names: Vec<String> = others.iter().map(|head| head.name.clone()).collect();
+    let prefix = fetched_refs(&plan.agent);
+    tokio::task::spawn_blocking(move || repos::set_refs(&repo, &prefix, &others)).await.map_err(|error| error.to_string())??;
+    Ok(names)
 }
 
 pub(super) fn said(failed: Failed) -> String {
@@ -314,8 +618,12 @@ async fn fetch_branch(factory: &Factory, connection: &Connection, plan: &Plan, m
     let file = repos::temporary(&factory.home.root().join("computers"), "branch")?;
     let received = async {
         let (mut send, mut receive) = connection.open_bi().await.map_err(|error| error.to_string())?;
-        let request =
-            wire::Request::Bundle { repo: plan.key.clone(), branch: plan.checkout.branch.clone(), not: vec![main_tip.to_owned()] };
+        let request = wire::Request::Bundle {
+            repo: plan.key.clone(),
+            branch: plan.checkout.branch.clone(),
+            not: vec![main_tip.to_owned()],
+            also: Vec::new(),
+        };
         wire::write(&mut send, &request).await?;
         let _ = send.finish();
         wire::read::<wire::Answer>(&mut receive, wire::SMALL).await?.into_result()?;
@@ -375,9 +683,12 @@ pub(crate) fn section(factory: &Factory, config: &Config, agent: &AgentConfig, p
 
 You work in your own checkout of the repository at {repo} (on Claktory's computer), made on {name}: {folder}, on the branch {branch}. It's yours alone, and holds only what git tracks. Its {main} is Claktory's copy of the main checkout's {main}, brought up to date when you start working and when you call tree_land: never commit to it. {never}
 
-Commit your work here. To land it, rebase onto {main} (git rebase {main}), test, then call tree_land, which brings your branch to Claktory's computer and fast-forwards {main} in the main checkout to it. If {main} moved on meanwhile, tree_land brings the new {main} here and refuses: rebase and land again.
+Other branches of the repository on Claktory's computer are here as home/<branch>, brought up to date with {main}: those of the agents working on {name}, and those any of you named. To have another one here (`git rebase home/org`, `git log home/<branch>`), name it with tree_fetch, which also brings them all up to date now.
+
+Commit your work here. To land it, rebase onto {main} (git rebase {main}), test, then call tree_land, which brings your branch to Claktory's computer and fast-forwards {main} in the main checkout to it. If {main} moved on meanwhile, tree_land brings the new {main} here and refuses: rebase and land again. To land on another branch, such as org, rebase onto home/org and call tree_land with onto: \"org\": it fast-forwards org on Claktory's computer, which must have that branch, with no checkout on it. Each landing also takes your other branches here to Claktory's computer, as {fetched}<branch>, where others can read them.
 ",
         folder = folder.display(),
         branch = plan.checkout.branch,
+        fetched = fetched_refs(&plan.agent),
     )
 }

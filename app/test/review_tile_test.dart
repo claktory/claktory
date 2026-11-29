@@ -4,7 +4,10 @@
 // path and Share on a long press), and on a closed row a Review of its
 // own.
 
-import 'package:factory_app/inbox.dart' show NeedsYouItem;
+import 'package:factory_app/files_on.dart';
+import 'package:factory_app/ipad/link_drag.dart' show FileDrag;
+import 'package:factory_app/inbox.dart'
+    show NeedsYouChip, NeedsYouItem, NeedsYouList;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/review_tile.dart';
 import 'package:fixnum/fixnum.dart';
@@ -65,11 +68,7 @@ Future<Harness> _tile(
       alignment: Alignment.topLeft,
       child: SizedBox(
         width: 340,
-        child: ReviewFileTile(
-          path: path,
-          changed: changed,
-          onReview: onReview,
-        ),
+        child: ReviewFileTile(path: path, changed: changed, onReview: onReview),
       ),
     ),
   );
@@ -110,6 +109,28 @@ void main() {
       findsOneWidget,
     );
     semantics.dispose();
+  });
+
+  testWidgets("a placed agent's file lifts out from the computer it works "
+      'on', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final harness = Harness(_workspace());
+    await harness.show(
+      tester,
+      home: FilesOn(
+        computerId: 'mini',
+        child: Align(
+          alignment: Alignment.topLeft,
+          child: SizedBox(
+            width: 340,
+            child: ReviewFileTile(path: _path, onReview: () {}),
+          ),
+        ),
+      ),
+    );
+    await settle(tester);
+    expect(tester.widget<FileDrag>(find.byType(FileDrag)).computerId, 'mini');
   });
 
   testWidgets('changed since the person last answered on it, it says so', (
@@ -246,6 +267,33 @@ void main() {
     await settle(tester);
     await tester.tap(find.text('Review'));
     await settle(tester);
+    expect(harness.last.hasSetLayout(), isTrue);
+    expect(harness.last.setLayout.agentId, 'june');
+  });
+
+  testWidgets("Review in the chip's drop-down folds it, so the file it "
+      'opens beside the conversation is in sight', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final harness = Harness(
+      _workspace()
+        ..agents.add(Agent(id: 'omar', name: 'Omar', modelAvailable: true))
+        ..selectedAgentId = 'omar',
+    );
+    harness.backend.entriesById['june/7'] = _review();
+    await harness.show(tester, size: const Size(1200, 800));
+    await settle(tester);
+    await tester.tap(find.text('1 needs you'));
+    await settle(tester);
+    await settle(tester);
+    final inChip = find.descendant(
+      of: find.byType(NeedsYouChip),
+      matching: find.text('Review'),
+    );
+    expect(inChip, findsOneWidget);
+    await tester.tap(inChip);
+    await settle(tester);
+    expect(find.byType(NeedsYouList), findsNothing);
     expect(harness.last.hasSetLayout(), isTrue);
     expect(harness.last.setLayout.agentId, 'june');
   });

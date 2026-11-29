@@ -561,6 +561,10 @@ message ClientMessage {
     // its code ran out, no ssh address, already joining); the computer's
     // ssh_joining and ssh_error then show how it goes. Person only.
     JoinComputerOverSsh join_computer_over_ssh = 307;
+    // The person's decision on an agent's ComputerRequest. Person only.
+    DecideComputerRequest decide_computer_request = 308;
+    // The person has seen these comments (ThreadComment.unseen): Ack.
+    SeeThreadComments see_thread_comments = 309;
     // The browser on the Mac itself (MacBrowser): the person's only, from
     // their devices. Each answered with Ack, or Error saying why in words
     // to show; the Workspace with its new state goes first.
@@ -1587,6 +1591,31 @@ message SetRemoteAccess {
   // set_relays; empty for the default ones (RemoteAccess.relays).
   repeated string relays = 4;
   bool set_relays = 5;
+  // Where the tunnel publishes and looks up addresses (config.json
+  // `remote.lookup`); left out, unchanged. Refused on a Claktory in an
+  // organization, whose organization sets it.
+  optional Lookup lookup = 6;
+}
+
+// Where a Claktory's tunnel, and its devices', publish and look up where
+// each can be reached (pkarr records: an endpoint's key, home relay and
+// addresses, never data).
+message Lookup {
+  oneof kind {
+    // n0's public lookup, the default.
+    bool n0 = 1;
+    // None: nothing is published, and only addresses known otherwise (a
+    // pairing code's, an organization's directory's) are dialed.
+    bool none = 2;
+    LookupUrl url = 3;
+  }
+}
+
+// A pkarr relay of one's own: each request signed with the endpoint's key
+// when `sign`, for a lookup that answers only endpoints it knows.
+message LookupUrl {
+  string url = 1;
+  bool sign = 2;
 }
 
 // Remote access: devices on other machines connecting to this Factory,
@@ -1633,6 +1662,8 @@ message RemoteAccess {
   // leaves out, dismissed the "Get notified…" offer: as
   // PairedDevice.notifications_offer_dismissed is for a paired device.
   bool local_notifications_offer_dismissed = 16;
+  // The lookup the tunnel uses (SetRemoteAccess.lookup).
+  Lookup lookup = 17;
 }
 
 // A device that connected with a pairing code and waits to be allowed: a
@@ -2099,11 +2130,14 @@ message UpdateSettings {
   // app's default. Negative or not finite is refused.
   optional double sidebar_width = 8;
   optional double panel_width = 9;
-  // The build caches' budget (see Settings); 0 never clears them. Negative
+  // The build caches' budget (see Settings); 0 never trims them. Negative
   // is refused.
   optional double build_cache_gb = 11;
   // The user's first name (see Settings); "" removes it.
   optional string user_name = 10;
+  // The email agents make accounts with (see Settings); "" goes back to
+  // the account's. One that isn't an email address is refused.
+  optional string signup_email = 42;
   // Unused: requests need no vault passphrase. Still kept in config.json.
   optional uint32 vault_unlock_minutes = 20;
   // See Settings.
@@ -2148,6 +2182,9 @@ message UpdateSettings {
   // otherwise, naming the id), and Resources is turned on for those that
   // have it off, in the same change.
   optional AgentIds resource_alert_agents = 39;
+  // Settings.build_cache_floor_gb; 0 never clears build caches. Negative is
+  // refused.
+  optional double build_cache_floor_gb = 41;
 }
 
 // Replaces a settings file that has an error (`Workspace.config_error`) with
@@ -2873,6 +2910,10 @@ message ViewLeaf {
   // twice). 0 for panes from before it was kept. The backend sets it; it's
   // ignored in SetLayout.
   int64 opened_ms = 7;
+  // The computer the file is on (Computer.id), read there as
+  // ReadFile.computer_id says; empty: this one. The show tool sets it for
+  // an agent on another computer.
+  string computer_id = 8;
 }
 
 // Opens an extension's panel beside an agent (`Agent.open_panel`); an empty id
@@ -2932,6 +2973,15 @@ message Thread {
   int64 updated_ms = 14;
   // A change to its text, proposed by the person or an agent; unset for none.
   Suggestion suggestion = 15;
+  // The computer its file is on; empty: this one.
+  string computer_id = 16;
+  // RESOLVED: who resolved it, an agent's id, "" for the person; and when
+  // (ms). Both empty and 0 while it's open.
+  string resolved_by = 17;
+  int64 resolved_ms = 18;
+  // When the person last reopened it, by Reopen or by replying while it was
+  // resolved (ms); 0 if never, and again once it's resolved since.
+  int64 reopened_ms = 19;
 }
 
 // A proposed replacement for a thread's text (a text file's), which the
@@ -3009,6 +3059,12 @@ message ThreadComment {
   // unset for none. Shown to the person's devices only: agents never see it
   // or a draft, and get only the copies Send makes (InkItem.published_*).
   InkItem ink = 7;
+  // The note that came with resolving the thread.
+  bool resolves = 8;
+  // An agent's comment the person hasn't seen on any device yet
+  // (SeeThreadComments clears it). Never the person's own, nor one made
+  // before Claktory kept this.
+  bool unseen = 9;
 }
 
 // A review item: ink the person drew on a file, carried by one of their
@@ -3073,6 +3129,9 @@ message RecognizedText {
 message ListThreads {
   // Absolute, or from the home folder.
   string path = 1;
+  // The computer it's on (ReadFile.computer_id); empty: this one. While
+  // that computer is offline, answered with an Error saying so.
+  string computer_id = 2;
 }
 
 message ThreadList {
@@ -3082,6 +3141,8 @@ message ThreadList {
   // empty when it's gone or too big to comment on.
   string version_sha256 = 2;
   repeated Thread threads = 3;
+  // The computer the file is on; empty: this one.
+  string computer_id = 4;
 }
 
 // A file shown in an agent's pane changed: read it again.
@@ -3092,6 +3153,9 @@ message FileChanged {
   // The agent whose write_file or edit_file changed it; empty when it was
   // changed some other way (a command, another app).
   string by_agent_id = 3;
+  // The computer it's on; empty: this one. Clients match a file by
+  // (computer_id, path).
+  string computer_id = 4;
 }
 
 // The person starts a thread, answered with the new Thread (or an Error whose
@@ -3126,6 +3190,16 @@ message CreateThread {
   // its context image is uploaded and within its limits. With ink, `body`
   // may be empty.
   InkItem ink = 9;
+  // The computer the file is on (ReadFile.computer_id); empty: this one.
+  // Ink on a file on another computer is refused for now.
+  string computer_id = 10;
+}
+
+// The person has seen these comments, on whichever device: every
+// device's copy of them has ThreadComment.unseen false. Ids unknown or
+// seen already are passed over. Ack.
+message SeeThreadComments {
+  repeated string comment_ids = 1;
 }
 
 // The person replies on a thread, answered with Ack: a draft until sent,
@@ -3190,6 +3264,8 @@ message SendComments {
   // Made up by the app, unique per send: sending again with the same id
   // answers Ack and delivers nothing twice.
   string client_batch_id = 4;
+  // With `path`: the computer it's on; empty: this one.
+  string computer_id = 5;
 }
 
 // Accepts a thread's suggestion (Claktory replaces the text with it in the
@@ -3644,6 +3720,62 @@ message Workspace {
   repeated HeldAnswer held_answers = 59;
   // Project groups, in position order (ProjectGroup).
   repeated ProjectGroup project_groups = 60;
+  // Set, and sent to every connected app, just before this Claktory stops
+  // to restart for an update: for the update itself, and again before the
+  // second restart an update makes when it brings Claktory's background
+  // service up to date. Show "Claktory on Studio is restarting for an
+  // update…" in place of Reconnecting… until the app is connected again.
+  // Unset otherwise.
+  UpdateRestart update_restart = 63;
+  // The last update installed on this Claktory, kept across restarts: for
+  // the done state, and for "Claktory on Studio was updated from Ana's
+  // iPhone" on the devices that didn't start it. Unset until an update is
+  // installed by a version that records it.
+  UpdateRecord last_update = 64;
+  // Where this Claktory's updates come from; UNSPECIFIED from older
+  // backends.
+  UpdateSource update_source = 65;
+}
+
+// An update's restart under way (Workspace.update_restart).
+message UpdateRestart {
+  // The version it updates from, and to.
+  string from = 1;
+  string to = 2;
+  // Who started it: the device's name as Activity shows it ("Ana's
+  // iPhone"), or this computer's name for its own app.
+  string by = 3;
+  // When it started, in ms since 1970.
+  int64 at_ms = 4;
+}
+
+// An update installed (Workspace.last_update).
+message UpdateRecord {
+  string from = 1;
+  string to = 2;
+  // Who started it, as UpdateRestart.by, and that device's id
+  // (ActivityDevice.id), so a device can tell an update it started itself.
+  string by = 3;
+  string by_device_id = 4;
+  // When it started, and when the new version first served an app; 0 while
+  // it hasn't yet.
+  int64 started_ms = 5;
+  int64 done_ms = 6;
+}
+
+enum UpdateSource {
+  UPDATE_SOURCE_UNSPECIFIED = 0;
+  // The online channel this Claktory was installed from: it checks and
+  // downloads new versions itself.
+  UPDATE_SOURCE_CHANNEL = 1;
+  // Only versions built on this computer (a Claktory built from its source):
+  // no channel.
+  UPDATE_SOURCE_THIS_COMPUTER = 2;
+  // Whoever runs it, such as its container image: its channel is turned off
+  // (FACTORY_UPDATE_URL=none). Settings says it's updated where it runs.
+  UPDATE_SOURCE_ENVIRONMENT = 3;
+  // Its organization (Workspace.org's name): "Updates come from Acme".
+  UPDATE_SOURCE_ORGANIZATION = 4;
 }
 
 // A place macOS protects (Workspace.protected_places). macOS has no way to
@@ -4901,12 +5033,16 @@ message Settings {
   double sidebar_width = 8;
   double panel_width = 9;
   // GB the build caches of one agent's checkout, or of one project folder,
-  // may take (config.json's `resources.build_cache_gb`, 25 unless changed):
-  // over it, Factory clears them while nothing works there. 0: never.
+  // may take (config.json's `resources.build_cache_gb`, 25 unless changed)
+  // while their volume is below build_cache_floor_gb: over it, its Rust
+  // targets are trimmed, whatever its agents do. 0: never.
   double build_cache_gb = 11;
   // The user's first name, which agents call them by (config.json's
   // `user.name`); empty when not given, and agents say "the person".
   string user_name = 10;
+  // The email agents make accounts with (browser_sign_up), as the person
+  // chose it; "" for the one Claktory's account is signed in with.
+  string signup_email = 49;
   // Unused: requests need no vault passphrase (config.json's
   // `vault.unlock_minutes`, 5 unless changed).
   uint32 vault_unlock_minutes = 20;
@@ -4995,6 +5131,12 @@ message Settings {
   // set with SetFocusLayout. Kept in factory.db; a removed device leaves
   // it.
   repeated FocusLayout focus_layouts = 42;
+  // GB a volume keeps free before the build caches on it are cleared
+  // (config.json's `resources.build_cache_floor_gb`, 60 unless changed), or
+  // 15% of the volume if that's smaller. Below it, Claktory clears the
+  // caches of places where nothing works, least recently written first,
+  // until the volume is back above it; above it, none is cleared. 0: never.
+  double build_cache_floor_gb = 48;
 }
 
 // One device's focus mode layout (Settings.focus_layouts).
@@ -5701,6 +5843,12 @@ message Agent {
   // starts (that waits for as long as the computer is away), or when it
   // isn't waiting.
   int64 computer_wait_until_ms = 60;
+  // The folder it works in (its project folder, else its project's own
+  // folder, else the workspace) is inside a git repository. On another
+  // computer, an agent with its own checkout works in a checkout of that
+  // repository there; any other folder starts empty there, and the files it
+  // makes there stay on that computer.
+  bool folder_git = 61;
 }
 
 // What an agent (or a chat) waiting on its provider's usage could continue
@@ -6091,6 +6239,9 @@ message Entry {
     // which agents may use it (its apps_propose_access tool): see
     // AppAccessProposal.
     AppAccessProposal app_access = 20;
+    // An agent asks to add a computer or to place an agent on one (its
+    // computers_add or computers_place tool): see ComputerRequest.
+    ComputerRequest computer_request = 22;
   }
   // The model response it came from: the same for every entry one response
   // produced (its thinking, text and tool calls), the seq of the first of
@@ -6506,6 +6657,150 @@ message AppAccessProposal {
   bool replied = 20;
 }
 
+// An agent asks to add a computer or to place an agent on one (its
+// computers_add or agents_place tool), in its own conversation: a card the
+// person approves, which then does exactly what it shows. Everything on it
+// is worked out again when it's approved: if anything differs (where ssh
+// resolves the target, the host's key, the agent's repositories or
+// secrets), the approval is refused with "This changed since you read it"
+// and a fresh card takes its place (this one REPLACED).
+message ComputerRequest {
+  // Unique in this Claktory.
+  string id = 1;
+  ComputerRequestKind kind = 2;
+  // The agent that asked: the conversation it's in.
+  string asker_id = 3;
+  // When the asker has read something that may hold someone else's
+  // instructions (a web page, a message from a pipe or from an app):
+  // Claktory's sentence, "<agent> read a web page before asking. Check that
+  // <computer> is your computer.", to show first and set apart. Empty
+  // otherwise.
+  string warning = 4;
+  // Why, in the asker's words.
+  string reason = 5;
+
+  // ADD: the name it will be shown by.
+  string name = 6;
+  // ADD: Claktory runs the join over ssh once it's approved; without it,
+  // the approving device is given the line to run (ComputerJoin).
+  bool over_ssh = 7;
+  // ADD over ssh: the target as the agent typed it (user@host or an alias
+  // from the person's ssh config).
+  string ssh_target = 8;
+  // ADD over ssh: what `ssh -G` resolves the target to on this computer:
+  // HostName, User, Port, and ProxyJump or ProxyCommand (empty for none).
+  string ssh_host = 9;
+  string ssh_user = 10;
+  uint32 ssh_port = 11;
+  string ssh_proxy = 12;
+  // ADD over ssh: the IdentityFile paths ssh would offer, as it resolves
+  // them, and whether it would also use the person's ssh-agent
+  // (SSH_AUTH_SOCK is set).
+  repeated string ssh_identities = 13;
+  bool ssh_agent = 14;
+  // ADD over ssh: the key the host showed when the card was made
+  // ("ssh-ed25519", "SHA256:…"), and whether the person's known_hosts has
+  // it. A key that conflicts with theirs makes no card.
+  string host_key_type = 15;
+  string host_key_fingerprint = 16;
+  ComputerHostKey host_key = 17;
+
+  // PLACE: the agent to move.
+  string agent_id = 18;
+  // PLACE: where to, a computer in Workspace.computers. ADD: the new
+  // computer's id once approved; empty before.
+  string computer_id = 19;
+  // PLACE: its name and its host name as it reports it, as they were when
+  // the card was made, so the card reads the same once it's gone.
+  string computer_name = 20;
+  string computer_host = 21;
+  // PLACE: the repositories that go with it, with their history (each the
+  // folder's path at home).
+  repeated string repositories = 22;
+  // PLACE: the secrets it's given, by name: they go with it.
+  repeated string secret_names = 23;
+  // PLACE: its uploads folder goes too.
+  bool uploads = 24;
+  // PLACE: the computer contains its agents' commands. False: show "Agents'
+  // commands there aren't contained: they can read that computer's
+  // Claktory key."
+  bool contained = 25;
+
+  ComputerRequestState state = 26;
+  // FAILED: why, in plain words.
+  string error = 27;
+  int64 created_ms = 28;
+  // When it was decided; 0 while PENDING.
+  int64 decided_ms = 29;
+  // The person's comment on deciding it, either way; may be empty.
+  string comment = 30;
+  // What the person approves: DecideComputerRequest sends it back, and an
+  // approval of anything else is refused.
+  string digest = 31;
+  // DECLINED by a reply (DecideComputerRequest.reply): nothing was done,
+  // and `comment` is what the person said instead. Shown as replied.
+  bool replied = 32;
+  // PLACE: where it is now: a computer's id and name, or empty for this
+  // computer.
+  string from_computer_id = 33;
+  string from_computer_name = 34;
+}
+
+enum ComputerRequestKind {
+  COMPUTER_REQUEST_KIND_UNSPECIFIED = 0;
+  // Add a computer (computers_add).
+  COMPUTER_REQUEST_KIND_ADD = 1;
+  // Place an agent on a computer (agents_place).
+  COMPUTER_REQUEST_KIND_PLACE = 2;
+}
+
+enum ComputerHostKey {
+  COMPUTER_HOST_KEY_UNSPECIFIED = 0;
+  // The person's known_hosts has this key for the host.
+  COMPUTER_HOST_KEY_KNOWN = 1;
+  // Neither the person's known_hosts nor Claktory's has a key for it:
+  // approving trusts this one, in Claktory's own known_hosts.
+  COMPUTER_HOST_KEY_NEW = 2;
+}
+
+enum ComputerRequestState {
+  COMPUTER_REQUEST_STATE_UNSPECIFIED = 0;
+  COMPUTER_REQUEST_STATE_PENDING = 1;
+  // Approved and done: the computer added (and, over ssh, its join
+  // started: Computer.ssh_joining and ssh_error show how it goes), or the
+  // agent's move started (Agent.placement shows how it goes).
+  COMPUTER_REQUEST_STATE_APPROVED = 2;
+  // The person declined it or replied, or cleared the conversation while
+  // it waited.
+  COMPUTER_REQUEST_STATE_DECLINED = 3;
+  // Approved, but it couldn't be done: `error` says why.
+  COMPUTER_REQUEST_STATE_FAILED = 4;
+  // Superseded: the asker asked again, or something on it changed before
+  // it was approved; the newer card is in the same conversation.
+  COMPUTER_REQUEST_STATE_REPLACED = 5;
+}
+
+// The person's decision on a ComputerRequest. Answered with Ack once it's
+// decided, or, for an approved ADD without ssh, with ComputerJoin (the
+// line to run on the computer, to this device only); the entry comes back
+// decided. Refused to agents' and the QA test person's connections.
+message DecideComputerRequest {
+  // Whose conversation shows it: the asker's.
+  string agent_id = 1;
+  // The entry's seq.
+  uint64 seq = 2;
+  bool approve = 3;
+  // With `approve`: ComputerRequest.digest, as the card showed it.
+  string digest = 4;
+  // The person's comment, told to the asker as theirs, with either answer;
+  // may be empty. 2,000 characters at most.
+  string comment = 5;
+  // Submit: `comment` is the person's reply, needed; `approve` is ignored.
+  // Nothing is done: the card closes DECLINED with
+  // ComputerRequest.replied, and the asker gets the comment.
+  bool reply = 6;
+}
+
 // The person's decision on an AppAccessProposal in Rivet's conversation.
 // Answered with Ack once it's decided; the entry comes back decided. An
 // approval whose digest isn't the proposal's is refused and the card shown
@@ -6823,6 +7118,9 @@ message ToolCall {
   // Empty while the call runs, and for a tool that returns none ("{}" and
   // null are sent as empty).
   string details = 9;
+  // A restart for an update cut it off: show it as a plain note, not as a
+  // failure. Its state stays FAILED for older apps, and its output says so.
+  bool cut_by_update = 10;
 }
 
 enum ToolCallState {
@@ -7073,6 +7371,12 @@ message SecretInfo {
   // https origins ("https://shop.example"), spelled as Chrome spells an
   // origin. Empty: it's filled nowhere. Changed with SetSecretSites.
   repeated string sites = 16;
+  // The ids of the other secrets that hold one of its values (8 bytes or
+  // more, its ends' spaces aside, not counting values that aren't secret
+  // such as a region), so Settings can say so: what an agent reads names
+  // only one of them. Never the value; empty while the vault is locked
+  // and nothing was read since Claktory started.
+  repeated string same_value_as = 17;
 }
 
 message SecretVariable {
@@ -11030,6 +11334,24 @@ message NeedsYouRecord {
   // that choice, to show as how it ended ("Chose Ship on Friday"); `reply`
   // keeps their comment, if any. Empty otherwise.
   string choice = 44;
+  // COMPUTER_REQUEST: the card as it ended. Unset for every other kind.
+  ComputerRequest computer_request = 45;
+  // SIGN_UP: the account made. Unset for every other kind.
+  SignUpRecord sign_up = 46;
+}
+
+// An account an agent made on a site with no card (browser_sign_up), its
+// login saved in the vault (NEEDS_YOU_RECORD_KIND_SIGN_UP).
+message SignUpRecord {
+  // The site's registrable domain ("example.com"), and the exact origin the
+  // login fills on.
+  string site = 1;
+  string origin = 2;
+  // The email or username the account was made with.
+  string identity = 3;
+  // The login in the vault: Remove the login deletes it (DeleteSecret).
+  string secret_id = 4;
+  string secret_name = 5;
 }
 
 // A computer's request to join the account, as its card showed it, and how
@@ -11220,6 +11542,18 @@ enum NeedsYouRecordKind {
   // one declined, FAILED otherwise. asked_ms when it asked, decided_ms when
   // it stopped; no agent and no seq.
   NEEDS_YOU_RECORD_KIND_SERVER_JOIN = 27;
+  // An agent's request to add a computer or to place an agent on one
+  // (ComputerRequest), decided: APPROVED, DENIED (declined or replied to)
+  // or FAILED (approved, but it couldn't be done). agent_id the agent that
+  // asked, whose conversation shows the card at seq; title Claktory's
+  // sentence ("Rivet asked to add build-box", "Rivet asked to move Mike to
+  // build-box"); agent_reason its why; subject_agent_id the agent it would
+  // move (PLACE); computer_request the card as it ended.
+  NEEDS_YOU_RECORD_KIND_COMPUTER_REQUEST = 28;
+  // An agent made an account on a site without asking (browser_sign_up's
+  // cardless signups): outcome CHANGED, agent_id the agent, sign_up the
+  // account, decided_ms when its login was made.
+  NEEDS_YOU_RECORD_KIND_SIGN_UP = 29;
 }
 
 enum NeedsYouOutcome {
@@ -13341,6 +13675,28 @@ message Computer {
   // end of what ssh said (its join code removed); empty when it worked,
   // while one runs, and when none ran.
   string ssh_error = 15;
+  // Its worker is updating itself to this version, Claktory's own, now
+  // (fetching and trying it, then starting again on it); empty otherwise.
+  // It shows Connected while it fetches, then Offline for a moment as it
+  // starts again on the new one, still with this set (for at most 10
+  // minutes: one that doesn't come back is just offline).
+  string updating_to = 19;
+  // Why its worker's last update didn't take, in its words (it carries on
+  // on its own version and doesn't try that one again); empty once it's
+  // connected on Claktory's version, and when none failed.
+  string update_failed = 20;
+  // The line to run on it to update its worker to Claktory's version, the
+  // way `ComputerJoin.command` joins it: set while it's on an older version
+  // and its worker doesn't update itself (one from before workers did, or
+  // whose update failed); empty otherwise.
+  string update_command = 21;
+  // The version of Claktory its worker runs, as it said when it last
+  // connected; empty until it has connected since this Claktory started.
+  string version = 22;
+  // Its worker updates itself when this Claktory updates (v0.1.32 and
+  // later); false for one that needs `update_command` run, and while
+  // `version` is empty (not known yet).
+  bool updates_itself = 23;
 }
 
 enum ComputerState {

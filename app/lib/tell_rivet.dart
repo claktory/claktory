@@ -27,6 +27,7 @@ class TellRivet extends StatelessWidget {
     this.about = '',
     this.onTold,
     this.link = false,
+    this.primary = false,
   });
 
   final String error;
@@ -38,6 +39,9 @@ class TellRivet extends StatelessWidget {
   /// After it's handed over, such as closing the dialog it showed in.
   final VoidCallback? onTold;
   final bool link;
+
+  /// The main thing to press where it shows (an update that went back).
+  final bool primary;
 
   @override
   Widget build(BuildContext context) {
@@ -65,7 +69,9 @@ class TellRivet extends StatelessWidget {
           }
         }
 
-        if (!link) return Button(label: label, onPressed: tell);
+        if (!link) {
+          return Button(label: label, onPressed: tell, primary: primary);
+        }
         final palette = Palette.of(context);
         return Semantics(
           button: true,

@@ -48,6 +48,27 @@
         "input": ",",
         "modifiers": ["command"],
         "enabled": true
+      },
+      {
+        "id": "search-sidebar",
+        "title": "Search Sidebar",
+        "input": "f",
+        "modifiers": ["command", "alternate"],
+        "enabled": true
+      },
+      {
+        "id": "next-tab",
+        "title": "Next Tab",
+        "input": "]",
+        "modifiers": ["command", "shift"],
+        "enabled": false
+      },
+      {
+        "id": "previous-tab",
+        "title": "Previous Tab",
+        "input": "[",
+        "modifiers": ["command", "shift"],
+        "enabled": false
       }
     ]
   },

@@ -120,10 +120,10 @@ void main() {
       ),
     );
     final commands = encoded['commands']! as List;
-    expect(commands, hasLength(6));
+    expect(commands, hasLength(9));
     expect(
       [for (final c in commands) (c as Map)['enabled']],
-      [true, false, false, false, false, true],
+      [true, false, false, false, false, true, true, false, false],
     );
   });
 

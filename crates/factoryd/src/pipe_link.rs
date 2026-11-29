@@ -82,12 +82,19 @@ pub enum Via {
     Agent { name: String, role: String },
 }
 
-/// A file to send: its name as the peer sees it, and where it is now. Its
-/// bytes are copied into the queue when the message is sent.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A file to send: its name as the peer sees it, and its bytes as they
+/// were checked, never read again from where an agent could change them.
+#[derive(Clone, PartialEq, Eq)]
 pub struct OutFile {
     pub name: String,
-    pub path: PathBuf,
+    pub bytes: Vec<u8>,
+}
+
+/// Never the bytes.
+impl std::fmt::Debug for OutFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutFile").field("name", &self.name).field("size", &self.bytes.len()).finish()
+    }
 }
 
 /// A message for the peer, checked and approved by the store already.
@@ -142,6 +149,14 @@ pub struct LinkStatus {
     pub reason: String,
     /// When reaching it started failing, in ms since 1970; 0 while online.
     pub offline_since_ms: i64,
+}
+
+impl LinkStatus {
+    /// Whether reaching the peer failed, last it was tried: not merely not
+    /// tried yet.
+    pub fn is_away(&self) -> bool {
+        !self.online && !self.reason.is_empty()
+    }
 }
 
 /// What one side tells the other of its liaison:
@@ -223,6 +238,14 @@ pub trait Store: Send + Sync {
     /// acked once it returns Ok (stored; held for a limit counts). Err
     /// refuses it, and the peer hears the reason (`refused`).
     fn received(&self, factory: &Arc<Factory>, pipe: &str, message: Incoming) -> Result<(), String>;
+    /// A message of this side's is about to leave, as `text` with `files`,
+    /// exactly as they go: checked again, since the vault may have changed
+    /// while it waited. Stopped: the store has noted why, and it's taken
+    /// off the queue.
+    fn leaving(&self, factory: &Arc<Factory>, pipe: &str, msg_id: &str, text: &str, files: &[&[u8]]) -> Leave;
+    /// A message of this side's can't be read from the queue, so it's taken
+    /// off it and never goes.
+    fn unreadable(&self, factory: &Arc<Factory>, pipe: &str, msg_id: &str);
     /// The peer stored a message of this side's.
     fn delivered(&self, factory: &Arc<Factory>, pipe: &str, msg_id: &str);
     /// The peer refused a message of this side's.
@@ -575,6 +598,16 @@ fn other(error: impl std::fmt::Display) -> PipeError {
     PipeError::Other(error.to_string())
 }
 
+/// Whether a message about to leave goes (`Store::leaving`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leave {
+    Go,
+    /// Not now (it can't be checked yet): it stays first in the queue.
+    Wait,
+    /// Never: it's taken off the queue.
+    Stopped,
+}
+
 /// What a frame carries, signed.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -696,6 +729,58 @@ fn frame(key: &SecretKey, payload: &Payload, files: &[Vec<u8>]) -> Vec<u8> {
         out.extend_from_slice(file);
     }
     out
+}
+
+/// A frame's payload and its files' bytes, as `frame` made them.
+fn unframe(bytes: &[u8]) -> Option<(Payload, Vec<&[u8]>)> {
+    let length = usize::try_from(u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?)).ok()?;
+    let payload: Payload = serde_json::from_slice(bytes.get(4..4 + length)?).ok()?;
+    let mut rest = bytes.get(4 + length + 64..)?;
+    let mut files = Vec::with_capacity(payload.files.len());
+    for meta in &payload.files {
+        let size = usize::try_from(meta.size).ok()?;
+        files.push(rest.get(..size)?);
+        rest = &rest[size..];
+    }
+    Some((payload, files))
+}
+
+/// A queued message checked again as it leaves (`Store::leaving`); taken
+/// off the queue when it's stopped.
+fn leaving(factory: &Arc<Factory>, store: &dyn Store, pipe: &str, n: i64, msg_id: &str, frame: &[u8]) -> Leave {
+    let leave = match unframe(frame) {
+        Some((payload, files)) => store.leaving(factory, pipe, msg_id, &payload.text, &files),
+        None => {
+            tracing::error!(pipe, "a queued message's frame can't be read; it doesn't go");
+            store.unreadable(factory, pipe, msg_id);
+            Leave::Stopped
+        }
+    };
+    if leave == Leave::Stopped
+        && let Err(error) = factory.store.db().execute("DELETE FROM pipe_outbox WHERE n = ?1", [n])
+    {
+        tracing::error!(%error, "could not take a stopped message off a pipe's queue");
+    }
+    leave
+}
+
+/// Checks again every message waiting in the pipe's queue (`leaving`), as
+/// the person continues it: one that can't go now shows so at once. By
+/// `store`, the one asking, whichever is registered.
+pub(crate) fn check_queued(factory: &Arc<Factory>, store: &dyn Store, pipe: &str) {
+    let waiting: Vec<(i64, String, Vec<u8>)> = {
+        let db = factory.store.db();
+        let rows = db
+            .prepare("SELECT n, msg_id, frame FROM pipe_outbox WHERE pipe = ?1 AND control = 0 ORDER BY n")
+            .and_then(|mut statement| statement.query_map([pipe], crate::store::row3)?.collect::<rusqlite::Result<Vec<_>>>());
+        rows.unwrap_or_else(|error| {
+            tracing::error!(%error, "could not read a pipe's queue");
+            Vec::new()
+        })
+    };
+    for (n, msg_id, frame) in waiting {
+        leaving(factory, store, pipe, n, &msg_id, &frame);
+    }
 }
 
 /// Why a frame wasn't read: the stream failed before it arrived whole
@@ -1231,8 +1316,8 @@ pub fn send(factory: &Arc<Factory>, pipe: &str, message: Outgoing) -> Result<u64
     let mut files = Vec::with_capacity(message.files.len());
     let mut metas = Vec::with_capacity(message.files.len());
     let mut total = 0_u64;
-    for file in &message.files {
-        let bytes = std::fs::read(&file.path).map_err(|error| other(format!("Can't read {}: {error}", file.path.display())))?;
+    for file in message.files {
+        let bytes = file.bytes;
         total += bytes.len() as u64;
         if total > MAX_FILE {
             return Err(PipeError::TooLarge(format!("A message can carry at most {} MB of files.", MAX_FILE / 1024 / 1024)));
@@ -1354,6 +1439,14 @@ pub fn pin_for_test(factory: &Factory, pipe: &str, key: &str) {
         .expect("pinned");
 }
 
+/// Tests: shows the peer as not reached, for `reason`, as a failed dial
+/// would, without dialing.
+#[doc(hidden)]
+pub fn set_away_for_test(factory: &Factory, pipe: &str, reason: &str) {
+    let worker = lock(&factory.remote.pipes.workers).entry(pipe.to_owned()).or_default().clone();
+    *lock(&worker.status) = LinkStatus { reason: reason.to_owned(), offline_since_ms: now_ms(), ..LinkStatus::default() };
+}
+
 /// The key pinned for `pipe`'s peer, while it has one and isn't closed.
 pub(crate) fn pinned(factory: &Factory, pipe: &str) -> Option<String> {
     load(factory, pipe).filter(|link| !link.closed && !link.peer.is_empty()).map(|link| link.peer)
@@ -1433,19 +1526,23 @@ fn forget(factory: &Arc<Factory>, pipe: &str) {
 /// The next frame to send: the first control, or else, while messages
 /// flow, the first message; while agents' are held (`hold_agents`), only
 /// those queued before the first of them. (n, a message's id or "", the
-/// frame.)
-fn next_frame(factory: &Factory, link: &Link, hold_agents: bool) -> Option<(i64, String, Vec<u8>)> {
+/// frame, whether it's a control.)
+fn next_frame(factory: &Factory, link: &Link, hold_agents: bool) -> Option<(i64, String, Vec<u8>, bool)> {
     let db = factory.store.db();
     let found = if link.flowing() {
         db.query_row(
-            "SELECT n, msg_id, frame FROM pipe_outbox WHERE pipe = ?1 AND (control = 1 OR NOT ?2
+            "SELECT n, msg_id, frame, control FROM pipe_outbox WHERE pipe = ?1 AND (control = 1 OR NOT ?2
                  OR n < (SELECT COALESCE(MIN(n), 9223372036854775807) FROM pipe_outbox WHERE pipe = ?1 AND control = 0 AND agent = 1))
              ORDER BY control DESC, n LIMIT 1",
             params![&link.pipe, hold_agents],
-            crate::store::row3,
+            crate::store::row4,
         )
     } else {
-        db.query_row("SELECT n, msg_id, frame FROM pipe_outbox WHERE pipe = ?1 AND control = 1 ORDER BY n LIMIT 1", [&link.pipe], crate::store::row3)
+        db.query_row(
+            "SELECT n, msg_id, frame, control FROM pipe_outbox WHERE pipe = ?1 AND control = 1 ORDER BY n LIMIT 1",
+            [&link.pipe],
+            crate::store::row4,
+        )
     };
     found.optional().unwrap_or_else(|error| {
         tracing::error!(%error, "could not read a pipe's queue");
@@ -1574,11 +1671,23 @@ async fn work(factory: Weak<Factory>, pipe: String, worker: Arc<Worker>) {
             }
         }
         let Some(open) = connection.clone() else { continue };
-        let next = next.filter(|(_, msg_id, _)| pinged || msg_id.is_empty());
+        let next = next.filter(|(_, msg_id, _, _)| pinged || msg_id.is_empty());
+        if let Some((n, msg_id, frame, false)) = &next {
+            let leave = store().map_or(Leave::Go, |store| leaving(&strong, store, &pipe, *n, msg_id, frame));
+            match leave {
+                Leave::Go => {}
+                Leave::Stopped => continue,
+                Leave::Wait => {
+                    drop(strong);
+                    let _ = tokio::time::timeout(Duration::from_secs(5), worker.wake.notified()).await;
+                    continue;
+                }
+            }
+        }
         // After what's queued, and only once the peer answered a ping here.
         let liaison = liaison.filter(|_| pinged && next.is_none());
         let bytes = match (&next, liaison) {
-            (Some((_, _, frame)), _) => frame.clone(),
+            (Some((_, _, frame, _)), _) => frame.clone(),
             (None, Some(liaison)) => {
                 let (kind, until_ms) = match liaison {
                     Liaison::Waiting { until_ms } => (KIND_WAITING, (until_ms > 0).then(|| serde_json::json!(until_ms))),
@@ -1683,7 +1792,7 @@ async fn work(factory: Weak<Factory>, pipe: String, worker: Arc<Worker>) {
         if next.is_none() {
             pinged = true;
         }
-        let Some((n, msg_id, _)) = next else { continue };
+        let Some((n, msg_id, _, _)) = next else { continue };
         let shared = msg_id.strip_prefix("share:").or_else(|| msg_id.strip_prefix("unshare:"));
         match reply.code.as_str() {
             // A website's offer or end: heard, or a Claktory from before

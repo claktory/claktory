@@ -106,13 +106,155 @@ void main() {
     );
   });
 
+  test("a computer's update in words: under way, offline as it restarts, "
+      'and one that needs a line run there', () {
+    final updating = _buildBox()..updatingTo = 'v0.1.32';
+    expect(computerStateText(updating), 'Updating to v0.1.32…');
+    expect(computerBoxState(updating), 'Updating');
+    final restarting = _buildBox(state: ComputerState.COMPUTER_STATE_OFFLINE)
+      ..problem = ComputerProblem.COMPUTER_PROBLEM_OLDER_VERSION
+      ..updatingTo = 'v0.1.32';
+    expect(computerStateText(restarting), 'Updating to v0.1.32…');
+    expect(
+      computerStateText(_buildBox()..updateCommand = 'curl … | sh'),
+      'Needs one line run there to update',
+    );
+    // Offline and older, needing its line: it isn't updating itself.
+    expect(
+      computerStateText(
+        _buildBox(state: ComputerState.COMPUTER_STATE_OFFLINE)
+          ..problem = ComputerProblem.COMPUTER_PROBLEM_OLDER_VERSION
+          ..updateCommand = 'curl … | sh'
+          ..lastSeenMs = Int64(
+            DateTime(2026, 11, 29, 14, 2).millisecondsSinceEpoch,
+          ),
+      ),
+      'Offline since 14:02',
+    );
+  });
+
+  testWidgets('Settings → Computers: a computer that needs a line run shows '
+      "it with Copy, and a failed update says why", (tester) async {
+    await _settings(
+      tester,
+      _workspace(
+        computers: [
+          _buildBox()
+            ..updateCommand = 'curl -fsSL https://example.com/u | sh'
+            ..updateFailed = 'The download was refused.',
+        ],
+      ),
+    );
+    expect(
+      find.textContaining('Needs one line run there to update'),
+      findsOneWidget,
+    );
+    expect(
+      find.text(
+        'To update build-box, run this line in a terminal there, as the user '
+        'its agents work as. Its agents keep working meanwhile.',
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.textContaining(
+        'curl -fsSL https://example.com/u',
+        findRichText: true,
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.text(
+        "Couldn't update: The download was refused. build-box keeps working "
+        'on the version it has.',
+      ),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('Settings → Computers: while it updates, neither the line nor '
+      'the last failure', (tester) async {
+    await _settings(
+      tester,
+      _workspace(
+        computers: [
+          _buildBox()
+            ..updatingTo = 'v0.1.32'
+            ..updateCommand = 'curl -fsSL https://example.com/u | sh'
+            ..updateFailed = 'The download was refused.',
+        ],
+      ),
+    );
+    expect(find.textContaining('Updating to v0.1.32…'), findsOneWidget);
+    expect(
+      find.textContaining(
+        'curl -fsSL https://example.com/u',
+        findRichText: true,
+      ),
+      findsNothing,
+    );
+    expect(find.textContaining("Couldn't update"), findsNothing);
+  });
+
+  test("a failed update's reason ends its sentence", () {
+    expect(
+      updateFailedText(_buildBox()..updateFailed = 'the release was refused'),
+      "Couldn't update: the release was refused. build-box keeps working on "
+      'the version it has.',
+    );
+    expect(
+      updateFailedText(
+        _buildBox()
+          ..updateFailed = 'The release was refused.'
+          ..version = 'v0.1.31',
+      ),
+      "Couldn't update: The release was refused. build-box keeps working on "
+      'v0.1.31.',
+    );
+  });
+
   test('moving an agent with one secret says it is used there', () {
     final workspace = _workspace();
     expect(
       placingNote(workspace, workspace.agents.first, _buildBox()),
       'Its commands run on build-box from then on. Its conversation stays '
-      'here. Its secret PIN is used on build-box too.',
+      'here. Files June makes stay on build-box. June can still reach your '
+      "project's folders here by name. Its secret PIN is used on build-box "
+      'too.',
     );
+  });
+
+  test('an agent whose folder is no git repository, or that has no checkout '
+      "of its own, is told the files it makes there stay there; its checkout "
+      'goes along only from a git repository', () {
+    final workspace = _workspace();
+    final agent = workspace.agents.first..name = 'Otto';
+    const stays =
+        'Files Otto makes stay on build-box. Otto can still reach your '
+        "project's folders here by name.";
+    const goes = "Its checkout goes there too, with the repository's history.";
+
+    expect(placingNote(workspace, agent, _buildBox()), contains(stays));
+    agent.extensions.add(AgentExtension(id: 'tree', enabled: true));
+    expect(placingNote(workspace, agent, _buildBox()), contains(stays));
+    expect(
+      placingNote(workspace, agent, _buildBox()),
+      isNot(contains(goes)),
+      reason: 'no git repository to check out',
+    );
+
+    agent.folderGit = true;
+    expect(placingNote(workspace, agent, _buildBox()), contains(goes));
+    expect(placingNote(workspace, agent, _buildBox()), isNot(contains(stays)));
+
+    agent.extensions.clear();
+    expect(
+      placingNote(workspace, agent, _buildBox()),
+      contains(stays),
+      reason: 'a git folder, but no checkout of its own',
+    );
+    // Coming home, nothing stays behind.
+    expect(placingNote(workspace, agent, null), isNot(contains(stays)));
   });
 
   testWidgets('Settings → Computers: each computer, its state and what it '
@@ -511,9 +653,9 @@ void main() {
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
     final workspace = _workspace();
     workspace.vault.secrets[0].grants.add(SecretGrant(agentId: 'home'));
-    workspace.agents.first.extensions.add(
-      AgentExtension(id: 'tree', enabled: true),
-    );
+    workspace.agents.first
+      ..folderGit = true
+      ..extensions.add(AgentExtension(id: 'tree', enabled: true));
     final harness = Harness(workspace);
     await harness.show(tester, size: const Size(1200, 1600));
     await settle(tester);

@@ -41,6 +41,22 @@ pub(crate) struct Hello {
     /// Only when it joins: the computer and its join code's token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub join: Option<Join>,
+    /// It updates itself to home's version (`computers::update`); workers
+    /// from before that don't say, and are updated by the person.
+    #[serde(default)]
+    pub updates: bool,
+    /// It's a new worker tried before it's used (`update::trial`): let in,
+    /// but never this computer's link.
+    #[serde(default)]
+    pub trial: bool,
+    /// The file operations it takes (`ops::FILES`); 0 from workers before
+    /// them.
+    #[serde(default)]
+    pub files: u32,
+    /// What it does with home's branches (`repos::BRANCHES`); 0 from
+    /// workers that keep only main.
+    #[serde(default)]
+    pub git: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +85,11 @@ pub(crate) enum Report {
     Status { disk_free: u64 },
     /// A background task of an agent placed there ended.
     TaskFinished { agent: String, finished: Finished },
+    /// It's updating itself to home's version (`computers::update`).
+    Updating { version: String },
+    /// Its update to `version` didn't take, and why: it carries on as it
+    /// was, and doesn't try that version again.
+    UpdateFailed { version: String, why: String },
 }
 
 /// What home asks of the worker, a stream each.
@@ -86,12 +107,24 @@ pub(crate) enum Request {
     /// bundle of it follows, the stream's bytes to its end. Answered with
     /// `Answer`.
     RepoSync { repo: String, main: String },
+    /// Sets the repository's `refs/remotes/home/*` there to `heads`, home's
+    /// branches of those names, and no others; when `bundle`, a bundle of
+    /// what it lacks follows, the stream's bytes to its end. Answered with
+    /// `Answer`.
+    RepoHeads { repo: String, heads: Vec<Head>, bundle: bool },
     /// Makes an agent's own checkout there, on its branch from main if the
     /// branch is new. Answered with `Answer`.
     Worktree { repo: String, agent: String, name: String, branch: String, main: String },
-    /// A bundle of a branch there, without what `not` holds: answered with
-    /// `Answer`, then, when it's Ok, the bundle's bytes to the stream's end.
-    Bundle { repo: String, branch: String, not: Vec<String> },
+    /// A bundle of a branch there, and of the branches `also`, without
+    /// what `not` holds: answered with `Answer`, then, when it's Ok, the
+    /// bundle's bytes to the stream's end.
+    Bundle {
+        repo: String,
+        branch: String,
+        not: Vec<String>,
+        #[serde(default)]
+        also: Vec<String>,
+    },
     /// An agent's checkout moving there: a bundle of its branch, and of its
     /// work not committed when `work` names that commit, follows, the
     /// stream's bytes to its end. Answered with `Answer`.
@@ -125,11 +158,17 @@ pub(crate) enum Request {
     Resolve { folder: PathBuf, paths: Vec<String> },
     /// What a review card's file holds: "<size>:<sha256>", '' unread.
     Fingerprint { path: PathBuf },
+    /// A file operation for an agent (`ops`): answered with `FilesReply`.
+    Files(Box<super::ops::FilesCall>),
     /// Review cards' files' sizes and change times, None each unread.
     Stamps { paths: Vec<PathBuf> },
     /// An agent's checkout at `root` there, listed for the explorer;
     /// answered with `files::Listing`.
     List { root: PathBuf, view: crate::config::FolderView },
+    /// Writes the person's accepted change to a text file there, if it
+    /// still holds the version `expected_sha256`; answered with
+    /// Result<new SHA-256, why not>.
+    Write { path: PathBuf, expected_sha256: String, text: String },
     /// Copies an attachment into the agent's uploads folder there, from
     /// the rest of the stream; answered with `Placed`.
     Put { agent: String, date: String, name: String },
@@ -188,6 +227,19 @@ pub(crate) struct RepoState {
     pub main: Option<String>,
     /// The branch's commit, if it's there.
     pub branch: Option<String>,
+    /// Home's branches as home last sent them (`refs/remotes/home/*`).
+    #[serde(default)]
+    pub home: Vec<Head>,
+    /// Its own branches (`refs/heads/*`).
+    #[serde(default)]
+    pub local: Vec<Head>,
+}
+
+/// A branch and its commit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Head {
+    pub name: String,
+    pub id: String,
 }
 
 /// Done, or why not.

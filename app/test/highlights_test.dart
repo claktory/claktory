@@ -304,7 +304,7 @@ void main() {
   testWidgets('asking Rivet glows its row and says what to do', (tester) async {
     final harness = Harness(snapshot());
     await harness.show(tester);
-    await tester.tap(askRivetButtons().first);
+    await tapNewProject(tester);
     await midway(tester);
     expect(strength(tester, 'Rivet'), greaterThan(0.5));
     expect(find.text('Tell Rivet what you want to add'), findsOneWidget);

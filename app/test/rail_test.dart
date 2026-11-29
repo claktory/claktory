@@ -956,6 +956,70 @@ void main() {
     );
   });
 
+  testWidgets("a Claktory with an update ready has a dot at its tile's foot, "
+      'said on hover; one with only a newer app has none', (tester) async {
+    final app = _App(
+      snapshots: {
+        _nixos: _workspace('Nix')
+          ..version = 'v0.1.31'
+          ..latestRelease = 'v0.1.32'
+          ..remote = RemoteAccess(machine: 'build-server'),
+        // Only the app is newer: nothing for that Claktory to do.
+        _mini: _workspace('Mini')
+          ..version = 'v0.1.32'
+          ..latestRelease = 'v0.1.33'
+          ..latestBackend = 'v0.1.32',
+      },
+    );
+    app.connections
+      ..use(parsePairingCode(_nixos))
+      ..use(parsePairingCode(_mini))
+      ..use(null);
+    await app.show(tester);
+    final ready = _labeled('Update ready for Claktory on build-server');
+    expect(ready, findsOneWidget);
+    expect(
+      find.byWidgetPredicate(
+        (w) =>
+            w is Semantics &&
+            (w.properties.label ?? '').startsWith('Update ready'),
+      ),
+      findsOneWidget,
+      reason: 'not for mac-mini or this Mac',
+    );
+    final tile = find.ancestor(
+      of: ready,
+      matching: find.byWidgetPredicate(
+        (w) => w.runtimeType.toString() == '_Tile',
+      ),
+    );
+    expect(
+      tester.getBottomRight(ready).dy,
+      greaterThan(tester.getCenter(tile).dy),
+      reason: 'at its foot',
+    );
+
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    addTearDown(mouse.removePointer);
+    await mouse.addPointer(location: Offset.zero);
+    await mouse.moveTo(tester.getCenter(tile));
+    await pumpFrames(tester, const Duration(seconds: 1));
+    expect(
+      find.text('Update ready for Claktory on build-server'),
+      findsOneWidget,
+    );
+
+    // Updated: the dot goes.
+    app.backends[_nixos]!.workspace.apply(
+      _workspace('Nix')
+        ..version = 'v0.1.32'
+        ..latestRelease = 'v0.1.32'
+        ..remote = RemoteAccess(machine: 'build-server'),
+    );
+    await pumpFrames(tester);
+    expect(ready, findsNothing);
+  });
+
   testWidgets("a step over one Claktory leaves the rail free to switch", (
     tester,
   ) async {

@@ -8,7 +8,8 @@ import 'package:factory_app/controls.dart' show Button, Select, Toggle;
 import 'package:factory_app/engine.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/scope.dart';
-import 'package:factory_app/settings_view.dart' show stopEngineMessage;
+import 'package:factory_app/settings_view.dart'
+    show SettingRow, stopEngineMessage;
 import 'package:factory_app/setup.dart';
 import 'package:factory_app/shell.dart';
 import 'package:factory_app/update.dart' show AppBuild;
@@ -184,7 +185,7 @@ void main() {
       final harness = await general(tester, _workspace());
       expect(find.text('When you quit Claktory'), findsOneWidget);
       expect(find.text('Keep agents running'), findsOneWidget);
-      expect(find.text('Claktory on this Mac'), findsOneWidget);
+      expect(_engineRow('Claktory on this Mac'), findsOneWidget);
       expect(find.text('Running'), findsOneWidget);
 
       await tester.tap(find.byType(Select<QuitMode>));
@@ -255,7 +256,7 @@ void main() {
       await setup.start();
       await pumpFrames(tester);
       expect(setup.stage, SetupStage.stopped);
-      expect(find.text('Claktory on this PC'), findsOneWidget);
+      expect(_engineRow('Claktory on this PC'), findsOneWidget);
       expect(find.text('Stopping…'), findsNothing);
       expect(find.text('Turned off'), findsOneWidget);
       final toggle = tester.widget<Toggle>(
@@ -267,7 +268,7 @@ void main() {
     testWidgets('nothing where its service doesn\'t run it', (tester) async {
       await general(tester, _workspace(canStop: false));
       expect(find.text('When you quit Claktory'), findsNothing);
-      expect(find.text('Claktory on this Mac'), findsNothing);
+      expect(_engineRow('Claktory on this Mac'), findsNothing);
     });
   });
 
@@ -321,3 +322,8 @@ void main() {
     });
   });
 }
+
+/// The switch's row, which Settings → Version's row names too.
+Finder _engineRow(String label) => find.byWidgetPredicate(
+  (widget) => widget is SettingRow && widget.label == label,
+);

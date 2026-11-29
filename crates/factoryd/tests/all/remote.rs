@@ -85,7 +85,7 @@ pub(crate) async fn dial(device: &Endpoint, code: &Code, addresses: &[SocketAddr
 }
 
 /// Dials offering the ALPNs given, in order of preference.
-async fn dial_offering(device: &Endpoint, code: &Code, addresses: &[SocketAddr], alpns: &[&[u8]]) -> Result<Connection, String> {
+pub(crate) async fn dial_offering(device: &Endpoint, code: &Code, addresses: &[SocketAddr], alpns: &[&[u8]]) -> Result<Connection, String> {
     let mut addr = EndpointAddr::new(code.endpoint);
     for address in addresses {
         addr = addr.with_ip_addr(*address);
@@ -884,7 +884,7 @@ async fn an_app_that_offers_compression_gets_it_and_one_that_doesnt_still_connec
 
 /// Opens a forward to `port` on `connection` (claktory-forward/1): the
 /// answer line and the stream.
-async fn forward_to(connection: &Connection, port: u16) -> (String, SendStream, RecvStream) {
+pub(crate) async fn forward_to(connection: &Connection, port: u16) -> (String, SendStream, RecvStream) {
     use tokio::io::AsyncReadExt;
     let (mut send, mut receive) = connection.open_bi().await.expect("stream");
     send.write_all(format!("port {port}\n").as_bytes()).await.expect("header");

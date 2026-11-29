@@ -340,14 +340,12 @@ async fn a_factory_from_before_factory_db_keeps_its_working_agents_and_what_it_s
     let mut view = View { workspace, ..View::default() };
     apply_request(&mut client, &mut view, client_message::Body::SelectAgent(v1::SelectAgent { agent_id: "builder".into() })).await;
     view.follow(&mut client, |view| view.entries.len() == 3 && idle(view, "builder")).await;
-    assert_eq!(
-        describe(&view.entries),
-        [
-            "event from Claktory: Claktory restarted: updated from 2026.11.18-1755 to dev",
-            "user: and then the tests",
-            "assistant: echo: and then the tests"
-        ]
+    let described = describe(&view.entries);
+    assert!(
+        described[0].starts_with("event from Claktory: Claktory on ") && described[0].ends_with(" updated from 2026.11.18-1755 to dev"),
+        "{described:?}"
     );
+    assert_eq!(described[1..], ["user: and then the tests", "assistant: echo: and then the tests"]);
     assert!(view.explorer.as_ref().is_some_and(|explorer| explorer.show_all), "the explorer still shows everything");
     assert!(!dir.join("home/runs.json").exists() && !dir.join("home/state.json").exists(), "moved into factory.db");
 }
@@ -633,7 +631,7 @@ fn last_shipped_rivet_prompt(current: &str) -> String {
                 && !line.starts_with("- When Claktory tells you a newer version of a model")
                 && !line.starts_with("- An approved proposal can carry grants")
                 && !line.starts_with("- Proposals from agents say what's needed")
-                && !line.starts_with("- When {{user}} asks to let an agent use the browser")
+                && !line.starts_with("- When {{user}} asks to let an eligible agent use Claktory's browser")
                 && !line.starts_with("- When you make something for {{user}} yourself")
         })
         .collect();

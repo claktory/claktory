@@ -116,6 +116,16 @@ impl Org {
         (answer.header.code, serde_json::from_slice(&answer.body).unwrap_or(Value::Null))
     }
 
+    /// Asks how the device `device` stands (`org.status`): the answer's
+    /// status code ("" when answered) and body.
+    async fn status(&self, device: &SigningKey) -> (String, Value) {
+        let from = Principal::Device { key: public(device), issuer: Issuer::Org(self.key) };
+        let answer = link::call_as_for_tests(&self.phone, device, &from, self.endpoint, &self.addresses, "org.status", b"{}")
+            .await
+            .expect("an answer");
+        (answer.header.code, serde_json::from_slice(&answer.body).unwrap_or(Value::Null))
+    }
+
     fn nonce(&self, device: &SigningKey, salt: &str) -> String {
         enroll_nonce(&self.key, &public(device), salt)
     }
@@ -282,4 +292,39 @@ async fn a_named_admins_email_on_a_google_account_outside_the_domain_is_refused(
     let (code, body) = org.enroll(&impostor, &token, "s1").await;
     assert_eq!(code, "not_admitted", "an account outside urcompany.com's Workspace, with the admin's email: {body}");
     assert!(people(&org).is_empty(), "nobody pinned: {:?}", people(&org));
+}
+
+#[tokio::test]
+async fn a_waiting_device_learns_it_was_let_in_and_an_admitted_one_gets_a_fresh_pass_and_its_places() {
+    let google = Google::new();
+    let org = organization(&google).await;
+    let (phone, laptop, stranger) = (SigningKey::from_bytes(&[3; 32]), SigningKey::from_bytes(&[4; 32]), SigningKey::from_bytes(&[5; 32]));
+    let token = |device: &SigningKey, salt: &str| {
+        google.token("cto@urcompany.com", "g-cto", Some("urcompany.com"), &org.nonce(device, salt), json!({}))
+    };
+    let directory = json!({"name": "Acme", "places": [{"id": org.endpoint.hex(), "name": "Acme HQ", "role": "org"}]});
+    feed::publish(&org.claktory, "directory", Scope::Everyone, directory).expect("directory");
+    assert_eq!(org.enroll(&phone, &token(&phone, "s1"), "s1").await.1["state"], "admitted");
+    assert_eq!(org.enroll(&laptop, &token(&laptop, "s2"), "s2").await.1["state"], "waiting");
+
+    assert_eq!(org.status(&laptop).await.1["state"], "waiting", "nothing decided yet, and no new sign-in asked");
+    assert_eq!(org.status(&stranger).await.0, "not_admitted", "a key no one lists or keeps waiting");
+
+    // An admin lets the laptop in: the people list names it.
+    let mut people = feed::people_for_tests(&org.claktory);
+    people[0].devices.push(feed::PersonDevice { key: public(&laptop).hex(), name: "Laptop".into() });
+    let listed = json!({"people": people});
+    feed::publish(&org.claktory, "people", Scope::Everyone, listed.clone()).expect("people");
+    let (code, body) = org.status(&laptop).await;
+    assert_eq!((code.as_str(), body["state"].as_str()), ("", Some("admitted")), "{body}");
+    let pass = DevicePass::verify(body["pass"].as_str().unwrap(), &org.key, &public(&laptop), now()).expect("a pass from the organization");
+    assert_eq!((pass.person.as_str(), pass.sub.as_str()), ("cto@urcompany.com", "g-cto"));
+    assert_eq!(body["places"], json!([org.endpoint.hex()]));
+    assert_eq!(body["names"], json!({org.endpoint.hex(): "Acme HQ"}), "each place named as the directory names it");
+    assert_eq!(body["roles"], json!({org.endpoint.hex(): "org"}), "the org Claktory told apart, so a device can list it first");
+
+    let mut revoked = listed;
+    revoked["revoked_devices"] = json!([public(&laptop).hex()]);
+    feed::publish(&org.claktory, "people", Scope::Everyone, revoked).expect("people");
+    assert_eq!(org.status(&laptop).await.0, "revoked", "no pass for a device the organization took back");
 }

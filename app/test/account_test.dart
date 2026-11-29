@@ -146,7 +146,13 @@ void main() {
     );
     expect(harness.backend.sent, isEmpty);
 
+    // A valid address pasted: the error goes at once, before Send.
     await tester.enterText(field, ' matt@example.com ');
+    await tester.pump();
+    expect(
+      find.text('Enter an email address, like you@example.com.'),
+      findsNothing,
+    );
     await tester.testTextInput.receiveAction(TextInputAction.done);
     await tester.pump();
     expect(harness.last.accountSignIn.email, 'matt@example.com');

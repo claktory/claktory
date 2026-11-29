@@ -32,12 +32,28 @@ pub(crate) struct Here {
     reports: Mutex<VecDeque<wire::Report>>,
     more: tokio::sync::Notify,
     /// The ids of the latest tool calls it took, so one sent again after
-    /// its link dropped isn't run twice.
-    taken: Mutex<VecDeque<String>>,
+    /// its link dropped isn't run twice, also after the worker restarts.
+    taken: Mutex<Taken>,
+    /// How many tool calls are under way.
+    calls: std::sync::atomic::AtomicUsize,
 }
 
 /// How many tool calls' ids the worker keeps.
 const TAKEN_KEPT: usize = 1024;
+
+/// The ids of the tool calls the worker took, kept in its folder too: one
+/// a line, appended as it takes them, and written afresh with only the
+/// latest `TAKEN_KEPT` once as many more were appended.
+#[derive(Default)]
+struct Taken {
+    ids: VecDeque<String>,
+    appended: usize,
+}
+
+/// A call id as home makes them: hex, so it's one line of the file.
+fn call_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
 
 impl Here {
     pub(crate) fn new(dir: &Path) -> Arc<Here> {
@@ -46,24 +62,57 @@ impl Here {
             watched: Mutex::default(),
             reports: Mutex::default(),
             more: tokio::sync::Notify::new(),
-            taken: Mutex::default(),
+            taken: Mutex::new(Taken { ids: read_taken(&taken_file(dir)), appended: 0 }),
+            calls: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
-    /// Takes the call `id`: false when it took it already.
+    /// Takes the call `id`: false when it took it already, here or before
+    /// the worker last started.
     fn take(&self, id: &str) -> bool {
+        if !call_id(id) {
+            return true;
+        }
         let mut taken = lock(&self.taken);
-        if id.is_empty() || taken.iter().any(|kept| kept == id) {
-            return id.is_empty();
+        if taken.ids.iter().any(|kept| kept == id) {
+            return false;
         }
-        if taken.len() == TAKEN_KEPT {
-            taken.pop_front();
+        if taken.ids.len() == TAKEN_KEPT {
+            taken.ids.pop_front();
         }
-        taken.push_back(id.to_owned());
+        taken.ids.push_back(id.to_owned());
+        taken.appended += 1;
+        let kept = if taken.appended >= TAKEN_KEPT {
+            taken.appended = 0;
+            write_taken(&taken_file(&self.dir), &taken.ids)
+        } else {
+            append_taken(&taken_file(&self.dir), id)
+        };
+        if let Err(error) = kept {
+            tracing::warn!(%error, "could not keep a call's id: after a restart, it could run again if home sends it again");
+        }
         true
     }
 
-    fn report(&self, report: wire::Report) {
+    /// Forgets the call `id`, which it took but never ran.
+    fn untake(&self, id: &str) {
+        let mut taken = lock(&self.taken);
+        taken.ids.retain(|kept| kept != id);
+        taken.appended = 0;
+        if let Err(error) = write_taken(&taken_file(&self.dir), &taken.ids) {
+            tracing::warn!(%error, "could not forget a call's id");
+        }
+    }
+
+    /// Once no tool call is under way, or after `within`.
+    pub(crate) async fn calls_ended(&self, within: std::time::Duration) {
+        let until = tokio::time::Instant::now() + within;
+        while self.calls.load(std::sync::atomic::Ordering::Relaxed) > 0 && tokio::time::Instant::now() < until {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    }
+
+    pub(crate) fn report(&self, report: wire::Report) {
         lock(&self.reports).push_back(report);
         self.more.notify_one();
     }
@@ -91,6 +140,31 @@ impl Here {
     fn record(&self, agent: &str, task: &str) -> PathBuf {
         self.records(agent).join(format!("{task}.task"))
     }
+}
+
+fn taken_file(dir: &Path) -> PathBuf {
+    dir.join("taken-calls")
+}
+
+/// The latest `TAKEN_KEPT` call ids the file holds; none when there's none.
+fn read_taken(file: &Path) -> VecDeque<String> {
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    let ids: Vec<&str> = text.lines().filter(|line| call_id(line)).collect();
+    ids[ids.len().saturating_sub(TAKEN_KEPT)..].iter().map(|id| (*id).to_owned()).collect()
+}
+
+fn append_taken(file: &Path, id: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.append(true).create(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(file)?.write_all(format!("{id}\n").as_bytes())
+}
+
+fn write_taken(file: &Path, ids: &VecDeque<String>) -> std::io::Result<()> {
+    let text: String = ids.iter().map(|id| format!("{id}\n")).collect();
+    crate::remote::write_private(file, text.as_bytes())
 }
 
 /// An agent id home sent, as a path part: what Claktory's ids are made of.
@@ -145,6 +219,7 @@ async fn serve(here: Arc<Here>, mut send: SendStream, mut receive: RecvStream) {
     };
     match request {
         wire::Request::Tool(call) => tool(&here, *call, send, receive).await,
+        wire::Request::Files(call) => super::ops::serve(&here.dir, *call, send).await,
         wire::Request::RepoState { repo, main, branch } => {
             let state = tokio::task::spawn_blocking({
                 let dir = here.dir.clone();
@@ -170,7 +245,14 @@ async fn serve(here: Arc<Here>, mut send: SendStream, mut receive: RecvStream) {
             let _ = wire::write(&mut send, &wire::Answer::of(made)).await;
             let _ = send.finish();
         }
-        wire::Request::Bundle { repo, branch, not } => super::repos::bundle(&here.dir, &repo, &branch, &not, &mut send).await,
+        wire::Request::RepoHeads { repo, heads, bundle } => {
+            let taken = super::repos::heads(&here.dir, &repo, heads, bundle, &mut receive).await;
+            let _ = wire::write(&mut send, &wire::Answer::of(taken)).await;
+            let _ = send.finish();
+        }
+        wire::Request::Bundle { repo, branch, not, also } => {
+            super::repos::bundle(&here.dir, &repo, &branch, &also, &not, &mut send).await;
+        }
         wire::Request::Arrive { repo, agent, name, branch, work } => {
             let arrived = super::repos::arrive(&here.dir, &repo, &agent, &name, &branch, work.as_deref(), &mut receive).await;
             let _ = wire::write(&mut send, &wire::Answer::of(arrived)).await;
@@ -217,6 +299,14 @@ async fn serve(here: Arc<Here>, mut send: SendStream, mut receive: RecvStream) {
             let dir = here.dir.clone();
             let listing = tokio::task::spawn_blocking(move || super::files::list(&dir, &root, &view)).await.unwrap_or_default();
             let _ = wire::write(&mut send, &listing).await;
+            let _ = send.finish();
+        }
+        wire::Request::Write { path, expected_sha256, text } => {
+            let dir = here.dir.clone();
+            let written = tokio::task::spawn_blocking(move || super::files::write(&dir, &path, &expected_sha256, text.as_bytes()))
+                .await
+                .unwrap_or_else(|_| Err("The write stopped.".to_owned()));
+            let _ = wire::write(&mut send, &written).await;
             let _ = send.finish();
         }
         wire::Request::Fingerprint { path } => {
@@ -341,9 +431,10 @@ async fn tool(here: &Arc<Here>, call: wire::ToolCall, mut send: SendStream, mut 
     }
     // Home never heard it was taken: it isn't run, and may come again.
     if wire::write(&mut send, &wire::Reply::Taken).await.is_err() {
-        lock(&here.taken).retain(|kept| kept != &id);
+        here.untake(&id);
         return;
     }
+    let _call = CallUnderWay::start(here);
     let (replies, mut out) = mpsc::unbounded_channel::<wire::Reply>();
     let result = if plain_id(&agent) {
         for folder in std::iter::once(&tool.cwd).chain(&tool.extra_dirs) {
@@ -396,6 +487,22 @@ async fn tool(here: &Arc<Here>, call: wire::ToolCall, mut send: SendStream, mut 
     };
     let _ = wire::write(&mut send, &done).await;
     let _ = send.finish();
+}
+
+/// A tool call under way, counted until it's dropped.
+struct CallUnderWay(Arc<Here>);
+
+impl CallUnderWay {
+    fn start(here: &Arc<Here>) -> CallUnderWay {
+        here.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        CallUnderWay(here.clone())
+    }
+}
+
+impl Drop for CallUnderWay {
+    fn drop(&mut self) {
+        self.0.calls.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Background tasks for `agent`'s commands: logs in its folder here, their
@@ -472,6 +579,30 @@ mod tests {
     use std::os::unix::process::CommandExt;
 
     use super::*;
+
+    #[test]
+    fn a_worker_runs_a_call_once_also_after_it_restarts() {
+        let dir = std::env::temp_dir().join(format!("worker-taken-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = |n: usize| format!("{n:032x}");
+        let here = Here::new(&dir);
+        assert!(here.take(&id(1)) && !here.take(&id(1)));
+        assert!(here.take(&id(2)));
+        here.untake(&id(2));
+
+        let again = Here::new(&dir);
+        assert!(!again.take(&id(1)), "taken before the restart");
+        assert!(again.take(&id(2)), "never run, so it may come again");
+        for n in 3..TAKEN_KEPT + 10 {
+            assert!(again.take(&id(n)));
+        }
+        let later = Here::new(&dir);
+        assert!(!later.take(&id(TAKEN_KEPT + 9)) && !later.take(&id(20)));
+        assert!(later.take(&id(1)), "only the latest are kept");
+        assert!(later.take("not\none") && later.take("not\none"), "an id that isn't home's isn't kept");
+        assert!(std::fs::read_to_string(dir.join("taken-calls")).unwrap().lines().count() < 2 * TAKEN_KEPT, "written afresh once it grows");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn kept(pid: u32, started: u64) -> Vec<u8> {
         serde_json::to_vec(&Kept { pid, command: "sleep 30".to_owned(), started, deadline: 0, folder: PathBuf::from("/") }).unwrap()

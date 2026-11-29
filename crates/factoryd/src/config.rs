@@ -27,6 +27,7 @@ const RIVET_PROMPT: &str = include_str!("rivet-prompt.md");
 /// version's (`Config::follow_default_prompts`). Changing rivet-prompt.md
 /// means adding its new hash here, never removing one (a test checks).
 const SHIPPED_RIVET_PROMPTS: &[&str] = &[
+    "bca7a98f229a7fd785c460a59b1114e04521ae81bf292a6293ca8badec3d654a",
     "ed5aab63acd5bfe29585aa8e7c05a7d8bb26ec96e5dd1335c5ac5a5a631c51a1",
     "bb08afb70c45a65884f0d7e6579839a6840d9ea772340bde8ea48c7c9d7e7c20",
     "5a60c84c032044246db90d6cf9ed775368b9a614a5323ab514b8071b4bbecc8a",
@@ -338,6 +339,10 @@ pub struct UserConfig {
     /// shuffle them.
     #[serde(skip_serializing_if = "AvatarConfig::is_default")]
     pub avatar: AvatarConfig,
+    /// The email agents make accounts with (browser_sign_up); empty for
+    /// the one Claktory's account is signed in with.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub signup_email: String,
     #[serde(flatten)]
     pub other: BTreeMap<String, serde_json::Value>,
 }
@@ -468,10 +473,16 @@ pub struct ResourcesConfig {
     /// unless set, turns it off.
     pub cpu_percent: u32,
     /// GB the build caches of one checkout or project folder may take before
-    /// they're cleared, when nothing works there; 0 never clears them. Only
-    /// written when changed, so a backend from before it reads the rest.
+    /// its Rust targets are trimmed, while a volume is below
+    /// `build_cache_floor_gb`; 0 never trims them. Only written when
+    /// changed, so a backend from before it reads the rest.
     #[serde(skip_serializing_if = "is_default_build_cache")]
     pub build_cache_gb: f64,
+    /// GB a volume keeps free before build caches on it are cleared (or 15%
+    /// of it, whichever is smaller); 0 never clears them. Only written when
+    /// changed, as the one before.
+    #[serde(skip_serializing_if = "is_default_build_cache_floor")]
+    pub build_cache_floor_gb: f64,
     /// Admin agents hear the alerts (friend bug #54): true unless changed,
     /// and only written then, as the next one.
     #[serde(skip_serializing_if = "is_true")]
@@ -491,6 +502,12 @@ fn is_default_build_cache(gb: &f64) -> bool {
     *gb == DEFAULT_BUILD_CACHE_GB
 }
 
+const DEFAULT_BUILD_CACHE_FLOOR_GB: f64 = 60.0;
+
+fn is_default_build_cache_floor(gb: &f64) -> bool {
+    *gb == DEFAULT_BUILD_CACHE_FLOOR_GB
+}
+
 impl Default for ResourcesConfig {
     fn default() -> ResourcesConfig {
         ResourcesConfig {
@@ -499,6 +516,7 @@ impl Default for ResourcesConfig {
             disk_free_percent: 10,
             cpu_percent: 0,
             build_cache_gb: DEFAULT_BUILD_CACHE_GB,
+            build_cache_floor_gb: DEFAULT_BUILD_CACHE_FLOOR_GB,
             alerts_to_admins: true,
             alert_agents: Vec::new(),
             other: Default::default(),
@@ -520,7 +538,10 @@ impl ResourcesConfig {
             }
         }
         if !self.build_cache_gb.is_finite() || self.build_cache_gb < 0.0 {
-            return Err(Invalid::BadResources("build_cache_gb must be 0 (never cleared) or more".to_owned()));
+            return Err(Invalid::BadResources("build_cache_gb must be 0 (never trimmed) or more".to_owned()));
+        }
+        if !self.build_cache_floor_gb.is_finite() || self.build_cache_floor_gb < 0.0 {
+            return Err(Invalid::BadResources("build_cache_floor_gb must be 0 (never cleared) or more".to_owned()));
         }
         Ok(())
     }
@@ -539,10 +560,23 @@ pub struct RemoteConfig {
     /// as URLs; empty for the default one (Claktory's own, `remote::DEFAULT_RELAY`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relays: Vec<String>,
+    /// Where the tunnel publishes and looks up where it can be reached:
+    /// n0's (the default), none, or a pkarr relay of one's own. A Claktory in
+    /// an organization takes its organization's instead.
+    #[serde(default, skip_serializing_if = "is_n0")]
+    pub lookup: claktory_lookup::Lookup,
     /// Settings this version doesn't know, kept and written back as they
     /// were (`Unknown`).
     #[serde(flatten)]
     pub other: Unknown,
+}
+
+/// Why a lookup's URL isn't taken: plain http would name each endpoint
+/// looked up, and carry its signature, in clear.
+pub const NOT_A_LOOKUP: &str = "isn't an https URL (plain http only on this computer: localhost, 127.0.0.1 or ::1)";
+
+fn is_n0(lookup: &claktory_lookup::Lookup) -> bool {
+    *lookup == claktory_lookup::Lookup::N0
 }
 
 fn is_zero_port(port: &u16) -> bool {
@@ -556,6 +590,11 @@ impl RemoteConfig {
             if !matches!(url.scheme(), "http" | "https") {
                 return Err(Invalid::BadRemote(format!("relay \"{relay}\" isn't an http or https URL")));
             }
+        }
+        if let claktory_lookup::Lookup::Url { url, .. } = &self.lookup
+            && !claktory_lookup::allowed(url)
+        {
+            return Err(Invalid::BadRemote(format!("lookup \"{url}\" {NOT_A_LOOKUP}")));
         }
         Ok(())
     }
@@ -899,6 +938,8 @@ pub enum Invalid {
     BadExtensionSetting { agent: String, setting: String, expected: String },
     #[error("notifications: {0}")]
     BadNotifications(String),
+    #[error("\"{0}\" isn't an email address.")]
+    BadSignupEmail(String),
     /// Guard 9 (browser-simple.md): Lucy's words, as Settings shows them.
     #[error("{0}")]
     BrowserRefused(&'static str),
@@ -1081,6 +1122,14 @@ impl Config {
         Some(self.user.name.trim()).filter(|name| !name.is_empty())
     }
 
+    /// The email agents make accounts with: the person's choice, else
+    /// `account_email` (the one Claktory's account is signed in with,
+    /// empty when it isn't); empty when there's neither.
+    pub fn signup_email(&self, account_email: &str) -> String {
+        let chosen = self.user.signup_email.trim();
+        if chosen.is_empty() { account_email.trim().to_owned() } else { chosen.to_owned() }
+    }
+
     /// How agents and Factory's texts call the user: their name, or "the
     /// person" when it isn't set.
     pub fn person(&self) -> &str {
@@ -1182,6 +1231,9 @@ impl Config {
         }
         check_name("Claktory name", &self.name)?;
         check_name("your name", &self.user.name)?;
+        if !self.user.signup_email.is_empty() && !is_email(&self.user.signup_email) {
+            return Err(Invalid::BadSignupEmail(clean_name(&self.user.signup_email)));
+        }
         if !self.color.is_empty() && !AGENT_COLORS.contains(&self.color.as_str()) {
             return Err(Invalid::BadColor(self.color.clone()));
         }
@@ -1370,6 +1422,19 @@ pub(crate) fn browser_off(agent: &mut AgentConfig) {
 
 pub(crate) fn clean_name(name: &str) -> String {
     claktory_account::protocol::without_hidden(name)
+}
+
+/// The longest email address there is.
+const EMAIL_MOST: usize = 254;
+
+/// Whether `text` is an email address, as far as its shape says: a name,
+/// an @ and a domain with a dot, on one line of at most 254 characters,
+/// with no spaces or hidden characters.
+fn is_email(text: &str) -> bool {
+    let shaped = text.rsplit_once('@').is_some_and(|(local, domain)| {
+        !local.is_empty() && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.')
+    });
+    shaped && text.chars().count() <= EMAIL_MOST && !text.chars().any(char::is_whitespace) && !name_hides(text)
 }
 
 /// Refuses a name `name_hides` finds something in, saying which (`what`:
@@ -1738,6 +1803,24 @@ mod tests {
         let (read, dropped) = Config::parse_settled(&text, root).expect("parses");
         assert_eq!(dropped, [read.agents[0].id.clone()], "saved, so the file no longer has it on");
         assert!(!browser_on(&read.agents[0]));
+    }
+
+    /// Agents make accounts with the person's chosen email, else the
+    /// account's; one that isn't an email address isn't kept.
+    #[test]
+    fn the_signup_email_is_the_chosen_one_else_the_accounts_and_an_address() {
+        let mut config = Config::default();
+        assert_eq!(config.signup_email(" matt@mail.example "), "matt@mail.example");
+        assert_eq!(config.signup_email(""), "");
+        config.user.signup_email = "agents@mail.example".into();
+        assert_eq!(config.signup_email("matt@mail.example"), "agents@mail.example");
+        assert!(config.validate().is_ok());
+        for bad in ["matt", "matt@", "@mail.example", "matt@mail", "matt@.example", "ma tt@mail.example", "matt@mail.example.", "m\u{202E}att@mail.example"] {
+            config.user.signup_email = bad.into();
+            assert!(matches!(config.validate(), Err(Invalid::BadSignupEmail(_))), "{bad:?}");
+        }
+        config.user.signup_email = format!("{}@mail.example", "m".repeat(250));
+        assert!(matches!(config.validate(), Err(Invalid::BadSignupEmail(_))), "too long");
     }
 
     /// Row 1730: what a name may not hold, and the same name without it.

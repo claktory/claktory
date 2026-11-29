@@ -123,6 +123,33 @@ void main() {
     });
   });
 
+  testWidgets('Add a Claktory\'s email sign-in: the note asking for an '
+      'address goes as soon as the field holds a valid one', (tester) async {
+    final api = FakeAccountApi();
+    final account = DeviceAccount(key: 'k' * 64, open: (_, _) => api);
+    final harness = Harness(Workspace(), account: account);
+    await harness.show(
+      tester,
+      home: const Center(
+        child: SizedBox(width: 480, child: DeviceSignInForm(intro: 'Sign in.')),
+      ),
+    );
+    await pumpFrames(tester);
+    final field = find.byKey(const ValueKey('device-email'));
+    await tester.enterText(field, 'qa');
+    await pumpFrames(tester);
+    await tester.tap(find.text('Send code'));
+    await pumpFrames(tester);
+    final note = find.text('Enter an email address, like you@example.com.');
+    expect(note, findsOneWidget);
+    await tester.enterText(field, 'qa@example');
+    await tester.pump();
+    expect(note, findsOneWidget, reason: 'not an address yet');
+    await tester.enterText(field, 'qa@example.test');
+    await tester.pump();
+    expect(note, findsNothing);
+  });
+
   testWidgets('signing in again with the address fixed: only that account, '
       'never another (row 644)', (tester) async {
     final api = FakeAccountApi();

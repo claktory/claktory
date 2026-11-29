@@ -493,6 +493,9 @@ fn close_cards(factory: &Factory, id: &str, since: i64, why: &str) -> usize {
     if let Err(error) = crate::apps::access::cleared_since(&factory.store, id, since) {
         tracing::warn!(agent = %id, %error, "could not decline its proposals of what apps read");
     }
+    if let Err(error) = crate::computers::requests::cleared_since(&factory.store, id, since) {
+        tracing::warn!(agent = %id, %error, "could not decline its computer requests");
+    }
     let waiting = factory.vault.waiting_requests().unwrap_or_default();
     let mut withdrew = false;
     for (request, at) in waiting.into_iter().filter(|(request, at)| request.agent_id == id && *at >= since) {

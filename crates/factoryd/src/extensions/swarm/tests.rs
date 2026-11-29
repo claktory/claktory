@@ -14,24 +14,11 @@ const MIN: i64 = 60_000;
 
 struct Records {
     store: Store,
-    path: std::path::PathBuf,
-}
-
-impl Drop for Records {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
 }
 
 fn records() -> Records {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let path = std::env::temp_dir().join(format!(
-        "swarm-test-{}-{}.db",
-        std::process::id(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_file(&path);
-    Records { store: Store::open(&path).expect("store"), path }
+    let path = crate::test_dir::create(&std::env::temp_dir()).join("factory.db");
+    Records { store: Store::open(&path).expect("store") }
 }
 
 fn team(members: &[(&str, &str)]) -> Team {
@@ -342,8 +329,7 @@ fn write_report() {
     let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
     // A scratch copy, brought up to this version's schema as an update
     // would (an older Claktory's records lack `blocked_on`, say).
-    let copy = std::env::temp_dir().join(format!("swarm-report-{}.db", std::process::id()));
-    let _ = std::fs::remove_file(&copy);
+    let copy = crate::test_dir::create(&std::env::temp_dir()).join("report.db");
     let source = Connection::open_with_flags(var("CLAKTORY_SWARM_DB").expect("CLAKTORY_SWARM_DB"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .expect("the records");
     source.execute("VACUUM INTO ?1", [copy.display().to_string()]).expect("copied");

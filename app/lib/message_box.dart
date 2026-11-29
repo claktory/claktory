@@ -484,7 +484,7 @@ class _MessageBoxState extends State<MessageBox> {
       unawaited(_cancelVoice());
       return KeyEventResult.handled;
     }
-    if (event.logicalKey == LogicalKeyboardKey.enter) {
+    if (_isReturn(event.logicalKey)) {
       unawaited(_sendVoice());
       return KeyEventResult.handled;
     }
@@ -763,6 +763,9 @@ class _MessageBoxState extends State<MessageBox> {
     super.dispose();
   }
 
+  static bool _isReturn(LogicalKeyboardKey key) =>
+      key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter;
+
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
       return KeyEventResult.ignored;
@@ -799,8 +802,7 @@ class _MessageBoxState extends State<MessageBox> {
         return KeyEventResult.handled;
       }
     }
-    if (key != LogicalKeyboardKey.enter ||
-        HardwareKeyboard.instance.isShiftPressed) {
+    if (!_isReturn(key) || HardwareKeyboard.instance.isShiftPressed) {
       return KeyEventResult.ignored;
     }
     // On a phone Return starts a new line, as the keyboard's own does; ⌘
@@ -1256,28 +1258,33 @@ class _MessageBoxState extends State<MessageBox> {
                                           ),
                                         )
                                       : blocked == null
-                                      ? Container(
-                                          constraints: BoxConstraints(
-                                            minHeight: row,
-                                          ),
-                                          alignment: Alignment.centerLeft,
-                                          padding: const EdgeInsets.symmetric(
-                                            vertical: 4.5,
-                                          ),
-                                          child: TextField(
-                                            controller: _text,
-                                            focusNode: _focus,
-                                            placeholder: target.placeholder,
-                                            semanticsLabel: target.label,
-                                            // On a touch screen (a phone, an
-                                            // iPad) the keyboard would cover
-                                            // the conversation at once.
-                                            autofocus:
-                                                widget.autofocus &&
-                                                !touchFirst(context),
-                                            minLines: 1,
-                                            maxLines: 12,
-                                            bordered: false,
+                                      // One field to a screen reader, as big
+                                      // as this row, not the pane around it.
+                                      ? TextFieldBox(
+                                          focusNode: _focus,
+                                          child: Container(
+                                            constraints: BoxConstraints(
+                                              minHeight: row,
+                                            ),
+                                            alignment: Alignment.centerLeft,
+                                            padding: const EdgeInsets.symmetric(
+                                              vertical: 4.5,
+                                            ),
+                                            child: TextField(
+                                              controller: _text,
+                                              focusNode: _focus,
+                                              placeholder: target.placeholder,
+                                              semanticsLabel: target.label,
+                                              // On a touch screen (a phone, an
+                                              // iPad) the keyboard would cover
+                                              // the conversation at once.
+                                              autofocus:
+                                                  widget.autofocus &&
+                                                  !touchFirst(context),
+                                              minLines: 1,
+                                              maxLines: 12,
+                                              bordered: false,
+                                            ),
                                           ),
                                         )
                                       // Sending couldn't work, so don't offer to.

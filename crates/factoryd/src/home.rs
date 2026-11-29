@@ -72,6 +72,11 @@ impl Home {
         self.root.join("update-failed.json")
     }
 
+    /// The last update installed here (`crate::update::Record`).
+    pub fn update_record_path(&self) -> PathBuf {
+        self.root.join("update-record.json")
+    }
+
     /// Published builds: `<version>/` folders, and `latest` naming the newest.
     pub fn releases(&self) -> PathBuf {
         self.root.join("releases")

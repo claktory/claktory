@@ -4,6 +4,7 @@
 // brings the request back on the stage with the words that went with it.
 import 'package:factory_app/backend.dart';
 import 'package:factory_app/card_answer.dart' show CardDrafts, cardKey;
+import 'package:factory_app/held_answers.dart' show AnswerHolds;
 import 'package:factory_app/needs_you_focus.dart' show FocusStage;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:fixnum/fixnum.dart';
@@ -41,6 +42,34 @@ Entry _question() => Entry(
 );
 
 void main() {
+  testWidgets("every Claktory holds this device's answers for Undo: 6 s, "
+      '30 s while a screen reader is on, said again as it turns on or off', (
+    tester,
+  ) async {
+    final one = RecordingBackend();
+    final two = RecordingBackend();
+    Future<void> show({required bool screenReader}) => tester.pumpWidget(
+      MediaQuery(
+        data: MediaQueryData(accessibleNavigation: screenReader),
+        child: AnswerHolds(backends: [one, two], child: const SizedBox()),
+      ),
+    );
+    List<int> holds(RecordingBackend backend) => [
+      for (final message in backend.sent)
+        if (message.hasSetAnswerHold()) message.setAnswerHold.holdMs,
+    ];
+    await show(screenReader: false);
+    expect(holds(one), [6000]);
+    expect(holds(two), [6000]);
+    await show(screenReader: false);
+    expect(holds(one), [6000]);
+    await show(screenReader: true);
+    expect(holds(one), [6000, 30000]);
+    expect(holds(two), [6000, 30000]);
+    await show(screenReader: false);
+    expect(holds(one), [6000, 30000, 6000]);
+  });
+
   testWidgets('a held answer is listed until it goes, never longer than '
       'the hold asked for; SetAnswerHold says how long', (tester) async {
     final backend = RecordingBackend();
@@ -88,15 +117,15 @@ void main() {
     Future<Harness> answered(WidgetTester tester) async {
       final harness = Harness(_workspace());
       harness.backend.entriesById['june/12'] = _question();
-      // As Claktory does: the request stops waiting on every device as it's
-      // held, and its hold is said in the answer's reply, after.
+      // The request still listed as waiting while its answer is held in
+      // held_answers, which every device hides it by all the same; the hold
+      // is said in the answer's reply, after.
       harness.backend
         ..heldAs = ((message) => message.hasAnswerAsk() ? _held('h1') : null)
         ..onSend = (message) {
           if (message.hasAnswerAsk()) {
             harness.backend.workspace.apply(
               _workspace(
-                waiting: false,
                 held: [
                   HeldAnswer(
                     id: 'h1',

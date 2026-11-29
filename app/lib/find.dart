@@ -265,7 +265,8 @@ class FindSessions {
     final key = event.logicalKey;
     final keyboard = HardwareKeyboard.instance;
     final command = _apple ? keyboard.isMetaPressed : keyboard.isControlPressed;
-    if (command && key == LogicalKeyboardKey.keyF) {
+    // ⌥⌘F is the sidebar's search.
+    if (command && !keyboard.isAltPressed && key == LogicalKeyboardKey.keyF) {
       final session = _resolve();
       if (session == null) return KeyEventResult.ignored;
       session.open();

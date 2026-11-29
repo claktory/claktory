@@ -121,6 +121,135 @@ Heading
     expect(find.byKey(const ValueKey(5)), findsOneWidget);
   });
 
+  group('tables', () {
+    const table = '''| | What | Cost | Why |
+|---|---|---|---|
+| 1 | **External SSD, 1–2 TB, USB-C** (Samsung T7 Shield, Crucial X9/X10 Pro, SanDisk Extreme) | ~\$90–100 (1 TB), ~\$130–180 (2 TB) | Time Machine wants a disk of its own, and an SSD restores a whole Mac fast |
+| 2 | **Backblaze Personal Backup** | **\$99/year** per computer, unlimited data | The off-site copy, for theft, fire or a drink on the desk |
+''';
+
+    // The same widget each time, as a pane being resized keeps it: only
+    // its place changes.
+    final markdowns = <String, Markdown>{};
+    Future<void> showIn(
+      WidgetTester tester,
+      double width,
+      String text, {
+      EdgeInsets screenEdges = EdgeInsets.zero,
+    }) => tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: MediaQuery(
+          data: MediaQueryData(padding: screenEdges),
+          child: SingleChildScrollView(
+            child: Align(
+              alignment: Alignment.topLeft,
+              child: SizedBox(
+                width: width,
+                child: markdowns.putIfAbsent(text, () => Markdown(text)),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    ScrollPosition sideways(WidgetTester tester) => tester
+        .state<ScrollableState>(
+          find.byWidgetPredicate(
+            (widget) =>
+                widget is Scrollable &&
+                widget.axisDirection == AxisDirection.right,
+          ),
+        )
+        .position;
+
+    testWidgets('a wide table wraps its words to show every column in a '
+        "narrow place, and doesn't scroll", (tester) async {
+      await showIn(tester, 600, table);
+      expect(sideways(tester).maxScrollExtent, 0);
+      for (final words in ['Cost', 'Why', 'The off-site copy']) {
+        final cell = tester.getRect(find.textContaining(words).first);
+        expect(cell.right, lessThanOrEqualTo(600), reason: words);
+      }
+      expect(
+        tester.getSize(find.textContaining('Backblaze Personal').first).height,
+        greaterThan(30),
+        reason: 'wrapped over lines',
+      );
+    });
+
+    testWidgets('a table that fits keeps its words on one line, and follows '
+        'its place when it grows', (tester) async {
+      const short = '''| What | Cost | Why |
+|---|---|---|
+| An SSD | \$90 | Fast restores |
+''';
+      await showIn(tester, 600, short);
+      final narrow = tester.getRect(find.text('Why'));
+      await showIn(tester, 500, short);
+      expect(tester.getRect(find.text('Why')), narrow);
+      expect(sideways(tester).maxScrollExtent, 0);
+      expect(tester.getSize(find.text('Fast restores')).height, lessThan(30));
+      await showIn(tester, 600, table);
+      final squeezed = tester.getRect(find.text('Why'));
+      await showIn(tester, 790, table);
+      final wide = tester.getRect(find.text('Why'));
+      expect(wide.left, greaterThan(squeezed.left));
+      await showIn(tester, 600, table);
+      expect(tester.getRect(find.text('Why')), squeezed);
+    });
+
+    testWidgets('a table wider than its longest words scrolls sideways under '
+        'a scroll bar', (tester) async {
+      final many = [
+        '| ${List.filled(8, 'Unbreakable heading').join(' | ')} |',
+        '|${List.filled(8, '---').join('|')}|',
+        '| ${List.filled(8, 'a b c d e f g h i j k l m n o p').join(' | ')} |',
+      ].join('\n');
+      // An iPad's home indicator at the screen's foot.
+      await showIn(
+        tester,
+        380,
+        many,
+        screenEdges: const EdgeInsets.only(bottom: 20),
+      );
+      final position = sideways(tester);
+      expect(position.maxScrollExtent, greaterThan(0));
+      // Each column as narrow as its longest word.
+      expect(
+        tester.getSize(find.text('Unbreakable heading').first).height,
+        greaterThan(30),
+      );
+      expect(
+        tester
+            .getSize(find.text('a b c d e f g h i j k l m n o p').first)
+            .height,
+        greaterThan(60),
+      );
+      final bar = tester.widget<RawScrollbar>(find.byType(RawScrollbar));
+      expect(bar.thumbVisibility, isTrue);
+      await tester.pump();
+      final below = tester.getRect(find.byType(Table)).bottom;
+      expect(
+        tester.getRect(find.byType(RawScrollbar)).bottom,
+        greaterThan(below + 6),
+        reason: 'room under the table for the bar',
+      );
+      // The thumb paints in that room, under the last row's words.
+      await tester.pumpAndSettle();
+      final top = tester.getRect(find.byType(RawScrollbar)).top;
+      expect(
+        find.byType(RawScrollbar),
+        paints..something((method, arguments) {
+          if (method != #drawRRect) return false;
+          final thumb = arguments.first as RRect;
+          return thumb.top >= below - top;
+        }),
+      );
+    });
+  });
+
   group('links', () {
     late List<Uri> opened;
     setUp(() {

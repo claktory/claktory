@@ -645,7 +645,12 @@ async fn each_agent_has_its_own_browser_and_its_profile_goes_with_its_browser() 
     browser_on(&mut client, &mut view, "koichi").await;
     browser_on(&mut client, &mut view, "yukako").await;
     assert_eq!(listed(&view), ["yukako", "koichi"], "only browsing agents, in order");
-    assert!(factoryd::browser_host::drive_agent_for_test(&factory, "rohan", "errand-r", None).await.is_err(), "no browser without it");
+    let refused = factoryd::browser_host::drive_agent_for_test(&factory, "rohan", "errand-r", None).await.err();
+    assert_eq!(
+        refused.as_deref(),
+        Some("The Browser extension is off. Ask the person with ask_for_browser; only they can approve it, or turn it on in Agent settings."),
+        "no browser without it: the person is asked for it"
+    );
 
     let mut yukako = factoryd::browser_host::drive_agent_for_test(&factory, "yukako", "errand-y", None).await.expect("yukako drives");
     let set = yukako.call("Storage.setCookies", serde_json::json!({"cookies": [cookie("sid", "yukako.example")]})).await;

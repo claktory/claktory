@@ -640,6 +640,7 @@ async fn read_messages(factory: &Arc<Factory>, agent: &str, args: ReadArgs) -> R
     mark_read(factory, agent, &conversation, last);
     let them = who(&peer);
     let fence = boundary();
+    let hide = factory.redaction_for(agent).current();
     let mut body = String::new();
     for message in &page.messages {
         let writer = match (message.from.as_str(), message.by_agent) {
@@ -655,7 +656,7 @@ async fn read_messages(factory: &Arc<Factory>, agent: &str, args: ReadArgs) -> R
             writer
         };
         let text = message.body.get("text").and_then(Value::as_str).unwrap_or("(a message this Claktory can't show)");
-        let _ = write!(body, "#{} {writer}, {}:\n{}\n", message.seq, day(message.accepted_ms), crate::pipes::agents::escape(text));
+        let _ = write!(body, "#{} {writer}, {}:\n{}\n", message.seq, day(message.accepted_ms), crate::pipes::agents::hidden(&hide, text));
     }
     let first = page.messages.iter().map(|message| message.seq).min().unwrap_or(0);
     let mut text = format!(

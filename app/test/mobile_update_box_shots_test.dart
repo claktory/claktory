@@ -1,7 +1,9 @@
-// An update offered, seen on a phone: the box under the drawer's name, and
-// at the largest text one row under its top that goes to Settings →
-// Version; on an iPhone SE and a Pro Max. Each checks
-// what it draws fits; with SHOTS set, drawn to PNGs there:
+// An update offered, seen on a phone: the box pinned at the drawer's foot,
+// under the thumb, however long the list; on an SE what Update leaves as it
+// is folds to a caption line; it steps aside while the keyboard is up for
+// the search; and at the largest text one row under its top goes to
+// Settings → Version; on an iPhone SE and a Pro Max. Each checks what it
+// draws fits; with SHOTS set, drawn to PNGs there:
 //   SHOTS=/tmp/update flutter test test/mobile_update_box_shots_test.dart
 // test-bundle: alone (loads the app's fonts)
 import 'dart:io';
@@ -10,7 +12,8 @@ import 'dart:ui' as ui;
 import 'package:factory_app/controls.dart' show Button;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/scope.dart' show AppPage;
-import 'package:factory_app/update.dart' show UpdateFootBox;
+import 'package:factory_app/mobile/drawer.dart' show drawerUpdateKey;
+import 'package:factory_app/update.dart' show UpdateRowView;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
@@ -23,6 +26,9 @@ Workspace _workspace() => Workspace(
   projects: [Project(id: 'p1', name: 'Bakery', path: '/b')],
   agents: [
     Agent(id: 'rivet', name: 'Rivet', role: 'Admin', modelAvailable: true),
+    // Enough agents that the list runs past the screen.
+    for (var i = 0; i < 24; i++)
+      Agent(id: 'a$i', name: 'Agent $i', projectId: 'p1', modelAvailable: true),
     Agent(
       id: 'june',
       name: 'June',
@@ -62,8 +68,8 @@ void main() {
     ('promax', Size(440, 956)),
   ]) {
     for (final scale in const [1.0, 3.1]) {
-      testWidgets('$phone at ${scale}x: the box under the drawer name, whole, '
-          'its buttons a finger tall', (tester) async {
+      testWidgets('$phone at ${scale}x: the box pinned at the drawer\'s '
+          'foot, whole, its buttons a finger tall', (tester) async {
         debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
         addTearDown(() => debugDefaultTargetPlatformOverride = null);
         tester.platformDispatcher.textScaleFactorTestValue = scale;
@@ -79,7 +85,7 @@ void main() {
           // The largest sizes: one row under the drawer's top, whole.
           final row = find.text('Claktory v0.1.11 is ready');
           expect(row, findsOneWidget);
-          expect(find.byType(UpdateFootBox), findsNothing);
+          expect(find.byKey(drawerUpdateKey), findsNothing);
           expect(tester.getRect(row).bottom, lessThan(size.height * 0.6));
           await _shot(tester, '$phone-$scale');
           await tester.tap(row);
@@ -89,20 +95,50 @@ void main() {
           expect(find.text('Version'), findsOneWidget);
           return;
         }
-        final box = find.byType(UpdateFootBox);
+        final box = find.byKey(drawerUpdateKey);
         expect(box, findsOneWidget);
-        // Under the drawer's name, in sight as it opens.
-        expect(tester.getRect(box).top, lessThan(size.height / 2));
+        // At the foot, under the thumb, past a list longer than the screen.
+        expect(tester.getRect(box).bottom, greaterThan(size.height - 40));
+        expect(tester.getRect(box).bottom, lessThanOrEqualTo(size.height));
         expect(
           find.textContaining('Claktory v0.1.11 is ready', findRichText: true),
           findsOneWidget,
         );
-        final update = find.ancestor(
-          of: find.descendant(of: box, matching: find.text('Update')),
-          matching: find.byType(Button),
-        );
+        final update = find
+            .ancestor(
+              of: find.descendant(of: box, matching: find.text('Update')),
+              matching: find.byType(Button),
+            )
+            .hitTestable();
+        expect(update, findsOneWidget);
         expect(tester.getSize(update).height, greaterThanOrEqualTo(44));
+        // This app, which Update leaves as it is: a caption line on an SE,
+        // a row of its own on a Pro Max.
+        const app =
+            'Not changed by Update. Its new version comes from the App Store '
+            'or TestFlight.';
+        if (phone == 'se') {
+          expect(
+            find.descendant(of: box, matching: find.text('This app · $app')),
+            findsOneWidget,
+          );
+          expect(
+            find.descendant(of: box, matching: find.byType(UpdateRowView)),
+            findsOneWidget,
+          );
+        } else {
+          expect(
+            find.descendant(of: box, matching: find.byType(UpdateRowView)),
+            findsNWidgets(2),
+          );
+        }
         await _shot(tester, '$phone-$scale');
+        // The keyboard up for the search: the box steps aside for the list.
+        tester.view.viewInsets = FakeViewPadding(bottom: size.height * 0.4);
+        addTearDown(tester.view.resetViewInsets);
+        await pumpFrames(tester);
+        expect(box, findsNothing);
+        expect(tester.takeException(), isNull);
       });
     }
   }

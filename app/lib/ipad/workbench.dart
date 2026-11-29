@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import '../app_views/app_view.dart' show ChromeNamesApp;
+import '../app_views/tab_strip.dart' show AppTabsKeys;
 import '../controls.dart' show Pressable;
 import '../highlights.dart' show HighlightGlow, HighlightStore;
 import '../identity.dart';
@@ -408,7 +409,17 @@ class _WorkbenchState extends State<Workbench> {
     _unhostPermissions = registerPermissionHost(context);
     sidebarMove.addListener(_moveUndoChanged);
     FocusManager.instance.addListener(_moveUndoChanged);
+    AppTabsKeys.available.addListener(_appTabsChanged);
     PointerHighlights.hold();
+  }
+
+  /// Tabs come and go as their views build and go, while this can't
+  /// rebuild: after the frame.
+  void _appTabsChanged() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) setState(() {});
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
   }
 
   /// Whether ⌘Z puts back the sidebar's last move now.
@@ -469,6 +480,7 @@ class _WorkbenchState extends State<Workbench> {
     windowControls.removeListener(_controlsChanged);
     sidebarMove.removeListener(_moveUndoChanged);
     FocusManager.instance.removeListener(_moveUndoChanged);
+    AppTabsKeys.available.removeListener(_appTabsChanged);
     _moveEnds?.cancel();
     PointerHighlights.release();
     _focusMode?.removeListener(_focusModeChanged);
@@ -602,6 +614,7 @@ class _WorkbenchState extends State<Workbench> {
         openSettings: () => AppScope.openPage(context, AppPage.settings),
         moveUndo: _moveUndo,
         undoMove: () => undoSidebarMove(context),
+        appTabs: AppTabsKeys.available.value,
       );
       final textFactor = textFactorOf(MediaQuery.textScalerOf(context).scale);
       // The agent's panes show what fits this window, focused as the person

@@ -127,7 +127,7 @@ fn offline(there: &There, name: &str, why: Offline) -> String {
         Offline::Away => format!(
             "{computer} is offline, so {name} can't move with its work there. Try again once {computer} is back, or remove {computer} to bring its agents home without their work there."
         ),
-        Offline::OtherVersion => format!("{computer} runs another version of Claktory until it updates. Try again once it has."),
+        Offline::OtherVersion => format!("{computer} runs a newer version of Claktory than this one. Update Claktory, then try again."),
         Offline::Removed => format!("{computer} was removed from Claktory."),
     }
 }
@@ -179,6 +179,14 @@ async fn come_home(factory: &Arc<Factory>, agent: &str, from: &str, to: &str) ->
         };
         let _ = std::fs::remove_file(&file);
         settled?;
+        let others = async {
+            let request = wire::Request::RepoState { repo: plan.key.clone(), main: main.clone(), branch: plan.checkout.branch.clone() };
+            let state: wire::RepoState = checkouts::ask(&connection, &request).await?;
+            checkouts::bring_others(factory, &connection, plan, &main, &state).await
+        };
+        if let Err(error) = others.await {
+            tracing::warn!(agent, %error, "could not bring an agent's other branches home with it");
+        }
     }
     moved_to(factory, agent, to, v1::PlacementStage::Starting);
     let tasks = factory.home.agent_dir(agent).join("tasks");

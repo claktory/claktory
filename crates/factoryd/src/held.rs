@@ -7,6 +7,7 @@
 //! carries a secret's value or a vault proof is never held, so no value
 //! waits on disk.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -44,6 +45,22 @@ pub(crate) struct Who {
     /// The paired device's id, "local" for this computer's app.
     pub device_id: String,
     pub authority: Authority,
+    /// With `Authority::Member`: the device of the organization's person it
+    /// was, checked again at delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<Member>,
+}
+
+/// A device let in by its organization's pass (`crate::org::members`), as
+/// kept with its answer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Member {
+    /// The person it asked as.
+    pub person: String,
+    /// The key it connected with (hex).
+    pub endpoint: String,
+    /// The pass it showed.
+    pub pass: String,
 }
 
 /// The connection's authority, as kept.
@@ -55,6 +72,18 @@ pub(crate) enum Authority {
     Tool,
     LocalUncontained,
     Member,
+}
+
+impl From<Authority> for crate::authority::Authority {
+    fn from(authority: Authority) -> crate::authority::Authority {
+        match authority {
+            Authority::Person => crate::authority::Authority::Person,
+            Authority::TestPerson => crate::authority::Authority::TestPerson,
+            Authority::Tool => crate::authority::Authority::Tool,
+            Authority::LocalUncontained => crate::authority::Authority::LocalUncontained,
+            Authority::Member => crate::authority::Authority::Member,
+        }
+    }
 }
 
 impl From<crate::authority::Authority> for Authority {
@@ -145,14 +174,23 @@ pub(crate) fn holds(request: &Request) -> Option<v1::HeldAnswer> {
 
 /// Holds `request`, which `holds` named, for `hold_ms` (0 for the default),
 /// and delivers it then unless it's taken back.
-pub(crate) fn hold(
+pub(crate) async fn hold(
     factory: &Arc<Factory>,
     request: Request,
     shown: v1::HeldAnswer,
     who: Who,
     activity: Option<Activity>,
     hold_ms: u32,
-) -> v1::AnswerHeld {
+) -> Result<v1::AnswerHeld, RequestError> {
+    // A wrong number is refused at once, as it would be unheld, and
+    // counts as a try: only an Allow that would let the device in waits.
+    if let Request::ApproveDevice(approve) = &request
+        && !held_already(&factory.held.list(), &shown)
+        && let Err(refused) = factory.check_device_number(&approve.device_id, &approve.number).await
+    {
+        record(factory, activity.as_ref(), Some(&refused));
+        return Err(refused);
+    }
     let hold = if hold_ms == 0 { DEFAULT_HOLD } else { hold_ms.min(MOST_HOLD) };
     let now = now_ms();
     let mut random = [0u8; 16];
@@ -160,20 +198,120 @@ pub(crate) fn hold(
     let id = crate::encoding::hex(&random);
     let shown = v1::HeldAnswer { id: id.clone(), held_ms: now, deliver_at_ms: now + i64::from(hold), ..shown };
     let encoded = v1::ClientMessage { body: Some(request.clone()), ..Default::default() }.encode_to_vec();
+    let answerer = serde_json::to_string(&who).unwrap_or_default();
+    let answer = v1::AnswerHeld { id: id.clone(), deliver_at_ms: shown.deliver_at_ms };
+    {
+        let mut list = factory.held.list();
+        if held_already(&list, &shown) {
+            return Err(RequestError::Account(v1::ErrorCode::InvalidRequest, ANSWERED_ALREADY.to_owned()));
+        }
+        list.push(Held { request, who, shown, activity });
+    }
     let kept = factory.store.db().execute(
         "INSERT INTO held_answers (id, request, who, held, deliver_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![id, encoded, serde_json::to_string(&who).unwrap_or_default(), now, shown.deliver_at_ms],
+        params![id, encoded, answerer, now, answer.deliver_at_ms],
     );
     if let Err(error) = kept {
         // Still held, for this run: a restart meanwhile loses it, as a
         // request lost in transit would be.
         tracing::error!(%error, "could not keep a held answer");
     }
-    let answer = v1::AnswerHeld { id: id.clone(), deliver_at_ms: shown.deliver_at_ms };
-    factory.held.list().push(Held { request, who, shown, activity });
     factory.broadcast_workspace(&factory.lock());
     deliver_at(factory, id, answer.deliver_at_ms);
-    answer
+    Ok(answer)
+}
+
+/// Why a second answer to a request whose answer is held is refused: the
+/// first goes unless it's taken back.
+const ANSWERED_ALREADY: &str = "You answered this already. Undo that answer to change it.";
+
+/// Why `request`, an answer that goes at once, is refused: another
+/// answer to the same request is held now.
+pub(crate) fn answered_already(factory: &Factory, request: &Request) -> Result<(), RequestError> {
+    match holds(request) {
+        Some(shown) if held_already(&factory.held.list(), &shown) => {
+            Err(RequestError::Account(v1::ErrorCode::InvalidRequest, ANSWERED_ALREADY.to_owned()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether an answer to the request `shown` answers is held now.
+fn held_already(list: &[Held], shown: &v1::HeldAnswer) -> bool {
+    list.iter().any(|held| held.shown.error.is_empty() && same_request(&held.shown, shown))
+}
+
+/// Whether two held answers answer the same request: the same kind, about
+/// the same thing.
+fn same_request(one: &v1::HeldAnswer, other: &v1::HeldAnswer) -> bool {
+    (one.request.as_str(), one.agent_id.as_str(), one.chat_id.as_str(), one.pipe_id.as_str(), one.target_id.as_str(), one.seq)
+        == (
+            other.request.as_str(),
+            other.agent_id.as_str(),
+            other.chat_id.as_str(),
+            other.pipe_id.as_str(),
+            other.target_id.as_str(),
+            other.seq,
+        )
+}
+
+/// The cards an answer held now answers, which wait for the person no
+/// longer while it's held: shown so on every device, and waiting again if
+/// it's taken back or can't go.
+pub(crate) struct Answered {
+    /// An agent's or a chat's id, and the card's seq.
+    conversations: std::collections::HashSet<(String, u64)>,
+    /// A pipe's id, and its message's seq.
+    pipes: std::collections::HashSet<(String, u64)>,
+}
+
+impl Answered {
+    pub(crate) fn now(factory: &Factory) -> Answered {
+        let mut answered = Answered { conversations: Default::default(), pipes: Default::default() };
+        for held in factory.held.list().iter().filter(|held| held.shown.error.is_empty() && held.shown.seq != 0) {
+            match &held.request {
+                Request::DecidePipeMessage(_) => answered.pipes.insert((held.shown.pipe_id.clone(), held.shown.seq)),
+                _ => answered.conversations.insert((held.shown.agent_id.clone(), held.shown.seq)),
+            };
+        }
+        answered
+    }
+
+    /// `seqs`, an agent's or a chat's waiting cards, without those answered.
+    pub(crate) fn waiting(&self, conversation: &str, mut seqs: Vec<u64>) -> Vec<u64> {
+        seqs.retain(|&seq| !self.conversations.contains(&(conversation.to_owned(), seq)));
+        seqs
+    }
+
+    /// `versions`, by the waiting cards' seqs, without those answered.
+    pub(crate) fn versions(&self, conversation: &str, mut versions: BTreeMap<u64, u64>) -> BTreeMap<u64, u64> {
+        versions.retain(|&seq, _| !self.conversations.contains(&(conversation.to_owned(), seq)));
+        versions
+    }
+
+    /// Whether the card at `seq` in `conversation` is answered.
+    pub(crate) fn answers(&self, conversation: &str, seq: u64) -> bool {
+        self.conversations.contains(&(conversation.to_owned(), seq))
+    }
+
+    /// What was seen waiting in `conversation` (`seen`) that still counts as
+    /// seen: what waits now, and what an answer held now answers, so a card
+    /// that comes back with Undo isn't new to notify of.
+    pub(crate) fn seen(&self, conversation: &str, seen: &BTreeSet<u64>, waiting: &BTreeSet<u64>) -> BTreeSet<u64> {
+        seen.iter().copied().filter(|&seq| self.answers(conversation, seq)).chain(waiting.iter().copied()).collect()
+    }
+
+    /// The same for a pipe's messages.
+    pub(crate) fn pipe_seen(&self, pipe: &str, seen: &BTreeSet<u64>, waiting: &BTreeSet<u64>) -> BTreeSet<u64> {
+        seen.iter().copied().filter(|&seq| self.pipes.contains(&(pipe.to_owned(), seq))).chain(waiting.iter().copied()).collect()
+    }
+
+    /// `seqs`, a pipe's messages waiting for the person, without those
+    /// answered.
+    pub(crate) fn pipe_waiting(&self, pipe: &str, mut seqs: Vec<u64>) -> Vec<u64> {
+        seqs.retain(|&seq| !self.pipes.contains(&(pipe.to_owned(), seq)));
+        seqs
+    }
 }
 
 fn deliver_at(factory: &Arc<Factory>, id: String, at_ms: i64) {
@@ -194,21 +332,12 @@ async fn deliver(factory: &Arc<Factory>, id: &str) {
     };
     forget(factory, id);
     let deciding = crate::answered_on::before(factory, Some(&held.request));
-    let result = if still_paired(factory, &held.who.device_id) {
-        answer_now(factory, held.request.clone(), &held.who).await
-    } else {
-        Err(RequestError::Account(v1::ErrorCode::InvalidRequest, REMOVED.to_owned()))
+    let result = match still_allowed(factory, &held.who, &held.request) {
+        Ok(()) => answer_now(factory, held.request.clone(), &held.who).await,
+        Err(refused) => Err(refused),
     };
     crate::answered_on::after(factory, deciding, &held.who.device_id, &held.who.sent_from.device);
-    if let Some((actor, entry, attempt)) = &held.activity {
-        let outcome = match &result {
-            Ok(()) => v1::ActivityOutcome::Done,
-            Err(error) => crate::activity::outcome(&v1::server_message::Body::Error(v1::Error { code: error.code().into(), message: error.to_string(), ..Default::default() }), false),
-        };
-        if !(*attempt && outcome == v1::ActivityOutcome::Done) {
-            crate::activity::record(factory, actor, entry, outcome);
-        }
-    }
+    record(factory, held.activity.as_ref(), result.as_ref().err());
     match result {
         Ok(()) => factory.broadcast_workspace(&factory.lock()),
         Err(error) => {
@@ -227,12 +356,62 @@ async fn deliver(factory: &Arc<Factory>, id: &str) {
     }
 }
 
+/// The answer's Device activity row, with how it went: done, or refused
+/// for `error`.
+fn record(factory: &Factory, activity: Option<&Activity>, error: Option<&RequestError>) {
+    let Some((actor, entry, attempt)) = activity else { return };
+    let outcome = match error {
+        None => v1::ActivityOutcome::Done,
+        Some(error) => crate::activity::outcome(
+            &v1::server_message::Body::Error(v1::Error { code: error.code().into(), message: error.to_string(), ..Default::default() }),
+            false,
+        ),
+    };
+    if !(*attempt && outcome == v1::ActivityOutcome::Done) {
+        crate::activity::record(factory, actor, entry, outcome);
+    }
+}
+
 /// Why an answer from a device removed while it was held never goes.
 const REMOVED: &str = "The device it was answered on was removed, so it wasn't sent.";
 
-/// Whether the device an answer came from may still act as the person:
-/// this computer's app, or a device still paired (a removed phone's last
-/// answer, a pairing approved say, never goes).
+/// Whether the answer may still go as it came, asked again at delivery so
+/// nothing taken away while it was held acts after: the device that sent
+/// it is still let in (this computer's app, a device still paired, or one
+/// its organization still lists under the same person: a removed phone's
+/// last answer, a pairing approved say, never goes), and who it asks as
+/// still holds the grant.
+fn still_allowed(factory: &Factory, who: &Who, request: &Request) -> Result<(), RequestError> {
+    let refusal = |(code, reason): (v1::ErrorCode, String)| RequestError::Account(code, reason);
+    let person = match (who.authority, &who.member) {
+        (Authority::Member, Some(member)) => {
+            let device = crate::org::members::check(factory, &member.endpoint, &member.pass).map_err(|refused| {
+                let error = refused.error();
+                refusal((error.code(), error.message))
+            })?;
+            if device.person.to_string() != member.person {
+                return Err(refusal((v1::ErrorCode::Unauthorized, REMOVED.to_owned())));
+            }
+            Some(device.person)
+        }
+        (Authority::Member, None) => return Err(refusal(not_granted())),
+        (_, _) if !still_paired(factory, &who.device_id) => {
+            return Err(refusal((v1::ErrorCode::InvalidRequest, REMOVED.to_owned())));
+        }
+        (_, _) => None,
+    };
+    let Some(asker) = crate::connection::asker_of(who.authority.into(), person) else { return Err(refusal(not_granted())) };
+    match crate::grants::refused(factory, &asker, request) {
+        Some((code, reason)) => Err(refusal((code, reason.to_owned()))),
+        None => Ok(()),
+    }
+}
+
+fn not_granted() -> (v1::ErrorCode, String) {
+    let (code, reason) = crate::grants::not_granted();
+    (code, reason.to_owned())
+}
+
 fn still_paired(factory: &Factory, device_id: &str) -> bool {
     device_id == crate::remote::LOCAL_DEVICE
         || crate::remote::devices(&factory.home).is_ok_and(|devices| devices.iter().any(|device| device.id == device_id))
@@ -253,7 +432,10 @@ pub(crate) fn undo(factory: &Factory, request: &v1::UndoAnswer, device_id: &str)
             return Err(RequestError::Account(v1::ErrorCode::AlreadySent, "Already sent.".to_owned()));
         };
         if list[at].who.device_id != device_id {
-            return Err(RequestError::Account(v1::ErrorCode::PersonOnly, "Only the device it was answered on can take it back.".to_owned()));
+            return Err(RequestError::Account(
+                v1::ErrorCode::PersonOnly,
+                "Only the device it was answered on can take it back.".to_owned(),
+            ));
         }
         list.remove(at);
     }
@@ -265,6 +447,14 @@ pub(crate) fn undo(factory: &Factory, request: &v1::UndoAnswer, device_id: &str)
 /// What every person's device is shown: the answers held now.
 pub(crate) fn view(factory: &Factory) -> Vec<v1::HeldAnswer> {
     factory.held.list().iter().map(|held| held.shown.clone()).collect()
+}
+
+/// Tests: the answers held now, and those whose delivery failed, as every
+/// device that may see them is shown them.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn view_for_tests(factory: &Factory) -> Vec<v1::HeldAnswer> {
+    view(factory)
 }
 
 /// Tests: delivers every answer held now, without waiting.

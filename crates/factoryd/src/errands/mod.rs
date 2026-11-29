@@ -827,7 +827,7 @@ impl Factory {
                 return Err("You're no longer in this Claktory.".to_owned());
             };
             if !crate::extensions::enabled(me, crate::extensions::browser::ID) {
-                return Err("Your Browser extension is off: only the person, or an admin agent such as Rivet, turns it on.".to_owned());
+                return Err(crate::extensions::browser::OFF.to_owned());
             }
         }
         if let Some(why) = refused(self, agent) {

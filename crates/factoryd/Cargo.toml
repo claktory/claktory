@@ -23,6 +23,7 @@ claktory-account = { path = "../claktory-account", default-features = false }
 claktory-dm-crypto = { path = "../claktory-dm-crypto" }
 # Who asks and where (`grants`), as links between Claktories name them.
 claktory-link = { path = "../claktory-link" }
+claktory-lookup = { path = "../claktory-lookup" }
 # The account's recovery key (#239): X25519, sealing the vault to its public half.
 curve25519-dalek = "5"
 dom_smoothie = "0.19"
@@ -191,6 +192,9 @@ tokio-rustls = "0.26"
 iroh = { version = "=1.5.0", default-features = false, features = ["tls-ring", "fast-apple-datapath", "test-utils"] }
 # tests/all/remote.rs: a relay that notes the token each client shows (#450).
 iroh-relay = { version = "=1.5.0", default-features = false, features = ["server"] }
+# tests/all/remote_lookup.rs: a lookup of one's own that checks each
+# request's signature.
+claktory-lookup = { path = "../claktory-lookup", features = ["stand-in"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 # Its user-apps worker, for app grants (tests/all/app_grants.rs) and the DM

@@ -36,6 +36,7 @@ fn page(page: &str, x: f64, y: f64, w: f64, h: f64) -> v1::Selector {
 
 fn create(agent: &str, path: &str, kind: &str, version: &str, selectors: Vec<v1::Selector>, body: &str) -> v1::CreateThread {
     v1::CreateThread {
+        computer_id: String::new(),
         agent_id: agent.into(),
         path: path.into(),
         kind: kind.into(),
@@ -63,7 +64,7 @@ async fn error(client: &mut Client, body: client_message::Body) -> String {
 }
 
 async fn threads(client: &mut Client, path: &str) -> v1::ThreadList {
-    match client.request(client_message::Body::ListThreads(v1::ListThreads { path: path.into() })).await.body {
+    match client.request(client_message::Body::ListThreads(v1::ListThreads { path: path.into(), computer_id: String::new() })).await.body {
         Body::ThreadList(list) => list,
         other => panic!("expected threads, got {other:?}"),
     }

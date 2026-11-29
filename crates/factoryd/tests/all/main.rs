@@ -12,6 +12,7 @@ mod admin_conversations;
 mod agent_safety;
 mod agents;
 mod allow_once;
+mod allowlist;
 mod app_access;
 mod app_files;
 mod app_data;
@@ -51,6 +52,8 @@ mod commands;
 #[cfg(unix)]
 mod computer_cards;
 #[cfg(unix)]
+mod computer_requests;
+#[cfg(unix)]
 mod computer_resources;
 #[cfg(unix)]
 mod computer_ssh;
@@ -82,6 +85,7 @@ mod fork;
 mod gemini;
 mod given_up;
 mod grants;
+mod grants_local;
 mod grok;
 // Not on Windows: it ends tasks by their process groups; Windows' jobs are `common::cleanup`'s.
 #[cfg(unix)]
@@ -127,6 +131,7 @@ mod no_pipe_mark;
 mod notify;
 mod onboarding;
 mod openrouter_models;
+mod org_door;
 mod origin;
 mod owner_devices;
 mod paced;
@@ -175,6 +180,7 @@ mod qa_provider;
 mod quiet;
 mod quiet_hours;
 mod remote;
+mod remote_lookup;
 mod replied;
 mod replies;
 mod report_reply;

@@ -21,6 +21,7 @@ use url::Url;
 use crate::{Failure, sandbox};
 
 const CLIENT: &str = "claktory-qa.apps.googleusercontent.com";
+const APPLE_CALLBACK: &str = "com.googleusercontent.apps.claktory-qa:/oauth2redirect";
 const CODE_TTL: Duration = Duration::from_secs(60);
 const TOKEN_TTL: u64 = 300;
 const MAX_CODES: usize = 64;
@@ -102,6 +103,9 @@ fn random_id() -> Result<String, ()> {
 
 fn callback(raw: &str) -> Result<Url, Failure> {
     let redirect = Url::parse(raw).map_err(|_| Failure::usage("invalid OIDC callback URL"))?;
+    if raw == APPLE_CALLBACK {
+        return Ok(redirect);
+    }
     if redirect.scheme() != "http"
         || redirect.host_str() != Some("127.0.0.1")
         || !redirect.username().is_empty()
@@ -110,7 +114,9 @@ fn callback(raw: &str) -> Result<Url, Failure> {
         || redirect.fragment().is_some()
         || redirect.as_str() != raw
     {
-        return Err(Failure::refused("QA OIDC needs a canonical HTTP callback on 127.0.0.1, without credentials, query or fragment"));
+        return Err(Failure::refused(format!(
+            "QA OIDC needs a canonical HTTP callback on 127.0.0.1 without credentials, query or fragment, or {APPLE_CALLBACK}"
+        )));
     }
     sandbox::check_port(redirect.port().ok_or_else(|| Failure::refused("QA OIDC needs an explicit callback port"))?)?;
     Ok(redirect)
@@ -292,6 +298,34 @@ mod tests {
             assert!(callback(url).is_err(), "accepted a callback outside fixture policy: {url}");
         }
         assert!(callback(REDIRECT).is_ok());
+    }
+
+    #[tokio::test]
+    async fn apple_sign_in_redirects_and_exchanges_only_at_the_exact_fixture_callback() {
+        const CALLBACK: &str = "com.googleusercontent.apps.claktory-qa:/oauth2redirect";
+        for other in [
+            "com.googleusercontent.apps.claktory-qa:/oauth2redirect?state=existing",
+            "com.googleusercontent.apps.claktory-qa:/oauth2redirect#fragment",
+            "com.googleusercontent.apps.claktory-qa:/other",
+            "com.googleusercontent.apps.claktory-qa://oauth2redirect",
+            "com.googleusercontent.apps.other:/oauth2redirect",
+        ] {
+            assert!(callback(other).is_err(), "accepted a different Apple callback: {other}");
+        }
+        let issuer = Arc::new(Issuer::new("http://127.0.0.1:19050".into(), callback(CALLBACK).unwrap()).unwrap());
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(VERIFIER));
+        assert_eq!(authorize(State(issuer.clone()), authorization(&challenge, REDIRECT)).await.status(), StatusCode::BAD_REQUEST);
+        let response = authorize(State(issuer.clone()), authorization(&challenge, CALLBACK)).await;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        let (location, query) = response.headers()[header::LOCATION].to_str().unwrap().split_once('?').unwrap();
+        assert_eq!(location, CALLBACK);
+        let params: Fields = url::form_urlencoded::parse(query.as_bytes()).into_owned().collect();
+        assert_eq!(params["state"], "callback state + ?");
+        let code = &params["code"];
+        assert_eq!(token(State(issuer.clone()), exchange(code, VERIFIER)).await.status(), StatusCode::BAD_REQUEST);
+        let Form(mut form) = exchange(code, VERIFIER);
+        form.insert("redirect_uri".into(), CALLBACK.into());
+        assert_eq!(token(State(issuer), Form(form)).await.status(), StatusCode::OK);
     }
 
     #[tokio::test]

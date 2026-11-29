@@ -12,6 +12,7 @@ import 'package:flutter/widgets.dart';
 
 import 'agent_name.dart';
 import 'app_access_card.dart' show AppAccessCard;
+import 'computer_request_card.dart' show ComputerRequestCard;
 import 'app_grant_card.dart';
 import 'approve_elsewhere.dart';
 import 'attachments.dart';
@@ -52,6 +53,7 @@ import 'refusal_card.dart';
 import 'protocol/factory/v1/factory.pb.dart';
 import 'quiet_copies.dart' show MessageProvenance, quietQueuedLabel;
 import 'scope.dart';
+import 'usage.dart' show formatUntil;
 import 'agent_paths.dart' show AgentFiles, FilesOf;
 import 'share_files.dart';
 import 'secrets.dart';
@@ -2871,6 +2873,15 @@ class _EntryViewState extends State<EntryView> {
         ),
         Space.l,
       ),
+      Entry_Kind.computerRequest => (
+        ComputerRequestCard(
+          key: ValueKey(entry.computerRequest.id),
+          entry.computerRequest,
+          agentId: _shownAgentId(context),
+          seq: seq,
+        ),
+        Space.l,
+      ),
       Entry_Kind.notSet => (const SizedBox.shrink(), 0.0),
     };
     // A message's words, for its Copy and Select text on a phone and its
@@ -5498,6 +5509,10 @@ class _ToolBlockPiece extends StatelessWidget {
   }
 }
 
+/// What a tool call cut off by Claktory's restart for an update says
+/// after its line, in place of Failed.
+const cutByUpdateLabel = 'Cut off by an update';
+
 class _ToolCallView extends StatelessWidget {
   const _ToolCallView({
     super.key,
@@ -5516,7 +5531,10 @@ class _ToolCallView extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
     final info = ToolCallInfo(call, seq: seq);
-    final failed = info.failed;
+    // Cut off by Claktory's restart for an update: a plain note, never red,
+    // since nothing went wrong.
+    final cut = info.failed && call.cutByUpdate;
+    final failed = info.failed && !cut;
     final running = info.running;
     final view = toolViewFor(info);
     final openable = !_opensToNothing(call);
@@ -5526,27 +5544,23 @@ class _ToolCallView extends StatelessWidget {
     // which needs the width; only the chevron stays at its end.
     final phone = isPhoneLayout(context);
     final timed = call.started > 0 && (call.ended > 0 || running);
-    Widget? meta() => !phone || (!timed && !failed)
+    Widget? meta() => !phone || (!timed && !failed && !cut)
         ? null
         : Wrap(
             spacing: Space.s,
             children: [
-              if (timed)
-                Ticking(
-                  active: call.ended == 0,
-                  builder: (context, now) => Text(
-                    toolClock(call, now),
-                    style: TypeScale.of(context).caption.copyWith(
-                      color: palette.textFaint,
-                      fontFeatures: const [FontFeature.tabularFigures()],
-                    ),
-                  ),
-                ),
+              if (timed) _ToolClock(call: call, running: running),
               if (failed)
                 Text(
                   'Failed',
                   style: TypeScale.of(context).caption
                       .copyWith(color: palette.danger),
+                ),
+              if (cut)
+                Text(
+                  cutByUpdateLabel,
+                  style: TypeScale.of(context).caption
+                      .copyWith(color: palette.textMuted),
                 ),
             ],
           );
@@ -5557,22 +5571,21 @@ class _ToolCallView extends StatelessWidget {
       // long it took.
       if (timed && !phone) ...[
         const SizedBox(width: Space.s),
-        Ticking(
-          active: call.ended == 0,
-          builder: (context, now) => Text(
-            toolClock(call, now),
-            style: TypeScale.of(context).caption.copyWith(
-              color: palette.textFaint,
-              fontFeatures: const [FontFeature.tabularFigures()],
-            ),
-          ),
-        ),
+        _ToolClock(call: call, running: running),
       ],
       if (failed && !phone) ...[
         const SizedBox(width: Space.s),
         Text(
           'Failed',
           style: TypeScale.of(context).caption.copyWith(color: palette.danger),
+        ),
+      ],
+      if (cut && !phone) ...[
+        const SizedBox(width: Space.s),
+        Text(
+          cutByUpdateLabel,
+          style: TypeScale.of(context).caption
+              .copyWith(color: palette.textMuted),
         ),
       ],
       if (openable) ...[
@@ -5625,7 +5638,7 @@ class _ToolCallView extends StatelessWidget {
         // What it did, always in sight: the message, the items, the results.
         under: (context) {
           final body = view.body?.call(context, info);
-          final error = failed && call.output.trim().isNotEmpty;
+          final error = (failed || cut) && call.output.trim().isNotEmpty;
           if (body == null && !error) return null;
           return Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -5636,8 +5649,9 @@ class _ToolCallView extends StatelessWidget {
                   FindHighlight.markText(
                     context,
                     visibleCodes(call.output.trim()),
-                    TypeScale.of(context).caption
-                        .copyWith(color: palette.danger),
+                    TypeScale.of(context).caption.copyWith(
+                      color: cut ? palette.textMuted : palette.danger,
+                    ),
                   ),
                   maxLines: 3,
                   overflow: TextOverflow.ellipsis,
@@ -5804,6 +5818,43 @@ class _ToolCallView extends StatelessWidget {
   }
 }
 
+/// A tool call's [toolClock], ticking while it runs; while its agent's
+/// computer is offline and holds it, when it stops waiting, from the
+/// moment the Workspace says so.
+class _ToolClock extends StatelessWidget {
+  const _ToolClock({required this.call, required this.running});
+
+  final ToolCall call;
+  final bool running;
+
+  @override
+  Widget build(BuildContext context) {
+    final style = TypeScale.of(context).caption.copyWith(
+      color: Palette.of(context).textFaint,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+    Widget ticking(int heldUntil) => Ticking(
+      active: call.ended == 0,
+      builder: (context, now) =>
+          Text(toolClock(call, now, heldUntilMs: heldUntil), style: style),
+    );
+    if (!running || ChatScope.chatIdOf(context) != null) return ticking(0);
+    final store = AppScope.of(context).workspace;
+    final agentId = _shownAgentId(context);
+    return ListenableBuilder(
+      listenable: store,
+      builder: (context, _) {
+        final agent = store.agent(agentId);
+        return ticking(
+          agent != null && agent.waitsForComputer
+              ? agent.computerWaitUntilMs.toInt()
+              : 0,
+        );
+      },
+    );
+  }
+}
+
 /// How wide [text] lays out in [style] on one line, at the text size.
 double _textWidth(BuildContext context, String text, TextStyle style) {
   final painter = TextPainter(
@@ -5830,9 +5881,12 @@ bool _foundInside(BuildContext context, ToolCall call) {
 
 /// A tool call's clock: while it runs, how long it has so far and, for
 /// bash, when it will time out ("1m 23s · times out in 8m 37s", "· no limit"
-/// in the background); once it ended, how long it took. Empty before it
-/// starts, and for calls from before Factory kept the times.
-String toolClock(ToolCall call, DateTime now) {
+/// in the background); while its computer is offline and holds it
+/// ([heldUntilMs], Agent.computer_wait_until_ms), when it stops waiting
+/// instead, since bash's own limit doesn't run meanwhile; once it ended,
+/// how long it took. Empty before it starts, and for calls from before
+/// Factory kept the times.
+String toolClock(ToolCall call, DateTime now, {int heldUntilMs = 0}) {
   if (call.started <= 0) return '';
   if (call.ended > 0) {
     return formatDuration(
@@ -5848,6 +5902,9 @@ String toolClock(ToolCall call, DateTime now) {
     milliseconds: now.millisecondsSinceEpoch - call.started.toInt(),
   );
   final ran = formatDuration(elapsed, whole: true);
+  if (heldUntilMs > 0) {
+    return '$ran · stops waiting at ${formatUntil(heldUntilMs, now)}';
+  }
   if (call.timeoutMs > 0) {
     final left = Duration(milliseconds: call.timeoutMs.toInt()) - elapsed;
     // Rounded up, so it reaches 0s only as it times out.
@@ -5888,6 +5945,7 @@ class _ToolCallBody extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
     final failed = call.state == ToolCallState.TOOL_CALL_STATE_FAILED;
+    final cut = failed && call.cutByUpdate;
     Widget label(String text) => Padding(
       padding: const EdgeInsets.only(bottom: Space.xs),
       child: Text(
@@ -5906,7 +5964,7 @@ class _ToolCallBody extends StatelessWidget {
     } else {
       output = CodeBlock(
         visibleCodes(call.output),
-        color: failed ? palette.danger : null,
+        color: failed && !cut ? palette.danger : null,
         // A CLI's sign-in page, say, opened through the tunnel's forwarding.
         links: call.name == 'bash',
       );

@@ -183,6 +183,25 @@ void main() {
       expect(markSpan(span, const []), same(span));
     });
 
+    test("a card's Markdown reads a heading as a bold line, outside code", () {
+      expect(
+        cardMarkdown('## Done\nText\n```\n# kept\n```\n### Next ###'),
+        '**Done**\nText\n```\n# kept\n```\n**Next**',
+      );
+      expect(cardMarkdown('#hashtag'), '#hashtag');
+    });
+
+    test('a card widens with its pane, from where the margin starts to '
+        'where the document keeps its reading width', () {
+      expect(Commented.cardWidthFor(Commented.wideFrom), Commented.cardWidth);
+      expect(Commented.cardWidthFor(3000), Commented.widestCard);
+      final between = Commented.roomyReading + 280;
+      expect(
+        between - Commented.marginInsetFor(between),
+        Commented.roomyReading,
+      );
+    });
+
     test('a region is a media fragment, and reads back', () {
       const region = Region(Rect.fromLTWH(0.125, 0.08, 0.3, 0.2));
       final json = jsonDecode(region.selectors.single.json) as Map;
@@ -247,9 +266,12 @@ void main() {
       expect(card.top, closeTo(passage.top, 6));
       final pane = tester.getRect(find.byType(Commented));
       expect(card.right, pane.right - Commented.edge);
-      expect(card.width, Commented.cardWidth);
+      expect(card.width, Commented.cardWidthFor(pane.width));
       // It reaches over the text's own padding, not over the text.
-      expect(passage.right, pane.right - Commented.marginInset - 16);
+      expect(
+        passage.right,
+        pane.right - Commented.marginInsetFor(pane.width) - 16,
+      );
       expect(card.left, greaterThanOrEqualTo(passage.right));
     });
 
@@ -440,6 +462,130 @@ void main() {
       await settle(tester);
       expect(find.text('Lead with this.'), findsOneWidget);
       expect(find.text('Resolved'), findsOneWidget);
+    });
+
+    testWidgets("a resolved thread's long reply reads in full: as Markdown, "
+        'at full contrast, the document leaving room at its end for the '
+        'card, and the card scrolling what runs on past it', (tester) async {
+      final reply = [
+        'Done. Here is what changed:',
+        '',
+        for (var i = 1; i <= 24; i++) '- point number $i, with a few words',
+        '',
+        'The last line of the reply.',
+      ].join('\n');
+      await _showEssay(
+        tester,
+        threads: [
+          _thread(
+              status: ThreadStatus.THREAD_STATUS_RESOLVED,
+              draft: false,
+              body: 'Why this?',
+            )
+            ..comments.add(
+              ThreadComment(id: 'c2', authorAgentId: 'a1', body: reply),
+            ),
+        ],
+      );
+      await tester.tap(find.text('Show 1 resolved'));
+      await settle(tester);
+      final last = find.text('The last line of the reply.', findRichText: true);
+      expect(last, findsWidgets);
+      // Its list as a list, not the Markdown's own marks.
+      expect(find.textContaining('- point number 1,'), findsNothing);
+      expect(
+        find.textContaining('point number 1,', findRichText: true),
+        findsWidgets,
+      );
+      // Only the card's header steps back.
+      double opacityOver(Finder finder) => tester
+          .widgetList<Opacity>(
+            find.ancestor(of: finder.first, matching: find.byType(Opacity)),
+          )
+          .fold(1.0, (all, each) => all * each.opacity);
+      expect(opacityOver(find.text('Resolved')), lessThan(1));
+      expect(opacityOver(last), 1);
+
+      final pane = tester.getRect(find.byType(Commented));
+      Rect card() => tester.getRect(
+        find
+            .ancestor(of: last.first, matching: find.byType(AnimatedContainer))
+            .first,
+      );
+      final mouse = TestPointer(1, PointerDeviceKind.mouse);
+      Future<void> wheel(Offset at, double dy) async {
+        await tester.sendEventToBinding(mouse.hover(at));
+        await tester.sendEventToBinding(mouse.scroll(Offset(0, dy)));
+        await settle(tester);
+      }
+
+      // The document to its end: the whole card in sight under the text.
+      final text = tester.getCenter(
+        find.textContaining('The first paragraph', findRichText: true).first,
+      );
+      for (var i = 0; i < 4; i++) {
+        await wheel(text, 2000);
+      }
+      expect(card().bottom, lessThanOrEqualTo(pane.bottom));
+      expect(card().top, greaterThanOrEqualTo(pane.top));
+      // Taller than the pane, the card scrolls the rest into sight.
+      for (var i = 0; i < 4; i++) {
+        await wheel(card().center, 2000);
+      }
+      final end = tester.getRect(last.first);
+      expect(end.bottom, lessThanOrEqualTo(card().bottom));
+      expect(end.top, greaterThanOrEqualTo(card().top));
+    });
+
+    testWidgets('a finger or a trackpad scrolling a card that runs past the '
+        "pane's foot picks it, lifting it whole into view, so the drag "
+        'reaches its last line', (tester) async {
+      final reply = [
+        'Done. Here is what changed:',
+        '',
+        for (var i = 1; i <= 24; i++) '- point number $i, with a few words',
+        '',
+        'The last line of the reply.',
+      ].join('\n');
+      await _showEssay(
+        tester,
+        threads: [
+          _thread(draft: false, body: 'Why this?')
+            ..comments.add(
+              ThreadComment(id: 'c2', authorAgentId: 'a1', body: reply),
+            ),
+        ],
+      );
+      final last = find.text('The last line of the reply.', findRichText: true);
+      final pane = tester.getRect(find.byType(Commented));
+      Rect card() => tester.getRect(
+        find
+            .ancestor(of: last.first, matching: find.byType(AnimatedContainer))
+            .first,
+      );
+      expect(card().bottom, greaterThan(pane.bottom));
+      expect(_controller(tester).focused, isNull);
+      final start = Offset(card().center.dx, pane.bottom - 60);
+      await tester.dragFrom(
+        start,
+        const Offset(0, -200),
+        kind: PointerDeviceKind.touch,
+      );
+      await settle(tester);
+      expect(_controller(tester).focused, 't1');
+      expect(card().bottom, lessThanOrEqualTo(pane.bottom));
+      expect(card().top, greaterThanOrEqualTo(pane.top));
+      for (var i = 0; i < 6; i++) {
+        await tester.dragFrom(
+          card().center,
+          const Offset(0, -400),
+          kind: PointerDeviceKind.touch,
+        );
+        await settle(tester);
+      }
+      final end = tester.getRect(last.first);
+      expect(end.bottom, lessThanOrEqualTo(card().bottom));
+      expect(end.top, greaterThanOrEqualTo(card().top));
     });
 
     testWidgets('the plain view highlights by line and says which', (

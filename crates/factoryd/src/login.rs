@@ -16,6 +16,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::factory::{Factory, Inner, RequestError};
 
+/// How long finishing a sign-in waits for the provider to say what a new
+/// key has to spend.
+const CREDIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub(crate) struct Flow {
     /// Tells a finished sign-in apart from a newer one that replaced it.
     generation: u64,
@@ -154,8 +158,18 @@ impl Factory {
                 // The new credential changes which providers and models are available.
                 self.refresh_models().await;
                 // What a new key has to spend, before the sign-in shows as
-                // done, so the step can say when it has none.
-                self.read_provider_credit(provider_id).await;
+                // done, so the step can say when it has none; a provider slow
+                // to say keeps the person waiting no longer than `CREDIT_WAIT`,
+                // and it's read again later.
+                if self.models.reads_credit(provider_id) {
+                    let name = self.lock().providers.iter().find(|known| known.id == provider_id).map(|known| known.name.clone());
+                    let name = name.unwrap_or_else(|| provider_id.to_owned());
+                    self.update_flow(generation, |view| view.progress = format!("Asking {name} what this key can spend…"));
+                }
+                let credit = self.read_provider_credit(provider_id);
+                if tokio::time::timeout(CREDIT_WAIT, credit).await.is_err() {
+                    tracing::info!(provider = provider_id, "a new key's credit took too long to read; the sign-in finishes without it");
+                }
                 self.accounts_changed(provider_id, true);
                 let mut inner = self.lock();
                 if inner.login.as_ref().is_some_and(|flow| flow.generation == generation) {

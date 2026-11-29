@@ -446,12 +446,16 @@ fn raw_entries(raw: &str) -> impl Iterator<Item = (&str, &str, &str)> {
 }
 
 /// Lands the checkout's branch: fast-forwards the main checkout's branch to
-/// it, in the main checkout. Says what happened, or why it can't. A branch
-/// that would put files back to versions main had before is refused unless
-/// `allow_rewinds` (`rewinds`).
-pub(crate) fn land(checkout: &Checkout, allow_rewinds: bool) -> Result<String, String> {
+/// it, in the main checkout, or the branch `onto` (`land_onto`). Says what
+/// happened, or why it can't. A branch that would put files back to
+/// versions main had before is refused unless `allow_rewinds` (`rewinds`).
+pub(crate) fn land(checkout: &Checkout, onto: Option<&str>, allow_rewinds: bool) -> Result<String, String> {
     if !checkout.exists() {
         return Err("You have no checkout of your own yet.".to_owned());
+    }
+    if let Some(onto) = onto {
+        let tip = git(&checkout.tree, &["rev-parse", "HEAD"])?;
+        return land_onto(&checkout.repo, onto, &tip, allow_rewinds, onto);
     }
     let Some(main) = main_branch(&checkout.repo) else {
         return Err(format!("The main checkout, {}, isn't on a branch, so there's nothing to land on.", checkout.repo.display()));
@@ -464,18 +468,81 @@ pub(crate) fn land(checkout: &Checkout, allow_rewinds: bool) -> Result<String, S
 /// main checkout's branch, `main`, to it, as `land` does.
 pub(crate) fn land_tip(repo: &Path, main: &str, tip: &str, allow_rewinds: bool) -> Result<String, String> {
     let before = git(repo, &["rev-parse", "HEAD"])?;
-    if tip == before {
-        return Ok(format!("Nothing to land: {main} is already at your branch's tip."));
+    let merge =
+        || git(repo, &["merge", "--ff-only", "-q", tip]).map(drop).map_err(|said| format!("git refused to fast-forward {main}: {said}"));
+    fast_forward(repo, main, main, &before, tip, allow_rewinds, merge)
+}
+
+/// Lands the commit `tip` on the branch `onto`, which needn't be the main
+/// checkout's: one the repository has (it never makes one), which no
+/// checkout has checked out, since moving its ref alone would leave that
+/// checkout's files behind it. Checked as `land_tip` does; `rebase` is
+/// what the agent rebases onto to catch up with it.
+pub(crate) fn land_onto(repo: &Path, onto: &str, tip: &str, allow_rewinds: bool, rebase: &str) -> Result<String, String> {
+    if main_branch(repo).as_deref() == Some(onto) {
+        return land_tip(repo, onto, tip, allow_rewinds);
     }
-    if git(repo, &["merge-base", "--is-ancestor", tip, &before]).is_ok() {
-        return Ok(format!("Nothing to land: your branch's commits are already in {main}."));
+    if !crate::computers::repos::plain_branch(onto) {
+        return Err(format!("{onto} isn't a branch name tree_land lands on."));
     }
-    if git(repo, &["merge-base", "--is-ancestor", &before, tip]).is_err() {
+    let head = format!("refs/heads/{onto}");
+    let Ok(before) = git(repo, &["rev-parse", "-q", "--verify", &format!("{head}^{{commit}}")]) else {
         return Err(format!(
-            "{main} has moved on since your branch left it. Rebase onto it first (git rebase {main}), test, then land again."
+            "There's no branch {onto} in {} to land on: tree_land moves a branch that's there, and never makes one.",
+            repo.display()
+        ));
+    };
+    if let Some(at) = checked_out(repo, &head)? {
+        return Err(format!(
+            "Not landed: {onto} is checked out in {}, and moving it would leave that checkout's files behind it. Land once it isn't checked out there.",
+            at.display()
         ));
     }
-    let rewound = rewinds(repo, &before, tip)?;
+    let moved = || {
+        git(repo, &["update-ref", &head, tip, &before])
+            .map(drop)
+            .map_err(|said| format!("{onto} moved while you landed ({said}): land again."))
+    };
+    fast_forward(repo, onto, rebase, &before, tip, allow_rewinds, moved)
+}
+
+/// The checkout that has `head` (`refs/heads/…`) checked out, if any.
+fn checked_out(repo: &Path, head: &str) -> Result<Option<PathBuf>, String> {
+    let listed = git(repo, &["worktree", "list", "--porcelain"])?;
+    let mut at = None;
+    for line in listed.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            at = Some(PathBuf::from(path));
+        } else if line.strip_prefix("branch ") == Some(head) {
+            return Ok(at);
+        }
+    }
+    Ok(None)
+}
+
+/// Moves `branch` from `before` to `tip` with `advance`, when that's a
+/// fast-forward that puts nothing back (`rewinds`) unless `allow_rewinds`.
+fn fast_forward(
+    repo: &Path,
+    branch: &str,
+    rebase: &str,
+    before: &str,
+    tip: &str,
+    allow_rewinds: bool,
+    advance: impl FnOnce() -> Result<(), String>,
+) -> Result<String, String> {
+    if tip == before {
+        return Ok(format!("Nothing to land: {branch} is already at your branch's tip."));
+    }
+    if git(repo, &["merge-base", "--is-ancestor", tip, before]).is_ok() {
+        return Ok(format!("Nothing to land: your branch's commits are already in {branch}."));
+    }
+    if git(repo, &["merge-base", "--is-ancestor", before, tip]).is_err() {
+        return Err(format!(
+            "{branch} has moved on since your branch left it. Rebase onto it first (git rebase {rebase}), test, then land again."
+        ));
+    }
+    let rewound = rewinds(repo, before, tip)?;
     if !rewound.is_empty() && !allow_rewinds {
         let mut list: Vec<String> = rewound.iter().take(REWINDS_SHOWN).map(|path| format!("- {path}")).collect();
         if rewound.len() > REWINDS_SHOWN {
@@ -483,14 +550,14 @@ pub(crate) fn land_tip(repo: &Path, main: &str, tip: &str, allow_rewinds: bool) 
         }
         let (n, them) = if rewound.len() == 1 { ("1 file".to_owned(), "it") } else { (format!("{} files", rewound.len()), "them") };
         return Err(format!(
-            "Not landed: your branch would put {n} back to a version {main} had before, undoing what others landed since:\n{}\n\nIf you didn't mean to change {them}, your commit was probably made from a checkout behind {main} (a squash with `git reset --soft {main}`, say). Go back to your own commits (git reflog), squash onto where your branch started instead (`git reset --soft $(git merge-base HEAD {main})`, then commit), rebase onto {main}, and land again. If you meant to revert {them}, call tree_land with allow_rewinds: true.",
+            "Not landed: your branch would put {n} back to a version {branch} had before, undoing what others landed since:\n{}\n\nIf you didn't mean to change {them}, your commit was probably made from a checkout behind {branch} (a squash with `git reset --soft {rebase}`, say). Go back to your own commits (git reflog), squash onto where your branch started instead (`git reset --soft $(git merge-base HEAD {rebase})`, then commit), rebase onto {rebase}, and land again. If you meant to revert {them}, call tree_land with allow_rewinds: true.",
             list.join("\n")
         ));
     }
     let count = git(repo, &["rev-list", "--count", &format!("{before}..{tip}")])?;
-    git(repo, &["merge", "--ff-only", "-q", tip]).map_err(|said| format!("git refused to fast-forward {main}: {said}"))?;
+    advance()?;
     let s = if count == "1" { "" } else { "s" };
-    Ok(format!("Landed {count} commit{s} on {main} in {}: {}..{}.", repo.display(), short(&before), short(tip)))
+    Ok(format!("Landed {count} commit{s} on {branch} in {}: {}..{}.", repo.display(), short(before), short(tip)))
 }
 
 fn short(sha: &str) -> &str {
@@ -604,12 +671,7 @@ mod tests {
     }
 
     fn temp() -> PathBuf {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("factoryd-trees-{}-{next}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        dir
+        crate::test_dir::create(&std::env::temp_dir())
     }
 
     fn run(dir: &Path, command: &[&str]) -> String {
@@ -731,16 +793,56 @@ mod tests {
 
         // main moved on: rebase first.
         commit(&repo, "other.rs", "theirs");
-        let refused = land(&checkout, false).unwrap_err();
+        let refused = land(&checkout, None, false).unwrap_err();
         assert!(refused.contains("Rebase onto it first (git rebase main)"), "{refused}");
         run(&tree, &["git", "-c", "user.name=T", "-c", "user.email=t@t", "rebase", "-q", "main"]);
-        let landed = land(&checkout, false).expect("landed");
+        let landed = land(&checkout, None, false).expect("landed");
         assert!(landed.starts_with("Landed 1 commit on main"), "{landed}");
         assert_eq!(std::fs::read_to_string(repo.join("new.rs")).expect("landed file"), "work");
-        assert!(land(&checkout, false).expect("again").starts_with("Nothing to land"));
+        assert!(land(&checkout, None, false).expect("again").starts_with("Nothing to land"));
 
         assert_eq!(remove(&checkout).expect("remove"), None);
         assert!(!tree.exists() && !checkout.exists());
         assert_eq!(run(&repo, &["git", "branch", "--list", &checkout.branch]), "", "its branch went with it");
+    }
+    #[test]
+    fn work_lands_on_another_branch_only_by_fast_forward_and_only_when_no_checkout_has_it() {
+        let (home, repo) = repository();
+        std::fs::write(repo.join("lib.rs"), "one\n").expect("clean");
+        let checkout = plan(&home, "builder", &repo).expect("plan");
+        ensure(&checkout).expect("made");
+        let tree = checkout.tree.clone();
+        commit(&tree, "new.rs", "work");
+
+        let missing = land(&checkout, Some("org"), false).unwrap_err();
+        assert!(missing.contains("There's no branch org"), "{missing}");
+        run(&repo, &["git", "branch", "org", "main"]);
+        let landed = land(&checkout, Some("org"), false).expect("landed");
+        assert!(landed.starts_with("Landed 1 commit on org"), "{landed}");
+        assert_eq!(run(&repo, &["git", "rev-parse", "org"]), run(&tree, &["git", "rev-parse", "HEAD"]));
+        assert_eq!(run(&repo, &["git", "branch", "--show-current"]), "main");
+        assert!(!repo.join("new.rs").exists(), "the main checkout's files stay as they were");
+
+        // org moved on without the agent's branch: not a fast-forward.
+        let theirs =
+            run(&repo, &["git", "-c", "user.name=T", "-c", "user.email=t@t", "commit-tree", "org^{tree}", "-p", "org", "-m", "theirs"]);
+        run(&repo, &["git", "update-ref", "refs/heads/org", &theirs]);
+        commit(&tree, "more.rs", "more");
+        let refused = land(&checkout, Some("org"), false).unwrap_err();
+        assert!(refused.contains("org has moved on") && refused.contains("git rebase org"), "{refused}");
+        assert_eq!(run(&repo, &["git", "rev-parse", "org"]), theirs);
+
+        // Caught up, but org is checked out in another checkout.
+        run(&tree, &["git", "-c", "user.name=T", "-c", "user.email=t@t", "rebase", "-q", "org"]);
+        let other = temp().join("org-checkout");
+        run(&repo, &["git", "worktree", "add", "-q", &other.to_string_lossy(), "org"]);
+        let refused = land(&checkout, Some("org"), false).unwrap_err();
+        assert!(refused.contains("org is checked out in"), "{refused}");
+        assert_eq!(run(&repo, &["git", "rev-parse", "org"]), theirs);
+        run(&repo, &["git", "worktree", "remove", "--force", &other.to_string_lossy()]);
+        assert!(land(&checkout, Some("org"), false).expect("landed").starts_with("Landed 1 commit on org"));
+
+        let odd = land(&checkout, Some("--upload-pack=x"), false).unwrap_err();
+        assert!(odd.contains("isn't a branch name"), "{odd}");
     }
 }

@@ -16,6 +16,17 @@ use crate::trees::git;
 /// The most a bundle from home may hold, in bytes.
 const BUNDLE_MOST: u64 = 16 * 1024 * 1024 * 1024;
 
+/// What a worker does with branches besides main: 1, it keeps those home
+/// sends as `refs/remotes/home/*` (`heads`), and bundles its own with an
+/// agent's (`bundle`'s `also`).
+pub(crate) const BRANCHES: u32 = 1;
+
+/// The most of home's branches a repository there keeps.
+const FROM_HOME_MOST: usize = 1000;
+
+/// Where home's branches are in a repository there.
+pub(crate) const HOME_REFS: &str = "refs/remotes/home/";
+
 /// A name home gave a repository there: what `checkouts::key` makes.
 fn plain_key(key: &str) -> bool {
     !key.is_empty()
@@ -66,7 +77,134 @@ pub(crate) fn state(dir: &Path, key: &str, main: &str, branch: &str) -> wire::Re
     }
     let tip =
         |name: &str| git(&repo, &["rev-parse", "-q", "--verify", &format!("refs/heads/{name}^{{commit}}")]).ok().filter(|id| commit_id(id));
-    wire::RepoState { main: tip(main), branch: tip(branch) }
+    wire::RepoState { main: tip(main), branch: tip(branch), home: listed(&repo, HOME_REFS), local: listed(&repo, "refs/heads/") }
+}
+
+/// The branches under `prefix` in `repo` with names Claktory sends, and
+/// their commits.
+pub(crate) fn listed(repo: &Path, prefix: &str) -> Vec<wire::Head> {
+    let refs = git(repo, &["for-each-ref", "--format=%(objectname) %(refname)", prefix]).unwrap_or_default();
+    refs.lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter_map(|(id, name)| Some(wire::Head { name: name.strip_prefix(prefix)?.to_owned(), id: id.to_owned() }))
+        .filter(|head| plain_branch(&head.name) && commit_id(&head.id))
+        .collect()
+}
+
+/// Runs git in `dir` as `git` does, with `input` on its standard input.
+pub(crate) fn git_input(dir: &Path, args: &[&str], input: &str) -> Result<String, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = crate::trees::git_command(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("Can't run git: {error}"))?;
+    let mut stdin = child.stdin.take().ok_or("git took no input")?;
+    let input = input.to_owned();
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let output = child.wait_with_output().map_err(|error| format!("Can't run git: {error}"))?;
+    let written = writer.join().map_err(|_| "git's input didn't go".to_owned())?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+    }
+    written.map_err(|error| error.to_string())?;
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// Takes a bundle's objects into `repo`, as git checks every object it
+/// takes, and none of its refs.
+pub(crate) fn take_objects(repo: &Path, bundle: &Path) -> Result<(), String> {
+    let file = bundle.to_str().ok_or("That folder isn't a path git takes.")?;
+    git(repo, &["bundle", "verify", "-q", file]).map_err(|why| format!("What came isn't a bundle git takes: {why}"))?;
+    let mut name = [0u8; 8];
+    getrandom::fill(&mut name).map_err(|error| error.to_string())?;
+    let scratch = format!("refs/claktory/incoming/{}/", crate::encoding::hex(&name));
+    let refspec = format!("+refs/*:{scratch}*");
+    let fetched = git(repo, &["-c", "fetch.fsckObjects=true", "fetch", "-q", "--no-tags", "--no-write-fetch-head", file, &refspec]);
+    let cleared = set_refs(repo, &scratch, &[]);
+    fetched.and(cleared)
+}
+
+/// Those of `ids` that are commits `repo` holds.
+pub(crate) fn held(repo: &Path, ids: &[String]) -> Result<Vec<String>, String> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let input: String = ids.iter().map(|id| format!("{id}\n")).collect();
+    let kinds = git_input(repo, &["cat-file", "--batch-check=%(objecttype)"], &input)?;
+    Ok(ids.iter().zip(kinds.lines()).filter(|(_, kind)| *kind == "commit").map(|(id, _)| id.clone()).collect())
+}
+
+/// Makes the branches under `prefix` in `repo` exactly `heads`: each at
+/// its commit, which the repository must hold, and no others.
+pub(crate) fn set_refs(repo: &Path, prefix: &str, heads: &[wire::Head]) -> Result<(), String> {
+    let ids: Vec<String> = heads.iter().map(|head| head.id.clone()).collect();
+    let held = held(repo, &ids)?;
+    if let Some(head) = heads.iter().find(|head| !held.contains(&head.id)) {
+        return Err(format!("The branch {} came without its commit.", head.name));
+    }
+    let had = git(repo, &["for-each-ref", "--format=%(objectname) %(refname)", prefix])?;
+    let had: Vec<(&str, &str)> = had.lines().filter_map(|line| line.split_once(' ')).collect();
+    let gone: String = had
+        .iter()
+        .filter(|(_, name)| !heads.iter().any(|head| name.strip_prefix(prefix) == Some(head.name.as_str())))
+        .map(|(_, name)| format!("delete {name}\n"))
+        .collect();
+    if !gone.is_empty() {
+        git_input(repo, &["update-ref", "--stdin"], &gone)?;
+    }
+    let set: String = heads
+        .iter()
+        .filter(|head| !had.iter().any(|(id, name)| *id == head.id && name.strip_prefix(prefix) == Some(head.name.as_str())))
+        .map(|head| format!("update {prefix}{} {}\n", head.name, head.id))
+        .collect();
+    if !set.is_empty() {
+        git_input(repo, &["update-ref", "--stdin"], &set)?;
+    }
+    Ok(())
+}
+
+/// RepoHeads: home's branches `heads`, from the bundle the stream carries
+/// when `bundle`, as `refs/remotes/home/*`.
+pub(crate) async fn heads(dir: &Path, key: &str, heads: Vec<wire::Head>, bundle: bool, receive: &mut RecvStream) -> Result<(), String> {
+    let plain = heads.len() <= FROM_HOME_MOST && heads.iter().all(|head| plain_branch(&head.name) && commit_id(&head.id));
+    if !(plain_key(key) && plain) {
+        return Err("That isn't a repository or branch Claktory makes.".to_owned());
+    }
+    let file = if bundle {
+        let file = temporary(dir, "bundle")?;
+        if let Err(error) = wire::receive_file(receive, &file, BUNDLE_MOST).await {
+            let _ = std::fs::remove_file(&file);
+            return Err(format!("The bundle didn't arrive: {error}"));
+        }
+        Some(file)
+    } else {
+        None
+    };
+    let repo = repo_dir(dir, key);
+    let taken = {
+        let file = file.clone();
+        tokio::task::spawn_blocking(move || {
+            if !repo.join("HEAD").exists() {
+                return Err("The project's repository isn't there yet.".to_owned());
+            }
+            if let Some(file) = &file {
+                take_objects(&repo, file)?;
+            }
+            set_refs(&repo, HOME_REFS, &heads)
+        })
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|taken| taken)
+    };
+    if let Some(file) = file {
+        let _ = std::fs::remove_file(&file);
+    }
+    taken
 }
 
 /// RepoSync: takes home's main branch from the bundle the stream carries.
@@ -121,10 +259,12 @@ pub(crate) fn worktree(dir: &Path, key: &str, agent: &str, name: &str, branch: &
     Ok(())
 }
 
-/// Bundle: answers with the branch's commits that `not` doesn't hold, as a
-/// bundle the stream carries after the answer.
-pub(crate) async fn bundle(dir: &Path, key: &str, branch: &str, not: &[String], send: &mut SendStream) {
-    let made = if plain_key(key) && plain_branch(branch) && not.iter().all(|id| commit_id(id)) {
+/// Bundle: answers with the commits of the branch and of the branches
+/// `also` that `not` doesn't hold, as a bundle the stream carries after the
+/// answer.
+pub(crate) async fn bundle(dir: &Path, key: &str, branch: &str, also: &[String], not: &[String], send: &mut SendStream) {
+    let plain = plain_branch(branch) && also.len() <= FROM_HOME_MOST && also.iter().all(|name| plain_branch(name));
+    let made = if plain_key(key) && plain && not.iter().all(|id| commit_id(id)) {
         let file = temporary(dir, "bundle");
         match file {
             Ok(file) => {
@@ -136,6 +276,7 @@ pub(crate) async fn bundle(dir: &Path, key: &str, branch: &str, not: &[String], 
                     file.display().to_string(),
                     format!("refs/heads/{branch}"),
                 ];
+                args.extend(also.iter().map(|name| format!("refs/heads/{name}")));
                 args.extend(not.iter().map(|id| format!("^{id}")));
                 let made = tokio::task::spawn_blocking(move || {
                     let args: Vec<&str> = args.iter().map(String::as_str).collect();

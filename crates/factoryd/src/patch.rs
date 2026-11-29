@@ -155,6 +155,12 @@ pub(crate) struct Workspaces {
     /// or the Windows app, by its authority
     /// (`authority::strip_workspace_for`).
     strip: Option<crate::authority::Authority>,
+    /// What its asker's grants let it be sent, read again whenever they
+    /// change (`grants::Watcher`); None sends everything.
+    grants: Option<crate::grants::Watcher>,
+    /// Its grants changed since the session last looked
+    /// (`take_recut`).
+    recut: bool,
 }
 
 /// Workspaces held to go together.
@@ -179,6 +185,8 @@ impl Workspaces {
             deltas: Deltas::default(),
             tally: Tally::default(),
             strip: None,
+            grants: None,
+            recut: false,
         }
     }
 
@@ -187,6 +195,44 @@ impl Workspaces {
     pub(crate) fn stripped(mut self, authority: crate::authority::Authority) -> Self {
         self.strip = Some(authority);
         self
+    }
+
+    /// Sends only what `grants` lets it see, read again before each
+    /// frame whenever they change.
+    pub(crate) fn held_to(&mut self, grants: crate::grants::Watcher) {
+        self.grants = Some(grants);
+    }
+
+    /// Reads its grants again if they changed. What was held to go
+    /// together was cut to the grants before, so it goes no further.
+    fn regrant(&mut self) {
+        let Some(grants) = &mut self.grants else { return };
+        if !grants.refresh() {
+            return;
+        }
+        if let Some(pace) = &mut self.pace {
+            pace.held = None;
+        }
+        self.deltas.held = None;
+        self.recut = true;
+    }
+
+    /// What it may be sent now.
+    pub(crate) fn sees(&mut self) -> &crate::grants::Sees {
+        self.regrant();
+        self.grants.as_ref().map_or(&crate::grants::Sees::Everything, crate::grants::Watcher::sees)
+    }
+
+    /// Whether its grants changed since this was last asked: then the
+    /// whole state goes again, as it may see it now.
+    pub(crate) fn take_recut(&mut self) -> bool {
+        self.regrant();
+        std::mem::take(&mut self.recut)
+    }
+
+    /// Whether `body`, sent unasked, may go to this connection.
+    pub(crate) fn sends(&mut self, body: &Body) -> bool {
+        self.sees().sends(body)
     }
 
     /// Sends a Workspace at most once `every`, and what a model writes at
@@ -207,9 +253,14 @@ impl Workspaces {
     /// Workspace held before it, which shows what it did (the agent
     /// working, the queue taken), rather than a while after it.
     fn frames_at(&mut self, event: Bytes, now: std::time::Instant) -> Vec<Bytes> {
-        let event = match self.strip {
-            Some(authority) => stripped(event, authority),
-            None => event,
+        let strip = self.strip;
+        let event = match (self.sees(), strip) {
+            (crate::grants::Sees::Everything, None) => event,
+            (crate::grants::Sees::Everything, Some(authority)) => stripped(event, authority),
+            (sees, strip) => match allowed(event, sees, strip) {
+                Some(event) => event,
+                None => return Vec::new(),
+            },
         };
         let [held, event] = self.deltas.offer(event, now);
         let workspace = event.as_deref().filter(|event| persons_entry(event)).and_then(|_| self.release_at(now));
@@ -231,6 +282,7 @@ impl Workspaces {
     /// Everything held, to go now: the model's writing, and the Workspace as
     /// what changed since the last one sent, one patch.
     pub(crate) fn release(&mut self) -> Vec<Bytes> {
+        self.regrant();
         let now = std::time::Instant::now();
         let held = self.deltas.take(now);
         held.into_iter().chain(self.release_at(now)).collect()
@@ -238,6 +290,7 @@ impl Workspaces {
 
     /// What's held and due now.
     pub(crate) fn release_due(&mut self) -> Vec<Bytes> {
+        self.regrant();
         let now = std::time::Instant::now();
         let due = |at: Option<std::time::Instant>| at.is_some_and(|at| at <= now);
         let held = if due(self.deltas.due()) { self.deltas.take(now) } else { None };
@@ -423,6 +476,22 @@ fn stripped(frame: Bytes, authority: crate::authority::Authority) -> Bytes {
         crate::authority::strip_workspace_for(workspace, authority);
     }
     message.encode_to_vec().into()
+}
+
+/// `frame` if `sees` lets it go, a Workspace cut to what it allows and
+/// stripped for `strip`; None if it doesn't, or doesn't decode.
+fn allowed(frame: Bytes, sees: &crate::grants::Sees, strip: Option<crate::authority::Authority>) -> Option<Bytes> {
+    let mut message = ServerMessage::decode(frame).ok()?;
+    if !sees.sends(message.body.as_ref()?) {
+        return None;
+    }
+    if let Some(Body::Workspace(workspace)) = &mut message.body {
+        sees.cut(workspace);
+        if let Some(authority) = strip {
+            crate::authority::strip_workspace_for(workspace, authority);
+        }
+    }
+    Some(message.encode_to_vec().into())
 }
 
 /// Appends `next`'s text to `held`'s when it's more of the same entry, with

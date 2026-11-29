@@ -94,8 +94,8 @@ pub(crate) struct State {
     /// The membership as read: None until it's first read; it changes only
     /// when it's pinned.
     pinned: std::sync::Mutex<Option<Option<Membership>>>,
-    /// Whether the log said the membership can't be read, so it says it
-    /// once.
+    /// Whether the membership couldn't be read the last time, so the log
+    /// says it once, and its being read again tells the connections.
     unreadable_said: std::sync::atomic::AtomicBool,
 }
 
@@ -123,6 +123,9 @@ pub struct Membership {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Directory {
+    /// The organization's name.
+    #[serde(default)]
+    pub name: String,
     pub places: Vec<Listed>,
     #[serde(default)]
     pub relays: Vec<String>,
@@ -239,17 +242,36 @@ pub fn membership(factory: &Factory) -> Option<Membership> {
 /// when its record can't be read, which is asked again each time, so a
 /// Claktory that may be in one never acts as if it weren't.
 pub(crate) fn pinned(factory: &Factory) -> Result<Option<Membership>, Unreadable> {
+    pinned_within(factory, Duration::ZERO)
+}
+
+/// `pinned`, trying a read the database is busy or locked for again until
+/// `patience` is up: only where the thread may wait (`read_at_start`),
+/// never on the async threads, which answer unreadable at once instead.
+fn pinned_within(factory: &Factory, patience: Duration) -> Result<Option<Membership>, Unreadable> {
     if let Some(known) = crate::locking::lock(&factory.feed.pinned).clone() {
         return Ok(known);
     }
-    let read = read_membership(factory).map_err(|why| {
+    let read = read_membership(factory, patience).map_err(|why| {
         if !factory.feed.unreadable_said.swap(true, std::sync::atomic::Ordering::Relaxed) {
             tracing::error!(%why, "can't read which organization this Claktory belongs to: every request is refused until it can");
         }
         Unreadable
     })?;
     *crate::locking::lock(&factory.feed.pinned) = Some(read.clone());
+    // Connections that started while it couldn't be read were sent
+    // nothing: they see what they may again.
+    if factory.feed.unreadable_said.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        crate::grants::changed(factory);
+    }
     Ok(read)
+}
+
+/// Whether this Claktory is pinned to an organization, as last read,
+/// without reading the database: for a caller that mustn't wait on it.
+/// None while it hasn't been read.
+pub(crate) fn pinned_as_read(factory: &Factory) -> Option<bool> {
+    crate::locking::lock(&factory.feed.pinned).as_ref().map(Option::is_some)
 }
 
 /// The record of which organization this Claktory belongs to can't be
@@ -257,25 +279,24 @@ pub(crate) fn pinned(factory: &Factory) -> Result<Option<Membership>, Unreadable
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Unreadable;
 
-/// How long the record is waited for while another connection holds the
-/// database (busy or locked), as the store waits for a write: never
-/// counted as unreadable for that alone.
+/// How long the record is waited for at start while another connection
+/// holds the database (busy or locked), as the store waits for a write.
 const STORE_PATIENCE: Duration = Duration::from_secs(5);
 
 /// Reads which organization this Claktory belongs to at start, off the
 /// async threads, so requests find it known.
 pub(crate) async fn read_at_start(factory: &Arc<Factory>) {
     let factory = factory.clone();
-    let _ = tokio::task::spawn_blocking(move || pinned(&factory)).await;
+    let _ = tokio::task::spawn_blocking(move || pinned_within(&factory, STORE_PATIENCE)).await;
 }
 
-fn read_membership(factory: &Factory) -> Result<Option<Membership>, String> {
+fn read_membership(factory: &Factory, patience: Duration) -> Result<Option<Membership>, String> {
     let started = std::time::Instant::now();
     let row = loop {
         match membership_row(factory) {
             Err(error)
                 if matches!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
-                    && started.elapsed() < STORE_PATIENCE =>
+                    && started.elapsed() < patience =>
             {
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -400,6 +421,12 @@ pub(crate) fn wait_for_approval(factory: &Factory, device: &Key, email: &str, su
     .is_ok()
 }
 
+/// On the org Claktory, whether `device` waits for an admin or approval.
+pub(crate) fn is_waiting(factory: &Factory, device: &Key) -> bool {
+    let db = factory.store.db();
+    db.query_row("SELECT 1 FROM org_waiting WHERE device = ?1", [device.hex()], |_| Ok(())).optional().ok().flatten().is_some()
+}
+
 /// Tests: whether `org.enabled` is on now, as this Claktory read its
 /// settings.
 #[cfg(feature = "test-hooks")]
@@ -466,6 +493,11 @@ fn check(topic: &str, scope: &Scope, body: &serde_json::Value, publisher: Key) -
             let directory: Directory = serde_json::from_value(body.clone()).map_err(|_| wrong("a directory"))?;
             if directory.places.iter().any(|place| Key::from_hex(&place.id).is_none()) {
                 return Err(wrong("a directory: a place's id isn't an endpoint"));
+            }
+            if let Some(lookup) = &directory.lookup
+                && !lookup.parse::<url::Url>().is_ok_and(|url| claktory_lookup::allowed(&url))
+            {
+                return Err(format!("The directory's lookup \"{lookup}\" {}.", crate::config::NOT_A_LOOKUP));
             }
         }
         "people" => {
@@ -584,6 +616,15 @@ fn trust(membership: &Membership, here: Key, documents: &[Document]) -> Trust {
                     trust.addresses.insert(key, place.addresses.clone());
                 }
                 trust.relays = directory.relays;
+                // One that isn't https (or on the machine itself) is never
+                // asked, nor n0's in its place: none at all.
+                trust.lookup = directory.lookup.filter(|lookup| {
+                    let allowed = lookup.parse::<url::Url>().is_ok_and(|url| claktory_lookup::allowed(&url));
+                    if !allowed {
+                        tracing::warn!(%lookup, "the directory's lookup {}: none is used", crate::config::NOT_A_LOOKUP);
+                    }
+                    allowed
+                });
             }
             ("people", Scope::Everyone) => {
                 let Ok(people) = serde_json::from_value::<People>(document.body.clone()) else { continue };
@@ -633,6 +674,7 @@ pub(crate) fn apply(factory: &Arc<Factory>) {
     let (Some(membership), Some(here)) = (membership(factory), link::here(factory)) else { return };
     let documents = held(factory, &membership.org);
     link::set_trust(factory, trust(&membership, here, &documents));
+    crate::org::door::changed(factory);
 }
 
 /// The documents for `place` (its own and everyone's) newer than `have`
@@ -952,6 +994,7 @@ mod tests {
         assert_eq!(trust.claktories, HashSet::from([publisher]), "listed, not archived, not itself");
         assert_eq!(trust.addresses.get(&publisher), Some(&vec!["10.0.0.9:7600".to_owned()]), "the directory's addresses");
         assert_eq!(trust.relays, vec!["https://relay.example".to_owned()]);
+        assert_eq!(trust.lookup, None);
         assert_eq!(trust.people.get("ana@urcompany.com"), Some(&"1077".to_owned()));
         assert_eq!(trust.revoked_devices, HashSet::from([key(9)]));
         assert_eq!(
@@ -959,5 +1002,33 @@ mod tests {
             vec![Grant { who: ana, what: What::Bundle(Bundle::Owner), place: Place::Claktory(here) }],
             "only this Claktory's"
         );
+    }
+
+    #[test]
+    fn a_directorys_lookup_is_taken_only_over_https_or_on_the_machine_itself() {
+        let (org, publisher, here) = (key(7), key(1), key(2));
+        let membership = Membership { org, role: Role::Member, publisher, addresses: vec![], relays: vec![] };
+        let directory = |lookup: &str| serde_json::json!({"places": [], "relays": [], "lookup": lookup});
+        let read = |lookup: &str| {
+            let document = Document {
+                v: 1,
+                org: org.b64(),
+                topic: "directory".into(),
+                scope: Scope::Everyone,
+                version: 1,
+                iat: 0,
+                body: directory(lookup),
+            };
+            trust(&membership, here, &[document]).lookup
+        };
+        for lookup in ["https://lookup.example/pkarr", "http://127.0.0.1:7/pkarr"] {
+            assert_eq!(read(lookup), Some(lookup.to_owned()));
+            assert_eq!(check("directory", &Scope::Everyone, &directory(lookup), publisher), Ok(()));
+        }
+        for lookup in ["http://lookup.example/pkarr", "not a url"] {
+            assert_eq!(read(lookup), None, "{lookup}");
+            let refused = check("directory", &Scope::Everyone, &directory(lookup), publisher);
+            assert!(refused.as_ref().is_err_and(|why| why.contains("isn't an https URL")), "{lookup}: {refused:?}");
+        }
     }
 }

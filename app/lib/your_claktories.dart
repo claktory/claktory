@@ -10,6 +10,7 @@ import 'account.dart'
         PrivacyLink,
         accountSiteName,
         codeLength,
+        enterEmailWords,
         looksLikeEmail,
         openDeleteAccountPage;
 import 'backend.dart' show Backend;
@@ -117,7 +118,7 @@ String accountProblem(Object error, String service) {
   if (error is! AccountServiceError) return 'Something went wrong: $error';
   switch (error.code) {
     case 'invalid_email':
-      return 'Enter an email address, like you@example.com.';
+      return enterEmailWords;
     case 'wrong_code':
       return switch (error.attemptsLeft ?? 0) {
         0 => 'Too many tries. Get a new code.',
@@ -381,6 +382,14 @@ class _DeviceSignInFormState extends State<DeviceSignInForm> {
   void initState() {
     super.initState();
     _code.addListener(_codeChanged);
+    _email.addListener(_emailChanged);
+  }
+
+  /// A valid address typed or pasted: the error asking for one goes.
+  void _emailChanged() {
+    if (_error == enterEmailWords && looksLikeEmail(_email.text.trim())) {
+      setState(() => _error = null);
+    }
   }
 
   @override
@@ -441,7 +450,7 @@ class _DeviceSignInFormState extends State<DeviceSignInForm> {
   Future<void> _sendCode() async {
     final email = widget.email ?? _email.text.trim();
     if (!looksLikeEmail(email)) {
-      setState(() => _error = 'Enter an email address, like you@example.com.');
+      setState(() => _error = enterEmailWords);
       return;
     }
     final account = _account;

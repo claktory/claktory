@@ -1318,6 +1318,13 @@ const SHAPED: &[(&str, How)] = &[
     ("VaultState.recovery_key_made_on", How::Not("the name of the Claktory that made the account's recovery key")),
     ("VaultState.recovery_key_change_made_on", How::Not("the name of the Claktory that made a new account recovery key")),
     ("ShortcutBinding.keys", How::Not("the keys that go Back or Forward in the app, such as Primary+[")),
+    ("LookupUrl.url", How::Not("the address of the lookup the tunnel publishes to and asks, never a credential")),
+    ("ComputerRequest.host_key_type", How::Not("the kind of a host's public ssh key, such as ssh-ed25519")),
+    ("ComputerRequest.host_key_fingerprint", How::Not("the fingerprint of a host's public ssh key")),
+    ("ComputerRequest.secret_names", How::Not("the names of the secrets an agent's commands would use on a computer, never their values")),
+    ("SignUpRecord.secret_id", How::Not("the id of the login an account made on a site was kept as, never its value")),
+    ("SignUpRecord.secret_name", How::Not("the name of the login an account made on a site was kept as, never its value")),
+    ("SecretInfo.same_value_as", How::Not("the ids of the other secrets holding one of a secret's values, never a value")),
 ];
 
 /// Whether a field's name is shaped like a code, a key, digits, a token or
@@ -2640,6 +2647,9 @@ const UNGATED_PRODUCERS: &[(&str, usize)] = &[
     ("apps/mod.rs", 1),
     ("chats.rs", 1),
     ("command_cards.rs", 1),
+    // A computer request's outcome: Claktory's own words, with the person's
+    // comment as theirs, and ssh's words cut of the join code.
+    ("computers/requests.rs", 1),
     ("connection.rs", 1),
     ("connectors/proposals.rs", 3),
     ("errands/code.rs", 4),

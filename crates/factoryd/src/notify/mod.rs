@@ -323,6 +323,10 @@ struct Data {
     /// The connections whose apps show notifications: as their platform
     /// (`shows_notifications`) until they say (`Presence::set_permission`).
     showing: BTreeSet<u64>,
+    /// The connections whose grants don't let them be sent a Notify
+    /// (`Presence::set_hears`): never in use, nor showing one, for what
+    /// waits on the person.
+    deaf: BTreeSet<u64>,
     /// What each device last said of its notifications (item 13), by
     /// device id, since Claktory started.
     permissions: HashMap<String, v1::NotificationPermission>,
@@ -518,6 +522,7 @@ impl Presence {
     /// SetActive.
     pub(crate) fn set_active(&self, active: bool) {
         let mut data = lock(&self.data);
+        let active = active && !data.deaf.contains(&self.id);
         let Some((device, was)) = data.connections.get_mut(&self.id) else { return };
         let was = std::mem::replace(was, active);
         if was && !active {
@@ -540,7 +545,7 @@ impl Presence {
         let Some((device, _)) = data.connections.get(&self.id) else { return false };
         let device = device.clone();
         let before = data.permissions.insert(device, permission);
-        if permission == v1::NotificationPermission::Allowed {
+        if permission == v1::NotificationPermission::Allowed && !data.deaf.contains(&self.id) {
             data.showing.insert(self.id);
         } else {
             data.showing.remove(&self.id);
@@ -549,10 +554,29 @@ impl Presence {
     }
 }
 
+impl Presence {
+    /// Whether its grants let it be sent a Notify. A connection that can't
+    /// isn't someone using Claktory, for holding back pushes, nor an app
+    /// that showed one.
+    pub(crate) fn set_hears(&self, hears: bool) {
+        let mut data = lock(&self.data);
+        if hears {
+            data.deaf.remove(&self.id);
+            return;
+        }
+        data.deaf.insert(self.id);
+        data.showing.remove(&self.id);
+        if let Some((_, active)) = data.connections.get_mut(&self.id) {
+            *active = false;
+        }
+    }
+}
+
 impl Drop for Presence {
     fn drop(&mut self) {
         let mut data = lock(&self.data);
         data.showing.remove(&self.id);
+        data.deaf.remove(&self.id);
         if let Some((device, true)) = data.connections.remove(&self.id) {
             data.last_active.insert(device, now_ms());
         }
@@ -841,6 +865,7 @@ fn waiting_keys(workspace: &v1::Workspace) -> BTreeSet<String> {
 /// What changed since the last Workspace that notifies.
 fn changes(data: &mut Data, factory: &Factory, inner: &Inner, settings: &NotificationsConfig, workspace: &v1::Workspace) -> Vec<Note> {
     let mut notes = Vec::new();
+    let answered = crate::held::Answered::now(factory);
     let mut agents = HashMap::new();
     for agent in &workspace.agents {
         let Some(transcript) = inner.agents.get(&agent.id).and_then(|runtime| runtime.transcript.as_ref()) else { continue };
@@ -880,7 +905,7 @@ fn changes(data: &mut Data, factory: &Factory, inner: &Inner, settings: &Notific
         if !working {
             seen.looked = transcript.len();
         }
-        (seen.waiting, seen.working) = (waiting, working);
+        (seen.waiting, seen.working) = (answered.seen(&agent.id, &seen.waiting, &waiting), working);
         agents.insert(agent.id.clone(), seen);
     }
     data.agents = agents;
@@ -898,7 +923,8 @@ fn changes(data: &mut Data, factory: &Factory, inner: &Inner, settings: &Notific
                 notes.push(note);
             }
         }
-        pipes.insert(pipe.id.clone(), waiting);
+        let seen = data.pipes.get(&pipe.id).map(|seen| answered.pipe_seen(&pipe.id, seen, &waiting));
+        pipes.insert(pipe.id.clone(), seen.unwrap_or(waiting));
     }
     data.pipes = pipes;
 
@@ -916,7 +942,8 @@ fn changes(data: &mut Data, factory: &Factory, inner: &Inner, settings: &Notific
                 notes.push(note);
             }
         }
-        chats.insert(chat.id.clone(), waiting);
+        let seen = data.chats.get(&chat.id).map(|seen| answered.seen(&chat.id, seen, &waiting));
+        chats.insert(chat.id.clone(), seen.unwrap_or(waiting));
     }
     data.chats = chats;
 

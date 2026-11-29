@@ -419,10 +419,10 @@ struct AskArgs {
 
 /// Records the agent's question, or says why not. The result names it, so
 /// its conversation shows it after the call.
-/// What the person writes on a card, as it's kept and shown: every
-/// secret's value in it hidden, as in their messages.
-fn hidden(factory: &Factory, text: &str) -> String {
-    factory.redaction.redact(text)
+/// What the person writes on `agent`'s card, as it's kept and shown:
+/// every secret's value in it hidden, as in their messages.
+fn hidden(factory: &Factory, agent: &str, text: &str) -> String {
+    factory.hiding_to(agent).redact(text).into_owned()
 }
 
 /// What `agent` writes on a card, as it's kept and read back: hidden as
@@ -1499,7 +1499,7 @@ async fn answer_card(factory: &Arc<Factory>, request: &v1::AnswerAsk, device: &s
     // Dismissing, the text is the person's optional comment.
     let state = if dismiss { "dismissed" } else { "answered" };
     // A code card keeps no code: it's in the page now.
-    let answer = if code.is_some() && !dismiss { String::new() } else { hidden(factory, text) };
+    let answer = if code.is_some() && !dismiss { String::new() } else { hidden(factory, agent, text) };
     let decided = now_ms();
     // Kept only if nothing answered or changed it meanwhile.
     let claimed = factory.store.db().execute(
@@ -2536,7 +2536,7 @@ fn resolve(factory: &Arc<Factory>, agent: &str, request: &v1::AnswerAsk, mut ask
     if ask.thread.is_empty() {
         return Err(RequestError::Ask("Only a request talked over with its agent can be resolved: answer or dismiss it.".to_owned()));
     }
-    let comment = hidden(factory, request.text.trim());
+    let comment = hidden(factory, agent, request.text.trim());
     // Files with it (#511), kept with their comment.
     let attachments = factory.attachments(agent, &request.attachments)?;
     let stored = Some(&attachments).filter(|list| !list.is_empty()).and_then(|list| serde_json::to_string(list).ok());
@@ -2960,7 +2960,7 @@ fn step(factory: &Arc<Factory>, agent: &str, request: &v1::AnswerAsk, mut ask: R
     }
     let before = serde_json::to_string(&ask.steps).unwrap_or_default();
     let now = now_ms();
-    let comment = hidden(factory, request.text.trim());
+    let comment = hidden(factory, agent, request.text.trim());
     // Files with the step (#511), kept on it, and as the card's latest
     // answer, as its comment is, for its agent to answer on.
     let attachments = factory.attachments(agent, &request.attachments)?;

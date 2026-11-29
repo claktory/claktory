@@ -43,6 +43,13 @@ regexTarget = "match"
 regexes = ['''^/Users/matt$''']
 
 [[rules.allowlists]]
+description = "The computer request card's tests (app/test/computer_request_card_test.dart since 92bd5cc44, app/test/computer_request_shots_test.dart since f529b6906): a made-up /Users/matt home in the sample request's ssh identity files and repository paths, not this machine's home, nothing real behind it; new fixtures use /Users/me"
+condition = "AND"
+paths = ['''^app/test/computer_request_(card|shots)_test\.dart$''']
+regexTarget = "match"
+regexes = ['''^/Users/matt$''']
+
+[[rules.allowlists]]
 description = "The Map tests' made-up home folder in the fixture's sample paths (workspace, projects, factory.db): not this machine's home, nothing real behind it; new fixtures use /Users/me"
 condition = "AND"
 paths = ['''^app/test/map_fixture\.dart$''']
@@ -251,3 +258,17 @@ paths = ['''^coordination/copy/site/release-gate\.md$''']
 description = "The redactor test's armor alone (crates/factory-agent/src/secrets.rs, since eb210cd2a): the sentence 'ssh-keygen wrote -----BEGIN OPENSSH PRIVATE KEY----- to id_ed25519', which checks that the armor line as tools print it about a key isn't hidden; no key follows it. gitleaks' private-key match runs on from it to the next armor in the file, so only its start is pinned"
 regexTarget = "secret"
 regexes = ['''^-----BEGIN OPENSSH PRIVATE KEY----- to id_ed25519";\n''']
+
+# Stripe's public documentation example key (sk_test_4eC39HqLyjWDarjtT1zdp7dc)
+# with its prefix made sk_live_: a made-up value a test puts in the vault as a
+# secret the agent wasn't given. It opens no account.
+[[rules]]
+id = "stripe-access-token"
+
+[[rules.allowlists]]
+description = "save_as's guessing test as 4941172e9 added it (crates/factoryd/tests/all/save_as.rs): Stripe's public documentation example key, made sk_live_, as a sample vault value: that exact value, in that file, in that commit only; the test has used a value matching no provider since"
+condition = "AND"
+commits = ["4941172e9804d8ce0818045a26424bf4b23bcfc0"]
+paths = ['''^crates/factoryd/tests/all/save_as\.rs$''']
+regexTarget = "secret"
+regexes = ['''^sk_live_4eC39HqLyjWDarjtT1zdp7dc$''']

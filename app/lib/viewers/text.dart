@@ -299,8 +299,13 @@ class TextWheel extends InheritedWidget {
 
 /// What a phone's whole-screen page leaves at its foot for the home
 /// indicator, for the text to scroll clear of; nothing elsewhere.
-double _footInset(BuildContext context) =>
+double _screenFoot(BuildContext context) =>
     ViewerScreen.wholeOf(context) ? MediaQuery.paddingOf(context).bottom : 0;
+
+/// [_screenFoot], and the room the comments' cards need after the text
+/// ([CommentsInset.bottom]).
+double _footInset(BuildContext context) =>
+    _screenFoot(context) + CommentsInset.bottomOf(context);
 
 /// Whether a link's words are at [global]: a tap there opens it.
 bool _linkAt(BuildContext context, Offset global) {
@@ -918,16 +923,35 @@ class _FormattedTextState extends State<_FormattedText>
     final comments = widget.comments;
     if (comments == null) return;
     comments.yOf = yOf;
+    comments.yOfEnd = _yOfEnd;
     comments.reveal = _reveal;
     comments.rectOfRange = rectOf;
     comments.scrollBy = _scrollBy;
   }
+
+  /// Where the text and the padding after it end, in [viewer]'s box,
+  /// without the comments' room.
+  double? _yOfEnd() {
+    final box = viewer.currentContext?.findRenderObject();
+    final scrolled = _scrolled.currentContext?.findRenderObject();
+    if (box is! RenderBox || scrolled is! RenderBox || !scrolled.hasSize) {
+      return null;
+    }
+    final bottom = scrolled
+        .localToGlobal(Offset(0, scrolled.size.height), ancestor: box)
+        .dy;
+    return bottom + Space.l + _screenFoot(context);
+  }
+
+  /// What scrolls: the text, what leads it and what follows it.
+  final _scrolled = GlobalKey();
 
   @override
   void dispose() {
     final comments = widget.comments;
     comments?.removeListener(_commentsChanged);
     if (comments?.yOf == yOf) comments?.yOf = null;
+    if (comments?.yOfEnd == _yOfEnd) comments?.yOfEnd = null;
     if (comments?.rectOfRange == rectOf) comments?.rectOfRange = null;
     if (comments?.scrollBy == _scrollBy) comments?.scrollBy = null;
     TextWheel.detach(_wheel, _scroll);
@@ -1100,6 +1124,7 @@ class _FormattedTextState extends State<_FormattedText>
       ),
       // Selected where the pointer is at any zoom.
       child: ScrolledSelection(
+        key: _scrolled,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -1383,9 +1408,19 @@ class _NumberedTextState extends State<_NumberedText>
     final comments = widget.comments;
     if (comments == null) return;
     comments.yOf = _yOf;
+    comments.yOfEnd = _yOfEnd;
     comments.reveal = _reveal;
     comments.rectOfRange = _rectOf;
     comments.scrollBy = _scrollBy;
+  }
+
+  /// Where the last line (and the note after it) and the padding after
+  /// them end, without the comments' room.
+  double? _yOfEnd() {
+    if (_starts.isEmpty) return null;
+    final scrolled = _down.hasClients ? _down.offset : 0.0;
+    final rows = _lines.length + (widget.note == null ? 0 : 1);
+    return 2 * _padding + rows * _lineHeight + _screenFoot(context) - scrolled;
   }
 
   /// A line not laid out (scrolled away) is still where its number says:
@@ -1429,6 +1464,7 @@ class _NumberedTextState extends State<_NumberedText>
   void dispose() {
     final comments = widget.comments;
     if (comments?.yOf == _yOf) comments?.yOf = null;
+    if (comments?.yOfEnd == _yOfEnd) comments?.yOfEnd = null;
     if (comments?.rectOfRange == _rectOf) comments?.rectOfRange = null;
     if (comments?.scrollBy == _scrollBy) comments?.scrollBy = null;
     widget.find.marks.removeListener(_marked);

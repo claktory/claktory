@@ -27,11 +27,15 @@ pub(crate) mod checkouts;
 mod checks;
 pub(crate) mod files;
 pub(crate) mod held;
+mod hostkeys;
 pub(crate) mod moves;
-mod repos;
+pub(crate) mod ops;
+pub(crate) mod repos;
+pub(crate) mod requests;
 pub(crate) mod resources;
 mod runs;
 pub(crate) mod ssh;
+mod update;
 pub mod wire;
 pub mod worker;
 
@@ -134,7 +138,44 @@ struct State {
     twice: HashSet<String>,
     /// Agents moving between computers, and those whose move failed.
     moving: HashMap<String, v1::Placement>,
+    /// Why a computer's last update didn't take, as its worker said, until
+    /// it's connected on this version.
+    update_failed: HashMap<String, String>,
+    /// What each computer's worker said of itself when it last connected
+    /// since Claktory started.
+    said: HashMap<String, Said>,
+    /// The computers updating themselves now: the version, and since when.
+    /// Kept through the moment they're offline starting again on it.
+    updating: HashMap<String, (String, i64)>,
+    /// Tasks' ends workers reported before home heard the tasks start
+    /// (`hold_early`).
+    early: Vec<Early>,
 }
+
+/// A task's end a worker reported before home heard it start.
+struct Early {
+    computer: String,
+    agent: String,
+    finished: wire::Finished,
+    at: i64,
+}
+
+/// How long a task's end reported early waits for its start, and how many
+/// wait for each computer at most.
+const EARLY_KEPT_MS: i64 = 60_000;
+const EARLY_MOST: usize = 32;
+
+/// What a worker says of itself in its hello.
+struct Said {
+    version: String,
+    updates: bool,
+    files: u32,
+    git: u32,
+}
+
+/// How long a computer shows it's updating, at most: one that doesn't
+/// come back by then is just offline.
+const UPDATING_SHOWN_MS: i64 = 10 * 60 * 1000;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Row {
@@ -266,6 +307,7 @@ impl Computers {
                 .map(|row| {
                     let waiting = state.joins.get(&row.id).filter(|join| join.expires > now);
                     let live = state.live.get(&row.id);
+                    let said = state.said.get(&row.id);
                     let (machine, sampled_ms) = if live.is_some() { resources::last(factory, &row.id) } else { (None, 0) };
                     let (ssh_joining, ssh_error) = if row.key.is_empty() { ssh::shown(factory, &row.id) } else { (false, String::new()) };
                     let (computer_state, problem) = match (row.key.is_empty(), waiting, live) {
@@ -289,6 +331,22 @@ impl Computers {
                         sampled_ms,
                         ssh_joining,
                         ssh_error,
+                        updating_to: state
+                            .updating
+                            .get(&row.id)
+                            .filter(|(_, since)| now - since < UPDATING_SHOWN_MS)
+                            .map(|(version, _)| version.clone())
+                            .unwrap_or_default(),
+                        update_failed: state.update_failed.get(&row.id).cloned().unwrap_or_default(),
+                        update_command: live
+                            .filter(|live| {
+                                live.problem == v1::ComputerProblem::OlderVersion
+                                    && (!said.is_some_and(|said| said.updates) || state.update_failed.contains_key(&row.id))
+                            })
+                            .map(|_| update_command())
+                            .unwrap_or_default(),
+                        version: said.map(|said| said.version.clone()).unwrap_or_default(),
+                        updates_itself: said.is_some_and(|said| said.updates),
                     }
                 })
                 .collect()
@@ -319,6 +377,55 @@ impl Computers {
     /// The computer each agent is placed on, for the Workspace.
     pub(crate) fn placements(&self, factory: &Factory) -> HashMap<String, String> {
         self.with(factory, |state, _| state.placements.clone())
+    }
+
+    /// The file operations `computer`'s worker takes (`ops::FILES`), as it
+    /// said when it last connected; 0 until then.
+    pub(crate) fn files_there(&self, factory: &Factory, computer: &str) -> u32 {
+        self.with(factory, |state, _| state.said.get(computer).map_or(0, |said| said.files))
+    }
+
+    /// Keeps a task's end that `computer`'s worker reported before home heard
+    /// the task start, and None; else gives it back. The start comes on its
+    /// call's stream and the end on a stream of its own, each handled as it
+    /// comes, so a task that ends at once can be told first. Checked and
+    /// kept in one hold of the computers' lock, which `take_early` takes
+    /// after the start is recorded, so an end is never kept after its
+    /// start looked for it.
+    pub(crate) fn hold_early(&self, factory: &Factory, computer: &str, agent: &str, finished: wire::Finished) -> Option<wire::Finished> {
+        let now = now_ms();
+        self.with(factory, |state, _| {
+            let started = factory.store.tasks(Some(agent), 0).map_or(true, |rows| rows.iter().any(|row| row.task == finished.id));
+            if started {
+                return Some(finished);
+            }
+            state.early.retain(|early| now - early.at < EARLY_KEPT_MS);
+            if state.early.iter().filter(|early| early.computer == computer).count() >= EARLY_MOST
+                && let Some(oldest) = state.early.iter().position(|early| early.computer == computer)
+            {
+                state.early.remove(oldest);
+            }
+            state.early.push(Early { computer: computer.to_owned(), agent: agent.to_owned(), finished, at: now });
+            None
+        })
+    }
+
+    /// The end of `agent`'s task `task` on `computer`, if it came before
+    /// its start was recorded (`hold_early`).
+    pub(crate) fn take_early(&self, factory: &Factory, computer: &str, agent: &str, task: &str) -> Option<wire::Finished> {
+        let now = now_ms();
+        self.with(factory, |state, _| {
+            state.early.retain(|early| now - early.at < EARLY_KEPT_MS);
+            let found =
+                state.early.iter().position(|early| early.computer == computer && early.agent == agent && early.finished.id == task)?;
+            Some(state.early.remove(found).finished)
+        })
+    }
+
+    /// What `computer`'s worker does with branches besides main
+    /// (`repos::BRANCHES`), as it said when it last connected; 0 until then.
+    pub(crate) fn git_there(&self, factory: &Factory, computer: &str) -> u32 {
+        self.with(factory, |state, _| state.said.get(computer).map_or(0, |said| said.git))
     }
 
     /// The computer `id`, as agents placed there see it.
@@ -366,7 +473,7 @@ impl Computers {
                 return Err(Offline::Removed);
             }
             match state.live.get(computer) {
-                Some(live) if live.problem == v1::ComputerProblem::None => Ok(live.connection.clone()),
+                Some(live) if usable(live.problem) => Ok(live.connection.clone()),
                 Some(_) => Err(Offline::OtherVersion),
                 None => Err(Offline::Away),
             }
@@ -383,7 +490,7 @@ impl Computers {
             let row = rows.iter().find(|row| &row.id == computer)?;
             let why = match state.live.get(computer) {
                 Some(live) if live.connection.close_reason().is_some() => Offline::Away,
-                Some(live) if live.problem == v1::ComputerProblem::None => return None,
+                Some(live) if usable(live.problem) => return None,
                 Some(_) => Offline::OtherVersion,
                 None => Offline::Away,
             };
@@ -410,8 +517,16 @@ impl Computers {
     }
 }
 
+/// Whether a worker with `problem` runs calls: on this version, or an
+/// older one until it's updated (what's newer than it is refused by name,
+/// at its request). One newer than this Claktory waits for it to update.
+fn usable(problem: v1::ComputerProblem) -> bool {
+    problem != v1::ComputerProblem::NewerVersion
+}
+
 /// `computer`'s worker is connected again, authenticated with its pinned
-/// key and on this version: the agents waiting for it carry on. Called with
+/// key and on a version that runs calls (`usable`): the agents waiting for
+/// it carry on. Called with
 /// no lock held.
 pub(crate) fn came_back(factory: &Arc<Factory>, computer: &str) {
     tracing::info!(computer, "a computer is back: its agents waiting for it carry on");
@@ -434,7 +549,8 @@ pub(crate) struct There {
 pub(crate) enum Offline {
     /// Not connected now: it may come back.
     Away,
-    /// Connected, but running another version until it updates.
+    /// Connected, but on a newer version than this Claktory, until this
+    /// one is updated too.
     OtherVersion,
     /// Removed meanwhile.
     Removed,
@@ -478,6 +594,10 @@ fn load(factory: &Factory) -> rusqlite::Result<(Vec<Row>, HashMap<String, String
     Ok((rows, placements))
 }
 
+/// What names this computer, Claktory's own, where a computer's id would
+/// (`home:` before a path).
+pub(crate) const HOME: &str = "home";
+
 /// An id for a computer named `name`, unlike every one in `rows`.
 fn new_id(name: &str, rows: &[Row]) -> String {
     let mut slug: String = name
@@ -492,7 +612,9 @@ fn new_id(name: &str, rows: &[Row]) -> String {
     slug.truncate(30);
     let slug = slug.trim_end_matches('-').to_owned();
     let base = if slug.is_empty() { "computer".to_owned() } else { slug };
-    let taken = |id: &str| rows.iter().any(|row| row.id == id);
+    // `home:` names this computer's files, and `c:` is a drive's: neither is
+    // ever a computer's id.
+    let taken = |id: &str| id == HOME || id.len() < 2 || rows.iter().any(|row| row.id == id);
     if !taken(&base) {
         return base;
     }
@@ -596,11 +718,43 @@ pub fn forge_task_started_for_test(factory: &Arc<Factory>, computer: &str, agent
     calls::forge_task_started(factory, computer, agent, id, command, log)
 }
 
+/// Tests: `computer`'s worker reports that `agent`'s task `id` ended.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn report_task_finished_for_test(factory: &Arc<Factory>, computer: &str, agent: &str, id: &str) {
+    let finished = wire::Finished {
+        id: id.to_owned(),
+        command: String::new(),
+        log: PathBuf::new(),
+        status: "exit 0".to_owned(),
+        tail: "done".to_owned(),
+        seconds: Some(0.1),
+    };
+    calls::task_finished(factory, computer, agent, finished);
+}
+
 /// Tests: which link `computer` has now, if any.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub fn link_for_test(factory: &Arc<Factory>, computer: &str) -> Option<usize> {
     factory.computers.with(factory, |state, _| state.live.get(computer).map(|live| live.connection.stable_id()))
+}
+
+/// Tests: a file operation (`ops::FilesCall`, as JSON) run on `computer`
+/// for `asker`, and its answer (`ops::FilesReply`, as JSON).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub async fn files_for_test(factory: &Arc<Factory>, computer: &str, call: serde_json::Value) -> serde_json::Value {
+    let call: ops::FilesCall = serde_json::from_value(call).expect("a file operation");
+    serde_json::to_value(ops::ask(factory, computer, &call).await).expect("an answer")
+}
+
+/// Tests: `computer`'s worker says it's updating to `version`, or why that
+/// didn't take.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn worker_updating_for_test(factory: &Arc<Factory>, computer: &str, version: &str, failed: Option<&str>) {
+    updating(factory, computer, version, failed);
 }
 
 /// Tests: how long a tool call held mid-run waits for its computer.
@@ -656,6 +810,9 @@ pub(crate) fn remove(factory: &Arc<Factory>, id: &str) -> Result<(), RequestErro
         state.placements.retain(|_, computer| computer != id);
         state.joins.remove(id);
         state.told.remove(id);
+        state.said.remove(id);
+        state.updating.remove(id);
+        state.update_failed.remove(id);
         Ok((row, state.live.remove(id), placed))
     })?;
     let (row, live, placed) = removed;
@@ -743,6 +900,8 @@ pub(crate) async fn serve(connection: Connection, factory: Weak<Factory>) {
                 }
             }),
             wire::Report::TaskFinished { agent, finished } => calls::task_finished(&strong, &computer, &agent, finished),
+            wire::Report::Updating { version } => updating(&strong, &computer, &version, None),
+            wire::Report::UpdateFailed { version, why } => updating(&strong, &computer, &version, Some(&why)),
         }
         let _ = wire::write(&mut send, &serde_json::json!({})).await;
         let _ = send.finish();
@@ -768,6 +927,34 @@ pub(crate) async fn serve(connection: Connection, factory: Weak<Factory>) {
     }
 }
 
+/// `computer`'s worker said it's updating to `version`, or why that
+/// didn't take: shown on the computer.
+fn updating(factory: &Arc<Factory>, computer: &str, version: &str, failed: Option<&str>) {
+    let version = crate::update::plain(version).then(|| version.to_owned());
+    factory.computers.with(factory, |state, _| {
+        match (&version, failed) {
+            (Some(version), None) => state.updating.insert(computer.to_owned(), (version.clone(), now_ms())),
+            _ => state.updating.remove(computer),
+        };
+        if let Some(why) = failed {
+            let why: String = why.chars().filter(|c| !c.is_control() && !shown_badly(*c)).take(300).collect();
+            state.update_failed.insert(computer.to_owned(), why);
+        }
+    });
+    match failed {
+        Some(why) => tracing::warn!(computer, ?version, why, "a computer's update didn't take"),
+        None => tracing::info!(computer, ?version, "a computer is updating itself"),
+    }
+    factory.broadcast_workspace(&factory.lock());
+}
+
+/// The line the person runs on a computer whose worker doesn't update
+/// itself, to update it to this Claktory's version.
+fn update_command() -> String {
+    let version = crate::update::VERSION;
+    format!("bash -c \"$(curl -fsSL https://claktory.com/install.sh)\" -- --worker-update {version}")
+}
+
 /// Home's answer to a worker's hello on `connection`, from `key`: in as its
 /// pinned computer, or by its join code; refused otherwise.
 fn welcome(factory: &Arc<Factory>, key: &str, hello: &wire::Hello, connection: &Connection) -> wire::Welcome {
@@ -791,20 +978,28 @@ fn welcome(factory: &Arc<Factory>, key: &str, hello: &wire::Hello, connection: &
         let at = match (&hello.join, rows.iter().position(|row| row.key == key)) {
             (_, Some(at)) => at,
             (Some(join), None) => {
-                let Some(at) = rows.iter().position(|row| row.id == join.computer) else { return Err(None) };
+                let Some(at) = rows.iter().position(|row| row.id == join.computer) else { return Err(Turned::Code(None)) };
                 let given = B64.decode(&join.token).unwrap_or_default();
                 let waiting = state.joins.get(&join.computer).filter(|waiting| waiting.expires > now);
                 let fits = waiting.is_some_and(|waiting| constant_eq(&waiting.token, &given)) && rows[at].key.is_empty();
                 if !fits {
-                    return Err(Some(Box::new(rows[at].clone())));
+                    return Err(Turned::Code(Some(Box::new(rows[at].clone()))));
                 }
                 state.joins.remove(&join.computer);
                 rows[at].key = key.to_owned();
                 rows[at].role = wire::ROLE_WORKER.to_owned();
                 at
             }
-            (None, None) => return Err(None),
+            (None, None) => return Err(Turned::Code(None)),
         };
+        // Where its agents' folders are is fixed when it joins: paths there
+        // are named by it, so a hello can't move it.
+        if hello.join.is_none() && !rows[at].root.is_empty() && rows[at].root != reported_now.2 {
+            return Err(Turned::Moved(rows[at].name.clone()));
+        }
+        if hello.trial && hello.join.is_none() {
+            return Ok((rows[at].clone(), false));
+        }
         let row = &mut rows[at];
         (row.os, row.host_name, row.root) = reported_now.clone();
         row.last_seen = now;
@@ -818,7 +1013,13 @@ fn welcome(factory: &Arc<Factory>, key: &str, hello: &wire::Hello, connection: &
         {
             before.connection.close(0u32.into(), b"connected again");
         }
-        Ok((row.clone(), problem == v1::ComputerProblem::None))
+        if problem == v1::ComputerProblem::None {
+            state.update_failed.remove(&row.id);
+        }
+        state.updating.remove(&row.id);
+        let version = if crate::update::plain(&hello.version) { hello.version.chars().take(64).collect() } else { String::new() };
+        state.said.insert(row.id.clone(), Said { version, updates: hello.updates, files: hello.files, git: hello.git });
+        Ok((row.clone(), usable(problem)))
     });
     match joined {
         Ok((row, live_now)) => {
@@ -829,22 +1030,41 @@ fn welcome(factory: &Arc<Factory>, key: &str, hello: &wire::Hello, connection: &
             if let Err(error) = kept {
                 tracing::error!(%error, computer = %row.id, "could not keep a computer's worker");
             }
-            tracing::info!(computer = %row.id, "a computer's worker connected");
+            match hello.trial {
+                true => tracing::info!(computer = %row.id, "a computer's new worker connected for its trial"),
+                false => tracing::info!(computer = %row.id, "a computer's worker connected"),
+            }
             factory.broadcast_workspace(&factory.lock());
             if live_now {
+                calls::stop_taken_back(factory, &row.id);
                 came_back(factory, &row.id);
             }
             let update_to = (hello.version != crate::update::VERSION).then(|| crate::update::VERSION.to_owned());
             wire::Welcome::Joined { computer: row.id, name: row.name, version: crate::update::VERSION.to_owned(), update_to }
         }
-        Err(tried) => {
+        Err(Turned::Code(tried)) => {
             if let Some(row) = tried {
                 tracing::warn!(computer = %row.id, "a worker tried to join with a code that's wrong, spent or expired: refused");
                 tell_tried(factory, &row);
             }
             refused(CODE_DOESNT_WORK, false)
         }
+        Err(Turned::Moved(name)) => {
+            tracing::warn!(computer = %name, "a computer's worker said its folder is somewhere else now: refused");
+            refused(
+                &format!("This worker's folder isn't where it was when {name} joined. Remove {name} in Claktory, then add it again."),
+                false,
+            )
+        }
     }
+}
+
+/// Why a worker's hello isn't let in.
+enum Turned {
+    /// Its join code doesn't work: the computer it named, if any.
+    Code(Option<Box<Row>>),
+    /// It says its folder moved since it joined (the computer's name).
+    Moved(String),
 }
 
 /// Tells the person, once a computer, that a join code was tried for it
@@ -930,5 +1150,6 @@ mod tests {
         assert_eq!(new_id("Pericolo's box", &rows), "pericolo-s-box");
         assert_eq!(new_id("Build box", &rows), "build-box-3");
         assert_eq!(new_id("☃", &rows), "computer");
+        assert_eq!((new_id("Home", &rows), new_id("P", &rows)), ("home-2".to_owned(), "p-2".to_owned()));
     }
 }

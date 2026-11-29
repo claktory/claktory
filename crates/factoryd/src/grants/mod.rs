@@ -5,18 +5,20 @@
 //!
 //! A personal Claktory has one grant, implicit: its owner holds `all` on
 //! it, and its paired devices are the owner's, so every request a person
-//! sends is allowed exactly as before grants. An organization's Claktories
-//! will take theirs from the organization's signed documents; until then
-//! (and until each connection's Workspace is built from its permissions),
-//! `all` is the only bundle that takes effect.
+//! sends is allowed exactly as before grants. An organization's Claktory
+//! takes its grants from the organization's signed documents. What a
+//! connection is sent is built from its grants too (`workspace`).
 //!
-//! Off unless `org.enabled` in config.json: then nothing here is asked.
+//! On a Claktory in no organization, off unless `org.enabled` in
+//! config.json: then nothing here is asked.
 
 mod messages;
+mod workspace;
 
 use claktory_link::{Key, Place, Principal};
 
 pub use messages::{permission_of, personal_only};
+pub(crate) use workspace::{Sees, Watcher, hears};
 
 /// What a request needs. Each ClientMessage needs exactly one
 /// (`permission_of`).
@@ -36,7 +38,7 @@ pub enum Permission {
     /// Install an update.
     Updates,
     /// The Claktory's own account, its vault's passphrase and recovery
-    /// key, moves, and agents' containment.
+    /// key, moves, agents' containment, and the machine it runs on.
     Custody,
     MemberAppRead,
     MemberAppWrite,
@@ -134,8 +136,8 @@ pub enum Bundle {
     All,
     /// An organization's Claktory's owner: everything but the member app's
     /// writes, devices (the organization's), updates (the admin's) and the
-    /// Claktory's custody (its account, moves, recovery and containment:
-    /// the organization's).
+    /// Claktory's custody (its account, moves, recovery, containment and
+    /// the machine: the organization's).
     Owner,
     /// As the owner, but without adding or removing providers.
     Visitor,
@@ -236,6 +238,14 @@ impl GrantSet {
         if granted { Decision::Allowed } else { Decision::NotGranted }
     }
 
+    /// Whether `who` holds the `all` bundle at `place`: a personal
+    /// Claktory's owner, on it.
+    pub fn holds_all(&self, who: &Principal, place: &Place) -> bool {
+        self.grants.iter().any(|grant| {
+            grant.who == *who && grant.place != Place::Org && grant.place.covers(place) && grant.what == What::Bundle(Bundle::All)
+        })
+    }
+
     /// As `may`, counting only grants that name `permission` itself, not
     /// a bundle that holds it.
     pub fn names(&self, who: &Principal, permission: Permission, place: &Place) -> Decision {
@@ -261,8 +271,34 @@ pub enum Asker {
     Owner,
     /// A device of an organization's person, let in by its pass
     /// (`crate::org::members`): that person. What only the person may do
-    /// (`crate::authority::Class::Person`) needs a grant that names it.
+    /// (what `crate::authority::local_may` doesn't allow the Windows app:
+    /// the boundary set, approving a pipe's wider grants, turning an
+    /// agent's browser on) needs a grant that names it.
     Person(Principal),
+}
+
+/// Whether the grants in force changed, for the connections to see what
+/// they may again (`watch`).
+#[derive(Debug)]
+pub(crate) struct State {
+    changed: tokio::sync::watch::Sender<u64>,
+}
+
+impl Default for State {
+    fn default() -> State {
+        State { changed: tokio::sync::watch::Sender::new(0) }
+    }
+}
+
+/// After the grants or the people in force changed: every connection works
+/// out again what it may see.
+pub(crate) fn changed(factory: &crate::Factory) {
+    factory.grants.changed.send_modify(|count| *count = count.wrapping_add(1));
+}
+
+/// Wakes whenever `changed` is.
+pub(crate) fn watch(factory: &crate::Factory) -> tokio::sync::watch::Receiver<u64> {
+    factory.grants.changed.subscribe()
 }
 
 /// The refusal for a request no grant allows.
@@ -274,7 +310,12 @@ pub(crate) fn not_granted() -> (factory_protocol::v1::ErrorCode, &'static str) {
 /// in to one, else its own owner.
 fn owner(factory: &crate::Factory, here: Key) -> Principal {
     let account = factory.lock().config.account.clone();
-    match factory.account.signed_in_as(&account) {
+    owner_by(factory, &account, here)
+}
+
+/// `owner`, by the account settings `account`.
+fn owner_by(factory: &crate::Factory, account: &crate::config::AccountConfig, here: Key) -> Principal {
+    match factory.account.signed_in_as(account) {
         Some((id, _, service)) => {
             let host = reqwest::Url::parse(&service).ok().and_then(|url| url.host_str().map(str::to_owned)).unwrap_or(service);
             Principal::Account { id, host }
@@ -287,11 +328,17 @@ fn owner(factory: &crate::Factory, here: Key) -> Principal {
 /// given), and on a Claktory in no organization its owner's `all` too
 /// (`owner`, as read now).
 fn grants(factory: &crate::Factory, owner: Principal, here: Key) -> GrantSet {
-    let given = crate::link::granted(factory);
     match crate::feed::pinned(factory) {
-        Ok(None) => {}
-        Ok(Some(_)) => return GrantSet::new(given),
-        Err(_) => return GrantSet::default(),
+        Ok(pinned) => grants_where(factory, owner, here, pinned.is_some()),
+        Err(_) => GrantSet::default(),
+    }
+}
+
+/// `grants`, on a Claktory `pinned` to an organization or not.
+fn grants_where(factory: &crate::Factory, owner: Principal, here: Key, pinned: bool) -> GrantSet {
+    let given = crate::link::granted(factory);
+    if pinned {
+        return GrantSet::new(given);
     }
     let mut grants = GrantSet::personal(owner, here);
     grants.grants.extend(given);
@@ -340,7 +387,7 @@ pub(crate) fn refused(
     let owner = owner(factory, here);
     let (who, named) = match asker {
         Asker::Owner => (owner.clone(), false),
-        Asker::Person(person) => (person.clone(), crate::authority::class(body) == crate::authority::Class::Person),
+        Asker::Person(person) => (person.clone(), !crate::authority::local_may(factory, body)),
     };
     let grants = grants(factory, owner, here);
     let place = Place::Claktory(here);

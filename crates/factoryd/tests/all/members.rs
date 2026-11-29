@@ -21,14 +21,15 @@ use crate::common::{Client, View, apply_request, start, temp_dir};
 
 use crate::remote::{Code, Socket, dial, local_pairing, new_device, next, open, parse};
 
-struct Claktory {
-    factory: Arc<Factory>,
-    here: Key,
-    local: Code,
-    client: Client,
+pub(crate) struct Claktory {
+    pub(crate) addr: std::net::SocketAddr,
+    pub(crate) factory: Arc<Factory>,
+    pub(crate) here: Key,
+    pub(crate) local: Code,
+    pub(crate) client: Client,
 }
 
-async fn claktory() -> Claktory {
+pub(crate) async fn claktory() -> Claktory {
     let dir = temp_dir();
     let mut config = Config::default();
     config.org.enabled = true;
@@ -42,19 +43,19 @@ async fn claktory() -> Claktory {
     apply_request(&mut client, &mut view, client_message::Body::SetRemoteAccess(relays)).await;
     let key = factoryd::remote::secret_key(factory.home()).expect("key");
     let local = parse(&local_pairing(&dir).await);
-    Claktory { factory, here: Key(*key.public().as_bytes()), local, client }
+    Claktory { addr, factory, here: Key(*key.public().as_bytes()), local, client }
 }
 
-fn key_of(device: &Endpoint) -> Key {
+pub(crate) fn key_of(device: &Endpoint) -> Key {
     Key(*device.id().as_bytes())
 }
 
-fn person(email: &str, org: Key) -> String {
+pub(crate) fn person(email: &str, org: Key) -> String {
     Principal::org_person(email, org).expect("a person").to_string()
 }
 
 /// Says hello as an app of the organization's, with `pass`: the answer.
-async fn hello(socket: &mut Socket, pass: &str) -> Option<Body> {
+pub(crate) async fn hello(socket: &mut Socket, pass: &str) -> Option<Body> {
     use futures_util::SinkExt;
     use prost::Message as _;
     let hello = v1::Hello {
@@ -95,7 +96,7 @@ async fn told(socket: &mut Socket) -> Option<ErrorCode> {
     told
 }
 
-fn people(entries: serde_json::Value, revoked: &[&Endpoint]) -> serde_json::Value {
+pub(crate) fn people(entries: serde_json::Value, revoked: &[&Endpoint]) -> serde_json::Value {
     json!({"people": entries, "revoked_devices": revoked.iter().map(|device| key_of(device).hex()).collect::<Vec<_>>()})
 }
 
@@ -204,4 +205,198 @@ async fn a_person_who_loses_their_grant_is_closed_and_a_pass_that_runs_out_ends_
     assert!(matches!(hello(&mut socket, &short).await, Some(Body::Welcome(_))));
     assert_eq!(told(&mut socket).await, Some(ErrorCode::Unauthorized), "told why, then closed");
     assert!(started.elapsed() >= Duration::from_secs(1), "not before it ran out");
+}
+
+/// Sends `body` on `socket` as request `id`: the answer to it.
+async fn ask(socket: &mut Socket, id: u64, body: client_message::Body) -> Option<Body> {
+    use futures_util::SinkExt;
+    use prost::Message as _;
+    let message = ClientMessage { id, body: Some(body) };
+    socket.send(tokio_tungstenite::tungstenite::Message::Binary(message.encode_to_vec().into())).await.expect("send");
+    loop {
+        let bytes = match tokio::time::timeout(Duration::from_secs(10), futures_util::StreamExt::next(socket)).await {
+            Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(bytes)))) => bytes,
+            Ok(Some(Ok(_))) => continue,
+            _ => return None,
+        };
+        let reply = v1::ServerMessage::decode(bytes.as_ref()).expect("a message");
+        if reply.reply_to == id {
+            return reply.body;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_members_owner_device_sends_nothing_of_the_boundary_set_without_a_named_grant() {
+    let claktory = claktory().await;
+    let org = feed::found_for_tests(&claktory.factory).expect("founded");
+    let ana = new_device().await;
+    let listed = people(json!([{"email": "ana@urcompany.com", "sub": "g-ana", "devices": [{"key": key_of(&ana).hex()}]}]), &[]);
+    feed::publish(&claktory.factory, "people", Scope::Everyone, listed).expect("people");
+    let here = Scope::Place(Place::Claktory(claktory.here));
+    let place = format!("claktory:{}", claktory.here.hex());
+    let admin = json!({"who": person("cto@urcompany.com", org), "bundle": "admin", "place": place});
+    let owner = json!({"who": person("ana@urcompany.com", org), "bundle": "owner", "place": place});
+    feed::publish(&claktory.factory, "grants", here, json!({"grants": [admin, owner]})).expect("grants");
+    let pass = factoryd::org::pass_for_tests(&claktory.factory, key_of(&ana), "ana@urcompany.com", "g-ana", None);
+    let connection = dial(&ana, &claktory.local, &claktory.local.addresses).await.expect("listed");
+    let mut socket = open(&connection).await;
+    assert!(matches!(hello(&mut socket, &pass).await, Some(Body::Welcome(_))));
+
+    let no_grant = |answer: Option<Body>, case: &str| match answer {
+        Some(Body::Error(error)) => assert_eq!(error.code(), ErrorCode::NoGrant, "{case}: {}", error.message),
+        other => panic!("{case}: expected NoGrant, got {other:?}"),
+    };
+    no_grant(ask(&mut socket, 10, client_message::Body::CreatePairing(v1::CreatePairing::default())).await, "a pairing code");
+    no_grant(
+        ask(&mut socket, 11, client_message::Body::SetPipeForward(v1::SetPipeForward { project_id: "x".into(), ..Default::default() }))
+            .await,
+        "pipes, the boundary set, with owner's Pipes but no named grant",
+    );
+    no_grant(
+        ask(&mut socket, 12, client_message::Body::SetAgentContained(v1::SetAgentContained { agent_id: "x".into(), contained: false }))
+            .await,
+        "turning containment off",
+    );
+    no_grant(ask(&mut socket, 13, client_message::Body::InstallUpdate(v1::InstallUpdate::default())).await, "updates");
+    no_grant(ask(&mut socket, 14, client_message::Body::AccountSignIn(v1::AccountSignIn::default())).await, "an account sign-in");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoked_device_that_tries_again_is_a_row_of_its_own_on_its_device_activity() {
+    let claktory = claktory().await;
+    let org = feed::found_for_tests(&claktory.factory).expect("founded");
+    let (phone, laptop) = (new_device().await, new_device().await);
+    let devices = |revoked: &[&Endpoint]| {
+        people(
+            json!([{"email": "ana@urcompany.com", "sub": "g-ana", "name": "Ana", "devices": [
+                {"key": key_of(&phone).hex(), "name": "Phone"}, {"key": key_of(&laptop).hex(), "name": "Laptop"}]}]),
+            revoked,
+        )
+    };
+    feed::publish(&claktory.factory, "people", Scope::Everyone, devices(&[])).expect("people");
+    let place = format!("claktory:{}", claktory.here.hex());
+    let grants = json!({"grants": [
+        {"who": person("cto@urcompany.com", org), "bundle": "admin", "place": place},
+        {"who": person("ana@urcompany.com", org), "bundle": "owner", "place": place},
+        {"who": person("ana@urcompany.com", org), "permission": "use", "place": place},
+    ]});
+    feed::publish(&claktory.factory, "grants", Scope::Place(Place::Claktory(claktory.here)), grants).expect("grants");
+    let pass = |device: &Endpoint| factoryd::org::pass_for_tests(&claktory.factory, key_of(device), "ana@urcompany.com", "g-ana", None);
+
+    let connection = dial(&phone, &claktory.local, &claktory.local.addresses).await.expect("listed");
+    let mut socket = open(&connection).await;
+    assert!(matches!(hello(&mut socket, &pass(&phone)).await, Some(Body::Welcome(_))));
+    feed::publish(&claktory.factory, "people", Scope::Everyone, devices(&[&phone])).expect("people");
+    assert_eq!(told(&mut socket).await, Some(ErrorCode::Unauthorized));
+    assert!(dial(&phone, &claktory.local, &claktory.local.addresses).await.is_err(), "turned away at the gate");
+
+    let connection = dial(&laptop, &claktory.local, &claktory.local.addresses).await.expect("listed");
+    let mut socket = open(&connection).await;
+    assert!(matches!(hello(&mut socket, &pass(&laptop)).await, Some(Body::Welcome(_))));
+    let list = |device_id: String| client_message::Body::ListDeviceActivity(v1::ListDeviceActivity { device_id, ..Default::default() });
+    let activity = |answer: Option<Body>| match answer {
+        Some(Body::DeviceActivity(activity)) => activity,
+        other => panic!("expected Device activity, got {other:?}"),
+    };
+    let devices = activity(ask(&mut socket, 10, list(String::new())).await).devices;
+    let shown = devices.iter().find(|device| device.name == "Ana on Phone").expect("the phone, named with its person");
+    for id in 11.. {
+        let rows = activity(ask(&mut socket, id, list(shown.id.clone())).await).rows;
+        if let Some(row) = rows.iter().find(|row| row.text == "Tried to connect after its organization revoked it") {
+            assert_eq!(row.outcome(), v1::ActivityOutcome::NotAllowed);
+            break;
+        }
+        assert!(id < 100, "no row for the revoked phone: {rows:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Held for Undo, a member's answer is checked again when it goes: its
+/// device still listed under the same person, and the person still holding
+/// the grant, so nothing taken away meanwhile acts after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_members_held_answer_goes_only_while_its_device_and_grant_still_do() {
+    let claktory = claktory().await;
+    let org = feed::found_for_tests(&claktory.factory).expect("founded");
+    let (phone, laptop) = (new_device().await, new_device().await);
+    let listed = people(
+        json!([{"email": "ana@urcompany.com", "sub": "g-ana", "name": "Ana", "devices": [
+            {"key": key_of(&phone).hex(), "name": "Phone"}, {"key": key_of(&laptop).hex(), "name": "Laptop"}]}]),
+        &[],
+    );
+    feed::publish(&claktory.factory, "people", Scope::Everyone, listed.clone()).expect("people");
+    let here = Scope::Place(Place::Claktory(claktory.here));
+    let place = format!("claktory:{}", claktory.here.hex());
+    let admin = json!({"who": person("cto@urcompany.com", org), "bundle": "admin", "place": place});
+    let owner = json!({"who": person("ana@urcompany.com", org), "bundle": "owner", "place": place});
+    let pipes = json!({"who": person("ana@urcompany.com", org), "permission": "pipes", "place": place});
+    let using = json!({"who": person("ana@urcompany.com", org), "permission": "use", "place": place});
+    let granted = json!({"grants": [admin.clone(), owner.clone(), using.clone(), pipes]});
+    feed::publish(&claktory.factory, "grants", here.clone(), granted.clone()).expect("grants");
+    let pass = |device: &Endpoint| factoryd::org::pass_for_tests(&claktory.factory, key_of(device), "ana@urcompany.com", "g-ana", None);
+    let reports = |pipe: &str| client_message::Body::DecidePipeReports(v1::DecidePipeReports { pipe_id: pipe.into(), send: false });
+    let hold = client_message::Body::SetAnswerHold(v1::SetAnswerHold { hold_ms: 30_000 });
+    let held = |answer: Option<Body>| match answer {
+        Some(Body::AnswerHeld(held)) => held.id,
+        other => panic!("not held: {other:?}"),
+    };
+    let failed = |id: &str| {
+        factoryd::held::view_for_tests(&claktory.factory)
+            .into_iter()
+            .find(|shown| shown.id == id)
+            .map(|shown| shown.error)
+            .unwrap_or_default()
+    };
+
+    let connection = dial(&phone, &claktory.local, &claktory.local.addresses).await.expect("listed");
+    let mut on_phone = open(&connection).await;
+    assert!(matches!(hello(&mut on_phone, &pass(&phone)).await, Some(Body::Welcome(_))));
+    assert!(matches!(ask(&mut on_phone, 10, hold.clone()).await, Some(Body::Ack(_))));
+
+    // Still granted: it goes, as far as the pipe it names (there's none).
+    let kept = held(ask(&mut on_phone, 11, reports("first")).await);
+    factoryd::held::deliver_all_for_test(&claktory.factory).await;
+    assert_eq!(failed(&kept), "That pipe is gone.", "delivered");
+
+    // The grant taken away while it was held: it doesn't go.
+    let ungranted = held(ask(&mut on_phone, 12, reports("second")).await);
+    feed::publish(&claktory.factory, "grants", here.clone(), json!({"grants": [admin, owner, using]})).expect("grants");
+    factoryd::held::deliver_all_for_test(&claktory.factory).await;
+    assert_eq!(failed(&ungranted), "You don't have access to do this on this Claktory.");
+
+    // The device revoked while it was held: it doesn't go either.
+    feed::publish(&claktory.factory, "grants", here, granted).expect("grants");
+    let connection = dial(&laptop, &claktory.local, &claktory.local.addresses).await.expect("listed");
+    let mut on_laptop = open(&connection).await;
+    assert!(matches!(hello(&mut on_laptop, &pass(&laptop)).await, Some(Body::Welcome(_))));
+    assert!(matches!(ask(&mut on_laptop, 10, hold).await, Some(Body::Ack(_))));
+    let revoked = held(ask(&mut on_laptop, 11, reports("third")).await);
+    feed::publish(&claktory.factory, "people", Scope::Everyone, people(listed["people"].clone(), &[&laptop])).expect("people");
+    factoryd::held::deliver_all_for_test(&claktory.factory).await;
+    let error = failed(&revoked);
+    assert!(error.contains("Sign in to your organization again"), "{error}");
+
+    // Device activity says each wasn't allowed, and the first went.
+    let list = |device_id: String| client_message::Body::ListDeviceActivity(v1::ListDeviceActivity { device_id, ..Default::default() });
+    let activity = |answer: Option<Body>| match answer {
+        Some(Body::DeviceActivity(activity)) => activity,
+        other => panic!("expected Device activity, got {other:?}"),
+    };
+    let devices = activity(ask(&mut on_phone, 20, list(String::new())).await).devices;
+    let outcomes = |name: &str, devices: &[v1::ActivityDevice]| {
+        devices.iter().find(|device| device.name == name).unwrap_or_else(|| panic!("{name}: {devices:?}")).id.clone()
+    };
+    for (id, (name, expected)) in (21..).zip([
+        ("Ana on Phone", vec![v1::ActivityOutcome::NotAllowed, v1::ActivityOutcome::Failed]),
+        ("Ana on Laptop", vec![v1::ActivityOutcome::NotAllowed]),
+    ]) {
+        let device = outcomes(name, &devices);
+        let rows = activity(ask(&mut on_phone, id, list(device)).await).rows;
+        let mut seen: Vec<_> = rows.iter().filter(|row| row.text.starts_with("Held back reports")).map(|row| row.outcome()).collect();
+        seen.sort_by_key(|outcome| *outcome as i32);
+        let mut expected = expected;
+        expected.sort_by_key(|outcome| *outcome as i32);
+        assert_eq!(seen, expected, "{name}: {rows:?}");
+    }
 }

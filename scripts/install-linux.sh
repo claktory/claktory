@@ -158,7 +158,8 @@ if setup="$("$BIN" sandboxed --apparmor-setup 2>/dev/null)" && [[ -n "$setup" ]]
   contained=false
   if $PAIR && [[ -r /dev/tty ]]; then
     answer=""
-    read -r -p "Claktory keeps agents' commands contained. Ubuntu needs your permission once for that: allow it now? [Y/n] " answer </dev/tty >&2 || answer=n
+    printf '%s\n  %s\n' "Claktory keeps agents' commands contained. Ubuntu needs your permission once for that, which runs:" "${setup//$'\n'/$'\n'  }" >&2
+    read -r -p "Allow it now? [Y/n] " answer </dev/tty >&2 || answer=n
     if [[ ! "$answer" =~ ^[Nn] ]] && sh -c "$setup" </dev/tty >&2 && "$BIN" sandboxed --probe >/dev/null 2>&1; then
       contained=true
     fi

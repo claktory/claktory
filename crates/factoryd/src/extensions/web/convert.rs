@@ -35,6 +35,21 @@ impl Page {
         Page { url: url.to_owned(), title, lines }
     }
 
+    /// The page as an agent may read it, `hide`'s values hidden in its whole
+    /// text before any line of it is picked, and in that text as written,
+    /// since Markdown escapes the punctuation a value may hold (`sk\_live\_`).
+    /// Unchanged when it holds none.
+    pub(crate) fn hidden(self, hide: &factory_agent::Redactor) -> Page {
+        let text = unescaped(&self.lines.join("\n"));
+        let hidden = hide.redact(&text);
+        let title = unescaped(&self.title);
+        let hidden_title = hide.redact(&title);
+        if hidden == text && hidden_title == title {
+            return self;
+        }
+        Page::new(&self.url, hidden_title.into_owned(), &hidden)
+    }
+
     fn heading(&self) -> String {
         if self.title.is_empty() { self.url.clone() } else { format!("{} — \"{}\"", self.url, self.title) }
     }
@@ -113,6 +128,21 @@ pub(crate) fn html(url: &str, html: &str) -> (String, String) {
     (title, absolute_links(url, &markdown))
 }
 
+/// `markdown` without its backslash escapes: a backslash before ASCII
+/// punctuation stands for that character alone.
+fn unescaped(markdown: &str) -> String {
+    let mut out = String::with_capacity(markdown.len());
+    let mut chars = markdown.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.peek().is_some_and(char::is_ascii_punctuation) {
+            out.extend(chars.next());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn page_title(html: &str) -> String {
     let page = scraper::Html::parse_document(html);
     let Ok(selector) = scraper::Selector::parse("title") else { return String::new() };
@@ -163,6 +193,49 @@ Checkpointing happens automatically when the WAL reaches a threshold of 1000 pag
         assert!(markdown.contains("[elsewhere](https://example.com/x)"), "{markdown}");
         assert!(markdown.contains("Checkpointing"), "{markdown}");
         assert!(!markdown.contains("var x") && !markdown.contains("Copyright"), "{markdown}");
+    }
+
+    /// A value the page shows is hidden however Markdown escaped it, and a
+    /// value written over several lines is hidden whole before any slice or
+    /// match picks lines of it.
+    #[test]
+    fn a_vault_value_on_a_page_is_hidden_before_markdown_escapes_or_slices_change_it() {
+        let key = "sk_live_51H*abc_def[9]$xyz&q";
+        let pem = "-----BEGIN KEY-----\nAAAA\nBBBBBBBBBBBB\nCC\n-----END KEY-----";
+        let hide = factory_agent::Redactor::new(&[
+            factory_agent::SecretVariable {
+                secret: "Stripe".into(),
+                variable: "STRIPE_KEY".into(),
+                value: zeroize::Zeroizing::new(key.into()),
+                file: false,
+                public: false,
+                binary: false,
+            },
+            factory_agent::SecretVariable {
+                secret: "Cert".into(),
+                variable: "CERT".into(),
+                value: zeroize::Zeroizing::new(pem.into()),
+                file: true,
+                public: false,
+                binary: false,
+            },
+        ]);
+        let page = format!(
+            "<html><body><article><h1>Keys</h1><p>Your key is {} today.</p><pre>{}</pre><p>The end.</p></article></body></html>",
+            key.replace('&', "&amp;"),
+            pem
+        );
+        let (title, markdown) = html("https://example.com/keys", &page);
+        assert!(markdown.contains("sk\\_live\\_"), "the converter escapes it, so this proves something: {markdown}");
+        let shown = Page::new("https://example.com/keys", title, &markdown).hidden(&hide);
+        let all = format!("{}\n{}\n{}", shown.slice(1), shown.find("CC"), shown.find("BBBB"));
+        for part in ["live_51H", "live\\_51H", "abc", "xyz", "BBBBBBBBBBBB", "\nCC", "AAAA"] {
+            assert!(!all.contains(part), "{part} shows: {all}");
+        }
+        assert!(all.contains("[secret Stripe/STRIPE_KEY]"), "{all}");
+
+        let plain = Page::new("https://x.org/a", "A".into(), "no keys \\_here\\_");
+        assert_eq!(plain.clone().hidden(&hide).lines, plain.lines, "a page holding none is as it was");
     }
 
     #[test]

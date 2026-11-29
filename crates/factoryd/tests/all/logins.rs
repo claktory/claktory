@@ -277,3 +277,62 @@ async fn a_signups_password_is_made_by_the_vault_and_saved_before_anything_is_se
     assert_ne!(again, password);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A signup the person needn't be asked about: the vault makes and saves
+/// the login at once, fill-only for its site, approved with no card. A
+/// site's refusal leaves it approved, and the next try there replaces the
+/// same login's values, five times a day without counting; at most ten a
+/// day each.
+#[tokio::test]
+async fn a_cardless_signups_login_is_made_at_once_and_ten_a_day_at_most() {
+    use factoryd::vault::logins::{ask_signup_for_test, login_values_for_test, make_signup_for_test, own_accounts_for_test};
+    let dir = temp_dir();
+    let (mut client, mut view, factory) = team(&dir).await;
+    let made = make_signup_for_test(&factory, "yukako", "https://x.com", "yukako@mail.example").expect("made");
+    assert_eq!((made.state(), made.login_outcome()), (SecretRequestState::Granted, SecretLoginOutcome::SigningIn));
+    view.follow(&mut client, |view| vault(view).secrets.iter().any(|secret| secret.name == "X login" && !secret.grants.is_empty())).await;
+    let saved = secret(&view, "X login");
+    assert_eq!((saved.id.as_str(), saved.sites.as_slice()), (made.given_secret_id.as_str(), ["https://x.com".to_owned()].as_slice()));
+    assert_eq!(grants(&saved), [("yukako".to_owned(), true)]);
+    assert_eq!(own_accounts_for_test(&factory, "yukako"), ["https://x.com"]);
+    let (user, password) = login_values_for_test(&factory, "yukako", "https://x.com").expect("the login");
+    assert_eq!(user, "yukako@mail.example");
+    assert!(vault(&view).requests.iter().all(|request| request.id != made.id || request.state() != SecretRequestState::Pending));
+
+    // Refused by the site: still approved, no card; the next try there
+    // makes a new password for the same login, on the same request.
+    login_outcome_for_test(&factory, &made.id, SecretLoginOutcome::Refused);
+    let refused = login_request_for_test(&factory, "yukako", "https://x.com").expect("the request");
+    assert_eq!((refused.id.as_str(), refused.state(), refused.login_outcome()), (made.id.as_str(), SecretRequestState::Granted, SecretLoginOutcome::Refused));
+    let again = make_signup_for_test(&factory, "yukako", "https://x.com", "yukako+2@mail.example").expect("again");
+    assert_eq!((again.id.as_str(), again.given_secret_id.as_str(), again.login_outcome()), (made.id.as_str(), saved.id.as_str(), SecretLoginOutcome::SigningIn));
+    let (user, new) = login_values_for_test(&factory, "yukako", "https://x.com").expect("the login");
+    assert_eq!(user, "yukako+2@mail.example");
+    assert_ne!(new, password);
+    view.follow(&mut client, |view| secret(view, "X login").version == 2).await;
+    assert_eq!(vault(&view).secrets.iter().filter(|secret| secret.name.starts_with("X login")).count(), 1);
+
+    // Not while a card for the site waits for the person.
+    let asked = ask_signup_for_test(&factory, "bo", "https://y.com", "bo@mail.example");
+    let waiting = make_signup_for_test(&factory, "bo", "https://y.com", "bo@mail.example").expect_err("a card waits");
+    assert!(waiting.contains(&asked.id), "{waiting}");
+
+    // Nine more sites make ten in the day; the eleventh is refused, and Bo
+    // has ten of his own.
+    for site in 1..10 {
+        make_signup_for_test(&factory, "yukako", &format!("https://s{site}.example"), "yukako@mail.example").expect("under the cap");
+    }
+    assert_eq!(make_signup_for_test(&factory, "yukako", "https://s10.example", "yukako@mail.example"), Err("Cap".to_owned()));
+    assert!(login_request_for_test(&factory, "yukako", "https://s10.example").is_none(), "nothing recorded");
+    make_signup_for_test(&factory, "bo", "https://s10.example", "bo@mail.example").expect("Bo's own");
+
+    // Tried again in place: five a day count for nothing, even at the cap
+    // (one so far); a sixth counts as a signup, and the day is full.
+    for again in 2..=5 {
+        login_outcome_for_test(&factory, &made.id, SecretLoginOutcome::Refused);
+        make_signup_for_test(&factory, "yukako", "https://x.com", &format!("yukako+{again}@mail.example")).expect("a free retry");
+    }
+    login_outcome_for_test(&factory, &made.id, SecretLoginOutcome::Refused);
+    assert_eq!(make_signup_for_test(&factory, "yukako", "https://x.com", "yukako+6@mail.example"), Err("Cap".to_owned()));
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -222,6 +222,8 @@ struct Row {
     sealed_path: String,
     /// SERVER_JOIN: the request.
     server_join: Option<v1::ServerJoinRecord>,
+    /// COMPUTER_REQUEST: the card as it ended.
+    computer_request: Option<v1::ComputerRequest>,
     /// Its agent's name when it happened, for one deleted since.
     name_then: String,
     /// All the text a search looks in, lowercase.
@@ -399,6 +401,7 @@ impl Row {
             choice: String::new(),
             sealed_path: String::new(),
             server_join: None,
+            computer_request: None,
             name_then: String::new(),
             search: String::new(),
         }
@@ -753,6 +756,51 @@ fn from_factory(
     from_browser_switches(db, window, names, found)?;
     from_seals(db, window, names, found)?;
     from_server_joins(db, window, found)?;
+    from_computer_requests(db, window, names, found)?;
+    Ok(())
+}
+
+/// Agents' requests to add a computer or move an agent, decided:
+/// Claktory's sentence, the agent's reason apart, and the card as it ended.
+fn from_computer_requests(db: &Connection, window: &Window, names: &HashMap<String, String>, found: &mut Found) -> rusqlite::Result<()> {
+    found.add(self::rows(
+        db,
+        "SELECT id, agent, card, state, created, decided, comment, replied, error, computer FROM computer_requests
+         WHERE state IN ('approved', 'declined', 'failed') AND decided >= ?1 AND decided < ?2 ORDER BY decided DESC LIMIT ?3",
+        window,
+        |row| {
+            let state: String = row.get(3)?;
+            let outcome = if row.get::<_, bool>(7)? {
+                Outcome::Replied
+            } else {
+                match state.as_str() {
+                    "approved" => Outcome::Approved,
+                    "failed" => Outcome::Failed,
+                    _ => Outcome::Denied,
+                }
+            };
+            let id: String = row.get(0)?;
+            let mut found = Row::new(Kind::ComputerRequest, id, row.get(1)?, outcome, row.get(4)?, row.get(5)?);
+            let card: Vec<u8> = row.get(2)?;
+            let mut card = <v1::ComputerRequest as prost::Message>::decode(card.as_slice()).unwrap_or_default();
+            card.state = match state.as_str() {
+                "approved" => v1::ComputerRequestState::Approved,
+                "failed" => v1::ComputerRequestState::Failed,
+                _ => v1::ComputerRequestState::Declined,
+            }
+            .into();
+            card.error = row.get(8)?;
+            if card.kind() == v1::ComputerRequestKind::Add {
+                card.computer_id = row.get(9)?;
+            }
+            found.title = cut(&crate::computers::requests::title(&card, names), MAX_TITLE);
+            found.reply = cut(&row.get::<_, String>(6)?, MAX_REPLY);
+            found.reason = cut(&card.reason, MAX_REPLY);
+            found.member = card.agent_id.clone();
+            let found = found.searched(&[&card.name, &card.computer_name, &card.ssh_target, &card.reason]);
+            Ok(Row { computer_request: Some(card), ..found })
+        },
+    )?);
     Ok(())
 }
 
@@ -1192,6 +1240,7 @@ fn card<'a>(entries: impl DoubleEndedIterator<Item = &'a v1::Entry>, row: &Row) 
             (Some(Entry::SecretApproval(approval)), Kind::SecretUse) if approval.id == row.id => approval.taint.clone(),
             (Some(Entry::PipeStart(start)), Kind::PipeStart) if start.id == row.id => Vec::new(),
             (Some(Entry::AppGrant(proposal)), Kind::AppGrant) if proposal.id == row.id => Vec::new(),
+            (Some(Entry::ComputerRequest(request)), Kind::ComputerRequest) if request.id == row.id => Vec::new(),
             (Some(Entry::AppAccess(proposal)), Kind::AppAccess) if !row.app.card.is_empty() && proposal.id == row.app.card => Vec::new(),
             (Some(Entry::ToolCall(call)), Kind::AppAccess)
                 if row.app.card.is_empty()
@@ -1390,7 +1439,7 @@ impl Factory {
                         _ if row.outcome == Outcome::Resolved => row.reason,
                         Kind::Model => row.model.reason,
                         Kind::Conversation => row.conversation.reason,
-                        Kind::SecretGivenUp | Kind::GivenUp | Kind::SecretSaved | Kind::Sealed => row.reason,
+                        Kind::SecretGivenUp | Kind::GivenUp | Kind::SecretSaved | Kind::Sealed | Kind::ComputerRequest => row.reason,
                         _ => row.app.reason,
                     },
                     model_change_id: row.model.change,
@@ -1403,7 +1452,7 @@ impl Factory {
                             .is_none_or(|agent| (agent.model.clone(), agent.effort.clone()) != row.model.after),
                     subject_agent_id: match row.kind {
                         Kind::Conversation => row.conversation.subject,
-                        Kind::PipeMember | Kind::GivenUp | Kind::Browser => row.member,
+                        Kind::PipeMember | Kind::GivenUp | Kind::Browser | Kind::ComputerRequest => row.member,
                         Kind::SecretRequest => row.secret.admin,
                         _ => row.model.subject,
                     },
@@ -1417,6 +1466,7 @@ impl Factory {
                     step: row.procedure.step,
                     steps: row.procedure.steps,
                     step_stopped: row.procedure.stopped,
+                    sign_up: None,
                     secret_outcome: row.secret.outcome.into(),
                     secret_given_name: row.secret.given_name,
                     secret_given_why: row.secret.given_why,
@@ -1428,6 +1478,7 @@ impl Factory {
                     choice: row.choice,
                     sealed_path: row.sealed_path,
                     server_join: row.server_join,
+                    computer_request: row.computer_request,
                 }
             })
             .collect();

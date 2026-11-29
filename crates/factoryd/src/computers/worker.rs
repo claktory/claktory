@@ -49,15 +49,38 @@ pub fn set_network_for_test(relays: Vec<String>, lookup: impl Fn(Builder) -> Bui
     *NETWORK.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((relays, Arc::new(lookup)));
 }
 
+/// Tests: the version a worker says it runs, and whether it says it updates
+/// itself, by its folder.
+static SAID: OnceLock<Mutex<Vec<(PathBuf, String, bool)>>> = OnceLock::new();
+
+/// Tests: `dir`'s worker says it runs `version`, and whether it updates
+/// itself, in its hello.
+#[doc(hidden)]
+pub fn say_version_for_test(dir: &Path, version: &str, updates: bool) {
+    let mut said = SAID.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    said.push((dir.to_path_buf(), version.to_owned(), updates));
+}
+
+/// What `dir`'s worker says in its hello: its version, and whether it
+/// updates itself.
+fn says(dir: &Path) -> (String, bool) {
+    let said = SAID.get().map(|said| said.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()).unwrap_or_default();
+    said.into_iter()
+        .rev()
+        .find(|(at, ..)| std::fs::canonicalize(at).is_ok_and(|at| at == dir))
+        .map_or_else(|| (crate::update::VERSION.to_owned(), true), |(_, version, updates)| (version, updates))
+}
+
 fn network() -> Option<Network> {
     NETWORK.get()?.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
 }
 
 /// `factoryd worker [--join]`.
 pub fn main(args: &[String]) -> ExitCode {
-    let join = match args {
-        [] => false,
-        [flag] if flag == "--join" => true,
+    let (join, trying) = match args {
+        [] => (false, false),
+        [flag] if flag == "--join" => (true, false),
+        [flag] if flag == "--trial" => (false, true),
         _ => {
             eprintln!("Usage: factoryd worker [--join]   (with --join, the join code comes on stdin)");
             return ExitCode::from(2);
@@ -88,6 +111,7 @@ pub fn main(args: &[String]) -> ExitCode {
         }
     };
     let ended = match code {
+        None if trying => runtime.block_on(self::trial(&folder())),
         Some(code) => {
             runtime.block_on(self::join(&folder(), &code)).map(|name| println!("Joined. This computer is {name} in Claktory now."))
         }
@@ -150,13 +174,13 @@ pub async fn join(dir: &Path, code: &str) -> Result<String, String> {
     let home = HomeAt { endpoint: code.e.clone(), computer: code.c.clone(), relays: code.r.clone(), addresses: code.a.clone() };
     let endpoint = bind(key, &home).await?;
     let join = wire::Join { computer: code.c, token: code.t };
-    let joined = connect(&endpoint, &home, dir, Some(&join)).await;
-    if let Ok((connection, _)) = &joined {
+    let joined = connect(&endpoint, &home, dir, Some(&join), false).await;
+    if let Ok((connection, ..)) = &joined {
         connection.close(0u32.into(), b"joined");
     }
     endpoint.close().await;
     let name = match joined {
-        Ok((_, name)) => name,
+        Ok((_, name, _)) => name,
         Err(Ended::Refused(why)) => return Err(why),
         Err(Ended::Failed(why)) => return Err(format!("Couldn't reach Claktory to join: {why}")),
     };
@@ -174,22 +198,91 @@ pub async fn run(dir: &Path) -> Result<std::convert::Infallible, String> {
 
 /// `run`, until `stop` ends first: then its link closes, so home shows this
 /// computer offline at once rather than once the link times out. Ok when
-/// it was stopped so.
+/// it was stopped so, or once it updated itself, for its service to start
+/// it again on the new release.
 #[doc(hidden)]
 pub async fn run_until(dir: &Path, stop: impl Future<Output = ()>) -> Result<(), String> {
     let dir = &ready(dir)?;
     let key = key(dir)?;
-    let home: HomeAt = std::fs::read(dir.join("home.json"))
+    let home = home_at(dir)?;
+    let here = super::runs::Here::new(dir);
+    here.resume();
+    let mut stop = std::pin::pin!(stop);
+    loop {
+        let endpoint = bind(key.clone(), &home).await?;
+        let stayed = tokio::select! {
+            stayed = stay(&endpoint, &home, dir, &here) => Some(stayed),
+            () = &mut stop => None,
+        };
+        let _ = tokio::time::timeout(CLOSE_WITHIN, endpoint.close()).await;
+        let (version, release) = match stayed {
+            None => return Ok(()),
+            Some(Stayed::Ended(why)) => return Err(why),
+            Some(Stayed::Update(version, release)) => (version, release),
+        };
+        tracing::info!(%version, "trying the new worker");
+        let tried = super::update::trial(dir, &release, super::update::TRIAL).await;
+        #[cfg(unix)]
+        let tried = tried
+            .and_then(|()| super::update::swap(dir, &version).map_err(|error| format!("The new worker couldn't be put in place: {error}")));
+        match tried {
+            Ok(()) => {
+                tracing::info!(%version, "updated: starting again on the new worker");
+                return Ok(());
+            }
+            Err(why) => {
+                tracing::warn!(%version, %why, "the new worker didn't work: this one carries on");
+                super::update::refuse(dir, &version, &why);
+                here.report(wire::Report::UpdateFailed { version, why });
+            }
+        }
+    }
+}
+
+/// Where home is, as joining kept it.
+fn home_at(dir: &Path) -> Result<HomeAt, String> {
+    std::fs::read(dir.join("home.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .ok_or("This computer hasn't joined a Claktory yet: run the line Claktory showed you when you added it.")?;
-    let endpoint = bind(key, &home).await?;
-    let ended = tokio::select! {
-        ended = stay(&endpoint, &home, dir) => Err(ended),
-        () = stop => Ok(()),
+        .ok_or_else(|| "This computer hasn't joined a Claktory yet: run the line Claktory showed you when you added it.".to_owned())
+}
+
+/// Tests: `factoryd worker --trial` in `dir`.
+#[doc(hidden)]
+pub async fn trial_for_test(dir: &Path) -> Result<(), String> {
+    trial(dir).await
+}
+
+/// `factoryd worker --trial`: a new worker tried before it's used, by the
+/// worker updating to it. Ok once it connected to home.
+async fn trial(dir: &Path) -> Result<(), String> {
+    let dir = &ready(dir)?;
+    let home = home_at(dir)?;
+    let endpoint = bind(key(dir)?, &home).await?;
+    let connected = match tokio::time::timeout(TRIAL_CONNECT, connect(&endpoint, &home, dir, None, true)).await {
+        Ok(Ok((connection, ..))) => {
+            connection.close(0u32.into(), b"tried");
+            Ok(())
+        }
+        Ok(Err(Ended::Refused(why) | Ended::Failed(why))) => Err(why),
+        Err(_) => Err("Claktory didn't answer in time.".to_owned()),
     };
     let _ = tokio::time::timeout(CLOSE_WITHIN, endpoint.close()).await;
-    ended
+    connected
+}
+
+/// How long a new worker on trial tries to connect.
+const TRIAL_CONNECT: Duration = Duration::from_secs(60);
+
+/// How long an updating worker waits for its tool calls under way to end.
+const CALLS_END_WITHIN: Duration = Duration::from_secs(5 * 60);
+
+/// Why `stay` ended.
+enum Stayed {
+    /// Home won't have this computer: why.
+    Ended(String),
+    /// Home is on a newer version, fetched and checked in this folder.
+    Update(String, PathBuf),
 }
 
 /// How long a stopping worker waits for home to hear its link close.
@@ -214,31 +307,61 @@ async fn stopped() {
     }
 }
 
-/// Stays connected to home until it won't have this computer: why.
-async fn stay(endpoint: &Endpoint, home: &HomeAt, dir: &Path) -> String {
-    let here = super::runs::Here::new(dir);
-    here.resume();
+/// Stays connected to home until it won't have this computer, or this
+/// worker has the newer release home is on.
+async fn stay(endpoint: &Endpoint, home: &HomeAt, dir: &Path, here: &Arc<super::runs::Here>) -> Stayed {
     let mut backoff = Duration::from_secs(1);
     loop {
-        match connect(endpoint, home, dir, None).await {
-            Ok((connection, _)) => {
+        match connect(endpoint, home, dir, None, false).await {
+            Ok((connection, _, update_to)) => {
                 backoff = Duration::from_secs(1);
-                super::runs::keep(&connection, &here).await;
+                if let Some(version) = super::update::to_take(dir, update_to.as_deref()) {
+                    here.report(wire::Report::Updating { version: version.clone() });
+                    let fetched = tokio::select! {
+                        () = super::runs::keep(&connection, here) => None,
+                        fetched = fetch(dir, &version) => Some(fetched),
+                    };
+                    match fetched {
+                        Some(Ok(release)) => {
+                            tokio::select! {
+                                () = super::runs::keep(&connection, here) => {}
+                                () = here.calls_ended(CALLS_END_WITHIN) => {}
+                            }
+                            connection.close(0u32.into(), b"updating");
+                            return Stayed::Update(version, release);
+                        }
+                        Some(Err(why)) => {
+                            tracing::warn!(%version, %why, "couldn't update");
+                            super::update::refuse(dir, &version, &why);
+                            here.report(wire::Report::UpdateFailed { version, why });
+                            super::runs::keep(&connection, here).await;
+                        }
+                        None => {}
+                    }
+                } else {
+                    super::runs::keep(&connection, here).await;
+                }
                 if let Some(iroh::endpoint::ConnectionError::ApplicationClosed(close)) = connection.close_reason()
                     && close.error_code == wire::REMOVED.into()
                 {
                     here.stop_all();
                     let _ = std::fs::remove_file(dir.join("home.json"));
-                    return REMOVED.to_owned();
+                    return Stayed::Ended(REMOVED.to_owned());
                 }
                 tracing::info!("the link to home ended: connecting again");
             }
-            Err(Ended::Refused(why)) => return why,
+            Err(Ended::Refused(why)) => return Stayed::Ended(why),
             Err(Ended::Failed(why)) => tracing::info!(why, "couldn't reach home: trying again"),
         }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(60));
     }
+}
+
+/// Fetches and checks home's `version` from this worker's own channel.
+async fn fetch(dir: &Path, version: &str) -> Result<PathBuf, String> {
+    let source = super::update::Source::pinned(version)?;
+    super::update::fetch(dir, version, crate::update::VERSION, source).await
 }
 
 const REMOVED: &str = "This computer was removed from its Claktory: add it there again to use it.";
@@ -290,8 +413,15 @@ enum Ended {
     Failed(String),
 }
 
-/// Dials home and says hello: the link, and the computer's name.
-async fn connect(endpoint: &Endpoint, home: &HomeAt, dir: &Path, join: Option<&wire::Join>) -> Result<(Connection, String), Ended> {
+/// Dials home and says hello: the link, the computer's name, and the
+/// version home asks it to update to.
+async fn connect(
+    endpoint: &Endpoint,
+    home: &HomeAt,
+    dir: &Path,
+    join: Option<&wire::Join>,
+    trial: bool,
+) -> Result<(Connection, String, Option<String>), Ended> {
     let failed = |error: &dyn std::fmt::Display| Ended::Failed(error.to_string());
     let id: EndpointId = home.endpoint.parse().map_err(|_| Ended::Refused("Where home is was kept damaged: join again.".to_owned()))?;
     let mut addr = EndpointAddr::new(id);
@@ -338,25 +468,27 @@ async fn connect(endpoint: &Endpoint, home: &HomeAt, dir: &Path, join: Option<&w
         }
     };
     let (mut send, mut receive) = connection.open_bi().await.map_err(|error| failed(&error))?;
+    let (version, updates) = says(dir);
     let hello = wire::Hello {
-        version: crate::update::VERSION.to_owned(),
+        version,
         role: wire::ROLE_WORKER.to_owned(),
         os: os(),
         host_name: host_name(),
         root: dir.display().to_string(),
         disk_free: crate::uploads::available(dir).unwrap_or(0),
         join: join.cloned(),
+        updates,
+        trial,
+        // One from before workers updated themselves is from before these
+        // too (only tests make one).
+        files: if updates { super::ops::FILES } else { 0 },
+        git: if updates { super::repos::BRANCHES } else { 0 },
     };
     wire::write(&mut send, &hello).await.map_err(|error| failed(&error))?;
     let _ = send.finish();
     let welcome: wire::Welcome = wire::read(&mut receive, 16 * 1024).await.map_err(|error| failed(&error))?;
     match welcome {
-        wire::Welcome::Joined { name, update_to, .. } => {
-            if let Some(version) = update_to {
-                tracing::warn!(version, "home runs another version: this worker updates to it once updating is in");
-            }
-            Ok((connection, super::reported(&name)))
-        }
+        wire::Welcome::Joined { name, update_to, .. } => Ok((connection, super::reported(&name), update_to)),
         wire::Welcome::Refused { why, removed } => {
             if removed {
                 let _ = std::fs::remove_file(dir.join("home.json"));

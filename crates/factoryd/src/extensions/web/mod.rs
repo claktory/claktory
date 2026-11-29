@@ -103,7 +103,7 @@ impl Extension for Web {
             tool(factory, agent, "web_fetch", "Fetch page", FETCH, fetch, |factory, agent, args| {
                 Box::pin(async move {
                     crate::errands::read_outside(&factory, &agent, "a web page");
-                    run_fetch(factory, args).await
+                    run_fetch(factory, agent, args).await
                 })
             }),
         ]
@@ -207,7 +207,7 @@ struct FetchArgs {
     find: Option<String>,
 }
 
-async fn run_fetch(factory: Arc<Factory>, args: serde_json::Value) -> Result<ToolResult, String> {
+async fn run_fetch(factory: Arc<Factory>, agent: String, args: serde_json::Value) -> Result<ToolResult, String> {
     let args: FetchArgs = serde_json::from_value(args).map_err(|error| error.to_string())?;
     let fetched = factory.web.fetch.fetch(&args.url).await?;
     let person = factory.lock().config.person().to_owned();
@@ -215,6 +215,8 @@ async fn run_fetch(factory: Arc<Factory>, args: serde_json::Value) -> Result<Too
         fetch::Fetched::Page(page) => page,
         fetch::Fetched::Elsewhere(to) => return Ok(ToolResult::text(elsewhere(&to, &person), json!({}))),
     };
+    let hide = factory.redaction_for(&agent).current();
+    let page = tokio::task::spawn_blocking(move || page.hidden(&hide)).await.map_err(|error| error.to_string())?;
     let text = read(&page, args.offset, args.find.as_deref(), &person);
     Ok(ToolResult::text(text, json!({ "url": page.url, "title": page.title, "lines": page.lines.len() })))
 }

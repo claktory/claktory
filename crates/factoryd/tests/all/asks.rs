@@ -286,6 +286,7 @@ async fn ask_with(client: &mut Client, view: &mut View, args: serde_json::Value)
 fn comment(path: &str, exact: &str, body: &str, send_now: bool) -> client_message::Body {
     let quote = serde_json::json!({"type": "TextQuoteSelector", "exact": exact, "prefix": "", "suffix": ""}).to_string();
     client_message::Body::CreateThread(v1::CreateThread {
+        computer_id: String::new(),
         agent_id: "builder".into(),
         path: path.into(),
         kind: "markdown".into(),

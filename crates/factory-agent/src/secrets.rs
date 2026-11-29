@@ -514,6 +514,22 @@ impl Redactor {
         Redactor { partial: self.partial, ..Redactor::build(values) }
     }
 
+    /// This redactor with the values of `secrets` (by name) first, so a
+    /// value two secrets share is named after the one the reader was given,
+    /// never one it wasn't: itself when no value of theirs is also an
+    /// earlier secret's.
+    pub fn naming_first(&self, secrets: &std::collections::BTreeSet<String>) -> Redactor {
+        let mine = |label: &str| label.rsplit_once('/').is_some_and(|(secret, _)| secrets.contains(secret));
+        let shadowed = self.values.iter().enumerate().any(|(at, (label, value, _))| {
+            mine(label) && self.values[..at].iter().any(|(earlier, other, _)| !mine(earlier) && other.trim_ascii() == value.trim_ascii())
+        });
+        if !shadowed {
+            return self.clone();
+        }
+        let (first, rest): (Vec<Hidden>, Vec<Hidden>) = self.values.iter().cloned().partition(|(label, _, _)| mine(label));
+        Redactor { partial: self.partial, ..Redactor::build(first.into_iter().chain(rest).collect()) }
+    }
+
     /// This redactor, known to lack some values it should hide.
     pub fn partial(self) -> Redactor {
         Redactor { partial: true, ..self }
@@ -602,7 +618,9 @@ impl Redactor {
             };
             built.inspect_err(|error| tracing::error!(%error, "could not build the secrets redactor; searching for each value instead")).ok()
         };
-        let automaton = built(MatchKind::LeftmostLongest, &patterns);
+        // Every match, overlapping ones too: two values that overlap in the
+        // text are hidden as one stretch, never the one found first alone.
+        let automaton = built(MatchKind::Standard, &patterns);
         if automaton.is_none() {
             for (pattern, replacement) in patterns.iter().zip(&replacements) {
                 plain.add(pattern.clone(), replacement.clone(), false);
@@ -680,7 +698,7 @@ impl Redactor {
     fn spans(&self, bytes: &[u8], text: bool, before: Option<u8>) -> Vec<Span<'_>> {
         let mut spans: Vec<Span<'_>> = match &self.automaton {
             Some(automaton) => automaton
-                .find_iter(bytes)
+                .find_overlapping_iter(bytes)
                 .map(|found| Span {
                     start: found.start(),
                     end: found.end(),
@@ -691,7 +709,6 @@ impl Redactor {
             None => Vec::new(),
         };
         spans.extend(self.plain.spans(bytes, before));
-        let long = spans.len();
         if let Some(tokens) = &self.tokens {
             for found in tokens.find_overlapping_iter(bytes) {
                 let (start, end) = (found.start(), found.end());
@@ -705,10 +722,6 @@ impl Redactor {
                     });
                 }
             }
-        }
-        // The automaton's alone are in order and apart already.
-        if self.pieces.is_empty() && self.plain.is_empty() && !text && spans.len() == long {
-            return spans;
         }
         // A long form's part that stops inside it, where the text goes on
         // otherwise, within a whole value found there (a PEM body's line
@@ -1233,6 +1246,41 @@ fn forms(value: &[u8], text: bool) -> Vec<Zeroizing<Vec<u8>>> {
                 }
                 forms.push(slashes);
             }
+        }
+        forms.extend(escaped_forms(base));
+    }
+    forms
+}
+
+/// `value` as text escaping writes it: HTML's and XML's entities (`&`,
+/// `<` and `>` alone, and with quotes too), and Markdown's backslash
+/// before each ASCII punctuation mark. Only those that differ from it.
+fn escaped_forms(value: &[u8]) -> Vec<Zeroizing<Vec<u8>>> {
+    let entities = |quotes: bool| {
+        let mut out = Zeroizing::new(Vec::with_capacity(value.len() + 16));
+        for &byte in value {
+            match byte {
+                b'&' => out.extend_from_slice(b"&amp;"),
+                b'<' => out.extend_from_slice(b"&lt;"),
+                b'>' => out.extend_from_slice(b"&gt;"),
+                b'"' if quotes => out.extend_from_slice(b"&quot;"),
+                b'\'' if quotes => out.extend_from_slice(b"&#39;"),
+                _ => out.push(byte),
+            }
+        }
+        out
+    };
+    let mut markdown = Zeroizing::new(Vec::with_capacity(value.len() + 16));
+    for &byte in value {
+        if byte.is_ascii_punctuation() {
+            markdown.push(b'\\');
+        }
+        markdown.push(byte);
+    }
+    let mut forms: Vec<Zeroizing<Vec<u8>>> = Vec::new();
+    for form in [entities(false), entities(true), markdown] {
+        if *form != value && !forms.contains(&form) {
+            forms.push(form);
         }
     }
     forms
@@ -1870,6 +1918,35 @@ mod tests {
         let (shown, _) = redactor.cut_end(&format!("{KEY} {}", "filler ".repeat(40)));
         assert!(shown.starts_with("[secret AWS/AWS_SECRET_ACCESS_KEY] "), "whole values hidden first: {shown}");
         assert_eq!(Redactor::default().cut_end("all of it"), ("all of it".to_owned(), 0));
+    }
+
+    #[test]
+    fn values_that_overlap_in_the_text_are_hidden_as_one_stretch() {
+        let redactor = Redactor::new(&[variable("A", "A_KEY", "abcdefghij"), variable("B", "B_KEY", "ghijklmnop")]);
+        let shown = redactor.redact("x abcdefghijklmnop y").into_owned();
+        assert_eq!(shown, "x [secret A/A_KEY] y");
+        let shown = redactor.redact("x ghijklmnop then abcdefghij y").into_owned();
+        assert_eq!(shown, "x [secret B/B_KEY] then [secret A/A_KEY] y");
+    }
+
+    #[test]
+    fn a_value_escaped_for_html_or_markdown_is_hidden_too() {
+        let redactor = Redactor::new(&[variable("Pw", "PW", "pw&Sec<ret>_x*y'0123")]);
+        for escaped in ["pw&amp;Sec&lt;ret&gt;_x*y'0123", "pw&amp;Sec&lt;ret&gt;_x*y&#39;0123", r"pw\&Sec\<ret\>\_x\*y\'0123"] {
+            let shown = redactor.redact(&format!("said {escaped} here")).into_owned();
+            assert_eq!(shown, "said [secret Pw/PW] here", "{escaped}");
+        }
+    }
+
+    #[test]
+    fn a_value_two_secrets_share_is_named_after_the_one_the_reader_was_given() {
+        let shared = "Nq2Vx8Lk4Pz7Hd";
+        let redactor = Redactor::new(&[variable("Other", "OTHER", shared), variable("Mine", "MINE", shared), variable("Third", "T", "k7Qv9RwXz2pL")]);
+        assert_eq!(redactor.redact(shared), "[secret Other/OTHER]");
+        let given: std::collections::BTreeSet<String> = ["Mine".to_owned()].into();
+        assert_eq!(redactor.naming_first(&given).redact(&format!("{shared} k7Qv9RwXz2pL")).into_owned(), "[secret Mine/MINE] [secret Third/T]");
+        let unrelated: std::collections::BTreeSet<String> = ["Third".to_owned()].into();
+        assert_eq!(redactor.naming_first(&unrelated).redact(shared), "[secret Other/OTHER]");
     }
 
     #[test]

@@ -922,7 +922,9 @@ impl Factory {
             pipe_seqs: Vec::new(),
             provenance: None,
         };
-        let mut note = Queued::event(notes.join("\n"), event);
+        // Hidden as the agent reads it: a note can carry words someone else
+        // wrote, such as the reason its model changed.
+        let mut note = Queued::event(self.redaction_for(id).redact(&notes.join("\n")), event);
         match self.store.add_message(id, &note) {
             Ok(message) => note.id = message,
             Err(error) => {

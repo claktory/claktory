@@ -97,11 +97,13 @@ void main() {
     tester,
   ) async {
     final harness = await _show(tester, const Size(1194, 834));
-    final plus = find.bySemanticsLabel('New project').first;
+    final plus = find.bySemanticsLabel('New project or group').first;
     final rect = tester.getRect(plus);
     expect(rect.size, const Size(20, 20));
     // At the row's end: all 44 before it, 32 before its middle.
     await tester.tapAt(rect.center + const Offset(-32, 11));
+    await pumpFrames(tester);
+    await tester.tap(find.text('New project…').last);
     await pumpFrames(tester);
     // Rivet's conversation, the words waiting in its message box.
     expect(

@@ -326,6 +326,9 @@ class _CodeBoxesState extends State<CodeBoxes> {
   }
 }
 
+/// What the email field says until it holds an address.
+const enterEmailWords = 'Enter an email address, like you@example.com.';
+
 /// The first launch's first step, over the window until it's done: an
 /// email address, then the code sent to it. Then the name step.
 class SignInStep extends StatefulWidget {
@@ -358,6 +361,14 @@ class _SignInStepState extends State<SignInStep> {
   void initState() {
     super.initState();
     _code.addListener(_codeChanged);
+    _email.addListener(_emailChanged);
+  }
+
+  /// A valid address typed or pasted: the error asking for one goes.
+  void _emailChanged() {
+    if (_error == enterEmailWords && looksLikeEmail(_email.text.trim())) {
+      setState(() => _error = null);
+    }
   }
 
   var _filled = false;
@@ -445,7 +456,7 @@ class _SignInStepState extends State<SignInStep> {
   Future<void> _sendCode() async {
     final email = _email.text.trim();
     if (!looksLikeEmail(email)) {
-      setState(() => _error = 'Enter an email address, like you@example.com.');
+      setState(() => _error = enterEmailWords);
       return;
     }
     final backend = _backend;
@@ -1263,6 +1274,14 @@ class _SwitchAccountFormState extends State<SwitchAccountForm> {
   void initState() {
     super.initState();
     _code.addListener(_codeChanged);
+    _email.addListener(_emailChanged);
+  }
+
+  /// A valid address typed or pasted: the error asking for one goes.
+  void _emailChanged() {
+    if (_error == enterEmailWords && looksLikeEmail(_email.text.trim())) {
+      setState(() => _error = null);
+    }
   }
 
   @override
@@ -1334,7 +1353,7 @@ class _SwitchAccountFormState extends State<SwitchAccountForm> {
   Future<void> _sendCode() async {
     final email = _email.text.trim();
     if (!looksLikeEmail(email)) {
-      setState(() => _error = 'Enter an email address, like you@example.com.');
+      setState(() => _error = enterEmailWords);
       return;
     }
     if (await _run(() => _backend.accountSignIn(email)) && mounted) {

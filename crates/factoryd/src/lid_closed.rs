@@ -579,11 +579,7 @@ mod tests {
     }
 
     fn store() -> Store {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("lid-closed-test-{}-{next}.db", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        Store::open(&path).expect("store")
+        Store::open(&crate::test_dir::create(&std::env::temp_dir()).join("factory.db")).expect("store")
     }
 
     fn view(lid: &Lid) -> v1::KeepAwake {
@@ -824,7 +820,7 @@ mod tests {
         assert_eq!(effective_level(-1, 0), 0);
         assert_eq!(effective_level(-1, -1), -1);
         // QA's file: a level, or unreadable.
-        let file = std::env::temp_dir().join(format!("lid-closed-thermal-{}", std::process::id()));
+        let file = crate::test_dir::create(&std::env::temp_dir()).join("thermal");
         std::fs::write(&file, "2\n").unwrap();
         assert_eq!(level_in(&file), 2);
         std::fs::write(&file, "warm").unwrap();

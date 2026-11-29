@@ -215,15 +215,20 @@ fn check(home: &Path, runner_key: Option<&str>) -> Option<v1::AgentBrowserSetup>
     if cfg!(target_os = "linux") {
         linux(home, runner_key)
     } else if cfg!(target_os = "macos") && super::standin_here(home) {
-        (!Path::new(MAC_CHROME).is_file()).then(|| v1::AgentBrowserSetup {
-            problem: "Claktory's browser needs Google Chrome on this Mac for now. Install it from google.com/chrome, then try again."
-                .to_owned(),
-            ..Default::default()
-        })
+        (!Path::new(MAC_CHROME).is_file()).then(no_chrome)
+    } else if crate::browser_runner::uncontained() {
+        crate::errands::cdp::find_chrome().is_none().then(no_chrome)
     } else if cfg!(target_os = "macos") {
         super::mac::problem(home)
     } else {
         Some(unsupported("Claktory's browser runs on Linux and on a Mac, not on this system."))
+    }
+}
+
+fn no_chrome() -> v1::AgentBrowserSetup {
+    v1::AgentBrowserSetup {
+        problem: "Claktory's browser needs Google Chrome on this Mac for now. Install it from google.com/chrome, then try again.".to_owned(),
+        ..Default::default()
     }
 }
 

@@ -435,6 +435,38 @@ async fn an_agent_hears_who_changed_its_model_and_why() {
     assert!(said.contains("your model is now scripted/parrot (it was changed in Claktory's settings file)"), "{said}");
 }
 
+/// A value from the vault in models_set's reason is hidden before it's
+/// kept: in the agent's note, its stored message, the change's row and
+/// History.
+#[tokio::test]
+async fn a_secrets_value_in_the_reason_is_kept_hidden() {
+    const VALUE: &str = "Rz5Kq8WmT2xLp7VbN4cHs9Dj";
+    let dir = temp_dir();
+    let (_factory, mut client, mut view) = setup(&dir).await;
+    let secret = v1::CreateSecret {
+        name: "Deploy".into(),
+        entries: vec![v1::SecretEntry { variable: "DEPLOY_KEY".into(), value: VALUE.into(), file: false }],
+        ..Default::default()
+    };
+    assert!(!matches!(apply_request(&mut client, &mut view, Request::CreateSecret(secret)).await, Body::Error(_)));
+    told(&mut client, &mut view, "lea").await;
+    let set = serde_json::json!({"agent": "lea", "model": crate::common::OTHER_MODEL, "reason": format!("The key is {VALUE}.")});
+    call(&mut client, &mut view, "models_set", set).await;
+
+    let said = told(&mut client, &mut view, "lea").await.expect("a note");
+    assert!(said.contains("Rivet changed it with models_set: The key is [secret"), "{said}");
+    let reason = changes(&mut client, &mut view).await[0].agent_reason.clone();
+    assert!(reason.starts_with("The key is [secret") && !reason.contains(VALUE), "{reason}");
+    let db = rusqlite::Connection::open(dir.join("home/factory.db")).expect("factory.db");
+    let kept = |sql: &str| db.query_row(sql, [format!("%{VALUE}%")], |row| row.get::<_, i64>(0)).expect("counted");
+    assert_eq!(kept("SELECT COUNT(*) FROM model_changes WHERE reason LIKE ?1"), 0);
+    assert_eq!(kept("SELECT COUNT(*) FROM messages WHERE agent = 'lea' AND text LIKE ?1"), 0);
+    let noted = db
+        .query_row("SELECT COUNT(*) FROM messages WHERE agent = 'lea' AND text LIKE '%The key is [secret%'", [], |row| row.get::<_, i64>(0))
+        .expect("counted");
+    assert_eq!(noted, 1, "the note is kept, hidden");
+}
+
 fn models_option(agent: &str, change: v1::ExtensionChange) -> Request {
     Request::UpdateAgent(v1::UpdateAgent { agent_id: agent.into(), extension: Some(change), ..Default::default() })
 }

@@ -480,6 +480,8 @@ pub struct Factory {
     pub(crate) feed: crate::feed::State,
     /// The org Claktory's enrollment: Google's keys, tokens used.
     pub(crate) org: crate::org::State,
+    /// When the grants in force change (`crate::grants::changed`).
+    pub(crate) grants: crate::grants::State,
     /// The person's devices' sends to their home (#451 H3, `crate::dm_device`).
     pub(crate) dm_device: crate::dm_device::State,
     /// Hellos from the person's other Claktories (#451 H2, `crate::dm_hello`).
@@ -602,6 +604,11 @@ pub(crate) struct Inner {
     pub(crate) update_error: String,
     /// What the last Check for updates found (Workspace.update_check).
     pub(crate) update_check: v1::UpdateCheck,
+    /// This backend stops now to restart for an update
+    /// (Workspace.update_restart).
+    pub(crate) update_restart: Option<v1::UpdateRestart>,
+    /// The last update installed here (Workspace.last_update).
+    pub(crate) last_update: Option<crate::update::Record>,
     /// The explorers of the projects whose files are open, by project id,
     /// as last sent.
     pub(crate) explorers: BTreeMap<String, v1::Explorer>,
@@ -881,6 +888,9 @@ impl Factory {
         }
         // The app's socket, there before anyone's served.
         crate::authority::open(&home);
+        // Before any conversation is read: whether this start follows an
+        // update's restart says what cut off their calls.
+        let last_update = crate::update::last_update(&home);
         let mut created = false;
         let mut dropped_browsers = Vec::new();
         let (config, config_error) = match tokio::fs::read_to_string(home.config_path()).await {
@@ -962,6 +972,8 @@ impl Factory {
             latest_release: crate::update::latest(&home).await,
             update_error: crate::update::failure_message(&home),
             update_check: v1::UpdateCheck::default(),
+            update_restart: None,
+            last_update,
             explorers: BTreeMap::new(),
             view: None,
             stopping: HashMap::new(),
@@ -1043,6 +1055,7 @@ impl Factory {
             links: crate::link::State::default(),
             feed: crate::feed::State::default(),
             org: crate::org::State::default(),
+            grants: crate::grants::State::default(),
             dm_device: crate::dm_device::State::default(),
             dm_hello: crate::dm_hello::State::default(),
             apps: crate::apps::Apps::default(),
@@ -1102,6 +1115,7 @@ impl Factory {
         // And its overview's counts, ahead of the first time it opens.
         crate::history::spawn_warm(&factory);
         factory.watch_trial();
+        factory.note_update_done();
         factory.refresh_explorer().await;
         {
             let mut inner = factory.lock();
@@ -1125,7 +1139,8 @@ impl Factory {
             }
         }
         tokio::spawn(watch(Arc::downgrade(&factory)));
-        // factoryd.log, rotated past 50 MB (#525).
+        // factoryd.log, rotated past 50 MB, its lines hidden.
+        crate::log_file::hide_with(factory.redaction.clone());
         tokio::spawn(crate::log_file::watch(factory.home.root().join("factoryd.log")));
         tokio::spawn(explore(Arc::downgrade(&factory)));
         tokio::spawn(crate::usage::monitor(Arc::downgrade(&factory)));
@@ -1141,6 +1156,7 @@ impl Factory {
         crate::feed::read_at_start(&factory).await;
         tokio::spawn(crate::remote::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::feed::monitor(Arc::downgrade(&factory)));
+        tokio::spawn(crate::org::door::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::extensions::devices::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::onboarding::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::onboarding::recovery_key_day(Arc::downgrade(&factory)));
@@ -1597,6 +1613,7 @@ impl Factory {
         crate::extensions::agents::provenance::forget(&self.store, id)?;
         crate::user_apps::forget(self, id)?;
         crate::apps::access::forget(&self.store, id)?;
+        crate::computers::requests::forget(&self.store, id)?;
         crate::answered_on::forget(&self.store, id)?;
         self.watches.gone(&crate::watch::agent_key(id));
         self.usage_switches.forget(&self.store, id);
@@ -1650,6 +1667,7 @@ impl Factory {
             disk_free_percent,
             cpu_percent,
             build_cache_gb,
+            build_cache_floor_gb,
             sidebar_width,
             panel_width,
             user_name,
@@ -1669,6 +1687,7 @@ impl Factory {
             when_app_quits,
             resource_alerts_to_admins,
             resource_alert_agents,
+            signup_email,
         } = request;
         // The sidebar's sections, folded or open: the workspace's UI state
         // (#249), not settings, so a fold alone leaves config.json alone.
@@ -1708,6 +1727,7 @@ impl Factory {
             && disk_free_percent.is_none()
             && cpu_percent.is_none()
             && build_cache_gb.is_none()
+            && build_cache_floor_gb.is_none()
             && sidebar_width.is_none()
             && panel_width.is_none()
             && user_name.is_none()
@@ -1719,7 +1739,8 @@ impl Factory {
             && color.is_none()
             && default_fallback_model.is_none()
             && resource_alerts_to_admins.is_none()
-            && resource_alert_agents.is_none();
+            && resource_alert_agents.is_none()
+            && signup_email.is_none();
         if only_folds {
             return Ok(());
         }
@@ -1757,6 +1778,9 @@ impl Factory {
             if let Some(budget) = build_cache_gb {
                 config.resources.build_cache_gb = budget;
             }
+            if let Some(floor) = build_cache_floor_gb {
+                config.resources.build_cache_floor_gb = floor;
+            }
             // Who hears the Resources alerts (friend bug #54).
             if let Some(on) = resource_alerts_to_admins {
                 config.resources.alerts_to_admins = on;
@@ -1789,6 +1813,9 @@ impl Factory {
                     return Err(RequestError::Invalid(crate::config::Invalid::NameTooLong("your name", crate::config::PERSON_NAME_MOST)));
                 }
                 config.user.name = name.to_owned();
+            }
+            if let Some(email) = &signup_email {
+                config.user.signup_email = email.trim().to_owned();
             }
             // Empty goes back to this computer's name and the key's color.
             if let Some(name) = name {
@@ -2263,7 +2290,7 @@ impl Factory {
         // another agent's, a task's output, a monitor's, or one pasted by the
         // person. What came from agents is hidden as the agent's own view
         // hides it, so it can't tell its guesses from values by sending them.
-        let redactor = if queued.event.is_some() { self.redaction_for(id).current() } else { self.redaction.current() };
+        let redactor = if queued.event.is_some() { self.redaction_for(id).current() } else { self.hiding_to(id) };
         if !redactor.is_empty() {
             queued.text = redactor.redact(&queued.text).into_owned();
             if let Some(event) = queued.event.as_mut() {
@@ -2368,6 +2395,9 @@ impl Factory {
         if let Err(error) = crate::apps::access::restore(&self.store, id, &mut transcript) {
             tracing::error!(agent = %id, %error, "could not read its proposals of what apps read; decided ones show as waiting");
         }
+        if let Err(error) = crate::computers::requests::restore(&self.store, id, &mut transcript) {
+            tracing::error!(agent = %id, %error, "could not read its computer requests; decided ones show as waiting");
+        }
         match self.vault.requests_of(id) {
             Ok(requests) => {
                 for request in requests {
@@ -2454,6 +2484,7 @@ impl Factory {
             || crate::pipes::start::waiting_of(&self.store, id)
             || crate::user_apps::pending_of(&self.store, id)
             || crate::apps::access::pending_of(&self.store, id)
+            || crate::computers::requests::pending_of(&self.store, id)
     }
 
     /// Changes the config in memory and on disk, or changes nothing.
@@ -3161,6 +3192,8 @@ impl Factory {
         let mut agents = Vec::new();
         let now = crate::transcript::now_ms();
         let unread_copies = crate::extensions::agents::provenance::unread(&self.store);
+        // What an answer held now answers waits no longer.
+        let answered = crate::held::Answered::now(self);
         // Checklist items waiting on the person (#279), by agent.
         let card_seq = |agent: &str, card: &crate::extensions::checklist::Card| {
             let transcript = inner.agents.get(agent).and_then(|runtime| runtime.transcript.as_ref());
@@ -3225,10 +3258,24 @@ impl Factory {
                 role: agent.role.clone(),
                 layout: self.viewer.layout(&agent.id),
                 layout_focus: self.viewer.focus(&agent.id),
-                waiting_items: waiting_items.remove(&agent.id).unwrap_or_default(),
+                waiting_items: waiting_items
+                    .remove(&agent.id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|item| {
+                        let card_agent = if item.card_agent_id.is_empty() { &agent.id } else { &item.card_agent_id };
+                        item.card_seq == 0 || !answered.answers(card_agent, item.card_seq)
+                    })
+                    .collect(),
                 default_prompt: Config::default_prompt(agent).unwrap_or_default().to_owned(),
-                waiting_seqs: runtime.and_then(|runtime| runtime.transcript.as_ref()).map(Transcript::waiting_seqs).unwrap_or_default(),
-                waiting_versions: runtime.and_then(|runtime| runtime.transcript.as_ref()).map(Transcript::waiting_versions).unwrap_or_default(),
+                waiting_seqs: answered.waiting(
+                    &agent.id,
+                    runtime.and_then(|runtime| runtime.transcript.as_ref()).map(Transcript::waiting_seqs).unwrap_or_default(),
+                ),
+                waiting_versions: answered.versions(
+                    &agent.id,
+                    runtime.and_then(|runtime| runtime.transcript.as_ref()).map(Transcript::waiting_versions).unwrap_or_default(),
+                ),
                 replied_seqs: runtime.and_then(|runtime| runtime.transcript.as_ref()).map(Transcript::replied_seqs).unwrap_or_default(),
                 lead_id: inner.config.lead(agent).map(|lead| lead.id.clone()).unwrap_or_default(),
                 usage_wait: runtime.and_then(|runtime| runtime.usage_wait.as_ref()).map(|wait| wait.text.clone()).unwrap_or_default(),
@@ -3256,6 +3303,8 @@ impl Factory {
                 placement: moving.get(&agent.id).cloned(),
                 waits_for_computer: runtime.is_some_and(|runtime| runtime.computer_wait.is_some()),
                 computer_wait_until_ms: runtime.and_then(|runtime| runtime.computer_wait).unwrap_or(0),
+                folder_git: crate::trees::plan(&self.home, &agent.id, &crate::runner::source_folder(&self.home, &inner.config, agent))
+                    .is_ok(),
             });
         }
         let config = &inner.config;
@@ -3345,6 +3394,9 @@ impl Factory {
             account: self.account.view(&config.account),
             update_error: inner.update_error.clone(),
             update_check: Some(inner.update_check.clone()),
+            update_restart: inner.update_restart.clone(),
+            last_update: inner.last_update.as_ref().map(crate::update::Record::view),
+            update_source: crate::update::source().into(),
             keep_awake: Some(self.keep_awake.view(&config.claktory_name())),
             backend_service: Some(self.service.view()),
             agent_browser,
@@ -3420,6 +3472,7 @@ impl Factory {
                 disk_free_percent: config.resources.disk_free_percent,
                 cpu_percent: config.resources.cpu_percent,
                 build_cache_gb: config.resources.build_cache_gb,
+                build_cache_floor_gb: config.resources.build_cache_floor_gb,
                 sidebar_width: config.display.sidebar_width,
                 panel_width: config.display.panel_width,
                 zoom: config.display.zoom.iter().map(|(device, zoom)| (device.clone(), *zoom)).collect(),
@@ -3428,6 +3481,7 @@ impl Factory {
                 focus_layouts: self.focus_layout.settings(self),
                 pinned_agents: config.pinned_agents.clone(),
                 user_name: config.user.name.clone(),
+                signup_email: config.user.signup_email.clone(),
                 vault_unlock_minutes: config.vault.unlock_minutes,
                 idle_compaction: config.compaction.idle,
                 idle_compaction_short_cache: config.compaction.idle_short_cache,
@@ -3744,9 +3798,10 @@ fn expand_home(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// What's hidden: every value in the vault and `more`, and whether that's
-/// partial: a vault on disk but not open (locked, or unreadable), before
-/// reading its values or after, since it may open or lock in between.
+/// What's hidden: every value in the vault, `more` and the AI keys in
+/// Claktory's environment, and whether that's partial: a vault on disk but
+/// not open (locked, or unreadable), before reading its values or after,
+/// since it may open or lock in between.
 fn hidden(
     vault: &crate::vault::Vault,
     more: Vec<factory_agent::SecretVariable>,
@@ -3755,7 +3810,27 @@ fn hidden(
     let before = locked();
     let mut hidden = vault.every_variable()?;
     hidden.extend(more);
+    hidden.extend(environment_keys());
     Ok((hidden, before || locked()))
+}
+
+/// The AI keys in Claktory's own environment (OPENAI_API_KEY where it
+/// started, say): agents' commands inherit them, and they're no less secret.
+fn environment_keys() -> Vec<factory_agent::SecretVariable> {
+    factory_agent::providers::KEY_VARIABLES
+        .iter()
+        .filter_map(|variable| {
+            let value = std::env::var(variable).ok().filter(|value| !value.trim().is_empty())?;
+            Some(factory_agent::SecretVariable {
+                secret: "AI key".to_owned(),
+                variable: (*variable).to_owned(),
+                value: value.into(),
+                file: false,
+                public: false,
+                binary: false,
+            })
+        })
+        .collect()
 }
 
 fn redactor(hidden: &[factory_agent::SecretVariable], partial: bool) -> factory_agent::Redactor {
@@ -3789,6 +3864,13 @@ impl Factory {
     }
 
     /// What `agent` reads is hidden with: its view (`views`).
+    /// What hides the person's words to `agent`: every value, as in all
+    /// their words, a value two secrets share named after the one `agent`
+    /// was given, never one it wasn't.
+    pub(crate) fn hiding_to(&self, agent: &str) -> Arc<factory_agent::Redactor> {
+        Arc::new(self.redaction.current().naming_first(&self.vault.given(agent)))
+    }
+
     pub(crate) fn redaction_for(&self, agent: &str) -> factory_agent::Redaction {
         self.views.of(agent, || self.vault.given(agent))
     }

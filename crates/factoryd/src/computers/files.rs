@@ -1,7 +1,8 @@
 //! The files of an agent on another computer, as the person sees them:
 //! read for a viewer (ReadFile with a computer), the paths it names
 //! (ResolveAgentPaths), what a review card's file holds, and the files the
-//! person attaches to its messages, copied there.
+//! person attaches to its messages, copied there; and the change the person
+//! accepts in a comment's suggestion, written there.
 //!
 //! The worker reads only plain files in its agents' areas (`AREAS`): it
 //! checks the file it opened, not the path it was given, so a link swapped
@@ -25,7 +26,7 @@ use crate::factory::Factory;
 use crate::locking::lock;
 
 /// The worker's folders the person may read from: its agents' own.
-const AREAS: [&str; 5] = ["workspace", "projects", "folders", "trees", "agents"];
+pub(super) const AREAS: [&str; 5] = ["workspace", "projects", "folders", "trees", "agents"];
 
 /// Text is read up to 2 MB, images up to 20 MB, and ranges 8 MB at a time
 /// (`viewer::read_file`); files over 2 GB aren't hashed.
@@ -34,6 +35,10 @@ const RANGE_MOST: u64 = 8 * 1024 * 1024;
 const HASH_MOST: u64 = 2 * 1024 * 1024 * 1024;
 /// The most of an attachment copied there.
 const PUT_MOST: u64 = 4 * 1024 * 1024 * 1024;
+
+/// The most a file there is written with: a text file comments are left on
+/// (2 MB) with a suggested change in it.
+pub(crate) const WRITE_MOST: usize = 4_000_000;
 
 /// How long home waits for a read, and for anything else.
 const READ_WITHIN: Duration = Duration::from_secs(60);
@@ -169,6 +174,19 @@ fn whole_sha256(file: &File, metadata: &Metadata) -> std::io::Result<String> {
     {
         return Ok(sha.clone());
     }
+    let sha = hashed(file)?;
+    if let Some(stamp) = stamp {
+        let mut hashes = lock(&HASHES);
+        if hashes.len() >= HASHES_KEPT {
+            hashes.remove(0);
+        }
+        hashes.push((stamp, sha.clone()));
+    }
+    Ok(sha)
+}
+
+/// The SHA-256 of what `file` holds now, read whole.
+fn hashed(file: &File) -> std::io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0; 1 << 20];
     let mut at = 0u64;
@@ -180,15 +198,7 @@ fn whole_sha256(file: &File, metadata: &Metadata) -> std::io::Result<String> {
         hasher.update(&buffer[..read]);
         at += read as u64;
     }
-    let sha = crate::encoding::hex(&hasher.finalize());
-    if let Some(stamp) = stamp {
-        let mut hashes = lock(&HASHES);
-        if hashes.len() >= HASHES_KEPT {
-            hashes.remove(0);
-        }
-        hashes.push((stamp, sha.clone()));
-    }
-    Ok(sha)
+    Ok(crate::encoding::hex(&hasher.finalize()))
 }
 
 #[cfg(unix)]
@@ -330,6 +340,125 @@ fn plain_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
+/// Write there: the person accepted a change to `path`, a text file in its
+/// agents' areas that still holds the version `expected` (its SHA-256).
+/// Everything happens through its folder as opened, so a folder swapped
+/// for a link meanwhile writes nothing elsewhere: the folder, then the
+/// file in it, checked, and the new text written beside it and renamed
+/// over it. The new text's SHA-256.
+#[cfg(unix)]
+pub(super) fn write(dir: &Path, path: &Path, expected: &str, text: &[u8]) -> Result<String, String> {
+    use std::ffi::CString;
+    use std::io::{Read as _, Write as _};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    let shown = path.display();
+    let outside = || format!("{shown} isn't in a folder of this computer's agents, so Claktory doesn't write it.");
+    if text.len() > WRITE_MOST {
+        return Err(format!("The change would make {shown} too big to write there."));
+    }
+    if text.contains(&0) || std::str::from_utf8(text).is_err() {
+        return Err(format!("The change to {shown} isn't text."));
+    }
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return Err(outside()) };
+    if !path.is_absolute() {
+        return Err(outside());
+    }
+    let c = |part: &std::ffi::OsStr| CString::new(part.as_bytes()).map_err(|_| outside());
+    let (folder_name, name_c) = (c(folder.as_os_str())?, c(name)?);
+    let failed = |what: &str| format!("Can't {what} {shown}: {}", crate::extensions::viewer::plain(&std::io::Error::last_os_error()));
+    // SAFETY: open reads the C string it's given; the descriptor it returns
+    // is owned by the File made from it, and by nothing else.
+    let folder = unsafe {
+        let fd = libc::open(folder_name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        if fd == -1 {
+            return Err(failed("write"));
+        }
+        File::from_raw_fd(fd)
+    };
+    if !real_path(&folder).is_some_and(|real| within(dir, &real) && real != dir.join("agents")) {
+        return Err(outside());
+    }
+    let at = folder.as_raw_fd();
+    // SAFETY: as above, relative to the folder's descriptor, which lives
+    // until the end of this function.
+    let file = unsafe {
+        let fd = libc::openat(at, name_c.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        if fd == -1 {
+            return Err(match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::ELOOP) => format!("{shown} is a link to another file, so Claktory doesn't write it."),
+                Some(libc::ENOENT) => format!("No such file: {shown}"),
+                _ => failed("write"),
+            });
+        }
+        File::from_raw_fd(fd)
+    };
+    let metadata = file.metadata().map_err(|_| failed("write"))?;
+    if !metadata.is_file() {
+        return Err(format!("{shown} isn't a file"));
+    }
+    if links(&metadata) != 1 {
+        return Err(format!("{shown} has other links to it, so Claktory doesn't write it."));
+    }
+    if metadata.len() > WRITE_MOST as u64 {
+        return Err(format!("{shown} is too big to change there."));
+    }
+    let mut before = Vec::new();
+    file.take(WRITE_MOST as u64 + 1)
+        .read_to_end(&mut before)
+        .map_err(|error| format!("Can't read {shown}: {}", crate::extensions::viewer::plain(&error)))?;
+    if before.len() > WRITE_MOST || before.contains(&0) || std::str::from_utf8(&before).is_err() {
+        return Err(format!("{shown} isn't a text file Claktory can change there."));
+    }
+    if !crate::encoding::hex(&Sha256::digest(&before)).eq_ignore_ascii_case(expected) {
+        return Err("changed".to_owned());
+    }
+    let temporary = format!(".{}.claktory-{}-{}", name.to_string_lossy(), std::process::id(), crate::transcript::now_ms());
+    let temporary_c = CString::new(temporary).map_err(|_| outside())?;
+    let mode = metadata.permissions().mode() & 0o777;
+    // SAFETY: as above; O_EXCL makes it a new file, never one there before.
+    let mut new = unsafe {
+        let fd = libc::openat(
+            at,
+            temporary_c.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            mode as libc::c_uint,
+        );
+        if fd == -1 {
+            return Err(failed("write"));
+        }
+        File::from_raw_fd(fd)
+    };
+    let forget = || {
+        // SAFETY: unlinkat reads the C string it's given, relative to the folder's descriptor.
+        unsafe { libc::unlinkat(at, temporary_c.as_ptr(), 0) };
+    };
+    if let Err(error) =
+        new.write_all(text).and_then(|()| new.set_permissions(std::fs::Permissions::from_mode(mode))).and_then(|()| new.sync_all())
+    {
+        forget();
+        return Err(format!("Can't write {shown}: {}", crate::extensions::viewer::plain(&error)));
+    }
+    // SAFETY: renameat reads the two C strings it's given, each relative to
+    // the folder's descriptor.
+    if unsafe { libc::renameat(at, temporary_c.as_ptr(), at, name_c.as_ptr()) } == -1 {
+        let error = failed("write");
+        forget();
+        return Err(error);
+    }
+    if let Err(error) = folder.sync_all() {
+        tracing::warn!(%error, "the suggested change was written, but its folder couldn't be synced");
+    }
+    Ok(crate::encoding::hex(&Sha256::digest(text)))
+}
+
+#[cfg(not(unix))]
+pub(super) fn write(_: &Path, path: &Path, _: &str, _: &[u8]) -> Result<String, String> {
+    Err(format!("Claktory can't write {} on this computer yet.", path.display()))
+}
+
 /// An attachment copied there: the rest of the stream, into the agent's
 /// uploads folder for `date`, under its name or a free one beside it.
 /// Where it is.
@@ -352,12 +481,21 @@ pub(super) async fn put(dir: &Path, agent: &str, date: &str, name: &str, receive
 
 /// ReadFile for a file on `computer`: its worker's answer, checked.
 pub(crate) async fn read_there(factory: &Factory, computer: &str, request: &v1::ReadFile) -> v1::FileContent {
-    let failed = |error: String| v1::FileContent { path: request.path.clone(), error, ..v1::FileContent::default() };
+    asked_there(factory, computer, request).await.unwrap_or_else(|error| v1::FileContent {
+        path: request.path.clone(),
+        error,
+        ..v1::FileContent::default()
+    })
+}
+
+/// ReadFile there: the worker's answer, checked (which may say the file
+/// can't be read), or why there's none (offline, say).
+async fn asked_there(factory: &Factory, computer: &str, request: &v1::ReadFile) -> Result<v1::FileContent, String> {
     let Some(name) = factory.computers.computer(factory, computer).map(|there| there.name) else {
-        return failed(format!("There's no computer \"{computer}\" in Claktory."));
+        return Err(format!("There's no computer \"{computer}\" in Claktory."));
     };
     let Ok(connection) = factory.computers.link(factory, computer) else {
-        return failed(format!("{name} is offline, so this file can't be read now."));
+        return Err(format!("{name} is offline, so this file can't be read now."));
     };
     let asked = FileRead {
         path: request.path.clone(),
@@ -375,10 +513,61 @@ pub(crate) async fn read_there(factory: &Factory, computer: &str, request: &v1::
     };
     let content = match tokio::time::timeout(READ_WITHIN, read).await {
         Ok(Ok(content)) => content,
-        Ok(Err(_)) | Err(_) => return failed(format!("{name} didn't answer, so this file can't be read now.")),
+        Ok(Err(_)) | Err(_) => return Err(format!("{name} didn't answer, so this file can't be read now.")),
     };
-    checked(&factory.redaction.current(), request, content)
-        .unwrap_or_else(|| failed(format!("{name} sent something that isn't this file.")))
+    checked(&factory.redaction.current(), request, content).ok_or_else(|| format!("{name} sent something that isn't this file."))
+}
+
+/// A file there as comments on it read it: its SHA-256, and its bytes
+/// while it has at most `most`.
+pub(crate) struct Whole {
+    pub sha: String,
+    pub data: Option<Vec<u8>>,
+}
+
+/// A file there, read whole for comments: Err while its computer can't
+/// answer (offline, say), with why; None when there's no such file to
+/// read. Blocks.
+pub(crate) fn whole_there(factory: &Factory, computer: &str, path: &str, most: u64) -> Result<Option<Whole>, String> {
+    let request = v1::ReadFile { path: path.to_owned(), max_bytes: most, ..v1::ReadFile::default() };
+    let asked = blocking(asked_there(factory, computer, &request))
+        .unwrap_or_else(|| Err("Claktory can't read that computer's files from here.".to_owned()))?;
+    if !asked.error.is_empty() {
+        return Ok(None);
+    }
+    if !asked.truncated && !asked.sha256.is_empty() {
+        return Ok(Some(Whole { sha: asked.sha256, data: Some(asked.data) }));
+    }
+    let print = fingerprint_there(factory, computer, path);
+    Ok(print.split_once(':').map(|(_, sha)| Whole { sha: sha.to_owned(), data: None }))
+}
+
+/// Writes the person's accepted change to a file there, if it still holds
+/// the version `expected`: the new text's SHA-256, or why not ("changed"
+/// when it doesn't). Blocks.
+pub(crate) fn write_there(
+    factory: &Factory,
+    agent: &str,
+    computer: &str,
+    path: &str,
+    expected: &str,
+    text: &str,
+) -> Result<String, String> {
+    if text.len() > WRITE_MOST {
+        return Err(format!("The change would make {path} too big to write there."));
+    }
+    let name = factory.computers.computer(factory, computer).map_or_else(|| computer.to_owned(), |there| there.name);
+    let Ok(connection) = factory.computers.link(factory, computer) else {
+        return Err(format!("{name} is offline, so the change can't be made now. Try again once it's back online."));
+    };
+    let request = wire::Request::Write { path: PathBuf::from(path), expected_sha256: expected.to_owned(), text: text.to_owned() };
+    let asked = async { tokio::time::timeout(ASK_WITHIN, wire::ask::<Result<String, String>>(&connection, &request, wire::SMALL)).await };
+    let wanted = crate::encoding::hex(&Sha256::digest(text.as_bytes()));
+    match blocking(asked) {
+        Some(Ok(Ok(Ok(sha)))) if sha.eq_ignore_ascii_case(&wanted) => Ok(wanted),
+        Some(Ok(Ok(Err(error)))) => Err(super::calls::from_worker(factory, agent, &error, 500)),
+        _ => Err(format!("{name} didn't answer, so the change may not have been made. Look at the file before trying again.")),
+    }
 }
 
 /// Whether `path` is one of the person's uploads here: an agent's on
@@ -523,7 +712,12 @@ pub(crate) async fn resolve_there(
 /// now. Blocks: called from code that does.
 pub(crate) fn fingerprint_of(factory: &Factory, agent: &str, path: &str) -> String {
     let Some(there) = factory.computers.there(factory, agent) else { return crate::review_watch::fingerprint(path) };
-    let Ok(connection) = factory.computers.link(factory, &there.computer) else { return String::new() };
+    fingerprint_there(factory, &there.computer, path)
+}
+
+/// What a file on `computer` holds, "<size>:<sha256>"; '' unread. Blocks.
+fn fingerprint_there(factory: &Factory, computer: &str, path: &str) -> String {
+    let Ok(connection) = factory.computers.link(factory, computer) else { return String::new() };
     let request = wire::Request::Fingerprint { path: PathBuf::from(path) };
     let asked = async { tokio::time::timeout(ASK_WITHIN, wire::ask::<String>(&connection, &request, 1024)).await };
     let print = match blocking(asked) {
@@ -656,6 +850,64 @@ mod tests {
         let file = (dir.join("workspace/notes.md").display().to_string(), v1::AgentPathKind::File as i32);
         let missing = (String::new(), v1::AgentPathKind::Missing as i32);
         assert_eq!(resolve(&dir, &dir.join("workspace"), &named), [file, missing.clone(), missing]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_worker_writes_a_change_only_over_the_version_it_was_made_from_in_its_agents_folders() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = worker();
+        let sha = |text: &[u8]| crate::encoding::hex(&Sha256::digest(text));
+        let notes = dir.join("workspace/notes.md");
+        std::fs::set_permissions(&notes, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let written = write(&dir, &notes, &sha(b"# Notes\n"), b"# Notes\n\nMore.\n");
+        assert_eq!(written, Ok(sha(b"# Notes\n\nMore.\n")));
+        assert_eq!(std::fs::read(&notes).unwrap(), b"# Notes\n\nMore.\n");
+        assert_eq!(std::fs::metadata(&notes).unwrap().permissions().mode() & 0o777, 0o640);
+        let names: Vec<String> = std::fs::read_dir(dir.join("workspace"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["notes.md"], "nothing left beside it");
+
+        // Not the version it was made from.
+        assert_eq!(write(&dir, &notes, &sha(b"# Notes\n"), b"stale"), Err("changed".to_owned()));
+        assert_eq!(std::fs::read(&notes).unwrap(), b"# Notes\n\nMore.\n");
+
+        let bytes = b"text\0with binary data";
+        let binary = dir.join("workspace/binary");
+        std::fs::write(&binary, bytes).unwrap();
+        assert!(write(&dir, &binary, &sha(bytes), b"new text").is_err());
+        assert_eq!(std::fs::read(&binary).unwrap(), bytes);
+        assert!(write(&dir, &notes, &sha(b"# Notes\n\nMore.\n"), bytes).is_err());
+        assert_eq!(std::fs::read(&notes).unwrap(), b"# Notes\n\nMore.\n");
+        let missing = dir.join("workspace/missing.md");
+        assert!(write(&dir, &missing, &sha(b""), b"new text").is_err());
+        assert!(!missing.exists());
+
+        // Never anything outside its agents' folders, whatever leads there.
+        let key = sha(b"the worker's key");
+        let refused = |path: &Path, why: &str| {
+            let error = write(&dir, path, &key, b"overwritten").expect_err("refused");
+            assert!(error.contains(why), "{}: {error}", path.display());
+            assert_eq!(std::fs::read(dir.join("key")).unwrap(), b"the worker's key");
+        };
+        refused(&dir.join("key"), "isn't in a folder of this computer's agents");
+        std::os::unix::fs::symlink(&dir, dir.join("workspace/up")).unwrap();
+        refused(&dir.join("workspace/up/key"), "Can't write");
+        std::fs::create_dir(dir.join("workspace/sub")).unwrap();
+        std::os::unix::fs::symlink(&dir, dir.join("workspace/sub/out")).unwrap();
+        std::fs::create_dir(dir.join("deeper")).unwrap();
+        std::fs::write(dir.join("deeper/key"), "the worker's key").unwrap();
+        let error = write(&dir, &dir.join("workspace/sub/out/deeper/key"), &key, b"overwritten").expect_err("refused");
+        assert!(error.contains("isn't in a folder of this computer's agents"), "{error}");
+        assert_eq!(std::fs::read(dir.join("deeper/key")).unwrap(), b"the worker's key");
+        std::os::unix::fs::symlink(dir.join("key"), dir.join("workspace/linked")).unwrap();
+        refused(&dir.join("workspace/linked"), "is a link to another file");
+        std::fs::hard_link(dir.join("key"), dir.join("workspace/hard")).unwrap();
+        refused(&dir.join("workspace/hard"), "has other links to it");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

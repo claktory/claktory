@@ -273,7 +273,10 @@ class _ShellState extends State<Shell> {
     if (isPhoneLayout(context)) {
       return DefaultTextStyle(
         style: TextStyles.body.copyWith(color: palette.text),
-        child: ColoredBox(color: palette.canvas, child: const PhoneShell()),
+        child: ColoredBox(
+          color: palette.canvas,
+          child: PhoneShell(covered: covered),
+        ),
       );
     }
     return DefaultTextStyle(

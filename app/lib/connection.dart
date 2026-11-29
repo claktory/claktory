@@ -16,6 +16,7 @@ import 'mobile/platform_policy.dart';
 import 'setup.dart'
     show LocalEngine, SetupScope, SetupStage, backgroundItemNote, localEngine;
 import 'tunnel/api/tunnel.dart';
+import 'update.dart' show updateRestartText;
 import 'network.dart' show deviceNetwork;
 import 'tunnel_client.dart'
     show idleTunnel, offlineNow, tunnelAdvice, unreachableAdvice;
@@ -85,15 +86,21 @@ class Connection {
     final tunnel = backend.tunnel.value;
     // Back from the background or a network change, it reconnects without
     // a word for a few seconds first.
+    // Restarting for an update, it isn't failing but on its way back,
+    // unless this device itself is offline.
+    final restarting = restartingForUpdate(backend) != null;
     if (backend.target != null &&
         !backend.reconnecting.value &&
         tunnel != null &&
-        tunnel.failure != TunnelFailure.none) {
+        tunnel.failure != TunnelFailure.none &&
+        (!restarting || tunnel.failure == TunnelFailure.offline)) {
       return Link.failing;
     }
     // Once it has said it can't connect, it keeps saying so (and what it
     // knows) through the tries after, until one connects (row 475).
-    if (backend.target != null && backend.lastFailure.value != null) {
+    if (backend.target != null &&
+        backend.lastFailure.value != null &&
+        !restarting) {
       return Link.failing;
     }
     return Link.connecting;
@@ -231,6 +238,8 @@ class Connection {
       machine == null
           ? 'Running on this $_thisComputer'
           : 'Connected to $machine',
+    Link.connecting when restartingForUpdate(backend) != null =>
+      restartingForUpdate(backend)!,
     Link.connecting when backend.reconnecting.value => 'Reconnecting…',
     Link.connecting =>
       machine == null ? 'Connecting…' : 'Connecting to $machine…',
@@ -247,6 +256,8 @@ class Connection {
   /// A word or two, beside a name that's already shown (a phone's rows).
   String get short => switch (link) {
     Link.live => 'Connected',
+    Link.connecting when restartingForUpdate(backend) != null =>
+      'Restarting for an update…',
     Link.connecting =>
       backend.reconnecting.value ? 'Reconnecting…' : 'Connecting…',
     Link.failing => switch (lastSeen) {
@@ -575,3 +586,23 @@ class ConnectionDialog extends StatelessWidget {
 /// a PC on Windows (Hermes 53466), a Mac everywhere else.
 String get _thisComputer =>
     defaultTargetPlatform == TargetPlatform.windows ? 'PC' : 'Mac';
+
+/// How long after it said so a Claktory that went to restart for an update
+/// is still taken to be restarting: past that, something else is wrong.
+const updateRestartPatience = Duration(minutes: 5);
+
+/// "Claktory on Studio is restarting for an update…" while [backend] is
+/// down after saying it restarts for one ([Workspace.updateRestart]), in
+/// place of Reconnecting…, for up to [updateRestartPatience]; null
+/// otherwise.
+String? restartingForUpdate(Backend backend, {DateTime? now}) {
+  final workspace = backend.workspace.workspace;
+  if (backend.connected.value || !workspace.hasUpdateRestart()) return null;
+  final since = DateTime.fromMillisecondsSinceEpoch(
+    workspace.updateRestart.atMs.toInt(),
+  );
+  if ((now ?? DateTime.now()).difference(since) > updateRestartPatience) {
+    return null;
+  }
+  return updateRestartText(backend);
+}

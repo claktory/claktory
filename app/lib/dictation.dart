@@ -169,8 +169,10 @@ const quietlyUnder = Duration(seconds: 5);
 /// The least room the waveform is drawn in, beside the dot and the time.
 const _leastWaveform = 120.0;
 
-/// The least width the time, Cancel and Done share a line in.
+/// The least width the time, Cancel and Done share a line in: more on a
+/// touch screen, whose buttons are a finger's size.
 const _leastLine = 220.0;
+const _leastTouchLine = 300.0;
 
 /// Where a field's dictation stands: [unsent], its recording kept, waiting
 /// for the connection or for Retry.
@@ -791,7 +793,12 @@ class DictationFieldState extends State<Dictation> implements DictationHold {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (widget.shrinks) Flexible(child: line) else line,
+            // The field alone shrinks: a recording's line, given the
+            // room, would stretch its buttons down to the bound.
+            if (widget.shrinks && _state != DictationState.recording)
+              Flexible(child: line)
+            else
+              line,
             if (note != null) ...[
               const SizedBox(height: Space.xs),
               Semantics(
@@ -1150,7 +1157,10 @@ class _RecordingLine extends StatelessWidget {
                   final scale = MediaQuery.textScalerOf(context)
                       .scale(1)
                       .clamp(1.0, 2.0);
-                  if (box.maxWidth < _leastLine * scale) {
+                  final least = touchFirst(context)
+                      ? _leastTouchLine
+                      : _leastLine;
+                  if (box.maxWidth < least * scale) {
                     return Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [

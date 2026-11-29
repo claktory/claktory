@@ -740,6 +740,48 @@ void main() {
     expect(find.text('Pipe settings'), findsOneWidget);
   });
 
+  testWidgets("the one-time offer to run Claktory's browser on the Mac: "
+      'its head, the question, what it does once opened, and Not now', (
+    tester,
+  ) async {
+    final harness = Harness(
+      _workspace()..macBrowser = MacBrowser(offer: true, offerAgentId: 'june'),
+    );
+    await harness.show(tester, size: const Size(1200, 900));
+    await settle(tester);
+    harness.page.value = AppPage.inbox;
+    await settle(tester);
+    expect(
+      find.byWidgetPredicate(
+        (w) => w is NameRoleLine && w.name == "Claktory's browser",
+      ),
+      findsOneWidget,
+    );
+    final question = find.textContaining("Let Claktory's browser run on");
+    expect(question, findsOneWidget);
+    await tester.tap(question);
+    await settle(tester);
+    expect(
+      find.textContaining(
+        "June is starting Claktory's browser for the first time.",
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('Go to conversation'), findsNothing);
+    final notNow = find.byWidgetPredicate(
+      (w) => w is Button && w.label == 'Not now',
+    );
+    await tester.ensureVisible(notNow);
+    await settle(tester);
+    await tester.tap(notNow);
+    await settle(tester);
+    expect(harness.last.hasDismissMacBrowserOffer(), isTrue);
+
+    await harness.apply(tester, _workspace());
+    await settle(tester);
+    expect(question, findsNothing);
+  });
+
   testWidgets("a chat's proposal to Rivet waits in Needs you under the "
       "chat's title; it's decided for the chat and opens it", (tester) async {
     final chat = Chat(

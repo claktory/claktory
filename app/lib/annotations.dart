@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
@@ -14,6 +15,7 @@ import 'controls.dart';
 import 'decision.dart';
 import 'dictation.dart' show cardWordsIn;
 import 'identity.dart';
+import 'markdown.dart' show Markdown;
 import 'mobile/comment_editor.dart';
 import 'mobile/drawer.dart' show largeText;
 import 'mobile/input.dart' show nativeSelectionHere;
@@ -552,6 +554,17 @@ class CommentsController extends ChangeNotifier {
   /// Fires when what the viewer shows moved (scrolled, laid out again).
   final layout = ChangeNotifier();
 
+  /// How far the wide pane's cards reach past the end of the text: a
+  /// viewer that scrolls leaves that much room after its last line
+  /// ([CommentsInset.bottom]), so scrolling to its end shows every card
+  /// whole.
+  final footRoom = ValueNotifier<double>(0);
+
+  /// Where the text and the viewer's own padding after it end, as a y in
+  /// the viewer's box, as [yOf] says it, without [footRoom]; null when it
+  /// can't say.
+  double? Function()? yOfEnd;
+
   void relayout() => layout.notifyListeners();
 
   @override
@@ -562,6 +575,7 @@ class CommentsController extends ChangeNotifier {
     narrow.dispose();
     failure.dispose();
     layout.dispose();
+    footRoom.dispose();
     super.dispose();
   }
 
@@ -977,11 +991,27 @@ class Commented extends StatefulWidget {
   /// selects; else it's padded.
   final bool insetInside;
 
-  /// A card's width, how far in from the pane's right edge it sits, and how
-  /// far over the document's edge (its own padding) it may reach.
+  /// A card's width at its narrowest, how far in from the pane's right
+  /// edge it sits, and how far over the document's edge (its own padding)
+  /// it may reach.
   static const cardWidth = 240.0;
   static const edge = Space.s;
   static const overlap = Space.l;
+
+  /// A card's width at its widest, once the document keeps [roomyReading]
+  /// beside it.
+  static const widestCard = 320.0;
+  static const roomyReading = 720.0;
+
+  /// A card's width on a wide pane [pane] wide: [cardWidth] where the
+  /// margin starts, growing to [widestCard] while the document keeps
+  /// [roomyReading] beside it.
+  static double cardWidthFor(double pane) =>
+      (pane - roomyReading - edge + overlap).clamp(cardWidth, widestCard);
+
+  /// The room the cards take from the document on a pane [pane] wide.
+  static double marginInsetFor(double pane) =>
+      cardWidthFor(pane) + edge - overlap;
 
   /// The room the cards take from the document.
   static const marginInset = cardWidth + edge - overlap;
@@ -1024,6 +1054,33 @@ class _CommentedState extends State<Commented> {
   final _touch = _Touched();
 
   @override
+  void initState() {
+    super.initState();
+    widget.controller.footRoom.addListener(_footChanged);
+  }
+
+  @override
+  void didUpdateWidget(Commented old) {
+    super.didUpdateWidget(old);
+    if (old.controller == widget.controller) return;
+    old.controller.footRoom.removeListener(_footChanged);
+    widget.controller.footRoom.addListener(_footChanged);
+  }
+
+  @override
+  void dispose() {
+    widget.controller.footRoom.removeListener(_footChanged);
+    super.dispose();
+  }
+
+  /// The room after the text changed, which may have moved the text without
+  /// a scroll (a shorter end pulls it down): the cards follow once the
+  /// viewer has laid out with it.
+  void _footChanged() => WidgetsBinding.instance.addPostFrameCallback((_) {
+    if (mounted) widget.controller.relayout();
+  });
+
+  @override
   Widget build(BuildContext context) {
     final controller = widget.controller..addressee = CommentsTo.of(context);
     final phone = isPhoneLayout(context);
@@ -1047,7 +1104,7 @@ class _CommentedState extends State<Commented> {
             final inset = shown.isEmpty
                 ? 0.0
                 : wide
-                ? Commented.marginInset
+                ? Commented.marginInsetFor(constraints.maxWidth)
                 : markers
                 ? Commented.markerWidth
                 : 0.0;
@@ -1059,7 +1116,15 @@ class _CommentedState extends State<Commented> {
                 children: [
                   Positioned.fill(
                     child: widget.insetInside
-                        ? CommentsInset(right: inset, child: widget.child)
+                        ? ValueListenableBuilder(
+                            valueListenable: controller.footRoom,
+                            builder: (context, foot, child) => CommentsInset(
+                              right: inset,
+                              bottom: wide && shown.isNotEmpty ? foot : 0,
+                              child: child!,
+                            ),
+                            child: widget.child,
+                          )
                         : Padding(
                             padding: EdgeInsets.only(right: inset),
                             child: widget.child,
@@ -1070,7 +1135,7 @@ class _CommentedState extends State<Commented> {
                       top: 0,
                       bottom: 0,
                       right: Commented.edge,
-                      width: Commented.cardWidth,
+                      width: Commented.cardWidthFor(constraints.maxWidth),
                       child: _Margin(controller: controller),
                     )
                   else if (shown.isNotEmpty && markers)
@@ -1114,15 +1179,28 @@ class _CommentedState extends State<Commented> {
 /// How much room at its right a viewer inside [Commented] leaves for the
 /// comments, when it makes the room itself ([Commented.insetInside]).
 class CommentsInset extends InheritedWidget {
-  const CommentsInset({super.key, required this.right, required super.child});
+  const CommentsInset({
+    super.key,
+    required this.right,
+    this.bottom = 0,
+    required super.child,
+  });
 
   final double right;
+
+  /// Room after the text's end for the cards that reach past it
+  /// ([CommentsController.footRoom]).
+  final double bottom;
 
   static double of(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<CommentsInset>()?.right ?? 0;
 
+  static double bottomOf(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<CommentsInset>()?.bottom ?? 0;
+
   @override
-  bool updateShouldNotify(CommentsInset old) => old.right != right;
+  bool updateShouldNotify(CommentsInset old) =>
+      old.right != right || old.bottom != bottom;
 }
 
 /// The header's control for the comments. On a wide pane, while some are
@@ -1421,7 +1499,8 @@ class _Floating extends StatelessWidget {
 }
 
 /// The wide pane's margin: each card level with its text, the rest from
-/// the top. A wheel over a card scrolls the document.
+/// the top. A wheel over a card scrolls its own replies while they run on
+/// past it, then the document.
 class _Margin extends StatelessWidget {
   const _Margin({required this.controller});
 
@@ -1435,16 +1514,32 @@ class _Margin extends StatelessWidget {
         final threads = controller.inOrder(controller.shown);
         final focused = threads.indexWhere((t) => t.id == controller.focused);
         return Listener(
+          // A card scrolls its own replies first, while they go on past
+          // it; then the document.
           onPointerSignal: (event) {
             if (event is PointerScrollEvent) {
-              controller.scrollBy?.call(event.scrollDelta.dy);
+              GestureBinding.instance.pointerSignalResolver.register(
+                event,
+                (event) => controller.scrollBy?.call(
+                  (event as PointerScrollEvent).scrollDelta.dy,
+                ),
+              );
             }
           },
           child: ClipRect(
             child: CustomMultiChildLayout(
-              delegate: _Stacked([
-                for (final t in threads) controller.yOfThread(t.id),
-              ], focused: focused == -1 ? null : focused),
+              delegate: _Stacked(
+                [for (final t in threads) controller.yOfThread(t.id)],
+                focused: focused == -1 ? null : focused,
+                end: controller.yOfEnd?.call(),
+                onFoot: (foot) {
+                  if ((foot - controller.footRoom.value).abs() < 1) return;
+                  // Told after this layout, which can't rebuild the text.
+                  WidgetsBinding.instance.addPostFrameCallback(
+                    (_) => controller.footRoom.value = foot,
+                  );
+                },
+              ),
               children: [
                 for (var i = 0; i < threads.length; i++)
                   LayoutId(
@@ -1452,6 +1547,7 @@ class _Margin extends StatelessWidget {
                     child: _ThreadCard(
                       controller: controller,
                       thread: threads[i],
+                      scrolls: true,
                     ),
                   ),
               ],
@@ -1466,19 +1562,39 @@ class _Margin extends StatelessWidget {
 /// Things down a strip, each level with what it's about ([wanted], a y)
 /// unless it would overlap the one before; those with nowhere to be
 /// (null) first, from the top. The [focused] one keeps its place exactly,
-/// and those above it move up to make room.
+/// unless it would run past the strip's foot, and those above it move up
+/// to make room.
 class _Stacked extends MultiChildLayoutDelegate {
-  _Stacked(this.wanted, {this.focused, this.gap = Space.s});
+  _Stacked(
+    this.wanted, {
+    this.focused,
+    this.gap = Space.s,
+    this.end,
+    this.onFoot,
+  });
 
   final List<double?> wanted;
   final int? focused;
   final double gap;
 
+  /// Where the text ends, its padding after it included, on the same
+  /// scale as [wanted].
+  final double? end;
+
+  /// Told how far the cards level with their text reach past [end],
+  /// stacked one under another: the same wherever the text is scrolled.
+  final void Function(double foot)? onFoot;
+
   @override
   void performLayout(Size size) {
+    // None taller than the strip: a longer one scrolls inside itself.
+    final room = math.max(0.0, size.height - 2 * Space.s);
     final heights = [
       for (var i = 0; i < wanted.length; i++)
-        layoutChild(i, BoxConstraints(maxWidth: size.width)).height,
+        layoutChild(
+          i,
+          BoxConstraints(maxWidth: size.width, maxHeight: room),
+        ).height,
     ];
     var top = Space.s;
     final placed = <int>[];
@@ -1492,13 +1608,29 @@ class _Stacked extends MultiChildLayoutDelegate {
     }
     final unplaced = placed.length < wanted.length;
     placed.sort((a, b) => wanted[a]!.compareTo(wanted[b]!));
+    if (end case final end?) {
+      var lowest = double.negativeInfinity;
+      for (final i in placed) {
+        final y = wanted[i]! > lowest + gap ? wanted[i]! : lowest + gap;
+        lowest = y + heights[i];
+      }
+      onFoot?.call(placed.isEmpty ? 0 : math.max(0, lowest + gap - end));
+    }
     final pivot = focused == null ? -1 : placed.indexOf(focused!);
     // Those scrolled above stay above: only the unplaced hold the top.
     var next = unplaced ? top : double.negativeInfinity;
     var from = 0;
     if (pivot != -1) {
       final i = placed[pivot];
-      final y = wanted[i]! > next ? wanted[i]! : next;
+      // All of it in sight: up from its text when it would run past the
+      // strip's foot, where the document may not scroll any further.
+      final y = math.max(
+        Space.s,
+        math.min(
+          wanted[i]! > next ? wanted[i]! : next,
+          size.height - Space.s - heights[i],
+        ),
+      );
       positionChild(i, Offset(0, y));
       var limit = y - gap;
       for (var j = pivot - 1; j >= 0; j--) {
@@ -1522,7 +1654,9 @@ class _Stacked extends MultiChildLayoutDelegate {
 
   @override
   bool shouldRelayout(_Stacked old) =>
-      !listEquals(old.wanted, wanted) || old.focused != focused;
+      !listEquals(old.wanted, wanted) ||
+      old.focused != focused ||
+      old.end != end;
 }
 
 /// A narrow pane's markers: a dot in the agent's color level with each
@@ -1782,10 +1916,19 @@ Agent? _agent(Backend backend, String agentId) {
 /// A thread: what it's about, its comments, and what the person can do
 /// with it. Picked, it stands out and offers Reply and Resolve.
 class _ThreadCard extends StatelessWidget {
-  const _ThreadCard({required this.controller, required this.thread});
+  const _ThreadCard({
+    required this.controller,
+    required this.thread,
+    this.scrolls = false,
+  });
 
   final CommentsController controller;
   final Thread thread;
+
+  /// In the wide pane's margin, where it's no taller than the margin: what
+  /// doesn't fit scrolls inside it. Elsewhere it's in a list or a popover
+  /// that scrolls already.
+  final bool scrolls;
 
   @override
   Widget build(BuildContext context) {
@@ -1813,171 +1956,188 @@ class _ThreadCard extends StatelessWidget {
               : 'Lines ${thread.source.firstLine}–${thread.source.lastLine}'
         : null;
     final now = DateTime.now();
-    return Opacity(
-      opacity: resolved ? 0.6 : 1,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: () => controller.focus(focused ? null : thread.id),
-        child: AnimatedContainer(
-          duration: Motion.fast,
-          padding: const EdgeInsets.all(Space.m),
-          decoration: BoxDecoration(
-            color: palette.canvas,
-            borderRadius: BorderRadius.circular(Radii.panel),
-            border: Border.all(
-              color: focused ? palette.textMuted : palette.hairline,
+    // Resolved, it steps back, but its words stay as readable as ever;
+    // picked, it's all there.
+    Widget dimmed(Widget child) =>
+        resolved && !focused ? Opacity(opacity: 0.6, child: child) : child;
+    final content = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        dimmed(
+          Unselectable(
+            child: Row(
+              children: [
+                if (controller.pins[thread.id] case final number?)
+                  PinBadge(
+                    number: number,
+                    color: agentColor(agent?.color ?? ''),
+                  )
+                else
+                  Dot(color: agentColor(agent?.color ?? ''), size: 6),
+                const SizedBox(width: Space.xs + 2),
+                Expanded(
+                  child: Text(
+                    'To ${agent?.name ?? thread.agentId}',
+                    style: faint,
+                  ),
+                ),
+                if (decision == SuggestionDecision.SUGGESTION_DECISION_ACCEPTED)
+                  Text('Accepted', style: faint)
+                else if (decision ==
+                    SuggestionDecision.SUGGESTION_DECISION_REJECTED)
+                  Text('Rejected', style: faint)
+                else if (resolved)
+                  Text('Resolved', style: faint),
+              ],
             ),
-            boxShadow: focused ? floatingShadow : null,
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Unselectable(
-                child: Row(
-                  children: [
-                    if (controller.pins[thread.id] case final number?)
-                      PinBadge(
-                        number: number,
-                        color: agentColor(agent?.color ?? ''),
-                      )
-                    else
-                      Dot(color: agentColor(agent?.color ?? ''), size: 6),
-                    const SizedBox(width: Space.xs + 2),
-                    Expanded(
-                      child: Text(
-                        'To ${agent?.name ?? thread.agentId}',
-                        style: faint,
-                      ),
-                    ),
-                    if (decision ==
-                        SuggestionDecision.SUGGESTION_DECISION_ACCEPTED)
-                      Text('Accepted', style: faint)
-                    else if (decision ==
-                        SuggestionDecision.SUGGESTION_DECISION_REJECTED)
-                      Text('Rejected', style: faint)
-                    else if (resolved)
-                      Text('Resolved', style: faint),
-                  ],
-                ),
-              ),
-              const SizedBox(height: Space.xs),
-              if (moment != null) ...[
-                if (thread.anchor == AnchorState.ANCHOR_STATE_OUTDATED) ...[
-                  Text(
-                    'Made on an earlier version of this video.',
-                    style: faint,
-                  ),
-                  const SizedBox(height: Space.xs),
-                ],
-                _MomentLabel(moment: moment),
-              ] else if (region != null) ...[
-                if (thread.anchor == AnchorState.ANCHOR_STATE_OUTDATED) ...[
-                  Text(
-                    'Made on an earlier version of this image.',
-                    style: faint,
-                  ),
-                  const SizedBox(height: Space.xs),
-                ],
-                RegionThumbnail(image: controller.image, region: region),
-              ] else if (!located)
-                Text(
-                  thread.anchor == AnchorState.ANCHOR_STATE_DETACHED
-                      ? 'The text it was on is gone.'
-                      : "The text it was on isn't in this version.",
-                  style: TextStyles.caption.copyWith(color: palette.danger),
-                )
-              else if (thread.anchor == AnchorState.ANCHOR_STATE_MOVED)
-                Text(
-                  suggestion != null && undecided
-                      ? 'The text changed after this was suggested.'
-                      : 'The text changed since this comment.',
-                  style: faint,
-                ),
-              if (region != null || moment != null)
-                const SizedBox.shrink()
-              else if (suggestion != null)
-                _Suggestion(
-                  suggestion: suggestion,
-                  lines: lines,
-                  before: thread.originalExact.isNotEmpty
-                      ? thread.originalExact
-                      : quote,
-                )
-              else if (quote.isNotEmpty)
-                Text(
-                  [?lines, '“${quote.trim()}”'].join(' · '),
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: caption.copyWith(fontStyle: FontStyle.italic),
-                ),
-              // A suggestion's own comment may be empty: it only carries
-              // the draft.
-              for (final comment in thread.comments)
-                if (comment.body.isNotEmpty ||
-                    controller.editing == comment.id) ...[
-                  const SizedBox(height: Space.s),
-                  if (controller.editing == comment.id &&
-                      !isPhoneLayout(context))
-                    _Composer(
-                      controller: controller,
-                      initial: comment.body,
-                      agentName: agent?.name ?? '',
-                      canSendNow: false,
-                    )
-                  else
-                    _Comment(
-                      controller: controller,
-                      thread: thread,
-                      comment: comment,
-                      now: now,
-                    ),
-                ],
-              if (suggestion != null && undecided) ...[
-                const SizedBox(height: Space.s),
-                _Decide(controller: controller, thread: thread),
-              ],
-              if (controller.replyingTo == thread.id &&
-                  !isPhoneLayout(context)) ...[
-                const SizedBox(height: Space.s),
-                _Composer(
-                  controller: controller,
-                  agentName: agent?.name ?? '',
-                  placeholder: 'Reply',
-                ),
-              ] else if (focused) ...[
-                const SizedBox(height: Space.s),
-                Unselectable(
-                  child: Wrap(
-                    spacing: Space.xs,
-                    runSpacing: Space.xs,
-                    children: [
-                      Button(
-                        label: 'Reply',
-                        onPressed: () => controller.startReply(thread.id),
-                      ),
-                      Button(
-                        label: resolved ? 'Reopen' : 'Resolve',
-                        onPressed: () =>
-                            controller.resolve(thread, resolved: !resolved),
-                      ),
-                      if (!located)
-                        ValueListenableBuilder(
-                          valueListenable: controller.selection,
-                          builder: (context, passage, _) => Button(
-                            label: 'Move to selected text',
-                            onPressed: passage == null || passage.isEmpty
-                                ? null
-                                : () => controller.reattach(thread),
-                          ),
-                        ),
-                      _Readdress(controller: controller, thread: thread),
-                    ],
-                  ),
-                ),
-              ],
-            ],
           ),
         ),
+        const SizedBox(height: Space.xs),
+        if (moment != null) ...[
+          if (thread.anchor == AnchorState.ANCHOR_STATE_OUTDATED) ...[
+            Text('Made on an earlier version of this video.', style: faint),
+            const SizedBox(height: Space.xs),
+          ],
+          _MomentLabel(moment: moment),
+        ] else if (region != null) ...[
+          if (thread.anchor == AnchorState.ANCHOR_STATE_OUTDATED) ...[
+            Text('Made on an earlier version of this image.', style: faint),
+            const SizedBox(height: Space.xs),
+          ],
+          RegionThumbnail(image: controller.image, region: region),
+        ] else if (!located)
+          Text(
+            thread.anchor == AnchorState.ANCHOR_STATE_DETACHED
+                ? 'The text it was on is gone.'
+                : "The text it was on isn't in this version.",
+            style: TextStyles.caption.copyWith(color: palette.danger),
+          )
+        else if (thread.anchor == AnchorState.ANCHOR_STATE_MOVED)
+          Text(
+            suggestion != null && undecided
+                ? 'The text changed after this was suggested.'
+                : 'The text changed since this comment.',
+            style: faint,
+          ),
+        if (region != null || moment != null)
+          const SizedBox.shrink()
+        else if (suggestion != null)
+          dimmed(
+            _Suggestion(
+              suggestion: suggestion,
+              lines: lines,
+              before: thread.originalExact.isNotEmpty
+                  ? thread.originalExact
+                  : quote,
+            ),
+          )
+        else if (quote.isNotEmpty)
+          dimmed(
+            Text(
+              [?lines, '“${quote.trim()}”'].join(' · '),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: caption.copyWith(fontStyle: FontStyle.italic),
+            ),
+          ),
+        // A suggestion's own comment may be empty: it only carries
+        // the draft.
+        for (final comment in thread.comments)
+          if (comment.body.isNotEmpty || controller.editing == comment.id) ...[
+            const SizedBox(height: Space.s),
+            if (controller.editing == comment.id && !isPhoneLayout(context))
+              _Composer(
+                controller: controller,
+                initial: comment.body,
+                agentName: agent?.name ?? '',
+                canSendNow: false,
+              )
+            else
+              _Comment(
+                controller: controller,
+                thread: thread,
+                comment: comment,
+                now: now,
+              ),
+          ],
+        if (suggestion != null && undecided) ...[
+          const SizedBox(height: Space.s),
+          _Decide(controller: controller, thread: thread),
+        ],
+        if (controller.replyingTo == thread.id && !isPhoneLayout(context)) ...[
+          const SizedBox(height: Space.s),
+          _Composer(
+            controller: controller,
+            agentName: agent?.name ?? '',
+            placeholder: 'Reply',
+          ),
+        ] else if (focused) ...[
+          const SizedBox(height: Space.s),
+          Unselectable(
+            child: Wrap(
+              spacing: Space.xs,
+              runSpacing: Space.xs,
+              children: [
+                Button(
+                  label: 'Reply',
+                  onPressed: () => controller.startReply(thread.id),
+                ),
+                Button(
+                  label: resolved ? 'Reopen' : 'Resolve',
+                  onPressed: () =>
+                      controller.resolve(thread, resolved: !resolved),
+                ),
+                if (!located)
+                  ValueListenableBuilder(
+                    valueListenable: controller.selection,
+                    builder: (context, passage, _) => Button(
+                      label: 'Move to selected text',
+                      onPressed: passage == null || passage.isEmpty
+                          ? null
+                          : () => controller.reattach(thread),
+                    ),
+                  ),
+                _Readdress(controller: controller, thread: thread),
+              ],
+            ),
+          ),
+        ],
+      ],
+    );
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => controller.focus(focused ? null : thread.id),
+      child: AnimatedContainer(
+        duration: Motion.fast,
+        padding: scrolls ? null : const EdgeInsets.all(Space.m),
+        decoration: BoxDecoration(
+          color: palette.canvas,
+          borderRadius: BorderRadius.circular(Radii.panel),
+          border: Border.all(
+            color: focused ? palette.textMuted : palette.hairline,
+          ),
+          boxShadow: focused ? floatingShadow : null,
+        ),
+        child: scrolls
+            // A finger or a trackpad scrolling it picks it, as a tap does,
+            // lifting it whole into view: a card running past the pane's
+            // foot would otherwise stop at its own end, out of sight. A
+            // wheel goes on into the document by itself.
+            ? NotificationListener<ScrollStartNotification>(
+                onNotification: (start) {
+                  if (start.depth == 0 &&
+                      start.dragDetails != null &&
+                      !focused) {
+                    controller.focus(thread.id);
+                  }
+                  return false;
+                },
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.all(Space.m),
+                  child: content,
+                ),
+              )
+            : content,
       ),
     );
   }
@@ -2233,10 +2393,36 @@ class _Comment extends StatelessWidget {
             ),
         ],
         const SizedBox(height: 2),
-        Text(comment.body, style: type.body.copyWith(color: palette.text)),
+        // In full, as the Markdown it is: lists, emphasis, code.
+        Markdown(cardMarkdown(comment.body), color: palette.text),
       ],
     );
   }
+}
+
+/// A comment's Markdown as its card shows it, compactly: a heading reads
+/// as a bold line of the comment's own size. Fenced code stays as it is.
+String cardMarkdown(String body) {
+  final heading = RegExp(r'^ {0,3}#{1,6}[ \t]+(.*?)[ \t]*#*[ \t]*$');
+  final fence = RegExp(r'^ {0,3}(```|~~~)');
+  var fenced = false;
+  final lines = <String>[];
+  for (final line in body.split('\n')) {
+    if (fence.hasMatch(line)) {
+      fenced = !fenced;
+      lines.add(line);
+      continue;
+    }
+    final match = fenced ? null : heading.firstMatch(line);
+    lines.add(
+      match == null
+          ? line
+          : match.group(1)!.isEmpty
+          ? ''
+          : '**${match.group(1)}**',
+    );
+  }
+  return lines.join('\n');
 }
 
 class _TextAction extends StatelessWidget {

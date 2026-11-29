@@ -151,7 +151,7 @@ pub fn tell(factory: &Factory, fault: Fault) -> usize {
     };
     factory.send(Body::Notify(notify.clone()));
     let settings = crate::notify::settings(factory);
-    crate::notify::push::emergency(factory, &settings, &name, &notify, now)
+    crate::notify::push::emergency(factory, &config, &settings, &notify, now)
 }
 
 #[cfg(test)]

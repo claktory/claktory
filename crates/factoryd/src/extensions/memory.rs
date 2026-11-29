@@ -1134,11 +1134,7 @@ mod tests {
     }
 
     fn store() -> Store {
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("factoryd-memory-{}-{}-{next}", std::process::id(), now_ms()));
-        std::fs::create_dir_all(&dir).expect("dir");
-        Store::open(&dir.join("factory.db")).expect("store")
+        Store::open(&crate::test_dir::create(&std::env::temp_dir()).join("factory.db")).expect("store")
     }
 
     fn ops(value: serde_json::Value) -> Vec<Op> {

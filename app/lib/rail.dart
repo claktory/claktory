@@ -32,7 +32,10 @@ import 'phone.dart';
 import 'protocol/factory/v1/factory.pb.dart';
 import 'scope.dart';
 import 'selection.dart';
+import 'setup.dart' show thisComputer;
+import 'update.dart' show cantFollowUpdate, replacesItself, restartsBackend;
 import 'usage_wait.dart' show atWork;
+import 'visible_codes.dart' show nameInText;
 import 'voice_keep.dart' show keptClaktoryKey, keptVoiceCount;
 import 'inbox.dart' show needsYouCount;
 import 'waiting.dart' show NeedsYouMark;
@@ -506,6 +509,32 @@ class ClaktoriesScope extends InheritedNotifier<Claktories> {
 
 /// How a Claktory is doing, at a glance: connected or not, whether one of
 /// its agents works, and whether one has news.
+/// "Update ready for Claktory on build-server" while [claktory] has an
+/// update this person can run: the Claktory itself is behind its latest
+/// release (told only to those allowed to update it), not just this app,
+/// and this device's app can follow it. Null otherwise.
+String? _updateReady(Claktory claktory, String appVersion) {
+  final backend = claktory.backend;
+  final workspace = backend.workspace.workspace;
+  if (!backend.connected.value ||
+      !restartsBackend(workspace) ||
+      cantFollowUpdate(
+        workspace,
+        thisDevice: backend.deviceId,
+        appVersion: appVersion,
+        replacesApp: replacesItself,
+      )) {
+    return null;
+  }
+  final machine = workspace.remote.machine;
+  final where = claktory.key.isEmpty
+      ? thisComputer
+      : machine.isNotEmpty
+      ? nameInText(machine)
+      : claktoryName(backend);
+  return 'Update ready for Claktory on $where';
+}
+
 class _Glance {
   _Glance(Claktory claktory) {
     final backend = claktory.backend;
@@ -887,6 +916,17 @@ class _RailTile extends StatelessWidget {
                           color: palette.textFaint,
                         ),
                       ),
+                    if (_updateReady(
+                          claktory,
+                          AppScope.scope(context).appBuild.version,
+                        )
+                        case final update?)
+                      Text(
+                        update,
+                        style: TextStyles.caption.copyWith(
+                          color: palette.textMuted,
+                        ),
+                      ),
                     if (glance.offAccount) ...[
                       const SizedBox(height: Space.xs),
                       OffAccountMark(claktory: claktory, explained: true),
@@ -1037,6 +1077,26 @@ class _Tile extends StatelessWidget {
                     ),
                   ),
           ),
+          // An update it can have: at its foot, so the news keeps the top.
+          if (_updateReady(claktory, AppScope.scope(context).appBuild.version)
+              case final update?)
+            Positioned(
+              right: -3,
+              bottom: -3,
+              child: Semantics(
+                label: update,
+                child: Container(
+                  width: 11,
+                  height: 11,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: palette.sidebar,
+                    shape: BoxShape.circle,
+                  ),
+                  child: Dot(color: palette.signal, size: 7),
+                ),
+              ),
+            ),
           // What waits for the person there, counted, unless
           // its connection says more (can't, or connecting).
           if (glance.problem == null &&

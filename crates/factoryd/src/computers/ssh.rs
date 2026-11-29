@@ -6,8 +6,10 @@
 //!   could read as an option, and `--` before it.
 //! - ssh never asks: BatchMode (the person's keys and agent, never a
 //!   password), and only a host key it already knows
-//!   (StrictHostKeyChecking=yes, over anything in their ssh config). An
-//!   unknown host is theirs to check once, by hand.
+//!   (StrictHostKeyChecking=yes, over anything in their ssh config): in
+//!   their known_hosts, or in Claktory's own, where a key they approved on
+//!   an agent's request is kept (`super::hostkeys`). ssh writes neither.
+//!   An unknown host is theirs to check once, by hand.
 //! - The line, join code and all, goes only on ssh's stdin, from memory:
 //!   never on its command line, in a log, or in what it said (the code is
 //!   cut out of that before it's kept).
@@ -155,7 +157,7 @@ pub(crate) fn join(factory: &Arc<Factory>, computer: &str) -> Result<(), Request
 
 /// `[user@]host[:port]` or `[user@][v6]:port` as ssh's destination and
 /// port; None for anything else, or anything ssh could read as an option.
-fn parse(target: &str) -> Option<(String, Option<u16>)> {
+pub(super) fn parse(target: &str) -> Option<(String, Option<u16>)> {
     let (user, rest) = match target.split_once('@') {
         Some((user, rest)) => (Some(user), rest),
         None => (None, target),
@@ -198,6 +200,7 @@ async fn run(factory: &Factory, host: &str, port: Option<u16>, target: &str, lin
         .into_iter()
         .map(Into::into)
         .collect();
+    args.extend(super::hostkeys::join_options(&factory.home, &super::hostkeys::user_files(factory, host, port).await));
     if let Some(port) = port {
         args.extend(["-p".into(), port.to_string().into()]);
     }

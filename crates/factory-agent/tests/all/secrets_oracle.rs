@@ -59,7 +59,11 @@ fn values() -> Vec<SecretVariable> {
 }
 
 fn secrets() -> Secrets {
-    let redaction = Redaction::new(Redactor::new(&values()));
+    secrets_of(&values())
+}
+
+fn secrets_of(values: &[SecretVariable]) -> Secrets {
+    let redaction = Redaction::new(Redactor::new(values));
     let resolve: Resolve =
         Arc::new(|_, names| Box::pin(async move { Err(format!("{} isn't granted to you.", names.first().cloned().unwrap_or_default())) }));
     let used = Arc::new(|_: SecretUse| {});
@@ -99,6 +103,11 @@ enum Move {
 /// What the agent is shown of a command that prints `bytes` (written out
 /// as printf escapes, so any byte goes) and runs on, as it moves.
 async fn moved(dir: &Path, bytes: &[u8], how: Move) -> String {
+    moved_with(dir, bytes, how, &secrets()).await
+}
+
+/// `moved`, with the vault `secrets` hides.
+async fn moved_with(dir: &Path, bytes: &[u8], how: Move, secrets: &Secrets) -> String {
     let escaped: String = bytes.iter().map(|byte| format!("\\{byte:03o}")).collect();
     let command = format!("printf '{escaped}'; sleep 5");
     let detach = CancellationToken::new();
@@ -113,10 +122,9 @@ async fn moved(dir: &Path, bytes: &[u8], how: Move) -> String {
             json!({"command": command, "timeout": 60})
         }
     };
-    let secrets = secrets();
     let result = tokio::time::timeout(
         Duration::from_secs(30),
-        bash(dir).execute_with(&args, &CancellationToken::new(), &detach, &|_| {}, Some(&secrets)),
+        bash(dir).execute_with(&args, &CancellationToken::new(), &detach, &|_| {}, Some(secrets)),
     )
     .await
     .expect("no hang")
@@ -129,9 +137,9 @@ async fn moved(dir: &Path, bytes: &[u8], how: Move) -> String {
         .to_owned()
 }
 
-/// Filler, so there's always something before the guess to cut.
+/// Filler, a finished line, so there's always something shown before the guess.
 fn filler() -> Vec<u8> {
-    "Filler, a line of it. ".repeat(12).into_bytes()
+    format!("{}\n", "Filler, a line of it. ".repeat(12)).into_bytes()
 }
 
 /// Each case: what's printed with a right guess, and the same with a wrong
@@ -175,6 +183,23 @@ async fn what_a_moved_command_shows_is_the_same_for_a_right_guess_and_a_wrong_on
         }
     }
     assert!(told.is_empty(), "what the agent is shown tells a right guess from a wrong one:\n{}", told.join("\n"));
+}
+
+/// What a moved command shows depends on no value its output doesn't show:
+/// the same output shows the same, whatever else the vault holds, however
+/// long. A cut sized by the vault's longest value would say how long it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_moved_command_shows_is_the_same_whatever_else_the_vault_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = || vec![variable("Plain", "PLAIN", PLAIN, false)];
+    let more = [plain(), vec![variable("Big", "BIG", &"q7".repeat(150), false)]].concat();
+    let printed = [filler(), PLAIN.as_bytes()[..9].to_vec()].concat();
+    for how in [Move::Timeout, Move::ForMessage] {
+        let one = moved_with(dir.path(), &printed, how, &secrets_of(&plain())).await;
+        let other = moved_with(dir.path(), &printed, how, &secrets_of(&more)).await;
+        assert!(one.starts_with("Filler, a line of it."), "{how:?}: nothing shown, so this proves nothing: {one:?}");
+        assert_eq!(one, other, "{how:?}: what's shown depends on a value it doesn't show");
+    }
 }
 
 /// Where an agent knows part of a long value (a certificate in the same

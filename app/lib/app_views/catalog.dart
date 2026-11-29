@@ -7,14 +7,21 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import '../controls.dart';
+import '../copy_button.dart' show CopyCorner, copyGutter;
 import '../identity.dart';
+import '../mobile/drawer.dart' show largeText;
 import '../mobile/metrics.dart';
+import '../mobile/share.dart' show canShare, globalRectOf, shareText;
 import '../move.dart' show MoveMeter;
 import 'calendar.dart';
 import 'charts.dart';
+import 'choice_row.dart';
+import 'confirm.dart';
 import 'controller.dart';
 import 'menu.dart';
 import 'surface.dart';
+import 'tab_strip.dart';
+import 'tag.dart';
 
 /// Catalog v1 ("https://claktory.com/a2ui/catalog/v1"): the components an
 /// app's view is made of (the charts, Chart, Stat and Table, in
@@ -94,6 +101,10 @@ class _Renderer {
   /// Whether the next component built is a button on a bar (a Row of
   /// Buttons, one weighted: [_BarLayout]); only that one reads it.
   var _inBar = false;
+
+  /// The Button being built goes as wide as it's given: under its field at
+  /// a large text size.
+  var _fullWidth = false;
 
   /// Whether what's being built is a bar button's face: one line, its
   /// words ending in "…" when there isn't room. Only what's built at once
@@ -233,6 +244,24 @@ class _Renderer {
     switch (c['component']) {
       case 'Text':
         final variant = c['variant'];
+        if (variant == 'tag') {
+          // Bound to "" for this row: no tag, not an empty one.
+          if (string(c['text'], scope).trim().isEmpty) {
+            return const SizedBox.shrink();
+          }
+          return Align(
+            alignment: Alignment.centerLeft,
+            widthFactor: 1,
+            child: AppTag(
+              text: string(c['text'], scope),
+              tone: switch (c['tone']) {
+                'signal' => TagTone.signal,
+                'danger' => TagTone.danger,
+                _ => TagTone.muted,
+              },
+            ),
+          );
+        }
         final text = Text(
           string(c['text'], scope),
           maxLines: _oneLine ? 1 : (variant == 'title' ? 2 : null),
@@ -251,14 +280,82 @@ class _Renderer {
             _ => type.body.copyWith(color: palette.text),
           },
         );
-        return variant == 'heading' || variant == 'title'
+        final shown = variant == 'heading' || variant == 'title'
             ? Semantics(header: true, child: text)
             : text;
+        if (c['copy'] != true) return shown;
+        final words = string(c['text'], scope);
+        // The app's copy button beside it, copying exactly what it shows.
+        final copyable = CopyCorner(
+          text: words,
+          label: 'Copy',
+          always: true,
+          child: Padding(
+            padding: EdgeInsets.only(right: copyGutter(context)),
+            child: shown,
+          ),
+        );
+        if (!canShare(context) || words.isEmpty) return copyable;
+        // Where there's a share sheet, sending it on is a tap away too.
+        final link = Uri.tryParse(words.trim())?.isScheme('https') ?? false;
+        return Column(
+          spacing: Space.xs,
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            copyable,
+            Builder(
+              builder: (button) => Button(
+                label: link ? 'Share link…' : 'Share…',
+                onPressed: () =>
+                    shareText(context, words, from: globalRectOf(button)),
+              ),
+            ),
+          ],
+        );
       case 'Row':
         final stackBelow = switch (c['stackBelow']) {
           final num n when n >= 320 && n <= 1200 => n.toDouble(),
           _ => null,
         };
+        // A field and its Button at a large text size: one under the
+        // other, the Button as wide as the field, as a phone's forms are.
+        if (c['children'] case [final String field, final String button]
+            when stackBelow == null &&
+                largeText(context) &&
+                surface.components[field]?['component'] == 'TextField' &&
+                surface.components[button]?['component'] == 'Button') {
+          final input = node(context, field, scope, depth + 1);
+          _fullWidth = true;
+          final go = node(context, button, scope, depth + 1);
+          _fullWidth = false;
+          return Column(
+            spacing: Space.s,
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [input, go],
+          );
+        }
+        // A list row (a name, then its tags and its ⋯), or a name and its
+        // tags: never squeezing the words until they break mid-word.
+        if (c['children'] case [final String words, ...final trailing]
+            when stackBelow == null &&
+                trailing.isNotEmpty &&
+                _isWords(words) &&
+                trailing.every(_isAccessory)) {
+          final head = node(context, words, scope, depth + 1);
+          final outer = _inLine;
+          _inLine = true;
+          final after = [
+            for (final id in trailing.cast<String>())
+              node(context, id, scope, depth + 1),
+          ];
+          _inLine = outer;
+          return _ListRow(
+            toEnd: !trailing.every(_isTag),
+            children: [head, ...after],
+          );
+        }
         // A bar (a dashboard's top line): only Buttons, one weighted. On
         // one line whatever the width: the weighted one gives way first.
         if (c['children'] case final List ids
@@ -481,16 +578,37 @@ class _Renderer {
             children: inLine,
           );
         }
+        // A list: each item a row of its own, as tall as a finger needs on
+        // touch, a line between rows as between a Table's.
+        final least = touchFirst(context) ? Touch.row : 0.0;
         return _noted(
           context,
           c['children'],
           scope,
           depth,
           (children) => Column(
-            spacing: Space.xs,
             mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: _align(c['align'], CrossAxisAlignment.stretch),
-            children: children,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (final (i, child) in children.indexed) ...[
+                if (i > 0)
+                  SizedBox(
+                    height: 1,
+                    child: ColoredBox(color: palette.hairline),
+                  ),
+                ConstrainedBox(
+                  constraints: BoxConstraints(minHeight: least),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: Space.s),
+                    child: Align(
+                      alignment: AlignmentDirectional.centerStart,
+                      heightFactor: 1,
+                      child: child,
+                    ),
+                  ),
+                ),
+              ],
+            ],
           ),
         );
       case 'Card':
@@ -550,12 +668,15 @@ class _Renderer {
               value: boolean(value, scope),
               onChanged: onAction == null || _pointer(value, scope) == null
                   ? null
-                  : (on) => surface.write(_pointer(value, scope)!, on),
+                  : (on) {
+                      surface.write(_pointer(value, scope)!, on);
+                      _changed(id, c, scope);
+                    },
             ),
           ],
         );
       case 'ChoicePicker':
-        return _choicePicker(context, c, scope);
+        return _choicePicker(context, id, c, scope);
       case 'Slider':
         return _BoundSlider(
           surface: surface,
@@ -570,6 +691,7 @@ class _Renderer {
         final tabs = c['tabs'];
         return _Tabs(
           key: ValueKey('$id@$scope'),
+          selected: number(c['selected'], scope)?.toInt(),
           titles: [
             if (tabs is List)
               for (final tab in tabs)
@@ -999,6 +1121,40 @@ class _Renderer {
     _ => null,
   };
 
+  /// Whether component [id] is only words: a Text that's neither a tag nor
+  /// copyable, a Row of one and its tags (a name and "Admin"), or a Column
+  /// of those (a name over its email).
+  bool _isWords(Object? id) => switch (surface.components[id]) {
+    {'component': 'Column', 'children': final List ids} =>
+      ids.isNotEmpty && ids.every((id) => _isText(id) || _isNamed(id)),
+    _ => _isText(id) || _isNamed(id),
+  };
+
+  /// Whether component [id] is a Text that's neither a tag nor copyable.
+  bool _isText(Object? id) => switch (surface.components[id]) {
+    {'component': 'Text'} && final c =>
+      c['variant'] != 'tag' && c['copy'] != true,
+    _ => false,
+  };
+
+  /// Whether component [id] is a Row of a [_isText] and its tags.
+  bool _isNamed(Object? id) => switch (surface.components[id]) {
+    {'component': 'Row', 'children': [final first, ...final tags]} =>
+      _isText(first) && tags.isNotEmpty && tags.every(_isTag),
+    _ => false,
+  };
+
+  /// Whether component [id] is a Text drawn as a tag.
+  bool _isTag(Object? id) => switch (surface.components[id]) {
+    {'component': 'Text', 'variant': 'tag'} => true,
+    _ => false,
+  };
+
+  /// Whether component [id] is what follows a list row's words: a tag or
+  /// a Button.
+  bool _isAccessory(Object? id) =>
+      _isTag(id) || surface.components[id]?['component'] == 'Button';
+
   /// Component [id]'s weight as a flex, when it has one.
   int? _weightOf(String id) => switch (surface.components[id]?['weight']) {
     final num weight when weight > 0 => math.max(1, (weight * 100).round()),
@@ -1052,19 +1208,36 @@ class _Renderer {
     final action = c['action'];
     final event = action is Map<String, Object?> ? action['event'] : null;
     final act = onAction;
-    final onPressed = act != null && event is Map<String, Object?>
-        ? () => act(id, event, scope)
+    final danger = c['variant'] == 'danger';
+    final confirm = _confirm(c['confirm'], scope);
+    // A danger Button goes only after asking: without its question it's
+    // off.
+    final onPressed =
+        act != null &&
+            event is Map<String, Object?> &&
+            (!danger || confirm != null)
+        ? () => _askThen(context, confirm, danger, () => act(id, event, scope))
         : null;
     // With a menu: it opens the menu over the page rather than sending
     // its own action, which is for apps that can't open one.
     final menu = _menu(c['menu'], scope);
+    // A menu with every option left out, and nothing else to do: no ⋯
+    // that opens an empty menu.
+    if (menu == null && c['menu'] is Map && event is! Map) {
+      return const SizedBox.shrink();
+    }
     if (menu != null && act != null) {
       final opener = AppMenuOpener();
       return AppViewMenu(
         opener: opener,
         title: menu.title,
         options: menu.options,
-        onChoose: (event) => act(id, event, scope),
+        onChoose: (option) => _askThen(
+          context,
+          option.confirm,
+          option.danger,
+          () => act(id, option.event, scope),
+        ),
         child: _buttonFace(context, id, c, scope, depth, opener.open, bar: bar),
       );
     }
@@ -1078,22 +1251,60 @@ class _Renderer {
     String scope,
   ) {
     if (menu is! Map<String, Object?>) return null;
-    final options = <AppMenuOption>[
-      if (menu['options'] case final List options)
-        for (final option in options.take(500))
-          if (option case {
-            'action': {'event': final Map<String, Object?> event},
-          })
-            (
-              label: string(option['label'], scope),
-              selected: boolean(option['selected'], scope),
-              event: event,
-              icon: string(option['icon'], scope),
-              section: string(option['section'], scope),
-            ),
-    ];
+    final options = <AppMenuOption>[];
+    for (final option in switch (menu['options']) {
+      final List options => options.take(500),
+      _ => const <Object?>[],
+    }) {
+      if (option is! Map<String, Object?>) continue;
+      final event = switch (option['action']) {
+        {'event': final Map<String, Object?> event} => event,
+        _ => null,
+      };
+      final danger = option['danger'] == true;
+      final confirm = _confirm(option['confirm'], scope);
+      // An option that destroys something goes only after asking.
+      if (event == null || (danger && confirm == null)) continue;
+      // Without words (bound to "" for this row) it isn't offered.
+      final label = string(option['label'], scope);
+      if (label.trim().isEmpty) continue;
+      options.add((
+        label: label,
+        selected: boolean(option['selected'], scope),
+        event: event,
+        icon: string(option['icon'], scope),
+        section: string(option['section'], scope),
+        danger: danger,
+        confirm: confirm,
+      ));
+    }
     if (options.isEmpty) return null;
     return (title: string(menu['title'], scope), options: options);
+  }
+
+  /// A Button's or a menu option's `confirm`: what to ask before its
+  /// action goes, or null when it has none (or no title or label).
+  AppConfirm? _confirm(Object? confirm, String scope) {
+    if (confirm is! Map<String, Object?>) return null;
+    final title = string(confirm['title'], scope).trim();
+    final label = string(confirm['label'], scope).trim();
+    if (title.isEmpty || label.isEmpty) return null;
+    return (title: title, body: string(confirm['body'], scope), label: label);
+  }
+
+  /// Runs [go] at once, or once the person says yes to [confirm].
+  void _askThen(
+    BuildContext context,
+    AppConfirm? confirm,
+    bool danger,
+    VoidCallback go,
+  ) {
+    if (confirm == null) return go();
+    confirmAppAction(context, confirm, appName: appName, danger: danger).then((
+      yes,
+    ) {
+      if (yes) go();
+    });
   }
 
   Widget _buttonFace(
@@ -1107,9 +1318,22 @@ class _Renderer {
   }) {
     final childId = c['child'];
     final child = childId is String ? surface.components[childId] : null;
+    final fullWidth = _fullWidth;
+    _fullWidth = false;
     // A Button's words are its Text child's, drawn as the app's buttons.
     if (child != null && child['component'] == 'Text') {
       final label = string(child['text'], scope);
+      if (fullWidth && c['variant'] != 'borderless') {
+        return SizedBox(
+          width: double.infinity,
+          child: Button(
+            label: label,
+            primary: c['variant'] == 'primary',
+            danger: c['variant'] == 'danger',
+            onPressed: onPressed,
+          ),
+        );
+      }
       if (c['variant'] == 'borderless') {
         return Align(
           alignment: Alignment.centerLeft,
@@ -1123,6 +1347,7 @@ class _Renderer {
         child: Button(
           label: label,
           primary: c['variant'] == 'primary',
+          danger: c['variant'] == 'danger',
           onPressed: onPressed,
         ),
       );
@@ -1192,23 +1417,38 @@ class _Renderer {
     );
   }
 
+  /// A control the person changed sends its `action`, if it has one, its
+  /// context read after the change: a binding to the value carries the new
+  /// one.
+  void _changed(String id, Map<String, Object?> c, String scope) {
+    final act = onAction;
+    if (c['action'] case {'event': final Map<String, Object?> event}
+        when act != null) {
+      act(id, event, scope);
+    }
+  }
+
   Widget _choicePicker(
     BuildContext context,
+    String id,
     Map<String, Object?> c,
     String scope,
   ) {
-    final palette = Palette.of(context);
-    final type = TypeScale.of(context);
     final label = string(c['label'], scope);
     final value = c['value'];
     final pointer = _pointer(value, scope);
     final chosen = stringList(value, scope);
     final single = c['variant'] != 'multipleSelection';
-    final options = [
+    // Each option's words and value, and what to ask before it's picked.
+    final options = <(String, String, AppConfirm?)>[
       if (c['options'] case final List options)
         for (final option in options.take(200))
           if (option is Map<String, Object?> && option['value'] is String)
-            (string(option['label'], scope), option['value']! as String),
+            (
+              string(option['label'], scope),
+              option['value']! as String,
+              _confirm(option['confirm'], scope),
+            ),
     ];
     final choose = onAction == null || pointer == null
         ? null
@@ -1221,11 +1461,29 @@ class _Renderer {
                       if (one != option) one,
                   ]
                 : [...chosen, option];
-            surface.write(pointer, next);
+            // An option that asks first is written only on yes; one
+            // already chosen goes without asking.
+            final ask = chosen.contains(option)
+                ? null
+                : options.where((one) => one.$2 == option).firstOrNull?.$3;
+            _askThen(context, ask, false, () {
+              surface.write(pointer, next);
+              _changed(id, c, scope);
+            });
           };
     final chips = c['displayStyle'] == 'chips';
+    final phone = single && options.length > 1 && isPhoneLayout(context);
+    Widget row() => ChoiceRow(
+      label: label,
+      options: [for (final (words, value, _) in options) (words, value)],
+      chosen: chosen.firstOrNull,
+      onChoose: choose,
+    );
+    // A phone's one-of-many with more than two options: a row like its
+    // Settings', opening a list of them.
+    if (phone && options.length > 2) return row();
     final items = [
-      for (final (text, option) in options)
+      for (final (text, option, _) in options)
         _Choice(
           label: text,
           chosen: chosen.contains(option),
@@ -1234,20 +1492,59 @@ class _Renderer {
           onTap: choose == null ? null : () => choose(option),
         ),
     ];
-    return Column(
-      spacing: Space.xs,
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        if (label.isNotEmpty)
-          Text(label, style: type.caption.copyWith(color: palette.textMuted)),
-        if (chips)
-          Wrap(spacing: Space.xs, runSpacing: Space.xs, children: items)
-        else
-          ...items,
-      ],
-    );
+    if (phone && chips) {
+      // Two chips too wide for one line: the same row.
+      return LayoutBuilder(
+        builder: (context, box) =>
+            _chipsWidth(context, [for (final (text, _, _) in options) text]) >
+                box.maxWidth
+            ? row()
+            : _choiceColumn(context, label, chips, items),
+      );
+    }
+    return _choiceColumn(context, label, chips, items);
   }
+
+  /// How wide [labels]' chips are on one line.
+  double _chipsWidth(BuildContext context, List<String> labels) {
+    final words = TypeScale.of(context).caption
+        .copyWith(fontWeight: _Choice.chipChosenWeight);
+    final scaler = MediaQuery.textScalerOf(context);
+    var width = Space.xs * (labels.length - 1);
+    for (final label in labels) {
+      final painter = TextPainter(
+        text: TextSpan(text: label, style: words),
+        textDirection: TextDirection.ltr,
+        textScaler: scaler,
+      )..layout();
+      width += painter.width + 2 * (_Choice.chipInset + _Choice.chipBorder);
+      painter.dispose();
+    }
+    return width;
+  }
+
+  Widget _choiceColumn(
+    BuildContext context,
+    String label,
+    bool chips,
+    List<Widget> items,
+  ) => Column(
+    spacing: Space.xs,
+    mainAxisSize: MainAxisSize.min,
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      if (label.isNotEmpty)
+        Text(
+          label,
+          style: TypeScale.of(context).caption
+              .copyWith(color: Palette.of(context).textMuted),
+        ),
+      if (chips)
+        Wrap(spacing: Space.xs, runSpacing: Space.xs, children: items)
+      else
+        ...items,
+    ],
+  );
 
   /// `@accessibility`: a label and description for assistive technology,
   /// hidden from it, or read as it changes.
@@ -1523,6 +1820,12 @@ class _Choice extends StatelessWidget {
   final bool chip;
   final VoidCallback? onTap;
 
+  /// A chip's words' inset either side, its border's width and a chosen
+  /// one's weight (the widest it gets): what a row of chips is measured by.
+  static const chipInset = Space.s + 2;
+  static const chipBorder = 1.0;
+  static const chipChosenWeight = FontWeight.w600;
+
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
@@ -1542,7 +1845,7 @@ class _Choice extends StatelessWidget {
             return AnimatedContainer(
               duration: Motion.fast,
               constraints: BoxConstraints(minHeight: phone ? 32 : 24),
-              padding: const EdgeInsets.symmetric(horizontal: Space.s + 2),
+              padding: const EdgeInsets.symmetric(horizontal: chipInset),
               decoration: BoxDecoration(
                 color: chosen
                     ? palette.selected
@@ -1550,6 +1853,7 @@ class _Choice extends StatelessWidget {
                     ? palette.hover
                     : null,
                 border: Border.all(
+                  width: chipBorder,
                   color: chosen ? const Color(0x00000000) : palette.hairline,
                 ),
                 borderRadius: BorderRadius.circular(999),
@@ -1561,7 +1865,7 @@ class _Choice extends StatelessWidget {
                   label,
                   style: type.caption.copyWith(
                     color: chosen ? palette.text : palette.textMuted,
-                    fontWeight: chosen ? FontWeight.w600 : null,
+                    fontWeight: chosen ? chipChosenWeight : null,
                   ),
                 ),
               ),
@@ -1863,17 +2167,50 @@ class _BoundSlider extends StatelessWidget {
 /// Tabs: their titles as pills, the chosen one in `selected` (which one is
 /// chosen stays on this device), and its child under them.
 class _Tabs extends StatefulWidget {
-  const _Tabs({super.key, required this.titles, required this.child});
+  const _Tabs({
+    super.key,
+    required this.titles,
+    required this.child,
+    this.selected,
+  });
 
   final List<String> titles;
   final Widget Function(int index) child;
+
+  /// The tab the app opens on, from 0: chosen when the view first draws
+  /// and whenever the app changes it; the person's taps choose in between.
+  final int? selected;
 
   @override
   State<_Tabs> createState() => _TabsState();
 }
 
 class _TabsState extends State<_Tabs> {
-  var _chosen = 0;
+  late var _chosen = widget.selected ?? 0;
+
+  @override
+  void initState() {
+    super.initState();
+    AppTabsKeys.add(this, (by) {
+      final count = widget.titles.length;
+      if (count == 0) return;
+      final at = _chosen.clamp(0, count - 1);
+      setState(() => _chosen = (at + by) % count);
+    });
+  }
+
+  @override
+  void dispose() {
+    AppTabsKeys.remove(this);
+    super.dispose();
+  }
+
+  @override
+  void didUpdateWidget(_Tabs old) {
+    super.didUpdateWidget(old);
+    final selected = widget.selected;
+    if (selected != null && selected != old.selected) _chosen = selected;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1885,19 +2222,16 @@ class _TabsState extends State<_Tabs> {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Wrap(
-          spacing: Space.xs,
-          runSpacing: Space.xs,
-          children: [
-            for (var i = 0; i < titles.length; i++)
-              _Choice(
-                label: titles[i],
-                chosen: i == chosen,
-                single: true,
-                chip: true,
-                onTap: () => setState(() => _chosen = i),
-              ),
-          ],
+        TabStrip(
+          count: titles.length,
+          chosen: chosen,
+          pill: (i) => _Choice(
+            label: titles[i],
+            chosen: i == chosen,
+            single: true,
+            chip: true,
+            onTap: () => setState(() => _chosen = i),
+          ),
         ),
         widget.child(chosen),
       ],
@@ -2138,6 +2472,199 @@ class _RenderEvenRow extends RenderBox
       x += widths[i] + _spacing;
     }
     size = constraints.constrain(Size(width, tallest));
+  }
+
+  @override
+  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) =>
+      defaultHitTestChildren(result, position: position);
+
+  @override
+  void paint(PaintingContext context, Offset offset) =>
+      defaultPaint(context, offset);
+}
+
+/// A list row: its words (the first child), then what follows them (tags,
+/// buttons), on the words' first line, their baselines level. While they
+/// fit beside the words, they sit at the row's trailing edge ([toEnd]: a
+/// row's ⋯, lined up row under row) or right after the words (a name's
+/// tags); when they don't, under the words from the leading edge, so the
+/// words keep their width. An empty child (a tag bound to "") takes no gap.
+class _ListRow extends MultiChildRenderObjectWidget {
+  const _ListRow({required this.toEnd, required super.children});
+
+  final bool toEnd;
+
+  @override
+  _RenderListRow createRenderObject(BuildContext context) =>
+      _RenderListRow(toEnd, Directionality.of(context));
+
+  @override
+  void updateRenderObject(BuildContext context, _RenderListRow row) => row
+    ..toEnd = toEnd
+    ..direction = Directionality.of(context);
+}
+
+class _RenderListRow extends RenderBox
+    with
+        ContainerRenderObjectMixin<RenderBox, _BarParentData>,
+        RenderBoxContainerDefaultsMixin<RenderBox, _BarParentData> {
+  _RenderListRow(this._toEnd, this._direction);
+
+  static const _gap = Space.s;
+  static const _lineGap = Space.xs;
+
+  bool _toEnd;
+  set toEnd(bool value) {
+    if (value == _toEnd) return;
+    _toEnd = value;
+    markNeedsLayout();
+  }
+
+  TextDirection _direction;
+  set direction(TextDirection value) {
+    if (value == _direction) return;
+    _direction = value;
+    markNeedsLayout();
+  }
+
+  @override
+  void setupParentData(RenderBox child) {
+    if (child.parentData is! _BarParentData) {
+      child.parentData = _BarParentData();
+    }
+  }
+
+  /// [widths] side by side with a gap between those that aren't empty.
+  static double _span(Iterable<double> widths) {
+    final shown = widths.where((width) => width > 0);
+    return shown.fold(0.0, (sum, width) => sum + width) +
+        _gap * math.max(0, shown.length - 1);
+  }
+
+  @override
+  double computeMinIntrinsicWidth(double height) => getChildrenAsList().fold(
+    0.0,
+    (widest, kid) => math.max(widest, kid.getMinIntrinsicWidth(height)),
+  );
+
+  @override
+  double computeMaxIntrinsicWidth(double height) => _span([
+    for (final kid in getChildrenAsList()) kid.getMaxIntrinsicWidth(height),
+  ]);
+
+  @override
+  double computeMinIntrinsicHeight(double width) =>
+      computeMaxIntrinsicHeight(width);
+
+  @override
+  double computeMaxIntrinsicHeight(double width) => getChildrenAsList().fold(
+    0.0,
+    (tallest, kid) => math.max(tallest, kid.getMaxIntrinsicHeight(width)),
+  );
+
+  @override
+  double? computeDistanceToActualBaseline(TextBaseline baseline) {
+    final words = firstChild;
+    if (words == null) return null;
+    final at = words.getDistanceToActualBaseline(baseline);
+    return at == null
+        ? null
+        : at + (words.parentData! as _BarParentData).offset.dy;
+  }
+
+  @override
+  void performLayout() {
+    final kids = getChildrenAsList();
+    if (kids.isEmpty) {
+      size = constraints.smallest;
+      return;
+    }
+    final words = kids.first;
+    final after = kids.skip(1).toList();
+    final room = constraints.hasBoundedWidth
+        ? constraints.maxWidth
+        : computeMaxIntrinsicWidth(double.infinity);
+    for (final kid in after) {
+      kid.layout(BoxConstraints(maxWidth: room), parentUsesSize: true);
+    }
+    final afterWidth = _span([for (final kid in after) kid.size.width]);
+    final need = words.getMaxIntrinsicWidth(double.infinity);
+    final beside = afterWidth == 0 || need + _gap + afterWidth <= room;
+    words.layout(
+      BoxConstraints(
+        maxWidth: beside && afterWidth > 0 ? room - _gap - afterWidth : room,
+      ),
+      parentUsesSize: true,
+    );
+    double x(double left, double width) =>
+        _direction == TextDirection.rtl ? room - left - width : left;
+    Offset at(RenderBox kid) => (kid.parentData! as _BarParentData).offset;
+    void place(RenderBox kid, double left, double top) =>
+        (kid.parentData! as _BarParentData).offset = Offset(
+          x(left, kid.size.width),
+          top,
+        );
+
+    if (beside) {
+      // Level with the words' first line: baseline to baseline; one
+      // without words (an icon) centred on that line, whose middle is
+      // about two thirds of the way down to its baseline; centred on the
+      // words when they have no baseline.
+      final line = words.getDistanceToBaseline(
+        TextBaseline.alphabetic,
+        onlyReal: true,
+      );
+      double top(RenderBox kid) {
+        final own = kid.getDistanceToBaseline(
+          TextBaseline.alphabetic,
+          onlyReal: true,
+        );
+        if (line == null) return (words.size.height - kid.size.height) / 2;
+        if (own == null) return line * 0.64 - kid.size.height / 2;
+        return line - own;
+      }
+
+      final lift = after.fold(0.0, (most, kid) => math.max(most, -top(kid)));
+      place(words, 0, lift);
+      var left = _toEnd ? room - afterWidth : words.size.width + _gap;
+      var bottom = lift + words.size.height;
+      for (final kid in after) {
+        place(kid, left, lift + top(kid));
+        bottom = math.max(bottom, at(kid).dy + kid.size.height);
+        if (kid.size.width > 0) left += kid.size.width + _gap;
+      }
+      size = constraints.constrain(Size(room, bottom));
+      return;
+    }
+    // Under the words, a line at a time, each centred on its tallest.
+    place(words, 0, 0);
+    var top = words.size.height + _lineGap;
+    var line = <RenderBox>[];
+    void finish() {
+      final tallest = line.fold(
+        0.0,
+        (most, kid) => math.max(most, kid.size.height),
+      );
+      var left = 0.0;
+      for (final kid in line) {
+        place(kid, left, top + (tallest - kid.size.height) / 2);
+        if (kid.size.width > 0) left += kid.size.width + _gap;
+      }
+      top += tallest + _lineGap;
+      line = [];
+    }
+
+    for (final kid in after) {
+      if (kid.size.width == 0) {
+        place(kid, 0, top);
+        continue;
+      }
+      final width = _span([for (final one in line) one.size.width]);
+      if (line.isNotEmpty && width + _gap + kid.size.width > room) finish();
+      line.add(kid);
+    }
+    if (line.isNotEmpty) finish();
+    size = constraints.constrain(Size(room, top - _lineGap));
   }
 
   @override

@@ -2842,7 +2842,7 @@ async fn an_agent_makes_an_account_with_one_approval_and_signs_in_to_it_without_
     let mut marketing = fields.clone();
     marketing["agree"] = json!(news);
     let (said, _) = call(&mut client, &mut view, "runner", "browser_sign_up", marketing).await;
-    assert!(said.contains("marketing or sharing your data") && said.contains("unticked"), "{said}");
+    assert!(said.contains("tracking or sharing your data") && said.contains("leave it off"), "{said}");
 
     // Sent with the terms box, the marketing box left unticked: the
     // account is made, and the site asks for the code it sent to the
@@ -2976,4 +2976,27 @@ async fn a_value_across_browser_reads_cut_shows_no_piece_of_itself() {
         texts.push(read["text"].as_str().expect("its text").to_owned());
     }
     assert_eq!(texts[0], texts[1]);
+}
+
+/// An agent without the Browser extension, an admin agent among them, is
+/// told to ask the person with ask_for_browser: only their approval turns
+/// it on. Once it's on, the browser opens.
+#[tokio::test]
+async fn an_agent_without_the_browser_is_told_to_ask_the_person_for_it() {
+    const OFF: &str = "The Browser extension is off. Ask the person with ask_for_browser; only they can approve it, or turn it on in Agent settings.";
+    let dir = temp_dir();
+    let (addr, factory) = start(&dir).await;
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    apply_request(&mut client, &mut view, create_project("Site", &dir.join("site"))).await;
+    apply_request(&mut client, &mut view, create_agent("site", "Runner", "")).await;
+    assert_eq!(factoryd::errands::open_browser_for_test(&factory, "runner"), Err(OFF.to_owned()));
+    assert_eq!(factoryd::errands::open_browser_for_test(&factory, "rivet"), Err(OFF.to_owned()), "an admin agent");
+
+    assert!(!matches!(apply_request(&mut client, &mut view, browser("runner", true)).await, Body::Error(_)));
+    if !factoryd::errands::local_chrome_for_test(&factory, &dir.join("profile")) {
+        eprintln!("no Chrome here: the rest skipped");
+        return;
+    }
+    assert!(factoryd::errands::open_browser_for_test(&factory, "runner").is_ok(), "on, it opens");
 }

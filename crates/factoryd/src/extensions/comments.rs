@@ -80,27 +80,16 @@ struct AddArgs {
     body: String,
 }
 
-/// The agent's working folder; an error if it's gone.
-fn folder(factory: &Factory, agent: &str) -> Result<std::path::PathBuf, String> {
-    let inner = factory.lock();
-    let me = super::caller(&inner.config, agent)?;
-    Ok(crate::runner::places(&factory.home, &inner.config, me, &[]).folder)
-}
-
 fn list(factory: &Arc<Factory>, agent: &str, args: ListArgs) -> Result<ToolResult, String> {
     let status = args.status.as_deref().map(str::trim).filter(|status| !status.is_empty()).unwrap_or("open");
     if !["open", "resolved", "all"].contains(&status) {
         return Err(format!("status is open, resolved or all; got \"{status}\"."));
     }
-    let path = match args.path.as_deref().map(str::trim).filter(|path| !path.is_empty()) {
-        Some(path) => {
-            let asked = std::path::Path::new(path);
-            let path = if asked.is_absolute() { asked.to_path_buf() } else { folder(factory, agent)?.join(asked) };
-            Some(std::fs::canonicalize(&path).unwrap_or(path).display().to_string())
-        }
+    let file = match args.path.as_deref().map(str::trim).filter(|path| !path.is_empty()) {
+        Some(path) => Some(crate::annotations::agents_file(factory, agent, path)?),
         None => None,
     };
-    let text = crate::annotations::agent_list(factory, agent, path.as_deref(), status)?;
+    let text = crate::annotations::agent_list(factory, agent, file.as_ref(), status)?;
     Ok(ToolResult::text(text, json!({})))
 }
 
@@ -119,16 +108,16 @@ fn resolve(factory: &Arc<Factory>, agent: &str, args: ResolveArgs) -> Result<Too
 }
 
 fn add(factory: &Arc<Factory>, agent: &str, args: AddArgs) -> Result<ToolResult, String> {
-    let folder = folder(factory, agent)?;
+    let file = crate::annotations::agents_file(factory, agent, &args.path)?;
     let quote = Quote::new(&args.quote.exact, &args.quote.prefix, &args.quote.suffix);
-    let text = crate::annotations::agent_add(factory, agent, &folder, &args.path, &quote, &args.body, None)?;
+    let text = crate::annotations::agent_add(factory, agent, &file, &quote, &args.body, None)?;
     Ok(ToolResult::text(text, json!({"path": args.path})))
 }
 
 fn suggest(factory: &Arc<Factory>, agent: &str, args: SuggestArgs) -> Result<ToolResult, String> {
-    let folder = folder(factory, agent)?;
+    let file = crate::annotations::agents_file(factory, agent, &args.path)?;
     let quote = Quote::new(&args.quote.exact, &args.quote.prefix, &args.quote.suffix);
-    let text = crate::annotations::agent_add(factory, agent, &folder, &args.path, &quote, &args.body, Some(&args.replacement))?;
+    let text = crate::annotations::agent_add(factory, agent, &file, &quote, &args.body, Some(&args.replacement))?;
     Ok(ToolResult::text(text, json!({"path": args.path})))
 }
 

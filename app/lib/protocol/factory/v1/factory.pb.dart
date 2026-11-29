@@ -315,6 +315,8 @@ enum ClientMessage_Body {
   removeComputer,
   placeAgent,
   joinComputerOverSsh,
+  decideComputerRequest,
+  seeThreadComments,
   linkRequest,
   notSet
 }
@@ -615,6 +617,8 @@ class ClientMessage extends $pb.GeneratedMessage {
     RemoveComputer? removeComputer,
     PlaceAgent? placeAgent,
     JoinComputerOverSsh? joinComputerOverSsh,
+    DecideComputerRequest? decideComputerRequest,
+    SeeThreadComments? seeThreadComments,
     LinkRequest? linkRequest,
   }) {
     final result = ClientMessage._();
@@ -961,6 +965,9 @@ class ClientMessage extends $pb.GeneratedMessage {
     if (placeAgent != null) result.placeAgent = placeAgent;
     if (joinComputerOverSsh != null)
       result.joinComputerOverSsh = joinComputerOverSsh;
+    if (decideComputerRequest != null)
+      result.decideComputerRequest = decideComputerRequest;
+    if (seeThreadComments != null) result.seeThreadComments = seeThreadComments;
     if (linkRequest != null) result.linkRequest = linkRequest;
     return result;
   }
@@ -1269,6 +1276,8 @@ class ClientMessage extends $pb.GeneratedMessage {
     305: ClientMessage_Body.removeComputer,
     306: ClientMessage_Body.placeAgent,
     307: ClientMessage_Body.joinComputerOverSsh,
+    308: ClientMessage_Body.decideComputerRequest,
+    309: ClientMessage_Body.seeThreadComments,
     400: ClientMessage_Body.linkRequest,
     0: ClientMessage_Body.notSet
   };
@@ -1570,6 +1579,8 @@ class ClientMessage extends $pb.GeneratedMessage {
       305,
       306,
       307,
+      308,
+      309,
       400
     ])
     ..a<$fixnum.Int64>(1, _omitFieldNames ? '' : 'id', $pb.PbFieldType.OU6,
@@ -2189,6 +2200,11 @@ class ClientMessage extends $pb.GeneratedMessage {
     ..aOM<JoinComputerOverSsh>(
         307, _omitFieldNames ? '' : 'joinComputerOverSsh',
         subBuilder: JoinComputerOverSsh.$_createMessage)
+    ..aOM<DecideComputerRequest>(
+        308, _omitFieldNames ? '' : 'decideComputerRequest',
+        subBuilder: DecideComputerRequest.$_createMessage)
+    ..aOM<SeeThreadComments>(309, _omitFieldNames ? '' : 'seeThreadComments',
+        subBuilder: SeeThreadComments.$_createMessage)
     ..aOM<LinkRequest>(400, _omitFieldNames ? '' : 'linkRequest',
         subBuilder: LinkRequest.$_createMessage)
     ..hasRequiredFields = false;
@@ -2508,6 +2524,8 @@ class ClientMessage extends $pb.GeneratedMessage {
   @$pb.TagNumber(305)
   @$pb.TagNumber(306)
   @$pb.TagNumber(307)
+  @$pb.TagNumber(308)
+  @$pb.TagNumber(309)
   @$pb.TagNumber(400)
   ClientMessage_Body whichBody() => _ClientMessage_BodyByTag[$_whichOneof(0)]!;
   @$pb.TagNumber(2)
@@ -2803,6 +2821,8 @@ class ClientMessage extends $pb.GeneratedMessage {
   @$pb.TagNumber(305)
   @$pb.TagNumber(306)
   @$pb.TagNumber(307)
+  @$pb.TagNumber(308)
+  @$pb.TagNumber(309)
   @$pb.TagNumber(400)
   void clearBody() => $_clearField($_whichOneof(0));
 
@@ -6328,19 +6348,44 @@ class ClientMessage extends $pb.GeneratedMessage {
   @$pb.TagNumber(307)
   JoinComputerOverSsh ensureJoinComputerOverSsh() => $_ensure(293);
 
+  /// The person's decision on an agent's ComputerRequest. Person only.
+  @$pb.TagNumber(308)
+  DecideComputerRequest get decideComputerRequest => $_getN(294);
+  @$pb.TagNumber(308)
+  set decideComputerRequest(DecideComputerRequest value) =>
+      $_setField(308, value);
+  @$pb.TagNumber(308)
+  $core.bool hasDecideComputerRequest() => $_has(294);
+  @$pb.TagNumber(308)
+  void clearDecideComputerRequest() => $_clearField(308);
+  @$pb.TagNumber(308)
+  DecideComputerRequest ensureDecideComputerRequest() => $_ensure(294);
+
+  /// The person has seen these comments (ThreadComment.unseen): Ack.
+  @$pb.TagNumber(309)
+  SeeThreadComments get seeThreadComments => $_getN(295);
+  @$pb.TagNumber(309)
+  set seeThreadComments(SeeThreadComments value) => $_setField(309, value);
+  @$pb.TagNumber(309)
+  $core.bool hasSeeThreadComments() => $_has(295);
+  @$pb.TagNumber(309)
+  void clearSeeThreadComments() => $_clearField(309);
+  @$pb.TagNumber(309)
+  SeeThreadComments ensureSeeThreadComments() => $_ensure(295);
+
   /// A request to another Claktory of the organization, signed by this
   /// device, for its own Claktory to carry. Answered to the asker only with
   /// LinkResponse, or Error when it can't be carried.
   @$pb.TagNumber(400)
-  LinkRequest get linkRequest => $_getN(294);
+  LinkRequest get linkRequest => $_getN(296);
   @$pb.TagNumber(400)
   set linkRequest(LinkRequest value) => $_setField(400, value);
   @$pb.TagNumber(400)
-  $core.bool hasLinkRequest() => $_has(294);
+  $core.bool hasLinkRequest() => $_has(296);
   @$pb.TagNumber(400)
   void clearLinkRequest() => $_clearField(400);
   @$pb.TagNumber(400)
-  LinkRequest ensureLinkRequest() => $_ensure(294);
+  LinkRequest ensureLinkRequest() => $_ensure(296);
 }
 
 /// SetAnswerHold: in ms, 0 for 6000, at most 30000. Only answers to a
@@ -13198,6 +13243,7 @@ class SetRemoteAccess extends $pb.GeneratedMessage {
     $core.String? listen,
     $core.Iterable<$core.String>? relays,
     $core.bool? setRelays,
+    Lookup? lookup,
   }) {
     final result = SetRemoteAccess._();
     if (on != null) result.on = on;
@@ -13205,6 +13251,7 @@ class SetRemoteAccess extends $pb.GeneratedMessage {
     if (listen != null) result.listen = listen;
     if (relays != null) result.relays.addAll(relays);
     if (setRelays != null) result.setRelays = setRelays;
+    if (lookup != null) result.lookup = lookup;
     return result;
   }
 
@@ -13226,6 +13273,8 @@ class SetRemoteAccess extends $pb.GeneratedMessage {
     ..aOS(3, _omitFieldNames ? '' : 'listen')
     ..pPS(4, _omitFieldNames ? '' : 'relays')
     ..aOB(5, _omitFieldNames ? '' : 'setRelays')
+    ..aOM<Lookup>(6, _omitFieldNames ? '' : 'lookup',
+        subBuilder: Lookup.$_createMessage)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -13292,6 +13341,195 @@ class SetRemoteAccess extends $pb.GeneratedMessage {
   $core.bool hasSetRelays() => $_has(4);
   @$pb.TagNumber(5)
   void clearSetRelays() => $_clearField(5);
+
+  /// Where the tunnel publishes and looks up addresses (config.json
+  /// `remote.lookup`); left out, unchanged. Refused on a Claktory in an
+  /// organization, whose organization sets it.
+  @$pb.TagNumber(6)
+  Lookup get lookup => $_getN(5);
+  @$pb.TagNumber(6)
+  set lookup(Lookup value) => $_setField(6, value);
+  @$pb.TagNumber(6)
+  $core.bool hasLookup() => $_has(5);
+  @$pb.TagNumber(6)
+  void clearLookup() => $_clearField(6);
+  @$pb.TagNumber(6)
+  Lookup ensureLookup() => $_ensure(5);
+}
+
+enum Lookup_Kind { n0, none, url, notSet }
+
+/// Where a Claktory's tunnel, and its devices', publish and look up where
+/// each can be reached (pkarr records: an endpoint's key, home relay and
+/// addresses, never data).
+class Lookup extends $pb.GeneratedMessage {
+  factory Lookup({
+    $core.bool? n0,
+    $core.bool? none,
+    LookupUrl? url,
+  }) {
+    final result = Lookup._();
+    if (n0 != null) result.n0 = n0;
+    if (none != null) result.none = none;
+    if (url != null) result.url = url;
+    return result;
+  }
+
+  Lookup._();
+
+  factory Lookup.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      Lookup()..mergeFromBuffer(data, registry);
+  factory Lookup.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      Lookup()..mergeFromJson(json, registry);
+
+  static const $core.Map<$core.int, Lookup_Kind> _Lookup_KindByTag = {
+    1: Lookup_Kind.n0,
+    2: Lookup_Kind.none,
+    3: Lookup_Kind.url,
+    0: Lookup_Kind.notSet
+  };
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'Lookup',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'factory.v1'),
+      createEmptyInstance: Lookup.$_createMessage)
+    ..oo(0, [1, 2, 3])
+    ..aOB(1, _omitFieldNames ? '' : 'n0')
+    ..aOB(2, _omitFieldNames ? '' : 'none')
+    ..aOM<LookupUrl>(3, _omitFieldNames ? '' : 'url',
+        subBuilder: LookupUrl.$_createMessage)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  Lookup clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  Lookup copyWith(void Function(Lookup) updates) =>
+      super.copyWith((message) => updates(message as Lookup)) as Lookup;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use Lookup() / Lookup.new instead')
+  static Lookup create() => Lookup._();
+  static $pb.GeneratedMessage $_createMessage() => Lookup._();
+  @$core.override
+  Lookup createEmptyInstance() => Lookup._();
+  @$core.pragma('dart2js:noInline')
+  static Lookup getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<Lookup>(Lookup.$_createMessage);
+  static Lookup? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  @$pb.TagNumber(2)
+  @$pb.TagNumber(3)
+  Lookup_Kind whichKind() => _Lookup_KindByTag[$_whichOneof(0)]!;
+  @$pb.TagNumber(1)
+  @$pb.TagNumber(2)
+  @$pb.TagNumber(3)
+  void clearKind() => $_clearField($_whichOneof(0));
+
+  /// n0's public lookup, the default.
+  @$pb.TagNumber(1)
+  $core.bool get n0 => $_getBF(0);
+  @$pb.TagNumber(1)
+  set n0($core.bool value) => $_setBool(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasN0() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearN0() => $_clearField(1);
+
+  /// None: nothing is published, and only addresses known otherwise (a
+  /// pairing code's, an organization's directory's) are dialed.
+  @$pb.TagNumber(2)
+  $core.bool get none => $_getBF(1);
+  @$pb.TagNumber(2)
+  set none($core.bool value) => $_setBool(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasNone() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearNone() => $_clearField(2);
+
+  @$pb.TagNumber(3)
+  LookupUrl get url => $_getN(2);
+  @$pb.TagNumber(3)
+  set url(LookupUrl value) => $_setField(3, value);
+  @$pb.TagNumber(3)
+  $core.bool hasUrl() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearUrl() => $_clearField(3);
+  @$pb.TagNumber(3)
+  LookupUrl ensureUrl() => $_ensure(2);
+}
+
+/// A pkarr relay of one's own: each request signed with the endpoint's key
+/// when `sign`, for a lookup that answers only endpoints it knows.
+class LookupUrl extends $pb.GeneratedMessage {
+  factory LookupUrl({
+    $core.String? url,
+    $core.bool? sign,
+  }) {
+    final result = LookupUrl._();
+    if (url != null) result.url = url;
+    if (sign != null) result.sign = sign;
+    return result;
+  }
+
+  LookupUrl._();
+
+  factory LookupUrl.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      LookupUrl()..mergeFromBuffer(data, registry);
+  factory LookupUrl.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      LookupUrl()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'LookupUrl',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'factory.v1'),
+      createEmptyInstance: LookupUrl.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'url')
+    ..aOB(2, _omitFieldNames ? '' : 'sign')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  LookupUrl clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  LookupUrl copyWith(void Function(LookupUrl) updates) =>
+      super.copyWith((message) => updates(message as LookupUrl)) as LookupUrl;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use LookupUrl() / LookupUrl.new instead')
+  static LookupUrl create() => LookupUrl._();
+  static $pb.GeneratedMessage $_createMessage() => LookupUrl._();
+  @$core.override
+  LookupUrl createEmptyInstance() => LookupUrl._();
+  @$core.pragma('dart2js:noInline')
+  static LookupUrl getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<LookupUrl>(LookupUrl.$_createMessage);
+  static LookupUrl? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.String get url => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set url($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasUrl() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearUrl() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  $core.bool get sign => $_getBF(1);
+  @$pb.TagNumber(2)
+  set sign($core.bool value) => $_setBool(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasSign() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearSign() => $_clearField(2);
 }
 
 /// Remote access: devices on other machines connecting to this Factory,
@@ -13316,6 +13554,7 @@ class RemoteAccess extends $pb.GeneratedMessage {
     $core.Iterable<PendingDevice>? pendingDevices,
     $core.Iterable<AllowNotice>? allowNotices,
     $core.bool? localNotificationsOfferDismissed,
+    Lookup? lookup,
   }) {
     final result = RemoteAccess._();
     if (on != null) result.on = on;
@@ -13336,6 +13575,7 @@ class RemoteAccess extends $pb.GeneratedMessage {
     if (localNotificationsOfferDismissed != null)
       result.localNotificationsOfferDismissed =
           localNotificationsOfferDismissed;
+    if (lookup != null) result.lookup = lookup;
     return result;
   }
 
@@ -13371,6 +13611,8 @@ class RemoteAccess extends $pb.GeneratedMessage {
     ..pPM<AllowNotice>(15, _omitFieldNames ? '' : 'allowNotices',
         subBuilder: AllowNotice.$_createMessage)
     ..aOB(16, _omitFieldNames ? '' : 'localNotificationsOfferDismissed')
+    ..aOM<Lookup>(17, _omitFieldNames ? '' : 'lookup',
+        subBuilder: Lookup.$_createMessage)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -13532,6 +13774,18 @@ class RemoteAccess extends $pb.GeneratedMessage {
   $core.bool hasLocalNotificationsOfferDismissed() => $_has(15);
   @$pb.TagNumber(16)
   void clearLocalNotificationsOfferDismissed() => $_clearField(16);
+
+  /// The lookup the tunnel uses (SetRemoteAccess.lookup).
+  @$pb.TagNumber(17)
+  Lookup get lookup => $_getN(16);
+  @$pb.TagNumber(17)
+  set lookup(Lookup value) => $_setField(17, value);
+  @$pb.TagNumber(17)
+  $core.bool hasLookup() => $_has(16);
+  @$pb.TagNumber(17)
+  void clearLookup() => $_clearField(17);
+  @$pb.TagNumber(17)
+  Lookup ensureLookup() => $_ensure(16);
 }
 
 /// A device that connected with a pairing code and waits to be allowed: a
@@ -16170,6 +16424,8 @@ class UpdateSettings extends $pb.GeneratedMessage {
     QuitMode? whenAppQuits,
     $core.bool? resourceAlertsToAdmins,
     AgentIds? resourceAlertAgents,
+    $core.double? buildCacheFloorGb,
+    $core.String? signupEmail,
   }) {
     final result = UpdateSettings._();
     if (defaultModel != null) result.defaultModel = defaultModel;
@@ -16205,6 +16461,8 @@ class UpdateSettings extends $pb.GeneratedMessage {
       result.resourceAlertsToAdmins = resourceAlertsToAdmins;
     if (resourceAlertAgents != null)
       result.resourceAlertAgents = resourceAlertAgents;
+    if (buildCacheFloorGb != null) result.buildCacheFloorGb = buildCacheFloorGb;
+    if (signupEmail != null) result.signupEmail = signupEmail;
     return result;
   }
 
@@ -16260,6 +16518,8 @@ class UpdateSettings extends $pb.GeneratedMessage {
     ..aOB(38, _omitFieldNames ? '' : 'resourceAlertsToAdmins')
     ..aOM<AgentIds>(39, _omitFieldNames ? '' : 'resourceAlertAgents',
         subBuilder: AgentIds.$_createMessage)
+    ..aD(41, _omitFieldNames ? '' : 'buildCacheFloorGb')
+    ..aOS(42, _omitFieldNames ? '' : 'signupEmail')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -16379,7 +16639,7 @@ class UpdateSettings extends $pb.GeneratedMessage {
   @$pb.TagNumber(10)
   void clearUserName() => $_clearField(10);
 
-  /// The build caches' budget (see Settings); 0 never clears them. Negative
+  /// The build caches' budget (see Settings); 0 never trims them. Negative
   /// is refused.
   @$pb.TagNumber(11)
   $core.double get buildCacheGb => $_getN(10);
@@ -16572,6 +16832,28 @@ class UpdateSettings extends $pb.GeneratedMessage {
   void clearResourceAlertAgents() => $_clearField(39);
   @$pb.TagNumber(39)
   AgentIds ensureResourceAlertAgents() => $_ensure(26);
+
+  /// Settings.build_cache_floor_gb; 0 never clears build caches. Negative is
+  /// refused.
+  @$pb.TagNumber(41)
+  $core.double get buildCacheFloorGb => $_getN(27);
+  @$pb.TagNumber(41)
+  set buildCacheFloorGb($core.double value) => $_setDouble(27, value);
+  @$pb.TagNumber(41)
+  $core.bool hasBuildCacheFloorGb() => $_has(27);
+  @$pb.TagNumber(41)
+  void clearBuildCacheFloorGb() => $_clearField(41);
+
+  /// The email agents make accounts with (see Settings); "" goes back to
+  /// the account's. One that isn't an email address is refused.
+  @$pb.TagNumber(42)
+  $core.String get signupEmail => $_getSZ(28);
+  @$pb.TagNumber(42)
+  set signupEmail($core.String value) => $_setString(28, value);
+  @$pb.TagNumber(42)
+  $core.bool hasSignupEmail() => $_has(28);
+  @$pb.TagNumber(42)
+  void clearSignupEmail() => $_clearField(42);
 }
 
 /// Replaces a settings file that has an error (`Workspace.config_error`) with
@@ -21096,6 +21378,7 @@ class ViewLeaf extends $pb.GeneratedMessage {
     $core.String? view,
     $core.String? params,
     $fixnum.Int64? openedMs,
+    $core.String? computerId,
   }) {
     final result = ViewLeaf._();
     if (kind != null) result.kind = kind;
@@ -21105,6 +21388,7 @@ class ViewLeaf extends $pb.GeneratedMessage {
     if (view != null) result.view = view;
     if (params != null) result.params = params;
     if (openedMs != null) result.openedMs = openedMs;
+    if (computerId != null) result.computerId = computerId;
     return result;
   }
 
@@ -21128,6 +21412,7 @@ class ViewLeaf extends $pb.GeneratedMessage {
     ..aOS(5, _omitFieldNames ? '' : 'view')
     ..aOS(6, _omitFieldNames ? '' : 'params')
     ..aInt64(7, _omitFieldNames ? '' : 'openedMs')
+    ..aOS(8, _omitFieldNames ? '' : 'computerId')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -21228,6 +21513,18 @@ class ViewLeaf extends $pb.GeneratedMessage {
   $core.bool hasOpenedMs() => $_has(6);
   @$pb.TagNumber(7)
   void clearOpenedMs() => $_clearField(7);
+
+  /// The computer the file is on (Computer.id), read there as
+  /// ReadFile.computer_id says; empty: this one. The show tool sets it for
+  /// an agent on another computer.
+  @$pb.TagNumber(8)
+  $core.String get computerId => $_getSZ(7);
+  @$pb.TagNumber(8)
+  set computerId($core.String value) => $_setString(7, value);
+  @$pb.TagNumber(8)
+  $core.bool hasComputerId() => $_has(7);
+  @$pb.TagNumber(8)
+  void clearComputerId() => $_clearField(8);
 }
 
 /// Opens an extension's panel beside an agent (`Agent.open_panel`); an empty id
@@ -21320,6 +21617,10 @@ class Thread extends $pb.GeneratedMessage {
     $fixnum.Int64? createdMs,
     $fixnum.Int64? updatedMs,
     Suggestion? suggestion,
+    $core.String? computerId,
+    $core.String? resolvedBy,
+    $fixnum.Int64? resolvedMs,
+    $fixnum.Int64? reopenedMs,
   }) {
     final result = Thread._();
     if (id != null) result.id = id;
@@ -21337,6 +21638,10 @@ class Thread extends $pb.GeneratedMessage {
     if (createdMs != null) result.createdMs = createdMs;
     if (updatedMs != null) result.updatedMs = updatedMs;
     if (suggestion != null) result.suggestion = suggestion;
+    if (computerId != null) result.computerId = computerId;
+    if (resolvedBy != null) result.resolvedBy = resolvedBy;
+    if (resolvedMs != null) result.resolvedMs = resolvedMs;
+    if (reopenedMs != null) result.reopenedMs = reopenedMs;
     return result;
   }
 
@@ -21375,6 +21680,10 @@ class Thread extends $pb.GeneratedMessage {
     ..aInt64(14, _omitFieldNames ? '' : 'updatedMs')
     ..aOM<Suggestion>(15, _omitFieldNames ? '' : 'suggestion',
         subBuilder: Suggestion.$_createMessage)
+    ..aOS(16, _omitFieldNames ? '' : 'computerId')
+    ..aOS(17, _omitFieldNames ? '' : 'resolvedBy')
+    ..aInt64(18, _omitFieldNames ? '' : 'resolvedMs')
+    ..aInt64(19, _omitFieldNames ? '' : 'reopenedMs')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -21553,6 +21862,47 @@ class Thread extends $pb.GeneratedMessage {
   void clearSuggestion() => $_clearField(15);
   @$pb.TagNumber(15)
   Suggestion ensureSuggestion() => $_ensure(14);
+
+  /// The computer its file is on; empty: this one.
+  @$pb.TagNumber(16)
+  $core.String get computerId => $_getSZ(15);
+  @$pb.TagNumber(16)
+  set computerId($core.String value) => $_setString(15, value);
+  @$pb.TagNumber(16)
+  $core.bool hasComputerId() => $_has(15);
+  @$pb.TagNumber(16)
+  void clearComputerId() => $_clearField(16);
+
+  /// RESOLVED: who resolved it, an agent's id, "" for the person; and when
+  /// (ms). Both empty and 0 while it's open.
+  @$pb.TagNumber(17)
+  $core.String get resolvedBy => $_getSZ(16);
+  @$pb.TagNumber(17)
+  set resolvedBy($core.String value) => $_setString(16, value);
+  @$pb.TagNumber(17)
+  $core.bool hasResolvedBy() => $_has(16);
+  @$pb.TagNumber(17)
+  void clearResolvedBy() => $_clearField(17);
+
+  @$pb.TagNumber(18)
+  $fixnum.Int64 get resolvedMs => $_getI64(17);
+  @$pb.TagNumber(18)
+  set resolvedMs($fixnum.Int64 value) => $_setInt64(17, value);
+  @$pb.TagNumber(18)
+  $core.bool hasResolvedMs() => $_has(17);
+  @$pb.TagNumber(18)
+  void clearResolvedMs() => $_clearField(18);
+
+  /// When the person last reopened it, by Reopen or by replying while it was
+  /// resolved (ms); 0 if never, and again once it's resolved since.
+  @$pb.TagNumber(19)
+  $fixnum.Int64 get reopenedMs => $_getI64(18);
+  @$pb.TagNumber(19)
+  set reopenedMs($fixnum.Int64 value) => $_setInt64(18, value);
+  @$pb.TagNumber(19)
+  $core.bool hasReopenedMs() => $_has(18);
+  @$pb.TagNumber(19)
+  void clearReopenedMs() => $_clearField(19);
 }
 
 /// A proposed replacement for a thread's text (a text file's), which the
@@ -21838,6 +22188,8 @@ class ThreadComment extends $pb.GeneratedMessage {
     $fixnum.Int64? editedMs,
     $core.bool? draft,
     InkItem? ink,
+    $core.bool? resolves,
+    $core.bool? unseen,
   }) {
     final result = ThreadComment._();
     if (id != null) result.id = id;
@@ -21847,6 +22199,8 @@ class ThreadComment extends $pb.GeneratedMessage {
     if (editedMs != null) result.editedMs = editedMs;
     if (draft != null) result.draft = draft;
     if (ink != null) result.ink = ink;
+    if (resolves != null) result.resolves = resolves;
+    if (unseen != null) result.unseen = unseen;
     return result;
   }
 
@@ -21871,6 +22225,8 @@ class ThreadComment extends $pb.GeneratedMessage {
     ..aOB(6, _omitFieldNames ? '' : 'draft')
     ..aOM<InkItem>(7, _omitFieldNames ? '' : 'ink',
         subBuilder: InkItem.$_createMessage)
+    ..aOB(8, _omitFieldNames ? '' : 'resolves')
+    ..aOB(9, _omitFieldNames ? '' : 'unseen')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -21968,6 +22324,28 @@ class ThreadComment extends $pb.GeneratedMessage {
   void clearInk() => $_clearField(7);
   @$pb.TagNumber(7)
   InkItem ensureInk() => $_ensure(6);
+
+  /// The note that came with resolving the thread.
+  @$pb.TagNumber(8)
+  $core.bool get resolves => $_getBF(7);
+  @$pb.TagNumber(8)
+  set resolves($core.bool value) => $_setBool(7, value);
+  @$pb.TagNumber(8)
+  $core.bool hasResolves() => $_has(7);
+  @$pb.TagNumber(8)
+  void clearResolves() => $_clearField(8);
+
+  /// An agent's comment the person hasn't seen on any device yet
+  /// (SeeThreadComments clears it). Never the person's own, nor one made
+  /// before Claktory kept this.
+  @$pb.TagNumber(9)
+  $core.bool get unseen => $_getBF(8);
+  @$pb.TagNumber(9)
+  set unseen($core.bool value) => $_setBool(8, value);
+  @$pb.TagNumber(9)
+  $core.bool hasUnseen() => $_has(8);
+  @$pb.TagNumber(9)
+  void clearUnseen() => $_clearField(9);
 }
 
 /// A review item: ink the person drew on a file, carried by one of their
@@ -22448,9 +22826,11 @@ class RecognizedText extends $pb.GeneratedMessage {
 class ListThreads extends $pb.GeneratedMessage {
   factory ListThreads({
     $core.String? path,
+    $core.String? computerId,
   }) {
     final result = ListThreads._();
     if (path != null) result.path = path;
+    if (computerId != null) result.computerId = computerId;
     return result;
   }
 
@@ -22468,6 +22848,7 @@ class ListThreads extends $pb.GeneratedMessage {
       package: const $pb.PackageName(_omitMessageNames ? '' : 'factory.v1'),
       createEmptyInstance: ListThreads.$_createMessage)
     ..aOS(1, _omitFieldNames ? '' : 'path')
+    ..aOS(2, _omitFieldNames ? '' : 'computerId')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -22501,6 +22882,17 @@ class ListThreads extends $pb.GeneratedMessage {
   $core.bool hasPath() => $_has(0);
   @$pb.TagNumber(1)
   void clearPath() => $_clearField(1);
+
+  /// The computer it's on (ReadFile.computer_id); empty: this one. While
+  /// that computer is offline, answered with an Error saying so.
+  @$pb.TagNumber(2)
+  $core.String get computerId => $_getSZ(1);
+  @$pb.TagNumber(2)
+  set computerId($core.String value) => $_setString(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasComputerId() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearComputerId() => $_clearField(2);
 }
 
 class ThreadList extends $pb.GeneratedMessage {
@@ -22508,11 +22900,13 @@ class ThreadList extends $pb.GeneratedMessage {
     $core.String? path,
     $core.String? versionSha256,
     $core.Iterable<Thread>? threads,
+    $core.String? computerId,
   }) {
     final result = ThreadList._();
     if (path != null) result.path = path;
     if (versionSha256 != null) result.versionSha256 = versionSha256;
     if (threads != null) result.threads.addAll(threads);
+    if (computerId != null) result.computerId = computerId;
     return result;
   }
 
@@ -22533,6 +22927,7 @@ class ThreadList extends $pb.GeneratedMessage {
     ..aOS(2, _omitFieldNames ? '' : 'versionSha256')
     ..pPM<Thread>(3, _omitFieldNames ? '' : 'threads',
         subBuilder: Thread.$_createMessage)
+    ..aOS(4, _omitFieldNames ? '' : 'computerId')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -22578,6 +22973,16 @@ class ThreadList extends $pb.GeneratedMessage {
 
   @$pb.TagNumber(3)
   $pb.PbList<Thread> get threads => $_getList(2);
+
+  /// The computer the file is on; empty: this one.
+  @$pb.TagNumber(4)
+  $core.String get computerId => $_getSZ(3);
+  @$pb.TagNumber(4)
+  set computerId($core.String value) => $_setString(3, value);
+  @$pb.TagNumber(4)
+  $core.bool hasComputerId() => $_has(3);
+  @$pb.TagNumber(4)
+  void clearComputerId() => $_clearField(4);
 }
 
 /// A file shown in an agent's pane changed: read it again.
@@ -22586,11 +22991,13 @@ class FileChanged extends $pb.GeneratedMessage {
     $core.String? path,
     $core.String? sha256,
     $core.String? byAgentId,
+    $core.String? computerId,
   }) {
     final result = FileChanged._();
     if (path != null) result.path = path;
     if (sha256 != null) result.sha256 = sha256;
     if (byAgentId != null) result.byAgentId = byAgentId;
+    if (computerId != null) result.computerId = computerId;
     return result;
   }
 
@@ -22610,6 +23017,7 @@ class FileChanged extends $pb.GeneratedMessage {
     ..aOS(1, _omitFieldNames ? '' : 'path')
     ..aOS(2, _omitFieldNames ? '' : 'sha256')
     ..aOS(3, _omitFieldNames ? '' : 'byAgentId')
+    ..aOS(4, _omitFieldNames ? '' : 'computerId')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -22663,6 +23071,17 @@ class FileChanged extends $pb.GeneratedMessage {
   $core.bool hasByAgentId() => $_has(2);
   @$pb.TagNumber(3)
   void clearByAgentId() => $_clearField(3);
+
+  /// The computer it's on; empty: this one. Clients match a file by
+  /// (computer_id, path).
+  @$pb.TagNumber(4)
+  $core.String get computerId => $_getSZ(3);
+  @$pb.TagNumber(4)
+  set computerId($core.String value) => $_setString(3, value);
+  @$pb.TagNumber(4)
+  $core.bool hasComputerId() => $_has(3);
+  @$pb.TagNumber(4)
+  void clearComputerId() => $_clearField(4);
 }
 
 /// The person starts a thread, answered with the new Thread (or an Error whose
@@ -22679,6 +23098,7 @@ class CreateThread extends $pb.GeneratedMessage {
     $core.bool? sendNow,
     $core.String? suggestion,
     InkItem? ink,
+    $core.String? computerId,
   }) {
     final result = CreateThread._();
     if (agentId != null) result.agentId = agentId;
@@ -22690,6 +23110,7 @@ class CreateThread extends $pb.GeneratedMessage {
     if (sendNow != null) result.sendNow = sendNow;
     if (suggestion != null) result.suggestion = suggestion;
     if (ink != null) result.ink = ink;
+    if (computerId != null) result.computerId = computerId;
     return result;
   }
 
@@ -22717,6 +23138,7 @@ class CreateThread extends $pb.GeneratedMessage {
     ..aOS(8, _omitFieldNames ? '' : 'suggestion')
     ..aOM<InkItem>(9, _omitFieldNames ? '' : 'ink',
         subBuilder: InkItem.$_createMessage)
+    ..aOS(10, _omitFieldNames ? '' : 'computerId')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -22836,6 +23258,71 @@ class CreateThread extends $pb.GeneratedMessage {
   void clearInk() => $_clearField(9);
   @$pb.TagNumber(9)
   InkItem ensureInk() => $_ensure(8);
+
+  /// The computer the file is on (ReadFile.computer_id); empty: this one.
+  /// Ink on a file on another computer is refused for now.
+  @$pb.TagNumber(10)
+  $core.String get computerId => $_getSZ(9);
+  @$pb.TagNumber(10)
+  set computerId($core.String value) => $_setString(9, value);
+  @$pb.TagNumber(10)
+  $core.bool hasComputerId() => $_has(9);
+  @$pb.TagNumber(10)
+  void clearComputerId() => $_clearField(10);
+}
+
+/// The person has seen these comments, on whichever device: every
+/// device's copy of them has ThreadComment.unseen false. Ids unknown or
+/// seen already are passed over. Ack.
+class SeeThreadComments extends $pb.GeneratedMessage {
+  factory SeeThreadComments({
+    $core.Iterable<$core.String>? commentIds,
+  }) {
+    final result = SeeThreadComments._();
+    if (commentIds != null) result.commentIds.addAll(commentIds);
+    return result;
+  }
+
+  SeeThreadComments._();
+
+  factory SeeThreadComments.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SeeThreadComments()..mergeFromBuffer(data, registry);
+  factory SeeThreadComments.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SeeThreadComments()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'SeeThreadComments',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'factory.v1'),
+      createEmptyInstance: SeeThreadComments.$_createMessage)
+    ..pPS(1, _omitFieldNames ? '' : 'commentIds')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SeeThreadComments clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SeeThreadComments copyWith(void Function(SeeThreadComments) updates) =>
+      super.copyWith((message) => updates(message as SeeThreadComments))
+          as SeeThreadComments;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use SeeThreadComments() / SeeThreadComments.new instead')
+  static SeeThreadComments create() => SeeThreadComments._();
+  static $pb.GeneratedMessage $_createMessage() => SeeThreadComments._();
+  @$core.override
+  SeeThreadComments createEmptyInstance() => SeeThreadComments._();
+  @$core.pragma('dart2js:noInline')
+  static SeeThreadComments getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<SeeThreadComments>(
+          SeeThreadComments.$_createMessage);
+  static SeeThreadComments? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $pb.PbList<$core.String> get commentIds => $_getList(0);
 }
 
 /// The person replies on a thread, answered with Ack: a draft until sent,
@@ -23311,12 +23798,14 @@ class SendComments extends $pb.GeneratedMessage {
     $core.String? path,
     $core.Iterable<$core.String>? threadIds,
     $core.String? clientBatchId,
+    $core.String? computerId,
   }) {
     final result = SendComments._();
     if (agentId != null) result.agentId = agentId;
     if (path != null) result.path = path;
     if (threadIds != null) result.threadIds.addAll(threadIds);
     if (clientBatchId != null) result.clientBatchId = clientBatchId;
+    if (computerId != null) result.computerId = computerId;
     return result;
   }
 
@@ -23337,6 +23826,7 @@ class SendComments extends $pb.GeneratedMessage {
     ..aOS(2, _omitFieldNames ? '' : 'path')
     ..pPS(3, _omitFieldNames ? '' : 'threadIds')
     ..aOS(4, _omitFieldNames ? '' : 'clientBatchId')
+    ..aOS(5, _omitFieldNames ? '' : 'computerId')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -23395,6 +23885,16 @@ class SendComments extends $pb.GeneratedMessage {
   $core.bool hasClientBatchId() => $_has(3);
   @$pb.TagNumber(4)
   void clearClientBatchId() => $_clearField(4);
+
+  /// With `path`: the computer it's on; empty: this one.
+  @$pb.TagNumber(5)
+  $core.String get computerId => $_getSZ(4);
+  @$pb.TagNumber(5)
+  set computerId($core.String value) => $_setString(4, value);
+  @$pb.TagNumber(5)
+  $core.bool hasComputerId() => $_has(4);
+  @$pb.TagNumber(5)
+  void clearComputerId() => $_clearField(5);
 }
 
 /// Accepts a thread's suggestion (Claktory replaces the text with it in the
@@ -24592,6 +25092,9 @@ class Workspace extends $pb.GeneratedMessage {
     $core.Iterable<ProjectGroup>? projectGroups,
     MacBrowser? macBrowser,
     $core.Iterable<Computer>? computers,
+    UpdateRestart? updateRestart,
+    UpdateRecord? lastUpdate,
+    UpdateSource? updateSource,
   }) {
     final result = Workspace._();
     if (projects != null) result.projects.addAll(projects);
@@ -24656,6 +25159,9 @@ class Workspace extends $pb.GeneratedMessage {
     if (projectGroups != null) result.projectGroups.addAll(projectGroups);
     if (macBrowser != null) result.macBrowser = macBrowser;
     if (computers != null) result.computers.addAll(computers);
+    if (updateRestart != null) result.updateRestart = updateRestart;
+    if (lastUpdate != null) result.lastUpdate = lastUpdate;
+    if (updateSource != null) result.updateSource = updateSource;
     return result;
   }
 
@@ -24776,6 +25282,12 @@ class Workspace extends $pb.GeneratedMessage {
         subBuilder: MacBrowser.$_createMessage)
     ..pPM<Computer>(62, _omitFieldNames ? '' : 'computers',
         subBuilder: Computer.$_createMessage)
+    ..aOM<UpdateRestart>(63, _omitFieldNames ? '' : 'updateRestart',
+        subBuilder: UpdateRestart.$_createMessage)
+    ..aOM<UpdateRecord>(64, _omitFieldNames ? '' : 'lastUpdate',
+        subBuilder: UpdateRecord.$_createMessage)
+    ..aE<UpdateSource>(65, _omitFieldNames ? '' : 'updateSource',
+        enumValues: UpdateSource.values)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -25375,6 +25887,269 @@ class Workspace extends $pb.GeneratedMessage {
   /// Computers), in the order they were added; this one isn't listed.
   @$pb.TagNumber(62)
   $pb.PbList<Computer> get computers => $_getList(61);
+
+  /// Set, and sent to every connected app, just before this Claktory stops
+  /// to restart for an update: for the update itself, and again before the
+  /// second restart an update makes when it brings Claktory's background
+  /// service up to date. Show "Claktory on Studio is restarting for an
+  /// update…" in place of Reconnecting… until the app is connected again.
+  /// Unset otherwise.
+  @$pb.TagNumber(63)
+  UpdateRestart get updateRestart => $_getN(62);
+  @$pb.TagNumber(63)
+  set updateRestart(UpdateRestart value) => $_setField(63, value);
+  @$pb.TagNumber(63)
+  $core.bool hasUpdateRestart() => $_has(62);
+  @$pb.TagNumber(63)
+  void clearUpdateRestart() => $_clearField(63);
+  @$pb.TagNumber(63)
+  UpdateRestart ensureUpdateRestart() => $_ensure(62);
+
+  /// The last update installed on this Claktory, kept across restarts: for
+  /// the done state, and for "Claktory on Studio was updated from Ana's
+  /// iPhone" on the devices that didn't start it. Unset until an update is
+  /// installed by a version that records it.
+  @$pb.TagNumber(64)
+  UpdateRecord get lastUpdate => $_getN(63);
+  @$pb.TagNumber(64)
+  set lastUpdate(UpdateRecord value) => $_setField(64, value);
+  @$pb.TagNumber(64)
+  $core.bool hasLastUpdate() => $_has(63);
+  @$pb.TagNumber(64)
+  void clearLastUpdate() => $_clearField(64);
+  @$pb.TagNumber(64)
+  UpdateRecord ensureLastUpdate() => $_ensure(63);
+
+  /// Where this Claktory's updates come from; UNSPECIFIED from older
+  /// backends.
+  @$pb.TagNumber(65)
+  UpdateSource get updateSource => $_getN(64);
+  @$pb.TagNumber(65)
+  set updateSource(UpdateSource value) => $_setField(65, value);
+  @$pb.TagNumber(65)
+  $core.bool hasUpdateSource() => $_has(64);
+  @$pb.TagNumber(65)
+  void clearUpdateSource() => $_clearField(65);
+}
+
+/// An update's restart under way (Workspace.update_restart).
+class UpdateRestart extends $pb.GeneratedMessage {
+  factory UpdateRestart({
+    $core.String? from,
+    $core.String? to,
+    $core.String? by,
+    $fixnum.Int64? atMs,
+  }) {
+    final result = UpdateRestart._();
+    if (from != null) result.from = from;
+    if (to != null) result.to = to;
+    if (by != null) result.by = by;
+    if (atMs != null) result.atMs = atMs;
+    return result;
+  }
+
+  UpdateRestart._();
+
+  factory UpdateRestart.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      UpdateRestart()..mergeFromBuffer(data, registry);
+  factory UpdateRestart.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      UpdateRestart()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'UpdateRestart',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'factory.v1'),
+      createEmptyInstance: UpdateRestart.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'from')
+    ..aOS(2, _omitFieldNames ? '' : 'to')
+    ..aOS(3, _omitFieldNames ? '' : 'by')
+    ..aInt64(4, _omitFieldNames ? '' : 'atMs')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  UpdateRestart clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  UpdateRestart copyWith(void Function(UpdateRestart) updates) =>
+      super.copyWith((message) => updates(message as UpdateRestart))
+          as UpdateRestart;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use UpdateRestart() / UpdateRestart.new instead')
+  static UpdateRestart create() => UpdateRestart._();
+  static $pb.GeneratedMessage $_createMessage() => UpdateRestart._();
+  @$core.override
+  UpdateRestart createEmptyInstance() => UpdateRestart._();
+  @$core.pragma('dart2js:noInline')
+  static UpdateRestart getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<UpdateRestart>(
+          UpdateRestart.$_createMessage);
+  static UpdateRestart? _defaultInstance;
+
+  /// The version it updates from, and to.
+  @$pb.TagNumber(1)
+  $core.String get from => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set from($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasFrom() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearFrom() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  $core.String get to => $_getSZ(1);
+  @$pb.TagNumber(2)
+  set to($core.String value) => $_setString(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasTo() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearTo() => $_clearField(2);
+
+  /// Who started it: the device's name as Activity shows it ("Ana's
+  /// iPhone"), or this computer's name for its own app.
+  @$pb.TagNumber(3)
+  $core.String get by => $_getSZ(2);
+  @$pb.TagNumber(3)
+  set by($core.String value) => $_setString(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasBy() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearBy() => $_clearField(3);
+
+  /// When it started, in ms since 1970.
+  @$pb.TagNumber(4)
+  $fixnum.Int64 get atMs => $_getI64(3);
+  @$pb.TagNumber(4)
+  set atMs($fixnum.Int64 value) => $_setInt64(3, value);
+  @$pb.TagNumber(4)
+  $core.bool hasAtMs() => $_has(3);
+  @$pb.TagNumber(4)
+  void clearAtMs() => $_clearField(4);
+}
+
+/// An update installed (Workspace.last_update).
+class UpdateRecord extends $pb.GeneratedMessage {
+  factory UpdateRecord({
+    $core.String? from,
+    $core.String? to,
+    $core.String? by,
+    $core.String? byDeviceId,
+    $fixnum.Int64? startedMs,
+    $fixnum.Int64? doneMs,
+  }) {
+    final result = UpdateRecord._();
+    if (from != null) result.from = from;
+    if (to != null) result.to = to;
+    if (by != null) result.by = by;
+    if (byDeviceId != null) result.byDeviceId = byDeviceId;
+    if (startedMs != null) result.startedMs = startedMs;
+    if (doneMs != null) result.doneMs = doneMs;
+    return result;
+  }
+
+  UpdateRecord._();
+
+  factory UpdateRecord.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      UpdateRecord()..mergeFromBuffer(data, registry);
+  factory UpdateRecord.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      UpdateRecord()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'UpdateRecord',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'factory.v1'),
+      createEmptyInstance: UpdateRecord.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'from')
+    ..aOS(2, _omitFieldNames ? '' : 'to')
+    ..aOS(3, _omitFieldNames ? '' : 'by')
+    ..aOS(4, _omitFieldNames ? '' : 'byDeviceId')
+    ..aInt64(5, _omitFieldNames ? '' : 'startedMs')
+    ..aInt64(6, _omitFieldNames ? '' : 'doneMs')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  UpdateRecord clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  UpdateRecord copyWith(void Function(UpdateRecord) updates) =>
+      super.copyWith((message) => updates(message as UpdateRecord))
+          as UpdateRecord;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use UpdateRecord() / UpdateRecord.new instead')
+  static UpdateRecord create() => UpdateRecord._();
+  static $pb.GeneratedMessage $_createMessage() => UpdateRecord._();
+  @$core.override
+  UpdateRecord createEmptyInstance() => UpdateRecord._();
+  @$core.pragma('dart2js:noInline')
+  static UpdateRecord getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<UpdateRecord>(
+          UpdateRecord.$_createMessage);
+  static UpdateRecord? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.String get from => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set from($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasFrom() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearFrom() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  $core.String get to => $_getSZ(1);
+  @$pb.TagNumber(2)
+  set to($core.String value) => $_setString(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasTo() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearTo() => $_clearField(2);
+
+  /// Who started it, as UpdateRestart.by, and that device's id
+  /// (ActivityDevice.id), so a device can tell an update it started itself.
+  @$pb.TagNumber(3)
+  $core.String get by => $_getSZ(2);
+  @$pb.TagNumber(3)
+  set by($core.String value) => $_setString(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasBy() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearBy() => $_clearField(3);
+
+  @$pb.TagNumber(4)
+  $core.String get byDeviceId => $_getSZ(3);
+  @$pb.TagNumber(4)
+  set byDeviceId($core.String value) => $_setString(3, value);
+  @$pb.TagNumber(4)
+  $core.bool hasByDeviceId() => $_has(3);
+  @$pb.TagNumber(4)
+  void clearByDeviceId() => $_clearField(4);
+
+  /// When it started, and when the new version first served an app; 0 while
+  /// it hasn't yet.
+  @$pb.TagNumber(5)
+  $fixnum.Int64 get startedMs => $_getI64(4);
+  @$pb.TagNumber(5)
+  set startedMs($fixnum.Int64 value) => $_setInt64(4, value);
+  @$pb.TagNumber(5)
+  $core.bool hasStartedMs() => $_has(4);
+  @$pb.TagNumber(5)
+  void clearStartedMs() => $_clearField(5);
+
+  @$pb.TagNumber(6)
+  $fixnum.Int64 get doneMs => $_getI64(5);
+  @$pb.TagNumber(6)
+  set doneMs($fixnum.Int64 value) => $_setInt64(5, value);
+  @$pb.TagNumber(6)
+  $core.bool hasDoneMs() => $_has(5);
+  @$pb.TagNumber(6)
+  void clearDoneMs() => $_clearField(6);
 }
 
 /// A place macOS protects (Workspace.protected_places). macOS has no way to
@@ -32591,6 +33366,8 @@ class Settings extends $pb.GeneratedMessage {
     $core.Iterable<ResourceAlertAgent>? resourceAlertAgents,
     $core.Iterable<$core.String>? pinnedAgents,
     $core.Iterable<FocusLayout>? focusLayouts,
+    $core.double? buildCacheFloorGb,
+    $core.String? signupEmail,
   }) {
     final result = Settings._();
     if (defaultModel != null) result.defaultModel = defaultModel;
@@ -32628,6 +33405,8 @@ class Settings extends $pb.GeneratedMessage {
       result.resourceAlertAgents.addAll(resourceAlertAgents);
     if (pinnedAgents != null) result.pinnedAgents.addAll(pinnedAgents);
     if (focusLayouts != null) result.focusLayouts.addAll(focusLayouts);
+    if (buildCacheFloorGb != null) result.buildCacheFloorGb = buildCacheFloorGb;
+    if (signupEmail != null) result.signupEmail = signupEmail;
     return result;
   }
 
@@ -32694,6 +33473,8 @@ class Settings extends $pb.GeneratedMessage {
     ..pPS(40, _omitFieldNames ? '' : 'pinnedAgents')
     ..pPM<FocusLayout>(42, _omitFieldNames ? '' : 'focusLayouts',
         subBuilder: FocusLayout.$_createMessage)
+    ..aD(48, _omitFieldNames ? '' : 'buildCacheFloorGb')
+    ..aOS(49, _omitFieldNames ? '' : 'signupEmail')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -32821,8 +33602,9 @@ class Settings extends $pb.GeneratedMessage {
   void clearUserName() => $_clearField(10);
 
   /// GB the build caches of one agent's checkout, or of one project folder,
-  /// may take (config.json's `resources.build_cache_gb`, 25 unless changed):
-  /// over it, Factory clears them while nothing works there. 0: never.
+  /// may take (config.json's `resources.build_cache_gb`, 25 unless changed)
+  /// while their volume is below build_cache_floor_gb: over it, its Rust
+  /// targets are trimmed, whatever its agents do. 0: never.
   @$pb.TagNumber(11)
   $core.double get buildCacheGb => $_getN(10);
   @$pb.TagNumber(11)
@@ -33035,6 +33817,31 @@ class Settings extends $pb.GeneratedMessage {
   /// it.
   @$pb.TagNumber(42)
   $pb.PbList<FocusLayout> get focusLayouts => $_getList(29);
+
+  /// GB a volume keeps free before the build caches on it are cleared
+  /// (config.json's `resources.build_cache_floor_gb`, 60 unless changed), or
+  /// 15% of the volume if that's smaller. Below it, Claktory clears the
+  /// caches of places where nothing works, least recently written first,
+  /// until the volume is back above it; above it, none is cleared. 0: never.
+  @$pb.TagNumber(48)
+  $core.double get buildCacheFloorGb => $_getN(30);
+  @$pb.TagNumber(48)
+  set buildCacheFloorGb($core.double value) => $_setDouble(30, value);
+  @$pb.TagNumber(48)
+  $core.bool hasBuildCacheFloorGb() => $_has(30);
+  @$pb.TagNumber(48)
+  void clearBuildCacheFloorGb() => $_clearField(48);
+
+  /// The email agents make accounts with (browser_sign_up), as the person
+  /// chose it; "" for the one Claktory's account is signed in with.
+  @$pb.TagNumber(49)
+  $core.String get signupEmail => $_getSZ(31);
+  @$pb.TagNumber(49)
+  set signupEmail($core.String value) => $_setString(31, value);
+  @$pb.TagNumber(49)
+  $core.bool hasSignupEmail() => $_has(31);
+  @$pb.TagNumber(49)
+  void clearSignupEmail() => $_clearField(49);
 }
 
 /// One device's focus mode layout (Settings.focus_layouts).
@@ -35667,6 +36474,7 @@ class Agent extends $pb.GeneratedMessage {
     Placement? placement,
     $core.bool? waitsForComputer,
     $fixnum.Int64? computerWaitUntilMs,
+    $core.bool? folderGit,
   }) {
     final result = Agent._();
     if (id != null) result.id = id;
@@ -35736,6 +36544,7 @@ class Agent extends $pb.GeneratedMessage {
     if (waitsForComputer != null) result.waitsForComputer = waitsForComputer;
     if (computerWaitUntilMs != null)
       result.computerWaitUntilMs = computerWaitUntilMs;
+    if (folderGit != null) result.folderGit = folderGit;
     return result;
   }
 
@@ -35841,6 +36650,7 @@ class Agent extends $pb.GeneratedMessage {
         subBuilder: Placement.$_createMessage)
     ..aOB(59, _omitFieldNames ? '' : 'waitsForComputer')
     ..aInt64(60, _omitFieldNames ? '' : 'computerWaitUntilMs')
+    ..aOB(61, _omitFieldNames ? '' : 'folderGit')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -36552,6 +37362,20 @@ class Agent extends $pb.GeneratedMessage {
   $core.bool hasComputerWaitUntilMs() => $_has(59);
   @$pb.TagNumber(60)
   void clearComputerWaitUntilMs() => $_clearField(60);
+
+  /// The folder it works in (its project folder, else its project's own
+  /// folder, else the workspace) is inside a git repository. On another
+  /// computer, an agent with its own checkout works in a checkout of that
+  /// repository there; any other folder starts empty there, and the files it
+  /// makes there stay on that computer.
+  @$pb.TagNumber(61)
+  $core.bool get folderGit => $_getBF(60);
+  @$pb.TagNumber(61)
+  set folderGit($core.bool value) => $_setBool(60, value);
+  @$pb.TagNumber(61)
+  $core.bool hasFolderGit() => $_has(60);
+  @$pb.TagNumber(61)
+  void clearFolderGit() => $_clearField(61);
 }
 
 /// What an agent (or a chat) waiting on its provider's usage could continue
@@ -38714,6 +39538,7 @@ enum Entry_Kind {
   pipeStart,
   appGrant,
   appAccess,
+  computerRequest,
   notSet
 }
 
@@ -38740,6 +39565,7 @@ class Entry extends $pb.GeneratedMessage {
     AppGrantProposal? appGrant,
     AppAccessProposal? appAccess,
     AnsweredOn? answeredOn,
+    ComputerRequest? computerRequest,
   }) {
     final result = Entry._();
     if (seq != null) result.seq = seq;
@@ -38763,6 +39589,7 @@ class Entry extends $pb.GeneratedMessage {
     if (appGrant != null) result.appGrant = appGrant;
     if (appAccess != null) result.appAccess = appAccess;
     if (answeredOn != null) result.answeredOn = answeredOn;
+    if (computerRequest != null) result.computerRequest = computerRequest;
     return result;
   }
 
@@ -38792,13 +39619,14 @@ class Entry extends $pb.GeneratedMessage {
     18: Entry_Kind.pipeStart,
     19: Entry_Kind.appGrant,
     20: Entry_Kind.appAccess,
+    22: Entry_Kind.computerRequest,
     0: Entry_Kind.notSet
   };
   static final $pb.BuilderInfo _i = $pb.BuilderInfo(
       _omitMessageNames ? '' : 'Entry',
       package: const $pb.PackageName(_omitMessageNames ? '' : 'factory.v1'),
       createEmptyInstance: Entry.$_createMessage)
-    ..oo(0, [3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 18, 19, 20])
+    ..oo(0, [3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 18, 19, 20, 22])
     ..a<$fixnum.Int64>(1, _omitFieldNames ? '' : 'seq', $pb.PbFieldType.OU6,
         defaultOrMaker: $fixnum.Int64.ZERO)
     ..aInt64(2, _omitFieldNames ? '' : 'timestampMs')
@@ -38841,6 +39669,8 @@ class Entry extends $pb.GeneratedMessage {
         subBuilder: AppAccessProposal.$_createMessage)
     ..aOM<AnsweredOn>(21, _omitFieldNames ? '' : 'answeredOn',
         subBuilder: AnsweredOn.$_createMessage)
+    ..aOM<ComputerRequest>(22, _omitFieldNames ? '' : 'computerRequest',
+        subBuilder: ComputerRequest.$_createMessage)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -38879,6 +39709,7 @@ class Entry extends $pb.GeneratedMessage {
   @$pb.TagNumber(18)
   @$pb.TagNumber(19)
   @$pb.TagNumber(20)
+  @$pb.TagNumber(22)
   Entry_Kind whichKind() => _Entry_KindByTag[$_whichOneof(0)]!;
   @$pb.TagNumber(3)
   @$pb.TagNumber(4)
@@ -38896,6 +39727,7 @@ class Entry extends $pb.GeneratedMessage {
   @$pb.TagNumber(18)
   @$pb.TagNumber(19)
   @$pb.TagNumber(20)
+  @$pb.TagNumber(22)
   void clearKind() => $_clearField($_whichOneof(0));
 
   /// Position in the transcript; unique per agent and never reused.
@@ -39153,6 +39985,19 @@ class Entry extends $pb.GeneratedMessage {
   void clearAnsweredOn() => $_clearField(21);
   @$pb.TagNumber(21)
   AnsweredOn ensureAnsweredOn() => $_ensure(20);
+
+  /// An agent asks to add a computer or to place an agent on one (its
+  /// computers_add or computers_place tool): see ComputerRequest.
+  @$pb.TagNumber(22)
+  ComputerRequest get computerRequest => $_getN(21);
+  @$pb.TagNumber(22)
+  set computerRequest(ComputerRequest value) => $_setField(22, value);
+  @$pb.TagNumber(22)
+  $core.bool hasComputerRequest() => $_has(21);
+  @$pb.TagNumber(22)
+  void clearComputerRequest() => $_clearField(22);
+  @$pb.TagNumber(22)
+  ComputerRequest ensureComputerRequest() => $_ensure(21);
 }
 
 /// Something other than the person prompting the agent: Factory itself,
@@ -41113,6 +41958,626 @@ class AppAccessProposal extends $pb.GeneratedMessage {
   void clearReplied() => $_clearField(20);
 }
 
+/// An agent asks to add a computer or to place an agent on one (its
+/// computers_add or agents_place tool), in its own conversation: a card the
+/// person approves, which then does exactly what it shows. Everything on it
+/// is worked out again when it's approved: if anything differs (where ssh
+/// resolves the target, the host's key, the agent's repositories or
+/// secrets), the approval is refused with "This changed since you read it"
+/// and a fresh card takes its place (this one REPLACED).
+class ComputerRequest extends $pb.GeneratedMessage {
+  factory ComputerRequest({
+    $core.String? id,
+    ComputerRequestKind? kind,
+    $core.String? askerId,
+    $core.String? warning,
+    $core.String? reason,
+    $core.String? name,
+    $core.bool? overSsh,
+    $core.String? sshTarget,
+    $core.String? sshHost,
+    $core.String? sshUser,
+    $core.int? sshPort,
+    $core.String? sshProxy,
+    $core.Iterable<$core.String>? sshIdentities,
+    $core.bool? sshAgent,
+    $core.String? hostKeyType,
+    $core.String? hostKeyFingerprint,
+    ComputerHostKey? hostKey,
+    $core.String? agentId,
+    $core.String? computerId,
+    $core.String? computerName,
+    $core.String? computerHost,
+    $core.Iterable<$core.String>? repositories,
+    $core.Iterable<$core.String>? secretNames,
+    $core.bool? uploads,
+    $core.bool? contained,
+    ComputerRequestState? state,
+    $core.String? error,
+    $fixnum.Int64? createdMs,
+    $fixnum.Int64? decidedMs,
+    $core.String? comment,
+    $core.String? digest,
+    $core.bool? replied,
+    $core.String? fromComputerId,
+    $core.String? fromComputerName,
+  }) {
+    final result = ComputerRequest._();
+    if (id != null) result.id = id;
+    if (kind != null) result.kind = kind;
+    if (askerId != null) result.askerId = askerId;
+    if (warning != null) result.warning = warning;
+    if (reason != null) result.reason = reason;
+    if (name != null) result.name = name;
+    if (overSsh != null) result.overSsh = overSsh;
+    if (sshTarget != null) result.sshTarget = sshTarget;
+    if (sshHost != null) result.sshHost = sshHost;
+    if (sshUser != null) result.sshUser = sshUser;
+    if (sshPort != null) result.sshPort = sshPort;
+    if (sshProxy != null) result.sshProxy = sshProxy;
+    if (sshIdentities != null) result.sshIdentities.addAll(sshIdentities);
+    if (sshAgent != null) result.sshAgent = sshAgent;
+    if (hostKeyType != null) result.hostKeyType = hostKeyType;
+    if (hostKeyFingerprint != null)
+      result.hostKeyFingerprint = hostKeyFingerprint;
+    if (hostKey != null) result.hostKey = hostKey;
+    if (agentId != null) result.agentId = agentId;
+    if (computerId != null) result.computerId = computerId;
+    if (computerName != null) result.computerName = computerName;
+    if (computerHost != null) result.computerHost = computerHost;
+    if (repositories != null) result.repositories.addAll(repositories);
+    if (secretNames != null) result.secretNames.addAll(secretNames);
+    if (uploads != null) result.uploads = uploads;
+    if (contained != null) result.contained = contained;
+    if (state != null) result.state = state;
+    if (error != null) result.error = error;
+    if (createdMs != null) result.createdMs = createdMs;
+    if (decidedMs != null) result.decidedMs = decidedMs;
+    if (comment != null) result.comment = comment;
+    if (digest != null) result.digest = digest;
+    if (replied != null) result.replied = replied;
+    if (fromComputerId != null) result.fromComputerId = fromComputerId;
+    if (fromComputerName != null) result.fromComputerName = fromComputerName;
+    return result;
+  }
+
+  ComputerRequest._();
+
+  factory ComputerRequest.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      ComputerRequest()..mergeFromBuffer(data, registry);
+  factory ComputerRequest.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      ComputerRequest()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'ComputerRequest',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'factory.v1'),
+      createEmptyInstance: ComputerRequest.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'id')
+    ..aE<ComputerRequestKind>(2, _omitFieldNames ? '' : 'kind',
+        enumValues: ComputerRequestKind.values)
+    ..aOS(3, _omitFieldNames ? '' : 'askerId')
+    ..aOS(4, _omitFieldNames ? '' : 'warning')
+    ..aOS(5, _omitFieldNames ? '' : 'reason')
+    ..aOS(6, _omitFieldNames ? '' : 'name')
+    ..aOB(7, _omitFieldNames ? '' : 'overSsh')
+    ..aOS(8, _omitFieldNames ? '' : 'sshTarget')
+    ..aOS(9, _omitFieldNames ? '' : 'sshHost')
+    ..aOS(10, _omitFieldNames ? '' : 'sshUser')
+    ..aI(11, _omitFieldNames ? '' : 'sshPort', fieldType: $pb.PbFieldType.OU3)
+    ..aOS(12, _omitFieldNames ? '' : 'sshProxy')
+    ..pPS(13, _omitFieldNames ? '' : 'sshIdentities')
+    ..aOB(14, _omitFieldNames ? '' : 'sshAgent')
+    ..aOS(15, _omitFieldNames ? '' : 'hostKeyType')
+    ..aOS(16, _omitFieldNames ? '' : 'hostKeyFingerprint')
+    ..aE<ComputerHostKey>(17, _omitFieldNames ? '' : 'hostKey',
+        enumValues: ComputerHostKey.values)
+    ..aOS(18, _omitFieldNames ? '' : 'agentId')
+    ..aOS(19, _omitFieldNames ? '' : 'computerId')
+    ..aOS(20, _omitFieldNames ? '' : 'computerName')
+    ..aOS(21, _omitFieldNames ? '' : 'computerHost')
+    ..pPS(22, _omitFieldNames ? '' : 'repositories')
+    ..pPS(23, _omitFieldNames ? '' : 'secretNames')
+    ..aOB(24, _omitFieldNames ? '' : 'uploads')
+    ..aOB(25, _omitFieldNames ? '' : 'contained')
+    ..aE<ComputerRequestState>(26, _omitFieldNames ? '' : 'state',
+        enumValues: ComputerRequestState.values)
+    ..aOS(27, _omitFieldNames ? '' : 'error')
+    ..aInt64(28, _omitFieldNames ? '' : 'createdMs')
+    ..aInt64(29, _omitFieldNames ? '' : 'decidedMs')
+    ..aOS(30, _omitFieldNames ? '' : 'comment')
+    ..aOS(31, _omitFieldNames ? '' : 'digest')
+    ..aOB(32, _omitFieldNames ? '' : 'replied')
+    ..aOS(33, _omitFieldNames ? '' : 'fromComputerId')
+    ..aOS(34, _omitFieldNames ? '' : 'fromComputerName')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ComputerRequest clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ComputerRequest copyWith(void Function(ComputerRequest) updates) =>
+      super.copyWith((message) => updates(message as ComputerRequest))
+          as ComputerRequest;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use ComputerRequest() / ComputerRequest.new instead')
+  static ComputerRequest create() => ComputerRequest._();
+  static $pb.GeneratedMessage $_createMessage() => ComputerRequest._();
+  @$core.override
+  ComputerRequest createEmptyInstance() => ComputerRequest._();
+  @$core.pragma('dart2js:noInline')
+  static ComputerRequest getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<ComputerRequest>(
+          ComputerRequest.$_createMessage);
+  static ComputerRequest? _defaultInstance;
+
+  /// Unique in this Claktory.
+  @$pb.TagNumber(1)
+  $core.String get id => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set id($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasId() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearId() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  ComputerRequestKind get kind => $_getN(1);
+  @$pb.TagNumber(2)
+  set kind(ComputerRequestKind value) => $_setField(2, value);
+  @$pb.TagNumber(2)
+  $core.bool hasKind() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearKind() => $_clearField(2);
+
+  /// The agent that asked: the conversation it's in.
+  @$pb.TagNumber(3)
+  $core.String get askerId => $_getSZ(2);
+  @$pb.TagNumber(3)
+  set askerId($core.String value) => $_setString(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasAskerId() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearAskerId() => $_clearField(3);
+
+  /// When the asker has read something that may hold someone else's
+  /// instructions (a web page, a message from a pipe or from an app):
+  /// Claktory's sentence, "<agent> read a web page before asking. Check that
+  /// <computer> is your computer.", to show first and set apart. Empty
+  /// otherwise.
+  @$pb.TagNumber(4)
+  $core.String get warning => $_getSZ(3);
+  @$pb.TagNumber(4)
+  set warning($core.String value) => $_setString(3, value);
+  @$pb.TagNumber(4)
+  $core.bool hasWarning() => $_has(3);
+  @$pb.TagNumber(4)
+  void clearWarning() => $_clearField(4);
+
+  /// Why, in the asker's words.
+  @$pb.TagNumber(5)
+  $core.String get reason => $_getSZ(4);
+  @$pb.TagNumber(5)
+  set reason($core.String value) => $_setString(4, value);
+  @$pb.TagNumber(5)
+  $core.bool hasReason() => $_has(4);
+  @$pb.TagNumber(5)
+  void clearReason() => $_clearField(5);
+
+  /// ADD: the name it will be shown by.
+  @$pb.TagNumber(6)
+  $core.String get name => $_getSZ(5);
+  @$pb.TagNumber(6)
+  set name($core.String value) => $_setString(5, value);
+  @$pb.TagNumber(6)
+  $core.bool hasName() => $_has(5);
+  @$pb.TagNumber(6)
+  void clearName() => $_clearField(6);
+
+  /// ADD: Claktory runs the join over ssh once it's approved; without it,
+  /// the approving device is given the line to run (ComputerJoin).
+  @$pb.TagNumber(7)
+  $core.bool get overSsh => $_getBF(6);
+  @$pb.TagNumber(7)
+  set overSsh($core.bool value) => $_setBool(6, value);
+  @$pb.TagNumber(7)
+  $core.bool hasOverSsh() => $_has(6);
+  @$pb.TagNumber(7)
+  void clearOverSsh() => $_clearField(7);
+
+  /// ADD over ssh: the target as the agent typed it (user@host or an alias
+  /// from the person's ssh config).
+  @$pb.TagNumber(8)
+  $core.String get sshTarget => $_getSZ(7);
+  @$pb.TagNumber(8)
+  set sshTarget($core.String value) => $_setString(7, value);
+  @$pb.TagNumber(8)
+  $core.bool hasSshTarget() => $_has(7);
+  @$pb.TagNumber(8)
+  void clearSshTarget() => $_clearField(8);
+
+  /// ADD over ssh: what `ssh -G` resolves the target to on this computer:
+  /// HostName, User, Port, and ProxyJump or ProxyCommand (empty for none).
+  @$pb.TagNumber(9)
+  $core.String get sshHost => $_getSZ(8);
+  @$pb.TagNumber(9)
+  set sshHost($core.String value) => $_setString(8, value);
+  @$pb.TagNumber(9)
+  $core.bool hasSshHost() => $_has(8);
+  @$pb.TagNumber(9)
+  void clearSshHost() => $_clearField(9);
+
+  @$pb.TagNumber(10)
+  $core.String get sshUser => $_getSZ(9);
+  @$pb.TagNumber(10)
+  set sshUser($core.String value) => $_setString(9, value);
+  @$pb.TagNumber(10)
+  $core.bool hasSshUser() => $_has(9);
+  @$pb.TagNumber(10)
+  void clearSshUser() => $_clearField(10);
+
+  @$pb.TagNumber(11)
+  $core.int get sshPort => $_getIZ(10);
+  @$pb.TagNumber(11)
+  set sshPort($core.int value) => $_setUnsignedInt32(10, value);
+  @$pb.TagNumber(11)
+  $core.bool hasSshPort() => $_has(10);
+  @$pb.TagNumber(11)
+  void clearSshPort() => $_clearField(11);
+
+  @$pb.TagNumber(12)
+  $core.String get sshProxy => $_getSZ(11);
+  @$pb.TagNumber(12)
+  set sshProxy($core.String value) => $_setString(11, value);
+  @$pb.TagNumber(12)
+  $core.bool hasSshProxy() => $_has(11);
+  @$pb.TagNumber(12)
+  void clearSshProxy() => $_clearField(12);
+
+  /// ADD over ssh: the IdentityFile paths ssh would offer, as it resolves
+  /// them, and whether it would also use the person's ssh-agent
+  /// (SSH_AUTH_SOCK is set).
+  @$pb.TagNumber(13)
+  $pb.PbList<$core.String> get sshIdentities => $_getList(12);
+
+  @$pb.TagNumber(14)
+  $core.bool get sshAgent => $_getBF(13);
+  @$pb.TagNumber(14)
+  set sshAgent($core.bool value) => $_setBool(13, value);
+  @$pb.TagNumber(14)
+  $core.bool hasSshAgent() => $_has(13);
+  @$pb.TagNumber(14)
+  void clearSshAgent() => $_clearField(14);
+
+  /// ADD over ssh: the key the host showed when the card was made
+  /// ("ssh-ed25519", "SHA256:…"), and whether the person's known_hosts has
+  /// it. A key that conflicts with theirs makes no card.
+  @$pb.TagNumber(15)
+  $core.String get hostKeyType => $_getSZ(14);
+  @$pb.TagNumber(15)
+  set hostKeyType($core.String value) => $_setString(14, value);
+  @$pb.TagNumber(15)
+  $core.bool hasHostKeyType() => $_has(14);
+  @$pb.TagNumber(15)
+  void clearHostKeyType() => $_clearField(15);
+
+  @$pb.TagNumber(16)
+  $core.String get hostKeyFingerprint => $_getSZ(15);
+  @$pb.TagNumber(16)
+  set hostKeyFingerprint($core.String value) => $_setString(15, value);
+  @$pb.TagNumber(16)
+  $core.bool hasHostKeyFingerprint() => $_has(15);
+  @$pb.TagNumber(16)
+  void clearHostKeyFingerprint() => $_clearField(16);
+
+  @$pb.TagNumber(17)
+  ComputerHostKey get hostKey => $_getN(16);
+  @$pb.TagNumber(17)
+  set hostKey(ComputerHostKey value) => $_setField(17, value);
+  @$pb.TagNumber(17)
+  $core.bool hasHostKey() => $_has(16);
+  @$pb.TagNumber(17)
+  void clearHostKey() => $_clearField(17);
+
+  /// PLACE: the agent to move.
+  @$pb.TagNumber(18)
+  $core.String get agentId => $_getSZ(17);
+  @$pb.TagNumber(18)
+  set agentId($core.String value) => $_setString(17, value);
+  @$pb.TagNumber(18)
+  $core.bool hasAgentId() => $_has(17);
+  @$pb.TagNumber(18)
+  void clearAgentId() => $_clearField(18);
+
+  /// PLACE: where to, a computer in Workspace.computers. ADD: the new
+  /// computer's id once approved; empty before.
+  @$pb.TagNumber(19)
+  $core.String get computerId => $_getSZ(18);
+  @$pb.TagNumber(19)
+  set computerId($core.String value) => $_setString(18, value);
+  @$pb.TagNumber(19)
+  $core.bool hasComputerId() => $_has(18);
+  @$pb.TagNumber(19)
+  void clearComputerId() => $_clearField(19);
+
+  /// PLACE: its name and its host name as it reports it, as they were when
+  /// the card was made, so the card reads the same once it's gone.
+  @$pb.TagNumber(20)
+  $core.String get computerName => $_getSZ(19);
+  @$pb.TagNumber(20)
+  set computerName($core.String value) => $_setString(19, value);
+  @$pb.TagNumber(20)
+  $core.bool hasComputerName() => $_has(19);
+  @$pb.TagNumber(20)
+  void clearComputerName() => $_clearField(20);
+
+  @$pb.TagNumber(21)
+  $core.String get computerHost => $_getSZ(20);
+  @$pb.TagNumber(21)
+  set computerHost($core.String value) => $_setString(20, value);
+  @$pb.TagNumber(21)
+  $core.bool hasComputerHost() => $_has(20);
+  @$pb.TagNumber(21)
+  void clearComputerHost() => $_clearField(21);
+
+  /// PLACE: the repositories that go with it, with their history (each the
+  /// folder's path at home).
+  @$pb.TagNumber(22)
+  $pb.PbList<$core.String> get repositories => $_getList(21);
+
+  /// PLACE: the secrets it's given, by name: they go with it.
+  @$pb.TagNumber(23)
+  $pb.PbList<$core.String> get secretNames => $_getList(22);
+
+  /// PLACE: its uploads folder goes too.
+  @$pb.TagNumber(24)
+  $core.bool get uploads => $_getBF(23);
+  @$pb.TagNumber(24)
+  set uploads($core.bool value) => $_setBool(23, value);
+  @$pb.TagNumber(24)
+  $core.bool hasUploads() => $_has(23);
+  @$pb.TagNumber(24)
+  void clearUploads() => $_clearField(24);
+
+  /// PLACE: the computer contains its agents' commands. False: show "Agents'
+  /// commands there aren't contained: they can read that computer's
+  /// Claktory key."
+  @$pb.TagNumber(25)
+  $core.bool get contained => $_getBF(24);
+  @$pb.TagNumber(25)
+  set contained($core.bool value) => $_setBool(24, value);
+  @$pb.TagNumber(25)
+  $core.bool hasContained() => $_has(24);
+  @$pb.TagNumber(25)
+  void clearContained() => $_clearField(25);
+
+  @$pb.TagNumber(26)
+  ComputerRequestState get state => $_getN(25);
+  @$pb.TagNumber(26)
+  set state(ComputerRequestState value) => $_setField(26, value);
+  @$pb.TagNumber(26)
+  $core.bool hasState() => $_has(25);
+  @$pb.TagNumber(26)
+  void clearState() => $_clearField(26);
+
+  /// FAILED: why, in plain words.
+  @$pb.TagNumber(27)
+  $core.String get error => $_getSZ(26);
+  @$pb.TagNumber(27)
+  set error($core.String value) => $_setString(26, value);
+  @$pb.TagNumber(27)
+  $core.bool hasError() => $_has(26);
+  @$pb.TagNumber(27)
+  void clearError() => $_clearField(27);
+
+  @$pb.TagNumber(28)
+  $fixnum.Int64 get createdMs => $_getI64(27);
+  @$pb.TagNumber(28)
+  set createdMs($fixnum.Int64 value) => $_setInt64(27, value);
+  @$pb.TagNumber(28)
+  $core.bool hasCreatedMs() => $_has(27);
+  @$pb.TagNumber(28)
+  void clearCreatedMs() => $_clearField(28);
+
+  /// When it was decided; 0 while PENDING.
+  @$pb.TagNumber(29)
+  $fixnum.Int64 get decidedMs => $_getI64(28);
+  @$pb.TagNumber(29)
+  set decidedMs($fixnum.Int64 value) => $_setInt64(28, value);
+  @$pb.TagNumber(29)
+  $core.bool hasDecidedMs() => $_has(28);
+  @$pb.TagNumber(29)
+  void clearDecidedMs() => $_clearField(29);
+
+  /// The person's comment on deciding it, either way; may be empty.
+  @$pb.TagNumber(30)
+  $core.String get comment => $_getSZ(29);
+  @$pb.TagNumber(30)
+  set comment($core.String value) => $_setString(29, value);
+  @$pb.TagNumber(30)
+  $core.bool hasComment() => $_has(29);
+  @$pb.TagNumber(30)
+  void clearComment() => $_clearField(30);
+
+  /// What the person approves: DecideComputerRequest sends it back, and an
+  /// approval of anything else is refused.
+  @$pb.TagNumber(31)
+  $core.String get digest => $_getSZ(30);
+  @$pb.TagNumber(31)
+  set digest($core.String value) => $_setString(30, value);
+  @$pb.TagNumber(31)
+  $core.bool hasDigest() => $_has(30);
+  @$pb.TagNumber(31)
+  void clearDigest() => $_clearField(31);
+
+  /// DECLINED by a reply (DecideComputerRequest.reply): nothing was done,
+  /// and `comment` is what the person said instead. Shown as replied.
+  @$pb.TagNumber(32)
+  $core.bool get replied => $_getBF(31);
+  @$pb.TagNumber(32)
+  set replied($core.bool value) => $_setBool(31, value);
+  @$pb.TagNumber(32)
+  $core.bool hasReplied() => $_has(31);
+  @$pb.TagNumber(32)
+  void clearReplied() => $_clearField(32);
+
+  /// PLACE: where it is now: a computer's id and name, or empty for this
+  /// computer.
+  @$pb.TagNumber(33)
+  $core.String get fromComputerId => $_getSZ(32);
+  @$pb.TagNumber(33)
+  set fromComputerId($core.String value) => $_setString(32, value);
+  @$pb.TagNumber(33)
+  $core.bool hasFromComputerId() => $_has(32);
+  @$pb.TagNumber(33)
+  void clearFromComputerId() => $_clearField(33);
+
+  @$pb.TagNumber(34)
+  $core.String get fromComputerName => $_getSZ(33);
+  @$pb.TagNumber(34)
+  set fromComputerName($core.String value) => $_setString(33, value);
+  @$pb.TagNumber(34)
+  $core.bool hasFromComputerName() => $_has(33);
+  @$pb.TagNumber(34)
+  void clearFromComputerName() => $_clearField(34);
+}
+
+/// The person's decision on a ComputerRequest. Answered with Ack once it's
+/// decided, or, for an approved ADD without ssh, with ComputerJoin (the
+/// line to run on the computer, to this device only); the entry comes back
+/// decided. Refused to agents' and the QA test person's connections.
+class DecideComputerRequest extends $pb.GeneratedMessage {
+  factory DecideComputerRequest({
+    $core.String? agentId,
+    $fixnum.Int64? seq,
+    $core.bool? approve,
+    $core.String? digest,
+    $core.String? comment,
+    $core.bool? reply,
+  }) {
+    final result = DecideComputerRequest._();
+    if (agentId != null) result.agentId = agentId;
+    if (seq != null) result.seq = seq;
+    if (approve != null) result.approve = approve;
+    if (digest != null) result.digest = digest;
+    if (comment != null) result.comment = comment;
+    if (reply != null) result.reply = reply;
+    return result;
+  }
+
+  DecideComputerRequest._();
+
+  factory DecideComputerRequest.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      DecideComputerRequest()..mergeFromBuffer(data, registry);
+  factory DecideComputerRequest.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      DecideComputerRequest()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'DecideComputerRequest',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'factory.v1'),
+      createEmptyInstance: DecideComputerRequest.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'agentId')
+    ..a<$fixnum.Int64>(2, _omitFieldNames ? '' : 'seq', $pb.PbFieldType.OU6,
+        defaultOrMaker: $fixnum.Int64.ZERO)
+    ..aOB(3, _omitFieldNames ? '' : 'approve')
+    ..aOS(4, _omitFieldNames ? '' : 'digest')
+    ..aOS(5, _omitFieldNames ? '' : 'comment')
+    ..aOB(6, _omitFieldNames ? '' : 'reply')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  DecideComputerRequest clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  DecideComputerRequest copyWith(
+          void Function(DecideComputerRequest) updates) =>
+      super.copyWith((message) => updates(message as DecideComputerRequest))
+          as DecideComputerRequest;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated(
+      'Use DecideComputerRequest() / DecideComputerRequest.new instead')
+  static DecideComputerRequest create() => DecideComputerRequest._();
+  static $pb.GeneratedMessage $_createMessage() => DecideComputerRequest._();
+  @$core.override
+  DecideComputerRequest createEmptyInstance() => DecideComputerRequest._();
+  @$core.pragma('dart2js:noInline')
+  static DecideComputerRequest getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<DecideComputerRequest>(
+          DecideComputerRequest.$_createMessage);
+  static DecideComputerRequest? _defaultInstance;
+
+  /// Whose conversation shows it: the asker's.
+  @$pb.TagNumber(1)
+  $core.String get agentId => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set agentId($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasAgentId() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearAgentId() => $_clearField(1);
+
+  /// The entry's seq.
+  @$pb.TagNumber(2)
+  $fixnum.Int64 get seq => $_getI64(1);
+  @$pb.TagNumber(2)
+  set seq($fixnum.Int64 value) => $_setInt64(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasSeq() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearSeq() => $_clearField(2);
+
+  @$pb.TagNumber(3)
+  $core.bool get approve => $_getBF(2);
+  @$pb.TagNumber(3)
+  set approve($core.bool value) => $_setBool(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasApprove() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearApprove() => $_clearField(3);
+
+  /// With `approve`: ComputerRequest.digest, as the card showed it.
+  @$pb.TagNumber(4)
+  $core.String get digest => $_getSZ(3);
+  @$pb.TagNumber(4)
+  set digest($core.String value) => $_setString(3, value);
+  @$pb.TagNumber(4)
+  $core.bool hasDigest() => $_has(3);
+  @$pb.TagNumber(4)
+  void clearDigest() => $_clearField(4);
+
+  /// The person's comment, told to the asker as theirs, with either answer;
+  /// may be empty. 2,000 characters at most.
+  @$pb.TagNumber(5)
+  $core.String get comment => $_getSZ(4);
+  @$pb.TagNumber(5)
+  set comment($core.String value) => $_setString(4, value);
+  @$pb.TagNumber(5)
+  $core.bool hasComment() => $_has(4);
+  @$pb.TagNumber(5)
+  void clearComment() => $_clearField(5);
+
+  /// Submit: `comment` is the person's reply, needed; `approve` is ignored.
+  /// Nothing is done: the card closes DECLINED with
+  /// ComputerRequest.replied, and the asker gets the comment.
+  @$pb.TagNumber(6)
+  $core.bool get reply => $_getBF(5);
+  @$pb.TagNumber(6)
+  set reply($core.bool value) => $_setBool(5, value);
+  @$pb.TagNumber(6)
+  $core.bool hasReply() => $_has(5);
+  @$pb.TagNumber(6)
+  void clearReply() => $_clearField(6);
+}
+
 /// The person's decision on an AppAccessProposal in Rivet's conversation.
 /// Answered with Ack once it's decided; the entry comes back decided. An
 /// approval whose digest isn't the proposal's is refused and the card shown
@@ -42709,6 +44174,7 @@ class ToolCall extends $pb.GeneratedMessage {
     $fixnum.Int64? ended,
     $fixnum.Int64? timeoutMs,
     $core.String? details,
+    $core.bool? cutByUpdate,
   }) {
     final result = ToolCall._();
     if (callId != null) result.callId = callId;
@@ -42720,6 +44186,7 @@ class ToolCall extends $pb.GeneratedMessage {
     if (ended != null) result.ended = ended;
     if (timeoutMs != null) result.timeoutMs = timeoutMs;
     if (details != null) result.details = details;
+    if (cutByUpdate != null) result.cutByUpdate = cutByUpdate;
     return result;
   }
 
@@ -42748,6 +44215,7 @@ class ToolCall extends $pb.GeneratedMessage {
         8, _omitFieldNames ? '' : 'timeoutMs', $pb.PbFieldType.OU6,
         defaultOrMaker: $fixnum.Int64.ZERO)
     ..aOS(9, _omitFieldNames ? '' : 'details')
+    ..aOB(10, _omitFieldNames ? '' : 'cutByUpdate')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -42864,6 +44332,17 @@ class ToolCall extends $pb.GeneratedMessage {
   $core.bool hasDetails() => $_has(8);
   @$pb.TagNumber(9)
   void clearDetails() => $_clearField(9);
+
+  /// A restart for an update cut it off: show it as a plain note, not as a
+  /// failure. Its state stays FAILED for older apps, and its output says so.
+  @$pb.TagNumber(10)
+  $core.bool get cutByUpdate => $_getBF(9);
+  @$pb.TagNumber(10)
+  set cutByUpdate($core.bool value) => $_setBool(9, value);
+  @$pb.TagNumber(10)
+  $core.bool hasCutByUpdate() => $_has(9);
+  @$pb.TagNumber(10)
+  void clearCutByUpdate() => $_clearField(10);
 }
 
 /// The context was summarized to make room; everything above this entry is
@@ -43872,6 +45351,7 @@ class SecretInfo extends $pb.GeneratedMessage {
     SecretExport? export,
     $core.bool? askEachTime,
     $core.Iterable<$core.String>? sites,
+    $core.Iterable<$core.String>? sameValueAs,
   }) {
     final result = SecretInfo._();
     if (id != null) result.id = id;
@@ -43890,6 +45370,7 @@ class SecretInfo extends $pb.GeneratedMessage {
     if (export != null) result.export = export;
     if (askEachTime != null) result.askEachTime = askEachTime;
     if (sites != null) result.sites.addAll(sites);
+    if (sameValueAs != null) result.sameValueAs.addAll(sameValueAs);
     return result;
   }
 
@@ -43926,6 +45407,7 @@ class SecretInfo extends $pb.GeneratedMessage {
         subBuilder: SecretExport.$_createMessage)
     ..aOB(15, _omitFieldNames ? '' : 'askEachTime')
     ..pPS(16, _omitFieldNames ? '' : 'sites')
+    ..pPS(17, _omitFieldNames ? '' : 'sameValueAs')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -44091,6 +45573,14 @@ class SecretInfo extends $pb.GeneratedMessage {
   /// origin. Empty: it's filled nowhere. Changed with SetSecretSites.
   @$pb.TagNumber(16)
   $pb.PbList<$core.String> get sites => $_getList(15);
+
+  /// The ids of the other secrets that hold one of its values (8 bytes or
+  /// more, its ends' spaces aside, not counting values that aren't secret
+  /// such as a region), so Settings can say so: what an agent reads names
+  /// only one of them. Never the value; empty while the vault is locked
+  /// and nothing was read since Claktory started.
+  @$pb.TagNumber(17)
+  $pb.PbList<$core.String> get sameValueAs => $_getList(16);
 }
 
 class SecretVariable extends $pb.GeneratedMessage {
@@ -65339,6 +66829,8 @@ class NeedsYouRecord extends $pb.GeneratedMessage {
     ServerJoinRecord? serverJoin,
     $core.String? secretGivenWhy,
     $core.String? choice,
+    ComputerRequest? computerRequest,
+    SignUpRecord? signUp,
   }) {
     final result = NeedsYouRecord._();
     if (kind != null) result.kind = kind;
@@ -65385,6 +66877,8 @@ class NeedsYouRecord extends $pb.GeneratedMessage {
     if (serverJoin != null) result.serverJoin = serverJoin;
     if (secretGivenWhy != null) result.secretGivenWhy = secretGivenWhy;
     if (choice != null) result.choice = choice;
+    if (computerRequest != null) result.computerRequest = computerRequest;
+    if (signUp != null) result.signUp = signUp;
     return result;
   }
 
@@ -65460,6 +66954,10 @@ class NeedsYouRecord extends $pb.GeneratedMessage {
         subBuilder: ServerJoinRecord.$_createMessage)
     ..aOS(43, _omitFieldNames ? '' : 'secretGivenWhy')
     ..aOS(44, _omitFieldNames ? '' : 'choice')
+    ..aOM<ComputerRequest>(45, _omitFieldNames ? '' : 'computerRequest',
+        subBuilder: ComputerRequest.$_createMessage)
+    ..aOM<SignUpRecord>(46, _omitFieldNames ? '' : 'signUp',
+        subBuilder: SignUpRecord.$_createMessage)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -65991,6 +67489,141 @@ class NeedsYouRecord extends $pb.GeneratedMessage {
   $core.bool hasChoice() => $_has(43);
   @$pb.TagNumber(44)
   void clearChoice() => $_clearField(44);
+
+  /// COMPUTER_REQUEST: the card as it ended. Unset for every other kind.
+  @$pb.TagNumber(45)
+  ComputerRequest get computerRequest => $_getN(44);
+  @$pb.TagNumber(45)
+  set computerRequest(ComputerRequest value) => $_setField(45, value);
+  @$pb.TagNumber(45)
+  $core.bool hasComputerRequest() => $_has(44);
+  @$pb.TagNumber(45)
+  void clearComputerRequest() => $_clearField(45);
+  @$pb.TagNumber(45)
+  ComputerRequest ensureComputerRequest() => $_ensure(44);
+
+  /// SIGN_UP: the account made. Unset for every other kind.
+  @$pb.TagNumber(46)
+  SignUpRecord get signUp => $_getN(45);
+  @$pb.TagNumber(46)
+  set signUp(SignUpRecord value) => $_setField(46, value);
+  @$pb.TagNumber(46)
+  $core.bool hasSignUp() => $_has(45);
+  @$pb.TagNumber(46)
+  void clearSignUp() => $_clearField(46);
+  @$pb.TagNumber(46)
+  SignUpRecord ensureSignUp() => $_ensure(45);
+}
+
+/// An account an agent made on a site with no card (browser_sign_up), its
+/// login saved in the vault (NEEDS_YOU_RECORD_KIND_SIGN_UP).
+class SignUpRecord extends $pb.GeneratedMessage {
+  factory SignUpRecord({
+    $core.String? site,
+    $core.String? origin,
+    $core.String? identity,
+    $core.String? secretId,
+    $core.String? secretName,
+  }) {
+    final result = SignUpRecord._();
+    if (site != null) result.site = site;
+    if (origin != null) result.origin = origin;
+    if (identity != null) result.identity = identity;
+    if (secretId != null) result.secretId = secretId;
+    if (secretName != null) result.secretName = secretName;
+    return result;
+  }
+
+  SignUpRecord._();
+
+  factory SignUpRecord.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SignUpRecord()..mergeFromBuffer(data, registry);
+  factory SignUpRecord.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SignUpRecord()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'SignUpRecord',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'factory.v1'),
+      createEmptyInstance: SignUpRecord.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'site')
+    ..aOS(2, _omitFieldNames ? '' : 'origin')
+    ..aOS(3, _omitFieldNames ? '' : 'identity')
+    ..aOS(4, _omitFieldNames ? '' : 'secretId')
+    ..aOS(5, _omitFieldNames ? '' : 'secretName')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SignUpRecord clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SignUpRecord copyWith(void Function(SignUpRecord) updates) =>
+      super.copyWith((message) => updates(message as SignUpRecord))
+          as SignUpRecord;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use SignUpRecord() / SignUpRecord.new instead')
+  static SignUpRecord create() => SignUpRecord._();
+  static $pb.GeneratedMessage $_createMessage() => SignUpRecord._();
+  @$core.override
+  SignUpRecord createEmptyInstance() => SignUpRecord._();
+  @$core.pragma('dart2js:noInline')
+  static SignUpRecord getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<SignUpRecord>(
+          SignUpRecord.$_createMessage);
+  static SignUpRecord? _defaultInstance;
+
+  /// The site's registrable domain ("example.com"), and the exact origin the
+  /// login fills on.
+  @$pb.TagNumber(1)
+  $core.String get site => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set site($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasSite() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearSite() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  $core.String get origin => $_getSZ(1);
+  @$pb.TagNumber(2)
+  set origin($core.String value) => $_setString(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasOrigin() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearOrigin() => $_clearField(2);
+
+  /// The email or username the account was made with.
+  @$pb.TagNumber(3)
+  $core.String get identity => $_getSZ(2);
+  @$pb.TagNumber(3)
+  set identity($core.String value) => $_setString(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasIdentity() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearIdentity() => $_clearField(3);
+
+  /// The login in the vault: Remove the login deletes it (DeleteSecret).
+  @$pb.TagNumber(4)
+  $core.String get secretId => $_getSZ(3);
+  @$pb.TagNumber(4)
+  set secretId($core.String value) => $_setString(3, value);
+  @$pb.TagNumber(4)
+  $core.bool hasSecretId() => $_has(3);
+  @$pb.TagNumber(4)
+  void clearSecretId() => $_clearField(4);
+
+  @$pb.TagNumber(5)
+  $core.String get secretName => $_getSZ(4);
+  @$pb.TagNumber(5)
+  set secretName($core.String value) => $_setString(4, value);
+  @$pb.TagNumber(5)
+  $core.bool hasSecretName() => $_has(4);
+  @$pb.TagNumber(5)
+  void clearSecretName() => $_clearField(5);
 }
 
 /// A computer's request to join the account, as its card showed it, and how
@@ -78849,6 +80482,11 @@ class Computer extends $pb.GeneratedMessage {
     $fixnum.Int64? sampledMs,
     $core.bool? sshJoining,
     $core.String? sshError,
+    $core.String? updatingTo,
+    $core.String? updateFailed,
+    $core.String? updateCommand,
+    $core.String? version,
+    $core.bool? updatesItself,
   }) {
     final result = Computer._();
     if (id != null) result.id = id;
@@ -78865,6 +80503,11 @@ class Computer extends $pb.GeneratedMessage {
     if (sampledMs != null) result.sampledMs = sampledMs;
     if (sshJoining != null) result.sshJoining = sshJoining;
     if (sshError != null) result.sshError = sshError;
+    if (updatingTo != null) result.updatingTo = updatingTo;
+    if (updateFailed != null) result.updateFailed = updateFailed;
+    if (updateCommand != null) result.updateCommand = updateCommand;
+    if (version != null) result.version = version;
+    if (updatesItself != null) result.updatesItself = updatesItself;
     return result;
   }
 
@@ -78900,6 +80543,11 @@ class Computer extends $pb.GeneratedMessage {
     ..aInt64(13, _omitFieldNames ? '' : 'sampledMs')
     ..aOB(14, _omitFieldNames ? '' : 'sshJoining')
     ..aOS(15, _omitFieldNames ? '' : 'sshError')
+    ..aOS(19, _omitFieldNames ? '' : 'updatingTo')
+    ..aOS(20, _omitFieldNames ? '' : 'updateFailed')
+    ..aOS(21, _omitFieldNames ? '' : 'updateCommand')
+    ..aOS(22, _omitFieldNames ? '' : 'version')
+    ..aOB(23, _omitFieldNames ? '' : 'updatesItself')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -79069,6 +80717,68 @@ class Computer extends $pb.GeneratedMessage {
   $core.bool hasSshError() => $_has(13);
   @$pb.TagNumber(15)
   void clearSshError() => $_clearField(15);
+
+  /// Its worker is updating itself to this version, Claktory's own, now
+  /// (fetching and trying it, then starting again on it); empty otherwise.
+  /// It shows Connected while it fetches, then Offline for a moment as it
+  /// starts again on the new one, still with this set (for at most 10
+  /// minutes: one that doesn't come back is just offline).
+  @$pb.TagNumber(19)
+  $core.String get updatingTo => $_getSZ(14);
+  @$pb.TagNumber(19)
+  set updatingTo($core.String value) => $_setString(14, value);
+  @$pb.TagNumber(19)
+  $core.bool hasUpdatingTo() => $_has(14);
+  @$pb.TagNumber(19)
+  void clearUpdatingTo() => $_clearField(19);
+
+  /// Why its worker's last update didn't take, in its words (it carries on
+  /// on its own version and doesn't try that one again); empty once it's
+  /// connected on Claktory's version, and when none failed.
+  @$pb.TagNumber(20)
+  $core.String get updateFailed => $_getSZ(15);
+  @$pb.TagNumber(20)
+  set updateFailed($core.String value) => $_setString(15, value);
+  @$pb.TagNumber(20)
+  $core.bool hasUpdateFailed() => $_has(15);
+  @$pb.TagNumber(20)
+  void clearUpdateFailed() => $_clearField(20);
+
+  /// The line to run on it to update its worker to Claktory's version, the
+  /// way `ComputerJoin.command` joins it: set while it's on an older version
+  /// and its worker doesn't update itself (one from before workers did, or
+  /// whose update failed); empty otherwise.
+  @$pb.TagNumber(21)
+  $core.String get updateCommand => $_getSZ(16);
+  @$pb.TagNumber(21)
+  set updateCommand($core.String value) => $_setString(16, value);
+  @$pb.TagNumber(21)
+  $core.bool hasUpdateCommand() => $_has(16);
+  @$pb.TagNumber(21)
+  void clearUpdateCommand() => $_clearField(21);
+
+  /// The version of Claktory its worker runs, as it said when it last
+  /// connected; empty until it has connected since this Claktory started.
+  @$pb.TagNumber(22)
+  $core.String get version => $_getSZ(17);
+  @$pb.TagNumber(22)
+  set version($core.String value) => $_setString(17, value);
+  @$pb.TagNumber(22)
+  $core.bool hasVersion() => $_has(17);
+  @$pb.TagNumber(22)
+  void clearVersion() => $_clearField(22);
+
+  /// Its worker updates itself when this Claktory updates (v0.1.32 and
+  /// later); false for one that needs `update_command` run, and while
+  /// `version` is empty (not known yet).
+  @$pb.TagNumber(23)
+  $core.bool get updatesItself => $_getBF(18);
+  @$pb.TagNumber(23)
+  set updatesItself($core.bool value) => $_setBool(18, value);
+  @$pb.TagNumber(23)
+  $core.bool hasUpdatesItself() => $_has(18);
+  @$pb.TagNumber(23)
+  void clearUpdatesItself() => $_clearField(23);
 }
 
 class AddComputer extends $pb.GeneratedMessage {

@@ -185,6 +185,7 @@
       const group = el.closest('[role=group],fieldset');
       if (el.maxLength === 1 && group && /code|digit|pin/i.test(rawName(group) + (group.getAttribute('aria-label') || ''))) return 'one digit of a code';
     }
+    if (el instanceof HTMLSelectElement && SENSITIVE_AUTOCOMPLETE.test(el.autocomplete || '')) return oneLine(el.autocomplete, 40);
     const words = rawName(el) + ' ' + (shownText(el) || '') + ' ' + (el.getAttribute('name') || '');
     if (['INPUT', 'TEXTAREA'].includes(el.tagName) || el.isContentEditable) {
       if (SENSITIVE_FIELD.test(words)) return 'looks like a credential or payment field';
@@ -784,7 +785,7 @@
     const s = sensitive(el);
     if (s) return {error: 'sensitive_action', why: s};
     if (kind === 'click') {
-      if (el instanceof HTMLSelectElement || el.tagName === 'OPTION') return {error: 'unsupported_target', why: 'choosing from a list isn\'t supported: the person picks it'};
+      if (el instanceof HTMLSelectElement || el.tagName === 'OPTION') return {error: 'unsupported_target', why: ERRAND ? 'a list is chosen from with fill: its text is the option\'s name' : 'choosing from a list isn\'t supported: the person picks it'};
       if (fillable(el) && !(el instanceof HTMLInputElement && BUTTON_TYPES.includes(el.type))) return {error: 'unsupported_target', why: 'a text field is filled, not clicked'};
       if (leaves(el) === 'new_tab' && !(ERRAND && tabLink(el))) return {error: 'sensitive_action', why: ERRAND ? 'it sends the form to a new tab, which Claktory\'s browser doesn\'t open' : 'it opens a new tab or window: the person takes over there'};
       const a = el.closest('a[href]');
@@ -798,8 +799,11 @@
         }
       }
     } else {
-      if (el instanceof HTMLSelectElement) return {error: 'unsupported_target', why: 'choosing from a list isn\'t supported: the person picks it'};
-      if (!fillable(el)) return {error: 'unsupported_target', why: 'it isn\'t a text field'};
+      if (el instanceof HTMLSelectElement) {
+        if (!ERRAND) return {error: 'unsupported_target', why: 'choosing from a list isn\'t supported: the person picks it'};
+        if (el.multiple) return {error: 'unsupported_target', why: 'a list of several choices isn\'t supported: the person picks them'};
+        if (optionFor(el, text) < 0) return {error: 'unsupported_target', why: `no option "${oneLine(text, NAME_LIMIT)}": its options are ${optionsSaid(el)}`};
+      } else if (!fillable(el)) return {error: 'unsupported_target', why: 'it isn\'t a text field'};
       if (/[\r\n]/.test(text) && el instanceof HTMLInputElement) return {error: 'unsupported_target', why: 'a one-line field can\'t take line breaks'};
     }
     const where = placed(el, t.kept);
@@ -911,7 +915,7 @@
       answer.field = t.el instanceof HTMLInputElement ? 'input' : t.el instanceof HTMLTextAreaElement ? 'textarea' : 'editable';
       answer.holds_text = t.kept.before !== '';
       answer.focused = focusedOn(t.el);
-    }
+    } else if (t.el instanceof HTMLSelectElement) answer.field = 'select';
     return answer;
   }
 
@@ -947,7 +951,51 @@
   function typed(id, text) {
     const found = known(id);
     if (found.error) return found;
+    if (found.el instanceof HTMLSelectElement) {
+      const took = found.el.selectedIndex >= 0 && found.el.selectedIndex === optionFor(found.el, text);
+      const answer = {done: true, took};
+      if (!took) {
+        answer.why = 'the list didn\'t take it';
+        answer.now = found.el.selectedIndex >= 0 ? optionLabel(found.el.options[found.el.selectedIndex]) : '';
+      }
+      return answer;
+    }
     return filled(found.el, text, found.kept.before === undefined ? null : found.kept.before);
+  }
+
+  // A list's options as a person reads them, and the one a fill's text
+  // names: the same words, whatever the case, the spacing or the kind of
+  // dash ("2–10 employees" for "2-10 employees").
+  const optionLabel = (o) => oneLine(o.label || o.text || '', NAME_LIMIT);
+  const sameWords = (text) => text.normalize('NFKC').replace(/[\u2010-\u2015\u2212]/g, '-').replace(/\s+/g, ' ').trim().toLowerCase();
+  function optionFor(select, text) {
+    const wanted = sameWords(text);
+    return Array.from(select.options).findIndex((o) => !o.disabled && sameWords(optionLabel(o)) === wanted);
+  }
+  function optionsSaid(select) {
+    const labels = Array.from(select.options).filter((o) => !o.disabled).map((o) => `"${optionLabel(o)}"`);
+    const said = labels.slice(0, 30).join(', ');
+    return labels.length > 30 ? `${said} and ${labels.length - 30} more` : said || 'none';
+  }
+  // What to type for the list to jump to its option `at`: the shortest
+  // start of its name no other option's name starts with, or its whole
+  // name.
+  function choiceKeys(select, at) {
+    const names = Array.from(select.options).map((o) => optionLabel(o).toLowerCase());
+    const mine = optionLabel(select.options[at]);
+    for (let n = 1; n <= mine.length; n++) {
+      const start = mine.slice(0, n).toLowerCase();
+      if (start.trim() && names.every((other, i) => i === at || !other.startsWith(start))) return mine.slice(0, n);
+    }
+    return mine;
+  }
+  function listChoice(id, text) {
+    const found = check(id);
+    if (found.error) return found;
+    if (!(found.el instanceof HTMLSelectElement)) return {error: 'unsupported_target', why: 'it isn\'t a list'};
+    const at = optionFor(found.el, text);
+    if (at < 0) return {error: 'unsupported_target', why: `no option "${oneLine(text, NAME_LIMIT)}": its options are ${optionsSaid(found.el)}`};
+    return {keys: choiceKeys(found.el, at), chosen: found.el.selectedIndex === at};
   }
 
   // Elements a wheel must not turn: it would change their value or scroll
@@ -1179,6 +1227,7 @@
     if (cmd.op === 'hits' && typeof cmd.target === 'string' && Number.isFinite(cmd.x) && Number.isFinite(cmd.y)) return hits(cmd.target, cmd.x, cmd.y);
     if (cmd.op === 'focused' && typeof cmd.target === 'string') return focused(cmd.target, cmd.frame === true);
     if (cmd.op === 'typed' && typeof cmd.target === 'string' && typeof cmd.text === 'string') return typed(cmd.target, cmd.text);
+    if (cmd.op === 'choice' && typeof cmd.target === 'string' && typeof cmd.text === 'string') return listChoice(cmd.target, cmd.text);
     if (cmd.op === 'wheel_spot') return wheelSpot(cmd.x, cmd.y);
     if (cmd.op === 'clear_spot' && typeof cmd.target === 'string') return clearSpot(cmd.target);
     if (cmd.op === 'tab_link' && typeof cmd.target === 'string') {

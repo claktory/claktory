@@ -15,6 +15,7 @@ import '../mobile/metrics.dart';
 import '../mobile/popover.dart';
 import '../mobile/presentation.dart' show presentSheet;
 import 'catalog.dart' show AppViewIcon;
+import 'confirm.dart' show AppConfirm;
 
 /// A Button's menu (catalog v1's `menu`): its options, opened over the
 /// page, never pushing it down: a sheet from the bottom on a phone, a
@@ -25,13 +26,17 @@ import 'catalog.dart' show AppViewIcon;
 
 /// One of a menu's options: its words, whether it's what's chosen (a check
 /// beside it, a tint and a bar at its left), its action's event, an icon
-/// after its words (a star, a house) and the heading it's under.
+/// after its words (a star, a house), the heading it's under, whether it
+/// removes or destroys something ([danger]: in danger's color, last, after a
+/// line) and what to ask before its action goes.
 typedef AppMenuOption = ({
   String label,
   bool selected,
   Map<String, Object?> event,
   String icon,
   String section,
+  bool danger,
+  AppConfirm? confirm,
 });
 
 /// The chosen row's bar at its left, as Grafana marks it.
@@ -68,7 +73,7 @@ class AppViewMenu extends StatefulWidget {
   /// Over the phone's sheet; nothing when empty.
   final String title;
   final List<AppMenuOption> options;
-  final void Function(Map<String, Object?> event) onChoose;
+  final void Function(AppMenuOption option) onChoose;
   final Widget child;
 
   @override
@@ -96,7 +101,14 @@ class _AppViewMenuState extends State<AppViewMenu> {
       _close();
       return;
     }
-    final options = widget.options;
+    // What removes or destroys something last, as Mac and iPhone menus put
+    // it, so it's never where a quick pick lands.
+    final options = [
+      for (final option in widget.options)
+        if (!option.danger) option,
+      for (final option in widget.options)
+        if (option.danger) option,
+    ];
     if (options.isEmpty) return;
     _shown = options;
     if (isPhoneLayout(context)) {
@@ -163,7 +175,7 @@ class _AppViewMenuState extends State<AppViewMenu> {
 
   void _chosen(List<AppMenuOption> options, int? index) {
     if (index == null || index < 0 || index >= options.length) return;
-    widget.onChoose(options[index].event);
+    widget.onChoose(options[index]);
   }
 
   @override
@@ -438,6 +450,16 @@ class _AppMenuListState extends State<AppMenuList> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           for (final (at, index) in matching.indexed) ...[
+            if (at > 0 &&
+                widget.options[index].danger &&
+                !widget.options[matching[at - 1]].danger)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: Space.xs),
+                child: SizedBox(
+                  height: 1,
+                  child: ColoredBox(color: palette.hairline),
+                ),
+              ),
             if (widget.options[index].section case final section
                 when section.isNotEmpty &&
                     (at == 0 ||
@@ -574,7 +596,7 @@ class _AppMenuListState extends State<AppMenuList> {
                   child: Text(
                     option.label,
                     style: (touch ? type.body : TextStyles.body).copyWith(
-                      color: palette.text,
+                      color: option.danger ? palette.danger : palette.text,
                     ),
                   ),
                 ),

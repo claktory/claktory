@@ -30,8 +30,15 @@
 //! pins everything the release holds. On a Mac, a backend that's signed with
 //! a Developer ID also takes only apps, backends and helpers signed by its
 //! own team. A channel in a folder (`file://`, for trying releases out, and
-//! `--dev` ones) is trusted as it is: whoever can write there can already
-//! change this Claktory's files.
+//! `--dev` ones) is trusted as it is, but only by a build that wasn't
+//! published to an online channel (`needs_release_keys`): whoever can write
+//! there can already change this Claktory's files, while a published
+//! build pointed at a folder through its environment still takes only
+//! signed releases.
+//!
+//! `FACTORY_UPDATE_URL=none` turns the channel off, for a Claktory that's
+//! updated another way, such as its container image: it neither checks
+//! nor offers what a channel has.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -50,13 +57,40 @@ use crate::update::{VERSION, latest, plain};
 /// that weren't (dev builds, `scripts/release.sh` alone), which never check.
 pub const UPDATE_URL: Option<&str> = option_env!("FACTORY_UPDATE_URL");
 
+/// `FACTORY_UPDATE_URL`'s value that turns the channel off, exactly.
+pub const OFF: &str = "none";
+
 /// The manifest to check: `FACTORY_UPDATE_URL` in the environment, for
-/// trying a channel out, or else the one this build was published with.
+/// trying a channel out, or else the one this build was published with;
+/// none when the environment turns the channel off (`OFF`).
 pub fn url() -> Option<String> {
-    match std::env::var("FACTORY_UPDATE_URL") {
-        Ok(url) if !url.trim().is_empty() => Some(url.trim().to_owned()),
-        _ => UPDATE_URL.filter(|url| !url.is_empty()).map(str::to_owned),
+    url_from(std::env::var("FACTORY_UPDATE_URL").ok().as_deref(), UPDATE_URL)
+}
+
+/// Whether the environment turns the channel off (`OFF`).
+pub fn turned_off() -> bool {
+    std::env::var("FACTORY_UPDATE_URL").is_ok_and(|url| url == OFF)
+}
+
+/// `url`, from the environment's value and the build's.
+fn url_from(environment: Option<&str>, stamped: Option<&str>) -> Option<String> {
+    match environment {
+        Some(OFF) => None,
+        Some(url) if !url.trim().is_empty() => Some(url.trim().to_owned()),
+        _ => stamped.filter(|url| !url.is_empty()).map(str::to_owned),
     }
+}
+
+/// Whether a manifest from `url` must be signed by the release keys:
+/// always, but from a folder (`requires_signature`) to a build that wasn't
+/// published to an online channel (a dev build, or one published to a
+/// folder).
+pub fn needs_release_keys(url: &str) -> bool {
+    keys_needed(url, UPDATE_URL)
+}
+
+fn keys_needed(url: &str, stamped: Option<&str>) -> bool {
+    requires_signature(url) || stamped.filter(|built| !built.is_empty()).is_some_and(requires_signature)
 }
 
 /// The first check, a little after the backend starts.
@@ -539,14 +573,14 @@ pub struct Channel {
     /// again.
     rejected: Option<(String, String)>,
     /// The keys its manifest must be signed by; None for a channel in a
-    /// folder, whose manifest needn't be (`requires_signature`).
+    /// folder, whose manifest needn't be (`needs_release_keys`).
     keys: Option<Vec<(String, VerifyingKey)>>,
 }
 
 impl Channel {
     pub fn new(home: Home, url: impl Into<String>) -> Channel {
         let url = url.into();
-        let keys = requires_signature(&url).then(release_keys);
+        let keys = needs_release_keys(&url).then(release_keys);
         Channel { home, url, rejected: None, keys }
     }
 
@@ -916,6 +950,36 @@ mod tests {
 
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+
+    const ONLINE: &str = "https://github.com/claktory/claktory/releases/latest/download/latest.json";
+
+    #[test]
+    fn only_none_exactly_turns_the_channel_off() {
+        assert_eq!(url_from(Some("none"), Some(ONLINE)), None);
+        assert_eq!(url_from(Some("none"), None), None);
+        for variant in ["None", "none ", " none", "NONE", "n\u{043e}ne", "none\n", "\"none\""] {
+            assert!(url_from(Some(variant), Some(ONLINE)).is_some(), "{variant:?} turned it off");
+        }
+    }
+
+    #[test]
+    fn an_empty_environment_keeps_the_channel_the_build_was_published_with() {
+        assert_eq!(url_from(Some(""), Some(ONLINE)).as_deref(), Some(ONLINE));
+        assert_eq!(url_from(Some("  "), Some(ONLINE)).as_deref(), Some(ONLINE));
+        assert_eq!(url_from(None, Some(ONLINE)).as_deref(), Some(ONLINE));
+        assert_eq!(url_from(None, Some("")), None);
+        assert_eq!(url_from(Some(" file:///tmp/c/latest.json "), Some(ONLINE)).as_deref(), Some("file:///tmp/c/latest.json"));
+    }
+
+    #[test]
+    fn a_published_build_pointed_at_a_folder_still_takes_only_signed_releases() {
+        let folder = "file:///tmp/channel/latest.json";
+        assert!(keys_needed(folder, Some(ONLINE)), "published online: a folder's manifest is checked against the release keys");
+        assert!(!keys_needed(folder, Some("file:///Users/ana/channel/latest.json")), "published to a folder");
+        assert!(!keys_needed(folder, None), "a dev build");
+        assert!(!keys_needed(folder, Some("")), "a dev build");
+        assert!(keys_needed(ONLINE, None) && keys_needed(ONLINE, Some(folder)), "online always");
+    }
 
     fn key(seed: u8) -> SigningKey {
         SigningKey::from_bytes(&[seed; 32])

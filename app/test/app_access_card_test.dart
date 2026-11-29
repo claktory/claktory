@@ -444,6 +444,14 @@ void main() {
     expect(find.text('Charts was uninstalled.'), findsOneWidget);
   });
 
+  testWidgets('Decline is filled, never bare words', (tester) async {
+    await _card(tester, _access());
+    expect(
+      tester.widget<Button>(find.widgetWithText(Button, 'Decline')).filled,
+      isTrue,
+    );
+  });
+
   testWidgets('Needs you lists it with its line and its card', (tester) async {
     final harness = Harness(_workspace());
     final entry = Entry(seq: Int64(12), appAccess: _access());

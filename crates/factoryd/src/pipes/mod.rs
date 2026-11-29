@@ -29,6 +29,7 @@ pub(crate) mod senders;
 pub(crate) mod share_listener;
 pub mod shares;
 pub(crate) mod spend;
+pub(crate) mod spool;
 pub(crate) mod start;
 pub(crate) mod trust_card;
 pub(crate) mod waiting;
@@ -584,6 +585,17 @@ pub(crate) fn start(factory: &Arc<Factory>) {
     for id in invites {
         watch_invite(factory, &id);
     }
+    spool::prune(&factory.home, |pipe, msg_id| {
+        factory
+            .store
+            .db()
+            .query_row(
+                "SELECT 1 FROM pipe_messages WHERE pipe = ?1 AND msg_id = ?2 AND state = ?3",
+                params![pipe, msg_id, MessageState::Held.as_str()],
+                |_| Ok(()),
+            )
+            .is_ok()
+    });
     quarantine::upgrade(factory);
     bound::upgrade(factory);
     sealed::upgrade(factory);
@@ -1204,6 +1216,7 @@ pub(crate) fn view(factory: &Factory, inner: &Inner) -> (Vec<v1::Pipe>, String) 
     }
     let can_check = identity::checks(factory, &inner.config.account);
     let mut grouped = groups::members(factory);
+    let answered = crate::held::Answered::now(factory);
     let mut pipes: Vec<v1::Pipe> = records
         .iter()
         .filter(|record| inner.config.project(&record.project).is_some())
@@ -1256,7 +1269,7 @@ pub(crate) fn view(factory: &Factory, inner: &Inner) -> (Vec<v1::Pipe>, String) 
                 unseen: record.unseen,
                 offline_reason: if record.state == State::Joining { record.offline_reason.clone() } else { link.reason.clone() },
                 offline_since_ms: if record.state == State::Joining { record.offline_since } else { link.offline_since_ms },
-                waiting_seqs: waiting(factory, &record.id),
+                waiting_seqs: answered.pipe_waiting(&record.id, waiting(factory, &record.id)),
                 unanswered_seqs: lead::unanswered(factory, &inner.config, record),
                 quarantined_ids: record.quarantined.iter().filter(|id| members.contains(id)).cloned().collect(),
                 can_run_commands_ids: members
@@ -2264,6 +2277,8 @@ pub(crate) fn set_pipe_state_by(factory: &Arc<Factory>, request: &v1::SetPipeSta
                 };
                 return Err(RequestError::Pipe(why));
             }
+            // What waited goes as the vault is now, not as it was.
+            pipe_link::check_queued(factory, link(), &id);
             if record.paused == Pause::Loop {
                 pipe_link::resume_looped(factory, &id).map_err(pipe_error)?;
             } else {
@@ -2525,33 +2540,45 @@ pub(crate) const PEER_REFUSED: &str = "The other side refused it.";
 /// (a held one may have changed since the person saw it), and nothing in
 /// it may be a secret now. Refused otherwise, saying why.
 pub(crate) fn transmit(factory: &Arc<Factory>, pipe: &str, message: &Message, via: Via) {
-    match unchanged(factory, message) {
-        Ok(()) => {}
-        Err(Stop::Hold(note)) => {
-            set_state(factory, pipe, message.seq, MessageState::Held, Some(&note));
+    let contents = match unchanged(factory, pipe, message) {
+        Ok(contents) => contents,
+        Err(why) => {
+            stop(factory, pipe, message, why);
             return;
         }
-        Err(Stop::Refuse(why, advice)) => {
-            refuse(factory, pipe, message, &why, &format!(" {why}{advice}"));
-            return;
-        }
-        // The person's words for the person, the agent's for the agent.
-        Err(Stop::Locked) => {
-            refuse(factory, pipe, message, agents::LOCKED, &format!(" {}", agents::locked_for_agent(&factory.person_capitalized())));
-            return;
-        }
-    }
-    let files = message.files.iter().map(|file| pipe_link::OutFile { name: file.name.clone(), path: file.path.clone() }).collect();
+    };
+    let files = message.files.iter().zip(contents).map(|(file, bytes)| pipe_link::OutFile { name: file.name.clone(), bytes }).collect();
     // Its writer only sends, as it stands now: the other side's loop
     // breaker leaves it out too.
     let sends_only = matches!(via, Via::Agent { .. }) && factory.pipes.get(pipe).is_some_and(|record| record.sends_only(&message.agent));
     let outgoing = Outgoing { msg_id: message.msg_id.clone(), via, text: outgoing_text(factory, &message.text), files, sends_only };
-    match pipe_link::send(factory, pipe, outgoing) {
+    #[cfg(feature = "test-hooks")]
+    transmitting(pipe, &outgoing.files);
+    let sent = pipe_link::send(factory, pipe, outgoing);
+    spool::forget(&factory.home, pipe, &message.msg_id);
+    match sent {
         Ok(_) => {
             set_state(factory, pipe, message.seq, MessageState::Queued, None);
         }
         Err(error) => {
             set_state(factory, pipe, message.seq, MessageState::Refused, Some(&error.to_string()));
+        }
+    }
+}
+
+/// A message that can't go: held for the person, or refused, saying why.
+fn stop(factory: &Arc<Factory>, pipe: &str, message: &Message, why: Stop) {
+    if !matches!(why, Stop::Hold(_)) {
+        spool::forget(&factory.home, pipe, &message.msg_id);
+    }
+    match why {
+        Stop::Hold(note) => {
+            set_state(factory, pipe, message.seq, MessageState::Held, Some(&note));
+        }
+        Stop::Refuse(why, advice) => refuse(factory, pipe, message, &why, &format!(" {why}{advice}")),
+        // The person's words for the person, the agent's for the agent.
+        Stop::Locked => {
+            refuse(factory, pipe, message, agents::LOCKED, &format!(" {}", agents::locked_for_agent(&factory.person_capitalized())));
         }
     }
 }
@@ -2620,6 +2647,7 @@ pub(crate) fn decide_message(factory: &Arc<Factory>, request: &v1::DecidePipeMes
         if !claim(factory, &record.id, message.seq, MessageState::Held, MessageState::Discarded) {
             return Err(already_decided());
         }
+        spool::forget(&factory.home, &record.id, &message.msg_id);
         // The reply is kept for the history first: the card shows it from there.
         let kind = crate::needs_you::PipeDecision::Held;
         crate::needs_you::pipe_decided(factory, &record.id, message.seq, kind, &message.agent, false, comment, message.created);
@@ -2657,6 +2685,7 @@ pub(crate) fn decide_message(factory: &Arc<Factory>, request: &v1::DecidePipeMes
             if !claim(factory, &record.id, message.seq, MessageState::Held, MessageState::Discarded) {
                 return Err(already_decided());
             }
+            spool::forget(&factory.home, &record.id, &message.msg_id);
             set_state(factory, &record.id, message.seq, MessageState::Discarded, None);
             agents::tell_discarded(factory, &message.agent, &record, &message.text, &note);
         }
@@ -2734,6 +2763,7 @@ pub(crate) fn withdraw_held(factory: &Factory, pipe: &str, seq: u64, agent: &str
     crate::needs_you::keep_note(factory, WITHDRAWN_NOTE, &format!("{pipe}:{seq}"), reason);
     // In the person's History, withdrawn by its writer, with the reason.
     if let Some(message) = set_state(factory, pipe, seq, MessageState::Discarded, None) {
+        spool::forget(&factory.home, pipe, &message.msg_id);
         let kind = crate::needs_you::PipeDecision::Held;
         crate::needs_you::pipe_decided(factory, pipe, seq, kind, agent, false, "", message.created);
     }
@@ -2756,35 +2786,53 @@ enum Stop {
     Locked,
 }
 
-/// The message's files are as they were scanned, and nothing it carries is
-/// a secret, unless the person let it go knowing which.
-fn unchanged(factory: &Factory, message: &Message) -> Result<(), Stop> {
+/// The bytes of the message's files as they were read and scanned when it
+/// was written (`spool`), once each file where the person sees it is still
+/// that and nothing it carries is a secret, unless the person let it go
+/// knowing which.
+fn unchanged(factory: &Factory, pipe: &str, message: &Message) -> Result<Vec<Vec<u8>>, Stop> {
+    let kept = spool::kept(&factory.home, pipe, &message.msg_id, message.files.len());
     let mut contents = Vec::with_capacity(message.files.len());
-    for file in &message.files {
-        let bytes = std::fs::read(&file.path).map_err(|_| Stop::Refuse(format!("{} is gone.", file.name), ""))?;
-        if !file.sha256.is_empty() && agents::sha256(&bytes) != file.sha256 {
+    for (index, file) in message.files.iter().enumerate() {
+        if std::fs::symlink_metadata(&file.path).is_err() {
+            return Err(Stop::Refuse(format!("{} is gone.", file.name), ""));
+        }
+        let shown = spool::read_own(&file.path, pipe_link::MAX_FILE).map_err(|why| Stop::Refuse(why, ""))?;
+        // What goes is what was read and scanned; a message kept before
+        // that, what's there now, once it's the same.
+        let bytes = kept.as_ref().map_or(shown.as_slice(), |kept| kept[index].as_slice());
+        let changed = |bytes: &[u8]| !file.sha256.is_empty() && agents::sha256(bytes) != file.sha256;
+        if changed(&shown) || changed(bytes) {
             // A file the person attached is sent from their upload.
             let uploads = factory.home.agent_dir(&message.agent).join("uploads");
             let attached = file.path.starts_with(&uploads) || uploads.canonicalize().is_ok_and(|real| file.path.starts_with(real));
             let when = if attached { "it was attached" } else { "the message was written" };
             return Err(Stop::Refuse(format!("{} changed after {when}.", file.name), " Send it again to send the new version."));
         }
-        contents.push(bytes);
+        contents.push(bytes.to_vec());
     }
+    // The person saw it with the values hidden, and it goes so (`outgoing_text`).
+    secret_free(factory, message, &message.text, &contents, message.state == MessageState::Held)?;
+    Ok(contents)
+}
+
+/// Nothing in `text` or `files`, as `message` would carry them, is a
+/// secret; one its writer wasn't given may go only when `let_go`, as the
+/// person let it go.
+fn secret_free(factory: &Factory, message: &Message, text: &str, files: &[Vec<u8>], let_go: bool) -> Result<(), Stop> {
     let writer = (message.author == Author::MyAgent).then_some(message.agent.as_str());
     // A file can't go with its values hidden in place, so one holding any
     // never goes, whatever the person allowed.
-    match agents::secrets_in(factory, writer, "", &contents) {
+    match agents::secrets_in(factory, writer, "", files) {
         agents::Scan::Clean => {}
         agents::Scan::Secrets(secrets) | agents::Scan::Ungiven(secrets) => {
             return Err(Stop::Refuse(format!("It contains your secret {secrets}: a file holding a secret can't go through a pipe."), ""));
         }
         agents::Scan::Locked => return Err(Stop::Locked),
     }
-    match agents::secrets_in(factory, writer, &message.text, &[]) {
+    match agents::secrets_in(factory, writer, text, &[]) {
         agents::Scan::Clean => Ok(()),
-        // The person saw it with the values hidden, and it goes so (`outgoing_text`).
-        agents::Scan::Ungiven(_) if message.state == MessageState::Held => Ok(()),
+        agents::Scan::Ungiven(_) if let_go => Ok(()),
         agents::Scan::Ungiven(secrets) => {
             Err(Stop::Hold(format!("It contains your secret {secrets}, which {} wasn't given.", message.name)))
         }
@@ -2984,6 +3032,32 @@ impl pipe_link::Store for Link {
         Ok(())
     }
 
+    fn leaving(&self, factory: &Arc<Factory>, pipe: &str, msg_id: &str, text: &str, files: &[&[u8]]) -> pipe_link::Leave {
+        // What goes has the values known when it was queued hidden already;
+        // one saved since would go in clear.
+        let unknown = Message { author: Author::Me, ..Message::default() };
+        let message = by_msg_id(factory, pipe, msg_id);
+        let files: Vec<Vec<u8>> = files.iter().map(|file| file.to_vec()).collect();
+        match secret_free(factory, message.as_ref().unwrap_or(&unknown), text, &files, false) {
+            Ok(()) => pipe_link::Leave::Go,
+            // Checked once they're open again; until then it waits.
+            Err(Stop::Locked) => pipe_link::Leave::Wait,
+            Err(why) => {
+                if let Some(message) = message {
+                    stop(factory, pipe, &message, why);
+                }
+                pipe_link::Leave::Stopped
+            }
+        }
+    }
+
+    fn unreadable(&self, factory: &Arc<Factory>, pipe: &str, msg_id: &str) {
+        if let Some(message) = by_msg_id(factory, pipe, msg_id) {
+            let why = "It couldn't be read from the pipe's queue, so it didn't go.";
+            refuse(factory, pipe, &message, why, &format!(" {why} Send it again."));
+        }
+    }
+
     fn delivered(&self, factory: &Arc<Factory>, pipe: &str, msg_id: &str) {
         if let Some(message) = by_msg_id(factory, pipe, msg_id) {
             // It had left before the pipe closed, so it went after all.
@@ -3108,6 +3182,40 @@ pub fn open_for_test(factory: &Arc<Factory>, project: &str, name: &str, members:
     make_folders(factory, &record);
     insert(factory, record);
     id
+}
+
+/// Tests: what each pipe's messages carried to the transport, and what to
+/// do just before (`on_transmit_for_test`).
+#[cfg(feature = "test-hooks")]
+#[allow(clippy::type_complexity)]
+fn transmit_hooks() -> &'static Mutex<(BTreeMap<String, Box<dyn FnOnce() + Send>>, BTreeMap<String, Vec<Vec<u8>>>)> {
+    static HOOKS: std::sync::OnceLock<Mutex<(BTreeMap<String, Box<dyn FnOnce() + Send>>, BTreeMap<String, Vec<Vec<u8>>>)>> =
+        std::sync::OnceLock::new();
+    HOOKS.get_or_init(Mutex::default)
+}
+
+#[cfg(feature = "test-hooks")]
+fn transmitting(pipe: &str, files: &[pipe_link::OutFile]) {
+    let before = transmit_hooks().lock().expect("hooks").0.remove(pipe);
+    if let Some(before) = before {
+        before();
+    }
+    transmit_hooks().lock().expect("hooks").1.insert(pipe.to_owned(), files.iter().map(|file| file.bytes.clone()).collect());
+}
+
+/// Tests: runs `before` once, as `pipe`'s next message has been checked
+/// and is about to go to the transport.
+#[doc(hidden)]
+#[cfg(feature = "test-hooks")]
+pub fn on_transmit_for_test(pipe: &str, before: impl FnOnce() + Send + 'static) {
+    transmit_hooks().lock().expect("hooks").0.insert(pipe.to_owned(), Box::new(before));
+}
+
+/// Tests: the files of `pipe`'s last message handed to the transport.
+#[doc(hidden)]
+#[cfg(feature = "test-hooks")]
+pub fn transmitted_for_test(pipe: &str) -> Option<Vec<Vec<u8>>> {
+    transmit_hooks().lock().expect("hooks").1.get(pipe).cloned()
 }
 
 /// Tests: a pipe both sides joined, waiting for this side's person to

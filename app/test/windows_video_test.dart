@@ -1,6 +1,8 @@
 // A video's pane on Windows, which has no player of Claktory's own yet: it
 // says so, and a video on this PC's own Claktory opens in the PC's default
 // player.
+import 'package:factory_app/files_on.dart';
+import 'package:factory_app/pane_chrome.dart' show PaneScaffold;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/viewers/registry.dart' show viewerBody;
 import 'package:factory_app/viewers/video.dart' show VideoViewer;
@@ -36,16 +38,21 @@ void main() {
         .setMockMethodCallHandler(const MethodChannel('factory/device'), null);
   });
 
-  Future<void> show(WidgetTester tester, {bool local = true}) async {
+  Future<void> show(
+    WidgetTester tester, {
+    bool local = true,
+    String computer = '',
+  }) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.windows;
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
     final harness = Harness(Workspace(), localBackend: local);
     await harness.show(
       tester,
-      home: Builder(
-        builder: (context) => viewerBody(
-          context,
-          ViewLeaf(kind: 'video', path: _path),
+      home: FilesOn(
+        computerId: computer,
+        child: Builder(
+          builder: (context) =>
+              viewerBody(context, ViewLeaf(kind: 'video', path: _path)),
         ),
       ),
     );
@@ -76,5 +83,13 @@ void main() {
     await show(tester, local: false);
     expect(find.text(windowsVideoText), findsOneWidget);
     expect(find.text(openVideoLabel), findsNothing);
+  });
+
+  testWidgets("an agent's video on another computer: the words only, nothing "
+      'to open or share here', (tester) async {
+    await show(tester, computer: 'mac-mini');
+    expect(find.text(windowsVideoText), findsOneWidget);
+    expect(find.text(openVideoLabel), findsNothing);
+    expect(tester.widget<PaneScaffold>(find.byType(PaneScaffold)).share, null);
   });
 }

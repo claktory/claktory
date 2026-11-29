@@ -225,7 +225,7 @@ async fn an_agent_saves_at_most_5_secrets_an_hour() {
         assert!(said.starts_with("Saved the command's output"), "{said}");
     }
     let said = call(&mut client, &mut view, "builder", "bash", &save("touch ran; printf made-key-6-0000", &[], "Key 6", json!({}))).await;
-    assert!(said.starts_with("You've saved 5 secrets in the last hour, the most there can be"), "{said}");
+    assert!(said.starts_with("You've tried to save 5 secrets in the last hour, the most there can be"), "{said}");
     assert!(!dir.join("site/ran").exists(), "it ran");
 }
 
@@ -280,4 +280,44 @@ async fn a_key_made_with_a_secret_that_asks_each_time_asks_each_time() {
     assert!(said.starts_with("Saved the command's output"), "{said}");
     let saved = secrets(&view).into_iter().find(|secret| secret.name == "Narrow AWS key").expect("saved");
     assert!(saved.ask_each_time, "{saved:?}");
+}
+
+/// Whether output is another secret's can't be asked for free: every try
+/// that's checked against the vault counts, a wrong guess as a right one,
+/// and a right guess about a secret the agent wasn't given tells the person.
+#[tokio::test]
+async fn guessing_at_a_secret_with_save_as_costs_a_try_each_and_a_right_guess_tells_the_person() {
+    let (dir, _factory, mut client, mut view) = setup().await;
+    let stripe = v1::CreateSecret {
+        name: "Stripe".into(),
+        description: "Not given.".into(),
+        entries: vec![v1::SecretEntry { variable: "STRIPE_KEY".into(), value: "fixture_4eC39HqLyjWDarjtT1zdp7dc".into(), file: false }],
+        ask_each_time: false,
+        sites: Vec::new(),
+    };
+    apply_request(&mut client, &mut view, Request::CreateSecret(stripe)).await;
+    // A guess that's the start of its value, and wrong ones; output that
+    // isn't text is refused before anything is compared, and costs nothing.
+    let free = call(&mut client, &mut view, "builder", "bash", &save("printf 'fixture_4e\\377'", &[], "Guess", json!({}))).await;
+    assert!(free.starts_with("The output isn't text"), "{free}");
+    for guess in ["fixture_4eC", "fixture_4eD", "fixture_4eE", "fixture_4eF", "fixture_4eG"] {
+        let said = call(&mut client, &mut view, "builder", "bash", &save(&format!("printf {guess}"), &[], "Guess", json!({}))).await;
+        if guess == "fixture_4eC" {
+            assert!(said.starts_with("That's the value of another secret"), "{guess}: {said}");
+        } else {
+            assert!(said.starts_with("Saved the command's output"), "{guess}: {said}");
+            let saved = secrets(&view).into_iter().find(|secret| secret.name == "Guess").expect("saved").id;
+            apply_request(&mut client, &mut view, Request::DeleteSecret(v1::DeleteSecret { id: saved, ..Default::default() })).await;
+        }
+    }
+    let said = call(&mut client, &mut view, "builder", "bash", &save("touch ran; printf fixture_4eH", &[], "Guess", json!({}))).await;
+    assert!(said.starts_with("You've tried to save 5 secrets in the last hour"), "{said}");
+    assert!(!dir.join("site/ran").exists(), "it ran");
+
+    // The right guess told the person which secret; a hit on one it ran
+    // with doesn't.
+    view.follow(&mut client, |view| view.workspace.alerts.iter().any(|alert| alert.text.contains("Stripe") || alert.title.contains("Stripe"))).await;
+    let told: Vec<_> = view.workspace.alerts.iter().filter(|alert| format!("{}{}", alert.title, alert.text).contains("printed your secret")).collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].title.starts_with("Builder printed your secret Stripe."), "{:?}", told[0]);
 }

@@ -35,9 +35,13 @@ cleanup() {
   for arch in x86_64 aarch64; do "$engine" volume rm -f "factory-linux-run-$FACTORY_LINUX_RUN-target-$arch" >/dev/null 2>&1 || true; done
   "$engine" volume rm -f "factory-linux-run-$FACTORY_LINUX_RUN-cargo" >/dev/null 2>&1 || true
   if [[ -n "${FACTORY_X86_HOST:-}" ]]; then
-    # shellcheck source=lib.sh
-    source "$ROOT/scripts/lib.sh"
-    x86_ssh "podman volume rm -f factory-linux-run-$FACTORY_LINUX_RUN-target-x86_64 factory-linux-run-$FACTORY_LINUX_RUN-cargo" </dev/null >/dev/null 2>&1 || true
+    # In a subshell: sourcing lib.sh under set -e here would end a finished
+    # build with a failure.
+    (
+      # shellcheck source=lib.sh
+      source "$ROOT/scripts/lib.sh"
+      x86_ssh "podman volume rm -f factory-linux-run-$FACTORY_LINUX_RUN-target-x86_64 factory-linux-run-$FACTORY_LINUX_RUN-cargo" </dev/null
+    ) >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT

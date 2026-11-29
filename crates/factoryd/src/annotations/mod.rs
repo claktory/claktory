@@ -16,6 +16,10 @@
 //! Files in panes are watched (every second, and at once after an agent's
 //! write_file or edit_file): when one changes, every client hears of it
 //! (FileChanged), and its threads are placed again and sent (ThreadList).
+//!
+//! A file can be on another computer, where an agent works (`FileAt`): it's
+//! read there by its worker, and an accepted change is written there. While
+//! that computer is offline, its threads stay as they were placed.
 
 pub(crate) mod anchor;
 mod embeds;
@@ -98,6 +102,36 @@ ALTER TABLE threads ADD COLUMN suggested_by TEXT;
 ALTER TABLE threads ADD COLUMN decision TEXT;
 ";
 
+/// Threads on files on other computers (`FileAt`): the computer each is on,
+/// and the text of those with text threads, as their places refer to it
+/// (`thread_files` is this computer's).
+pub(crate) const ON_COMPUTERS: &str = "
+-- The computer a thread's file is on (crate::annotations::FileAt); '' for this one.
+ALTER TABLE threads ADD COLUMN computer TEXT NOT NULL DEFAULT '';
+CREATE TABLE thread_files_there (
+    computer TEXT NOT NULL,
+    path TEXT NOT NULL,
+    sha TEXT NOT NULL,
+    text TEXT NOT NULL,
+    PRIMARY KEY (computer, path)
+);
+";
+
+/// Who resolved a thread and when, when the person reopened it, a
+/// resolve's note, and the agents' comments the person hasn't seen yet.
+pub(crate) const RESOLVED_AND_SEEN: &str = "
+-- Who resolved it (an agent's id, '' for the person) and when (ms; 0 while
+-- it's open, and for one resolved before this was kept); when the person
+-- last reopened it (0 if never, or resolved since).
+ALTER TABLE threads ADD COLUMN resolved_by TEXT NOT NULL DEFAULT '';
+ALTER TABLE threads ADD COLUMN resolved_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE threads ADD COLUMN reopened_at INTEGER NOT NULL DEFAULT 0;
+-- 1 on the note that came with resolving its thread; 1 on an agent's
+-- comment the person hasn't seen on any device yet.
+ALTER TABLE thread_comments ADD COLUMN resolves INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE thread_comments ADD COLUMN unseen INTEGER NOT NULL DEFAULT 0;
+";
+
 /// Text files are commented on up to this size, as viewers read them.
 const TEXT_LIMIT: u64 = 2_000_000;
 /// How often files shown in panes are checked for changes.
@@ -106,21 +140,90 @@ const POLL_EVERY: Duration = Duration::from_secs(1);
 const QUOTE_SHOWN: usize = 160;
 
 pub(crate) const CHANGED: &str = "The text changed; select it again.";
+const NO_INK_THERE: &str = "Drawing on files on another computer isn't available yet.";
+const SUGGESTION_CHANGED: &str = "The text changed after this was suggested.";
 
 /// What the poller last saw of the files in panes, and a lock that keeps
 /// changes to threads one at a time.
 /// A Markdown file's stamp, and the pictures it showed in place then.
 type Pictures = (Option<(SystemTime, u64)>, Vec<String>);
 
+/// A file comments are on: its path on the computer it's on.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct FileAt {
+    /// Computer.id; empty for this one.
+    pub computer: String,
+    pub path: String,
+}
+
+impl FileAt {
+    fn here(path: String) -> FileAt {
+        FileAt { computer: String::new(), path }
+    }
+
+    fn is_here(&self) -> bool {
+        self.computer.is_empty()
+    }
+
+    /// The file a request names: on this computer, "~" expanded and links
+    /// resolved (`absolute`); on another, absolute and plain, as named.
+    pub(crate) fn named(computer: &str, path: &str) -> Result<FileAt, RequestError> {
+        if computer.trim().is_empty() {
+            return absolute(path).map(FileAt::here);
+        }
+        let path = path.trim();
+        if path.is_empty() {
+            return Err(RequestError::Empty("path"));
+        }
+        let plain = Path::new(path).is_absolute()
+            && Path::new(path).components().all(|part| !matches!(part, std::path::Component::ParentDir | std::path::Component::CurDir));
+        if !plain {
+            return Err(RequestError::RelativePath(path.to_owned()));
+        }
+        Ok(FileAt { computer: computer.trim().to_owned(), path: path.to_owned() })
+    }
+}
+
+/// The files last read on other computers kept (`State::there`).
+const THERE_KEPT: usize = 64;
+
 #[derive(Default)]
 pub(crate) struct State {
-    seen: Mutex<HashMap<String, Seen>>,
+    seen: Mutex<HashMap<FileAt, Seen>>,
     /// The pictures each Markdown file in a pane shows in place, as
     /// of its stamp then: watched with it.
     pictures: Mutex<HashMap<String, Pictures>>,
     work: Mutex<()>,
+    deciding_there: Mutex<BTreeSet<FileAt>>,
+    #[cfg(feature = "test-hooks")]
+    after_remote_write: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// SendComments one at a time, so a repeated client_batch_id is seen.
     sending: Mutex<()>,
+    /// What files on other computers held when last read there (never
+    /// Away), oldest first: threads are placed on it, as on a file here.
+    there: Mutex<Vec<(FileAt, Content)>>,
+    /// Files on other computers an agent wrote there since the last check,
+    /// and the agent: read again at the next.
+    written_there: Mutex<BTreeMap<FileAt, String>>,
+}
+
+#[must_use]
+struct RemoteDecision<'a> {
+    pending: &'a Mutex<BTreeSet<FileAt>>,
+    file: FileAt,
+}
+
+impl Drop for RemoteDecision<'_> {
+    fn drop(&mut self) {
+        guard(self.pending).remove(&self.file);
+    }
+}
+
+struct RemoteChange {
+    sha: String,
+    text: String,
+    range: Range<usize>,
+    before: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -131,6 +234,7 @@ struct Seen {
 }
 
 /// A file's content, as threads need it.
+#[derive(Clone)]
 enum Content {
     Text {
         sha: String,
@@ -142,13 +246,15 @@ enum Content {
     },
     /// Missing, unreadable or too big.
     Gone,
+    /// On a computer that's offline, or didn't answer: as it was, unknown.
+    Away,
 }
 
 impl Content {
     fn sha(&self) -> Option<&str> {
         match self {
             Content::Text { sha, .. } | Content::Bytes { sha } => Some(sha),
-            Content::Gone => None,
+            Content::Gone | Content::Away => None,
         }
     }
 }
@@ -176,6 +282,11 @@ fn read(path: &Path) -> Content {
         };
     }
     let Ok(bytes) = std::fs::read(path) else { return Content::Gone };
+    of_bytes(bytes)
+}
+
+/// A file read whole, as threads need it.
+fn of_bytes(bytes: Vec<u8>) -> Content {
     let sha = sha256(&bytes);
     if bytes.contains(&0) {
         return Content::Bytes { sha };
@@ -189,6 +300,42 @@ fn read(path: &Path) -> Content {
             Content::Text { sha, text }
         }
     }
+}
+
+/// `file` as threads are placed on it: read here, or as last read on its
+/// computer (Away when it hasn't been since Claktory started).
+fn read_at(state: &State, file: &FileAt) -> Content {
+    if file.is_here() {
+        return read(Path::new(&file.path));
+    }
+    guard(&state.there).iter().find(|(kept, _)| kept == file).map_or(Content::Away, |(_, content)| content.clone())
+}
+
+/// Reads `file` on its computer now, for threads to be placed on: kept for
+/// `read_at`, unless it's Away. Never with the database held. Blocks.
+fn fetch(factory: &Factory, file: &FileAt) -> Content {
+    if file.is_here() {
+        return read(Path::new(&file.path));
+    }
+    let content = match crate::computers::files::whole_there(factory, &file.computer, &file.path, TEXT_LIMIT) {
+        Err(_) => return Content::Away,
+        Ok(None) => Content::Gone,
+        Ok(Some(whole)) => match whole.data {
+            Some(bytes) => of_bytes(bytes),
+            None => Content::Bytes { sha: whole.sha },
+        },
+    };
+    keep_there(&factory.annotations, file, content.clone());
+    content
+}
+
+fn keep_there(state: &State, file: &FileAt, content: Content) {
+    let mut there = guard(&state.there);
+    there.retain(|(kept, _)| kept != file);
+    if there.len() >= THERE_KEPT {
+        there.remove(0);
+    }
+    there.push((file.clone(), content));
 }
 
 fn is_markdown(path: &str) -> bool {
@@ -292,6 +439,13 @@ struct Thread {
     created: i64,
     updated: i64,
     suggestion: Option<Suggestion>,
+    /// The computer its file is on; empty for this one.
+    computer: String,
+    /// Who resolved it: an agent's id, '' for the person.
+    resolved_by: String,
+    /// When it was resolved; 0 while open, or resolved before it was kept.
+    resolved_at: i64,
+    reopened_at: i64,
 }
 
 /// A replacement proposed for a thread's text.
@@ -303,7 +457,7 @@ struct Suggestion {
     decision: v1::SuggestionDecision,
 }
 
-const THREAD_COLUMNS: &str = "id, agent, path, kind, version, range_start, range_end, quote, selectors, status, anchor, original, created, updated, suggestion, suggested_by, decision";
+const THREAD_COLUMNS: &str = "id, agent, path, kind, version, range_start, range_end, quote, selectors, status, anchor, original, created, updated, suggestion, suggested_by, decision, computer, resolved_by, resolved_at, reopened_at";
 
 fn anchor_name(anchor: v1::AnchorState) -> &'static str {
     match anchor {
@@ -354,7 +508,15 @@ impl Thread {
                     _ => v1::SuggestionDecision::Unspecified,
                 },
             }),
+            computer: row.get(17)?,
+            resolved_by: row.get(18)?,
+            resolved_at: row.get(19)?,
+            reopened_at: row.get(20)?,
         })
+    }
+
+    fn file(&self) -> FileAt {
+        FileAt { computer: self.computer.clone(), path: self.path.clone() }
     }
 
     fn name(&self) -> String {
@@ -375,6 +537,8 @@ struct Comment {
     created: i64,
     edited: Option<i64>,
     draft: bool,
+    resolves: bool,
+    unseen: bool,
 }
 
 impl Comment {
@@ -387,6 +551,8 @@ impl Comment {
             created: row.get(4)?,
             edited: row.get(5)?,
             draft: row.get::<_, i64>(6)? != 0,
+            resolves: row.get::<_, i64>(7)? != 0,
+            unseen: row.get::<_, i64>(8)? != 0,
         })
     }
 
@@ -399,11 +565,31 @@ impl Comment {
             edited_ms: self.edited.unwrap_or(0),
             draft: self.draft,
             ink,
+            resolves: self.resolves,
+            unseen: self.unseen,
         }
     }
 }
 
-const COMMENT_COLUMNS: &str = "id, thread, author, body, created, edited, draft";
+const COMMENT_COLUMNS: &str = "id, thread, author, body, created, edited, draft, resolves, unseen";
+
+/// Resolves thread `id`, by `by` (an agent's id, '' for the person), now.
+fn resolve(db: &Connection, id: i64, by: &str) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE threads SET status = 'resolved', resolved_by = ?2, resolved_at = ?3, reopened_at = 0 WHERE id = ?1",
+        params![id, by, now_ms()],
+    )?;
+    Ok(())
+}
+
+/// The person reopens thread `id`, now.
+fn reopen(db: &Connection, id: i64) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE threads SET status = 'open', resolved_by = '', resolved_at = 0, reopened_at = ?2 WHERE id = ?1",
+        params![id, now_ms()],
+    )?;
+    Ok(())
+}
 
 /// "t-41" (or "41") as a thread's row id.
 fn thread_number(id: &str) -> Option<i64> {
@@ -420,8 +606,13 @@ fn thread(db: &Connection, id: i64) -> rusqlite::Result<Option<Thread>> {
     db.query_row(&format!("SELECT {THREAD_COLUMNS} FROM threads WHERE id = ?1"), [id], Thread::read).optional()
 }
 
-fn threads_on(db: &Connection, path: &str) -> rusqlite::Result<Vec<Thread>> {
-    crate::store::query(db, &format!("SELECT {THREAD_COLUMNS} FROM threads WHERE path = ?1 ORDER BY id"), [path], Thread::read)
+fn threads_on(db: &Connection, file: &FileAt) -> rusqlite::Result<Vec<Thread>> {
+    crate::store::query(
+        db,
+        &format!("SELECT {THREAD_COLUMNS} FROM threads WHERE path = ?1 AND computer = ?2 ORDER BY id"),
+        [&file.path, &file.computer],
+        Thread::read,
+    )
 }
 
 fn comments_of(db: &Connection, thread: i64) -> rusqlite::Result<Vec<Comment>> {
@@ -433,19 +624,44 @@ fn comments_of(db: &Connection, thread: i64) -> rusqlite::Result<Vec<Comment>> {
     )
 }
 
-fn has_threads(db: &Connection, path: &str) -> rusqlite::Result<bool> {
-    db.query_row("SELECT EXISTS (SELECT 1 FROM threads WHERE path = ?1)", [path], |row| row.get(0))
+fn has_threads(db: &Connection, file: &FileAt) -> rusqlite::Result<bool> {
+    db.query_row("SELECT EXISTS (SELECT 1 FROM threads WHERE path = ?1 AND computer = ?2)", [&file.path, &file.computer], |row| row.get(0))
 }
 
-fn snapshot(db: &Connection, path: &str) -> rusqlite::Result<Option<(String, String)>> {
-    db.query_row("SELECT sha, text FROM thread_files WHERE path = ?1", [path], crate::store::row2).optional()
+fn snapshot(db: &Connection, file: &FileAt) -> rusqlite::Result<Option<(String, String)>> {
+    if file.is_here() {
+        return db.query_row("SELECT sha, text FROM thread_files WHERE path = ?1", [&file.path], crate::store::row2).optional();
+    }
+    db.query_row(
+        "SELECT sha, text FROM thread_files_there WHERE computer = ?1 AND path = ?2",
+        [&file.computer, &file.path],
+        crate::store::row2,
+    )
+    .optional()
 }
 
-fn save_snapshot(db: &Connection, path: &str, sha: &str, text: &str) -> rusqlite::Result<()> {
-    db.execute(
-        "INSERT INTO thread_files (path, sha, text) VALUES (?1, ?2, ?3) ON CONFLICT (path) DO UPDATE SET sha = excluded.sha, text = excluded.text",
-        params![path, sha, text],
-    )?;
+fn save_snapshot(db: &Connection, file: &FileAt, sha: &str, text: &str) -> rusqlite::Result<()> {
+    if file.is_here() {
+        db.execute(
+            "INSERT INTO thread_files (path, sha, text) VALUES (?1, ?2, ?3) ON CONFLICT (path) DO UPDATE SET sha = excluded.sha, text = excluded.text",
+            params![file.path, sha, text],
+        )?;
+    } else {
+        db.execute(
+            "INSERT INTO thread_files_there (computer, path, sha, text) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (computer, path) DO UPDATE SET sha = excluded.sha, text = excluded.text",
+            params![file.computer, file.path, sha, text],
+        )?;
+    }
+    Ok(())
+}
+
+fn forget_snapshot(db: &Connection, file: &FileAt) -> rusqlite::Result<()> {
+    if file.is_here() {
+        db.execute("DELETE FROM thread_files WHERE path = ?1", [&file.path])?;
+    } else {
+        db.execute("DELETE FROM thread_files_there WHERE computer = ?1 AND path = ?2", [&file.computer, &file.path])?;
+    }
     Ok(())
 }
 
@@ -473,9 +689,14 @@ fn touch(db: &Connection, thread: i64) -> rusqlite::Result<()> {
 
 /// Places the file's threads on its text as it is now, if it changed since
 /// they were placed. Returns its content, and whether any thread moved.
-fn refresh(db: &Connection, path: &str) -> rusqlite::Result<(Content, bool)> {
-    let content = read(Path::new(path));
-    let threads = threads_on(db, path)?;
+/// While its computer is away, they stay on the text they were placed on.
+fn refresh(state: &State, db: &Connection, file: &FileAt) -> rusqlite::Result<(Content, bool)> {
+    let path = file.path.as_str();
+    let content = match read_at(state, file) {
+        Content::Away => snapshot(db, file)?.map_or(Content::Away, |(sha, text)| Content::Text { sha, text }),
+        content => content,
+    };
+    let threads = threads_on(db, file)?;
     let mut changed = false;
     if let Some(sha) = content.sha() {
         // An image's or video's thread is on the version it was made on:
@@ -493,11 +714,11 @@ fn refresh(db: &Connection, path: &str) -> rusqlite::Result<(Content, bool)> {
     let Content::Text { sha, text } = &content else { return Ok((content, changed)) };
     let texts: Vec<Thread> = threads.into_iter().filter(Thread::is_text).collect();
     if texts.is_empty() {
-        db.execute("DELETE FROM thread_files WHERE path = ?1", [path])?;
+        forget_snapshot(db, file)?;
         return Ok((content, changed));
     }
-    let Some((old_sha, old_text)) = snapshot(db, path)? else {
-        save_snapshot(db, path, sha, text)?;
+    let Some((old_sha, old_text)) = snapshot(db, file)? else {
+        save_snapshot(db, file, sha, text)?;
         return Ok((content, changed));
     };
     if old_sha == *sha {
@@ -525,7 +746,7 @@ fn refresh(db: &Connection, path: &str) -> rusqlite::Result<(Content, bool)> {
         thread.version.clone_from(sha);
         save_place(db, &thread)?;
     }
-    save_snapshot(db, path, sha, text)?;
+    save_snapshot(db, file, sha, text)?;
     Ok((content, true))
 }
 
@@ -556,6 +777,7 @@ fn to_proto(db: &Connection, thread: &Thread, doc: Option<&Doc>) -> rusqlite::Re
         id: thread.name(),
         agent_id: thread.agent.clone(),
         path: thread.path.clone(),
+        computer_id: thread.computer.clone(),
         kind: thread.kind.name().to_owned(),
         version_sha256: thread.version.clone(),
         status: if thread.resolved { v1::ThreadStatus::Resolved } else { v1::ThreadStatus::Open }.into(),
@@ -569,6 +791,9 @@ fn to_proto(db: &Connection, thread: &Thread, doc: Option<&Doc>) -> rusqlite::Re
             author_agent_id: suggestion.by.clone(),
             decision: suggestion.decision.into(),
         }),
+        resolved_by: if thread.resolved { thread.resolved_by.clone() } else { String::new() },
+        resolved_ms: if thread.resolved { thread.resolved_at } else { 0 },
+        reopened_ms: if thread.resolved { 0 } else { thread.reopened_at },
         ..v1::Thread::default()
     };
     if !thread.is_text() {
@@ -602,14 +827,19 @@ fn to_proto(db: &Connection, thread: &Thread, doc: Option<&Doc>) -> rusqlite::Re
 }
 
 /// Every thread on a file, placed on its text as it is now.
-fn list(db: &Connection, path: &str) -> rusqlite::Result<(v1::ThreadList, bool)> {
-    let (content, changed) = refresh(db, path)?;
+fn list(state: &State, db: &Connection, file: &FileAt) -> rusqlite::Result<(v1::ThreadList, bool)> {
+    let (content, changed) = refresh(state, db, file)?;
     let doc = match &content {
-        Content::Text { text, .. } => Some(Doc::of(text, path)),
+        Content::Text { text, .. } => Some(Doc::of(text, &file.path)),
         _ => None,
     };
-    let threads = threads_on(db, path)?.iter().map(|thread| to_proto(db, thread, doc.as_ref())).collect::<rusqlite::Result<_>>()?;
-    let list = v1::ThreadList { path: path.to_owned(), version_sha256: content.sha().unwrap_or_default().to_owned(), threads };
+    let threads = threads_on(db, file)?.iter().map(|thread| to_proto(db, thread, doc.as_ref())).collect::<rusqlite::Result<_>>()?;
+    let list = v1::ThreadList {
+        path: file.path.clone(),
+        version_sha256: content.sha().unwrap_or_default().to_owned(),
+        threads,
+        computer_id: file.computer.clone(),
+    };
     Ok((list, changed))
 }
 
@@ -618,19 +848,61 @@ impl Factory {
         guard(&self.annotations.work)
     }
 
-    /// Tells every client of the threads on `path` as they are now.
-    fn broadcast_threads(&self, db: &Connection, path: &str) -> rusqlite::Result<()> {
-        let (list, _) = list(db, path)?;
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn after_remote_suggestion_write_for_test(&self, after: impl FnOnce() + Send + 'static) {
+        *guard(&self.annotations.after_remote_write) = Some(Box::new(after));
+    }
+
+    fn reserve_remote_decision(&self, id: &str) -> Result<Option<RemoteDecision<'_>>, RequestError> {
+        let _work = self.comments_lock();
+        let file = find_thread(&self.store.db(), id)?.file();
+        if file.is_here() {
+            return Ok(None);
+        }
+        let pending = &self.annotations.deciding_there;
+        if !guard(pending).insert(file.clone()) {
+            return Err(Self::remote_decision_pending());
+        }
+        Ok(Some(RemoteDecision { pending, file }))
+    }
+
+    fn remote_decision_pending() -> RequestError {
+        RequestError::Comments("A change on this file is being decided on its computer. Wait for it to finish, then try again.".to_owned())
+    }
+
+    fn check_remote_decision(&self, file: &FileAt) -> Result<(), RequestError> {
+        if !file.is_here() && guard(&self.annotations.deciding_there).contains(file) {
+            return Err(Self::remote_decision_pending());
+        }
+        Ok(())
+    }
+
+    /// Tells every client of the threads on `file` as they are now.
+    fn broadcast_threads(&self, db: &Connection, file: &FileAt) -> rusqlite::Result<()> {
+        let (list, _) = list(&self.annotations, db, file)?;
         self.send(Body::ThreadList(list));
         Ok(())
     }
 
+    /// Reads a file on another computer now, so its threads are placed on
+    /// it as it is: an error saying so while that computer can't answer.
+    /// Never with the database held. Blocks.
+    fn read_there_now(&self, file: &FileAt) -> Result<(), RequestError> {
+        if file.is_here() || !matches!(fetch(self, file), Content::Away) {
+            return Ok(());
+        }
+        let name = self.computers.computer(self, &file.computer).map_or_else(|| file.computer.clone(), |there| there.name);
+        Err(RequestError::Comments(format!("{name} is offline, so its files' comments can't change now. Try again once it's back online.")))
+    }
+
     /// ListThreads.
-    pub(crate) fn list_threads(&self, path: &str) -> Result<v1::ThreadList, RequestError> {
-        let path = absolute(path)?;
+    pub(crate) fn list_threads(&self, request: &v1::ListThreads) -> Result<v1::ThreadList, RequestError> {
+        let file = FileAt::named(&request.computer_id, &request.path)?;
+        self.read_there_now(&file)?;
         let _work = self.comments_lock();
         let db = self.store.db();
-        let (list, changed) = list(&db, &path)?;
+        let (list, changed) = list(&self.annotations, &db, &file)?;
         if changed {
             self.send(Body::ThreadList(list.clone()));
         }
@@ -649,18 +921,23 @@ impl Factory {
         if request.suggestion.is_some() && !kind.is_text() {
             return Err(RequestError::Comments("Changes can be suggested only for text.".to_owned()));
         }
-        let path = absolute(&request.path)?;
+        let file = FileAt::named(&request.computer_id, &request.path)?;
+        if !file.is_here() && request.ink.is_some() {
+            return Err(RequestError::Comments(NO_INK_THERE.to_owned()));
+        }
+        self.read_there_now(&file)?;
+        let path = file.path.clone();
         let (thread, comment) = {
             let _work = self.comments_lock();
             let db = self.store.db();
             let now = now_ms();
-            let place = place(&db, &path, kind, &request.version_sha256, &request.selectors)?;
+            let place = place(&self.annotations, &db, &file, kind, &request.version_sha256, &request.selectors)?;
             let ink =
                 request.ink.as_ref().map(|item| ink::check(&self.home, &db, &path, &place.version, kind.is_text(), item)).transpose()?;
             let (start, end) = place.range.clone().map_or((None, None), |range| (Some(range.start as i64), Some(range.end as i64)));
             db.execute(
-                "INSERT INTO threads (agent, path, kind, version, range_start, range_end, quote, selectors, status, anchor, original, created, updated)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open', ?9, ?10, ?11, ?11)",
+                "INSERT INTO threads (agent, path, kind, version, range_start, range_end, quote, selectors, status, anchor, original, created, updated, computer)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open', ?9, ?10, ?11, ?11, ?12)",
                 params![
                     request.agent_id,
                     path,
@@ -672,7 +949,8 @@ impl Factory {
                     place.selectors,
                     anchor_name(place.anchor),
                     place.quote.exact,
-                    now
+                    now,
+                    file.computer
                 ],
             )?;
             let thread = db.last_insert_rowid();
@@ -690,7 +968,7 @@ impl Factory {
             if let Some(item) = &ink {
                 ink::insert(&db, comment, thread, item)?;
             }
-            let (list, _) = list(&db, &path)?;
+            let (list, _) = list(&self.annotations, &db, &file)?;
             self.send(Body::ThreadList(list.clone()));
             let made = list.threads.into_iter().find(|made| made.id == format!("t-{thread}"));
             (made.unwrap_or_default(), comment)
@@ -704,10 +982,14 @@ impl Factory {
     /// ReattachThread: the person puts a thread on new text (or a region).
     pub(crate) fn reattach_thread(&self, request: &v1::ReattachThread) -> Result<(), RequestError> {
         let kind = Kind::parse(&request.kind)?;
+        let file = find_thread(&self.store.db(), &request.thread_id)?.file();
+        self.check_remote_decision(&file)?;
+        self.read_there_now(&file)?;
         let _work = self.comments_lock();
+        self.check_remote_decision(&file)?;
         let db = self.store.db();
         let mut thread = find_thread(&db, &request.thread_id)?;
-        let place = place(&db, &thread.path, kind, &request.version_sha256, &request.selectors)?;
+        let place = place(&self.annotations, &db, &thread.file(), kind, &request.version_sha256, &request.selectors)?;
         thread.kind = kind;
         thread.version = place.version;
         thread.range = place.range;
@@ -717,7 +999,7 @@ impl Factory {
         save_place(&db, &thread)?;
         db.execute("UPDATE threads SET kind = ?2, selectors = ?3 WHERE id = ?1", params![thread.id, kind.name(), place.selectors])?;
         touch(&db, thread.id)?;
-        self.broadcast_threads(&db, &thread.path)?;
+        self.broadcast_threads(&db, &thread.file())?;
         Ok(())
     }
 
@@ -731,6 +1013,9 @@ impl Factory {
             let _work = self.comments_lock();
             let db = self.store.db();
             let thread = find_thread(&db, &request.thread_id)?;
+            if !thread.computer.is_empty() && request.ink.is_some() {
+                return Err(RequestError::Comments(NO_INK_THERE.to_owned()));
+            }
             // A second review item on the thread: on the version it's on.
             let ink = request
                 .ink
@@ -745,9 +1030,11 @@ impl Factory {
             if let Some(item) = &ink {
                 ink::insert(&db, comment, thread.id, item)?;
             }
-            db.execute("UPDATE threads SET status = 'open' WHERE id = ?1", [thread.id])?;
+            if thread.resolved {
+                reopen(&db, thread.id)?;
+            }
             touch(&db, thread.id)?;
-            self.broadcast_threads(&db, &thread.path)?;
+            self.broadcast_threads(&db, &thread.file())?;
             (thread.agent, comment)
         };
         if request.send_now {
@@ -783,7 +1070,7 @@ impl Factory {
         }
         db.execute("UPDATE thread_comments SET body = ?2, edited = ?3 WHERE id = ?1", params![comment.id, body, now_ms()])?;
         touch(&db, thread.id)?;
-        self.broadcast_threads(&db, &thread.path)?;
+        self.broadcast_threads(&db, &thread.file())?;
         Ok(())
     }
 
@@ -792,6 +1079,7 @@ impl Factory {
         let _work = self.comments_lock();
         let db = self.store.db();
         let (comment, thread) = Self::own_comment(&db, &request.comment_id)?;
+        self.check_remote_decision(&thread.file())?;
         db.execute("DELETE FROM thread_comments WHERE id = ?1", [comment.id])?;
         ink::forget(&db, comment.id)?;
         if comments_of(&db, thread.id)?.is_empty() {
@@ -799,7 +1087,7 @@ impl Factory {
         } else {
             touch(&db, thread.id)?;
         }
-        self.broadcast_threads(&db, &thread.path)?;
+        self.broadcast_threads(&db, &thread.file())?;
         Ok(())
     }
 
@@ -808,10 +1096,37 @@ impl Factory {
         let _work = self.comments_lock();
         let db = self.store.db();
         let thread = find_thread(&db, &request.thread_id)?;
-        let status = if request.resolved { "resolved" } else { "open" };
-        db.execute("UPDATE threads SET status = ?2 WHERE id = ?1", params![thread.id, status])?;
+        match (request.resolved, thread.resolved) {
+            (true, false) => resolve(&db, thread.id, "")?,
+            (false, true) => reopen(&db, thread.id)?,
+            _ => {}
+        }
         touch(&db, thread.id)?;
-        self.broadcast_threads(&db, &thread.path)?;
+        self.broadcast_threads(&db, &thread.file())?;
+        Ok(())
+    }
+
+    /// SeeThreadComments: the person has seen these comments, on whichever
+    /// device, so none of them shows as new anywhere.
+    pub(crate) fn see_thread_comments(&self, request: &v1::SeeThreadComments) -> Result<(), RequestError> {
+        let _work = self.comments_lock();
+        let db = self.store.db();
+        let mut files = std::collections::BTreeSet::new();
+        for id in request.comment_ids.iter().filter_map(|id| comment_number(id)) {
+            let seen: Option<(String, String)> = db
+                .query_row(
+                    "UPDATE thread_comments SET unseen = 0 WHERE id = ?1 AND unseen = 1
+                     RETURNING (SELECT computer FROM threads WHERE threads.id = thread_comments.thread),
+                               (SELECT path FROM threads WHERE threads.id = thread_comments.thread)",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            files.extend(seen);
+        }
+        for (computer, path) in files {
+            self.broadcast_threads(&db, &FileAt { computer, path })?;
+        }
         Ok(())
     }
 
@@ -823,7 +1138,7 @@ impl Factory {
         let thread = find_thread(&db, &request.thread_id)?;
         db.execute("UPDATE threads SET agent = ?2 WHERE id = ?1", params![thread.id, request.agent_id])?;
         touch(&db, thread.id)?;
-        self.broadcast_threads(&db, &thread.path)?;
+        self.broadcast_threads(&db, &thread.file())?;
         Ok(())
     }
 
@@ -853,6 +1168,12 @@ impl Factory {
             return self.reply_thread(&reply);
         }
         let person = self.person_capitalized();
+        let pending = self.reserve_remote_decision(&request.thread_id)?;
+        let made_there = pending
+            .as_ref()
+            .filter(|_| request.accept)
+            .map(|decision| self.change_there(&decision.file, &request.thread_id))
+            .transpose()?;
         let tell = {
             let _work = self.comments_lock();
             let db = self.store.db();
@@ -863,12 +1184,21 @@ impl Factory {
             if suggestion.decision != v1::SuggestionDecision::Unspecified {
                 return Err(RequestError::Comments("This change was already accepted or rejected.".to_owned()));
             }
-            let (content, _) = refresh(&db, &found.path)?;
+            let (content, _) = refresh(&self.annotations, &db, &found.file())?;
             let thread = thread(&db, found.id)?.unwrap_or(found);
-            let before = thread.quote.exact.clone();
-            if request.accept {
-                self.make_change(&db, &thread, content, &suggestion.replacement)?;
-            }
+            let before = match made_there {
+                Some(made) => {
+                    keep_there(&self.annotations, &thread.file(), Content::Text { sha: made.sha, text: made.text.clone() });
+                    self.changed(&db, &thread, &made.text, made.range)?;
+                    made.before
+                }
+                None => {
+                    if request.accept {
+                        self.make_change(&db, &thread, content, &suggestion.replacement)?;
+                    }
+                    thread.quote.exact.clone()
+                }
+            };
             let sent = comments_of(&db, thread.id)?.iter().any(|comment| !comment.draft);
             let decision = if request.accept { "accepted" } else { "rejected" };
             db.execute("UPDATE threads SET decision = ?2, status = 'resolved' WHERE id = ?1", params![thread.id, decision])?;
@@ -876,7 +1206,7 @@ impl Factory {
             // is decided, so they'd only tell the agent of it as if new.
             db.execute("UPDATE thread_comments SET draft = 0 WHERE thread = ?1 AND draft = 1", [thread.id])?;
             touch(&db, thread.id)?;
-            self.broadcast_threads(&db, &thread.path)?;
+            self.broadcast_threads(&db, &thread.file())?;
             // As the agent that hears of it reads it.
             let reader = if suggestion.by.is_empty() { &thread.agent } else { &suggestion.by };
             let redactor = self.redaction_for(reader).current();
@@ -909,6 +1239,7 @@ impl Factory {
                 _ => None,
             }
         };
+        drop(pending);
         if let Some((agent, summary, details)) = tell
             && self.lock().config.agent(&agent).is_some()
         {
@@ -922,24 +1253,57 @@ impl Factory {
     /// Replaces a thread's text in its file with `replacement`, if the text
     /// is still the one it was made on; the thread then holds the new text.
     fn make_change(&self, db: &Connection, thread: &Thread, content: Content, replacement: &str) -> Result<(), RequestError> {
-        let changed = || RequestError::Comments("The text changed after this was suggested.".to_owned());
-        let Content::Text { text, .. } = content else { return Err(changed()) };
-        let source = anchor::units(&text);
-        let range = match (&thread.range, thread.anchor) {
-            (Some(range), v1::AnchorState::Anchored) if range.end <= source.len() => range.clone(),
-            _ => return Err(changed()),
-        };
-        let added = anchor::units(replacement);
-        let mut new = source[..range.start].to_vec();
-        new.extend_from_slice(&added);
-        new.extend_from_slice(&source[range.end..]);
-        let new = anchor::string(&new);
+        let (new, range) = changed_text(thread, content, replacement)?;
         write_atomic(Path::new(&thread.path), &new)?;
-        // The other threads follow the change; this one is on the new text.
-        refresh(db, &thread.path)?;
+        self.changed(db, thread, &new, range)
+    }
+
+    /// Makes a thread's suggested change in its file on another computer,
+    /// if it's still undecided and its text is the one it was made on: the
+    /// file's new text and where the change is in it. The worker writes it
+    /// only over the version it was made from.
+    fn change_there(&self, file: &FileAt, id: &str) -> Result<RemoteChange, RequestError> {
+        self.read_there_now(file)?;
+        let (agent, sha, text, range, before) = {
+            let _work = self.comments_lock();
+            let db = self.store.db();
+            let (content, _) = refresh(&self.annotations, &db, file)?;
+            let thread = find_thread(&db, id)?;
+            let Some(suggestion) =
+                thread.suggestion.as_ref().filter(|suggestion| suggestion.decision == v1::SuggestionDecision::Unspecified)
+            else {
+                return Err(RequestError::Comments("This change was already accepted or rejected.".to_owned()));
+            };
+            let Content::Text { sha, .. } = &content else { return Err(RequestError::Comments(SUGGESTION_CHANGED.to_owned())) };
+            let sha = sha.clone();
+            let (text, range) = changed_text(&thread, content, &suggestion.replacement)?;
+            (thread.agent, sha, text, range, thread.quote.exact)
+        };
+        let sha =
+            crate::computers::files::write_there(self, &agent, &file.computer, &file.path, &sha, &text).map_err(|error| {
+                match error.as_str() {
+                    "changed" => RequestError::Comments(SUGGESTION_CHANGED.to_owned()),
+                    _ => RequestError::Comments(error),
+                }
+            })?;
+        #[cfg(feature = "test-hooks")]
+        {
+            let after = guard(&self.annotations.after_remote_write).take();
+            if let Some(after) = after {
+                after();
+            }
+        }
+        Ok(RemoteChange { sha, text, range, before })
+    }
+
+    /// A thread's file now holds `new`, with its change at `range`: the
+    /// other threads follow the change, this one is on the new text, and
+    /// clients hear of it.
+    fn changed(&self, db: &Connection, thread: &Thread, new: &str, range: Range<usize>) -> Result<(), RequestError> {
+        let file = thread.file();
+        refresh(&self.annotations, db, &file)?;
         let mut placed = self::thread(db, thread.id)?.unwrap_or_else(|| thread.clone());
-        let doc = Doc::of(&new, &thread.path);
-        let range = range.start..range.start + added.len();
+        let doc = Doc::of(new, &thread.path);
         match doc.quote(placed.kind.space(), &range) {
             Some(quote) => {
                 placed.original = anchor::string(&quote.exact);
@@ -955,11 +1319,17 @@ impl Factory {
         }
         save_place(db, &placed)?;
         let sha = sha256(new.as_bytes());
-        guard(&self.annotations.seen).entry(thread.path.clone()).and_modify(|seen| {
-            seen.stamp = stamp(Path::new(&thread.path));
+        // A file there is checked again at the next look, by its stamp.
+        guard(&self.annotations.seen).entry(file.clone()).and_modify(|seen| {
+            seen.stamp = if file.is_here() { stamp(Path::new(&thread.path)) } else { None };
             seen.sha.clone_from(&sha);
         });
-        self.send(Body::FileChanged(v1::FileChanged { path: thread.path.clone(), sha256: sha, by_agent_id: String::new() }));
+        self.send(Body::FileChanged(v1::FileChanged {
+            path: thread.path.clone(),
+            sha256: sha,
+            by_agent_id: String::new(),
+            computer_id: file.computer.clone(),
+        }));
         Ok(())
     }
 
@@ -969,7 +1339,8 @@ impl Factory {
     pub(crate) fn send_comments(self: &Arc<Self>, request: &v1::SendComments) -> Result<(), RequestError> {
         self.known_agent(&request.agent_id)?;
         let batch = ink::batch_id(&request.client_batch_id)?;
-        let path = if request.path.trim().is_empty() { None } else { Some(absolute(&request.path)?) };
+        let file = if request.path.trim().is_empty() { None } else { Some(FileAt::named(&request.computer_id, &request.path)?) };
+        let (path, computer) = file.map_or((None, String::new()), |file| (Some(file.path), file.computer));
         let _sending = guard(&self.annotations.sending);
         let drafts: Vec<i64> = {
             let db = self.store.db();
@@ -988,9 +1359,9 @@ impl Factory {
             }
             let mut statement = db.prepare(
                 "SELECT c.id, c.thread FROM thread_comments c JOIN threads t ON t.id = c.thread
-                 WHERE c.draft = 1 AND t.agent = ?1 AND (?2 IS NULL OR t.path = ?2) ORDER BY c.id",
+                 WHERE c.draft = 1 AND t.agent = ?1 AND (?2 IS NULL OR (t.path = ?2 AND t.computer = ?3)) ORDER BY c.id",
             )?;
-            let rows = statement.query_map(params![request.agent_id, path], crate::store::row2::<i64, i64>)?;
+            let rows = statement.query_map(params![request.agent_id, path, computer], crate::store::row2::<i64, i64>)?;
             let rows: Vec<(i64, i64)> = rows.collect::<rusqlite::Result<_>>()?;
             rows.into_iter().filter(|(_, thread)| only.is_empty() || only.contains(thread)).map(|(comment, _)| comment).collect()
         };
@@ -1013,6 +1384,25 @@ impl Factory {
             (inner.config.person_capitalized().to_owned(), crate::extensions::enabled(config, crate::extensions::comments::ID))
         };
         let sight = ink::sight(self, agent);
+        // Files on other computers read there first, so the agent hears
+        // where each comment is now (as last read there, while offline).
+        let there: BTreeSet<FileAt> = {
+            let db = self.store.db();
+            let mut files = BTreeSet::new();
+            for id in ids {
+                let thread = db
+                    .query_row("SELECT thread FROM thread_comments WHERE id = ?1", [id], |row| row.get::<_, i64>(0))
+                    .optional()?
+                    .map(|number| thread(&db, number))
+                    .transpose()?
+                    .flatten();
+                files.extend(thread.map(|thread| thread.file()).filter(|file| !file.is_here()));
+            }
+            files
+        };
+        for file in &there {
+            fetch(self, file);
+        }
         let (text, summary) = {
             let _work = self.comments_lock();
             let db = self.store.db();
@@ -1021,8 +1411,8 @@ impl Factory {
                 let comment = db.query_row(&format!("SELECT {COMMENT_COLUMNS} FROM thread_comments WHERE id = ?1"), [id], Comment::read)?;
                 by_thread.entry(comment.thread).or_default().push(comment);
             }
-            let mut paths = BTreeSet::new();
-            let mut docs: HashMap<String, Option<Doc>> = HashMap::new();
+            let mut paths: BTreeSet<FileAt> = BTreeSet::new();
+            let mut docs: HashMap<FileAt, Option<Doc>> = HashMap::new();
             let mut sections = Vec::new();
             let mut published: HashMap<i64, v1::InkItem> = HashMap::new();
             // The threads with review items, and the version the first is on.
@@ -1030,13 +1420,14 @@ impl Factory {
             let mut version = None;
             for (number, comments) in &by_thread {
                 let Some(thread) = thread(&db, *number)? else { continue };
-                if !docs.contains_key(&thread.path) {
-                    let (content, _) = refresh(&db, &thread.path)?;
+                let file = thread.file();
+                if !docs.contains_key(&file) {
+                    let (content, _) = refresh(&self.annotations, &db, &file)?;
                     let doc = match content {
                         Content::Text { text, .. } => Some(Doc::of(&text, &thread.path)),
                         _ => None,
                     };
-                    docs.insert(thread.path.clone(), doc);
+                    docs.insert(file.clone(), doc);
                 }
                 let thread = self::thread(&db, *number)?.unwrap_or(thread);
                 let on = ink::On {
@@ -1060,17 +1451,24 @@ impl Factory {
                     }
                 }
                 let first = comments_of(&db, thread.id)?.first().map(|comment| comment.id);
-                sections.push(event_section(&self.redaction_for(agent).current(), &thread, docs.get(&thread.path).and_then(Option::as_ref), comments, first, &published));
-                paths.insert(thread.path.clone());
+                sections.push(event_section(
+                    &self.redaction_for(agent).current(),
+                    &thread,
+                    docs.get(&file).and_then(Option::as_ref),
+                    comments,
+                    first,
+                    &published,
+                ));
+                paths.insert(file);
             }
             for id in ids {
                 db.execute("UPDATE thread_comments SET draft = 0 WHERE id = ?1", [id])?;
             }
-            for path in &paths {
-                self.broadcast_threads(&db, path)?;
+            for file in &paths {
+                self.broadcast_threads(&db, file)?;
             }
             let count = ids.len();
-            let names: Vec<String> = paths.iter().map(|path| file_name(path)).collect();
+            let names: Vec<String> = paths.iter().map(|file| file_name(&file.path)).collect();
             let place = match names.as_slice() {
                 [one] => one.clone(),
                 many => format!("{} files", many.len()),
@@ -1105,6 +1503,23 @@ impl Factory {
         self.deliver_event(agent, text, event);
         Ok(())
     }
+}
+
+/// A thread's file with its suggested change made, if the text is still
+/// the one it was made on: the new text, and where the change is in it.
+fn changed_text(thread: &Thread, content: Content, replacement: &str) -> Result<(String, Range<usize>), RequestError> {
+    let changed = || RequestError::Comments(SUGGESTION_CHANGED.to_owned());
+    let Content::Text { text, .. } = content else { return Err(changed()) };
+    let source = anchor::units(&text);
+    let range = match (&thread.range, thread.anchor) {
+        (Some(range), v1::AnchorState::Anchored) if range.end <= source.len() => range.clone(),
+        _ => return Err(changed()),
+    };
+    let added = anchor::units(replacement);
+    let mut new = source[..range.start].to_vec();
+    new.extend_from_slice(&added);
+    new.extend_from_slice(&source[range.end..]);
+    Ok((anchor::string(&new), range.start..range.start + added.len()))
 }
 
 /// "1 review item", "3 review items".
@@ -1173,6 +1588,8 @@ fn media_place(thread: &Thread) -> String {
     }
     let size = match thread.anchor {
         v1::AnchorState::Outdated => None,
+        // An image on another computer: its region in shares only.
+        _ if !thread.computer.is_empty() => None,
         _ => std::fs::read(&thread.path).ok().and_then(|bytes| region::size(&bytes)),
     };
     match region::describe(&thread.selectors, size) {
@@ -1285,13 +1702,21 @@ struct SelectorJson {
 /// Places a selection made on the file's version `version` on its text as
 /// it is now: where it was made if the file is the same and it's there,
 /// else wherever its quote is.
-fn place(db: &Connection, path: &str, kind: Kind, version: &str, selectors: &[v1::Selector]) -> Result<Place, RequestError> {
+fn place(
+    state: &State,
+    db: &Connection,
+    file: &FileAt,
+    kind: Kind,
+    version: &str,
+    selectors: &[v1::Selector],
+) -> Result<Place, RequestError> {
+    let path = file.path.as_str();
     let parsed: Vec<Value> = selectors
         .iter()
         .map(|selector| serde_json::from_str(&selector.json))
         .collect::<Result<_, _>>()
         .map_err(|error| RequestError::Comments(format!("a selector isn't JSON: {error}")))?;
-    let (content, _) = refresh(db, path)?;
+    let (content, _) = refresh(state, db, file)?;
     if !kind.is_text() {
         let Some(sha) = content.sha() else { return Err(RequestError::Comments(format!("Can't read {path}."))) };
         if parsed.is_empty() && kind != Kind::Pdf {
@@ -1335,8 +1760,8 @@ fn place(db: &Connection, path: &str, kind: Kind, version: &str, selectors: &[v1
     let hint = position.filter(|_| version == sha);
     let Some((range, _)) = doc.place(space, &quote, hint.as_ref()) else { return Err(RequestError::Comments(CHANGED.to_owned())) };
     let placed = doc.quote(space, &range).unwrap_or(quote);
-    if snapshot(db, path)?.is_none_or(|(old, _)| old != sha) {
-        save_snapshot(db, path, &sha, &text)?;
+    if snapshot(db, file)?.is_none_or(|(old, _)| old != sha) {
+        save_snapshot(db, file, &sha, &text)?;
     }
     Ok(Place {
         version: sha,
@@ -1349,15 +1774,26 @@ fn place(db: &Connection, path: &str, kind: Kind, version: &str, selectors: &[v1
 
 /// An agent wrote `path` (as its write_file or edit_file call gave it,
 /// from `folder`): clients showing it read it again, and its threads follow
-/// the text at once rather than at the next check.
+/// the text at once rather than at the next check; on another computer, at
+/// the next check.
 pub(crate) fn written(factory: &Factory, agent: &str, folder: &Path, path: &str) {
     let path = Path::new(path);
     let path = if path.is_absolute() { path.to_path_buf() } else { folder.join(path) };
-    let path = std::fs::canonicalize(&path).unwrap_or(path).display().to_string();
-    let shown = ["text", "image", "video", "pdf"].iter().any(|kind| factory.viewer.paths(kind).contains(&path));
+    if let Some(there) = factory.computers.there(factory, agent) {
+        let file = FileAt { computer: there.computer, path: path.display().to_string() };
+        let shown = FILE_PANES.iter().any(|kind| factory.viewer.files(kind).contains(&(file.computer.clone(), file.path.clone())));
+        if shown || has_threads(&factory.store.db(), &file).unwrap_or(false) {
+            guard(&factory.annotations.written_there).insert(file, agent.to_owned());
+            factory.wake_loops();
+        }
+        return;
+    }
+    let file = FileAt::here(std::fs::canonicalize(&path).unwrap_or(path).display().to_string());
+    let path = file.path.clone();
+    let shown = FILE_PANES.iter().any(|kind| factory.viewer.files(kind).contains(&(String::new(), path.clone())));
     let _work = factory.comments_lock();
     let db = factory.store.db();
-    let threaded = has_threads(&db, &path).unwrap_or(false);
+    let threaded = has_threads(&db, &file).unwrap_or(false);
     if !shown && !threaded {
         return;
     }
@@ -1369,15 +1805,20 @@ pub(crate) fn written(factory: &Factory, agent: &str, folder: &Path, path: &str)
     {
         let mut seen = guard(&factory.annotations.seen);
         let now = Seen { stamp, sha: sha.clone() };
-        if seen.get(&path).is_some_and(|before| before.sha == sha) {
+        if seen.get(&file).is_some_and(|before| before.sha == sha) {
             return;
         }
         if shown {
-            seen.insert(path.clone(), now);
+            seen.insert(file.clone(), now);
         }
     }
-    factory.send(Body::FileChanged(v1::FileChanged { path: path.clone(), sha256: sha, by_agent_id: agent.to_owned() }));
-    if threaded && let Err(error) = factory.broadcast_threads(&db, &path) {
+    factory.send(Body::FileChanged(v1::FileChanged {
+        path: path.clone(),
+        sha256: sha,
+        by_agent_id: agent.to_owned(),
+        computer_id: String::new(),
+    }));
+    if threaded && let Err(error) = factory.broadcast_threads(&db, &file) {
         tracing::warn!(%error, %path, "could not place the comments on a file again");
     }
 }
@@ -1407,14 +1848,22 @@ pub(crate) async fn monitor(factory: Weak<Factory>) {
 const FILE_PANES: [&str; 4] = ["text", "image", "video", "pdf"];
 
 fn shows_files(factory: &Factory) -> bool {
-    FILE_PANES.iter().any(|kind| !factory.viewer.paths(kind).is_empty()) || !reviewed(factory).is_empty()
+    FILE_PANES.iter().any(|kind| !factory.viewer.files(kind).is_empty())
+        || !guard(&factory.annotations.written_there).is_empty()
+        || !reviewed(factory).is_empty()
 }
 
 /// The files of the review cards waiting: an app shows one on focus mode's
-/// stage without a pane.
-fn reviewed(factory: &Factory) -> Vec<String> {
+/// stage without a pane. A card's file is on the computer its agent is.
+fn reviewed(factory: &Factory) -> Vec<FileAt> {
     match crate::extensions::ask::waiting_reviews(factory) {
-        Ok(cards) => cards.into_iter().map(|card| card.review).collect(),
+        Ok(cards) => cards
+            .into_iter()
+            .map(|card| FileAt {
+                computer: factory.computers.there(factory, &card.agent).map(|there| there.computer).unwrap_or_default(),
+                path: card.review,
+            })
+            .collect(),
         Err(error) => {
             tracing::warn!(%error, "couldn't read the review cards waiting");
             Vec::new()
@@ -1456,10 +1905,15 @@ fn on_disk(path: &str) -> PathBuf {
 
 fn poll(factory: &Factory) {
     let mut paths = std::collections::HashSet::new();
-    for kind in FILE_PANES {
-        paths.extend(factory.viewer.paths(kind));
+    let mut there: BTreeSet<FileAt> = BTreeSet::new();
+    let files = FILE_PANES.iter().flat_map(|kind| factory.viewer.files(kind)).map(|(computer, path)| FileAt { computer, path });
+    for file in files.chain(reviewed(factory)) {
+        if file.is_here() {
+            paths.insert(file.path);
+        } else {
+            there.insert(file);
+        }
     }
-    paths.extend(reviewed(factory));
     // With their pictures: one that changes while its file doesn't is read
     // again by the app's picture viewer, which follows its own path.
     let pictures = pictures_of(factory, &paths);
@@ -1467,61 +1921,115 @@ fn poll(factory: &Factory) {
     let mut changed = Vec::new();
     {
         let mut seen = guard(&factory.annotations.seen);
-        seen.retain(|path, _| paths.contains(path));
+        seen.retain(|file, _| if file.is_here() { paths.contains(&file.path) } else { there.contains(file) });
         for path in paths {
-            let stamp = stamp(&on_disk(&path));
-            let before = seen.get(&path);
+            let file = FileAt::here(path);
+            let stamp = stamp(&on_disk(&file.path));
+            let before = seen.get(&file);
             if before.is_some_and(|before| before.stamp == stamp) {
                 continue;
             }
-            let sha = read(&on_disk(&path)).sha().unwrap_or_default().to_owned();
+            let sha = read(&on_disk(&file.path)).sha().unwrap_or_default().to_owned();
             if before.is_some_and(|before| before.sha != sha) {
-                changed.push((path.clone(), sha.clone()));
+                changed.push((file.clone(), sha.clone(), String::new()));
             }
-            seen.insert(path, Seen { stamp, sha });
+            seen.insert(file, Seen { stamp, sha });
         }
     }
-    for (path, sha) in changed {
-        factory.send(Body::FileChanged(v1::FileChanged { path: path.clone(), sha256: sha, by_agent_id: String::new() }));
+    changed.extend(poll_there(factory, &there));
+    for (file, sha, by) in changed {
+        factory.send(Body::FileChanged(v1::FileChanged {
+            path: file.path.clone(),
+            sha256: sha,
+            by_agent_id: by,
+            computer_id: file.computer.clone(),
+        }));
         let _work = factory.comments_lock();
         let db = factory.store.db();
-        if has_threads(&db, &path).unwrap_or(false)
-            && let Err(error) = factory.broadcast_threads(&db, &path)
+        if has_threads(&db, &file).unwrap_or(false)
+            && let Err(error) = factory.broadcast_threads(&db, &file)
         {
-            tracing::warn!(%error, %path, "could not place the comments on a file again");
+            tracing::warn!(%error, path = %file.path, "could not place the comments on a file again");
         }
     }
+}
+
+/// The files on other computers among `shown`, and those an agent wrote
+/// there since: each computer's stamps asked at once, and those that
+/// changed read there. Each that changed, its SHA-256 and the agent that
+/// wrote it ('' when none did). A computer that's offline keeps its files
+/// as they were.
+fn poll_there(factory: &Factory, shown: &BTreeSet<FileAt>) -> Vec<(FileAt, String, String)> {
+    let written = std::mem::take(&mut *guard(&factory.annotations.written_there));
+    let mut by_computer: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for file in shown.iter().chain(written.keys()) {
+        let paths = by_computer.entry(&file.computer).or_default();
+        if !paths.contains(&file.path.as_str()) {
+            paths.push(&file.path);
+        }
+    }
+    let mut changed = Vec::new();
+    for (computer, paths) in by_computer {
+        let asked: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+        let Some(stamps) = crate::computers::files::stamps_of(factory, computer, &asked) else { continue };
+        for (path, stamp) in paths.into_iter().zip(stamps) {
+            let file = FileAt { computer: computer.to_owned(), path: path.to_owned() };
+            let stamp = stamp.map(|(size, ms)| (SystemTime::UNIX_EPOCH + Duration::from_millis(u64::try_from(ms).unwrap_or(0)), size));
+            let before = guard(&factory.annotations.seen).get(&file).cloned();
+            let by = written.get(&file).cloned();
+            if by.is_none() && before.as_ref().is_some_and(|before| before.stamp == stamp) {
+                continue;
+            }
+            let content = fetch(factory, &file);
+            if matches!(content, Content::Away) {
+                continue;
+            }
+            let sha = content.sha().unwrap_or_default().to_owned();
+            if before.as_ref().is_some_and(|before| before.sha != sha) || (by.is_some() && before.is_none()) {
+                changed.push((file.clone(), sha.clone(), by.unwrap_or_default()));
+            }
+            if shown.contains(&file) {
+                guard(&factory.annotations.seen).insert(file, Seen { stamp, sha });
+            }
+        }
+    }
+    changed
 }
 
 // ---- For the Comments extension's tools ----
 
 /// The threads addressed to `agent` that it can see (those with a comment
 /// that isn't a draft), as it reads them.
-pub(crate) fn agent_list(factory: &Factory, agent: &str, path: Option<&str>, status: &str) -> Result<String, String> {
+pub(crate) fn agent_list(factory: &Factory, agent: &str, only: Option<&FileAt>, status: &str) -> Result<String, String> {
     let (person, names) = {
         let inner = factory.lock();
         let names: HashMap<String, String> = inner.config.agents.iter().map(|agent| (agent.id.clone(), agent.name.clone())).collect();
         (inner.config.person_capitalized().to_owned(), names)
     };
     let redactor = factory.redaction_for(agent).current();
-    let _work = factory.comments_lock();
-    let db = factory.store.db();
-    let paths: Vec<String> = crate::store::query(
-        &db,
-        "SELECT DISTINCT path FROM threads WHERE agent = ?1 AND (?2 IS NULL OR path = ?2) ORDER BY path",
-        params![agent, path],
-        |row| row.get(0),
+    let (path, computer) = only.map_or((None, ""), |file| (Some(file.path.as_str()), file.computer.as_str()));
+    let files: Vec<FileAt> = crate::store::query(
+        &factory.store.db(),
+        "SELECT DISTINCT computer, path FROM threads WHERE agent = ?1 AND (?2 IS NULL OR (path = ?2 AND computer = ?3)) ORDER BY path, computer",
+        params![agent, path, computer],
+        |row| Ok(FileAt { computer: row.get(0)?, path: row.get(1)? }),
     )
     .map_err(|error| error.to_string())?;
+    // Files on other computers read there first (as last read, while offline).
+    for file in files.iter().filter(|file| !file.is_here()) {
+        fetch(factory, file);
+    }
+    let _work = factory.comments_lock();
+    let db = factory.store.db();
     let mut out = String::new();
     let mut count = 0;
-    for path in paths {
-        let (content, _) = refresh(&db, &path).map_err(|error| error.to_string())?;
+    for file in files {
+        let (content, _) = refresh(&factory.annotations, &db, &file).map_err(|error| error.to_string())?;
         let doc = match content {
-            Content::Text { text, .. } => Some(Doc::of(&text, &path)),
+            Content::Text { text, .. } => Some(Doc::of(&text, &file.path)),
             _ => None,
         };
-        for thread in threads_on(&db, &path).map_err(|error| error.to_string())? {
+        for thread in threads_on(&db, &file).map_err(|error| error.to_string())? {
             if thread.agent != agent || (status == "open" && thread.resolved) || (status == "resolved" && !thread.resolved) {
                 continue;
             }
@@ -1622,16 +2130,16 @@ pub(crate) fn agent_reply(factory: &Factory, agent: &str, id: &str, body: &str, 
     let body = body.trim();
     if !body.is_empty() {
         db.execute(
-            "INSERT INTO thread_comments (thread, author, body, created, draft) VALUES (?1, ?2, ?3, ?4, 0)",
-            params![thread.id, agent, body, now_ms()],
+            "INSERT INTO thread_comments (thread, author, body, created, draft, resolves, unseen) VALUES (?1, ?2, ?3, ?4, 0, ?5, 1)",
+            params![thread.id, agent, body, now_ms(), resolve],
         )
         .map_err(fail)?;
     }
-    if resolve {
-        db.execute("UPDATE threads SET status = 'resolved' WHERE id = ?1", [thread.id]).map_err(fail)?;
+    if resolve && !thread.resolved {
+        self::resolve(&db, thread.id, agent).map_err(fail)?;
     }
     touch(&db, thread.id).map_err(fail)?;
-    factory.broadcast_threads(&db, &thread.path).map_err(fail)?;
+    factory.broadcast_threads(&db, &thread.file()).map_err(fail)?;
     Ok(match (resolve, body.is_empty()) {
         (true, true) => format!("Resolved {}.", thread.name()),
         (true, false) => format!("Resolved {}, with your note for {person}.", thread.name()),
@@ -1639,13 +2147,40 @@ pub(crate) fn agent_reply(factory: &Factory, agent: &str, id: &str, body: &str, 
     })
 }
 
-/// The agent leaves a comment on `path` (relative to `folder`), on the text
+/// The file an agent names (`path`, from its folder): on the computer it
+/// works on, with links resolved here, or as named (without `..`) there.
+pub(crate) fn agents_file(factory: &Factory, agent: &str, path: &str) -> Result<FileAt, String> {
+    let there = factory.computers.there(factory, agent);
+    let folder = {
+        let inner = factory.lock();
+        let me = crate::extensions::caller(&inner.config, agent)?;
+        match &there {
+            Some(there) => crate::computers::calls::places(factory, there, &inner.config, me).folder,
+            None => crate::runner::places(&factory.home, &inner.config, me, &[]).folder,
+        }
+    };
+    let asked = Path::new(path.trim());
+    let path = if asked.is_absolute() { asked.to_path_buf() } else { folder.join(asked) };
+    let Some(there) = there else { return Ok(FileAt::here(std::fs::canonicalize(&path).unwrap_or(path).display().to_string())) };
+    let mut plain = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                plain.pop();
+            }
+            std::path::Component::CurDir => {}
+            part => plain.push(part),
+        }
+    }
+    Ok(FileAt { computer: there.computer, path: plain.display().to_string() })
+}
+
+/// The agent leaves a comment on `file`, on the text
 /// `quote` quotes, for the person.
 pub(crate) fn agent_add(
     factory: &Factory,
     agent: &str,
-    folder: &Path,
-    path: &str,
+    file: &FileAt,
     quote: &Quote,
     body: &str,
     suggestion: Option<&str>,
@@ -1657,14 +2192,16 @@ pub(crate) fn agent_add(
     if quote.exact.is_empty() {
         return Err("quote.exact is empty: give the text the comment is on.".to_owned());
     }
-    let asked = Path::new(path.trim());
-    let path = if asked.is_absolute() { asked.to_path_buf() } else { folder.join(asked) };
-    let path = std::fs::canonicalize(&path).unwrap_or(path).display().to_string();
+    let path = file.path.clone();
     let person = factory.lock().config.person().to_owned();
+    if !file.is_here() && matches!(fetch(factory, file), Content::Away) {
+        let name = factory.computers.computer(factory, &file.computer).map_or_else(|| file.computer.clone(), |there| there.name);
+        return Err(format!("{name} is offline, so Claktory can't read {path} there now."));
+    }
     let _work = factory.comments_lock();
     let db = factory.store.db();
     let fail = |error: rusqlite::Error| error.to_string();
-    let (content, _) = refresh(&db, &path).map_err(fail)?;
+    let (content, _) = refresh(&factory.annotations, &db, file).map_err(fail)?;
     let Content::Text { sha, text } = content else { return Err(format!("{path} isn't a text file of up to 2 MB.")) };
     let doc = Doc::of(&text, &path);
     let Some(found) = anchor::find(&doc.source, quote, None).filter(|found| found.similarity >= 1.0) else {
@@ -1672,14 +2209,14 @@ pub(crate) fn agent_add(
     };
     let range = found.range;
     let placed = Quote::of(&doc.source, &range);
-    if snapshot(&db, &path).map_err(fail)?.is_none_or(|(old, _)| old != sha) {
-        save_snapshot(&db, &path, &sha, &text).map_err(fail)?;
+    if snapshot(&db, file).map_err(fail)?.is_none_or(|(old, _)| old != sha) {
+        save_snapshot(&db, file, &sha, &text).map_err(fail)?;
     }
     let now = now_ms();
     let exact = anchor::string(&placed.exact);
     db.execute(
-        "INSERT INTO threads (agent, path, kind, version, range_start, range_end, quote, selectors, status, anchor, original, created, updated)
-         VALUES (?1, ?2, 'text', ?3, ?4, ?5, ?6, '[]', 'open', 'anchored', ?7, ?8, ?8)",
+        "INSERT INTO threads (agent, path, kind, version, range_start, range_end, quote, selectors, status, anchor, original, created, updated, computer)
+         VALUES (?1, ?2, 'text', ?3, ?4, ?5, ?6, '[]', 'open', 'anchored', ?7, ?8, ?8, ?9)",
         params![
             agent,
             path,
@@ -1688,7 +2225,8 @@ pub(crate) fn agent_add(
             range.end as i64,
             serde_json::to_string(&QuoteJson::of(&placed)).unwrap_or_default(),
             exact,
-            now
+            now,
+            file.computer
         ],
     )
     .map_err(fail)?;
@@ -1702,12 +2240,12 @@ pub(crate) fn agent_add(
     }
     if !body.is_empty() {
         db.execute(
-            "INSERT INTO thread_comments (thread, author, body, created, draft) VALUES (?1, ?2, ?3, ?4, 0)",
+            "INSERT INTO thread_comments (thread, author, body, created, draft, unseen) VALUES (?1, ?2, ?3, ?4, 0, 1)",
             params![thread, agent, body, now],
         )
         .map_err(fail)?;
     }
-    factory.broadcast_threads(&db, &path).map_err(fail)?;
+    factory.broadcast_threads(&db, file).map_err(fail)?;
     let (first, last) = doc.lines(&range);
     let lines = if first == last { format!("line {first}") } else { format!("lines {first}–{last}") };
     Ok(match suggestion {

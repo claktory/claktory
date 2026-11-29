@@ -93,6 +93,17 @@ class NameStep extends StatefulWidget {
 
 class _NameStepState extends State<NameStep> {
   final _name = TextEditingController();
+  final _focus = FocusNode();
+
+  @override
+  void initState() {
+    super.initState();
+    // Autofocus gives way to whatever held focus before the step (the
+    // code's Continue, say), and typing would go nowhere: it takes it.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && !_focus.hasFocus) _focus.requestFocus();
+    });
+  }
 
   @override
   void didChangeDependencies() {
@@ -125,6 +136,7 @@ class _NameStepState extends State<NameStep> {
   @override
   void dispose() {
     _name.dispose();
+    _focus.dispose();
     super.dispose();
   }
 
@@ -174,6 +186,7 @@ class _NameStepState extends State<NameStep> {
               TextField(
                 controller: _name,
                 placeholder: 'First name',
+                focusNode: _focus,
                 autofocus: true,
                 kind: InputKind.name,
                 scrollPadding: stepFieldScrollPadding(context),

@@ -165,7 +165,8 @@ void main() {
       find.text("account.claktory.com isn't answering"),
     );
     final card = tester.getTopLeft(find.textContaining('wants to connect'));
-    final heading = tester.getTopLeft(find.text('Alerts'));
+    // Counting the one under it alone: the urgent one isn't its.
+    final heading = tester.getTopLeft(find.text('Alerts · 1'));
     final later = tester.getTopLeft(find.text('Tests are green'));
     expect(urgent.dy, lessThan(card.dy));
     expect(card.dy, lessThan(heading.dy));
@@ -409,6 +410,33 @@ void main() {
     row.properties.customSemanticsActions!.values.single();
     await pumpFrames(tester);
     expect(_read(harness), ['a1']);
+  });
+
+  testWidgets("the list's Alerts heading counts the alerts under it and "
+      'reads them all in one go', (tester) async {
+    final harness = await _open(
+      tester,
+      _workspace([
+        _alert('a1', 'june', title: 'Backup done', minutesAgo: 3),
+        _alert('a2', 'omar', title: 'Tests are green', minutesAgo: 5),
+        _alert('a3', 'omar', title: 'Up again', urgent: true),
+      ]),
+    );
+    expect(find.text('Alerts · 2'), findsOneWidget);
+    await tester.tap(find.text('Mark all as read'));
+    await pumpFrames(tester);
+    expect(
+      [
+        for (final message in harness.backend.sent)
+          if (message.hasReadAlerts()) message.readAlerts.ids.toList(),
+      ],
+      [
+        ['a1', 'a2'],
+      ],
+    );
+    // Read here, they stay, marked Read.
+    expect(find.text('Backup done'), findsOneWidget);
+    expect(find.text('Tests are green'), findsOneWidget);
   });
 
   group('the Alerts heading', () {

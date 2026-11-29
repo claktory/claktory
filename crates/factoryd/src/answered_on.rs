@@ -52,6 +52,7 @@ fn deciding(request: &Request) -> bool {
             | Request::AcceptPipeInvite(_)
             | Request::DecideAppGrant(_)
             | Request::DecideAppAccess(_)
+            | Request::DecideComputerRequest(_)
             | Request::DismissConnectProposal(_)
             | Request::StartConnect(_)
             | Request::FinishConnect(_)

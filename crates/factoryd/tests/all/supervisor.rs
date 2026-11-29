@@ -141,15 +141,10 @@ async fn a_backend_update_that_does_not_start_is_undone_and_a_good_one_sticks() 
     // The previous backend comes back and says what happened.
     let (_client, view) = reconnect(addr, |workspace| !workspace.update_error.is_empty()).await;
     assert_eq!(view.workspace.version, "dev");
-    assert!(
-        view.workspace.update_error.starts_with(if cfg!(windows) {
-            "Claktory 2099.01.01-0000 didn't start, so you're still on dev. It couldn't be started"
-        } else {
-            "Claktory 2099.01.01-0000 didn't start, so you're still on dev. It stopped"
-        }),
-        "{}",
-        view.workspace.update_error
-    );
+    let said = &view.workspace.update_error;
+    let (went_back, why) = said.split_once(" went back to the version before. ").expect(said);
+    assert!(went_back.starts_with("2099.01.01-0000 didn't start, so ") && !said.contains("backend"), "{said}");
+    assert!(why.starts_with(if cfg!(windows) { "It couldn't be started" } else { "It stopped" }), "{said}");
     assert_eq!(std::fs::read(&installed).expect("read"), original, "the previous backend is back");
     assert!(!home.join("bin/trial.json").exists());
     assert!(open(&view), "the vault's key came back with it");
@@ -159,6 +154,11 @@ async fn a_backend_update_that_does_not_start_is_undone_and_a_good_one_sticks() 
     let (mut client, mut view) = reconnect(addr, |workspace| workspace.latest_release == "2099.01.01-0001").await;
     assert!(view.workspace.update_error.is_empty(), "a new release clears the old failure");
     assert!(matches!(apply_request(&mut client, &mut view, install()).await, Body::Ack(_)));
+    // Every device hears it's restarting for the update before it goes.
+    view.follow(&mut client, |view| view.workspace.update_restart.is_some()).await;
+    let restart = view.workspace.update_restart.clone().expect("restart");
+    assert_eq!((restart.from.as_str(), restart.to.as_str()), ("dev", "2099.01.01-0001"));
+    assert!(!restart.by.is_empty() && restart.at_ms > 0, "{restart:?}");
     drop((client, view));
     // On trial from the ack on: it passes once the new backend serves an app,
     // which connecting does.
@@ -169,8 +169,13 @@ async fn a_backend_update_that_does_not_start_is_undone_and_a_good_one_sticks() 
         drop(try_connect(addr).await);
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let (_client, view) = reconnect(addr, |_| true).await;
+    // Who updated, from what to what, and when it was done.
+    let (_client, view) = reconnect(addr, |workspace| workspace.last_update.as_ref().is_some_and(|last| last.done_ms > 0)).await;
     assert!(view.workspace.update_error.is_empty());
+    let last = view.workspace.last_update.clone().expect("last update");
+    assert_eq!((last.from.as_str(), last.to.as_str(), last.by.as_str()), ("dev", "2099.01.01-0001", restart.by.as_str()));
+    assert!(last.started_ms > 0 && last.done_ms >= last.started_ms, "{last:?}");
+    assert!(view.workspace.update_restart.is_none(), "the restart is over");
     assert!(open(&view), "the vault stays open across the update");
     assert!(home.join("bin/factoryd.previous").exists(), "the one before is kept to go back to");
     // Byte for byte, so a signed build's signature stays whole.
@@ -267,9 +272,12 @@ async fn a_backend_saying_its_port_is_held_when_it_is_free_is_gone_back_from() {
     let _supervisor = supervise(&home, port);
 
     let (_client, view) = reconnect(addr, |workspace| !workspace.update_error.is_empty()).await;
-    assert_eq!(
-        view.workspace.update_error,
-        "Claktory's backend kept stopping, so it went back to the one before. It said its port was busy, but it wasn't."
+    let said = &view.workspace.update_error;
+    assert!(
+        said.starts_with("Claktory on ")
+            && said.ends_with(" kept stopping, so it went back to the version before. It said its port was busy, but it wasn't.")
+            && !said.contains("backend"),
+        "{said}"
     );
     assert_eq!(std::fs::read(&installed).expect("read"), good, "the backend before is back");
 }

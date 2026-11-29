@@ -128,3 +128,36 @@ async fn a_device_is_allowed_only_with_its_number_and_notifies_in_claktorys_word
     }
     assert!(notes.iter().all(|note| note.device_id.is_empty()), "{notes:?}");
 }
+
+/// With Undo on, a wrong number is refused at once, as without it, and
+/// counts as a try; only an Allow with the right number is held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wrong_number_is_refused_at_once_even_while_answers_are_held() {
+    let dir = temp_dir();
+    let (addr, factory) = start(&dir).await;
+    factory.set_tunnel_online_wait(Duration::from_millis(100));
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    let relays = v1::SetRemoteAccess { relays: vec!["http://127.0.0.1:9/".into()], set_relays: true, ..Default::default() };
+    apply_request(&mut client, &mut view, client_message::Body::SetRemoteAccess(relays)).await;
+    let hold = client_message::Body::SetAnswerHold(v1::SetAnswerHold { hold_ms: 30_000 });
+    assert!(matches!(apply_request(&mut client, &mut view, hold).await, Body::Ack(_)));
+    let (code, id, device, _link, mut socket) = waiting_device(&mut client, &mut view, "Tablet").await;
+    follow(&mut client, &mut view, &mut Vec::new(), |view| pending(view).len() == 1).await;
+    let right = number(&code, &device.id().to_string());
+
+    let first = refused(&mut client, &mut view, allow(&id, &wrong(&right))).await;
+    assert_eq!(first, "That's not the number Tablet shows. 2 tries left.");
+    let second = refused(&mut client, &mut view, allow(&id, &wrong(&right))).await;
+    assert_eq!(second, "That's not the number Tablet shows. 1 try left.");
+    assert!(view.workspace.held_answers.is_empty(), "{:?}", view.workspace.held_answers);
+    assert_eq!(pending(&view).len(), 1, "still waiting");
+
+    let held = apply_request(&mut client, &mut view, allow(&id, &right)).await;
+    assert!(matches!(held, Body::AnswerHeld(_)), "{held:?}");
+    factoryd::held::deliver_all_for_test(&factory).await;
+    match crate::remote::next(&mut socket).await {
+        Some(Body::Welcome(welcome)) => assert_eq!(welcome.device_id, id),
+        other => panic!("expected welcome, got {other:?}"),
+    }
+}

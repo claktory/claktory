@@ -153,6 +153,16 @@ impl State {
         let all = layouts.values().flat_map(|kept| leaves(&kept.root));
         all.filter(|(_, leaf)| leaf.kind == kind && !leaf.path.is_empty()).map(|(_, leaf)| leaf.path.clone()).collect()
     }
+
+    /// The files every agent's panes of this kind show, each once: the
+    /// computer each is on ('' for this one) and its path there.
+    pub(crate) fn files(&self, kind: &str) -> HashSet<(String, String)> {
+        let layouts = self.lock();
+        let all = layouts.values().flat_map(|kept| leaves(&kept.root));
+        all.filter(|(_, leaf)| leaf.kind == kind && !leaf.path.is_empty())
+            .map(|(_, leaf)| (leaf.computer_id.clone(), leaf.path.clone()))
+            .collect()
+    }
 }
 
 /// `path` with "~" for the home folder.
@@ -766,12 +776,15 @@ pub(crate) fn place(factory: &Factory, agent: &str, leaf: v1::ViewLeaf) -> Resul
         let inner = factory.lock();
         (inner.config.person().to_owned(), crate::config::open_panes(inner.state.max_open_panes) as usize)
     };
-    let (kind, path_text) = (leaf.kind.clone(), leaf.path.clone());
+    let (kind, path_text, computer) = (leaf.kind.clone(), leaf.path.clone(), leaf.computer_id.clone());
     let root = factory.viewer.layout(agent).unwrap_or_else(|| v1::ViewNode {
         id: CHAT.to_owned(),
         node: Some(Node::Leaf(v1::ViewLeaf { kind: CHAT.to_owned(), path: String::new(), title: String::new(), ..Default::default() })),
     });
-    let open = leaves(&root).into_iter().find(|(_, leaf)| leaf.path == path_text && leaf.kind == kind).map(|(id, _)| id.to_owned());
+    let open = leaves(&root)
+        .into_iter()
+        .find(|(_, leaf)| leaf.path == path_text && leaf.kind == kind && leaf.computer_id == computer)
+        .map(|(id, _)| id.to_owned());
     // What a full layout's new pane took the place of.
     let mut replaced: Option<v1::ViewLeaf> = None;
     let pane = match open {
@@ -923,7 +936,9 @@ fn show(factory: &Factory, agent: &str, args: Value) -> Result<ToolResult, Strin
     };
     let path_text = path.display().to_string();
     let title = path.file_name().map_or_else(|| path_text.clone(), |name| name.to_string_lossy().into_owned());
-    let (pane, replaced) = place(factory, agent, v1::ViewLeaf { kind: kind.to_owned(), path: path_text.clone(), title, ..Default::default() })?;
+    let computer_id = there.as_ref().map(|there| there.computer.clone()).unwrap_or_default();
+    let leaf = v1::ViewLeaf { kind: kind.to_owned(), path: path_text.clone(), title, computer_id, ..Default::default() };
+    let (pane, replaced) = place(factory, agent, leaf)?;
     // A phone that opens it gets its preview without waiting for it.
     if there.is_none() && (kind == "image" || kind == "video" || kind == "pdf") {
         crate::previews::ahead(factory.home.root(), &path);

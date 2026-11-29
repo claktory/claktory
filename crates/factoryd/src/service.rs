@@ -496,10 +496,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn temp() -> PathBuf {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("factoryd-service-{}-{next}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_dir::create(&std::env::temp_dir());
         std::fs::create_dir_all(dir.join("home/bin")).expect("dir");
         dir
     }

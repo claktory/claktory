@@ -383,7 +383,14 @@ void main() {
     await tester.pump();
     await tester.tap(find.text('Save').last);
     await settle(tester);
-    expect(find.text('Enter a whole number.'), findsOneWidget);
+    expect(find.text('Enter a whole number, 0 or more.'), findsOneWidget);
+    final sent = harness.backend.sent.length;
+    await tester.enterText(cpu, '-5');
+    await tester.pump();
+    await tester.tap(find.text('Save').last);
+    await settle(tester);
+    expect(find.text('Enter a whole number, 0 or more.'), findsOneWidget);
+    expect(harness.backend.sent, hasLength(sent), reason: 'nothing sent');
   });
 
   testWidgets('Settings sets how big build caches grow', (tester) async {
@@ -394,8 +401,8 @@ void main() {
     harness.page.value = AppPage.settings;
     await settle(tester);
     final note = find.text(
-      "When one grows past this, Claktory clears it while nothing's using "
-      'it. 0 means never.',
+      'When less than the space kept free is left, Claktory trims a cache '
+      "past this size while nothing's using it. 0 means never.",
     );
     await revealInSettings(tester, note);
     expect(find.text('Build caches'), findsOneWidget);
@@ -411,6 +418,46 @@ void main() {
     await settle(tester);
     expect(harness.last.updateSettings.buildCacheGb, 40);
     expect(harness.last.updateSettings.hasRamPercent(), isFalse);
+  });
+
+  testWidgets('Settings sets how much free space build caches leave', (
+    tester,
+  ) async {
+    final snapshot = resourcesWorkspace();
+    snapshot.settings.buildCacheFloorGb = 60;
+    final harness = Harness(snapshot);
+    await harness.show(tester);
+    harness.page.value = AppPage.settings;
+    await settle(tester);
+    final note = find.text(
+      'Claktory trims build caches only when less than this is free. 0 '
+      'means never.',
+    );
+    await revealInSettings(tester, note);
+    expect(find.text('Keep free for build caches'), findsOneWidget);
+    final field = find.descendant(
+      of: find.ancestor(of: find.text('GB'), matching: find.byType(Wrap)),
+      matching: find.byType(EditableText),
+    );
+    expect(tester.widget<EditableText>(field).controller.text, '60');
+    await tester.enterText(field, '80');
+    await tester.pump();
+    await tester.tap(find.text('Save'));
+    await settle(tester);
+    expect(harness.last.updateSettings.buildCacheFloorGb, 80);
+    expect(harness.last.updateSettings.hasBuildCacheGb(), isFalse);
+  });
+
+  testWidgets('Settings search finds the space kept free for build caches', (
+    tester,
+  ) async {
+    final harness = Harness(resourcesWorkspace());
+    await harness.show(tester);
+    harness.page.value = AppPage.settings;
+    await settle(tester);
+    await tester.enterText(find.byType(EditableText).first, 'free space');
+    await settle(tester);
+    expect(find.text('Keep free for build caches'), findsWidgets);
   });
 
   testWidgets('Settings says who hears the alerts and why one is not told, '

@@ -58,9 +58,9 @@ fn agreement_refusal(words: &str) -> Option<&'static str> {
     if super::super::reader::binds(&words) {
         return Some("this box agrees to pay, to sign or to a debit, which is the person's to accept (browser_handoff, kind agreement)");
     }
-    if has(&["marketing", "newsletter", "promotion", "offers", "advertis", "partners", "third part"]) {
+    if has(&["marketing", "newsletter", "promotion", "offers", "advertis", "partners", "third part", "keep me", "product updates", "analytics", "tracking"]) {
         return Some(
-            "this box agrees to more than the site's terms (marketing or sharing your data), so the signup doesn't tick it: leave it unticked unless the person asked for it",
+            "this box agrees to more than the site's terms (newsletters, marketing, tracking or sharing your data), so the signup doesn't tick it: leave it off unless the person explicitly asked for it",
         );
     }
     if !super::super::reader::agreement(&words) || !has(&["terms", "conditions", "agreement", "policy", "policies", "privacy", "eula"]) {
@@ -371,6 +371,8 @@ mod tests {
             "I consent to processing of my data",
             "J'accepte les conditions générales et l'abonnement mensuel",
             "I agree to the Terms and to share my data with partners",
+            "I accept the Terms. Keep me updated about new features",
+            "I agree to the Terms and to analytics and tracking cookies",
             "I agree to the Terms and to use my electronic signature",
             "I accept the Terms and authorize a direct debit",
         ] {

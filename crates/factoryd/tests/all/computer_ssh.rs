@@ -138,9 +138,30 @@ async fn only_the_person_joins_a_computer_over_ssh_with_the_code_on_stdin_alone(
     view.follow(&mut client, |view| computer(view, "build-box").is_some_and(|computer| !computer.ssh_joining)).await;
 
     let argv = std::fs::read_to_string(capture.join("argv")).expect("its arguments");
+    // ssh -G fails here, so the person's known_hosts is ssh's default.
+    let home = std::env::var("HOME").expect("a home");
+    let claktorys = factory.home().root().join("computers").join("known_hosts");
+    let files = format!("UserKnownHostsFile=\"{home}/.ssh/known_hosts\" \"{}\"", claktorys.display());
     assert_eq!(
         argv.lines().collect::<Vec<_>>(),
-        ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=15", "-p", "2222", "--", "me@build.local", "bash", "-s"]
+        [
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "ConnectTimeout=15",
+            "-o",
+            files.as_str(),
+            "-o",
+            "UpdateHostKeys=no",
+            "-p",
+            "2222",
+            "--",
+            "me@build.local",
+            "bash",
+            "-s"
+        ]
     );
     assert!(!argv.contains(&code));
     assert_eq!(std::fs::read_to_string(capture.join("stdin")).expect("its input"), format!("{command}\n"));

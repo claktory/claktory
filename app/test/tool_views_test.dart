@@ -4,7 +4,9 @@ import 'package:factory_app/characters/character.dart';
 import 'package:factory_app/loopback_forward.dart' show linkLauncher;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/tool_views.dart';
-import 'package:factory_app/transcript.dart' show TranscriptView;
+import 'package:factory_app/identity.dart' show Palette;
+import 'package:factory_app/transcript.dart'
+    show TranscriptView, cutByUpdateLabel;
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/widgets.dart';
@@ -264,6 +266,51 @@ void main() {
       ]);
       expect(find.text('4 agents'), findsOneWidget);
       expect(find.text('Queued'), findsOneWidget);
+      for (final name in ['Sam', 'Lena', 'Omar', 'Zoe']) {
+        expect(inTranscript(find.text(name)), findsOneWidget, reason: name);
+      }
+    });
+
+    /// An agents_send call the model is still writing: its input so far.
+    Entry writing(String input) => Entry(
+      seq: Int64(1),
+      reply: Int64(1),
+      toolCall: ToolCall(
+        callId: 'c1',
+        name: 'agents_send',
+        input: input,
+        state: ToolCallState.TOOL_CALL_STATE_PENDING,
+      ),
+    );
+
+    testWidgets('while it is written, the names on its list show in the '
+        'same frame as the message, not once the call is whole', (
+      tester,
+    ) async {
+      await showing(tester, [
+        writing('{"to": ["builder", "lena", "Omar"], "text": "Release at si'),
+      ]);
+      expect(find.text('→'), findsOneWidget);
+      expect(find.text('Release at si'), findsOneWidget);
+      for (final name in ['Sam', 'Lena', 'Omar']) {
+        expect(inTranscript(find.text(name)), findsOneWidget, reason: name);
+      }
+    });
+
+    testWidgets('while its list is written, each name shows once whole', (
+      tester,
+    ) async {
+      await showing(tester, [writing(r'{"to": ["builder", "le')]);
+      expect(inTranscript(find.textContaining('Sam')), findsOneWidget);
+      expect(inTranscript(find.textContaining('le')), findsNothing);
+    });
+
+    testWidgets('while it is written to more than three, it counts them and '
+        'lists them under the line', (tester) async {
+      await showing(tester, [
+        writing('{"to": ["builder", "lena", "omar", "zoe"], "text": "Hi'),
+      ]);
+      expect(find.text('4 agents'), findsOneWidget);
       for (final name in ['Sam', 'Lena', 'Omar', 'Zoe']) {
         expect(inTranscript(find.text(name)), findsOneWidget, reason: name);
       }
@@ -1600,6 +1647,49 @@ void main() {
         expect(find.text('Tool not found.'), findsOneWidget);
       });
     }
+
+    testWidgets("cut off by Claktory's restart for an update, it's a plain "
+        'note, never Failed or red', (tester) async {
+      const note =
+          'Interrupted: Claktory restarted for an update before this finished.';
+      Entry cut(Entry entry) => entry..toolCall.cutByUpdate = true;
+      await showing(tester, [
+        cut(
+          call(
+            'bash',
+            {'command': 'cargo build'},
+            output: note,
+            state: ToolCallState.TOOL_CALL_STATE_FAILED,
+          ),
+        ),
+        cut(
+          call(
+            'agents_send',
+            {'to': 'x', 'text': 'Hi'},
+            seq: 2,
+            output: note,
+            state: ToolCallState.TOOL_CALL_STATE_FAILED,
+          ),
+        ),
+      ]);
+      final palette = Palette.of(tester.element(find.byType(TranscriptView)));
+      expect(find.text('Failed'), findsNothing);
+      expect(find.text(cutByUpdateLabel), findsNWidgets(2));
+      final bash = tester.widget<Text>(inTranscript(find.text('bash')));
+      expect(bash.style?.color, isNot(palette.danger));
+      final said = tester.widget<RichText>(
+        find.byWidgetPredicate(
+          (widget) => widget is RichText && widget.text.toPlainText() == note,
+        ),
+      );
+      final colors = <Color?>[];
+      said.text.visitChildren((span) {
+        colors.add(span.style?.color);
+        return true;
+      });
+      expect(colors, contains(palette.textMuted));
+      expect(colors, isNot(contains(palette.danger)));
+    });
 
     testWidgets('of checklist_add never says it added', (tester) async {
       await showing(tester, [

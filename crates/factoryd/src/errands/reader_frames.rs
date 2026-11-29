@@ -76,8 +76,7 @@ pub(crate) async fn served(pages: Vec<(&'static str, &'static str, String)>) -> 
 pub(crate) async fn page_at(url: &str) -> Option<(Local, Arc<Page>, std::path::PathBuf)> {
     let chrome = find_chrome()?;
     super::tests::room_for_chromes();
-    let profile = std::env::temp_dir().join(format!("factoryd-frames-{}-{}", std::process::id(), rand_suffix()));
-    std::fs::create_dir_all(&profile).unwrap();
+    let profile = crate::test_dir::create(&std::env::temp_dir());
     let more = ["--host-resolver-rules=MAP * 127.0.0.1".to_owned(), "--ignore-certificate-errors".to_owned()];
     let local = Local::start_with(&chrome, &profile, &more).unwrap();
     let cdp = Arc::new(Cdp::new(local.connect().unwrap()));
@@ -99,11 +98,6 @@ pub(crate) async fn page_at(url: &str) -> Option<(Local, Arc<Page>, std::path::P
     Some((local, page, profile))
 }
 
-fn rand_suffix() -> u64 {
-    let mut bytes = [0u8; 8];
-    getrandom::fill(&mut bytes).unwrap();
-    u64::from_le_bytes(bytes)
-}
 
 #[test]
 fn a_frames_site_is_its_registrable_domain_over_https() {
@@ -144,7 +138,7 @@ async fn the_sites_own_frame_is_read_and_filled_and_anothers_shows_only_where_it
         ("accounts.google.com", "/signin", "<title>Sign in</title><label>Email <input></label>".to_owned()),
     ])
     .await;
-    let Some((_local, page, profile)) = page_at(&format!("https://www.kettles.test:{port}/")).await else { return };
+    let Some((_local, page, _profile)) = page_at(&format!("https://www.kettles.test:{port}/")).await else { return };
     let mut hands = TestHand::new();
     let Ok(Answer::Page(read)) = page.read(4096).await else { panic!("a page") };
     assert_eq!(read.frames.len(), 4, "{:?}", read.frames);
@@ -173,7 +167,6 @@ async fn the_sites_own_frame_is_read_and_filled_and_anothers_shows_only_where_it
     // A ref of the frame's earlier read is stale once read again.
     let stale = page.act(&mut hands.hand(), &Op::on_element(&again.document, 0, &send, None).unwrap()).await.unwrap_err();
     assert_eq!(stale.0, "stale_target", "{stale:?}");
-    let _ = std::fs::remove_dir_all(&profile);
 }
 
 /// A page another site's frame covers whole: `inside` is the frame's.
@@ -198,7 +191,7 @@ async fn another_sites_consent_frame_is_refused_never_accepted() {
     let notice = r#"<title>Privacy</title><p>We and our partners use cookies.</p>
         <button onclick="parent.postMessage('accept', '*')">Accept all</button>
         <button onclick="parent.postMessage('reject', '*')">Reject all</button>"#;
-    let Some((_local, page, profile)) = covered_by("consent.cmp.test", notice).await else { return };
+    let Some((_local, page, _profile)) = covered_by("consent.cmp.test", notice).await else { return };
     let mut hands = TestHand::new();
     let Ok(Answer::Page(read)) = page.read(4096).await else { panic!("a page") };
     assert_eq!(read.overlays, ["cookie notice"]);
@@ -209,20 +202,18 @@ async fn another_sites_consent_frame_is_refused_never_accepted() {
     assert_eq!(done.pressed, ["Reject all"]);
     assert!(!done.accepted_cookies && done.gone, "{done:?}");
     assert_eq!(super::tests::seen(&page, "window.picked").await, "reject");
-    let _ = std::fs::remove_dir_all(&profile);
 }
 
 #[tokio::test]
 async fn a_sign_in_frame_over_the_page_is_never_touched() {
     let sign_in = r#"<title>Sign in</title><p>Use your account.</p><button onclick="parent.postMessage('closed', '*')">Close</button>"#;
-    let Some((_local, page, profile)) = covered_by("accounts.google.com", sign_in).await else { return };
+    let Some((_local, page, _profile)) = covered_by("accounts.google.com", sign_in).await else { return };
     let mut hands = TestHand::new();
     let Ok(Answer::Page(read)) = page.read(4096).await else { panic!("a page") };
     assert_eq!(frame(&read, "https://accounts.google.com").not_read.as_deref(), Some(UNTOUCHED_WHY));
     let refused = page.dismiss(&mut hands.hand(), &read.document).await.unwrap_err();
     assert_eq!(refused.0, "sensitive_action", "{refused:?}");
     assert_eq!(super::tests::seen(&page, "window.picked === undefined").await, true);
-    let _ = std::fs::remove_dir_all(&profile);
 }
 
 /// A PDF the agent asks for comes as a file, not into Chrome's viewer
@@ -236,7 +227,7 @@ async fn a_pdf_asked_for_is_saved_not_shown() {
     ])
     .await;
     let Some((_local, page, profile)) = page_at(&format!("https://www.kettles.test:{port}/")).await else { return };
-    let folder = profile.with_extension("downloads");
+    let folder = profile.join("downloads");
     std::fs::create_dir_all(&folder).unwrap();
     let behavior = json!({"behavior": "allowAndName", "downloadPath": folder.display().to_string(), "eventsEnabled": true});
     page.cdp().call("Browser.setDownloadBehavior", behavior, None).await.unwrap();
@@ -268,6 +259,4 @@ async fn a_pdf_asked_for_is_saved_not_shown() {
     assert_eq!(std::fs::read_to_string(folder.join(guid)).unwrap(), pdf);
     assert!(!page.frame().await.unwrap().url.ends_with(".pdf"), "not shown in the viewer");
     paused.abort();
-    let _ = std::fs::remove_dir_all(&folder);
-    let _ = std::fs::remove_dir_all(&profile);
 }

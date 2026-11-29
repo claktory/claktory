@@ -7,9 +7,9 @@
 //!   pairing codes and the account's devices let no one in there.
 //! - **The Hello** (`check`): the device shows its pass; it must be for the
 //!   key the handshake proved, checked as every device's pass is
-//!   (`link::listed_device`), and its person must hold `enter` here. Until
-//!   each connection's Workspace is cut to what its grants allow, `use` too:
-//!   nothing is shown a person couldn't see as the Claktory's owner.
+//!   (`link::listed_device`), and its person must hold `enter` here. What
+//!   it's then sent is cut to what its person's grants allow
+//!   (`crate::grants::Sees`).
 //! - **Again** whenever a place can be lost (`Factory::recheck_members`): new
 //!   documents, a pass running out, pinning.
 
@@ -21,8 +21,8 @@ use crate::factory::Factory;
 use crate::grants::{Decision, Permission};
 use crate::link;
 
-/// What lets a person in through a device: enough to work there.
-const NEEDED: [Permission; 2] = [Permission::Enter, Permission::Use];
+/// What lets a person in through a device.
+const NEEDED: Permission = Permission::Enter;
 
 /// Whether the gate lets `endpoint` (hex) in as a device: None on a
 /// Claktory in no organization (the gate asks as it always has); on one in
@@ -34,6 +34,36 @@ pub(crate) fn admits(factory: &Factory, endpoint: &str) -> Option<bool> {
         Ok(Some(_)) => Some(Key::from_hex(endpoint).is_some_and(|key| factory.links.lists(&key))),
         Err(_) => Some(false),
     }
+}
+
+/// Whether the device `endpoint` (hex), turned away at the gate, is one
+/// its organization revoked: None on a Claktory in no organization.
+pub(crate) fn revoked(factory: &Factory, endpoint: &str) -> Option<bool> {
+    match crate::feed::pinned(factory) {
+        Ok(None) => None,
+        Ok(Some(_)) => Some(Key::from_hex(endpoint).is_some_and(|key| factory.links.revoked(&key))),
+        Err(_) => Some(false),
+    }
+}
+
+/// What a device of the organization's is called among devices, by its
+/// key (`endpoint`, hex): never a paired device's id.
+pub(crate) fn device_id(endpoint: &str) -> String {
+    format!("{DEVICE_PREFIX}{endpoint}")
+}
+
+const DEVICE_PREFIX: &str = "org-";
+
+/// Whether `device` (an id) is a device of the organization's.
+pub(crate) fn is_member_device(device: &str) -> bool {
+    device.starts_with(DEVICE_PREFIX)
+}
+
+/// The person the organization lists the device `device` (an id) under,
+/// while it does.
+pub(crate) fn person_of(factory: &Factory, device: &str) -> Option<Principal> {
+    let key = Key::from_hex(device.strip_prefix(DEVICE_PREFIX)?)?;
+    link::listed_person(factory, &key)
 }
 
 /// A device let in by its pass.
@@ -103,10 +133,8 @@ pub(crate) fn check(factory: &Factory, endpoint: &str, pass: &str) -> Result<Mem
     let now = crate::transcript::now_ms() / 1000;
     let (person, listing) = link::listed_device(factory, device, pass, now).map_err(Refused::Pass)?;
     let here = link::here(factory).ok_or(Refused::NoGrant)?;
-    for permission in NEEDED {
-        if crate::grants::caller_may(factory, &person, permission, &Place::Claktory(here)) != Decision::Allowed {
-            return Err(Refused::NoGrant);
-        }
+    if crate::grants::caller_may(factory, &person, NEEDED, &Place::Claktory(here)) != Decision::Allowed {
+        return Err(Refused::NoGrant);
     }
     let expires = match &person {
         Principal::Person { issuer: claktory_link::Issuer::Org(org), .. } => {

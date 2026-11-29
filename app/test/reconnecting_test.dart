@@ -1,10 +1,12 @@
 import 'package:factory_app/agent_view.dart';
-import 'package:factory_app/connection.dart' show ConnectionDialog;
+import 'package:factory_app/connection.dart'
+    show Connection, ConnectionDialog, updateRestartPatience;
 import 'package:factory_app/connections.dart';
 import 'package:factory_app/rail.dart' show PhoneConnectionWord;
 import 'package:factory_app/setup.dart' show LocalEngine, localEngine;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/tunnel/api/tunnel.dart';
+import 'package:fixnum/fixnum.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -156,6 +158,86 @@ void main() {
       expect(inLine(reconnectingText(touch: true)), findsNothing);
     });
   }
+
+  testWidgets("while its Claktory restarts for an update, the conversation "
+      "and the connection's line say so, in place of Reconnecting… or Can't "
+      'connect, unless this device is offline or it has taken too long', (
+    tester,
+  ) async {
+    final harness = Harness(snapshot(selected: 'a1'), localBackend: false);
+    harness.connections.use(parsePairingCode(_code)!);
+    final restarting = snapshot(selected: 'a1')
+      ..updateRestart = UpdateRestart(
+        from: 'v0.1.31',
+        to: 'v0.1.32',
+        by: 'Studio',
+        atMs: Int64(DateTime.now().millisecondsSinceEpoch),
+      );
+    harness.backend.workspace.apply(restarting);
+    harness.backend.transcript.load(Transcript(agentId: 'a1'));
+    await harness.show(tester, size: const Size(1200, 900));
+    await settle(tester);
+    final line = find.byType(ReconnectingLine);
+    Finder inLine(String text) =>
+        find.descendant(of: line, matching: find.textContaining(text));
+    const words = 'Claktory on mac-mini is restarting for an update…';
+    expect(inLine(words), findsNothing, reason: 'connected');
+
+    harness.backend
+      ..connected.value = false
+      ..reconnecting.value = false;
+    harness.backend.tunnel.value = tunnelStatus(
+      phase: TunnelPhase.failed,
+      path: TunnelPath.none,
+      failure: TunnelFailure.unreachable,
+      error: 'Nothing answered within 8 seconds.',
+    );
+    await tester.pump(ReconnectingLine.after);
+    await tester.pump();
+    expect(inLine(words), findsOneWidget);
+    expect(inLine("Can't connect"), findsNothing);
+    expect(inLine(reconnectingText(touch: true)), findsNothing);
+    final connection = Connection(harness.backend);
+    expect(connection.line, words);
+    expect(connection.short, 'Restarting for an update…');
+    expect(connection.problem, isFalse);
+
+    // This device offline: that's what's wrong.
+    harness.backend.tunnel.value = tunnelStatus(
+      phase: TunnelPhase.failed,
+      path: TunnelPath.none,
+      failure: TunnelFailure.offline,
+      error: 'No network.',
+    );
+    await tester.pump();
+    expect(inLine(words), findsNothing);
+    expect(inLine("Can't connect to mac-mini"), findsOneWidget);
+
+    // Gone longer than an update's restart takes: something else is.
+    harness.backend.workspace.apply(
+      restarting.deepCopy()
+        ..updateRestart.atMs = Int64(
+          DateTime.now()
+              .subtract(updateRestartPatience + const Duration(minutes: 1))
+              .millisecondsSinceEpoch,
+        ),
+    );
+    harness.backend.tunnel.value = tunnelStatus(
+      phase: TunnelPhase.failed,
+      path: TunnelPath.none,
+      failure: TunnelFailure.unreachable,
+      error: 'Nothing answered within 8 seconds.',
+    );
+    await tester.pump();
+    expect(inLine(words), findsNothing);
+    expect(inLine("Can't connect to mac-mini"), findsOneWidget);
+
+    // Back on the new version, whose Workspace says nothing of it.
+    harness.backend.workspace.apply(snapshot(selected: 'a1'));
+    harness.backend.connected.value = true;
+    await tester.pump();
+    expect(inLine(words), findsNothing);
+  });
 
   testWidgets("on a phone, tapping the menu's Can't connect reconnects at "
       'once and shows the connection', (tester) async {

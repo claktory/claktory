@@ -36,6 +36,15 @@ fn stopping() -> Error {
     Error::Other("Claktory is stopping.".to_owned())
 }
 
+/// A call stopped before it was sent: while it waited for `computer`, if
+/// it was waiting, it says so, since it never ran there.
+fn stopped_waiting(computer: Option<&str>) -> Error {
+    match computer {
+        Some(computer) => Error::Other(format!("Stopped while waiting for {computer} to connect again, so this didn't run there.")),
+        None => Error::Aborted,
+    }
+}
+
 /// How a call sent there ended.
 enum Sent {
     Answered(Result<ToolResult, Error>),
@@ -117,9 +126,10 @@ impl Remote {
         let id = call_id();
         let mut until_ms: Option<i64> = None;
         let mut waiting: Option<super::held::Waiting> = None;
+        let mut name = String::new();
         loop {
             if call.cancel.is_cancelled() {
-                return Err(Error::Aborted);
+                return Err(stopped_waiting(waiting.as_ref().map(|_| name.as_str())));
             }
             let away = match self.link(&key)? {
                 Ok(connection) => {
@@ -149,7 +159,8 @@ impl Remote {
             }
             if waiting.is_none() {
                 let factory = self.factory.upgrade().ok_or_else(stopping)?;
-                let computer = factory.computers.computer(&factory, &self.computer).map(|there| there.name).unwrap_or_default();
+                name = factory.computers.computer(&factory, &self.computer).map(|there| there.name).unwrap_or_default();
+                let computer = &name;
                 let at = u64::try_from(until).unwrap_or_default();
                 let when = factory_agent::accounts::local_time(at).unwrap_or_else(|| factory_agent::accounts::when(at));
                 let notice = format!("{computer} is offline, so this call waits for it to come back, until {when}.");
@@ -158,7 +169,7 @@ impl Remote {
             }
             tokio::select! {
                 () = super::held::a_moment(&self.factory, until) => {}
-                () = call.cancel.cancelled() => return Err(Error::Aborted),
+                () = call.cancel.cancelled() => return Err(stopped_waiting(Some(&name))),
             }
         }
     }
@@ -240,9 +251,9 @@ impl Remote {
             Ok(connection) if connection.remote_id().to_string() == key => Ok(Ok(connection)),
             Ok(_) => Err(Error::Other(REMOVED.to_owned())),
             Err(Offline::Removed) => Err(Error::Other(REMOVED.to_owned())),
-            Err(Offline::OtherVersion) => {
-                Ok(Err(format!("{name} runs another version of Claktory, so this call didn't run there. Try again once it has updated.")))
-            }
+            Err(Offline::OtherVersion) => Ok(Err(format!(
+                "{name} runs a newer version of Claktory than this one, so this call didn't run there. Update Claktory, then try again."
+            ))),
             Err(Offline::Away) => Ok(Err(self.offline_words())),
         }
     }
@@ -358,6 +369,7 @@ fn task_started(factory: &Arc<Factory>, computer: &str, agent: &str, task: wire:
         tracing::error!(%error, agent, "could not keep where a background task runs");
         return false;
     }
+    let id = task.id.clone();
     let task = factory_agent::tools::bash::Task {
         command: from_worker(factory, agent, &task.command, COMMAND_MOST),
         log: PathBuf::from(from_worker(factory, agent, &task.log.to_string_lossy(), 1024)),
@@ -368,6 +380,9 @@ fn task_started(factory: &Arc<Factory>, computer: &str, agent: &str, task: wire:
         deadline: task.deadline,
     };
     factory.task_started(agent, &task);
+    if let Some(finished) = factory.computers.take_early(factory, computer, agent, &id) {
+        task_finished(factory, computer, agent, finished);
+    }
     true
 }
 
@@ -389,6 +404,11 @@ pub(crate) fn forge_task_started(factory: &Arc<Factory>, computer: &str, agent: 
 /// A task's end, as `computer`'s worker reports it: taken only for a task
 /// of its own that's running.
 pub(crate) fn task_finished(factory: &Arc<Factory>, computer: &str, agent: &str, finished: wire::Finished) {
+    if !task_id(&finished.id) {
+        tracing::warn!(computer, agent, "a worker reported the end of a task whose id isn't a task's: dropped");
+        return;
+    }
+    let Some(finished) = factory.computers.hold_early(factory, computer, agent, finished) else { return };
     let running =
         factory.store.running_tasks().unwrap_or_default().into_iter().find(|(owner, task)| owner == agent && task.id == finished.id);
     let Some((_, task)) = running.filter(|_| runs_there(factory, agent, &finished.id).as_deref() == Some(computer)) else {
@@ -436,6 +456,23 @@ pub(crate) fn computer_gone(factory: &Arc<Factory>, computer: &str) {
             seconds: None,
         };
         factory.task_finished(&agent, done);
+    }
+}
+
+/// A computer is back: its tasks still running that a secret's take-back
+/// or deletion stopped while it was away (or before Claktory restarted)
+/// stop now, before anything else is sent there.
+pub(crate) fn stop_taken_back(factory: &Factory, computer: &str) {
+    let running = factory.store.running_tasks().unwrap_or_default();
+    let person = factory.lock().config.person().to_owned();
+    for (agent, task) in running {
+        if runs_there(factory, &agent, &task.id).as_deref() != Some(computer) || !factory.vault.to_stop(&agent, &task.id) {
+            continue;
+        }
+        tracing::info!(computer, agent, task = %task.id, "a task whose secret was taken back stops now its computer is back");
+        if let Err(error) = crate::extensions::tasks::stop(factory, &agent, &task.id, &person) {
+            tracing::warn!(computer, agent, task = %task.id, error, "could not stop a task whose secret was taken back");
+        }
     }
 }
 

@@ -8,6 +8,7 @@ import 'package:flutter/widgets.dart';
 
 import 'controls.dart';
 import 'explorer.dart' show showsInFinder;
+import 'files_on.dart';
 import 'identity.dart';
 import 'pane_chrome.dart';
 import 'scope.dart';
@@ -49,10 +50,12 @@ class _WindowsVideoPaneState extends State<WindowsVideoPane> {
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
-    // Only this PC's own files are on this PC to open.
-    final here = showsInFinder(AppScope.of(context));
+    // Only this PC's own files are on this PC to open or share: not
+    // another computer's Claktory's, nor an agent's on another computer.
+    final mine = FilesOn.of(context).isEmpty;
+    final here = mine && showsInFinder(AppScope.of(context));
     return PaneScaffold(
-      share: widget.path,
+      share: mine ? widget.path : null,
       body: ColoredBox(
         color: palette.canvas,
         child: Center(

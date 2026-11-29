@@ -501,13 +501,20 @@ impl Transcript {
             tracing::warn!(dir = %transcript.dir.display(), %error, "could not write a conversation's index; its older entries stay in memory");
         }
         // Nothing is running yet, so a call still without a result was cut off
-        // by a restart. The model is told the same ("No result provided").
+        // by a restart: an update's, when this start follows one. The model
+        // is told the same ("No result provided").
+        let update = crate::update::after_update();
         for entry in transcript.kept.values_mut().chain(&mut transcript.entries) {
             if let Some(Kind::ToolCall(call)) = &mut entry.kind
                 && matches!(call.state(), ToolCallState::Pending | ToolCallState::Running)
             {
                 call.state = ToolCallState::Failed.into();
-                call.output = "Interrupted: Claktory restarted before this finished.".to_owned();
+                call.cut_by_update = update;
+                call.output = if update {
+                    "Interrupted: Claktory restarted for an update before this finished.".to_owned()
+                } else {
+                    "Interrupted: Claktory restarted before this finished.".to_owned()
+                };
             }
         }
         transcript.hold(sections, on_disk, newest_first, &keep);
@@ -837,6 +844,7 @@ impl Transcript {
             (Some(Kind::PipeStart(shown)), Kind::PipeStart(updated)) => shown.id == updated.id,
             (Some(Kind::AppGrant(shown)), Kind::AppGrant(updated)) => shown.id == updated.id,
             (Some(Kind::AppAccess(shown)), Kind::AppAccess(updated)) => shown.id == updated.id,
+            (Some(Kind::ComputerRequest(shown)), Kind::ComputerRequest(updated)) => shown.id == updated.id,
             _ => false,
         })?;
         entry.kind = Some(kind);
@@ -928,6 +936,12 @@ impl Transcript {
     /// doesn't show it.
     pub fn set_app_access(&mut self, proposal: v1::AppAccessProposal) -> Option<Entry> {
         self.replace_shown(Kind::AppAccess(proposal))
+    }
+
+    /// Shows an agent's computer request as it is now (decided, say); the
+    /// changed entry, or None if the conversation doesn't show it.
+    pub(crate) fn set_computer_request(&mut self, request: v1::ComputerRequest) -> Option<Entry> {
+        self.replace_shown(Kind::ComputerRequest(request))
     }
 
     /// Shows a pipe secret approval as decided; None if it isn't shown.
@@ -1200,6 +1214,10 @@ impl Transcript {
                 // And its proposal of what one of Claktory's apps reads.
                 if let Some(proposal) = crate::apps::access::proposed(&result.tool_name, result.is_error, &result.details) {
                     changed.push(self.push(result.timestamp as i64, Kind::AppAccess(proposal)));
+                }
+                // And an agent's request to add a computer or move an agent.
+                if let Some(request) = crate::computers::requests::proposed(&result.tool_name, result.is_error, &result.details) {
+                    changed.push(self.push(result.timestamp as i64, Kind::ComputerRequest(request)));
                 }
                 changed
             }
@@ -1703,6 +1721,7 @@ fn keeps(entry: &Entry) -> bool {
             | Kind::PipeStart(_)
             | Kind::AppGrant(_)
             | Kind::AppAccess(_)
+            | Kind::ComputerRequest(_)
             | Kind::SecretApproval(_),
         ) => true,
         Some(Kind::ToolCall(call)) => {
@@ -1763,6 +1782,7 @@ fn waits(kind: Option<&Kind>, owner: &str) -> bool {
         Some(Kind::PipeStart(start)) => start.state() == v1::PipeStartState::Waiting,
         Some(Kind::AppGrant(proposal)) => proposal.state() == v1::AppGrantState::Pending,
         Some(Kind::AppAccess(proposal)) => proposal.state() == v1::AppGrantState::Pending,
+        Some(Kind::ComputerRequest(request)) => request.state() == v1::ComputerRequestState::Pending,
         _ => false,
     }
 }

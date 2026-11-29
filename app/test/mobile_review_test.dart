@@ -27,6 +27,7 @@ import 'package:factory_app/recorder.dart';
 import 'package:factory_app/voice.dart' show voiceMessagesOn;
 
 import 'package:factory_app/inbox.dart' show InboxView, NeedsYouList;
+import 'package:factory_app/review_tile.dart' show reviewFileCheckEvery;
 
 import 'harness.dart';
 import 'voice_test.dart' show FakeRecorder, io;
@@ -398,6 +399,75 @@ void main() {
     expect(answer.answerAsk.hasTalkSeen(), isTrue);
     expect(answer.answerAsk.talkSeen, 0);
     expect(find.text('Builder asks you to review this'), findsNothing);
+  });
+
+  testWidgets("a file that doesn't open: Approve waits until it does, "
+      'saying why', (tester) async {
+    final harness = await phone(tester, layout: beside('text', _plan));
+    harness.backend.files.remove(_plan);
+    _routes(tester).showFile('a1', _plan);
+    await pumpFrames(tester);
+    const line =
+        "Can't open plan.md. You can approve once it opens, and reply or "
+        'dismiss now.';
+    expect(find.text(line), findsOneWidget);
+    await tester.tap(find.text('Approve'));
+    await pumpFrames(tester);
+    expect(harness.backend.sent.where((m) => m.hasAnswerAsk()), isEmpty);
+
+    harness.backend.files[_plan] = _file(_plan);
+    await tester.pump(reviewFileCheckEvery);
+    await pumpFrames(tester);
+    expect(find.text(line), findsNothing);
+    await tester.tap(find.text('Approve'));
+    await pumpFrames(tester);
+    final answer = harness.backend.sent.lastWhere((m) => m.hasAnswerAsk());
+    expect(answer.answerAsk.dismiss, isFalse);
+    expect(answer.answerAsk.reply, isFalse);
+  });
+
+  testWidgets("an agent's file on another computer: offline, it says so and "
+      'reads nothing there; connected, it reads there and Approve comes '
+      'back', (tester) async {
+    final harness = await phone(tester, layout: beside('text', _plan));
+    Workspace on(ComputerState state) {
+      final workspace = harness.backend.workspace.workspace.deepCopy();
+      workspace.agents.firstWhere((agent) => agent.id == 'a1').computerId =
+          'c1';
+      workspace.computers
+        ..clear()
+        ..add(Computer(id: 'c1', name: 'build-box', state: state));
+      return workspace;
+    }
+
+    await harness.apply(tester, on(ComputerState.COMPUTER_STATE_OFFLINE));
+    final reads = harness.backend.sent.where((m) => m.hasReadFile()).length;
+    _routes(tester).showFile('a1', _plan);
+    await pumpFrames(tester);
+    expect(
+      find.text(
+        "Can't open plan.md while build-box is offline. You can approve once "
+        'it opens, and reply or dismiss now.',
+      ),
+      findsOneWidget,
+    );
+    expect(
+      harness.backend.sent
+          .skip(reads)
+          .where((m) => m.hasReadFile() && m.readFile.maxBytes == 1),
+      isEmpty,
+    );
+
+    await harness.apply(tester, on(ComputerState.COMPUTER_STATE_CONNECTED));
+    await pumpFrames(tester);
+    final check = harness.backend.sent.lastWhere(
+      (m) => m.hasReadFile() && m.readFile.maxBytes == 1,
+    );
+    expect(check.readFile.computerId, 'c1');
+    expect(find.textContaining("Can't open plan.md"), findsNothing);
+    await tester.tap(find.text('Approve'));
+    await pumpFrames(tester);
+    expect(harness.backend.sent.where((m) => m.hasAnswerAsk()), hasLength(1));
   });
 
   testWidgets("Review from a card with a talk: the bar's answer says how "

@@ -480,6 +480,45 @@ class ErrorCode extends $pb.ProtobufEnum {
   const ErrorCode._(super.value, super.name);
 }
 
+class UpdateSource extends $pb.ProtobufEnum {
+  static const UpdateSource UPDATE_SOURCE_UNSPECIFIED =
+      UpdateSource._(0, _omitEnumNames ? '' : 'UPDATE_SOURCE_UNSPECIFIED');
+
+  /// The online channel this Claktory was installed from: it checks and
+  /// downloads new versions itself.
+  static const UpdateSource UPDATE_SOURCE_CHANNEL =
+      UpdateSource._(1, _omitEnumNames ? '' : 'UPDATE_SOURCE_CHANNEL');
+
+  /// Only versions built on this computer (a Claktory built from its source):
+  /// no channel.
+  static const UpdateSource UPDATE_SOURCE_THIS_COMPUTER =
+      UpdateSource._(2, _omitEnumNames ? '' : 'UPDATE_SOURCE_THIS_COMPUTER');
+
+  /// Whoever runs it, such as its container image: its channel is turned off
+  /// (FACTORY_UPDATE_URL=none). Settings says it's updated where it runs.
+  static const UpdateSource UPDATE_SOURCE_ENVIRONMENT =
+      UpdateSource._(3, _omitEnumNames ? '' : 'UPDATE_SOURCE_ENVIRONMENT');
+
+  /// Its organization (Workspace.org's name): "Updates come from Acme".
+  static const UpdateSource UPDATE_SOURCE_ORGANIZATION =
+      UpdateSource._(4, _omitEnumNames ? '' : 'UPDATE_SOURCE_ORGANIZATION');
+
+  static const $core.List<UpdateSource> values = <UpdateSource>[
+    UPDATE_SOURCE_UNSPECIFIED,
+    UPDATE_SOURCE_CHANNEL,
+    UPDATE_SOURCE_THIS_COMPUTER,
+    UPDATE_SOURCE_ENVIRONMENT,
+    UPDATE_SOURCE_ORGANIZATION,
+  ];
+
+  static final $core.List<UpdateSource?> _byValue =
+      $pb.ProtobufEnum.$_initByValueList(values, 4);
+  static UpdateSource? valueOf($core.int value) =>
+      value < 0 || value >= _byValue.length ? null : _byValue[value];
+
+  const UpdateSource._(super.value, super.name);
+}
+
 class ProtectedPlaceState extends $pb.ProtobufEnum {
   /// Never checked: no Permissions row for it.
   static const ProtectedPlaceState PROTECTED_PLACE_STATE_UNSPECIFIED =
@@ -1326,6 +1365,112 @@ class AppGrantState extends $pb.ProtobufEnum {
       value < 0 || value >= _byValue.length ? null : _byValue[value];
 
   const AppGrantState._(super.value, super.name);
+}
+
+class ComputerRequestKind extends $pb.ProtobufEnum {
+  static const ComputerRequestKind COMPUTER_REQUEST_KIND_UNSPECIFIED =
+      ComputerRequestKind._(
+          0, _omitEnumNames ? '' : 'COMPUTER_REQUEST_KIND_UNSPECIFIED');
+
+  /// Add a computer (computers_add).
+  static const ComputerRequestKind COMPUTER_REQUEST_KIND_ADD =
+      ComputerRequestKind._(
+          1, _omitEnumNames ? '' : 'COMPUTER_REQUEST_KIND_ADD');
+
+  /// Place an agent on a computer (agents_place).
+  static const ComputerRequestKind COMPUTER_REQUEST_KIND_PLACE =
+      ComputerRequestKind._(
+          2, _omitEnumNames ? '' : 'COMPUTER_REQUEST_KIND_PLACE');
+
+  static const $core.List<ComputerRequestKind> values = <ComputerRequestKind>[
+    COMPUTER_REQUEST_KIND_UNSPECIFIED,
+    COMPUTER_REQUEST_KIND_ADD,
+    COMPUTER_REQUEST_KIND_PLACE,
+  ];
+
+  static final $core.List<ComputerRequestKind?> _byValue =
+      $pb.ProtobufEnum.$_initByValueList(values, 2);
+  static ComputerRequestKind? valueOf($core.int value) =>
+      value < 0 || value >= _byValue.length ? null : _byValue[value];
+
+  const ComputerRequestKind._(super.value, super.name);
+}
+
+class ComputerHostKey extends $pb.ProtobufEnum {
+  static const ComputerHostKey COMPUTER_HOST_KEY_UNSPECIFIED =
+      ComputerHostKey._(
+          0, _omitEnumNames ? '' : 'COMPUTER_HOST_KEY_UNSPECIFIED');
+
+  /// The person's known_hosts has this key for the host.
+  static const ComputerHostKey COMPUTER_HOST_KEY_KNOWN =
+      ComputerHostKey._(1, _omitEnumNames ? '' : 'COMPUTER_HOST_KEY_KNOWN');
+
+  /// Neither the person's known_hosts nor Claktory's has a key for it:
+  /// approving trusts this one, in Claktory's own known_hosts.
+  static const ComputerHostKey COMPUTER_HOST_KEY_NEW =
+      ComputerHostKey._(2, _omitEnumNames ? '' : 'COMPUTER_HOST_KEY_NEW');
+
+  static const $core.List<ComputerHostKey> values = <ComputerHostKey>[
+    COMPUTER_HOST_KEY_UNSPECIFIED,
+    COMPUTER_HOST_KEY_KNOWN,
+    COMPUTER_HOST_KEY_NEW,
+  ];
+
+  static final $core.List<ComputerHostKey?> _byValue =
+      $pb.ProtobufEnum.$_initByValueList(values, 2);
+  static ComputerHostKey? valueOf($core.int value) =>
+      value < 0 || value >= _byValue.length ? null : _byValue[value];
+
+  const ComputerHostKey._(super.value, super.name);
+}
+
+class ComputerRequestState extends $pb.ProtobufEnum {
+  static const ComputerRequestState COMPUTER_REQUEST_STATE_UNSPECIFIED =
+      ComputerRequestState._(
+          0, _omitEnumNames ? '' : 'COMPUTER_REQUEST_STATE_UNSPECIFIED');
+  static const ComputerRequestState COMPUTER_REQUEST_STATE_PENDING =
+      ComputerRequestState._(
+          1, _omitEnumNames ? '' : 'COMPUTER_REQUEST_STATE_PENDING');
+
+  /// Approved and done: the computer added (and, over ssh, its join
+  /// started: Computer.ssh_joining and ssh_error show how it goes), or the
+  /// agent's move started (Agent.placement shows how it goes).
+  static const ComputerRequestState COMPUTER_REQUEST_STATE_APPROVED =
+      ComputerRequestState._(
+          2, _omitEnumNames ? '' : 'COMPUTER_REQUEST_STATE_APPROVED');
+
+  /// The person declined it or replied, or cleared the conversation while
+  /// it waited.
+  static const ComputerRequestState COMPUTER_REQUEST_STATE_DECLINED =
+      ComputerRequestState._(
+          3, _omitEnumNames ? '' : 'COMPUTER_REQUEST_STATE_DECLINED');
+
+  /// Approved, but it couldn't be done: `error` says why.
+  static const ComputerRequestState COMPUTER_REQUEST_STATE_FAILED =
+      ComputerRequestState._(
+          4, _omitEnumNames ? '' : 'COMPUTER_REQUEST_STATE_FAILED');
+
+  /// Superseded: the asker asked again, or something on it changed before
+  /// it was approved; the newer card is in the same conversation.
+  static const ComputerRequestState COMPUTER_REQUEST_STATE_REPLACED =
+      ComputerRequestState._(
+          5, _omitEnumNames ? '' : 'COMPUTER_REQUEST_STATE_REPLACED');
+
+  static const $core.List<ComputerRequestState> values = <ComputerRequestState>[
+    COMPUTER_REQUEST_STATE_UNSPECIFIED,
+    COMPUTER_REQUEST_STATE_PENDING,
+    COMPUTER_REQUEST_STATE_APPROVED,
+    COMPUTER_REQUEST_STATE_DECLINED,
+    COMPUTER_REQUEST_STATE_FAILED,
+    COMPUTER_REQUEST_STATE_REPLACED,
+  ];
+
+  static final $core.List<ComputerRequestState?> _byValue =
+      $pb.ProtobufEnum.$_initByValueList(values, 5);
+  static ComputerRequestState? valueOf($core.int value) =>
+      value < 0 || value >= _byValue.length ? null : _byValue[value];
+
+  const ComputerRequestState._(super.value, super.name);
 }
 
 class DevicePairingState extends $pb.ProtobufEnum {
@@ -3380,6 +3525,24 @@ class NeedsYouRecordKind extends $pb.ProtobufEnum {
       NeedsYouRecordKind._(
           27, _omitEnumNames ? '' : 'NEEDS_YOU_RECORD_KIND_SERVER_JOIN');
 
+  /// An agent's request to add a computer or to place an agent on one
+  /// (ComputerRequest), decided: APPROVED, DENIED (declined or replied to)
+  /// or FAILED (approved, but it couldn't be done). agent_id the agent that
+  /// asked, whose conversation shows the card at seq; title Claktory's
+  /// sentence ("Rivet asked to add build-box", "Rivet asked to move Mike to
+  /// build-box"); agent_reason its why; subject_agent_id the agent it would
+  /// move (PLACE); computer_request the card as it ended.
+  static const NeedsYouRecordKind NEEDS_YOU_RECORD_KIND_COMPUTER_REQUEST =
+      NeedsYouRecordKind._(
+          28, _omitEnumNames ? '' : 'NEEDS_YOU_RECORD_KIND_COMPUTER_REQUEST');
+
+  /// An agent made an account on a site without asking (browser_sign_up's
+  /// cardless signups): outcome CHANGED, agent_id the agent, sign_up the
+  /// account, decided_ms when its login was made.
+  static const NeedsYouRecordKind NEEDS_YOU_RECORD_KIND_SIGN_UP =
+      NeedsYouRecordKind._(
+          29, _omitEnumNames ? '' : 'NEEDS_YOU_RECORD_KIND_SIGN_UP');
+
   static const $core.List<NeedsYouRecordKind> values = <NeedsYouRecordKind>[
     NEEDS_YOU_RECORD_KIND_UNSPECIFIED,
     NEEDS_YOU_RECORD_KIND_QUESTION,
@@ -3409,10 +3572,12 @@ class NeedsYouRecordKind extends $pb.ProtobufEnum {
     NEEDS_YOU_RECORD_KIND_BROWSER,
     NEEDS_YOU_RECORD_KIND_SEALED,
     NEEDS_YOU_RECORD_KIND_SERVER_JOIN,
+    NEEDS_YOU_RECORD_KIND_COMPUTER_REQUEST,
+    NEEDS_YOU_RECORD_KIND_SIGN_UP,
   ];
 
   static final $core.List<NeedsYouRecordKind?> _byValue =
-      $pb.ProtobufEnum.$_initByValueList(values, 27);
+      $pb.ProtobufEnum.$_initByValueList(values, 29);
   static NeedsYouRecordKind? valueOf($core.int value) =>
       value < 0 || value >= _byValue.length ? null : _byValue[value];
 

@@ -88,7 +88,7 @@ pub(crate) struct Sampler {
 /// The volume `path` is on: where it's mounted, its size and what's free
 /// for this user, in bytes.
 #[cfg(target_os = "macos")]
-fn volume_of(path: &Path) -> Option<(String, u64, u64)> {
+pub(crate) fn volume_of(path: &Path) -> Option<(String, u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     // SAFETY: statfs fills the zeroed struct it's given, for a valid C string.
@@ -106,14 +106,14 @@ fn volume_of(path: &Path) -> Option<(String, u64, u64)> {
 
 /// On Windows: the volume's root (`C:\`), its size and room for this user.
 #[cfg(windows)]
-fn volume_of(path: &Path) -> Option<(String, u64, u64)> {
+pub(crate) fn volume_of(path: &Path) -> Option<(String, u64, u64)> {
     let space = crate::windows::fs::space(path).ok()?;
     let mount = crate::windows::fs::volume_root(path).ok()?;
     Some((mount.display().to_string(), space.total, space.available))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn volume_of(path: &Path) -> Option<(String, u64, u64)> {
+pub(crate) fn volume_of(path: &Path) -> Option<(String, u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;

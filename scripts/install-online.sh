@@ -78,6 +78,23 @@
 #                 (claktory-worker.service). Never as root. Running it again
 #                 joins again, with a new key. Exit codes: 0 joined and
 #                 running, 3 refused, 1 failed, 4 joined but not running.
+#   --worker-update VERSION
+#                 move the worker that joined here to VERSION, newer than its
+#                 own, with the line Claktory shows for it:
+#                   bash -c "$(curl -fsSL <channel>/install.sh)" -- --worker-update vX.Y.Z
+#                 Checked as --worker checks a release, and on a Mac signed by
+#                 the same team as the worker here; its key and home stay as
+#                 they are, and agents' background tasks keep running. If the
+#                 new worker doesn't start, the old one comes back. Refused
+#                 where no worker has joined. Exit codes: 0 updated and
+#                 running, 3 refused, 1 failed, 4 back on the old version.
+#   --worker-remove
+#                 remove the worker from this computer: it stops, with every
+#                 process it started for agents, and its service and
+#                 ~/.claktory-worker go. The same as the worker's own
+#                 ~/.claktory-worker/bin/uninstall.sh, which it runs when its
+#                 Claktory removes this computer. Exit codes: 0 removed (or
+#                 nothing to remove), 3 refused, 1 failed.
 #   FACTORY_UPDATE_URL=<manifest url>  another channel, such as a file:// one
 #   install-online.sh --download-only DIR   only download and check the
 #                                           release, into DIR/<version>
@@ -155,6 +172,16 @@ main() {
     install_worker "$url" "$2"
     return
   fi
+  if [[ "${1:-}" == --worker-remove ]]; then
+    (($# == 1)) || stop usage 3 "--worker-remove goes alone."
+    remove_worker
+    return
+  fi
+  if [[ "${1:-}" == --worker-update ]]; then
+    (($# == 2)) || stop usage 3 "--worker-update takes only the version to move to: run the line that Claktory showed you, as it is."
+    update_worker "$url" "$2"
+    return
+  fi
   while (($#)); do
     case "$1" in
       --yes) YES=true ;;
@@ -182,8 +209,9 @@ main() {
         shift
         ;;
       --show-code) show_code=true ;;
-      --worker) stop usage 3 "--worker goes alone, with the version of the Claktory to join: run the line that Claktory showed you, as it is." ;;
-      *) stop usage 3 "install.sh doesn't know $1. It takes --yes, --json, --app-only, --email EMAIL, --show-code, --import BUNDLE [--map OLD=NEW], --receive, --worker VERSION and --download-only DIR." ;;
+      --worker | --worker-update) stop usage 3 "$1 goes alone, with its version: run the line that Claktory showed you, as it is." ;;
+      --worker-remove) stop usage 3 "--worker-remove goes alone." ;;
+      *) stop usage 3 "install.sh doesn't know $1. It takes --yes, --json, --app-only, --email EMAIL, --show-code, --import BUNDLE [--map OLD=NEW], --receive, --worker VERSION, --worker-update VERSION, --worker-remove and --download-only DIR." ;;
     esac
     shift
   done
@@ -641,11 +669,9 @@ PY
   fi
 }
 
-# --worker VERSION: factoryd at home's VERSION in ~/.claktory-worker, joined
-# with the code on stdin, then kept running as a service.
-install_worker() {
-  local url="$1" version="$2" os arch dir="$HOME/.claktory-worker" code
-  [[ "$version" =~ ^v?[A-Za-z0-9.-]+$ ]] || stop usage 3 "--worker takes the version of the Claktory to join, like v0.1.31: run the line that Claktory showed you, as it is."
+# The platform a worker runs on, into the caller's os and arch; refused
+# where it can't.
+worker_platform() {
   [[ "$(id -u)" != 0 ]] || refuse "a computer joins as the user its agents will work as, never root: run the line again as that user."
   os="$(uname -s)" arch="$(uname -m)"
   case "$os:$arch" in
@@ -656,37 +682,38 @@ install_worker() {
     Linux:*) refuse "Claktory runs on x86_64 and aarch64 Linux, and this machine is $arch." ;;
     *) refuse "a computer for agents runs macOS or Linux." ;;
   esac
-  command -v git >/dev/null || refuse "agents need git on this computer: install it first$([[ "$os" == Darwin ]] && echo " (xcode-select --install)"), then run the line again."
   if [[ "$os" == Linux ]]; then
     command -v systemctl >/dev/null || refuse "it needs systemd, to keep the worker running."
     export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
     systemctl --user show-environment >/dev/null 2>&1 ||
       refuse "systemd doesn't run a session for $(id -un) (systemctl --user doesn't answer). Log in over ssh or a terminal, not su or sudo, and run the line again."
   fi
-  # The code: one line on stdin, never echoed, never an argument.
-  ! $SCRIPT_ON_STDIN || stop usage 3 "--worker reads its join code on stdin, and piped into bash that's the script itself: run the line that Claktory showed you, as it is."
-  if [[ -t 0 ]]; then
-    IFS= read -r -s -p "The join code Claktory showed you: " code || code=""
-    echo >&2
-  else
-    IFS= read -r code || true
-  fi
-  code="${code//[$'\r\t ']/}"
-  [[ -n "$code" ]] || stop usage 3 "no join code came with the line: copy the whole line from Claktory again, through to CLAKTORY."
+}
 
+# An agent that ran here before could have made these links, to have the
+# removals that follow delete somewhere else.
+worker_folders_not_links() {
+  local part
+  for part in "$dir" "$dir/releases" "$dir/bin"; do
+    [[ ! -L "$part" ]] || fail "$part is a link, not a folder: nothing was installed."
+  done
+}
+
+# The worker's release at the caller's version, from URL's channel, checked as
+# Claktory's and unpacked into $work/release; on a test channel the caller's
+# version becomes the manifest's. On a Mac, TEAM is the developer team its
+# programs must be signed by; empty, any Apple-anchored signer.
+fetch_worker_release() {
+  local url="$1" team="$2"
   [[ -n "$url" ]] || fail "this installer doesn't know where releases are published (set FACTORY_UPDATE_URL)."
   # Home's own version, never just the newest: a GitHub channel's other
   # releases are beside its latest one.
-  local dev_channel=false
-  if [[ "$version" == dev ]]; then
-    dev_channel=true
+  if $dev_channel; then
     # A dev Claktory's builds are published only to a test channel in a folder.
     [[ "$url" == file://* ]] || refuse "this is a dev build of Claktory: its agents' computers install from a test channel (FACTORY_UPDATE_URL=file://…/latest.json)."
   else
     url="$(sed -E "s#/releases/latest/download/#/releases/download/$version/#" <<<"$url")"
   fi
-  work="$(mktemp -d)"
-  trap 'rm -rf "$work"' EXIT
   say "Reading $url"
   curl -fsSL --proto '=https,file' "$url" -o "$work/latest.json" || fail "couldn't read $url: is $version a published release?"
   if [[ "$url" != file://* ]]; then
@@ -725,27 +752,276 @@ install_worker() {
   fi
   [[ -f "$work/release/factoryd" && -d "$work/release/tools" ]] || fail "the release is incomplete."
   if [[ "$os" == Darwin ]]; then
-    local program
+    local program requirement='anchor apple generic'
+    [[ -z "$team" ]] || requirement="anchor apple generic and certificate leaf[subject.OU] = \"$team\""
     for program in "$work/release/factoryd" "$work/release/tools/"*; do
       [[ -f "$program" && -x "$program" ]] || continue
       if $dev_channel; then
         codesign --verify --strict "$program" 2>/dev/null || fail "$(basename "$program")'s signature doesn't verify."
       else
-        # Any Apple-anchored signer: the signed manifest's SHA-256 is what
-        # proves the download is Claktory's, and the team ID stays out of
-        # this public script.
-        codesign --verify --strict -R='anchor apple generic' "$program" 2>/dev/null || fail "$(basename "$program")'s signature doesn't verify."
+        # Any Apple-anchored signer on a first install: the signed manifest's
+        # SHA-256 is what proves the download is Claktory's, and the team ID
+        # stays out of this public script. An update also keeps the team the
+        # worker here was signed by.
+        codesign --verify --strict -R="$requirement" "$program" 2>/dev/null || fail "$(basename "$program")'s signature doesn't verify."
       fi
     done
   fi
+}
+
+# Writes the worker's LaunchAgent or systemd unit; succeeds when that changed
+# it. Restarting the worker leaves agents' background tasks running: the new
+# worker takes them up again.
+write_worker_service() {
+  local path="$dir/bin/tools:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" target="$unit"
+  if [[ "$os" == Darwin ]]; then
+    target="$plist"
+    path="$dir/bin/tools:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    cat >"$work/service" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$label</string>
+  <key>ProgramArguments</key><array><string>$dir/bin/factoryd</string><string>worker</string></array>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>$path</string></dict>
+  <key>WorkingDirectory</key><string>$dir</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>AbandonProcessGroup</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>StandardOutPath</key><string>$dir/worker.log</string>
+  <key>StandardErrorPath</key><string>$dir/worker.log</string>
+</dict>
+</plist>
+EOF
+  else
+    cat >"$work/service" <<EOF
+[Unit]
+Description=Claktory worker: runs a Claktory's agents placed on this computer
+After=network-online.target
+
+[Service]
+ExecStart=$dir/bin/factoryd worker
+Environment=PATH=$path
+WorkingDirectory=$dir
+Restart=always
+RestartSec=10
+KillMode=process
+
+[Install]
+WantedBy=default.target
+EOF
+  fi
+  ! cmp -s "$work/service" "$target" 2>/dev/null || return 1
+  mkdir -p "$(dirname "$target")"
+  mv "$work/service" "$target"
+}
+
+# The running worker's process id, or nothing.
+worker_pid() {
+  local pid
+  if [[ "$os" == Darwin ]]; then
+    pid="$(launchctl print "gui/$(id -u)/$label" 2>/dev/null | sed -n 's/^[[:space:]]*pid = \([0-9]*\)$/\1/p' | head -n 1)"
+  else
+    pid="$(systemctl --user show -p MainPID --value claktory-worker.service 2>/dev/null)"
+  fi
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] && echo "$pid"
+}
+
+# Whether the worker comes up and stays up: the same process a few seconds on.
+worker_running() {
+  local _ pid=""
+  for _ in $(seq 20); do
+    sleep 0.5
+    pid="$(worker_pid)" && break
+  done
+  [[ -n "$pid" ]] || return 1
+  sleep 3
+  [[ "$(worker_pid)" == "$pid" ]]
+}
+
+# Restarts the worker under its service, with the service file as it is now;
+# NEW_SERVICE true when that file just changed.
+restart_worker() {
+  local new_service="$1"
+  if [[ "$os" == Darwin ]]; then
+    if $new_service; then
+      launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+      # bootout returns before the old job is gone, and bootstrap fails until it is.
+      local _
+      for _ in $(seq 20); do
+        launchctl bootstrap "gui/$(id -u)" "$plist" 2>"$work/launchctl.err" && return
+        sleep 0.5
+      done
+      return 1
+    else
+      launchctl kickstart -k "gui/$(id -u)/$label" 2>"$work/launchctl.err"
+    fi
+  else
+    ! $new_service || systemctl --user daemon-reload
+    systemctl --user restart claktory-worker.service
+  fi
+}
+
+# Points bin/NAME at releases/VERSION/NAME, the link swapped in one rename.
+link_worker_release() {
+  local release="$1" name
+  for name in factoryd tools; do
+    rm -f -- "$dir/bin/$name.new"
+    ln -s "../releases/$release/$name" "$dir/bin/$name.new"
+    # Over a link to a folder, mv would move the new link into that folder.
+    if [[ "$os" == Darwin ]]; then mv -fh "$dir/bin/$name.new" "$dir/bin/$name"; else mv -fT "$dir/bin/$name.new" "$dir/bin/$name"; fi
+  done
+}
+
+# The worker's own uninstaller, kept as bin/uninstall.sh (out of agents'
+# reach, as all of bin/ is), for the worker to run when its Claktory removes
+# this computer; --worker-remove runs this installer's copy of it instead.
+# It needs nothing of the worker's code, and removes only ~/.claktory-worker
+# and the worker's own LaunchAgent or systemd unit, after stopping the worker
+# and every process it started for agents: its service leaves those running
+# when it stops, so a restart doesn't end them.
+worker_uninstaller() {
+  cat <<'UNINSTALL'
+#!/bin/bash
+# Removes Claktory's worker from this computer: stops it and every process it
+# started for agents, then removes its service and ~/.claktory-worker.
+# Nothing else is touched. Exit codes: 0 removed (or nothing to remove), 3 refused.
+set -uo pipefail
+dir="$HOME/.claktory-worker"
+label=com.claktory.worker
+plist="$HOME/Library/LaunchAgents/com.claktory.worker.plist"
+unit="$HOME/.config/systemd/user/claktory-worker.service"
+[[ "$(id -u)" != 0 ]] || { echo "Run it as the user the worker runs as, never root: nothing was removed." >&2; exit 3; }
+[[ ! -L "$dir" ]] || { echo "$dir is a link, not a folder: nothing was removed." >&2; exit 3; }
+for part in tasks watches; do
+  [[ ! -L "$dir/$part" ]] || { echo "$dir/$part is a link, not a folder: nothing was removed." >&2; exit 3; }
+done
+
+if [[ ! -e "$dir" && ! -e "$plist" && ! -e "$unit" ]]; then
+  echo "There's no Claktory worker on this computer: nothing to remove."
+  exit 0
+fi
+
+# The worker first, so it starts nothing more.
+if [[ "$(uname -s)" == Darwin ]]; then
+  launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+  # bootout returns before the worker has stopped.
+  for _ in $(seq 40); do
+    launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1 || break
+    sleep 0.25
+  done
+  rm -f -- "$plist"
+  boot="$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/.*sec = \([0-9]*\).*/\1/p')"
+else
+  export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+  systemctl --user disable --now claktory-worker.service >/dev/null 2>&1 || true
+  if [[ -e "$unit" || -L "$unit" ]]; then
+    rm -f -- "$unit"
+    systemctl --user daemon-reload 2>/dev/null || true
+  fi
+  boot="$(awk '/^btime/ {print $2}' /proc/stat 2>/dev/null)"
+fi
+
+# When process PID started, in seconds since 1970; fails when it can't tell.
+started_at() {
+  local pid="$1" stat ticks fields
+  if [[ "$(uname -s)" == Darwin ]]; then
+    stat="$(LC_ALL=C ps -o lstart= -p "$pid" 2>/dev/null)" && [[ -n "$stat" ]] || return 1
+    # shellcheck disable=SC2086
+    LC_ALL=C date -j -f '%a %b %e %T %Y' "$(echo $stat)" +%s 2>/dev/null
+  else
+    stat="$(cat "/proc/$pid/stat" 2>/dev/null)" && [[ -n "$boot" ]] || return 1
+    read -r -a fields <<<"${stat##*) }"
+    ticks="${fields[19]:-}"
+    [[ "$ticks" =~ ^[0-9]+$ ]] || return 1
+    echo $((boot + ticks / $(getconf CLK_TCK)))
+  fi
+}
+
+# Then every process group it started for agents (background tasks and
+# monitors' watches), from its own records. Its number counts only while
+# the process leading it is the one the record names, started when the
+# record says: one that ended while the worker was down may have passed its
+# number on to someone else's.
+stopped=0 groups=()
+shopt -s nullglob
+for record in "$dir"/tasks/*/*.task "$dir"/watches/*/*.json; do
+  [[ -f "$record" && ! -L "$record" ]] || continue
+  pid="$(sed -n 's/.*"pid": *\([0-9]*\).*/\1/p' "$record" | head -n 1)"
+  started="$(sed -n 's/.*"started": *\([0-9]*\).*/\1/p' "$record" | head -n 1)"
+  [[ "$pid" =~ ^[0-9]+$ ]] && ((pid > 1)) || continue
+  [[ "$started" =~ ^[0-9]+$ ]] || continue
+  at="$(started_at "$pid")" && [[ "$at" =~ ^[0-9]+$ ]] || continue
+  apart=$((at - started / 1000))
+  ((apart >= -3 && apart <= 3)) || continue
+  kill -TERM -- "-$pid" 2>/dev/null && groups+=("$pid")
+done
+if ((${#groups[@]})); then
+  sleep 1
+  for pid in "${groups[@]}"; do
+    kill -KILL -- "-$pid" 2>/dev/null || true
+    stopped=$((stopped + 1))
+  done
+fi
+
+rm -rf -- "$dir"
+if [[ -e "$dir" ]]; then
+  echo "Claktory's worker is stopped, but $dir couldn't be removed entirely." >&2
+  exit 1
+fi
+if ((stopped)); then echo "Claktory's worker is removed from this computer, and what it was running for agents is stopped."; else echo "Claktory's worker is removed from this computer."; fi
+UNINSTALL
+}
+
+# The uninstaller in bin/, renamed into place.
+write_worker_uninstaller() {
+  rm -f -- "$dir/bin/uninstall.sh.new"
+  (umask 077 && worker_uninstaller >"$dir/bin/uninstall.sh.new")
+  chmod 700 "$dir/bin/uninstall.sh.new"
+  mv -f "$dir/bin/uninstall.sh.new" "$dir/bin/uninstall.sh"
+}
+
+# --worker-remove: this computer's worker removed, with its service and the
+# processes it started for agents.
+remove_worker() {
+  local os dir="$HOME/.claktory-worker"
+  [[ "$(id -u)" != 0 ]] || refuse "the worker is removed as the user it runs as, never root: run the line again as that user."
+  os="$(uname -s)"
+  work="$(mktemp -d)"
+  trap 'rm -rf "$work"' EXIT
+  worker_uninstaller >"$work/uninstall.sh"
+  bash "$work/uninstall.sh"
+}
+
+# --worker VERSION: factoryd at home's VERSION in ~/.claktory-worker, joined
+# with the code on stdin, then kept running as a service.
+install_worker() {
+  local url="$1" version="$2" os arch dir="$HOME/.claktory-worker" code
+  local label=com.claktory.worker plist="$HOME/Library/LaunchAgents/com.claktory.worker.plist" unit="$HOME/.config/systemd/user/claktory-worker.service"
+  [[ "$version" =~ ^v?[A-Za-z0-9.-]+$ ]] || stop usage 3 "--worker takes the version of the Claktory to join, like v0.1.31: run the line that Claktory showed you, as it is."
+  worker_platform
+  command -v git >/dev/null || refuse "agents need git on this computer: install it first$([[ "$os" == Darwin ]] && echo " (xcode-select --install)"), then run the line again."
+  # The code: one line on stdin, never echoed, never an argument.
+  ! $SCRIPT_ON_STDIN || stop usage 3 "--worker reads its join code on stdin, and piped into bash that's the script itself: run the line that Claktory showed you, as it is."
+  if [[ -t 0 ]]; then
+    IFS= read -r -s -p "The join code Claktory showed you: " code || code=""
+    echo >&2
+  else
+    IFS= read -r code || true
+  fi
+  code="${code//[$'\r\t ']/}"
+  [[ -n "$code" ]] || stop usage 3 "no join code came with the line: copy the whole line from Claktory again, through to CLAKTORY."
+
+  local dev_channel=false
+  [[ "$version" != dev ]] || dev_channel=true
+  work="$(mktemp -d)"
+  trap 'rm -rf "$work"' EXIT
+  fetch_worker_release "$url" ""
 
   # Its own folder, the worker's: private, as the worker keeps it.
-  # An agent that ran here before could have made these links, to have the
-  # removals below delete somewhere else.
-  local part
-  for part in "$dir" "$dir/releases" "$dir/bin"; do
-    [[ ! -L "$part" ]] || fail "$part is a link, not a folder: nothing was installed."
-  done
+  worker_folders_not_links
   (umask 077 && mkdir -p "$dir/releases" "$dir/bin")
   chmod 700 "$dir"
   rm -rf -- "$dir/releases/$version.new" "$dir/releases/$version"
@@ -754,6 +1030,7 @@ install_worker() {
   mv "$dir/releases/$version.new" "$dir/releases/$version"
   ln -sfn "../releases/$version/factoryd" "$dir/bin/factoryd"
   ln -sfn "../releases/$version/tools" "$dir/bin/tools"
+  write_worker_uninstaller
 
   # On Ubuntu, containing agents' commands needs the person's permission once
   # for this factoryd: it prints the command when it does.
@@ -761,7 +1038,8 @@ install_worker() {
   if [[ "$os" == Linux ]] && setup="$("$dir/bin/factoryd" sandboxed --apparmor-setup 2>/dev/null)" && [[ -n "$setup" ]]; then
     local contained=false answer=""
     if [[ -r /dev/tty ]]; then
-      read -r -p "Claktory keeps agents' commands contained. Ubuntu needs your permission once for that: allow it now? [Y/n] " answer </dev/tty >&2 || answer=n
+      printf '%s\n  %s\n' "Claktory keeps agents' commands contained. Ubuntu needs your permission once for that, which runs:" "${setup//$'\n'/$'\n'  }" >&2
+      read -r -p "Allow it now? [Y/n] " answer </dev/tty >&2 || answer=n
       if [[ ! "$answer" =~ ^[Nn] ]] && sh -c "$setup" </dev/tty >&2 && "$dir/bin/factoryd" sandboxed --probe >/dev/null 2>&1; then
         contained=true
       fi
@@ -770,7 +1048,6 @@ install_worker() {
   fi
 
   # A computer joining again gets a new key: the old worker stops first.
-  local label=com.claktory.worker plist="$HOME/Library/LaunchAgents/com.claktory.worker.plist" unit="$HOME/.config/systemd/user/claktory-worker.service"
   if [[ "$os" == Darwin ]]; then
     launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
   else
@@ -786,47 +1063,12 @@ install_worker() {
     stop join_failed 1 "${why:-Joining your Claktory stopped ($status).}"
   fi
 
-  local path="$dir/bin/tools:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  write_worker_service || true
   if [[ "$os" == Darwin ]]; then
-    path="$dir/bin/tools:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-    mkdir -p "$(dirname "$plist")"
-    cat >"$plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>$label</string>
-  <key>ProgramArguments</key><array><string>$dir/bin/factoryd</string><string>worker</string></array>
-  <key>EnvironmentVariables</key><dict><key>PATH</key><string>$path</string></dict>
-  <key>WorkingDirectory</key><string>$dir</string>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>ThrottleInterval</key><integer>10</integer>
-  <key>StandardOutPath</key><string>$dir/worker.log</string>
-  <key>StandardErrorPath</key><string>$dir/worker.log</string>
-</dict>
-</plist>
-EOF
     launchctl enable "gui/$(id -u)/$label" 2>/dev/null || true
     launchctl bootstrap "gui/$(id -u)" "$plist" 2>"$work/launchctl.err" ||
       stop not_running 4 "This computer joined, but its worker didn't start: $(tail -n 1 "$work/launchctl.err"). Sign in to this Mac's desktop once, then run the line again."
   else
-    mkdir -p "$(dirname "$unit")"
-    cat >"$unit" <<EOF
-[Unit]
-Description=Claktory worker: runs a Claktory's agents placed on this computer
-After=network-online.target
-
-[Service]
-ExecStart=$dir/bin/factoryd worker
-Environment=PATH=$path
-WorkingDirectory=$dir
-Restart=always
-RestartSec=10
-
-[Install]
-WantedBy=default.target
-EOF
     systemctl --user daemon-reload
     systemctl --user enable claktory-worker.service >/dev/null 2>&1
     systemctl --user restart claktory-worker.service ||
@@ -836,19 +1078,87 @@ EOF
       loginctl enable-linger "$(id -un)" 2>/dev/null ||
       say "The worker stops when you log out until lingering is on for you: sudo loginctl enable-linger $(id -un)"
   fi
-  local _ running=false
-  for _ in $(seq 20); do
-    sleep 0.5
-    if [[ "$os" == Darwin ]]; then
-      launchctl print "gui/$(id -u)/$label" 2>/dev/null | grep -q 'state = running' && running=true
-    else
-      systemctl --user is-active --quiet claktory-worker.service && running=true
-    fi
-    $running && break
-  done
-  $running || stop not_running 4 "This computer joined, but its worker isn't running. Its log: $([[ "$os" == Darwin ]] && echo "$dir/worker.log" || echo "journalctl --user -u claktory-worker")"
+  worker_running || stop not_running 4 "This computer joined, but its worker isn't running. Its log: $([[ "$os" == Darwin ]] && echo "$dir/worker.log" || echo "journalctl --user -u claktory-worker")"
   say "${joined:-Joined.}"
   say "The worker keeps running here, and starts again with the computer."
+}
+
+# Whether version A is newer than B, both numbered (v0.1.31); 2 when either
+# isn't.
+version_newer() {
+  local a="${1#v}" b="${2#v}" i
+  [[ "$a" =~ ^[0-9]+(\.[0-9]+)*$ && "$b" =~ ^[0-9]+(\.[0-9]+)*$ ]] || return 2
+  local -a x y
+  IFS=. read -r -a x <<<"$a"
+  IFS=. read -r -a y <<<"$b"
+  for ((i = 0; i < ${#x[@]} || i < ${#y[@]}; i++)); do
+    ((10#${x[i]:-0} == 10#${y[i]:-0})) || return $((10#${x[i]:-0} > 10#${y[i]:-0} ? 0 : 1))
+  done
+  return 1
+}
+
+# --worker-update VERSION: the worker that joined here moves to VERSION, from
+# the same channel and checked as a first install is; its key and its home
+# stay as they are. The old release stays until the next update, and comes
+# back, with the new one deleted, if the new worker doesn't start.
+update_worker() {
+  local url="$1" version="$2" os arch dir="$HOME/.claktory-worker" current team="" name
+  local label=com.claktory.worker plist="$HOME/Library/LaunchAgents/com.claktory.worker.plist" unit="$HOME/.config/systemd/user/claktory-worker.service"
+  [[ "$version" =~ ^v?[A-Za-z0-9.-]+$ ]] || stop usage 3 "--worker-update takes the version to move to, like v0.1.32: run the line that Claktory showed you, as it is."
+  worker_platform
+  worker_folders_not_links
+  local service="$unit"
+  [[ "$os" != Darwin ]] || service="$plist"
+  current="$(readlink "$dir/bin/factoryd" 2>/dev/null || true)"
+  current="${current#../releases/}" current="${current%/factoryd}"
+  [[ -f "$service" && "$current" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ && -x "$dir/releases/$current/factoryd" ]] ||
+    stop unsupported 3 "No worker has joined a Claktory on this computer: add this computer in Claktory first, and run the line it shows."
+  for name in factoryd tools; do
+    [[ ! -e "$dir/bin/$name.new" || -L "$dir/bin/$name.new" ]] || fail "$dir/bin/$name.new isn't a link: nothing was changed."
+  done
+
+  local dev_channel=false
+  [[ "$version" != dev ]] || dev_channel=true
+  if ! $dev_channel; then
+    local newer=0
+    version_newer "$version" "$current" || newer=$?
+    ((newer != 2)) || stop unsupported 3 "The worker here is at $current, and Claktory can't tell whether $version is newer: nothing was changed."
+    [[ "$version" != "$current" ]] || stop unsupported 3 "The worker here is already at $current: nothing was changed."
+    ((newer == 0)) || stop unsupported 3 "The worker here is at $current, newer than $version: nothing was changed."
+    if [[ "$os" == Darwin ]]; then
+      # The team the worker here was signed by, which its update must keep.
+      team="$(codesign -dv "$dir/releases/$current/factoryd" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+      [[ "$team" =~ ^[A-Z0-9]{10}$ ]] || fail "the worker here isn't signed by a developer team, so its update can't be checked against it."
+    fi
+  fi
+  work="$(mktemp -d)"
+  trap 'rm -rf "$work"' EXIT
+  fetch_worker_release "$url" "$team"
+  [[ "$version" != "$current" ]] || stop unsupported 3 "The worker here is already at $version: nothing was changed."
+
+  rm -rf -- "$dir/releases/$version.new" "$dir/releases/$version"
+  mkdir -p "$dir/releases/$version.new"
+  mv "$work/release/factoryd" "$work/release/tools" "$dir/releases/$version.new/"
+  mv "$dir/releases/$version.new" "$dir/releases/$version"
+  link_worker_release "$version"
+  write_worker_uninstaller
+  local new_service=false
+  ! write_worker_service || new_service=true
+  say "Restarting the worker at Claktory $version"
+  if ! { restart_worker "$new_service" && worker_running; }; then
+    local log="journalctl --user -u claktory-worker"
+    [[ "$os" != Darwin ]] || log="$dir/worker.log"
+    link_worker_release "$current"
+    rm -rf -- "$dir/releases/$version"
+    { restart_worker false && worker_running; } ||
+      stop not_running 4 "Claktory $version's worker didn't start here, and back on $current it didn't start again either. Its log: $log"
+    stop not_running 4 "Claktory $version's worker didn't start here, so this computer is back on $current. Its log: $log"
+  fi
+  local release
+  for release in "$dir/releases/"*; do
+    [[ "$release" == "$dir/releases/$version" || "$release" == "$dir/releases/$current" ]] || rm -rf -- "$release"
+  done
+  say "This computer's worker is now at Claktory $version."
 }
 
 # Only once the whole script has arrived, when it's piped into bash.

@@ -1,12 +1,19 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 
 import 'android/android_app_updates.dart';
+import 'app_source.dart';
 import 'claktory_identity.dart';
 import 'controls.dart';
 import 'identity.dart';
 import 'mobile/platform_policy.dart';
-import 'name_step.dart' show StepCard;
+import 'command_card.dart' show CommandBlock;
+import 'mobile/metrics.dart' show TypeScale;
+import 'name_step.dart' show StepButtons, StepCard, stepTitleStyle;
+import 'protocol/factory/v1/factory.pb.dart' show Workspace;
+import 'usage_wait.dart' show atWork;
 import 'scope.dart';
 import 'update.dart';
 
@@ -67,6 +74,13 @@ class VersionStep extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // An iPhone, an iPad and the Android app: the step names which side to
+    // update and has the button for it.
+    if (defaultTargetPlatform == TargetPlatform.iOS ||
+        (defaultTargetPlatform == TargetPlatform.android &&
+            PhonePlatformPolicy.current.touch)) {
+      return _TouchVersionStep(which: which, openAndroidPage: openAndroidPage);
+    }
     final palette = Palette.of(context);
     final scope = AppScope.scope(context);
     final workspace = scope.backend.workspace.workspace;
@@ -132,6 +146,172 @@ class VersionStep extends StatelessWidget {
           if (android && which == Mismatch.appOlder) ...[
             const SizedBox(height: Space.l),
             _AndroidAppDownloadLink(open: openAndroidPage),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// What the person runs on the computer Claktory is on to update it, when
+/// this app can't: the online installer, which installs the newest release
+/// over what's there.
+const updateClaktoryCommand =
+    'curl -fsSL https://claktory.com/install.sh | bash';
+
+/// [VersionStep] on a touch screen (an iPhone, an iPad, the Android app).
+/// Too old, this app: its store, or Android's Download. Too new for
+/// Claktory: Update Claktory on Studio right in the step where Studio has
+/// a release this app works with (it updates only Claktory, as a phone's
+/// Update does); else the line to run there. Either way it goes by itself
+/// once the two match.
+class _TouchVersionStep extends StatefulWidget {
+  const _TouchVersionStep({required this.which, this.openAndroidPage});
+
+  final Mismatch which;
+  final Future<bool> Function(Uri)? openAndroidPage;
+
+  @override
+  State<_TouchVersionStep> createState() => _TouchVersionStepState();
+}
+
+class _TouchVersionStepState extends State<_TouchVersionStep> {
+  AppSource? _source;
+  var _updating = false;
+  String? _failure;
+
+  @override
+  void initState() {
+    super.initState();
+    appSource().then((source) {
+      if (mounted && source != _source) setState(() => _source = source);
+    });
+  }
+
+  Future<void> _update(AppScope scope, Workspace workspace) async {
+    setState(() {
+      _updating = true;
+      _failure = null;
+    });
+    try {
+      await installLatest(scope, workspace, app: false);
+    } on Exception catch (failure) {
+      if (mounted) setState(() => _failure = updateFailureLine(failure));
+    } finally {
+      if (mounted) setState(() => _updating = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final type = TypeScale.of(context);
+    final scope = AppScope.scope(context);
+    final workspace = scope.backend.workspace.workspace;
+    final appVersion = scope.appBuild.version;
+    final claktory = claktoryOn(scope.backend);
+    final machine = claktoryComputer(scope.backend);
+    final android = defaultTargetPlatform == TargetPlatform.android;
+    final restarting = updateRestartText(scope.backend);
+    // Studio has a release this app works with, and installing it
+    // restarts Claktory there: Update does it from here.
+    final updates =
+        widget.which == Mismatch.backendOlder &&
+        versionLine(workspace.latestRelease) != null &&
+        mismatch(appVersion, workspace.latestRelease) == null &&
+        restartsBackend(workspace);
+    Widget words(String text, {Color? color}) => Text(
+      text,
+      style: type.body.copyWith(color: color ?? palette.textMuted),
+    );
+    final List<Widget> body;
+    final List<Widget> buttons;
+    switch (widget.which) {
+      case Mismatch.appOlder:
+        final from = android ? 'claktory.com/android' : appComesFrom(_source);
+        body = [
+          words(
+            '$claktory is ${workspace.version}, and this app ($appVersion) '
+            "can't work with it. Get the new app from $from.",
+          ),
+        ];
+        buttons = [
+          if (android)
+            _AndroidAppDownloadLink(open: widget.openAndroidPage)
+          else
+            const AppSourceButton(primary: true),
+        ];
+      case Mismatch.backendOlder when updates:
+        final working = [
+          for (final agent in workspace.agents)
+            if (atWork(agent)) agent.name,
+        ];
+        body = [
+          words(
+            'This app is $appVersion, and $claktory is still '
+            '${workspace.version}.',
+          ),
+          UpdateRowView(
+            row: UpdateRow(
+              UpdateThing.claktory,
+              claktory,
+              restarting ?? claktoryRestartsText(working),
+              state: _updating || restarting != null
+                  ? UpdateRowState.underWay
+                  : UpdateRowState.ready,
+            ),
+          ),
+          if (_failure case final failure?)
+            Semantics(
+              liveRegion: true,
+              child: Text(
+                failure,
+                style: type.caption.copyWith(color: palette.danger),
+              ),
+            ),
+        ];
+        final busy = _updating || restarting != null;
+        buttons = [
+          Button(
+            label: busy ? 'Updating…' : 'Update $claktory',
+            primary: true,
+            onPressed: busy ? null : () => unawaited(_update(scope, workspace)),
+          ),
+        ];
+      case Mismatch.backendOlder:
+        body = [
+          words(
+            'This app is $appVersion, and $claktory is still '
+            '${workspace.version}. On $machine, run this line to update it:',
+          ),
+          const CommandBlock(updateClaktoryCommand, label: 'Copy command'),
+          Text(
+            'This closes by itself once $claktory is updated.',
+            style: type.caption.copyWith(color: palette.textFaint),
+          ),
+        ];
+        buttons = const [];
+    }
+    final title = switch (widget.which) {
+      Mismatch.appOlder => 'Update this app',
+      Mismatch.backendOlder => 'Update $claktory',
+    };
+    return StepCard(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Semantics(
+            header: true,
+            child: Text(
+              title,
+              style: stepTitleStyle(context).copyWith(color: palette.text),
+            ),
+          ),
+          for (final part in body) ...[const SizedBox(height: Space.s), part],
+          if (buttons.isNotEmpty) ...[
+            const SizedBox(height: Space.l),
+            StepButtons(children: buttons),
           ],
         ],
       ),

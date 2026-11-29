@@ -147,7 +147,7 @@ pub(crate) fn strip_workspace(workspace: &mut v1::Workspace) {
 /// `strip_workspace` for a connection with `authority`: the Windows app's
 /// (LocalUncontained) keeps a model provider's sign-in code, since it may
 /// sign in to one (StartLogin) and the code only finishes a sign-in whose
-/// tokens go to this Claktory (53125).
+/// tokens go to this Claktory; so does a device of the organization's.
 pub(crate) fn strip_workspace_for(workspace: &mut v1::Workspace, authority: Authority) {
     for pipe in &mut workspace.pipes {
         pipe.digits.clear();
@@ -155,8 +155,10 @@ pub(crate) fn strip_workspace_for(workspace: &mut v1::Workspace, authority: Auth
     if let Some(seen) = &mut workspace.r#move {
         seen.digits.clear();
     }
+    // A person's own device: `login` reaches only those who may sign in to
+    // a provider (`crate::grants::Sees`).
     if let Some(login) = &mut workspace.login
-        && authority != Authority::LocalUncontained
+        && !matches!(authority, Authority::LocalUncontained | Authority::Member)
     {
         login.user_code.clear();
     }
@@ -222,7 +224,11 @@ pub fn class(body: &Body) -> Class {
         // Where agents run, and so where their secrets go, is the person's
         // alone (`crate::computers`).
         Body::CreateAgent(create) if !create.computer_id.is_empty() => Class::Person,
-        Body::AddComputer(_) | Body::RemoveComputer(_) | Body::PlaceAgent(_) | Body::JoinComputerOverSsh(_) => Class::Person,
+        Body::AddComputer(_)
+        | Body::RemoveComputer(_)
+        | Body::PlaceAgent(_)
+        | Body::JoinComputerOverSsh(_)
+        | Body::DecideComputerRequest(_) => Class::Person,
         Body::Hello(_)
         | Body::CancelMove(_)
         | Body::AccountAuthorize(_)
@@ -293,6 +299,7 @@ pub fn class(body: &Body) -> Class {
         | Body::ListThreads(_)
         | Body::CreateThread(_)
         | Body::ReplyThread(_)
+        | Body::SeeThreadComments(_)
         | Body::EditComment(_)
         | Body::DeleteComment(_)
         | Body::SetThreadStatus(_)
@@ -945,8 +952,28 @@ pub(crate) fn test_person(home: &Home, token: &str) -> Option<Result<(), &'stati
     if is_qa_token(home.root(), QaPerson::Dev, token) {
         return Some(nothing_real(home.root()));
     }
+    #[cfg(feature = "test-hooks")]
+    if test_person_tokens().get(home.root()).is_some_and(|kept| same(kept, token)) {
+        return Some(nothing_real(home.root()));
+    }
     let _ = (home, token);
     None
+}
+
+#[cfg(feature = "test-hooks")]
+fn test_person_tokens() -> std::sync::MutexGuard<'static, std::collections::HashMap<PathBuf, String>> {
+    static TOKENS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf, String>>> =
+        std::sync::LazyLock::new(Default::default);
+    TOKENS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Tests: `token`, said in a Hello to the Claktory whose home is `home`, is
+/// the test person's, as the QA person's is on the dev Claktory of a QA
+/// build.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn set_test_person_token_for_test(home: &Path, token: &str) {
+    test_person_tokens().insert(home.to_owned(), token.to_owned());
 }
 
 /// Whether the Claktory at `home` holds nothing real of the person's that
@@ -1248,10 +1275,10 @@ fn requirement(dev: bool, home: &Home) -> Result<String, String> {
 mod tests {
     use super::*;
 
-    /// The Windows app sees a model provider's sign-in code, a tool
-    /// doesn't; neither sees the rest.
+    /// The Windows app and an organization's device see a model provider's
+    /// sign-in code, a tool and the test person don't; none sees the rest.
     #[test]
-    fn only_the_windows_app_sees_a_providers_sign_in_code() {
+    fn only_the_windows_app_and_an_organizations_device_see_a_providers_sign_in_code() {
         let workspace = v1::Workspace {
             login: Some(v1::LoginFlow { user_code: "AB12-CD34".into(), ..Default::default() }),
             pipes: vec![v1::Pipe { digits: "1234".into(), ..Default::default() }],
@@ -1268,7 +1295,9 @@ mod tests {
             )
         };
         assert_eq!(seen(Authority::LocalUncontained), ("AB12-CD34".to_owned(), String::new(), 0));
+        assert_eq!(seen(Authority::Member), ("AB12-CD34".to_owned(), String::new(), 0));
         assert_eq!(seen(Authority::Tool), (String::new(), String::new(), 0));
+        assert_eq!(seen(Authority::TestPerson), (String::new(), String::new(), 0));
         let mut tools = workspace.clone();
         strip_workspace(&mut tools);
         assert_eq!(tools.login.map(|login| login.user_code).unwrap_or_default(), "");

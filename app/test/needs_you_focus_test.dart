@@ -26,10 +26,13 @@ import 'package:factory_app/transcript.dart' show AgentTints;
 import 'package:factory_app/needs_you_alerts.dart' show aboutThisDevice;
 import 'package:factory_app/needs_you_entries.dart';
 import 'package:factory_app/needs_you_focus.dart';
+import 'package:factory_app/name_role_line.dart' show NameRoleLine;
+import 'package:factory_app/pipes.dart' show PortalGlyph;
 import 'package:factory_app/viewers/text.dart' show TextViewer;
 import 'package:factory_app/viewers/file_cache.dart'
     show FileCache, fileCacheFolder, keepsFilesOf;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
+import 'package:factory_app/review_tile.dart' show reviewFileCheckEvery;
 import 'package:fixnum/fixnum.dart';
 
 import 'dart:async';
@@ -495,6 +498,46 @@ void main() {
     );
   });
 
+  for (final heldFirst in [true, false]) {
+    test('answered from its conversation\'s card on this device, held: it '
+        'ended here, with Undo (${heldFirst ? 'the hold said first' : 'the '
+                  'card stopping first'})', () async {
+      final session = await start(_waiting(june: [1, 2], mista: [7]));
+      expect(session.current?.key, 'agent:mista/7');
+      void stop() => backend.workspace.apply(
+        _waiting(june: [1, 2], mista: [7])
+          ..heldAnswers.add(
+            HeldAnswer(
+              id: 'h1',
+              request: 'AnswerAsk',
+              agentId: 'mista',
+              seq: Int64(7),
+            ),
+          ),
+      );
+      backend.heldAs = (message) => message.hasAnswerAsk()
+          ? AnswerHeld(
+              id: 'h1',
+              deliverAtMs: Int64(
+                DateTime.now()
+                    .add(const Duration(seconds: 6))
+                    .millisecondsSinceEpoch,
+              ),
+            )
+          : null;
+      // The card stopping is heard as the answer goes, before its reply.
+      if (!heldFirst) backend.onSend = (_) => stop();
+      await backend.answerAsk('mista', 7);
+      if (heldFirst) stop();
+      await pumpEventQueue();
+      expect(session.outcomeOf('agent:mista/7')?.words, 'Approved');
+      expect(session.outcomeOf('agent:mista/7')?.here, isTrue);
+      expect(session.receiptUndoes, isTrue);
+      expect(session.answered, 1);
+      expect(session.current?.key, 'agent:june/1');
+    });
+  }
+
   test('on or off is the backend\'s, by device (§9.1)', () async {
     backend.workspace.apply(_waiting(june: [1]));
     expect(focusModeOf(backend).value, isFalse);
@@ -690,6 +733,48 @@ void main() {
     Finder onStage(String text) =>
         find.descendant(of: find.byType(FocusStage), matching: find.text(text));
 
+    testWidgets("a pipe's own item: the stage's head is the pipe's, its "
+        'portal and the other side beside its name', (tester) async {
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final harness = Harness(
+        _waiting()
+          ..projects.add(Project(id: 'p1', name: 'Studio'))
+          ..pipes.add(
+            Pipe(
+              id: 'pipe1',
+              name: 'Card One',
+              projectId: 'p1',
+              state: PipeState.PIPE_STATE_APPROVAL,
+              peer: PipePeer(claktoryName: 'Blue Lab QA'),
+            ),
+          ),
+      );
+      await harness.show(tester);
+      await settle(tester);
+      await focusKey(tester);
+      final header = find.byWidgetPredicate(
+        (widget) => widget.runtimeType.toString() == '_StageHeader',
+      );
+      expect(
+        find.descendant(
+          of: header,
+          matching: find.byWidgetPredicate(
+            (widget) =>
+                widget is NameRoleLine &&
+                widget.name == 'Card One' &&
+                widget.role == 'Blue Lab QA',
+          ),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: header, matching: find.byType(PortalGlyph)),
+        findsOneWidget,
+      );
+    });
+
     testWidgets("a step's field and row are the dock's: Can't do this and "
         'Done, the words going with either and Return replying; ⌘↩ is '
         'Done', (tester) async {
@@ -813,6 +898,52 @@ void main() {
       expect(find.byType(NeedsYouFocus), findsNothing);
       expect(find.byType(InboxView), findsNothing);
     }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+    testWidgets("Reconnecting… goes under the queue's title rather than "
+        'breaking it', (tester) async {
+      final harness = await show(tester);
+      await focusKey(tester);
+      final title = find.descendant(
+        of: find.byType(FocusQueue),
+        matching: find.text('Needs you'),
+      );
+      final line = tester.getSize(title).height;
+      harness.backend.connected.value = false;
+      await settle(tester);
+      expect(find.text('Reconnecting…'), findsOneWidget);
+      expect(tester.getSize(title).height, line, reason: 'one line still');
+      expect(
+        tester.getTopLeft(find.text('Reconnecting…')).dx,
+        lessThan(
+          tester.getTopLeft(find.byKey(const ValueKey('focus-done'))).dx,
+        ),
+      );
+      harness.backend.connected.value = true;
+      await settle(tester);
+      expect(find.text('Reconnecting…'), findsNothing);
+    });
+
+    testWidgets("while its Claktory restarts for an update, the queue's "
+        'header says so in place of Reconnecting…', (tester) async {
+      final harness = await show(tester);
+      await focusKey(tester);
+      await harness.apply(
+        tester,
+        harness.backend.workspace.workspace.deepCopy()
+          ..updateRestart = UpdateRestart(
+            from: 'v0.1.31',
+            to: 'v0.1.32',
+            atMs: Int64(DateTime.now().millisecondsSinceEpoch),
+          ),
+      );
+      harness.backend.connected.value = false;
+      await settle(tester);
+      expect(
+        find.textContaining('is restarting for an update…'),
+        findsOneWidget,
+      );
+      expect(find.text('Reconnecting…'), findsNothing);
+    });
 
     testWidgets("an alert's row says when it came, as a request's does", (
       tester,
@@ -1634,6 +1765,100 @@ void main() {
       await tester.pump();
       await tester.pump();
       expect(onStage('Question 1'), findsOneWidget);
+      await tester.pump(focusReceiptFor);
+      await settle(tester);
+    });
+
+    Finder dockButton(String label) => find.ancestor(
+      of: find.descendant(
+        of: find.byKey(const ValueKey('focus-dock')),
+        matching: find.text(label),
+      ),
+      matching: find.byType(Button),
+    );
+
+    // The next card comes up while [key] is held.
+    Future<(List<String>, TextEditingController)> nextHolding(
+      WidgetTester tester,
+      LogicalKeyboardKey key,
+    ) async {
+      await show(tester);
+      await focusKey(tester);
+      await tester.sendKeyDownEvent(key);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyJ);
+      await settle(tester);
+      expect(onStage('Question 1'), findsOneWidget);
+      return publish(tester);
+    }
+
+    testWidgets('a key still held as a card comes up keeps ⌘↩ waiting until '
+        "it's let go, never the card's buttons", (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final (did, _) = await nextHolding(tester, LogicalKeyboardKey.keyA);
+      await cmd(tester, LogicalKeyboardKey.enter);
+      expect(did, isEmpty);
+      expect(tester.widget<Button>(dockButton('Approve')).onPressed, isNotNull);
+      expect(tester.widget<Button>(dockButton('Dismiss')).onPressed, isNotNull);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyA);
+      await cmd(tester, LogicalKeyboardKey.enter);
+      expect(did, ['yes']);
+    });
+
+    testWidgets("a key whose letting go the app missed leaves a click on the "
+        "card's Approve answering", (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final (did, _) = await nextHolding(tester, LogicalKeyboardKey.keyA);
+      await cmd(tester, LogicalKeyboardKey.enter);
+      expect(did, isEmpty);
+      expect(tester.widget<Button>(dockButton('Approve')).onPressed, isNotNull);
+      await tester.tap(dockButton('Approve'));
+      await tester.pump();
+      expect(did, ['yes']);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyA);
+      await tester.pump(focusReceiptFor);
+      await settle(tester);
+    });
+
+    testWidgets("a key whose letting go the app missed: ⌘↩ answers again "
+        'once the app is back at the front, and on later cards', (
+      tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final (did, _) = await nextHolding(tester, LogicalKeyboardKey.keyA);
+      await cmd(tester, LogicalKeyboardKey.enter);
+      expect(did, isEmpty);
+      // Away (⌘-Tab, say), the key let go there, and back.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(did, isEmpty);
+      await cmd(tester, LogicalKeyboardKey.enter);
+      expect(did, ['yes']);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyJ);
+      await settle(tester);
+      final (later, _) = await publish(tester);
+      await cmd(tester, LogicalKeyboardKey.enter);
+      expect(later, ['yes']);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyA);
+      await tester.pump(focusReceiptFor);
+      await settle(tester);
+    });
+
+    testWidgets("a key whose letting go the app missed: ⌘↩ answers again "
+        'after a click on the stage', (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final (did, _) = await nextHolding(tester, LogicalKeyboardKey.keyA);
+      await cmd(tester, LogicalKeyboardKey.enter);
+      expect(did, isEmpty);
+      await tester.tap(onStage('Question 1'));
+      await tester.pump();
+      await cmd(tester, LogicalKeyboardKey.enter);
+      expect(did, ['yes']);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyA);
       await tester.pump(focusReceiptFor);
       await settle(tester);
     });
@@ -3363,6 +3588,67 @@ void main() {
       await cmd(tester, LogicalKeyboardKey.enter);
       await settle(tester);
       expect(approved(harness), revisions[second]);
+    });
+
+    testWidgets("a file to review that doesn't open: the stage's Approve and "
+        '⌘↩ wait until it does, the dock saying why; Dismiss goes now', (
+      tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final harness = Harness(_waiting(mista: [7]));
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      addTearDown(forgetReviewChoices);
+      const path = '/w/plan.md';
+      harness.backend.entriesById['mista/7'] = _ask(7, 5)
+        ..askPerson.reviewPath = path;
+      await harness.show(tester);
+      await settle(tester);
+      await focusKey(tester);
+      await tester.pump();
+      const line =
+          "Can't open plan.md. You can approve once it opens, and reply or "
+          'dismiss now.';
+      final dock = find.byKey(const ValueKey('focus-dock'));
+      expect(
+        find.descendant(of: dock, matching: find.text(line)),
+        findsOneWidget,
+      );
+      Button button(String label) => tester.widget<Button>(
+        find.ancestor(
+          of: find.descendant(of: dock, matching: find.text(label)),
+          matching: find.byType(Button),
+        ),
+      );
+      expect(button('Approve').onPressed, isNull);
+      expect(button('Dismiss').onPressed, isNotNull);
+      await tester.pump(focusChangeGuard);
+      await cmd(tester, LogicalKeyboardKey.enter);
+      await settle(tester);
+      expect(harness.backend.sent.where((m) => m.hasAnswerAsk()), isEmpty);
+
+      final text = '# Plan'.codeUnits;
+      harness.backend.files[path] = FileContent(
+        path: path,
+        mime: 'text/markdown',
+        size: Int64(text.length),
+        data: text,
+        sha256: 'v1',
+      );
+      await tester.pump(reviewFileCheckEvery);
+      await settle(tester);
+      await tester.pump();
+      expect(
+        find.descendant(of: dock, matching: find.text(line)),
+        findsNothing,
+      );
+      expect(button('Approve').onPressed, isNotNull);
+      await cmd(tester, LogicalKeyboardKey.enter);
+      await settle(tester);
+      final answer = harness.backend.sent.lastWhere((m) => m.hasAnswerAsk());
+      expect(answer.answerAsk.dismiss, isFalse);
     });
 
     testWidgets('a document to review fills the stage: the request a strip '

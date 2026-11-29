@@ -343,6 +343,40 @@ void main() {
       expect(sent.single.answerAsk.dismiss, isFalse);
     });
 
+    testWidgets('recording an answer at the foot of an SE fits its line: '
+        'Cancel and Done under the time', (tester) async {
+      voiceMessagesOn = true;
+      final was = deviceRecorder;
+      final recorder = FakeRecorder();
+      deviceRecorder = recorder;
+      addTearDown(() => deviceRecorder = was);
+      await _open(
+        tester,
+        size: const Size(320, 568),
+        workspace: _workspace()
+          ..speechModel = SpeechModel(
+            state: SpeechModelState.SPEECH_MODEL_STATE_READY,
+          ),
+      );
+      await tester.tap(_row('Turn on the relay rule?'));
+      await pumpFrames(tester);
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(phoneThumbDockKey),
+          matching: find.byKey(const ValueKey('dictate')),
+        ),
+      );
+      await io(tester);
+      expect(recorder.recordingInto, isNotNull);
+      expect(tester.takeException(), isNull);
+      final dock = tester.getRect(find.byKey(phoneThumbDockKey));
+      for (final label in ['Cancel', 'Done']) {
+        final button = tester.getRect(_inDock(label).first);
+        expect(dock.contains(button.topLeft), isTrue, reason: label);
+        expect(dock.contains(button.bottomRight), isTrue, reason: label);
+      }
+    });
+
     testWidgets('Approve tapped while a recording sent again (Retry) is '
         'being transcribed waits for its words too', (tester) async {
       voiceMessagesOn = true;

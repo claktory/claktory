@@ -973,7 +973,8 @@ void main() {
     harness.backend.settingsSection.value = 'general';
     await pumpFrames(tester);
     expect(find.text('When you close Claktory'), findsOneWidget);
-    expect(find.text('Claktory on this PC'), findsOneWidget);
+    // The switch's row, and the Version row's.
+    expect(find.text('Claktory on this PC'), findsNWidgets(2));
     expect(
       find.text(
         'Your agents keep working after you close Claktory. After you '

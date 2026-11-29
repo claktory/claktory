@@ -50,6 +50,7 @@ impl Views {
 }
 
 fn view(strong: &Redactor, weak: &[SecretVariable], given: &BTreeSet<String>) -> Redactor {
+    let strong = strong.naming_first(given);
     let mine: Vec<SecretVariable> = weak.iter().filter(|variable| given.contains(&variable.secret)).cloned().collect();
-    if mine.is_empty() { strong.clone() } else { strong.with(&mine) }
+    if mine.is_empty() { strong } else { strong.with(&mine) }
 }

@@ -116,8 +116,8 @@ void main() {
         latest: 'v0.1.17',
       ),
     );
-    final ready = find.text('Claktory v0.1.17 is ready.');
-    // The banner's words, and these.
+    final ready = find.text('Claktory v0.1.17 is ready');
+    // The sidebar box's words, and these.
     expect(ready, findsWidgets);
     final update = find.descendant(
       of: find.byType(UpdateCheckRow),
@@ -126,8 +126,12 @@ void main() {
     expect(update, findsOneWidget);
     await tester.tap(update);
     await settle(tester);
-    // The app is older too, so it's replaced with the backend's.
+    // The app is older too, so it's replaced with the backend's: it says
+    // it closes, then does.
     expect(harness.last.installUpdate.appPath, '/Applications/Factory.app');
+    expect(find.text('Closes and opens again in a moment.'), findsWidgets);
+    expect(harness.quits, 0);
+    await tester.pump(updateCloseNotice);
     expect(harness.quits, 1);
   });
 
@@ -145,7 +149,14 @@ void main() {
     harness.page.value = AppPage.settings;
     await settle(tester);
     await reveal(tester, find.text('Check for updates'));
-    expect(find.text('v0.1.17'), findsOneWidget);
+    expect(find.text('v0.1.17 · from claktory.com'), findsOneWidget);
+    expect(
+      find.text(
+        'Some updates change only the app, so this app can be newer than '
+        'Claktory on this Mac.',
+      ),
+      findsOneWidget,
+    );
     expect(find.text('Claktory is up to date.'), findsOneWidget);
     expect(_button('Update'), findsNothing);
   });
@@ -163,12 +174,13 @@ void main() {
           ..bundlePath = '/Applications/Factory.app';
     await harness.show(tester, size: const Size(1200, 1600));
     await settle(tester);
-    expect(find.text('Claktory v0.1.24 · app v0.1.23'), findsOneWidget);
+    expect(find.text('Claktory v0.1.24 · this app v0.1.23'), findsOneWidget);
     harness.page.value = AppPage.settings;
     await settle(tester);
     await reveal(tester, find.text('Check for updates'));
-    // The newer of the two, what this Mac has installed.
+    // Each on its own row.
     expect(find.text('v0.1.24'), findsOneWidget);
+    expect(find.text('v0.1.23 · from claktory.com'), findsOneWidget);
     expect(find.text('0.1.24'), findsNothing);
   });
 
@@ -180,17 +192,30 @@ void main() {
         version: 'v0.1.17',
         latest: 'v0.1.17',
       ),
-    );
+    )..appVersion = 'v0.1.16';
     await harness.show(tester, size: const Size(393, 852));
     harness.page.value = AppPage.settings;
     await pumpFrames(tester);
     await tester.tap(find.text('General'));
     await pumpFrames(tester);
-    final ready = find.text('Studio can update to Claktory v0.1.17.');
+    final ready = find.descendant(
+      of: find.byType(UpdateCheckRow),
+      matching: find.text('Claktory v0.1.17 is ready'),
+    );
     await tester.ensureVisible(ready);
     await pumpFrames(tester);
-    // The Claktory's version, which is what updates, named (ST1).
-    expect(find.text('Studio · Claktory v0.1.16'), findsOneWidget);
+    // The Claktory's version, which is what updates, named (ST1), and
+    // what Update does to it.
+    expect(find.text('Claktory on Studio'), findsWidgets);
+    // The Claktory's and this app's, a build from no store.
+    expect(find.text('v0.1.16'), findsNWidgets(2));
+    expect(find.textContaining('Restarts.'), findsOneWidget);
+    expect(
+      find.text(
+        'Not changed by Update. Its new version comes from the App Store or TestFlight.',
+      ),
+      findsOneWidget,
+    );
     await tester.tap(_button('Update'));
     await pumpFrames(tester);
     expect(harness.last.installUpdate.appPath, isEmpty);
@@ -282,12 +307,16 @@ void main() {
       await tester.tap(find.text('General'));
       await pumpFrames(tester);
       final first = find.textContaining(
-        "app first, from the App Store or "
-        'TestFlight. Then Studio can update to Claktory v0.2.0.',
+        RegExp(
+          r'^Update it first, from the App Store or TestFlight\. Claktory '
+          r"v0\.2\.0 on .+ won't work with this version\.$",
+        ),
       );
       await tester.ensureVisible(first);
       await pumpFrames(tester);
       expect(first, findsOneWidget);
+      expect(find.text('Update this app first'), findsOneWidget);
+      expect(find.text('Can update once this app has v0.2.0.'), findsOneWidget);
       expect(_button('Update'), findsNothing);
       expect(find.textContaining("won't connect"), findsNothing);
       // A dev build, from no store: no store's button.
@@ -321,11 +350,11 @@ void main() {
       PhonePlatformPolicy.debugAndroidPolicy = true;
       addTearDown(() {
         PhonePlatformPolicy.debugAndroidPolicy = false;
-        UpdateCheckRow.debugOpen = null;
+        AndroidUpdateNotice.debugOpen = null;
       });
       final opened = <Uri>[];
       var answer = false;
-      UpdateCheckRow.debugOpen = (uri) async {
+      AndroidUpdateNotice.debugOpen = (uri) async {
         opened.add(uri);
         return answer;
       };
@@ -339,8 +368,10 @@ void main() {
       await tester.tap(find.text('General'));
       await pumpFrames(tester);
       final first = find.textContaining(
-        "app first: tap Download for its new version. Then Studio can "
-        'update to Claktory v0.2.0.',
+        RegExp(
+          r'^Update it first, from claktory\.com/android\. Claktory v0\.2\.0 '
+          r"on .+ won't work with this version\.$",
+        ),
       );
       await tester.ensureVisible(first);
       await pumpFrames(tester);
@@ -389,9 +420,7 @@ void main() {
       await pumpFrames(tester);
       await tester.tap(find.text('General'));
       await pumpFrames(tester);
-      final behind = find.text(
-        "Pixel won't connect after this update until its app is updated.",
-      );
+      final behind = find.text("Won't connect until its app is updated.");
       await tester.ensureVisible(behind);
       await pumpFrames(tester);
       expect(
@@ -410,11 +439,10 @@ void main() {
         tester,
         offer(devices: [paired('d1', "Ana's iPhone", behind: true)]),
       );
+      // In the sidebar's box and in Settings.
+      expect(find.text("Ana's iPhone"), findsNWidgets(2));
       expect(
-        find.text(
-          "Ana's iPhone won't connect after this update until its app is "
-          'updated.',
-        ),
+        find.text("Won't connect until its app is updated."),
         findsNWidgets(2),
       );
       // The Mac's own app is replaced with it: Update is offered.

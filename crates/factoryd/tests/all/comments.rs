@@ -47,6 +47,7 @@ fn position(start: usize, end: usize) -> v1::Selector {
 
 fn create(path: &str, kind: &str, version: &str, selectors: Vec<v1::Selector>, body: &str) -> client_message::Body {
     client_message::Body::CreateThread(v1::CreateThread {
+        computer_id: String::new(),
         agent_id: "writer".into(),
         path: path.into(),
         kind: kind.into(),
@@ -60,7 +61,7 @@ fn create(path: &str, kind: &str, version: &str, selectors: Vec<v1::Selector>, b
 }
 
 fn list(path: &str) -> client_message::Body {
-    client_message::Body::ListThreads(v1::ListThreads { path: path.into() })
+    client_message::Body::ListThreads(v1::ListThreads { path: path.into(), computer_id: String::new() })
 }
 
 async fn threads(client: &mut Client, path: &str) -> v1::ThreadList {
@@ -176,6 +177,24 @@ async fn the_person_comments_on_a_file_and_the_agent_answers_and_revises() {
     assert_eq!((t1.comments.len(), t1.comments[1].author_agent_id.as_str()), (2, "writer"));
     assert_eq!(find(&answered, "t-2").status(), ThreadStatus::Resolved);
 
+    // Who resolved it and when, the note that resolved it, and what the
+    // person hasn't seen yet, on every device until one has shown it.
+    let t2 = find(&answered, "t-2");
+    assert!((t2.resolved_by.as_str(), t2.resolved_ms > 0, t2.reopened_ms) == ("writer", true, 0), "{t2:?}");
+    let note = t2.comments.last().expect("the note");
+    assert!(note.body == "Cut it." && note.resolves && note.unseen, "{note:?}");
+    let reply = &t1.comments[1];
+    assert!(reply.unseen && !reply.resolves && !t1.comments[0].unseen, "{t1:?}");
+    assert!((t1.resolved_by.as_str(), t1.resolved_ms) == ("", 0), "open");
+    let seen = vec![reply.id.clone(), note.id.clone(), "c-999".to_owned()];
+    let saw = client.request(client_message::Body::SeeThreadComments(v1::SeeThreadComments { comment_ids: seen })).await;
+    assert!(
+        saw.events.iter().any(|event| matches!(&event.body, Some(Body::ThreadList(list)) if list.path == path)),
+        "every device hears of it"
+    );
+    let seen = threads(&mut client, &path).await;
+    assert!(seen.threads.iter().flat_map(|thread| &thread.comments).all(|comment| !comment.unseen), "{seen:?}");
+
     // The agent rewrites the file: comments follow their text, and apps hear who changed it.
     let rewritten =
         "# Essay\n\nA new opening.\n\nThe industrial revolution was **not** a single event but a long series of changes.\n\nIt was slow.\n";
@@ -248,6 +267,11 @@ async fn the_person_comments_on_a_file_and_the_agent_answers_and_revises() {
     assert_eq!(find(&now, "t-1").comments[0].body, "Still vague.");
     assert!(find(&now, "t-1").comments[0].edited_ms > 0);
     assert_eq!(find(&now, "t-2").status(), ThreadStatus::Open, "a reply reopens it");
+    let reopened = find(&now, "t-2");
+    assert!((reopened.resolved_by.as_str(), reopened.resolved_ms, reopened.reopened_ms > 0) == ("", 0, true), "{reopened:?}");
+    client.ok(client_message::Body::SetThreadStatus(v1::SetThreadStatus { thread_id: "t-2".into(), resolved: true })).await;
+    let mine = find(&threads(&mut client, &path).await, "t-2").clone();
+    assert!((mine.resolved_by.as_str(), mine.resolved_ms > 0, mine.reopened_ms) == ("", true, 0), "the person's: {mine:?}");
     let made = client.request(create(&path, "text", "", vec![quote("A new opening.", "", "")], "Nice.")).await;
     let Body::Thread(third) = made.body else { panic!("expected the thread") };
     client.ok(client_message::Body::DeleteComment(v1::DeleteComment { comment_id: third.comments[0].id.clone() })).await;
@@ -425,6 +449,7 @@ async fn suggested_changes_are_accepted_or_rejected_and_the_agent_hears_which() 
 
     // The person's own suggestion: sent, then made by them.
     let mine = v1::CreateThread {
+        computer_id: String::new(),
         agent_id: "writer".into(),
         path: path.clone(),
         kind: "text".into(),
@@ -449,6 +474,7 @@ async fn suggested_changes_are_accepted_or_rejected_and_the_agent_hears_which() 
 
     // Their own, never sent: decided, its comment is no draft to send.
     let unsent = v1::CreateThread {
+        computer_id: String::new(),
         agent_id: "writer".into(),
         path: path.clone(),
         kind: "text".into(),

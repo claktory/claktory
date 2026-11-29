@@ -180,6 +180,10 @@ void main() {
         final host = tester.state<PhoneDrawerHostState>(
           find.byType(PhoneDrawerHost),
         );
+        // The drawer never offers itself over the step; opened by hand.
+        expect(host.drawerOpen, isFalse);
+        host.openDrawer();
+        await pumpFrames(tester);
         expect(host.drawerOpen, isTrue);
         final place = find.descendant(
           of: find.byType(Sidebar),
@@ -231,6 +235,9 @@ void main() {
       final host = tester.state<PhoneDrawerHostState>(
         find.byType(PhoneDrawerHost),
       );
+      expect(host.drawerOpen, isFalse);
+      host.openDrawer();
+      await pumpFrames(tester);
       expect(host.drawerOpen, isTrue);
       final settings = find.descendant(
         of: find.byType(Sidebar),

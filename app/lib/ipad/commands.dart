@@ -3,12 +3,14 @@ import 'dart:convert';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
+import '../app_views/tab_strip.dart' show AppTabsKeys;
 import '../conversation_find.dart' show ConversationFind;
 import '../find.dart' show FindSessions;
 import '../layout.dart';
 import '../panes.dart' show pageKinds;
 import '../scope.dart' show AppPage;
 import '../settings_view.dart' show SectionSearch;
+import '../sidebar.dart' show SidebarFind;
 import '../protocol/factory/v1/factory.pb.dart';
 import 'columns.dart';
 import 'document_host.dart' show DocumentPanel, documentKind;
@@ -33,6 +35,7 @@ class WorkbenchCommand {
     required this.title,
     required this.keys,
     this.run,
+    this.boundHere = true,
   });
 
   /// Stable, for the native menu and tests: `sidebar`, `next-pane`…
@@ -48,6 +51,10 @@ class WorkbenchCommand {
   /// Null when there's nothing to do (one pane, no agent).
   final VoidCallback? run;
 
+  /// Whether [WorkbenchShortcuts] binds [keys]: false for keys something
+  /// else already has, which would otherwise run twice for one press.
+  final bool boundHere;
+
   bool get enabled => run != null;
 }
 
@@ -62,6 +69,7 @@ List<WorkbenchCommand> workbenchCommands({
   VoidCallback? openSettings,
   MoveUndo moveUndo = MoveUndo.none,
   VoidCallback? undoMove,
+  bool appTabs = false,
 }) {
   final pinned = tier == WorkbenchTier.full && !focus.sidebarHidden;
   final sidebarShown = pinned || focus.overlayOpen;
@@ -167,6 +175,48 @@ List<WorkbenchCommand> workbenchCommands({
       title: 'Settings',
       keys: const SingleActivator(LogicalKeyboardKey.comma, meta: true),
       run: openSettings,
+    ),
+    // The sidebar's search, Mail's key for its own: where the sidebar lies
+    // over the stage, it opens with the field. A phone-sized window's
+    // drawer has a field of its own.
+    WorkbenchCommand(
+      id: 'search-sidebar',
+      title: 'Search Sidebar',
+      keys: const SingleActivator(
+        LogicalKeyboardKey.keyF,
+        meta: true,
+        alt: true,
+      ),
+      run: tier == WorkbenchTier.compact
+          ? null
+          : () {
+              if (!sidebarShown) focus.toggleSidebar(tier);
+              SidebarFind.show();
+            },
+    ),
+    // An app view's Tabs, as a browser's tabs: the catalog's own keys
+    // (AppTabsKeys), listed here so the ⌘-hold list shows them.
+    WorkbenchCommand(
+      id: 'next-tab',
+      title: 'Next Tab',
+      keys: const SingleActivator(
+        LogicalKeyboardKey.bracketRight,
+        meta: true,
+        shift: true,
+      ),
+      run: appTabs ? () => AppTabsKeys.step(1) : null,
+      boundHere: false,
+    ),
+    WorkbenchCommand(
+      id: 'previous-tab',
+      title: 'Previous Tab',
+      keys: const SingleActivator(
+        LogicalKeyboardKey.bracketLeft,
+        meta: true,
+        shift: true,
+      ),
+      run: appTabs ? () => AppTabsKeys.step(-1) : null,
+      boundHere: false,
     ),
     // The person's pinned agents: ⌘1 to ⌘9 open the
     // first nine, named, as clicking a pin does. Only the pins there are:
@@ -419,7 +469,8 @@ class _WorkbenchShortcutsState extends State<WorkbenchShortcuts> {
   @override
   Widget build(BuildContext context) => CallbackShortcuts(
     bindings: {
-      for (final command in widget.commands) command.keys: ?command.run,
+      for (final command in widget.commands)
+        if (command.boundHere) command.keys: ?command.run,
       const SingleActivator(LogicalKeyboardKey.escape): ?widget.escape,
     },
     child: FocusScope(node: _scope, autofocus: true, child: widget.child),

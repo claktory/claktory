@@ -89,8 +89,14 @@ fn profiles() -> PathBuf {
 /// A Mac's runner run as the one running it, with nothing proved before
 /// Chrome starts: only in a debug build (never one that ships), and only
 /// when CLAKTORY_BROWSER_UNCONTAINED=1 says so, for its tests.
+#[cfg(all(debug_assertions, target_os = "macos"))]
 pub(crate) fn uncontained() -> bool {
-    cfg!(all(debug_assertions, target_os = "macos")) && std::env::var("CLAKTORY_BROWSER_UNCONTAINED").is_ok_and(|value| value == "1")
+    std::env::var("CLAKTORY_BROWSER_UNCONTAINED").is_ok_and(|value| value == "1")
+}
+
+#[cfg(not(all(debug_assertions, target_os = "macos")))]
+pub(crate) const fn uncontained() -> bool {
+    false
 }
 
 /// The live view of a session's screen: captured from the private screen

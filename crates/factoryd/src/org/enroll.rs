@@ -15,6 +15,10 @@
 //!   waits for an admin.
 //! - A person has so many devices at most; past the first, a device may
 //!   wait for approval, as `admission.devices` says.
+//!
+//! `org.status`: a device asks again how it stands, with no new proof: a
+//! waiting one learns it was let in, an admitted one gets a fresh pass and
+//! the Claktories it may enter now.
 
 use std::sync::Arc;
 
@@ -80,8 +84,19 @@ struct Enroll {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Enrolled {
-    /// In: its pass, and the Claktories the person has grants on.
-    Admitted { pass: String, places: Vec<String> },
+    /// In: its pass, and the Claktories the person has grants on, with
+    /// their names as the directory gives them.
+    Admitted {
+        pass: String,
+        places: Vec<String>,
+        #[serde(default)]
+        names: std::collections::BTreeMap<String, String>,
+        /// What each place is in the organization, as the directory says:
+        /// a device lists the org Claktory, where its person is an admin,
+        /// apart from the others.
+        #[serde(default)]
+        roles: std::collections::BTreeMap<String, feed::ListedRole>,
+    },
     /// Waiting for an admin, or for approval.
     Waiting,
 }
@@ -94,6 +109,92 @@ fn now() -> i64 {
 pub(crate) fn serve(factory: &Factory) {
     let method: link::Method = Arc::new(|factory, caller, _, body| Box::pin(async move { enroll(&factory, &caller, &body).await }));
     link::serve_method(factory, "org.enroll", Served { need: link::Need::Unproven, method });
+    // Held to enrolling's limits: a key no one lists may ask too, since
+    // a waiting one must learn it was let in.
+    let method: link::Method = Arc::new(|factory, caller, _, _| Box::pin(async move { status(&factory, &caller) }));
+    link::serve_method(factory, "org.status", Served { need: link::Need::Unproven, method });
+}
+
+/// The org Claktory's membership, for the methods only it serves.
+fn on_the_org_claktory(factory: &Factory) -> Result<feed::Membership, Refusal> {
+    feed::membership(factory)
+        .filter(|membership| membership.role == Role::Org)
+        .ok_or_else(|| refused("not_here", "This isn't the organization's Claktory."))
+}
+
+/// The device key a request was signed with, with or without a pass.
+fn device_of(caller: &Caller) -> Result<Key, Refusal> {
+    match (&caller.principal, &caller.device) {
+        (Principal::Device { key, .. }, _) | (_, Some(Principal::Device { key, .. })) => Ok(*key),
+        _ => Err(refused("bad_request", "")),
+    }
+}
+
+fn later(message: String) -> Refusal {
+    Refusal { status: claktory_link::envelope::Status::Later, code: "later".to_owned(), message }
+}
+
+/// `org.status`: how the device asking stands now.
+fn status(factory: &Arc<Factory>, caller: &Caller) -> Result<Vec<u8>, Refusal> {
+    let membership = on_the_org_claktory(factory)?;
+    let device = device_of(caller)?;
+    let documents = feed::documents(factory);
+    let held = documents.iter().find(|document| document.topic == "people" && document.scope == Scope::Everyone);
+    let people: People = held.and_then(|document| serde_json::from_value(document.body.clone()).ok()).unwrap_or_default();
+    if people.revoked_devices.contains(&device.hex()) {
+        return Err(refused("revoked", "This device was removed from the organization."));
+    }
+    let listed = people.people.iter().find(|person| person.devices.iter().any(|listed| listed.key == device.hex()));
+    let Some(person) = listed else {
+        if feed::is_waiting(factory, &device) {
+            return Ok(serde_json::to_vec(&Enrolled::Waiting).unwrap_or_default());
+        }
+        return Err(refused("not_admitted", "This device isn't one the organization admits."));
+    };
+    let principal = Principal::org_person(&person.email, membership.org).map_err(|_| refused("not_admitted", ""))?;
+    let version = held.map(|document| document.version).unwrap_or_default();
+    let pass = issue(factory, &membership, &device, &person.email, &person.sub, version)?;
+    Ok(serde_json::to_vec(&admitted(&documents, &principal, pass)).unwrap_or_default())
+}
+
+/// A pass for `device`, as `email` (Google account `sub`), from the
+/// `people` document's version `serial`.
+fn issue(factory: &Factory, membership: &feed::Membership, device: &Key, email: &str, sub: &str, serial: u64) -> Result<String, Refusal> {
+    let org_key = factory.vault.organization_key().map_err(|_| later(String::new()))?;
+    let pass = DevicePass {
+        v: 1,
+        org: membership.org.b64(),
+        device: device.hex(),
+        person: email.to_owned(),
+        sub: sub.to_owned(),
+        iat: now(),
+        exp: None,
+        serial,
+    };
+    Ok(pass.issue(&org_key))
+}
+
+/// The answer for `person`'s device, admitted with `pass`.
+fn admitted(documents: &[claktory_link::document::Document], person: &Principal, pass: String) -> Enrolled {
+    let grants: Vec<Grants> = documents
+        .iter()
+        .filter(|document| document.topic == "grants")
+        .filter_map(|document| serde_json::from_value(document.body.clone()).ok())
+        .collect();
+    let places = places_of(person, &grants);
+    let directory: feed::Directory = documents
+        .iter()
+        .find(|document| document.topic == "directory" && document.scope == Scope::Everyone)
+        .and_then(|document| serde_json::from_value(document.body.clone()).ok())
+        .unwrap_or_default();
+    let listed: Vec<_> = directory.places.into_iter().filter(|listed| places.contains(&listed.id)).collect();
+    let roles = listed.iter().map(|listed| (listed.id.clone(), listed.role)).collect();
+    let names = listed
+        .into_iter()
+        .filter(|listed| !listed.name.is_empty())
+        .map(|listed| (listed.id, listed.name))
+        .collect();
+    Enrolled::Admitted { pass, places, names, roles }
 }
 
 fn refused(code: &str, message: &str) -> Refusal {
@@ -101,14 +202,9 @@ fn refused(code: &str, message: &str) -> Refusal {
 }
 
 async fn enroll(factory: &Arc<Factory>, caller: &Caller, body: &[u8]) -> Result<Vec<u8>, Refusal> {
-    let Some(membership) = feed::membership(factory).filter(|membership| membership.role == Role::Org) else {
-        return Err(refused("not_here", "This isn't the organization's Claktory."));
-    };
+    let membership = on_the_org_claktory(factory)?;
     // A device enrolls with its own key, with or without a pass already.
-    let device = match (&caller.principal, &caller.device) {
-        (Principal::Device { key, .. }, _) | (_, Some(Principal::Device { key, .. })) => *key,
-        _ => return Err(refused("bad_request", "")),
-    };
+    let device = device_of(caller)?;
     let asked: Enroll = serde_json::from_slice(body).map_err(|_| refused("bad_request", ""))?;
     let here = Place::Claktory(membership.publisher);
     let documents = feed::documents(factory);
@@ -194,29 +290,9 @@ async fn enroll(factory: &Arc<Factory>, caller: &Caller, body: &[u8]) -> Result<
         return Ok(serde_json::to_vec(&Enrolled::Waiting).unwrap_or_default());
     }
     let body = serde_json::to_value(&people).map_err(|_| refused("internal", ""))?;
-    let version = feed::publish(factory, "people", Scope::Everyone, body).map_err(|message| Refusal {
-        status: claktory_link::envelope::Status::Later,
-        code: "later".to_owned(),
-        message,
-    })?;
-    let org_key = factory.vault.organization_key().map_err(|_| Refusal {
-        status: claktory_link::envelope::Status::Later,
-        code: "later".to_owned(),
-        message: String::new(),
-    })?;
-    let pass = DevicePass {
-        v: 1,
-        org: membership.org.b64(),
-        device: device.hex(),
-        person: proof.email.clone(),
-        sub: proof.sub.clone(),
-        iat: now(),
-        exp: None,
-        serial: version,
-    }
-    .issue(&org_key);
-    let places = places_of(&person, &grants);
-    Ok(serde_json::to_vec(&Enrolled::Admitted { pass, places }).unwrap_or_default())
+    let version = feed::publish(factory, "people", Scope::Everyone, body).map_err(later)?;
+    let pass = issue(factory, &membership, &device, &proof.email, &proof.sub, version)?;
+    Ok(serde_json::to_vec(&admitted(&feed::documents(factory), &person, pass)).unwrap_or_default())
 }
 
 /// The Claktories `person` holds a grant on, by endpoint.

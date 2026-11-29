@@ -215,13 +215,13 @@ pub(crate) fn read(path: &Path, homes: &[PathBuf]) -> Result<Opened, VaultError>
 
 /// An open file's device, inode and how many names it has.
 #[cfg(unix)]
-fn identity(_file: &std::fs::File, meta: &std::fs::Metadata) -> std::io::Result<(u64, u64, u64)> {
+pub(crate) fn identity(_file: &std::fs::File, meta: &std::fs::Metadata) -> std::io::Result<(u64, u64, u64)> {
     Ok((meta.dev(), meta.ino(), meta.nlink()))
 }
 
 /// On Windows: its volume, its index there and how many names it has.
 #[cfg(windows)]
-fn identity(file: &std::fs::File, _meta: &std::fs::Metadata) -> std::io::Result<(u64, u64, u64)> {
+pub(crate) fn identity(file: &std::fs::File, _meta: &std::fs::Metadata) -> std::io::Result<(u64, u64, u64)> {
     let identity = crate::windows::fs::identity_of(file)?;
     Ok((identity.volume, identity.index, identity.links))
 }
@@ -242,7 +242,7 @@ fn named(path: &Path, _meta: &std::fs::Metadata) -> (u64, u64) {
 /// swapped in after `no_links` looked: what's opened is the file at this
 /// very path.
 #[cfg(unix)]
-fn open_walked(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_walked(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     let open = |dir: Option<&OwnedFd>, name: &std::ffi::CStr, flags: libc::c_int| -> std::io::Result<OwnedFd> {
@@ -281,7 +281,7 @@ fn open_walked(path: &Path) -> std::io::Result<std::fs::File> {
 /// On Windows, through no junction, symbolic link or mount point, each
 /// folder held so it can't be swapped meanwhile (`windows::fs::open_walked`).
 #[cfg(windows)]
-fn open_walked(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_walked(path: &Path) -> std::io::Result<std::fs::File> {
     crate::windows::fs::open_walked(path)
 }
 

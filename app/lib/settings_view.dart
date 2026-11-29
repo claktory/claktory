@@ -1129,6 +1129,10 @@ List<SettingsSection> settingsSectionsOf(
         SettingEntry('Memory'),
         SettingEntry('Disk'),
         SettingEntry('Processors', words: ['CPU']),
+        SettingEntry(
+          'Keep free for build caches',
+          words: ['disk space', 'free space', 'floor'],
+        ),
         SettingEntry('Build caches'),
       ],
       children: [_ResourceAlerts(workspace: workspace)],
@@ -1655,7 +1659,10 @@ class _PhoneSectionListState extends State<_PhoneSectionList> {
   }
 
   @override
-  Widget build(BuildContext context) => ListView(
+  // Every row laid out, not only those near the screen: a section has only
+  // a few, and a link to one far down (the drawer's update row to Version
+  // at the largest text) finds it there to scroll to.
+  Widget build(BuildContext context) => SingleChildScrollView(
     controller: _scroll,
     padding: const EdgeInsets.fromLTRB(
       Touch.gutter,
@@ -1663,19 +1670,22 @@ class _PhoneSectionListState extends State<_PhoneSectionList> {
       Touch.gutter,
       Space.xl,
     ),
-    children: [
-      // Each selectable where the pointer is at any zoom.
-      for (final child in <Widget>[
-        for (final child in widget.children) ...[
-          child,
-          const SizedBox(height: Space.s),
-        ],
-      ])
-        ScrolledSelection(
-          key: child.key == null ? null : ValueKey(child.key),
-          child: child,
-        ),
-    ],
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // Each selectable where the pointer is at any zoom.
+        for (final child in <Widget>[
+          for (final child in widget.children) ...[
+            child,
+            const SizedBox(height: Space.s),
+          ],
+        ])
+          ScrolledSelection(
+            key: child.key == null ? null : ValueKey(child.key),
+            child: child,
+          ),
+      ],
+    ),
   );
 }
 
@@ -2126,7 +2136,8 @@ class _ResourceAlertsState extends State<_ResourceAlerts> with SettingRequests {
   void _save(UpdateSettings update) =>
       run(() => AppScope.of(context).updateSettings(update));
 
-  void _invalid() => setState(() => failure = 'Enter a whole number.');
+  void _invalid() =>
+      setState(() => failure = 'Enter a whole number, 0 or more.');
 
   @override
   Widget build(BuildContext context) {
@@ -2174,12 +2185,24 @@ class _ResourceAlertsState extends State<_ResourceAlerts> with SettingRequests {
           onSave: (values) => _save(UpdateSettings(cpuPercent: values[0])),
         ),
         _Threshold(
+          label: 'Keep free for build caches',
+          parts: [(settings.buildCacheFloorGb.round(), 'GB')],
+          lead: 'At least',
+          note:
+              'Claktory trims build caches only when less than this is '
+              'free. 0 means never.',
+          onInvalid: _invalid,
+          onSave: (values) =>
+              _save(UpdateSettings(buildCacheFloorGb: values[0].toDouble())),
+        ),
+        _Threshold(
           label: 'Build caches',
           parts: [(settings.buildCacheGb.round(), 'GB each')],
           lead: 'Up to',
           note:
-              'When one grows past this, Claktory clears it while nothing\'s '
-              'using it. 0 means never.',
+              'When less than the space kept free is left, Claktory trims '
+              "a cache past this size while nothing's using it. 0 means "
+              'never.',
           onInvalid: _invalid,
           onSave: (values) =>
               _save(UpdateSettings(buildCacheGb: values[0].toDouble())),

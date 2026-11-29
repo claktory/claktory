@@ -65,6 +65,10 @@ impl pipe_link::Store for TestStore {
         record(factory, Event::Received { pipe: pipe.to_owned(), message });
         Ok(())
     }
+    fn leaving(&self, _factory: &Arc<Factory>, _pipe: &str, _msg_id: &str, _text: &str, _files: &[&[u8]]) -> pipe_link::Leave {
+        pipe_link::Leave::Go
+    }
+    fn unreadable(&self, _factory: &Arc<Factory>, _pipe: &str, _msg_id: &str) {}
     fn delivered(&self, factory: &Arc<Factory>, pipe: &str, msg_id: &str) {
         record(factory, Event::Delivered { pipe: pipe.to_owned(), msg_id: msg_id.to_owned() });
     }
@@ -203,18 +207,14 @@ async fn two_claktories_pair_approve_and_talk_through_a_pipe() {
     assert_eq!(from_a, peer.endpoint_id);
 
     // A message with a file, signed, delivered once, acked.
-    let report = dir_a.join("report.txt");
-    std::fs::write(&report, b"all green").expect("written");
     let message = Outgoing {
         msg_id: "m1".to_owned(),
         via: Via::Agent { name: "Lea".into(), role: "Copywriter".into() },
         text: "the launch report".to_owned(),
-        files: vec![OutFile { name: "report.txt".into(), path: report.clone() }],
+        files: vec![OutFile { name: "report.txt".into(), bytes: b"all green".to_vec() }],
         sends_only: false,
     };
     assert_eq!(pipe_link::send(&a, "p-a", message).expect("queued"), 1);
-    // The queue holds the bytes: the file may go at once.
-    std::fs::remove_file(&report).expect("removed");
     let got = wait_for(&b, |event| match event {
         Event::Received { pipe, message } if pipe == "p-b" => Some(message.clone()),
         _ => None,

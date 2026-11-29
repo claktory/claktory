@@ -777,13 +777,27 @@ pub fn pair(home: &Home, name: &str) -> Result<(String, Device), RemoteError> {
 /// name>&e=<endpoint id>&color=<its color>`, then `&r=<relay URL>` for each
 /// relay and `&a=<ip:port>` for each address it can be dialled at directly,
 /// percent-encoded.
-pub fn pairing_code(token: &str, endpoint_id: &str, relays: &[String], addresses: &[SocketAddr], claktory: &Identity) -> String {
+pub fn pairing_code(
+    token: &str,
+    endpoint_id: &str,
+    relays: &[String],
+    addresses: &[SocketAddr],
+    lookup: &claktory_lookup::Lookup,
+    claktory: &Identity,
+) -> String {
     let mut code = format!("factory://?t={token}&name={}&e={endpoint_id}&color={}", encode(&claktory.name), encode(&claktory.color));
     for relay in relays {
         code.push_str(&format!("&r={}", encode(relay)));
     }
     for address in addresses {
         code.push_str(&format!("&a={}", encode(&address.to_string())));
+    }
+    // n0's, the default, goes unsaid, so a code reads as before. A device
+    // signs its requests to a lookup of one's own whatever it asks.
+    match lookup {
+        claktory_lookup::Lookup::N0 => {}
+        claktory_lookup::Lookup::None => code.push_str("&l=none"),
+        claktory_lookup::Lookup::Url { url, .. } => code.push_str(&format!("&l={}", encode(url.as_str()))),
     }
     code
 }
@@ -871,9 +885,9 @@ pub(crate) fn key_seed(home: &Home) -> String {
 /// second.
 pub fn pair_offline(home: &Home, name: &str) -> Result<(String, Device), RemoteError> {
     let endpoint_id = secret_key(home)?.public().to_string();
-    let relays = remote_config(home)?.map(|remote| remote.relays).unwrap_or_default();
+    let (relays, lookup) = remote_config(home)?.map(|remote| (remote.relays, remote.lookup)).unwrap_or_default();
     let (token, device) = pair(home, name)?;
-    Ok((pairing_code(&token, &endpoint_id, &relays, &[], &identity(home)), device))
+    Ok((pairing_code(&token, &endpoint_id, &relays, &[], &lookup, &identity(home)), device))
 }
 
 /// Why `factoryd pair --show-code` may not print a code here; None when it
@@ -1364,8 +1378,13 @@ impl EndpointHooks for Gate {
         if !admitted {
             tracing::warn!(endpoint = %connection.remote_id(), "turned away a device that isn't paired");
             let id = connection.remote_id().to_string();
-            if device_removed(&self.home, &id) {
-                crate::activity::removed_knocked(&self.factory, &id);
+            // On a Claktory in an organization, no device is paired: one
+            // its organization revoked has a row of its own.
+            match self.factory.upgrade().and_then(|factory| crate::org::members::revoked(&factory, &id)) {
+                Some(true) => crate::activity::revoked_knocked(&self.factory, &id),
+                Some(false) => {}
+                None if device_removed(&self.home, &id) => crate::activity::removed_knocked(&self.factory, &id),
+                None => {}
             }
         }
         async move {
@@ -1379,12 +1398,15 @@ impl EndpointHooks for Gate {
 }
 
 /// What the tunnel should be.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Wanted {
     /// Remote access: on every address, with relays; else 127.0.0.1 only.
     on: bool,
-    /// config.json's relays; empty for the default ones.
+    /// config.json's relays; empty for the default ones, and in an
+    /// organization, whose relays the tunnel follows as they change.
     relays: Vec<String>,
+    /// Where it publishes and looks up addresses (`lookup_plan`).
+    lookup: claktory_lookup::Lookup,
 }
 
 /// The tunnel is two endpoints with the same key. One answers on 127.0.0.1
@@ -1402,6 +1424,8 @@ struct Tunnel {
     relays: Vec<RelayConfig>,
     /// Relays it no longer uses, kept until then (`RELAY_GRACE`).
     retiring: Vec<(RelayUrl, Instant)>,
+    /// The remote endpoint's lookup now.
+    lookup: claktory_lookup::Lookup,
     /// What failed to start last, so it isn't tried every second.
     failed: Option<Wanted>,
 }
@@ -2066,6 +2090,7 @@ struct Shown {
     endpoint_id: String,
     relays: Vec<String>,
     custom_relays: bool,
+    lookup: claktory_lookup::Lookup,
     home_relay: String,
     relay_connected: bool,
     /// How each connected device's connection travels, by its id.
@@ -2403,7 +2428,7 @@ impl Factory {
             Ok(Some(_)) => match crate::org::members::check(self, &peer.endpoint_id, knock.org_pass) {
                 Ok(member) => {
                     let device = Device {
-                        id: format!("org-{}", peer.endpoint_id),
+                        id: crate::org::members::device_id(&peer.endpoint_id),
                         name: member.label(),
                         endpoint_id: peer.endpoint_id.clone(),
                         app_kind: knock.kind as i32,
@@ -2414,7 +2439,15 @@ impl Factory {
                         self.recheck_members_at(expires);
                     }
                     let connected = self.session(device, &peer.endpoint_id, String::new(), knock.platform, knock.org_pass);
-                    return Some(Authorized::Member(connected, member));
+                    // Checked again once it's registered, so documents that
+                    // came in between, and found no session, can't be missed.
+                    match crate::org::members::check(self, &peer.endpoint_id, knock.org_pass) {
+                        Ok(_) => return Some(Authorized::Member(connected, member)),
+                        Err(refused) => {
+                            drop(connected);
+                            refused.error()
+                        }
+                    }
                 }
                 Err(refused) => {
                     tracing::info!(endpoint = %peer.endpoint_id, ?refused, "turned away a device of the organization's");
@@ -2792,11 +2825,38 @@ impl Factory {
     /// with the four digits the person read off it (#352 P4, Fugo): a wrong
     /// number is refused, and the third wrong one turns the device away.
     pub async fn approve_device(&self, asker: &Asker, id: &str, number: &str) -> Result<(), RequestError> {
+        self.check_device_number(id, number).await?;
+        let known = devices(&self.home).map_err(|error| RequestError::Remote(error.to_string()))?;
+        let allower = self.allower(asker, &known);
+        let replaced = match settle(&self.home, id, Ok(&allower)) {
+            Ok((device, replaced)) => {
+                tracing::info!(device = %device.id, by = %device.allowed_by, confirmed = device.allow_confirmed, replaced = replaced.len(), "a device was allowed");
+                replaced
+            }
+            Err(RemoteError::NotWaiting(id)) => return Err(RequestError::UnknownDevice(id)),
+            Err(error) => return Err(RequestError::Remote(error.to_string())),
+        };
+        match take_allow_alert(&self.home, id) {
+            Ok(Some(allowed)) => self.alert_allowed(&allowed),
+            Ok(None) => {}
+            Err(error) => tracing::error!(%error, device = %id, "could not tell the person's devices of an allow"),
+        }
+        self.remote.pairing.notify_waiters();
+        // Their key is the one just let in: its tunnel stays.
+        self.forget_devices(&replaced, false).await;
+        self.refresh_remote();
+        Ok(())
+    }
+
+    /// Whether `number` is the one the device waiting with `id` shows, as
+    /// ApproveDevice checks it, also before an Allow is held for Undo, so a
+    /// wrong one is refused at once: it counts as a try, and the third turns
+    /// the device away.
+    pub(crate) async fn check_device_number(&self, id: &str, number: &str) -> Result<(), RequestError> {
         // As the devices file has it now, not as last shown: a code that
         // just ran out isn't waiting any more.
         let now = now_ms();
         let known = devices(&self.home).map_err(|error| RequestError::Remote(error.to_string()))?;
-        let allower = self.allower(asker, &known);
         let Some(device) = known.into_iter().find(|device| device.id == id && device.is_pending(now)) else {
             return Err(RequestError::UnknownDevice(id.to_owned()));
         };
@@ -2826,23 +2886,6 @@ impl Factory {
             return Err(RequestError::Remote(format!("That's not the number {name} shows. {tries}.")));
         }
         lock(&self.remote.wrong_numbers).remove(id);
-        let replaced = match settle(&self.home, id, Ok(&allower)) {
-            Ok((device, replaced)) => {
-                tracing::info!(device = %device.id, by = %device.allowed_by, confirmed = device.allow_confirmed, replaced = replaced.len(), "a device was allowed");
-                replaced
-            }
-            Err(RemoteError::NotWaiting(id)) => return Err(RequestError::UnknownDevice(id)),
-            Err(error) => return Err(RequestError::Remote(error.to_string())),
-        };
-        match take_allow_alert(&self.home, id) {
-            Ok(Some(allowed)) => self.alert_allowed(&allowed),
-            Ok(None) => {}
-            Err(error) => tracing::error!(%error, device = %id, "could not tell the person's devices of an allow"),
-        }
-        self.remote.pairing.notify_waiters();
-        // Their key is the one just let in: its tunnel stays.
-        self.forget_devices(&replaced, false).await;
-        self.refresh_remote();
         Ok(())
     }
 
@@ -3069,6 +3112,7 @@ impl Factory {
         let relays = self.lock().config.remote.as_ref().map(|remote| remote.relays.clone()).unwrap_or_default();
         let on = remote_on(&devices, now) || self.account_open();
         let plan = if on { self.relay_plan() } else { Vec::new() };
+        let (lookup, _) = self.lookup_plan();
         let endpoint = lock(&self.remote.endpoint).clone();
         let (home_relay, relay_connected) = match &endpoint {
             Some(endpoint) if on => {
@@ -3098,6 +3142,7 @@ impl Factory {
                 on,
                 relays: plan,
                 custom_relays: !relays.is_empty(),
+                lookup,
                 home_relay,
                 relay_connected,
                 paths,
@@ -3126,6 +3171,14 @@ impl Factory {
     }
 
     /// The Workspace's remote access.
+    /// Tests: remote access as the Workspace shows it, before any grant
+    /// cuts it (on a Claktory in an organization, no one is shown it).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn remote_access_for_test(&self) -> v1::RemoteAccess {
+        self.remote_view(&self.lock())
+    }
+
     pub(crate) fn remote_view(&self, inner: &Inner) -> v1::RemoteAccess {
         let owner = crate::account::owner(self, &inner.config.account);
         let shown = lock(&self.remote.shown).clone();
@@ -3225,6 +3278,7 @@ impl Factory {
             endpoint_id: shown.endpoint_id,
             relays: shown.relays,
             custom_relays: shown.custom_relays,
+            lookup: Some(lookup_shown(&shown.lookup)),
             home_relay: shown.home_relay,
             relay_connected: shown.relay_connected,
             allow_notices,
@@ -3351,6 +3405,9 @@ impl Factory {
     /// (`default_relays`) while it's signed in to claktory.com, and n0's
     /// public ones while it isn't (#450).
     pub(crate) fn relay_plan(&self) -> Vec<String> {
+        if self.in_organization() {
+            return crate::link::reached_through(self).0;
+        }
         let configured = self.lock().config.remote.as_ref().map(|remote| remote.relays.clone()).unwrap_or_default();
         if !configured.is_empty() {
             configured
@@ -3358,6 +3415,25 @@ impl Factory {
             self.default_relays()
         } else {
             self.public_relays()
+        }
+    }
+
+    /// Whether this Claktory is in an organization, or can't tell (which
+    /// one can't be read): its tunnel is then reached only as its
+    /// organization's directory says, never through n0's lookup, config.json's
+    /// relays or with claktory.com's relay token.
+    fn in_organization(&self) -> bool {
+        !matches!(crate::feed::pinned(self), Ok(None))
+    }
+
+    /// Where the tunnel publishes and looks up addresses: its
+    /// organization's lookup on a Claktory in one (none until its directory
+    /// names one), else config.json's; and whether it's the organization's.
+    pub(crate) fn lookup_plan(&self) -> (claktory_lookup::Lookup, bool) {
+        if self.in_organization() {
+            (crate::link::reached_through(self).1, true)
+        } else {
+            (self.lock().config.remote.as_ref().map(|remote| remote.lookup.clone()).unwrap_or_default(), false)
         }
     }
 
@@ -3374,7 +3450,9 @@ impl Factory {
     /// Claktory's relay token for the tunnel key `endpoint_id`, if it has
     /// one, and every other relay without.
     fn relay_configs(&self, endpoint_id: &str) -> Result<Vec<RelayConfig>, iroh::RelayUrlParseError> {
-        let token = crate::account::relay_token::current(self, endpoint_id);
+        // A Claktory in an organization gives its relays no token, even
+        // one its directory names Claktory's.
+        let token = if self.in_organization() { None } else { crate::account::relay_token::current(self, endpoint_id) };
         self.relay_plan()
             .iter()
             .map(|relay| {
@@ -3415,7 +3493,8 @@ impl Factory {
     /// dialled at.
     async fn code_with(self: &Arc<Self>, token: &str) -> Result<String, RequestError> {
         let (endpoint, relays, addresses) = self.reachable().await?;
-        Ok(pairing_code(token, &endpoint.id().to_string(), &relays, &addresses, &self.identity()))
+        let (lookup, _) = self.lookup_plan();
+        Ok(pairing_code(token, &endpoint.id().to_string(), &relays, &addresses, &lookup, &self.identity()))
     }
 
     /// The endpoint other machines reach, once remote access is on (as what
@@ -3629,6 +3708,23 @@ impl Factory {
         }
     }
 
+    /// Sets where the tunnel publishes and looks up addresses, in
+    /// config.json's `remote.lookup`; refused on a Claktory in an
+    /// organization, whose organization sets it.
+    pub async fn set_lookup(&self, lookup: &v1::Lookup) -> Result<(), RequestError> {
+        if self.in_organization() {
+            return Err(RequestError::Remote(LOOKUP_IS_THE_ORGANIZATIONS.to_owned()));
+        }
+        let lookup = lookup_set(lookup)?;
+        self.edit_config(|config| {
+            let mut remote = config.remote.take().unwrap_or_default();
+            remote.lookup = lookup;
+            config.remote = (remote != RemoteConfig::default()).then_some(remote);
+            Ok(())
+        })
+        .await
+    }
+
     /// Sets the relays the tunnel uses, in config.json's `remote.relays`;
     /// none for the default ones.
     pub async fn set_relays(&self, relays: &[String]) -> Result<(), RequestError> {
@@ -3640,6 +3736,38 @@ impl Factory {
             Ok(())
         })
         .await
+    }
+}
+
+/// Why the lookup can't be set on a Claktory in an organization.
+const LOOKUP_IS_THE_ORGANIZATIONS: &str = "Your organization sets where this Claktory can be looked up.";
+
+/// `lookup` as the Workspace shows it.
+fn lookup_shown(lookup: &claktory_lookup::Lookup) -> v1::Lookup {
+    use v1::lookup::Kind;
+    let kind = match lookup {
+        claktory_lookup::Lookup::N0 => Kind::N0(true),
+        claktory_lookup::Lookup::None => Kind::None(true),
+        claktory_lookup::Lookup::Url { url, sign } => Kind::Url(v1::LookupUrl { url: url.to_string(), sign: *sign }),
+    };
+    v1::Lookup { kind: Some(kind) }
+}
+
+/// The lookup SetRemoteAccess asks for, or why it can't be one.
+fn lookup_set(lookup: &v1::Lookup) -> Result<claktory_lookup::Lookup, RequestError> {
+    use v1::lookup::Kind;
+    let invalid = |why: String| RequestError::Account(v1::ErrorCode::InvalidRequest, why);
+    match &lookup.kind {
+        Some(Kind::N0(_)) => Ok(claktory_lookup::Lookup::N0),
+        Some(Kind::None(_)) => Ok(claktory_lookup::Lookup::None),
+        Some(Kind::Url(v1::LookupUrl { url, sign })) => {
+            let url: url::Url = url.trim().parse().map_err(|_| invalid(format!("\"{url}\" isn't a URL.")))?;
+            if !claktory_lookup::allowed(&url) {
+                return Err(invalid(format!("\"{url}\" {}.", crate::config::NOT_A_LOOKUP)));
+            }
+            Ok(claktory_lookup::Lookup::Url { url, sign: *sign })
+        }
+        None => Err(invalid("Choose where this Claktory can be looked up.".to_owned())),
     }
 }
 
@@ -3761,19 +3889,30 @@ fn sync_tunnel(factory: &Arc<Factory>) -> std::pin::Pin<Box<dyn Future<Output = 
             tracing::error!(%error, "could not read the paired devices");
             lock(&factory.remote.shown).devices.clone()
         });
-        let relays = factory.lock().config.remote.as_ref().map(|remote| remote.relays.clone()).unwrap_or_default();
+        let relays = if factory.in_organization() {
+            Vec::new()
+        } else {
+            factory.lock().config.remote.as_ref().map(|remote| remote.relays.clone()).unwrap_or_default()
+        };
+        let (lookup, _) = factory.lookup_plan();
         let waiting = factory.remote.waiting.load(Ordering::Relaxed) > 0;
         let pipes = factory.remote.pipes.wants_tunnel(now_ms()) || factory.dm_link.wants_tunnel() || factory.links.wants_tunnel();
         let open = factory.account_open();
         let computers = factory.computers.wants_tunnel(factory);
-        let wanted = Wanted { on: remote_on(&devices, now_ms()) || waiting || pipes || open || computers, relays };
+        let wanted = Wanted { on: remote_on(&devices, now_ms()) || waiting || pipes || open || computers, relays, lookup };
+        let tests_n0 = lock(&factory.remote.network).is_some();
         let mut tunnel = factory.remote.tunnel.lock().await;
+        // Tests' stand-in for n0's lookup is set up as the endpoint starts:
+        // moving to or from it starts the endpoint again.
+        let lookup_follows = tunnel.lookup == wanted.lookup
+            || !(tests_n0 && (tunnel.lookup == claktory_lookup::Lookup::N0 || wanted.lookup == claktory_lookup::Lookup::N0));
         let remote_as_wanted = match &tunnel.remote {
-            Some((relays, ..)) => wanted.on && *relays == wanted.relays,
+            Some((relays, ..)) => wanted.on && *relays == wanted.relays && lookup_follows,
             None => !wanted.on,
         };
         if tunnel.local.is_some() && remote_as_wanted {
             follow_relays(factory, &mut tunnel).await;
+            follow_lookup(&mut tunnel, &wanted.lookup);
             return;
         }
         if tunnel.failed.as_ref() == Some(&wanted) {
@@ -3828,6 +3967,7 @@ fn sync_tunnel(factory: &Arc<Factory>) -> std::pin::Pin<Box<dyn Future<Output = 
                         tunnel.remote = Some((wanted.relays.clone(), endpoint, accept));
                         tunnel.relays = relays;
                         tunnel.retiring.clear();
+                        tunnel.lookup = wanted.lookup.clone();
                     }
                     Err(error) => failed = Some(error),
                 }
@@ -3890,6 +4030,22 @@ async fn follow_relays(factory: &Arc<Factory>, tunnel: &mut Tunnel) {
     }
 }
 
+/// Puts `wanted` in place of the remote endpoint's lookup while it runs:
+/// what it published goes to the new one, and nothing more to the old.
+fn follow_lookup(tunnel: &mut Tunnel, wanted: &claktory_lookup::Lookup) {
+    let Some((_, endpoint, _)) = &tunnel.remote else { return };
+    if tunnel.lookup == *wanted {
+        return;
+    }
+    match claktory_lookup::apply(endpoint, wanted, claktory_lookup::Role::PublishAndResolve) {
+        Ok(()) => {
+            tracing::info!(lookup = ?wanted, "the tunnel uses another lookup");
+            tunnel.lookup = wanted.clone();
+        }
+        Err(error) => tracing::warn!(%error, "could not change the tunnel's lookup"),
+    }
+}
+
 /// Signed in or out, or a new relay token (#450): what the Workspace shows
 /// now, and the tunnel follows within a second (`follow_relays`).
 pub(crate) fn relay_access_changed(factory: &Arc<Factory>) {
@@ -3909,10 +4065,11 @@ async fn start_local(factory: &Arc<Factory>) -> Result<Endpoint, RemoteError> {
     // Local connections are this machine's whoever is signed in.
     let closed = Arc::new(AtomicBool::new(false));
     let endpoint =
-        bind(factory, &home, key, &Wanted { on: false, relays: Vec::new() }, RelayMap::empty(), None, 0, &pipes, &dms, &closed).await?;
+        bind(factory, &home, key, &Wanted { on: false, ..Wanted::default() }, RelayMap::empty(), None, 0, &pipes, &dms, &closed).await?;
     #[cfg(feature = "test-hooks")]
     if let Some(port) = loopback_port(&endpoint) {
-        let code = pairing_code("", &endpoint.id().to_string(), &[], &[SocketAddr::from((Ipv4Addr::LOCALHOST, port))], &identity(&home));
+        let loopback = [SocketAddr::from((Ipv4Addr::LOCALHOST, port))];
+        let code = pairing_code("", &endpoint.id().to_string(), &[], &loopback, &claktory_lookup::Lookup::N0, &identity(&home));
         lock(local_codes()).insert(home.root().to_owned(), code);
     }
     Ok(endpoint)
@@ -3978,10 +4135,11 @@ async fn bind(
 ) -> Result<Endpoint, RemoteError> {
     let failed = |error: &dyn std::fmt::Display| RemoteError::Tunnel(error.to_string());
     let builder = |port: u16| -> Result<Builder, RemoteError> {
+        // The lookup goes in once it's bound (`claktory_lookup::apply`),
+        // in place of tests' stand-in for n0's.
         let builder = match (wanted.on, network) {
-            (false, _) => Endpoint::builder(presets::Minimal),
-            (true, None) => Endpoint::builder(presets::N0),
             (true, Some(network)) => (network.lookup)(Endpoint::builder(presets::Minimal)),
+            _ => Endpoint::builder(presets::Minimal),
         };
         let relay_mode = if wanted.on { RelayMode::Custom(relays.clone()) } else { RelayMode::Disabled };
         // On Windows, relay only: a socket on every address would raise the
@@ -4014,18 +4172,24 @@ async fn bind(
         }
         Ok(builder)
     };
+    let looked_up = |endpoint: Endpoint| -> Result<Endpoint, RemoteError> {
+        if wanted.on && !(network.is_some() && wanted.lookup == claktory_lookup::Lookup::N0) {
+            claktory_lookup::apply(&endpoint, &wanted.lookup, claktory_lookup::Role::PublishAndResolve).map_err(|error| failed(&error))?;
+        }
+        Ok(endpoint)
+    };
     // The endpoint before may take a moment to let go of the port.
     let mut tries = 0;
     loop {
         match builder(port)?.bind().await {
-            Ok(endpoint) => return Ok(endpoint),
+            Ok(endpoint) => return looked_up(endpoint),
             Err(_) if port != 0 && tries < 20 => {
                 tries += 1;
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             Err(error) if port != 0 => {
                 tracing::info!(port, %error, "the tunnel's port is taken; it takes another");
-                return builder(0)?.bind().await.map_err(|error| failed(&error));
+                return looked_up(builder(0)?.bind().await.map_err(|error| failed(&error))?);
             }
             Err(error) => return Err(failed(&error)),
         }
@@ -4275,11 +4439,13 @@ fn stats_line(connection: &Connection, endpoint: &str, when: &str) {
 /// A tunnel connection that ended no longer needs closing on unpair.
 impl Factory {
     /// After the links' trust changed (`crate::link::set_trust`): the
-    /// tunnel looks again at whether it should answer, and the
-    /// `claktory-link/1` connections of endpoints no longer trusted close.
+    /// tunnel looks again at whether it should answer, connections cut
+    /// what they're sent to their grants again, and the `claktory-link/1`
+    /// connections of endpoints no longer trusted close.
     pub(crate) fn links_trust_changed(&self) {
         self.remote.wake.notify_one();
         self.recheck_members();
+        crate::grants::changed(self);
         for connections in lock(&self.remote.links).values() {
             for (_, connection) in connections {
                 if connection.alpn() == crate::link::ALPN && !self.links.admits(&connection.remote_id().to_string()) {
@@ -4313,15 +4479,35 @@ impl Factory {
     /// The device whose key is `endpoint_id`, for what it asks beside its
     /// sessions (forwarding a port): a paired device's id, or on a Claktory
     /// in an organization, the device its pass let in, while it's
-    /// connected.
-    pub(crate) fn device_by_key(&self, endpoint_id: &str) -> Option<String> {
+    /// connected and not being turned away, with that pass.
+    pub(crate) fn device_by_key(&self, endpoint_id: &str) -> Option<KeyHolder> {
         match crate::feed::pinned(self) {
-            Ok(None) => paired_device(&self.home, endpoint_id),
-            Ok(Some(_)) => lock(&self.remote.connected)
-                .iter()
-                .find(|(_, sessions)| sessions.iter().any(|session| session.endpoint_id == endpoint_id && !session.org_pass.is_empty()))
-                .map(|(id, _)| id.clone()),
+            Ok(None) => paired_device(&self.home, endpoint_id).map(KeyHolder::Paired),
+            Ok(Some(_)) => lock(&self.remote.connected).iter().find_map(|(id, sessions)| {
+                // One being turned away forwards nothing more.
+                let session = sessions.iter().find(|session| {
+                    session.endpoint_id == endpoint_id && !session.org_pass.is_empty() && lock(&session.refusal).is_none()
+                })?;
+                Some(KeyHolder::Member { device: id.clone(), pass: session.org_pass.clone() })
+            }),
             Err(_) => None,
+        }
+    }
+}
+
+/// A device found by its key (`Factory::device_by_key`).
+pub(crate) enum KeyHolder {
+    /// A paired device's id: the owner's.
+    Paired(String),
+    /// A device of the organization's, connected, and the pass it was let
+    /// in with.
+    Member { device: String, pass: String },
+}
+
+impl KeyHolder {
+    pub(crate) fn device(&self) -> &str {
+        match self {
+            KeyHolder::Paired(device) | KeyHolder::Member { device, .. } => device,
         }
     }
 }
@@ -4445,7 +4631,7 @@ mod tests {
         assert_eq!(decode("Mac%20mini%2F2"), "Mac mini/2");
         assert_eq!(decode("100%"), "100%");
         let claktory = Identity { name: "Lee's Mac".into(), color: "teal".into() };
-        let code = pairing_code("ab", "id", &["https://relay.example/".into()], &["127.0.0.1:7".parse().unwrap()], &claktory);
+        let code = pairing_code("ab", "id", &["https://relay.example/".into()], &["127.0.0.1:7".parse().unwrap()], &claktory_lookup::Lookup::N0, &claktory);
         assert_eq!(code_values(&code, "name").collect::<Vec<_>>(), ["Lee's Mac"]);
         assert_eq!(code_values(&code, "color").collect::<Vec<_>>(), ["teal"]);
         assert_eq!(code_values(&code, "r").collect::<Vec<_>>(), ["https://relay.example/"]);
@@ -4472,7 +4658,7 @@ mod tests {
     #[test]
     fn a_pairing_link_carries_the_code_after_the_hash() {
         let claktory = Identity { name: "Lee's Mac #2".into(), color: "teal".into() };
-        let code = pairing_code("ab", "id", &["https://relay.example/".into()], &["127.0.0.1:7".parse().unwrap()], &claktory);
+        let code = pairing_code("ab", "id", &["https://relay.example/".into()], &["127.0.0.1:7".parse().unwrap()], &claktory_lookup::Lookup::N0, &claktory);
         let link = link_of(&code);
         assert_eq!(link, format!("https://claktory.com/pair#{}", code.strip_prefix("factory://?").unwrap()));
         assert_eq!(link.matches('#').count(), 1, "a # in a value stays encoded: {link}");

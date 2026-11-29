@@ -429,8 +429,11 @@ class ZoomSetting extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            mainAxisSize: MainAxisSize.min,
+          // Actual size goes under the menu where both don't fit.
+          Wrap(
+            spacing: Space.s,
+            runSpacing: Space.xs,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               SizedBox(
                 width: 120,
@@ -443,13 +446,11 @@ class ZoomSetting extends StatelessWidget {
                   onChanged: (level) => unawaited(zoom.set(level)),
                 ),
               ),
-              if ((level - 1).abs() > 0.001) ...[
-                const SizedBox(width: Space.s),
+              if ((level - 1).abs() > 0.001)
                 Button(
                   label: 'Actual size',
                   onPressed: () => unawaited(zoom.actualSize()),
                 ),
-              ],
             ],
           ),
           const SizedBox(height: Space.xs),

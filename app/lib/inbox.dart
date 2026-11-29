@@ -11,6 +11,7 @@ import 'dart:async' show Completer, FutureOr, Timer, unawaited;
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart' show defaultTargetPlatform;
+import 'package:flutter/scheduler.dart' show SchedulerBinding, SchedulerPhase;
 import 'package:flutter/semantics.dart'
     show CustomSemanticsAction, FocusSemanticEvent;
 import 'package:flutter/services.dart';
@@ -25,10 +26,13 @@ import 'account_join.dart'
         joinsWaiting,
         watchJoins;
 import 'app_access_card.dart' show AppAccessCard, appAccessSummary;
-import 'card_answer.dart' show UnderHead;
+import 'computer_request_card.dart'
+    show ComputerRequestCard, computerRequestSummary;
+import 'card_answer.dart' show CardDrafts, UnderHead, cardKey;
 import 'app_grant_card.dart' show AppGrantCard, appGrantSummary;
 import 'approve_elsewhere.dart' show approvesElsewhere;
 import 'ask_card.dart';
+import 'command_card.dart' show CommandRunsShown;
 import 'backend.dart';
 import 'backend_service.dart'
     show
@@ -39,6 +43,8 @@ import 'backend_service.dart'
 import 'browser/browser_view.dart'
     show BrowserScope, BrowserSessionCard, browserAssists;
 import 'browser/session.dart' show browserHost;
+import 'errands/mac_browser.dart'
+    show MacBrowserOfferCard, macBrowserOfferBody, macBrowserOfferTitle;
 import 'characters/character.dart';
 import 'checklist_reply.dart' show showChecklistItem;
 import 'chats.dart' show ChatGlyph, chatTitle, openChat;
@@ -61,7 +67,8 @@ import 'move.dart' show BackendMove, MoveConfirmCard, MoveStatus, moveStatusOf;
 import 'name_role_line.dart';
 import 'needs_you_alerts.dart';
 import 'needs_you_entries.dart';
-import 'needs_you_focus.dart' show focusUrgent, openFocusMode;
+import 'held_answers.dart';
+import 'needs_you_focus.dart' show focusUrgent, heldCopy, openFocusMode;
 import 'needs_you_hold.dart';
 import 'needs_you_history.dart' show NeedsYouHistoryList, NeedsYouTabs;
 import 'pairing.dart' show AllowDeviceCard, deviceCallingItself;
@@ -167,6 +174,11 @@ enum NeedsYouKind {
   /// The Mac can't sleep with its lid closed although Claktory isn't
   /// keeping it awake (KeepAwake.lid_closed STUCK, #371): what fixes it.
   lidStuck,
+
+  /// The one-time offer to run Claktory's browser on the Mac itself
+  /// (MacBrowser.offer): an agent started the browser while it isn't set
+  /// up there; Set up… or Not now, in the card.
+  macBrowserOffer,
 
   /// A place macOS keeps from Claktory Agents (Documents, a volume…)
   /// refused it, with agents working there (ProtectedPlace.needs_you,
@@ -311,6 +323,17 @@ class NeedsYouItem {
       sessionId = '',
       conversationId = '';
 
+  const NeedsYouItem.macBrowserOffer()
+    : kind = NeedsYouKind.macBrowserOffer,
+      agentId = '',
+      chatId = '',
+      pipeId = '',
+      providerId = '',
+      accountId = '',
+      seq = 0,
+      sessionId = '',
+      conversationId = '';
+
   const NeedsYouItem.dmSend(this.agentId, this.conversationId)
     : kind = NeedsYouKind.dmSend,
       chatId = '',
@@ -421,6 +444,7 @@ class NeedsYouItem {
     NeedsYouKind.keepAwake => 'keepAwake',
     NeedsYouKind.backendService => 'backendService',
     NeedsYouKind.lidStuck => 'lidStuck',
+    NeedsYouKind.macBrowserOffer => 'macBrowserOffer',
     NeedsYouKind.protectedPlace => 'protected:$sessionId',
     NeedsYouKind.join => 'join:$sessionId',
     NeedsYouKind.alert => 'alert:$sessionId',
@@ -443,8 +467,20 @@ class NeedsYouItem {
 /// Everything that waits for the person now, agents' cards first in the
 /// sidebar's order, then chats', then pipes', then sign-ins to renew and
 /// locked secrets agents wait for. Archived projects' wait with them, out
-/// of sight, as in the sidebar.
+/// of sight, as in the sidebar. A request whose answer its Claktory holds
+/// for Undo (Workspace.held_answers) hides on every device meanwhile, even
+/// while its agent still lists it as waiting.
 List<NeedsYouItem> needsYouItems(Workspace workspace) {
+  final items = _allNeedsYouItems(workspace);
+  final held = workspace.heldAnswers;
+  if (held.isEmpty) return items;
+  return [
+    for (final item in items)
+      if (!held.any((answer) => heldAnswers(answer, item))) item,
+  ];
+}
+
+List<NeedsYouItem> _allNeedsYouItems(Workspace workspace) {
   final archived = {
     for (final project in workspace.projects)
       if (project.archived) project.id,
@@ -494,6 +530,8 @@ List<NeedsYouItem> needsYouItems(Workspace workspace) {
     // A laptop that can't sleep with its lid closed: factoryd notifies too.
     if (workspace.keepAwake.lidClosed == LidClosedState.LID_CLOSED_STUCK)
       const NeedsYouItem.lidStuck(),
+    // Once, as an agent first starts the browser while the Mac can't run it.
+    if (workspace.macBrowser.offer) const NeedsYouItem.macBrowserOffer(),
     // A place macOS refused agents, once per refusal; on every device, as
     // the Mac's own words say where to turn it on.
     for (final place in workspace.protectedPlaces)
@@ -978,6 +1016,18 @@ class _NeedsYouListState extends State<NeedsYouList> {
   final _open = <String>{};
   final _kept = <String, NeedsYouItem>{};
 
+  /// Execute requests run here, shown with their run until Done
+  /// ([CommandRunsShown]): Done takes one out at once, and leaving lets go
+  /// of them all.
+  late final CommandRunsShown _runs = CommandRunsShown.of(_backend);
+  final _running = <String>{};
+
+  /// Answers made here that their Claktory holds for Undo: each one's row
+  /// folds once, to how it ended with Undo, until the answer goes. Undo
+  /// too late says so in its place.
+  final _foldedHeld = <String>{};
+  final _undoSaid = <String, String>{};
+
   /// Alerts read here, by id: they stay, marked Read, until the person
   /// leaves (§3.9), as answered cards do.
   final _readHere = <String, Alert>{};
@@ -1096,7 +1146,7 @@ class _NeedsYouListState extends State<NeedsYouList> {
     };
     final gone = {
       for (final key in _kept.keys)
-        if (!keys.contains(key)) key,
+        if (!keys.contains(key) && !_runs.shows(key)) key,
       ..._leaving.keys,
     };
     setState(() {
@@ -1150,6 +1200,8 @@ class _NeedsYouListState extends State<NeedsYouList> {
       if (!mounted) return;
       if (_pulls) widget.refresh?.value = _refresh;
       _store.addListener(_rebuild);
+      _runs.addListener(_runsChanged);
+      _backend.heldHere.addListener(_rebuild);
       _store.revealAlert.addListener(_reveal);
       // A computer asking to join: fetched for its row, counting down.
       _joins = watchJoins(context, _backend)..addListener(_rebuild);
@@ -1168,6 +1220,12 @@ class _NeedsYouListState extends State<NeedsYouList> {
     _find.dispose();
     _store.revealAlert.removeListener(_reveal);
     _store.removeListener(_rebuild);
+    _runs.removeListener(_runsChanged);
+    _backend.heldHere.removeListener(_rebuild);
+    // After the frame: the cards still showing them hear it once the tree
+    // can be built again.
+    final runs = _runs;
+    WidgetsBinding.instance.addPostFrameCallback((_) => runs.clear());
     _joins?.removeListener(_rebuild);
     for (final key in _kept.keys) {
       _store.release(key);
@@ -1177,6 +1235,32 @@ class _NeedsYouListState extends State<NeedsYouList> {
 
   void _rebuild() {
     if (mounted) setState(() {});
+  }
+
+  /// A run shown here that the person is done with leaves the list, as the
+  /// x takes out an answered request.
+  void _runsChanged() {
+    if (!mounted) return;
+    // Let go of as another screen goes (its dispose): once the frame is
+    // through.
+    if (SchedulerBinding.instance.schedulerPhase != SchedulerPhase.idle) {
+      SchedulerBinding.instance.addPostFrameCallback((_) => _runsChanged());
+      return;
+    }
+    _running.addAll([
+      for (final key in _kept.keys)
+        if (_runs.shows(key)) key,
+    ]);
+    final done = [
+      for (final key in _running)
+        if (!_runs.shows(key)) key,
+    ];
+    _running.removeAll(done);
+    final waiting = _waitingKeys();
+    for (final key in done) {
+      final item = _kept[key];
+      if (item != null && !waiting.contains(key)) _remove(item);
+    }
   }
 
   /// Each row's box by its key, for the list to hold the top one still.
@@ -1433,6 +1517,34 @@ class _NeedsYouListState extends State<NeedsYouList> {
 
   static String _glowKey(String key) => 'needs_you:$key';
 
+  /// Takes back [held], [item]'s answer made here: the request waits again,
+  /// opened, with the words that went with it in its field; its agent
+  /// never hears of it. Gone already, the row says so.
+  Future<void> _undo(NeedsYouItem item, HeldHere held) async {
+    try {
+      await _backend.undoAnswer(held.id);
+    } on RequestFailure catch (failure) {
+      if (!mounted) return;
+      setState(
+        () => _undoSaid[item.key] = failure is AlreadySent
+            ? alreadySentWords
+            : failure.message,
+      );
+      return;
+    }
+    if (!mounted) return;
+    final request = held.request;
+    final text = request.hasAnswerAsk() ? request.answerAsk.text : '';
+    final entry = _store.entryOf(item);
+    if (text.isNotEmpty && entry != null && entry.hasAskPerson()) {
+      final owner = item.agentId.isNotEmpty ? item.agentId : item.chatId;
+      final field = CardDrafts.of(_backend)
+          .field(cardKey(owner, entry.askPerson.id));
+      if (field.text.trim().isEmpty) field.text = text;
+    }
+    setState(() => _open.add(item.key));
+  }
+
   /// [item], answered here, out of the list at once: the person's x on it,
   /// rather than waiting for them to leave.
   void _remove(NeedsYouItem item) {
@@ -1445,6 +1557,21 @@ class _NeedsYouListState extends State<NeedsYouList> {
           if (shown != key) shown,
       ];
     });
+  }
+
+  /// Reads [alerts], [items]' alerts, in one go: each stays here, marked
+  /// Read.
+  void _readAlertsOf(List<NeedsYouItem> items, List<Alert> alerts) {
+    if (alerts.isEmpty) return;
+    setState(() {
+      for (final alert in alerts) {
+        _readHere[alert.id] = alert;
+      }
+      for (final item in items) {
+        if (alertsOf(alerts, item).isNotEmpty) _kept[item.key] = item;
+      }
+    });
+    fireAndLog(_backend.readAlerts([for (final alert in alerts) alert.id]));
   }
 
   /// Reads [alerts], [item]'s: they stay here, marked Read.
@@ -1594,18 +1721,37 @@ class _NeedsYouListState extends State<NeedsYouList> {
     final padding =
         widget.padding ??
         EdgeInsets.all(isPhoneLayout(context) ? Space.l : Space.xl);
+    final heldHere = {
+      for (final item in items)
+        if (!keys.contains(item.key)) item.key: ?heldAnswerTo(_backend, item),
+    };
+    // Held, a row answered here folds once to how it ended, with Undo.
+    for (final MapEntry(:key, value: held) in heldHere.entries) {
+      if (_foldedHeld.add(held.id)) _open.remove(key);
+    }
     _shown = [
       for (final item in items)
         _Bubble(
           item: item,
           waiting: keys.contains(item.key),
           open: _open.contains(item.key),
+          held: heldHere[item.key],
+          undoSaid: keys.contains(item.key) ? null : _undoSaid[item.key],
+          onUndo: switch (heldHere[item.key]) {
+            final held? => () => unawaited(_undo(item, held)),
+            null => null,
+          },
           onToggle: () => item.isAction
               ? actOnNeedsYouItem(context, item)
               : widget.onOpen == null
               ? _toggle(item)
               : _openAlone(item),
-          entry: item.isEntry ? _store.entryOf(item) : null,
+          // Held, its card still reads as waiting: as the answer says.
+          entry: switch ((item.isEntry, heldHere[item.key])) {
+            (false, _) => null,
+            (true, final held?) => heldCopy(_store.entryOf(item), held.request),
+            (true, null) => _store.entryOf(item),
+          },
           message:
               item.kind == NeedsYouKind.pipeHeld ||
                   item.kind == NeedsYouKind.pipeUnanswered
@@ -1730,7 +1876,7 @@ class _NeedsYouListState extends State<NeedsYouList> {
     // Every word in it selects and copies (drag, ⌘C, a right click's Copy;
     // a long press on a phone), as in a conversation; its buttons and
     // controls don't.
-    (String, Widget) heading(String key, String words, bool first) => (
+    (String, Widget) headed(String key, Widget child, bool first) => (
       key,
       Align(
         key: ValueKey(key),
@@ -1744,19 +1890,24 @@ class _NeedsYouListState extends State<NeedsYouList> {
               Space.m,
               Space.xs,
             ),
-            child: Semantics(
-              header: true,
-              child: Text(
-                words,
-                style: TextStyles.label.copyWith(
-                  color: palette.textMuted,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ),
+            child: child,
           ),
         ),
       ),
+    );
+    (String, Widget) heading(String key, String words, bool first) => headed(
+      key,
+      Semantics(
+        header: true,
+        child: Text(
+          words,
+          style: TextStyles.label.copyWith(
+            color: palette.textMuted,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+      ),
+      first,
     );
     // Copied, each item's lines on their own and a blank line between
     // items, as they read: the items in one Column inside the list, whose
@@ -1771,7 +1922,20 @@ class _NeedsYouListState extends State<NeedsYouList> {
       for (final bubble in _shown)
         (bubble.item.key, placed(bubble.item, bubble)),
       if (lateAlerts.isNotEmpty) ...[
-        heading('alerts-heading', 'Alerts', _shown.isEmpty && urgent.isEmpty),
+        headed(
+          'alerts-heading',
+          // How many wait unread, and Mark all as read for those this
+          // device can read.
+          AlertsHeading(
+            alerts: [
+              for (final item in lateAlerts)
+                for (final alert in alertsOf(workspace.alerts, item))
+                  if (unread.contains(alert.id)) alert,
+            ],
+            onRead: (read) => _readAlertsOf(lateAlerts, read),
+          ),
+          _shown.isEmpty && urgent.isEmpty,
+        ),
         for (final item in lateAlerts) (item.key, placed(item, alertRow(item))),
       ],
       // Replied on: nothing for the person to do until its agent answers,
@@ -1922,6 +2086,8 @@ class _NeedsYouListState extends State<NeedsYouList> {
         // Opened here, it stays once the Mac can sleep, saying so
         // (Abbacchio's row 1159).
         NeedsYouKind.lidStuck => true,
+        // Set up goes on in Settings; Not now is for good.
+        NeedsYouKind.macBrowserOffer => false,
         // Set aside or let in here: it stays, saying which.
         NeedsYouKind.protectedPlace => true,
         // Answered here or elsewhere, or out of time: it stays, saying how
@@ -1947,10 +2113,21 @@ class _Bubble extends StatelessWidget with _ItemParts {
     required this.workspace,
     required this.onRemove,
     this.replied = false,
+    this.held,
+    this.undoSaid,
+    this.onUndo,
   });
 
   @override
   final NeedsYouItem item;
+
+  /// Its answer made here, held by its Claktory until it goes: how it
+  /// ended reads as that answer says, and [onUndo] takes it back.
+  final HeldHere? held;
+  final VoidCallback? onUndo;
+
+  /// Undo came too late, or was refused: why, in Undo's place.
+  final String? undoSaid;
 
   /// Still waiting; else answered here, showing how it ended.
   final bool waiting;
@@ -2106,11 +2283,16 @@ class _Bubble extends StatelessWidget with _ItemParts {
     void go() => openNeedsYouItem(context, item);
     final header = LayoutBuilder(
       builder: (context, constraints) {
-        // A phone, or an iPad pane too narrow for the words: the arrow
-        // alone, a finger's target, named for VoiceOver. At large text
-        // with room, the words go under the title rather than squeezing the
-        // name.
-        final narrow = phone || constraints.maxWidth < 400;
+        // A phone, or an iPad pane too narrow for the words beside the
+        // title: the arrow alone, a finger's target, named for VoiceOver.
+        // At large text with room, the words go under the title rather than
+        // squeezing the name.
+        final narrow =
+            phone ||
+            constraints.maxWidth < 400 ||
+            (goTo != null &&
+                !large &&
+                constraints.maxWidth - _goToWidth(context, goTo) < 200);
         final goToBeside = goTo == null
             ? null
             : narrow
@@ -2208,11 +2390,14 @@ class _Bubble extends StatelessWidget with _ItemParts {
                                     : palette.textFaint,
                               )
                             : item.kind == NeedsYouKind.protectedPlace ||
-                                  item.kind == NeedsYouKind.join
+                                  item.kind == NeedsYouKind.join ||
+                                  item.kind == NeedsYouKind.macBrowserOffer
                             ? ExtensionGlyph(
-                                icon: item.kind == NeedsYouKind.join
-                                    ? 'server'
-                                    : 'folder-lock',
+                                icon: switch (item.kind) {
+                                  NeedsYouKind.join => 'server',
+                                  NeedsYouKind.macBrowserOffer => 'monitor',
+                                  _ => 'folder-lock',
+                                },
                                 name: '',
                                 color: waiting
                                     ? palette.textMuted
@@ -2387,6 +2572,23 @@ class _Bubble extends StatelessWidget with _ItemParts {
                         down: false,
                       ),
                     ),
+                  if (!waiting && undoSaid != null) ...[
+                    const SizedBox(width: Space.xs),
+                    Text(
+                      undoSaid!,
+                      style: TextStyles.caption.copyWith(
+                        color: palette.textMuted,
+                      ),
+                    ),
+                  ] else if (!waiting && onUndo != null) ...[
+                    const SizedBox(width: Space.xs),
+                    // Until the answer goes: taken back, the request
+                    // waits again.
+                    Semantics(
+                      hint: 'You can undo this for a few seconds.',
+                      child: Button(label: 'Undo', onPressed: onUndo),
+                    ),
+                  ],
                   if (!waiting) ...[
                     const SizedBox(width: Space.xs),
                     _RemoveAnswered(
@@ -2741,6 +2943,8 @@ mixin _ItemParts {
         : item.kind == NeedsYouKind.protectedPlace
         ? protectedPlaceAt(workspace, item.sessionId)?.name ??
               protectedPlaceTitle(null)
+        : item.kind == NeedsYouKind.macBrowserOffer
+        ? "Claktory's browser"
         : item.kind == NeedsYouKind.join
         ? joinWords(backend, item.sessionId).who
         : item.isAlert
@@ -2831,6 +3035,8 @@ mixin _ItemParts {
         return workspace.keepAwake.lidClosed != LidClosedState.LID_CLOSED_STUCK
             ? 'It can sleep again.'
             : lidClosedStuck(backend);
+      case NeedsYouKind.macBrowserOffer:
+        return macBrowserOfferTitle(backend);
       case NeedsYouKind.protectedPlace:
         final place = protectedPlaceAt(workspace, item.sessionId);
         return place != null && place.needsYou
@@ -3061,6 +3267,22 @@ class NeedsYouCard extends StatelessWidget with _ItemParts {
           return line('It can sleep again.');
         }
         return LidClosedStuck(keep: keep, heading: false);
+      case NeedsYouKind.macBrowserOffer:
+        final mac = workspace.macBrowser;
+        if (!mac.offer) return line('No longer waiting.');
+        // What it does, then the answers; the question is its head's.
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              macBrowserOfferBody(workspace, mac),
+              style: TypeScale.of(context).body
+                  .copyWith(color: palette.textMuted),
+            ),
+            const SizedBox(height: Space.s),
+            const MacBrowserOfferCard(),
+          ],
+        );
       case NeedsYouKind.protectedPlace:
         final place = protectedPlaceAt(workspace, item.sessionId);
         if (place == null) return line('No longer needs you.');
@@ -3293,6 +3515,26 @@ void openNeedsYouItem(
 
 /// A 16px → (Lucide's arrow-right), for going somewhere in Claktory; ↗
 /// would mean leaving it.
+/// How wide Go to's [Button], its arrow and [label], is here: as wide as
+/// its words, at a finger's gutters on a touch screen.
+double _goToWidth(BuildContext context, String label) {
+  final touch = touchFirst(context);
+  final words = TextPainter(
+    text: TextSpan(
+      text: label,
+      style: touch ? PhoneType.label : TextStyles.label,
+    ),
+    textScaler: MediaQuery.textScalerOf(context)
+        .clamp(maxScaleFactor: touch ? 2 : double.infinity),
+    textDirection: TextDirection.ltr,
+    maxLines: 1,
+  )..layout();
+  final width =
+      words.width + 16 + (Space.s - 2) + 2 * (touch ? Touch.gutter : Space.m);
+  words.dispose();
+  return width;
+}
+
 class _ArrowGlyph extends StatelessWidget {
   const _ArrowGlyph({required this.color});
 
@@ -3361,6 +3603,10 @@ String _waitingLine(Entry entry, Backend backend, {String? agentId}) =>
         entry.appAccess,
         backend.workspace.workspace,
       ),
+      Entry_Kind.computerRequest => computerRequestSummary(
+        entry.computerRequest,
+        backend.workspace.workspace,
+      ),
       _ => 'Waiting for your answer',
     };
 
@@ -3423,6 +3669,12 @@ Widget? waitingCard(
   Entry_Kind.appAccess => AppAccessCard(
     key: ValueKey(entry.appAccess.id),
     entry.appAccess,
+    agentId: agentId,
+    seq: entry.seq.toInt(),
+  ),
+  Entry_Kind.computerRequest => ComputerRequestCard(
+    key: ValueKey(entry.computerRequest.id),
+    entry.computerRequest,
     agentId: agentId,
     seq: entry.seq.toInt(),
   ),

@@ -16,6 +16,7 @@ import 'package:factory_app/outbox.dart' show decisionWaiting;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/recorder.dart' show deviceRecorder;
 import 'package:factory_app/review_answer.dart';
+import 'package:factory_app/review_tile.dart' show reviewFileCheckEvery;
 import 'package:factory_app/annotations.dart' show CommentPick, Commented;
 import 'package:factory_app/viewers/video.dart' show newVideoPlayback;
 import 'package:factory_app/scope.dart';
@@ -119,6 +120,14 @@ Future<Harness> _showing(
   await settle(tester);
   await pumpFrames(tester);
   return harness;
+}
+
+/// Whether the pane closed once the answer went: a layout sent after it
+/// (the file's check may be asked again meanwhile).
+bool _closedAfterAnswer(Harness harness) {
+  final sent = harness.backend.sent;
+  final answered = sent.lastIndexWhere((m) => m.hasAnswerAsk());
+  return answered >= 0 && sent.skip(answered).any((m) => m.hasSetLayout());
 }
 
 Finder get _field => find.descendant(
@@ -302,6 +311,48 @@ void main() {
     // Opened from the file, not its card: no talk seen.
     expect(answer.hasTalkSeen(), isTrue);
     expect(answer.talkSeen, 0);
+  });
+
+  testWidgets("a file that doesn't open: Approve waits until it does, "
+      'saying why, while Dismiss stays', (tester) async {
+    final harness = await _showing(tester, _text, 'text', expanded: false);
+    final content = harness.backend.files.remove(_text)!;
+    // Opened again: checked again, and it no longer opens.
+    await harness.apply(
+      tester,
+      _workspace(_fugo(layout: _open(_image, 'image'), expanded: false)),
+    );
+    await settle(tester);
+    await harness.apply(
+      tester,
+      _workspace(_fugo(layout: _open(_text, 'text'), expanded: false)),
+    );
+    await settle(tester);
+    await pumpFrames(tester);
+    const line =
+        "Can't open plan.md. You can approve once it opens, and reply or "
+        'dismiss now.';
+    expect(
+      find.descendant(of: find.byType(ReviewBar), matching: find.text(line)),
+      findsOneWidget,
+    );
+    Button button(String label) => tester.widget<Button>(
+      find.descendant(
+        of: find.byType(ReviewBar),
+        matching: find.widgetWithText(Button, label),
+      ),
+    );
+    expect(button('Approve').onPressed, isNull);
+    expect(button('Dismiss').onPressed, isNotNull);
+
+    harness.backend.files[_text] = content;
+    await tester.pump(reviewFileCheckEvery);
+    await pumpFrames(tester);
+    expect(find.text(line), findsNothing);
+    await tester.tap(find.text('Approve'));
+    await settle(tester);
+    final answer = harness.backend.sent.lastWhere((m) => m.hasAnswerAsk());
+    expect(answer.answerAsk.dismiss, isFalse);
   });
 
   testWidgets('an ask that wants words: Send, faint until there are some', (
@@ -651,7 +702,7 @@ void main() {
       expect([for (final a in sent) a.revision], [1, 2]);
       expect((sent.last.dismiss, sent.last.reply), (true, false));
       expect(find.text(changed), findsNothing);
-      expect(harness.last.hasSetLayout(), isTrue);
+      expect(_closedAfterAnswer(harness), isTrue);
     });
 
     testWidgets('a typed reply goes too', (tester) async {
@@ -664,7 +715,7 @@ void main() {
       final sent = answers(harness);
       expect([for (final a in sent) a.revision], [1, 2]);
       expect((sent.last.reply, sent.last.text), (true, 'Why shorter?'));
-      expect(harness.last.hasSetLayout(), isTrue);
+      expect(_closedAfterAnswer(harness), isTrue);
     });
 
     testWidgets('Approve is refused, and the bar shows the reply; approved '

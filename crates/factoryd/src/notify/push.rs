@@ -312,7 +312,12 @@ pub(crate) fn queue(
     {
         let mut registry = registry(factory);
         let registrations = registry.get_or_insert_default();
-        let gone: Vec<String> = registrations.keys().filter(|device| !paired.contains(*device)).cloned().collect();
+        // A device of the organization's is kept while it lists it.
+        let gone: Vec<String> = registrations
+            .keys()
+            .filter(|device| !paired.contains(*device) && crate::org::members::person_of(factory, device).is_none())
+            .cloned()
+            .collect();
         for device in &gone {
             registrations.remove(device);
         }
@@ -321,7 +326,8 @@ pub(crate) fn queue(
                 Reach::UnlessInUse => !test && factory.notify.push_waits(device, now),
                 Reach::AllBut(except) => device == except,
             };
-            if skipped {
+            // Only what a connection of its would be sent (`grants::hears`).
+            if skipped || !crate::grants::hears(factory, config, device) {
                 continue;
             }
             // Its system wouldn't show it (item 13).
@@ -428,17 +434,21 @@ pub(crate) fn prepare(factory: &Factory) {
     }
 }
 
-/// Pushes `notify` to every registered device, whoever is using what,
-/// with counters already saved, writing nothing (the disk can't be
-/// written). Devices without one left get nothing. How many it was queued
-/// for.
-pub(crate) fn emergency(factory: &Factory, settings: &super::NotificationsConfig, claktory: &str, notify: &v1::Notify, now: i64) -> usize {
+/// Pushes `notify` to every registered device that may hear it, whoever is
+/// using what, with counters already saved, writing nothing (the disk can't
+/// be written). Devices without one left get nothing. How many it was
+/// queued for.
+pub(crate) fn emergency(factory: &Factory, config: &Config, settings: &super::NotificationsConfig, notify: &v1::Notify, now: i64) -> usize {
+    let claktory = &config.claktory_name();
     let relay = relay_of(settings);
     let badge = factory.notify.badge();
     let mut jobs = Vec::new();
     {
         let mut registry = registry(factory);
         for (device, registration) in registry.get_or_insert_default().iter_mut() {
+            if !crate::grants::hears(factory, config, device) {
+                continue;
+            }
             let Some(key) = STANDARD.decode(&registration.key).ok().filter(|key| key.len() == 32) else { continue };
             if registration.used >= registration.ctr {
                 tracing::warn!(%device, "no notification counter saved ahead for a device; it doesn't get the alert");

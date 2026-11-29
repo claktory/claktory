@@ -281,6 +281,16 @@ pub(crate) fn record(factory: &Factory, actor: &Actor, entry: &Entry, outcome: v
 /// NOT_ALLOWED row on its log, when Device activity knew it, at most one a
 /// second for each.
 pub(crate) fn removed_knocked(factory: &std::sync::Weak<Factory>, endpoint_id: &str) {
+    knocked(factory, endpoint_id, "knock-removed", "Tried to connect after it was removed");
+}
+
+/// `removed_knocked` for a device its organization revoked, on a Claktory
+/// in one.
+pub(crate) fn revoked_knocked(factory: &std::sync::Weak<Factory>, endpoint_id: &str) {
+    knocked(factory, endpoint_id, "knock-revoked", "Tried to connect after its organization revoked it");
+}
+
+fn knocked(factory: &std::sync::Weak<Factory>, endpoint_id: &str, kind: &'static str, words: &'static str) {
     static LAST: std::sync::Mutex<Option<std::collections::HashMap<String, i64>>> = std::sync::Mutex::new(None);
     let now = now_ms();
     {
@@ -305,7 +315,7 @@ pub(crate) fn removed_knocked(factory: &std::sync::Weak<Factory>, endpoint_id: &
             })
             .optional();
         let Ok(Some((device_id, device_name))) = known else { return };
-        let entry = Entry::new("knock-removed", "Tried to connect after it was removed").at(Place::new(v1::ActivityPlaceKind::Device, &device_id));
+        let entry = Entry::new(kind, words).at(Place::new(v1::ActivityPlaceKind::Device, &device_id));
         record(&factory, &Actor { device_id, device_name, session_id: 0 }, &entry, v1::ActivityOutcome::NotAllowed);
     });
 }
@@ -317,7 +327,7 @@ pub(crate) fn outcome(reply: &v1::server_message::Body, read_alerts: bool) -> v1
     use v1::ErrorCode as Code;
     let v1::server_message::Body::Error(error) = reply else { return v1::ActivityOutcome::Done };
     match error.code() {
-        Code::Unauthorized | Code::PersonOnly | Code::NotGranted | Code::ProofRequired | Code::WrongProof => {
+        Code::Unauthorized | Code::PersonOnly | Code::NotGranted | Code::NoGrant | Code::ProofRequired | Code::WrongProof => {
             v1::ActivityOutcome::NotAllowed
         }
         _ if read_alerts => v1::ActivityOutcome::NotAllowed,

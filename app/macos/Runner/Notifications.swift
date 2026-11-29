@@ -14,7 +14,8 @@
 //   macOS answers at once after that), then answers the same.
 // - "openSettings" (from the app): System Settings → Notifications.
 // - "using" (to the app) Bool: the app is active, its window key and on
-//   screen, and the screen awake and unlocked; sent as it changes.
+//   screen, the screen awake and unlocked, and the person's keyboard,
+//   mouse or trackpad used in the last 2 minutes; sent as it changes.
 // - "clicked" (to the app) target: a notification was clicked; the window
 //   comes forward first.
 
@@ -40,6 +41,13 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
   private var asleep = false
   private var locked = false
   private var said: Bool?
+  /// Looks again now and then for the person stepping away, which nothing
+  /// announces.
+  private var idleCheck: Timer?
+
+  /// No input for this long and the window, though in front, isn't in use:
+  /// a Mac left on would otherwise keep every other device quiet.
+  private static let idleAfter: TimeInterval = 120
 
   private init(messenger: FlutterBinaryMessenger, window: NSWindow) {
     channel = FlutterMethodChannel(name: "factory/notifications", binaryMessenger: messenger)
@@ -50,6 +58,12 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
       switch call.method {
       case "listen":
         self.listening = true
+        if self.idleCheck == nil {
+          let check = Timer(timeInterval: 10, repeats: true) { [weak self] _ in self?.changed() }
+          check.tolerance = 5
+          RunLoop.main.add(check, forMode: .common)
+          self.idleCheck = check
+        }
         self.said = self.using
         result(self.using)
         for click in self.clicks {
@@ -113,11 +127,19 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
   }
 
   /// The person is using the app: active, its window key and on screen,
-  /// and the screen awake and unlocked.
+  /// the screen awake and unlocked, and touched lately.
   private var using: Bool {
     guard let window, !asleep, !locked else { return false }
     return NSApp.isActive && window.isKeyWindow && !window.isMiniaturized
-      && window.occlusionState.contains(.visible)
+      && window.occlusionState.contains(.visible) && !idle
+  }
+
+  /// No key, click or move of the person's anywhere for `idleAfter`.
+  private var idle: Bool {
+    // Any input event: kCGAnyInputEventType, which Swift has no name for.
+    guard let any = CGEventType(rawValue: ~0) else { return false }
+    return CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: any)
+      >= Notifications.idleAfter
   }
 
   @objc private func changed() {

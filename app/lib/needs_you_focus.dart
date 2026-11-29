@@ -31,6 +31,7 @@ import 'characters/character.dart';
 import 'chats.dart' show ChatMessageTarget, ChatScope, chatColor;
 import 'claktory_identity.dart' show claktoryName, claktoryNameInText;
 import 'command_card.dart' show CommandRunsShown, commandSummary;
+import 'connection.dart' show restartingForUpdate;
 import 'controls.dart';
 import 'focus_layout.dart';
 import 'focus_mode.dart'
@@ -73,7 +74,8 @@ import 'needs_you_hold.dart' show HeldBox, NewAbovePill;
 import 'mobile/metrics.dart';
 import 'pane_chrome.dart' show PaneChrome;
 import 'primary_key.dart' show primaryKey;
-import 'pipes.dart' show PipeMessageView;
+import 'pipes.dart'
+    show PipeMessageView, PortalGlyph, pipeColor, pipePeerClaktory;
 import 'protocol/factory/v1/factory.pb.dart';
 import 'review_answer.dart' show ReviewAnswering, rememberReviewTalk;
 import 'review_changes.dart'
@@ -208,6 +210,7 @@ class FocusSession extends ChangeNotifier {
        _now = now ?? DateTime.now {
     _startedAt = _now();
     HardwareKeyboard.instance.addHandler(_keyEvent);
+    _lifecycle;
     backend.needsYouCard.addListener(_sync);
     backend.workspace.addListener(_sync);
     this.entries.addListener(_sync);
@@ -307,8 +310,10 @@ class FocusSession extends ChangeNotifier {
   /// the card stopped waiting: the receipt showing that card's end then
   /// gets its Undo, worded as the answer sent says.
   void _heldChanged() {
+    if (_disposed) return;
+    _heldFromHere();
     final key = _receiptKey;
-    if (_disposed || key == null || _receipt == null || _receiptHeld != null) {
+    if (key == null || _receipt == null || _receiptHeld != null) {
       return;
     }
     final item = _items[key];
@@ -329,6 +334,40 @@ class FocusSession extends ChangeNotifier {
     );
     _showReceipt(key);
     notifyListeners();
+  }
+
+  /// A card that ended as answered elsewhere, whose answer its Claktory
+  /// then says it holds for this device: answered here after all, from
+  /// its conversation's card, as if from the stage.
+  void _heldFromHere() {
+    for (final key in [..._outcomes.keys]) {
+      final outcome = _outcomes[key]!;
+      final item = _items[key];
+      if (item == null ||
+          outcome.here ||
+          outcome.state != FocusOutcomeState.ended ||
+          _waiting.contains(key)) {
+        continue;
+      }
+      final held = heldAnswerTo(backend, item);
+      if (held == null) continue;
+      _outcomes[key] = FocusOutcome(
+        FocusOutcomeState.ended,
+        focusEnded(
+          heldCopy(entries.entryOf(item), held.request),
+          here: true,
+          who: focusWho(backend.workspace.workspace, item),
+          alert: item.isAlert,
+        ),
+        here: true,
+      );
+      _answered++;
+      _showReceipt(key);
+      if (key == _current && !CommandRunsShown.of(backend).shows(key)) {
+        _moveOn(key, _waiting);
+      }
+      notifyListeners();
+    }
   }
 
   /// What was typed with an answer taken back, in its card's field again.
@@ -539,25 +578,53 @@ class FocusSession extends ChangeNotifier {
   /// cards (§5.1).
   var _armed = true;
 
+  /// Keys the app still counts as held though they were let go, as far as
+  /// the person goes: held when the app came back to the front or the
+  /// stage was clicked, since a key let go while the window was away (⌘
+  /// after ⌘-Tab) never says so. They hold nothing back until pressed
+  /// again.
+  final _missed = <LogicalKeyboardKey>{};
+
+  bool get _keysHeld => HardwareKeyboard.instance.logicalKeysPressed.any(
+    (key) => !_missed.contains(key),
+  );
+
   bool _keyEvent(KeyEvent event) {
-    if (event is KeyUpEvent &&
-        HardwareKeyboard.instance.logicalKeysPressed.isEmpty) {
-      _armed = true;
+    if (event is KeyDownEvent || event is KeyUpEvent) {
+      _missed.remove(event.logicalKey);
     }
+    if (event is KeyUpEvent && !_keysHeld) _armed = true;
     return false;
   }
 
-  /// ⌘↩ and ⌘⌫ (and the iPad's menu) would take something now: a card that
-  /// waits, unchanged for a moment, with no key held over from before.
+  /// The person is back at the stage (the app at the front again, or a
+  /// click or touch on it): ⌘↩ and ⌘⌫ answer again, whatever key the app
+  /// still thinks is held.
+  void rearm() {
+    _missed.addAll(HardwareKeyboard.instance.logicalKeysPressed);
+    if (_armed || _disposed) return;
+    _armed = true;
+    notifyListeners();
+  }
+
+  late final _lifecycle = AppLifecycleListener(onResume: rearm);
+
+  /// Its buttons would take a click or tap now: a card that waits,
+  /// unchanged for a moment.
   bool get answerable {
     final key = _current;
     return key != null &&
         _record == null &&
         _waiting.contains(key) &&
-        _armed &&
         !guarded &&
         addingWords == null;
   }
+
+  /// ⌘↩, ⌘⌫ and the rest of its keys (and the iPad's menu) would take
+  /// something now: [answerable], with no key held over from before. A
+  /// key the app missed being let go (one held as the window lost focus)
+  /// keeps the keys waiting, never the buttons.
+  bool get keysAnswerable => answerable && _armed;
 
   /// The answer pressed while words were said into the stage's field
   /// ([FocusAnswer.yes] or [FocusAnswer.no]): it waits for them to go in,
@@ -687,8 +754,9 @@ class FocusSession extends ChangeNotifier {
 
   /// 1–9: the card's choice [index] ([CardAnswer.choices]). A question's
   /// choice answers it, with what's typed or said as the comment, as its
-  /// yes would; a secret request's only chooses, sending nothing.
-  Future<void> pick(int index) async {
+  /// yes would; a secret request's only chooses, sending nothing. [byKey]:
+  /// from its digit, not a click.
+  Future<void> pick(int index, {bool byKey = false}) async {
     final key = _current;
     final answer = this.answer.value;
     if (key == null || answer == null || index >= answer.choices.length) {
@@ -700,7 +768,7 @@ class FocusSession extends ChangeNotifier {
       choice.choose();
       return;
     }
-    if (!answerable) return;
+    if (!(byKey ? keysAnswerable : answerable)) return;
     if (!await _wordsFirst(answer, FocusAnswer.yes) ||
         _disposed ||
         _current != key) {
@@ -1016,7 +1084,7 @@ class FocusSession extends ChangeNotifier {
       this.answer.value = null;
     }
     _changedAt = null;
-    _armed = HardwareKeyboard.instance.logicalKeysPressed.isEmpty;
+    _armed = !_keysHeld;
     _arriveTimer?.cancel();
     _arriveTimer = null;
     if (key != null) {
@@ -1073,12 +1141,14 @@ class FocusSession extends ChangeNotifier {
     for (final key in _waiting.difference(keys)) {
       final item = _items[key]!;
       final acted = _acted[key];
-      final here =
-          acted != null &&
-          _now().difference(acted) < const Duration(minutes: 2);
       // Held by its Claktory for Undo, its card still reads as waiting:
-      // worded as the answer sent says.
-      final held = here ? heldAnswerTo(backend, item) : null;
+      // worded as the answer sent says. An answer held for this device
+      // was made here, from the stage or from its conversation's card.
+      final held = heldAnswerTo(backend, item);
+      final here =
+          held != null ||
+          (acted != null &&
+              _now().difference(acted) < const Duration(minutes: 2));
       final ended = focusEnded(
         held == null
             ? entries.entryOf(item)
@@ -1353,6 +1423,7 @@ class FocusSession extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     HardwareKeyboard.instance.removeHandler(_keyEvent);
+    _lifecycle.dispose();
     backend.needsYouCard.removeListener(_sync);
     _pressAgainTimer?.cancel();
     answer.dispose();
@@ -1388,6 +1459,7 @@ bool focusRepliedTo(Entry? entry) {
   if (entry.hasSecretApproval()) return entry.secretApproval.replied;
   if (entry.hasAppGrant()) return entry.appGrant.replied;
   if (entry.hasAppAccess()) return entry.appAccess.replied;
+  if (entry.hasComputerRequest()) return entry.computerRequest.replied;
   return false;
 }
 
@@ -1730,42 +1802,49 @@ class FocusQueue extends StatelessWidget {
             padding: const EdgeInsets.fromLTRB(Space.l, 0, Space.m, Space.s),
             child: Row(
               children: [
-                // The title takes the room Done leaves it.
+                // The title takes the room Done leaves it; Reconnecting…
+                // goes under it rather than squeezing it.
                 Expanded(
-                  child: Row(
-                    children: [
-                      Flexible(
-                        child: Text(
-                          'Needs you',
-                          // Whole at large text sizes, on two lines if need
-                          // be.
-                          maxLines: 2,
-                          style: type.label.copyWith(
-                            color: palette.text,
-                            fontWeight: FontWeight.w600,
-                          ),
+                  child: ListenableBuilder(
+                    listenable: backend.connected,
+                    builder: (context, _) => Wrap(
+                      spacing: Space.s,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Flexible(
+                              child: Text(
+                                'Needs you',
+                                // Whole at large text sizes, on two lines if
+                                // need be.
+                                maxLines: 2,
+                                style: type.label.copyWith(
+                                  color: palette.text,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                            if (count > 0) ...[
+                              const SizedBox(width: Space.s),
+                              NeedsYouMark(
+                                count: count,
+                                label: needsYouLabel(count),
+                              ),
+                            ],
+                          ],
                         ),
-                      ),
-                      if (count > 0) ...[
-                        const SizedBox(width: Space.s),
-                        NeedsYouMark(count: count, label: needsYouLabel(count)),
-                      ],
-                    ],
-                  ),
-                ),
-                ListenableBuilder(
-                  listenable: backend.connected,
-                  builder: (context, _) => backend.connected.value
-                      ? const SizedBox.shrink()
-                      : Padding(
-                          padding: const EdgeInsets.only(left: Space.s),
-                          child: Text(
-                            'Reconnecting…',
+                        if (!backend.connected.value)
+                          Text(
+                            restartingForUpdate(backend) ?? 'Reconnecting…',
                             style: type.caption.copyWith(
                               color: palette.textFaint,
                             ),
                           ),
-                        ),
+                      ],
+                    ),
+                  ),
                 ),
                 if (leave != null) ...[
                   const SizedBox(width: Space.s),
@@ -3268,6 +3347,17 @@ class _StageHeader extends StatelessWidget {
     final pipe = agent == null || agent.pipeId.isEmpty
         ? null
         : workspace.pipes.where((pipe) => pipe.id == agent.pipeId).firstOrNull;
+    // A pipe's own item asks as the pipe, beside the other side's name, as
+    // its row in the list does.
+    final asking = item != null && item.isPipe
+        ? workspace.pipes.where((pipe) => pipe.id == item.pipeId).firstOrNull
+        : null;
+    final otherSide =
+        asking != null &&
+            (asking.peer.claktoryName.isNotEmpty ||
+                asking.peer.ownerName.isNotEmpty)
+        ? pipePeerClaktory(asking)
+        : '';
     final time = item == null ? 0 : session.entries.timeOf(item, workspace);
     final who = item == null
         ? ''
@@ -3303,6 +3393,20 @@ class _StageHeader extends StatelessWidget {
             ],
             if (agent != null) ...[
               AgentCharacter(agent: agent, size: 32),
+              const SizedBox(width: Space.m),
+            ] else if (asking != null) ...[
+              // In the colors its row in the list has.
+              SizedBox.square(
+                dimension: 32,
+                child: Center(
+                  child: PortalGlyph(
+                    size: 24,
+                    color: session.isWaiting(item!.key)
+                        ? pipeColor
+                        : palette.textFaint,
+                  ),
+                ),
+              ),
               const SizedBox(width: Space.m),
             ],
             // Who, and the actions beside it as words while they fit;
@@ -3361,7 +3465,9 @@ class _StageHeader extends StatelessWidget {
                                   );
                                   return NameRoleLine(
                                     name: named.name,
-                                    role: named.role,
+                                    role: named.role.isNotEmpty
+                                        ? named.role
+                                        : otherSide,
                                     after: [
                                       if (named.after.isNotEmpty)
                                         TextSpan(text: named.after),
@@ -3600,6 +3706,7 @@ class _HistoryStageState extends State<_HistoryStage> {
     NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_PIPE_START,
     NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_APP_GRANT,
     NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_APP_ACCESS,
+    NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_COMPUTER_REQUEST,
     NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_COMMAND,
   };
 
@@ -4172,7 +4279,10 @@ class _ReviewRoomState extends State<_ReviewRoom> {
                   _shown(shownPath, path, sha, revision),
               child: FilesOn.agent(
                 AppScope.of(context).workspace.agent(widget.item.agentId),
-                child: viewerBody(context, leaf),
+                // Under it, so the viewer reads where the agent works.
+                child: Builder(
+                  builder: (context) => viewerBody(context, leaf),
+                ),
               ),
             ),
           ),
@@ -5797,7 +5907,7 @@ List<FocusCommand> focusCommands(
   final answer = session.answer.value;
   final field = focusFieldHasKeys;
   final item = session.current;
-  final answerable = session.answerable && answer != null;
+  final answerable = session.keysAnswerable && answer != null;
   // On from a card no longer waiting leads to nothing left, if nothing
   // else waits.
   final onward =
@@ -6042,7 +6152,7 @@ class _FocusKeysState extends State<FocusKeys> {
     // In a field with words, ⌘⌫ deletes to the line's start, as everywhere
     // on a Mac; in an empty one it has nothing to delete, so it's the no.
     if (no && focusFieldHasWords) return KeyEventResult.ignored;
-    if (!_session.answerable && !(yes && _session.keptYes)) {
+    if (!_session.keysAnswerable && !(yes && _session.keptYes)) {
       return KeyEventResult.handled;
     }
     _down = key;
@@ -6077,7 +6187,7 @@ class _FocusKeysState extends State<FocusKeys> {
   final _focus = FocusNode(debugLabel: 'Focus mode');
 
   /// 1–9: on a card with choices, that choice ([FocusSession.pick]).
-  void _digit(int index) => unawaited(_session.pick(index));
+  void _digit(int index) => unawaited(_session.pick(index, byKey: true));
 
   @override
   Widget build(BuildContext context) {
@@ -6099,58 +6209,70 @@ class _FocusKeysState extends State<FocusKeys> {
       LogicalKeyboardKey.digit8,
       LogicalKeyboardKey.digit9,
     ];
-    return Focus(
-      onKeyEvent: _key,
-      child: CallbackShortcuts(
-        bindings: {
-          // ⌘⇧N is FocusModeLayer's, wherever the keys are.
-          const SingleActivator(LogicalKeyboardKey.escape): _escape,
-          // The queue's find.
-          const SingleActivator(LogicalKeyboardKey.keyF, meta: true): () {
-            session.finding = true;
-            session.findFocus.requestFocus();
-          },
-          focusReplyKey: () => unawaited(session.reply()),
-          focusListKey: widget.onList ?? session.toggleList,
-          focusConversationKey: () {
-            if (!focusFieldHasWords) session.toggleConversationOpen();
-          },
-          focusResolveKey: () => unawaited(session.resolve()),
-          // A field's own ⌘Z undoes its typing.
-          focusUndoKey: () {
-            if (!focusFieldHasKeys) unawaited(session.undo());
-          },
-          const SingleActivator(
-            LogicalKeyboardKey.arrowDown,
-            meta: true,
-            alt: true,
-          ): session.next,
-          const SingleActivator(
-            LogicalKeyboardKey.arrowUp,
-            meta: true,
-            alt: true,
-          ): session.previous,
-          const SingleActivator(
-            LogicalKeyboardKey.keyG,
-            meta: true,
-            shift: true,
-          ): go,
-        },
-        child: ViewerKeys(
+    return Listener(
+      onPointerDown: (_) => session.rearm(),
+      child: Focus(
+        onKeyEvent: _key,
+        child: CallbackShortcuts(
           bindings: {
-            const SingleActivator(LogicalKeyboardKey.keyJ): session.next,
-            const SingleActivator(LogicalKeyboardKey.arrowDown): session.next,
-            const SingleActivator(LogicalKeyboardKey.keyK): session.previous,
-            const SingleActivator(LogicalKeyboardKey.arrowUp): session.previous,
-            const SingleActivator(LogicalKeyboardKey.keyC):
-                session.toggleConversationOpen,
-            const SingleActivator(LogicalKeyboardKey.keyG): go,
-            const SingleActivator(LogicalKeyboardKey.keyR): () =>
-                session.intoField?.call(),
-            for (final (index, digit) in digits.indexed)
-              SingleActivator(digit): () => _digit(index),
+            // ⌘⇧N is FocusModeLayer's, wherever the keys are.
+            const SingleActivator(LogicalKeyboardKey.escape): _escape,
+            // The queue's find.
+            const SingleActivator(LogicalKeyboardKey.keyF, meta: true): () {
+              session.finding = true;
+              session.findFocus.requestFocus();
+            },
+            focusReplyKey: () {
+              if (session.keysAnswerable) unawaited(session.reply());
+            },
+            focusListKey: widget.onList ?? session.toggleList,
+            focusConversationKey: () {
+              if (!focusFieldHasWords) session.toggleConversationOpen();
+            },
+            focusResolveKey: () {
+              if (session.keysAnswerable) unawaited(session.resolve());
+            },
+            // A field's own ⌘Z undoes its typing.
+            focusUndoKey: () {
+              if (!focusFieldHasKeys) unawaited(session.undo());
+            },
+            const SingleActivator(
+              LogicalKeyboardKey.arrowDown,
+              meta: true,
+              alt: true,
+            ): session.next,
+            const SingleActivator(
+              LogicalKeyboardKey.arrowUp,
+              meta: true,
+              alt: true,
+            ): session.previous,
+            const SingleActivator(
+              LogicalKeyboardKey.keyG,
+              meta: true,
+              shift: true,
+            ): go,
           },
-          child: Focus(focusNode: _focus, autofocus: true, child: widget.child),
+          child: ViewerKeys(
+            bindings: {
+              const SingleActivator(LogicalKeyboardKey.keyJ): session.next,
+              const SingleActivator(LogicalKeyboardKey.arrowDown): session.next,
+              const SingleActivator(LogicalKeyboardKey.keyK): session.previous,
+              const SingleActivator(LogicalKeyboardKey.arrowUp):
+                  session.previous,
+              const SingleActivator(LogicalKeyboardKey.keyC):
+                  session.toggleConversationOpen,
+              const SingleActivator(LogicalKeyboardKey.keyG): go,
+              const SingleActivator(LogicalKeyboardKey.keyR): () =>
+                  session.intoField?.call(),
+              for (final (index, digit) in digits.indexed)
+                SingleActivator(digit): () => _digit(index),
+            },
+            child: Focus(
+              focusNode: _focus,
+              autofocus: true,
+              child: widget.child,
+            ),
+          ),
         ),
       ),
     );
@@ -6161,9 +6283,12 @@ class _FocusKeysState extends State<FocusKeys> {
 enum FocusAnswer { yes, no, reply, resolve }
 
 /// [answer] keeps a yes of its own to press once its card stops waiting
-/// (an Execute run's Done).
+/// (an Execute run's Done). Never one that runs a command
+/// ([CardAnswer.pressTwice]): while its Claktory holds the Execute for
+/// Undo the card still asks, and its Execute isn't the foot's to press.
 bool focusKeptYes(CardAnswer? answer) =>
     answer != null &&
     answer.keep &&
+    !answer.pressTwice &&
     answer.yes.isNotEmpty &&
     answer.onYes != null;

@@ -1140,13 +1140,17 @@ async fn serve(instance: Instance, handed: Option<factoryd::vault::handoff::Hand
         tokio::spawn(factoryd::channel::poll(factory.clone()));
     }
     // Older installs' LaunchAgent gets what installers write now, once.
-    tokio::spawn(factoryd::launch_agent::update(home.clone(), addr.port()));
+    let restarting = factory.clone();
+    tokio::spawn(factoryd::launch_agent::update(home.clone(), addr.port(), move || restarting.restarting_again()));
     // On Windows, the supervisor's own copy, when its version went up.
     #[cfg(windows)]
     tokio::spawn(factoryd::windows::supervisor_copy::update(home.clone()));
     // On Linux, the systemd service's supervisor, the same way.
     #[cfg(target_os = "linux")]
-    tokio::spawn(factoryd::linux_supervisor::update(home.clone()));
+    {
+        let restarting = factory.clone();
+        tokio::spawn(factoryd::linux_supervisor::update(home.clone(), move || restarting.restarting_again()));
+    }
     tracing::info!(%addr, home = %home.root().display(), version = factoryd::update::VERSION, "factoryd listening");
     // SIGTERM (the supervisor stopping, at a restart or shutdown): what's
     // being written is finished first. On Windows, the supervisor's stop

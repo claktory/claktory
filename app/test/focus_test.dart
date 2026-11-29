@@ -1,6 +1,7 @@
 import 'package:factory_app/connections.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/tunnel_client.dart';
+import 'package:factory_app/update.dart' show updateCloseNotice;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
@@ -166,7 +167,7 @@ void main() {
       }
     };
     // Without a Rivet that can run, the "+" opens the form.
-    await tester.tap(askRivetButtons());
+    await tapNewProject(tester);
     await settle(tester);
     await tester.enterText(find.byType(EditableText).last, 'Docs');
     await tester.pump();
@@ -199,7 +200,7 @@ void main() {
         findsOneWidget,
       );
       expect(
-        find.text('Claktory 2026.11.18-1600 · app 2026.11.18-1700'),
+        find.text('Claktory 2026.11.18-1600 · this app 2026.11.18-1700'),
         findsOneWidget,
       );
 
@@ -211,7 +212,11 @@ void main() {
         reason: 'the app is already new',
       );
       expect(harness.quits, 0);
-      expect(find.text('Updating…'), findsOneWidget);
+      expect(
+        find.textContaining('Updating to Claktory 2026.11.18-1700…'),
+        findsOneWidget,
+      );
+      expect(find.text('Restarting…'), findsOneWidget);
     }, variant: desktop);
 
     testWidgets('an older app is replaced too, and quits so it can be', (
@@ -225,6 +230,10 @@ void main() {
       await tester.tap(find.text('Update'));
       await settle(tester);
       expect(harness.last.installUpdate.appPath, '/Applications/Factory.app');
+      // It says the window goes before it does.
+      expect(find.text('Closes and opens again in a moment.'), findsOneWidget);
+      expect(harness.quits, 0);
+      await tester.pump(updateCloseNotice);
       expect(harness.quits, 1);
     }, variant: desktop);
 
@@ -292,13 +301,13 @@ void main() {
               'has no say over this bundle',
         );
         expect(harness.backend.fetched, [('2026.11.18-1700', 0)]);
-        expect(find.text('Getting the app ready on mac-mini…'), findsOneWidget);
-        expect(find.text('Updating…'), findsOneWidget);
-        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.text('Getting it ready on mac-mini…'), findsOneWidget);
         expect(
-          find.text('Downloading the app from mac-mini: 12.3 of 48.0 MB'),
+          find.textContaining('Updating to Claktory 2026.11.18-1700…'),
           findsOneWidget,
         );
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.text('Downloading: 12.3 of 48.0 MB'), findsOneWidget);
         await tester.pump(const Duration(milliseconds: 100));
         expect(
           find.text(
@@ -308,7 +317,7 @@ void main() {
           findsOneWidget,
         );
         await tester.pump(const Duration(milliseconds: 100));
-        expect(find.text('Checking the new app…'), findsOneWidget);
+        expect(find.text('Checking it…'), findsOneWidget);
         expect(harness.quits, 0);
         await tester.pump(const Duration(milliseconds: 100));
         expect(
@@ -318,6 +327,7 @@ void main() {
         expect(harness.updater.replaced, [
           '/Applications/Factory.app.staged -> /Applications/Factory.app',
         ]);
+        await tester.pump(updateCloseNotice);
         expect(harness.quits, 1);
       },
       variant: desktop,
@@ -350,6 +360,7 @@ void main() {
         await tester.pump();
         expect(harness.updater.relayedAtStart, isTrue);
         await tester.pump(const Duration(milliseconds: 500));
+        await tester.pump(updateCloseNotice);
       },
       variant: desktop,
     );
@@ -371,16 +382,17 @@ void main() {
           workspace.deepCopy()..latestRelease = '',
         );
         await tester.pump();
-        expect(find.text('Updating…'), findsNothing);
+        final updating = find.textContaining(
+          'Updating to Claktory 2026.11.18-1700…',
+        );
+        expect(updating, findsNothing);
         harness.backend.workspace.apply(workspace);
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 100));
-        expect(find.text('Updating…'), findsOneWidget);
-        expect(
-          find.text('Downloading the app from mac-mini: 12.3 of 48.0 MB'),
-          findsOneWidget,
-        );
+        expect(updating, findsOneWidget);
+        expect(find.text('Downloading: 12.3 of 48.0 MB'), findsOneWidget);
         await tester.pump(const Duration(milliseconds: 400));
+        await tester.pump(updateCloseNotice);
         expect(harness.backend.fetched, hasLength(1));
         expect(harness.updater.replaced, hasLength(1));
         expect(harness.quits, greaterThanOrEqualTo(1));
@@ -404,7 +416,7 @@ void main() {
         await tester.pump();
         expect(harness.backend.fetched, [('v0.2.0', 0)]);
         await tester.pump(const Duration(milliseconds: 300));
-        expect(find.text('Checking the new app…'), findsOneWidget);
+        expect(find.text('Checking it…'), findsOneWidget);
         expect(
           harness.backend.sent.where((m) => m.hasInstallUpdate()),
           isEmpty,
@@ -412,6 +424,7 @@ void main() {
         );
         await tester.pump(const Duration(milliseconds: 100));
         expect(harness.last.installUpdate.appPath, '');
+        await tester.pump(updateCloseNotice);
         expect(harness.quits, 1);
         debugDefaultTargetPlatformOverride = null;
       },
@@ -453,6 +466,7 @@ void main() {
         harness.updater.fails = null;
         await tester.tap(find.text('Try again'));
         await tester.pump(const Duration(milliseconds: 500));
+        await tester.pump(updateCloseNotice);
         expect(harness.quits, 1);
       },
       variant: desktop,
@@ -530,12 +544,18 @@ void main() {
       harness.appVersion = '2026.11.18-1600';
       await harness.show(tester);
       expect(
-        find.textContaining('Only the app restarts; agents keep working.'),
+        find.textContaining('A new version of this app is ready'),
         findsOneWidget,
       );
+      expect(
+        find.text('Closes and opens again by itself. Agents keep working.'),
+        findsOneWidget,
+      );
+      expect(find.text('Restarts.'), findsNothing);
       await tester.tap(find.text('Update'));
       await settle(tester);
       expect(harness.last.installUpdate.appPath, '/Applications/Factory.app');
+      await tester.pump(updateCloseNotice);
     }, variant: desktop);
 
     testWidgets('a backend update tells working agents carry on', (
@@ -552,7 +572,11 @@ void main() {
       harness.appVersion = '2026.11.18-1700';
       await harness.show(tester);
       expect(
-        find.text('1 agent is working and will carry on after the update.'),
+        find.textContaining(
+          RegExp(
+            r'^Restarts\. \w+ is working and carries on after the update\.$',
+          ),
+        ),
         findsOneWidget,
       );
     }, variant: desktop);
@@ -573,7 +597,21 @@ void main() {
       );
       harness.appVersion = '2026.11.18-1700';
       await harness.show(tester);
-      expect(find.text(why), findsOneWidget);
+      // What happened, in the box's words, then the Claktory's reason.
+      expect(
+        find.textContaining(
+          'Claktory on this Mac went back to 2026.11.18-1600',
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.text(
+          "2026.11.18-1700 didn't start, so this Mac went back to the version "
+          'before. Your agents keep working on 2026.11.18-1600.',
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('It stopped (exit status: 3).'), findsOneWidget);
       await tester.tap(find.text('Try again'));
       await settle(tester);
       expect(harness.last.hasInstallUpdate(), isTrue);

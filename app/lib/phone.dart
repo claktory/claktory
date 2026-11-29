@@ -60,6 +60,7 @@ import 'mobile/review_bar.dart';
 import 'mobile/scroll_fade.dart' show ScrollsWithFade;
 import 'mobile/share.dart' show globalRectOf, shareText;
 import 'mobile/push.dart' show PushRegistrar;
+import 'mobile/answer_undo.dart' show PhoneAnswerUndo;
 import 'mobile/move_undo.dart' show PhoneMoveUndo;
 import 'mobile/presentation.dart'
     show PhoneSheetHost, SheetOverlay, presentSheet;
@@ -91,7 +92,11 @@ import 'your_claktories.dart';
 /// and the message box rides above the keyboard. A phone with nothing
 /// paired opens to pairing.
 class PhoneShell extends StatelessWidget {
-  const PhoneShell({super.key});
+  const PhoneShell({super.key, this.covered = false});
+
+  /// A first-launch step (signing in, a name) is over the window: the
+  /// drawer waits to offer itself until it's done, so it never hides it.
+  final bool covered;
 
   @override
   Widget build(BuildContext context) {
@@ -99,10 +104,10 @@ class PhoneShell extends StatelessWidget {
     // (rail.dart), so it stays as Claktories switch; else its own.
     // The Home Screen's quick action opens Needs you here.
     if (PhoneDrawerHost.of(context) != null) {
-      return const PhoneQuickActions(child: _PhoneScreens());
+      return PhoneQuickActions(child: _PhoneScreens(covered: covered));
     }
-    return const PhoneDrawerHost(
-      child: PhoneQuickActions(child: _PhoneScreens()),
+    return PhoneDrawerHost(
+      child: PhoneQuickActions(child: _PhoneScreens(covered: covered)),
     );
   }
 }
@@ -156,7 +161,9 @@ var _phoneScreensUp = 0;
 bool get phoneLayoutShowing => _phoneScreensUp > 0;
 
 class _PhoneScreens extends StatefulWidget {
-  const _PhoneScreens();
+  const _PhoneScreens({required this.covered});
+
+  final bool covered;
 
   @override
   State<_PhoneScreens> createState() => _PhoneScreensState();
@@ -1102,10 +1109,12 @@ class _PhoneScreensState extends State<_PhoneScreens> implements PhonePages {
         final agent = pipe == null && chat == null
             ? backend.workspace.selectedAgent
             : null;
-        // Nothing chosen yet: the drawer offers what there is, once. A
-        // first-launch step can replace these screens after a page was
-        // chosen in the drawer; don't offer the drawer over that page.
-        if (_stack.isEmpty &&
+        // Nothing chosen yet: the drawer offers what there is, once, after
+        // any first-launch step, which it would cover. A step can also
+        // replace these screens after a page was chosen in the drawer;
+        // don't offer the drawer over that page.
+        if (!widget.covered &&
+            _stack.isEmpty &&
             pipe == null &&
             chat == null &&
             agent == null &&
@@ -1169,6 +1178,7 @@ class _PhoneScreensState extends State<_PhoneScreens> implements PhonePages {
               ),
             ),
             const PhoneMoveUndo(),
+            const PhoneAnswerUndo(),
             // The open extension's panel, in a sheet: dragged down, the
             // dimmed screen tapped or Esc closes it on the backend.
             PhoneSheetHost(

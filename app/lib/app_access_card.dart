@@ -408,6 +408,7 @@ class _AppAccessCardState extends State<AppAccessCard> with PublishesAnswer {
             quiet: [
               Button(
                 label: 'Decline',
+                filled: true,
                 onPressed: busy ? null : () => _decide(approve: false),
               ),
             ],

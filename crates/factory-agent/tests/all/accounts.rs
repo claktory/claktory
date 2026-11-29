@@ -1351,6 +1351,53 @@ async fn a_new_key_is_checked_and_one_the_provider_refuses_is_not_kept() {
     );
 }
 
+/// A sign-in that says what it's told while it runs.
+struct Told {
+    login: Login,
+    said: Mutex<Vec<String>>,
+}
+
+impl AuthInteraction for Told {
+    fn prompt<'a>(&'a self, prompt: AuthPrompt) -> AuthFuture<'a, Result<String, Error>> {
+        self.login.prompt(prompt)
+    }
+
+    fn notify(&self, event: AuthEvent) {
+        if let AuthEvent::Progress { message } = event {
+            self.said.lock().push(message);
+        }
+    }
+
+    fn cancel(&self) -> CancellationToken {
+        self.login.cancel()
+    }
+}
+
+/// Walk #71: a provider that doesn't answer the key's check keeps the
+/// person waiting a few seconds, told what for, and the key is kept.
+#[tokio::test]
+async fn a_key_check_the_provider_doesn_t_answer_gives_up_within_seconds_and_keeps_the_key() {
+    let dir = tempfile::tempdir().expect("dir");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+    let silent = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    let registry = Registry::with_providers(FileCredentialStore::new(dir.path().join("auth.json")), no_env(), on(&base_url));
+    let told = Told { login: Login::new(KEY_1), said: Mutex::new(Vec::new()) };
+
+    let started = std::time::Instant::now();
+    registry.login_account("anthropic", "api_key", &told, true).await.expect("kept unchecked");
+    let took = started.elapsed();
+    assert!(took >= Duration::from_secs(4) && took < Duration::from_secs(8), "{took:?}");
+    assert_eq!(*told.said.lock(), ["Checking the key with Anthropic…"]);
+    assert_eq!(registry.accounts("anthropic").await.expect("accounts").len(), 1);
+    silent.abort();
+}
+
 /// How a request ended, when it failed: its error's message.
 async fn failure(registry: &Registry, model: &Model) -> AssistantMessage {
     let stream = registry.stream_fn_with(None);

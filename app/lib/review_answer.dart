@@ -32,6 +32,8 @@ import 'outbox.dart' show connectionLost, decisionWaiting;
 import 'mobile/metrics.dart';
 import 'protocol/factory/v1/factory.pb.dart';
 import 'review_changes.dart';
+import 'files_on.dart' show FilesOn;
+import 'review_tile.dart' show ReviewFileCheck;
 import 'scope.dart';
 import 'state.dart' show TranscriptStore;
 import 'visible_codes.dart' show proseCodes;
@@ -885,10 +887,48 @@ class _ReviewBarState extends State<ReviewBar> {
   /// changed the card meanwhile.
   String? _failed;
 
+  /// Whether the file opens, so Approve can wait until it does.
+  ReviewFileCheck? _opens;
+
+  /// The card's revision and the computer the file was last checked on:
+  /// asked again, or the file elsewhere, it's checked again.
+  (int, String)? _checkedFor;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final opens = ReviewFileCheck.of(AppScope.of(context));
+    if (opens == _opens) return;
+    _opens?.removeListener(_changed);
+    _opens = opens..addListener(_changed);
+    _checkedFor = null;
+  }
+
+  void _changed() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void dispose() {
+    _opens?.removeListener(_changed);
     _focus.dispose();
     super.dispose();
+  }
+
+  /// The computer the file is on: its agent's, unless it's in a folder of
+  /// this Claktory's own.
+  String get _computerId => FilesOn.forFile(context, widget.path);
+
+  /// Why Approve waits: the file doesn't open. Null when it does, or when
+  /// the answer is words (a question that wants them).
+  String? get _unopened =>
+      _wantsText ? null : _opens?.line(widget.path, computerId: _computerId);
+
+  void _checkFile() {
+    final at = (widget.review.ask.revision, _computerId);
+    if (at == _checkedFor) return;
+    _checkedFor = at;
+    unawaited(_opens?.check(widget.path, computerId: at.$2));
   }
 
   bool get _wantsText => widget.review.ask.wantsText;
@@ -902,7 +942,8 @@ class _ReviewBarState extends State<ReviewBar> {
         // Held: it waits on its agent (Return, say).
         !reviewWaits(AppScope.of(context), widget.agentId, widget.review.seq) ||
         (!dismiss && _wantsText && text.isEmpty) ||
-        (reply && text.isEmpty)) {
+        (reply && text.isEmpty) ||
+        (!dismiss && !reply && _unopened != null)) {
       return;
     }
     setState(() {
@@ -971,7 +1012,11 @@ class _ReviewBarState extends State<ReviewBar> {
     // until the agent answers.
     final held = !reviewWaits(backend, widget.agentId, widget.review.seq);
     final off = _busy || held;
-    final note = held && _failed == null ? reviewHeld(ask, name) : _failed;
+    _checkFile();
+    final unopened = _unopened;
+    final note = held && _failed == null
+        ? reviewHeld(ask, name)
+        : _failed ?? unopened;
     return Container(
       padding: EdgeInsets.fromLTRB(
         Space.l,
@@ -1098,7 +1143,10 @@ class _ReviewBarState extends State<ReviewBar> {
                             child: Button(
                               label: _wantsText ? 'Send' : 'Approve',
                               primary: true,
-                              onPressed: off || (_wantsText && !typed)
+                              onPressed:
+                                  off ||
+                                      (_wantsText && !typed) ||
+                                      unopened != null
                                   ? null
                                   : () => _answer(dismiss: false),
                             ),
@@ -1137,7 +1185,10 @@ class _ReviewBarState extends State<ReviewBar> {
             Text(
               note ?? 'Your comments on the file go to $name with your answer.',
               style: type.caption.copyWith(
-                color: note == decisionWaiting || (held && _failed == null)
+                color:
+                    note == decisionWaiting ||
+                        (held && _failed == null) ||
+                        (_failed == null && note == unopened)
                     ? palette.textMuted
                     : note != null
                     ? palette.danger

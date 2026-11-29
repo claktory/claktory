@@ -6,6 +6,7 @@
 
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show setEquals;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
@@ -16,6 +17,7 @@ import 'copy_button.dart' show copyCode;
 import 'files_on.dart';
 import 'identity.dart';
 import 'inbox.dart' show NeedsYouItem;
+import 'ipad/link_drag.dart' show FileDrag;
 import 'layout.dart' show viewerKindFor;
 import 'mobile/drawer.dart' show largeText;
 import 'mobile/metrics.dart';
@@ -31,6 +33,147 @@ import 'viewers/file_cache.dart'
 
 /// The words under a reworked file's name, as the review page's line says.
 const reviewChangedWords = 'This changed since you last looked.';
+
+/// Whether a review request's file opens where it is, so its Approve can
+/// wait until it does: approving a file the person can't see would say
+/// they looked. One byte of it is read there when a review shows it, and
+/// again every [reviewFileCheckEvery] while it doesn't open and something
+/// still shows it. Keyed by the computer and the path, since the same path
+/// on two computers is two files.
+class ReviewFileCheck extends ChangeNotifier {
+  ReviewFileCheck._(this.backend) : _offline = _offlineOf(backend) {
+    backend.workspace.addListener(_workspaceChanged);
+  }
+
+  static final _of = Expando<ReviewFileCheck>();
+
+  static ReviewFileCheck of(Backend backend) =>
+      _of[backend] ??= ReviewFileCheck._(backend);
+
+  final Backend backend;
+
+  /// Why each file that didn't open didn't, as its computer said.
+  final _failed = <({String computerId, String path}), String>{};
+  final _asking = <({String computerId, String path})>{};
+
+  /// Not read, their computer offline: read once it's connected.
+  final _unasked = <({String computerId, String path})>{};
+  Timer? _again;
+  Set<String> _offline;
+
+  /// The line saying [path] doesn't open, under its review's answer; null
+  /// while it opens, or before it's known.
+  String? line(String path, {String computerId = ''}) {
+    final name = path.split('/').last;
+    const rest = 'You can approve once it opens, and reply or dismiss now.';
+    if (_offlineName(computerId) case final computer?) {
+      return "Can't open $name while $computer is offline. $rest";
+    }
+    final failed = _failed.containsKey((computerId: computerId, path: path));
+    return failed ? "Can't open $name. $rest" : null;
+  }
+
+  /// Why [path] didn't open, in its computer's words ("No such file: …"),
+  /// for a pointer's tooltip; null while it opens, or before it's known.
+  String? reason(String path, {String computerId = ''}) =>
+      _failed[(computerId: computerId, path: path)];
+
+  /// Reads one byte of [path] on [computerId] ('' for this Claktory's own
+  /// computer), unless that computer is offline.
+  Future<void> check(String path, {String computerId = ''}) async {
+    final key = (computerId: computerId, path: path);
+    if (_offlineName(computerId) != null) {
+      _unasked.add(key);
+      return;
+    }
+    _unasked.remove(key);
+    if (!_asking.add(key)) return;
+    String? failure;
+    try {
+      final read = await backend.readFile(
+        path,
+        computerId: computerId,
+        maxBytes: 1,
+      );
+      failure = read.error.isEmpty ? null : read.error;
+    } on RequestFailure catch (error) {
+      failure = error.message;
+    } on Exception {
+      // Not asked (the connection went): nothing known either way.
+      return;
+    } finally {
+      _asking.remove(key);
+    }
+    final changed = failure == null
+        ? _failed.remove(key) != null
+        : _failed[key] != failure;
+    if (failure != null) _failed[key] = failure;
+    if (changed) notifyListeners();
+    _askAgain();
+  }
+
+  @override
+  void removeListener(VoidCallback listener) {
+    super.removeListener(listener);
+    if (!hasListeners) {
+      _again?.cancel();
+      _again = null;
+    }
+  }
+
+  @override
+  void addListener(VoidCallback listener) {
+    super.addListener(listener);
+    _askAgain();
+  }
+
+  void _askAgain() {
+    if (_again != null || _failed.isEmpty) return;
+    _again = Timer(reviewFileCheckEvery, () {
+      _again = null;
+      if (!hasListeners) return;
+      for (final key in [..._failed.keys]) {
+        unawaited(check(key.path, computerId: key.computerId));
+      }
+    });
+  }
+
+  /// [computerId]'s name while it isn't connected; null for this
+  /// Claktory's own computer, or one that is.
+  String? _offlineName(String computerId) {
+    if (computerId.isEmpty) return null;
+    for (final computer in backend.workspace.workspace.computers) {
+      if (computer.id != computerId) continue;
+      return computer.state == ComputerState.COMPUTER_STATE_CONNECTED
+          ? null
+          : computer.name;
+    }
+    return null;
+  }
+
+  static Set<String> _offlineOf(Backend backend) => {
+    for (final computer in backend.workspace.workspace.computers)
+      if (computer.state != ComputerState.COMPUTER_STATE_CONNECTED) computer.id,
+  };
+
+  void _workspaceChanged() {
+    final offline = _offlineOf(backend);
+    if (setEquals(offline, _offline)) return;
+    final back = _offline.difference(offline);
+    _offline = offline;
+    notifyListeners();
+    // Connected again: what didn't open there is asked about again.
+    for (final key in {..._failed.keys, ..._unasked}) {
+      if (back.contains(key.computerId)) {
+        unawaited(check(key.path, computerId: key.computerId));
+      }
+    }
+  }
+}
+
+/// How often a review's file that didn't open is read again while it's
+/// shown ([ReviewFileCheck]).
+const reviewFileCheckEvery = Duration(seconds: 10);
 
 /// Whether a closed Needs you row for [entry] gets its own Review: a review
 /// request still waiting, its agent's.
@@ -275,19 +418,26 @@ class ReviewFileTile extends StatelessWidget {
       if (onReview != null) 'Review $name' else name,
       if (folder.isNotEmpty) 'in $folder',
     ].join(', ');
-    final button = Semantics(
-      button: onReview != null,
-      label: changed ? '$label. $reviewChangedWords' : label,
-      excludeSemantics: true,
-      onTap: onReview,
-      onLongPress: () => unawaited(_menu(context)),
-      child: GestureDetector(
+    // On an iPad, a long press also lifts the file out, to drop on another
+    // app.
+    final button = FileDrag(
+      path: path,
+      // A placed agent's file, from the computer it works on.
+      computerId: FilesOn.of(context),
+      child: Semantics(
+        button: onReview != null,
+        label: changed ? '$label. $reviewChangedWords' : label,
+        excludeSemantics: true,
+        onTap: onReview,
         onLongPress: () => unawaited(_menu(context)),
-        onSecondaryTapUp: (details) =>
-            unawaited(_menu(context, at: details.globalPosition)),
-        child: Pressable(
-          onTap: onReview,
-          builder: (context, hovered) => tile(hovered),
+        child: GestureDetector(
+          onLongPress: () => unawaited(_menu(context)),
+          onSecondaryTapUp: (details) =>
+              unawaited(_menu(context, at: details.globalPosition)),
+          child: Pressable(
+            onTap: onReview,
+            builder: (context, hovered) => tile(hovered),
+          ),
         ),
       ),
     );

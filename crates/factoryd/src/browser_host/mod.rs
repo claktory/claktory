@@ -124,6 +124,17 @@ pub fn mac_image_for_test(image: String) {
     mac::image_for_test(image);
 }
 
+#[cfg(all(debug_assertions, target_os = "macos"))]
+static UNCONTAINED_PROGRAM: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Tests: the factoryd that runs the Mac's runner uncontained, since a
+/// test's own program isn't one.
+#[cfg(all(debug_assertions, target_os = "macos"))]
+#[doc(hidden)]
+pub fn uncontained_program_for_test(program: std::path::PathBuf) {
+    let _ = UNCONTAINED_PROGRAM.set(program);
+}
+
 /// The Mac's VMs for tests: `options` before the image, `arguments`
 /// after (a stand-in for the runner).
 #[doc(hidden)]
@@ -671,12 +682,38 @@ fn spawn(factory: &Arc<Factory>, one: &Arc<One>, inner: &mut Inner) -> Result<()
 /// else in the browser's VM, with the one-time offer to set it up.
 #[cfg(target_os = "macos")]
 fn mac_spawn(factory: &Arc<Factory>, agent: &str) -> Result<Io, String> {
+    #[cfg(debug_assertions)]
+    if crate::browser_runner::uncontained() {
+        return uncontained_spawn();
+    }
     let native = &factory.agent_browser.native;
     if native.ready() {
         return Ok(mac_native::spawn());
     }
     native.offer(factory, agent);
     mac::spawn(factory, agent)
+}
+
+/// The Mac's runner uncontained (`browser_runner::uncontained`: a debug
+/// build only, asked for with CLAKTORY_BROWSER_UNCONTAINED=1): this
+/// factoryd's own runner, run as the one running Claktory, with no daemon,
+/// browser user or network rules, to try how the Mac's runner looks to
+/// sites without setting the Mac up. Not in a release build at all.
+#[cfg(all(debug_assertions, target_os = "macos"))]
+fn uncontained_spawn() -> Result<Io, String> {
+    let program = match UNCONTAINED_PROGRAM.get() {
+        Some(program) => program.clone(),
+        None => std::env::current_exe().map_err(|error| format!("Claktory couldn't find its own program: {error}"))?,
+    };
+    let child = tokio::process::Command::new(program)
+        .args(["browser-runner", "run"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| format!("Claktory couldn't start its browser: {error}"))?;
+    linux::pipes(child, None)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1501,7 +1538,7 @@ fn delete(factory: &Arc<Factory>, one: &Arc<One>) -> Result<(), String> {
         inner.sites.clear();
         inner.providers.clear();
         if inner.runner.is_none() {
-            if !cfg!(target_os = "linux") {
+            if !cfg!(target_os = "linux") && !crate::browser_runner::uncontained() {
                 // A Mac's profile is its volume (the stand-in's, a folder):
                 // nothing needs to run to delete it.
                 inner.deleting = true;
@@ -1538,7 +1575,7 @@ fn forget(factory: &Arc<Factory>, one: &Arc<One>, confirmed: bool) {
     let weak = Arc::downgrade(factory);
     let one = one.clone();
     tokio::spawn(async move {
-        let removed = if cfg!(target_os = "linux") {
+        let removed = if cfg!(target_os = "linux") || crate::browser_runner::uncontained() {
             // The runner deleted it, as it said, or it's still there.
             if confirmed { Ok(()) } else { Err("the runner ended without saying it deleted the profile".to_owned()) }
         } else if standin_here(&home) {
@@ -2068,7 +2105,7 @@ impl Browsers {
         }
         let browses = factory.lock().config.agent(agent).is_some_and(browsing);
         if !browses {
-            return Err("You don't have Claktory's browser: only the person, or an admin agent such as Rivet, turns the Browser extension on.".to_owned());
+            return Err(crate::extensions::browser::OFF.to_owned());
         }
         Ok(Handle { factory: self.factory.clone(), one: factory.agent_browser.one(agent) })
     }

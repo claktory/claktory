@@ -197,6 +197,7 @@ fn described(factory: Option<&Factory>, body: &Body) -> Described {
         | Body::FinishUpload(_)
         | Body::CancelUpload(_)
         | Body::ListThreads(_)
+        | Body::SeeThreadComments(_)
         | Body::WatchFiles(_)
         | Body::ListConnectChoices(_)
         | Body::SetZoom(_)
@@ -420,6 +421,12 @@ fn described(factory: Option<&Factory>, body: &Body) -> Described {
             let decided = if request.approve { "Approved" } else { "Dismissed" };
             about_agent(names, &format!("app-access:{decided}"), &request.agent_id, |name| {
                 format!("{decided} {name}'s request for an app's access")
+            })
+        }
+        Body::DecideComputerRequest(request) => {
+            let decided = if request.approve && !request.reply { "Approved" } else { "Dismissed" };
+            about_agent(names, &format!("computer-request:{decided}"), &request.agent_id, |name| {
+                format!("{decided} {name}'s request about a computer")
             })
         }
         Body::UndoAppAccessChange(_) => row("undo-app-access", "Undid a change to an app's access", settings("apps")),
@@ -1226,6 +1233,7 @@ mod tests {
         "RestoreArrangement",
         "ScreenOpened",
         "SearchConversation",
+        "SeeThreadComments",
         "SendDiagnostics",
         "SetActive",
         "SetAgentBrowserLocale",

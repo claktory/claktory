@@ -52,7 +52,7 @@ void main() {
   testWidgets("the Projects \"+\" starts a message to Rivet", (tester) async {
     final harness = selecting(snapshot(selected: 'a1'));
     await harness.show(tester);
-    await tester.tap(askRivetButtons().first);
+    await tapNewProject(tester);
     await settle(tester);
     expect(harness.last.selectAgent.agentId, 'rivet');
     expect(box(tester).controller.text, 'Set up a new project for ');
@@ -85,7 +85,7 @@ void main() {
     await tester.enterText(find.byType(EditableText), 'Also, rename Site');
     await tester.pump();
     // Rivet is open already: its box takes the request in place.
-    await tester.tap(askRivetButtons().first);
+    await tapNewProject(tester);
     await settle(tester);
     expect(
       box(tester).controller.text,
@@ -101,7 +101,7 @@ void main() {
     final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
     await mouse.addPointer(location: tester.getCenter(askRivetButtons().first));
     await tester.pump(const Duration(milliseconds: 400));
-    expect(find.text('New project'), findsOneWidget);
+    expect(find.text('New project or group'), findsOneWidget);
     await mouse.removePointer();
     await tester.pump();
   });
@@ -138,7 +138,7 @@ void main() {
         ),
       );
       await harness.show(tester);
-      await tester.tap(askRivetButtons().first);
+      await tapNewProject(tester);
       await settle(tester);
       expect(find.byType(CreateProjectForm), findsOneWidget);
       expect(
@@ -169,7 +169,7 @@ void main() {
         ),
       );
       await harness.show(tester);
-      await tester.tap(askRivetButtons().first);
+      await tapNewProject(tester);
       await settle(tester);
       await tester.tap(find.text('Continue on OpenRouter'));
       await settle(tester);

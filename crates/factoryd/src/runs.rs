@@ -253,7 +253,7 @@ fn resume_note(stopped_on: &str, rebooted: bool) -> (String, factory_agent::Even
     } else if stopped_on.is_empty() || stopped_on == VERSION {
         "Claktory restarted".to_owned()
     } else {
-        format!("Claktory restarted: updated from {stopped_on} to {VERSION}")
+        format!("Claktory on {} updated from {stopped_on} to {VERSION}", crate::remote::machine_name())
     };
     let text = format!(
         "{summary} while you were working. Whatever you were doing when it stopped may not have finished (a tool call shows \"Interrupted\" if so), so check before relying on it, then carry on with your task."

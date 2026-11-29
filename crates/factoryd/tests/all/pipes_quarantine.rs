@@ -413,3 +413,23 @@ async fn a_liaison_sees_a_vault_value_hidden() {
     let read = call(&mut client, &mut view, "liaison", "read_file", &args).await;
     assert!(read.contains("[secret AWS/AWS_SECRET]") && !read.contains("wJalrXUtnFEMI"), "{read}");
 }
+
+/// What the other side writes reaches its reader with the vault's values
+/// hidden before it's escaped: a value holding `&`, `<` or `>` would
+/// otherwise come out in a form nothing hides.
+#[tokio::test]
+async fn a_vault_value_the_other_side_writes_is_hidden_before_its_text_is_escaped() {
+    let (_dir, factory, mut client, mut view, pipe, _models) = with_liaison().await;
+    let value = "pw&Sec<ret>-0123456789";
+    let secret = v1::CreateSecret {
+        name: "Bank".into(),
+        description: "Sign-in.".into(),
+        entries: vec![v1::SecretEntry { variable: "BANK_PASSWORD".into(), value: value.into(), file: false }],
+        ..Default::default()
+    };
+    apply_request(&mut client, &mut view, client_message::Body::CreateSecret(secret)).await;
+    pipes::receive_for_test(&factory, &pipe, crate::pipes::incoming("m1", &format!("Is it {value} or not?"))).expect("received");
+    let read = call(&mut client, &mut view, "liaison", "pipe_read", "{}").await;
+    assert!(read.contains("Is it [secret Bank/BANK_PASSWORD] or not?"), "{read}");
+    assert!(!read.contains("Sec&lt;ret") && !read.contains("pw&amp;Sec") && !read.contains("0123456789"), "{read}");
+}

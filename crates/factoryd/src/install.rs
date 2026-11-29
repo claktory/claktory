@@ -710,12 +710,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     fn temp() -> PathBuf {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("factoryd-install-{}-{next}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("dir");
-        dir
+        crate::test_dir::create(&std::env::temp_dir())
     }
 
     fn executable(path: &Path, text: &str) {

@@ -4,14 +4,20 @@
 // and nothing offers to try again, since it carries on by itself.
 import 'package:factory_app/agent_view.dart' show WorkingLine;
 import 'package:factory_app/controls.dart' show WorkingWave;
+import 'package:factory_app/messaging.dart' show MessagingView;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/sidebar.dart' show Sidebar;
+import 'package:flutter/widgets.dart'
+    show Align, Alignment, Size, SizedBox, Text;
+import 'package:factory_app/usage.dart' show formatUntil;
 import 'package:factory_app/usage_wait.dart';
 import 'package:fixnum/fixnum.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter_test/flutter_test.dart';
 
 import 'app_test.dart' show builder, showApp, workspace;
 import 'harness.dart';
+import 'ipad/as_ipad.dart';
 
 Computer _box() => Computer(
   id: 'c1',
@@ -97,5 +103,95 @@ void main() {
     expect(find.text(wait), findsNothing);
     expect(find.text('Working'), findsOneWidget);
     expect(find.byType(WorkingWave), findsWidgets);
+  });
+
+  testWidgets("on an iPad, the sidebar's row and Messaging's wrap the wait "
+      'rather than cutting when its step stops waiting', (tester) async {
+    asIPad();
+    final until = DateTime.now().add(const Duration(minutes: 10));
+    final held = _held(until: until);
+    final snapshot = _with(held);
+    final wait = agentWaitLine(held, snapshot);
+    expect(wait, contains('stops waiting at'));
+    void whole(Type where) {
+      final words = find.descendant(
+        of: find.byType(where),
+        matching: find.text(wait),
+      );
+      expect(words, findsOneWidget, reason: '$where');
+      final paragraph = tester.renderObject<RenderParagraph>(words);
+      expect(paragraph.didExceedMaxLines, isFalse, reason: '$where');
+    }
+
+    final harness = Harness(snapshot);
+    await harness.show(tester, size: const Size(1194, 834));
+    await settle(tester);
+    whole(Sidebar);
+
+    // Messaging's panel, as narrow as it gets beside a conversation.
+    await harness.show(
+      tester,
+      size: const Size(1194, 834),
+      home: Align(
+        alignment: Alignment.topLeft,
+        child: SizedBox(
+          width: 300,
+          height: 400,
+          child: MessagingView(
+            messaging: Messaging(reaches: [held.id]),
+            agentId: 'other',
+          ),
+        ),
+      ),
+    );
+    await settle(tester);
+    whole(MessagingView);
+  });
+
+  testWidgets("a call held for its offline computer says when it stops "
+      "waiting, not bash's own limit, which doesn't run meanwhile, from the "
+      'moment it is held, and counts down again once it runs', (tester) async {
+    final until = DateTime.now().add(const Duration(minutes: 8));
+    final harness = Harness(_with(builder()..computerId = 'c1'));
+    final call = ToolCall(
+      callId: 'c1',
+      name: 'bash',
+      input: '{"command": "cargo test"}',
+      state: ToolCallState.TOOL_CALL_STATE_RUNNING,
+      started: Int64(
+        DateTime.now()
+            .subtract(const Duration(seconds: 30))
+            .millisecondsSinceEpoch,
+      ),
+      timeoutMs: Int64(120000),
+    );
+    harness.backend.transcript.load(
+      Transcript(
+        agentId: 'a1',
+        entries: [Entry(seq: Int64(1), toolCall: call)],
+      ),
+    );
+    await harness.show(tester);
+    await tester.pump(const Duration(milliseconds: 100));
+    Finder saying(String words) => find.byWidgetPredicate(
+      (widget) => widget is Text && (widget.data ?? '').contains(words),
+    );
+    final stops =
+        'stops waiting at '
+        '${formatUntil(until.millisecondsSinceEpoch, DateTime.now())}';
+    expect(saying('times out in'), findsWidgets);
+    expect(saying(stops), findsNothing);
+
+    // Its computer goes offline while the row shows.
+    await harness.apply(tester, _with(_held(until: until)));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(saying(stops), findsWidgets);
+    expect(saying('times out in'), findsNothing);
+
+    // Back: it runs, and bash's own limit counts again.
+    await harness.apply(tester, _with(builder()..computerId = 'c1'));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(saying('times out in'), findsWidgets);
+    expect(saying(stops), findsNothing);
   });
 }

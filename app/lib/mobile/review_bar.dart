@@ -14,6 +14,7 @@ import '../dictation.dart';
 import '../identity.dart';
 import '../protocol/factory/v1/factory.pb.dart';
 import '../outbox.dart' show decisionWaiting;
+import '../review_tile.dart' show ReviewFileCheck;
 import '../card_answer.dart' show CardDrafts, cardKey;
 import '../review_answer.dart'
     show
@@ -100,6 +101,13 @@ class _PhoneReviewBarState extends State<PhoneReviewBar> {
   var _busy = false;
   String? _error;
 
+  /// Whether the file opens, so Approve can wait until it does.
+  ReviewFileCheck? _opens;
+
+  /// The request the file was last checked for, by its seq and revision:
+  /// asked again, it's checked again.
+  (int, int)? _checkedFor;
+
   @override
   void initState() {
     super.initState();
@@ -134,11 +142,31 @@ class _PhoneReviewBarState extends State<PhoneReviewBar> {
     watch?.dispose();
     _watch = ReviewWatch(backend, widget.agentId, widget.path)
       ..addListener(_changed);
+    _opens?.removeListener(_changed);
+    _opens = ReviewFileCheck.of(backend)..addListener(_changed);
+    _checkedFor = null;
+  }
+
+  String get _computerId =>
+      _watch?.backend.workspace.agent(widget.agentId)?.computerId ?? '';
+
+  /// Why Approve waits: the file doesn't open. Null when it does, or when
+  /// the answer is words (a question that wants them).
+  String? _unopened(PendingReview ask) => ask.ask.wantsText
+      ? null
+      : _opens?.line(widget.path, computerId: _computerId);
+
+  void _checkFile(PendingReview ask) {
+    final at = (ask.seq, ask.ask.revision);
+    if (at == _checkedFor) return;
+    _checkedFor = at;
+    unawaited(_opens?.check(widget.path, computerId: _computerId));
   }
 
   @override
   void dispose() {
     _watch?.dispose();
+    _opens?.removeListener(_changed);
     // The drafts are the cards': they stay.
     for (final answer in _answers) {
       answer.removeListener(_changed);
@@ -162,6 +190,7 @@ class _PhoneReviewBarState extends State<PhoneReviewBar> {
     if (!await cardWordsIn(this, answer) || _busy || _held(ask)) return;
     final text = answer.text.trim();
     if (!dismiss && ask.ask.wantsText && text.isEmpty) return;
+    if (!dismiss && !reply && _unopened(ask) != null) return;
     setState(() {
       _busy = true;
       _error = null;
@@ -229,6 +258,7 @@ class _PhoneReviewBarState extends State<PhoneReviewBar> {
     final agent = _watch?.backend.workspace.agent(widget.agentId);
     final asking = ask != null && agent != null;
     final media = MediaQuery.of(context);
+    if (asking) _checkFile(ask);
     final shown = asking && !_away(media, ask);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -300,12 +330,13 @@ class _PhoneReviewBarState extends State<PhoneReviewBar> {
     final replying = typed && !ask.ask.wantsText;
     final held = _held(ask);
     final off = _busy || held;
+    final unopened = _unopened(ask);
     final send = replying
         ? SubmitButton(onPressed: off ? null : () => unawaited(_send(ask)))
         : Button(
             label: ask.ask.wantsText ? 'Send' : 'Approve',
             primary: true,
-            onPressed: off || ask.ask.wantsText && !typed
+            onPressed: off || ask.ask.wantsText && !typed || unopened != null
                 ? null
                 : () => unawaited(_send(ask)),
           );
@@ -509,7 +540,9 @@ class _PhoneReviewBarState extends State<PhoneReviewBar> {
                     style: type.caption.copyWith(color: palette.textFaint),
                   ),
                 ],
-                if (_error ?? (held ? reviewHeld(ask.ask, name) : null)
+                if (_error ??
+                        (held ? reviewHeld(ask.ask, name) : null) ??
+                        unopened
                     case final error?) ...[
                   const SizedBox(height: Space.xs),
                   Text(

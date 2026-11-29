@@ -573,20 +573,18 @@ void _compatibilityTests() {
             ),
           );
           await settle(tester);
+          expect(find.text('Update this app'), findsOneWidget);
           expect(
-            find.text('This app is too old for this Claktory'),
-            findsOneWidget,
-          );
-          expect(
-            find.text('Update this app, then open it again.'),
+            find.text(
+              "Claktory on QA Claktory is v0.2.0, and this app (v0.1.19) can't "
+              'work with it. Get the new app from claktory.com/android.',
+            ),
             findsOneWidget,
           );
           expect(harness.backend.workspace.workspace.latestRelease, isEmpty);
           expect(
             MediaQuery.textScalerOf(
-              tester.element(
-                find.text('This app is too old for this Claktory'),
-              ),
+              tester.element(find.text('Update this app')),
             ).scale(16),
             closeTo(16 * scale, 0.01),
           );
@@ -616,10 +614,7 @@ void _compatibilityTests() {
       await harness.show(tester, size: const Size(320, 568));
       await settle(tester);
       expect(find.byType(VersionStep), findsOneWidget);
-      expect(
-        find.text('This app is too old for this Claktory'),
-        findsOneWidget,
-      );
+      expect(find.text('Update this app'), findsOneWidget);
       await tester.ensureVisible(find.text('Download'));
       await settle(tester);
       expect(find.text('Download').hitTestable(), findsOneWidget);
@@ -706,7 +701,7 @@ void _compatibilityTests() {
         home: const VersionStep(which: Mismatch.backendOlder),
       );
       await settle(tester);
-      expect(find.text('Update Claktory to use this app'), findsOneWidget);
+      expect(find.text('Update Claktory on QA Claktory'), findsOneWidget);
       expect(find.text('Download'), findsNothing);
     });
 
@@ -722,7 +717,8 @@ void _compatibilityTests() {
         if (defaultTargetPlatform == TargetPlatform.iOS) {
           expect(
             find.text(
-              'Update Claktory from the App Store or TestFlight, then open it again.',
+              "Claktory on QA Claktory is v0.2.0, and this app (v0.1.19) can't "
+              'work with it. Get the new app from the App Store or TestFlight.',
             ),
             findsOneWidget,
           );

@@ -111,6 +111,41 @@ async fn the_vault_is_there_from_the_start_and_the_person_adds_secrets() {
     assert!(!format!("{state:?}").contains("cf-new-token"));
 }
 
+/// Two secrets holding the same value say so, each naming the other, and
+/// stop once one changes; a short value or one that isn't secret never
+/// counts.
+#[tokio::test]
+async fn a_new_secret_with_another_ones_value_says_which() {
+    let dir = temp_dir();
+    let (addr, _factory) = open(&dir).await;
+    let (mut client, _, _) = Client::connect(addr).await;
+    let first = add(&mut client, "GitHub", "GITHUB_TOKEN", TOKEN).await;
+    add(&mut client, "Pin", "PIN", "1234").await;
+    let second = v1::CreateSecret {
+        name: "Deploy".into(),
+        entries: vec![entry("TOKEN", &format!("  {TOKEN}\n")), entry("PIN", "1234")],
+        ..Default::default()
+    };
+    let events = client.ok(Request::CreateSecret(second)).await;
+    let state = vault(last_workspace(&events).expect("workspace"));
+    let shared = |name: &str| state.secrets.iter().find(|secret| secret.name == name).expect(name).same_value_as.clone();
+    let second = state.secrets.iter().find(|secret| secret.name == "Deploy").expect("added").id.clone();
+    assert_eq!(shared("Deploy"), std::slice::from_ref(&first));
+    assert_eq!(shared("GitHub"), std::slice::from_ref(&second));
+    assert!(shared("Pin").is_empty(), "a short value alike says nothing");
+    assert!(!format!("{state:?}").contains(TOKEN));
+
+    let update = v1::UpdateSecret {
+        id: second,
+        name: "Deploy".into(),
+        description: String::new(),
+        entries: vec![entry("TOKEN", "deploy-only-value-0002")],
+    };
+    let events = client.ok(Request::UpdateSecret(update)).await;
+    let state = vault(last_workspace(&events).expect("workspace"));
+    assert!(state.secrets.iter().all(|secret| secret.same_value_as.is_empty()), "{:?}", state.secrets);
+}
+
 #[tokio::test]
 async fn the_person_grants_reveals_and_deletes_with_no_passphrase() {
     let dir = temp_dir();

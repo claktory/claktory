@@ -5,6 +5,9 @@
 //! it, which every process writing it (the supervisor too) follows, since
 //! they append. And a line logged over and over is shown at most
 //! [`SHOWN`] times a minute, then counted: "… repeated N more times".
+//! Every line is written with the vault's values hidden, once the backend
+//! has them ([`hide_with`]): what an app, a provider's error or anything
+//! else logged held, agents' commands could read there.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -209,8 +212,27 @@ fn civil(days: i64) -> (i64, u32, u32) {
     (yoe + era * 400 + i64::from(month <= 2), month, day)
 }
 
+/// What every line is hidden with: the backend's own redaction, which
+/// follows the vault as it changes.
+static HIDE: Mutex<Option<factory_agent::Redaction>> = Mutex::new(None);
+
+/// Hides `redaction`'s values in every line written from now on.
+pub(crate) fn hide_with(redaction: factory_agent::Redaction) {
+    *crate::locking::lock(&HIDE) = Some(redaction);
+}
+
+/// `buffer`, a line to write, with the values hidden.
+fn hidden(buffer: &[u8]) -> String {
+    let line = String::from_utf8_lossy(buffer);
+    let hide = crate::locking::lock(&HIDE).clone();
+    match hide {
+        Some(redaction) => redaction.current().redact(&line).into_owned(),
+        None => line.into_owned(),
+    }
+}
+
 /// The log's writer: standard output, with a line said over and over held
-/// back past [`SHOWN`] a minute.
+/// back past [`SHOWN`] a minute, and the vault's values hidden.
 pub struct Quieted;
 
 impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Quieted {
@@ -225,14 +247,14 @@ pub struct QuietedWriter;
 
 impl Write for QuietedWriter {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        let line = String::from_utf8_lossy(buffer);
+        let line = hidden(buffer);
         let (show, before) = heard(&line, Instant::now());
         let mut out = std::io::stdout().lock();
         if let Some(before) = before {
             out.write_all(before.as_bytes())?;
         }
         if show {
-            out.write_all(buffer)?;
+            out.write_all(line.as_bytes())?;
         }
         Ok(buffer.len())
     }
@@ -245,6 +267,25 @@ impl Write for QuietedWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_is_written_with_the_vaults_values_hidden() {
+        let value = "sk-proj-made-up-key-0123456789";
+        let redaction = factory_agent::Redaction::new(factory_agent::Redactor::new(&[]));
+        hide_with(redaction.clone());
+        let line = format!("ERROR provider: 401 Incorrect API key provided: {value}\n");
+        assert_eq!(hidden(line.as_bytes()), line, "nothing to hide yet");
+        // A value the vault gains later is hidden from then on.
+        redaction.set(factory_agent::Redactor::new(&[factory_agent::SecretVariable {
+            secret: "OpenAI".into(),
+            variable: "OPENAI_API_KEY".into(),
+            value: zeroize::Zeroizing::new(value.into()),
+            file: false,
+            public: false,
+            binary: false,
+        }]));
+        assert_eq!(hidden(line.as_bytes()), "ERROR provider: 401 Incorrect API key provided: [secret OpenAI/OPENAI_API_KEY]\n");
+    }
 
     #[test]
     fn a_line_said_over_and_over_is_shown_five_times_a_minute_then_counted() {

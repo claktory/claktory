@@ -5036,6 +5036,54 @@ class Backend implements AppViewTransport {
         ),
       );
 
+  /// A new project group, first in the list, with [projectId] moved into
+  /// it when it's made from a project's Move to group….
+  Future<void> createProjectGroup(String name, {String projectId = ''}) =>
+      _request(
+        ClientMessage(
+          createProjectGroup: CreateProjectGroup(
+            name: name,
+            projectId: projectId,
+          ),
+        ),
+      );
+
+  Future<void> renameProjectGroup(String groupId, String name) => _request(
+    ClientMessage(
+      renameProjectGroup: RenameProjectGroup(groupId: groupId, name: name),
+    ),
+  );
+
+  /// Deletes a project group; its projects stay, outside any group.
+  Future<void> deleteProjectGroup(String groupId) => _request(
+    ClientMessage(deleteProjectGroup: DeleteProjectGroup(groupId: groupId)),
+  );
+
+  /// Puts [projectId] in [groupId], or in none ("").
+  Future<void> setProjectGroup(String projectId, String groupId) => _request(
+    ClientMessage(
+      setProjectGroup: SetProjectGroup(projectId: projectId, groupId: groupId),
+    ),
+  );
+
+  Future<void> setProjectGroupCollapsed(String groupId, bool collapsed) =>
+      _request(
+        ClientMessage(
+          setProjectGroupCollapsed: SetProjectGroupCollapsed(
+            groupId: groupId,
+            collapsed: collapsed,
+          ),
+        ),
+      );
+
+  /// Puts [groupId] before [beforeId] among the project groups, or last
+  /// ("").
+  Future<void> moveProjectGroup(String groupId, String beforeId) => _request(
+    ClientMessage(
+      moveProjectGroup: MoveProjectGroup(groupId: groupId, beforeId: beforeId),
+    ),
+  );
+
   /// Accepts who [pipeId]'s other side is now, after a change
   /// (PipePeer.identity_change): pins it, and lets through what was held.
   /// [cardId]: accepted on an agent's card asking for it (#471 G7).
@@ -5333,6 +5381,34 @@ class Backend implements AppViewTransport {
       ),
     ),
   );
+
+  /// The person's decision on an agent's request at [seq] in [agentId]'s
+  /// conversation to add a computer or move an agent onto one
+  /// (ComputerRequest): approved, exactly what the card showed ([digest]);
+  /// [reply], the comment instead, and nothing done. An approved add
+  /// without ssh answers with the line to run there, to this device only.
+  Future<ComputerJoin?> decideComputerRequest(
+    String agentId,
+    int seq, {
+    required bool approve,
+    required String digest,
+    String comment = '',
+    bool reply = false,
+  }) async {
+    final answer = await _answered(
+      ClientMessage(
+        decideComputerRequest: DecideComputerRequest(
+          agentId: agentId,
+          seq: Int64(seq),
+          approve: approve,
+          digest: approve ? digest : '',
+          comment: comment,
+          reply: reply,
+        ),
+      ),
+    );
+    return answer.hasComputerJoin() ? answer.computerJoin : null;
+  }
 
   /// The folders in [path] on the machine Factory runs on: absolute, or
   /// from the home folder ("", "~" or "~/code").
@@ -5715,8 +5791,14 @@ class Backend implements AppViewTransport {
   /// "The error handler of Future.catchError must return a value of the
   /// future's type" whenever the backend refused).
   Future<void> _request(ClientMessage message) async {
+    await _answered(message);
+  }
+
+  /// [_request], answering the backend's reply: for a decision whose reply
+  /// carries something (an approved add's ComputerJoin).
+  Future<ServerMessage> _answered(ClientMessage message) async {
     try {
-      await _call(message);
+      return await _call(message);
     } on RequestFailure catch (failure) {
       if (!_decisions.contains(message.whichBody()) ||
           !connectionLost(failure)) {
@@ -5740,6 +5822,7 @@ class Backend implements AppViewTransport {
     ClientMessage_Body.decideSecretApproval,
     ClientMessage_Body.decideAppGrant,
     ClientMessage_Body.decideAppAccess,
+    ClientMessage_Body.decideComputerRequest,
     ClientMessage_Body.decidePipeMessage,
     ClientMessage_Body.decideSuggestion,
     ClientMessage_Body.approvePipe,

@@ -6,6 +6,8 @@
 import 'package:factory_app/account.dart';
 import 'package:factory_app/controls.dart' show Button, Pressable;
 import 'package:factory_app/device_account.dart';
+import 'package:factory_app/mobile/drawer.dart'
+    show PhoneDrawerHost, PhoneDrawerHostState;
 import 'package:factory_app/name_step.dart';
 import 'package:factory_app/phone.dart' show PairScreen;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
@@ -194,6 +196,30 @@ void main() {
     await tester.tap(guess);
     await pumpFrames(tester);
     expect(name.controller.text, 'Matt');
+  });
+
+  testWidgets('with nothing chosen yet, the drawer offers itself only once '
+      'the name step is done, never over it', (tester) async {
+    _iPhone();
+    final snapshot = account_test.withAccount(
+      ClaktoryAccountState.CLAKTORY_ACCOUNT_STATE_SIGNED_IN,
+    )..clearSelectedAgentId();
+    expect(snapshot.agents, isNotEmpty);
+    final harness = Harness(snapshot, named: false);
+    await harness.show(tester, size: _phone);
+    await pumpFrames(tester);
+    bool drawerOpen() => tester
+        .state<PhoneDrawerHostState>(find.byType(PhoneDrawerHost).first)
+        .drawerOpen;
+    expect(find.text("What's your name?").hitTestable(), findsOneWidget);
+    expect(drawerOpen(), isFalse);
+
+    final named = harness.backend.workspace.workspace.deepCopy()
+      ..ensureSettings().userName = 'Ana';
+    harness.backend.workspace.apply(named);
+    await pumpFrames(tester);
+    expect(find.text("What's your name?"), findsNothing);
+    expect(drawerOpen(), isTrue);
   });
 
   for (final size in [_small, _phone]) {

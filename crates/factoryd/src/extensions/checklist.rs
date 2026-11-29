@@ -1111,7 +1111,7 @@ pub(crate) fn reply_target(factory: &Factory, receiver: &str, checklist: &str, i
 /// empty actor). Apart from the agent's notes, so a blocked item still
 /// shows what it asked.
 pub(crate) fn replied(factory: &Factory, item: &factory_agent::ChecklistItemRef, text: &str) {
-    let recorded = record(&factory.store.db(), &item.agent, item.id, now_ms(), "", "reply", &factory.redaction.redact(text));
+    let recorded = record(&factory.store.db(), &item.agent, item.id, now_ms(), "", "reply", &factory.hiding_to(&item.agent).redact(text));
     if let Err(error) = recorded {
         tracing::warn!(agent = %item.agent, item = item.id, %error, "a reply wasn't kept in the item's history");
     }
@@ -2599,11 +2599,7 @@ mod tests {
     }
 
     fn store() -> Store {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("factoryd-checklist-{}-{}-{n}", std::process::id(), now_ms()));
-        std::fs::create_dir_all(&dir).expect("dir");
-        Store::open(&dir.join("factory.db")).expect("store")
+        Store::open(&crate::test_dir::create(&std::env::temp_dir()).join("factory.db")).expect("store")
     }
 
     #[test]

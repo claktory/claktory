@@ -983,6 +983,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "claktory-lookup"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "iroh",
+ "iroh-dns",
+ "n0-future",
+ "reqwest 0.13.5",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "claktory-push"
 version = "0.1.0"
 dependencies = [
@@ -2157,6 +2174,7 @@ dependencies = [
  "claktory-browser-host",
  "claktory-dm-crypto",
  "claktory-link",
+ "claktory-lookup",
  "claktory-push",
  "claktory-user-apps",
  "curve25519-dalek 5.0.0",

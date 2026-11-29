@@ -55,6 +55,9 @@ const MOVED_LIMIT_SECS: f64 = 1800.0;
 pub const INLINE_OUTPUT: usize = 30_000;
 const PREVIEW_HEAD: usize = 2_000;
 const PREVIEW_TAIL: usize = 10_000;
+/// The most of an unfinished last line left out of what a moved command
+/// shows: as long as a value can be before it's hidden a piece at a time.
+const UNFINISHED_MOST: usize = 4096;
 /// A background task's status when it ran past its time limit.
 const TIME_LIMIT: &str = "stopped at its time limit";
 /// The status of a task the computer's restart ended.
@@ -200,7 +203,7 @@ impl Task {
             Some(code) => format!("exit {code}"),
             None => otherwise,
         };
-        let tail = log_tail(&self.log, redactor);
+        let tail = log_tail(&self.log, redactor, FINISHED_TAIL);
         let seconds = (self.started > 0).then(|| crate::clock::now_ms().saturating_sub(self.started) as f64 / 1000.0);
         let short = short_command(&self.command, redactor);
         Finished { id: self.id, command: self.command, short, log: self.log, status, tail, seconds }
@@ -346,15 +349,15 @@ async fn capped(task: &Task) {
     }
 }
 
-/// The last FINISHED_TAIL characters of a log, reading only its end, with
+/// The last `most` UTF-16 units of a log, reading only its end, with
 /// secrets hidden (before it's cut, so a value the cut would split is too).
 /// Values hidden as short labels shrink what's read, so it reads more until
 /// that's enough, up to `TAIL_READ_MOST`.
-fn log_tail(path: &Path, redactor: &Redactor) -> String {
+fn log_tail(path: &Path, redactor: &Redactor, most: usize) -> String {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut file) = std::fs::File::open(path) else { return String::new() };
     let length = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
-    let mut read = FINISHED_TAIL as u64 * 4 + 2 * redactor.longest() as u64;
+    let mut read = most as u64 * 4 + 2 * redactor.longest() as u64;
     loop {
         let start = length.saturating_sub(read);
         let mut bytes = Vec::new();
@@ -363,9 +366,9 @@ fn log_tail(path: &Path, redactor: &Redactor) -> String {
         }
         let text = String::from_utf8_lossy(&bytes);
         if start == 0 {
-            return redactor.quote_end(&text, Length::Utf16(FINISHED_TAIL)).text;
+            return redactor.quote_end(&text, Length::Utf16(most)).text;
         }
-        let quoted = redactor.quote_end_of_cut(&text, Length::Utf16(FINISHED_TAIL));
+        let quoted = redactor.quote_end_of_cut(&text, Length::Utf16(most));
         if quoted.cut || read >= TAIL_READ_MOST {
             return quoted.text;
         }
@@ -1148,10 +1151,11 @@ async fn run_logged(
                     kill_armed = true;
                 } else {
                     read_more(&mut reader, &mut decoder, &mut redactor, &mut captured, update)?;
+                    let shown = so_far(&log, &injected.redactor);
                     let task = Task { id, command: args.command, pid, log, started, folder: cwd.to_path_buf(), deadline: 0 };
                     files.keep();
                     injected.used(&task.command, Some(task.id.clone()), started);
-                    return Ok(moved(task, child, so_far(&captured, &redactor), Moved::Timeout(timeout), began, background, injected.redactor.clone()));
+                    return Ok(moved(task, child, shown, Moved::Timeout(timeout), began, background, injected.redactor.clone()));
                 }
             }
             () = detach.cancelled(), if stopped.is_none() => {
@@ -1162,10 +1166,11 @@ async fn run_logged(
                     kill_armed = true;
                 } else {
                     read_more(&mut reader, &mut decoder, &mut redactor, &mut captured, update)?;
+                    let shown = so_far(&log, &injected.redactor);
                     let task = Task { id, command: args.command, pid, log, started, folder: cwd.to_path_buf(), deadline: 0 };
                     files.keep();
                     injected.used(&task.command, Some(task.id.clone()), started);
-                    return Ok(moved(task, child, so_far(&captured, &redactor), Moved::ForMessage, began, background, injected.redactor.clone()));
+                    return Ok(moved(task, child, shown, Moved::ForMessage, began, background, injected.redactor.clone()));
                 }
             }
             () = cancel.cancelled(), if stopped.is_none() => {
@@ -1248,14 +1253,21 @@ enum Moved {
 
 /// The command moved to the background: it runs on as a task, and the agent
 /// hears when it ends.
-/// How a command's output ends so far, as it moves to the background. It
-/// goes on in the log: what `stream` holds back isn't shown here, and the
-/// end shown is cut by the same amount whatever it held.
-fn so_far(captured: &Captured, stream: &StreamRedactor) -> String {
-    match &captured.whole {
-        Some(whole) => utf16_tail(stream.stopped(whole), PREVIEW_TAIL).to_owned(),
-        None => stream.stopped(&captured.tail).to_owned(),
+/// How a command's output ends so far, as it moves to the background: the
+/// end of its log, hidden whole as a finished task's is, without the line
+/// it's still writing (its last `UNFINISHED_MOST` bytes at most), where a
+/// value it's in the middle of printing would show in part. Not what the
+/// stream shown live holds back, nor a cut sized by the vault's values:
+/// either says something of values the output doesn't show.
+fn so_far(log: &Path, redactor: &Redactor) -> String {
+    let mut shown = log_tail(log, redactor, PREVIEW_TAIL);
+    let line = shown.rfind('\n').map_or(0, |at| at + 1);
+    let mut keep = line.max(shown.len().saturating_sub(UNFINISHED_MOST));
+    while !shown.is_char_boundary(keep) {
+        keep += 1;
     }
+    shown.truncate(keep);
+    shown
 }
 
 fn moved(
@@ -1539,7 +1551,7 @@ mod tests {
                 let after = window - cut - 5 - value.len();
                 let printed = format!("{}{value}{}{}", "x".repeat(30_000), "z".repeat(after % long.len()), long.repeat(after / long.len()));
                 std::fs::write(&log, printed).expect("write");
-                let tail = log_tail(&log, &redactor);
+                let tail = log_tail(&log, &redactor, FINISHED_TAIL);
                 assert!(tail.ends_with("[secret LONG/LONG]") || after < long.len(), "{window} {cut}: {tail}");
                 assert!(tail.contains("[secret SHORT/SHORT]"), "{window} {cut}: it read too little to show the value: {tail}");
                 assert!(!tail.contains(&value[value.len() - 8..]), "{window} {cut}: a piece of the value shows: {tail}");

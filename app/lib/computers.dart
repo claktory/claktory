@@ -58,8 +58,17 @@ String computerStateText(Computer computer, {bool h24 = true}) {
       computer.state != ComputerState.COMPUTER_STATE_REMOVING) {
     return "Can't take agents: it can't contain their commands";
   }
+  // Connected while it fetches the new version, then offline for a moment
+  // as it starts again on it.
+  if (computer.updatingTo.isNotEmpty &&
+      computer.state != ComputerState.COMPUTER_STATE_REMOVING) {
+    return 'Updating to ${nameInText(computer.updatingTo)}…';
+  }
   return switch (computer.state) {
-    ComputerState.COMPUTER_STATE_CONNECTED => 'Connected',
+    ComputerState.COMPUTER_STATE_CONNECTED =>
+      computer.updateCommand.isEmpty
+          ? 'Connected'
+          : 'Needs one line run there to update',
     ComputerState.COMPUTER_STATE_JOINING =>
       computer.problem == ComputerProblem.COMPUTER_PROBLEM_JOIN_EXPIRED
           ? 'The command to join it expired'
@@ -67,7 +76,9 @@ String computerStateText(Computer computer, {bool h24 = true}) {
     ComputerState.COMPUTER_STATE_REMOVING =>
       'Removing: bringing its agents back',
     ComputerState.COMPUTER_STATE_OFFLINE => switch (computer.problem) {
-      ComputerProblem.COMPUTER_PROBLEM_OLDER_VERSION =>
+      // Its worker updates itself, unless it needs a line run there.
+      ComputerProblem.COMPUTER_PROBLEM_OLDER_VERSION
+          when computer.updateCommand.isEmpty =>
         'Offline: updating Claktory there',
       ComputerProblem.COMPUTER_PROBLEM_NEWER_VERSION =>
         'Offline: it has a newer version of Claktory. Update this one.',
@@ -85,6 +96,10 @@ String computerBoxState(Computer computer) {
   if (computer.problem == ComputerProblem.COMPUTER_PROBLEM_NO_CONTAINMENT &&
       computer.state != ComputerState.COMPUTER_STATE_REMOVING) {
     return "Can't take agents";
+  }
+  if (computer.updatingTo.isNotEmpty &&
+      computer.state != ComputerState.COMPUTER_STATE_REMOVING) {
+    return 'Updating';
   }
   return switch (computer.state) {
     ComputerState.COMPUTER_STATE_CONNECTED => 'Connected',
@@ -138,7 +153,11 @@ String placingNote(Workspace workspace, Agent? agent, Computer? computer) {
       ? const <String>[]
       : secretsOf(workspace, agent.id);
   final checkout =
-      agent != null && agent.extensions.any((e) => e.id == 'tree' && e.enabled);
+      agent != null &&
+      agent.folderGit &&
+      agent.extensions.any((e) => e.id == 'tree' && e.enabled);
+  // What it makes outside a checkout of its own isn't copied home.
+  final staysThere = agent != null && computer != null && !checkout;
   return [
     if (agent == null)
       'Its folder and checkout are made on $where, and its commands run '
@@ -147,6 +166,9 @@ String placingNote(Workspace workspace, Agent? agent, Computer? computer) {
       'Its commands run on $where from then on. Its conversation stays '
           'here.',
     if (checkout) "Its checkout goes there too, with the repository's history.",
+    if (staysThere)
+      'Files ${agent.name} makes stay on $where. ${agent.name} can still '
+          "reach your project's folders here by name.",
     if (computer != null && secrets.isNotEmpty)
       secrets.length == 1
           ? 'Its secret ${secrets.single} is used on $where too.'
@@ -512,6 +534,19 @@ class _ComputerRowState extends State<_ComputerRow> with SettingRequests {
               padding: const EdgeInsets.only(left: Space.l, top: Space.xs),
               child: SshError(computer.sshError),
             ),
+          if (computer.updateFailed.isNotEmpty && computer.updatingTo.isEmpty)
+            Padding(
+              padding: const EdgeInsets.only(left: Space.l, top: Space.xs),
+              child: Text(
+                updateFailedText(computer),
+                style: type.caption.copyWith(color: palette.danger),
+              ),
+            ),
+          if (computer.updateCommand.isNotEmpty && computer.updatingTo.isEmpty)
+            Padding(
+              padding: const EdgeInsets.only(left: Space.l, top: Space.s),
+              child: UpdateCommand(computer: computer),
+            ),
           if (largeText(context))
             Padding(
               padding: const EdgeInsets.only(left: Space.l, top: Space.s),
@@ -587,6 +622,45 @@ class JoinCommand extends StatelessWidget {
             ),
           ),
         ],
+      ],
+    );
+  }
+}
+
+/// Why [computer]'s last update failed, in its worker's words, and that it
+/// carries on as it is.
+String updateFailedText(Computer computer) {
+  final reason = computer.updateFailed.trim();
+  final said = RegExp(r'[.!?]$').hasMatch(reason) ? reason : '$reason.';
+  final on = computer.version.isEmpty
+      ? 'the version it has'
+      : nameInText(computer.version);
+  return "Couldn't update: $said ${computerName(computer)} keeps working on "
+      '$on.';
+}
+
+/// The line that updates [computer]'s Claktory to this one's version,
+/// with Copy: for one whose worker doesn't update itself.
+class UpdateCommand extends StatelessWidget {
+  const UpdateCommand({super.key, required this.computer});
+
+  final Computer computer;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final type = TypeScale.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          'To update ${computerName(computer)}, run this line in a terminal '
+          'there, as the user its agents work as. Its agents keep working '
+          'meanwhile.',
+          style: type.caption.copyWith(color: palette.textMuted),
+        ),
+        const SizedBox(height: Space.xs),
+        CommandBlock(computer.updateCommand, label: 'Copy line'),
       ],
     );
   }
@@ -772,6 +846,34 @@ class _AddComputerFormState extends State<AddComputerForm> {
     );
   }
 }
+
+/// What joins a computer just added from an agent's request, [join]: the
+/// command to run there, until it joins. Kept only while it shows, since
+/// it carries a code.
+Future<void> showJoinCommand(BuildContext context, ComputerJoin join) =>
+    showModal(
+      context,
+      (context, close) => ListenableBuilder(
+        listenable: AppScope.of(context).workspace,
+        builder: (context, _) => _JoinView(
+          computer: computerById(
+            AppScope.of(context).workspace.workspace,
+            join.computerId,
+          ),
+          join: join,
+          overSsh: false,
+          close: close,
+        ),
+      ),
+    );
+
+/// A new command to join [computerId], in a dialog: the one before stops
+/// working.
+Future<void> showNewJoinCommand(BuildContext context, String computerId) =>
+    showModal(
+      context,
+      (context, close) => JoinComputer(computerId: computerId, close: close),
+    );
 
 /// A computer that waits to join: a new command to run there (the one
 /// before stops working), until it joins.

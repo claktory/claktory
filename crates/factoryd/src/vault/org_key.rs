@@ -11,6 +11,8 @@ use super::{Vault, VaultError, aad, crypto};
 
 /// What `kept` names it.
 const NAME: &str = "organization-key";
+/// What `kept` names the door's claim.
+const DOOR_CLAIM: &str = "door-claim";
 
 impl Vault {
     /// The organization's signing key, made the first time it's asked
@@ -29,6 +31,33 @@ impl Vault {
             Ok(seed)
         })?;
         Ok(ed25519_dalek::SigningKey::from_bytes(&seed))
+    }
+
+    /// Keeps the door's `claim` (`org::door`) until the door has taken it:
+    /// whoever holds it can pin their own key at the door, so it's sealed
+    /// here and nowhere else.
+    pub(crate) fn keep_door_claim(&self, claim: &str) -> Result<(), VaultError> {
+        self.with_unlocked_transaction(|db, vault_id, vmk| Self::keep(db, vault_id, vmk, DOOR_CLAIM, claim.as_bytes()))
+    }
+
+    /// The door's claim while the door hasn't taken it: Ok(None) once it
+    /// has (or there never was one); Err while the vault is locked.
+    pub(crate) fn door_claim(&self) -> Result<Option<Zeroizing<String>>, VaultError> {
+        let inner = self.lock();
+        let sealed: Option<Vec<u8>> =
+            Self::db(&inner)?.query_row("SELECT sealed FROM kept WHERE name = ?1", [DOOR_CLAIM], |row| row.get(0)).optional()?;
+        let Some(sealed) = sealed else { return Ok(None) };
+        let vmk = Self::open_vmk(&inner)?;
+        let opened = crypto::open(vmk, &sealed, &aad(&["kept", &inner.vault_id, DOOR_CLAIM]))
+            .ok_or_else(|| VaultError::Invalid("The door's claim doesn't open.".to_owned()))?;
+        Ok(Some(Zeroizing::new(String::from_utf8_lossy(&opened).into_owned())))
+    }
+
+    /// Forgets the door's claim, once the door has taken it.
+    pub(crate) fn forget_door_claim(&self) -> Result<(), VaultError> {
+        let inner = self.lock();
+        Self::db(&inner)?.execute("DELETE FROM kept WHERE name = ?1", [DOOR_CLAIM])?;
+        Ok(())
     }
 }
 

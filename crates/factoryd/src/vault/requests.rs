@@ -200,6 +200,14 @@ pub(crate) fn take_back(
 ) -> Result<(String, Vec<String>), RequestError> {
     let tasks = if stop_tasks { factory.vault.recent_tasks(secret, agent) } else { Vec::new() };
     let name = factory.vault.revoke(secret, agent, by)?;
+    // Kept first: one on another computer that's offline now stops once
+    // it's back.
+    let there = |task: &&String| crate::computers::calls::runs_there(factory, agent, task).is_some();
+    for task in tasks.iter().filter(there).filter(|task| factory.store.task_running(agent, task)) {
+        if let Err(error) = factory.vault.stopping(secret, agent, task) {
+            tracing::error!(%error, agent, task, "could not keep that a task is to stop");
+        }
+    }
     factory.vault_changed();
     // Only the ones still running stop; the rest have ended already.
     let stopper = {
@@ -764,15 +772,7 @@ fn decide_signup(
         return Err(refuse("This signup no longer says what password to make; ask the agent to ask again."));
     };
     let spec = super::generate::password_spec(&super::generate::password_ask(asked_spec), request.password_length)?;
-    let values = [
-        Value {
-            variable: super::logins::USERNAME.to_owned(),
-            value: zeroize::Zeroizing::new(username.clone()),
-            file: false,
-            binary: false,
-        },
-        Value { variable: super::logins::PASSWORD.to_owned(), value: super::generate::make_password(&spec)?, file: false, binary: false },
-    ];
+    let values = signup_values(&username, &spec)?;
     let state = factory.vault.state(|_, _| false);
     let refused = state.secrets.iter().find(|secret| !asked.given_secret_id.is_empty() && secret.id == asked.given_secret_id);
     let (secret, name, added) = match refused {
@@ -806,6 +806,143 @@ fn decide_signup(
     let signing = factory.vault.set_login_outcome(&asked.id, v1::SecretLoginOutcome::SigningIn)?;
     show_everywhere(factory, signing);
     Ok(())
+}
+
+/// The most accounts one agent makes without a card (`make_signup`) in a
+/// day.
+pub(crate) const MOST_CARDLESS_SIGNUPS: usize = 10;
+/// The day those are counted over, rolling (ms).
+const CARDLESS_DAY_MS: i64 = 24 * 60 * 60 * 1000;
+/// How often one of those is tried again in place in a day before each
+/// further try counts as one more against the cap.
+const FREE_SIGNUP_RETRIES: usize = 5;
+/// One `make_signup` at a time, so two at once can't both pass the cap.
+static MAKING_SIGNUPS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Why `make_signup` made no login: past the day's cap, or anything else
+/// (a request waiting, the vault locked, a username or password rules it
+/// refuses), said for the agent. Either way the person is asked instead.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MakeRefused {
+    Cap,
+    Refused(String),
+}
+
+/// browser_sign_up with no card, once the caller has found the person
+/// needn't be asked: the vault makes the password to `rules` and saves it
+/// with `signup`'s email or username as `agent`'s login for exactly
+/// `origin`, fill-only for it, recorded as a signup already approved
+/// (marked cardless, outcome SigningIn), so the form is sent at once. At
+/// most `MOST_CARDLESS_SIGNUPS` a day each. When the site refused the
+/// agent's last cardless signup there, its login takes the new values in
+/// place (the old password was never used); the first
+/// `FREE_SIGNUP_RETRIES` such tries a day count for nothing, each after
+/// that as a signup.
+/// The agent isn't told: its tool call says it.
+pub(crate) fn make_signup(
+    factory: &Arc<Factory>,
+    agent: &str,
+    origin: &str,
+    reason: &str,
+    signup: super::asks::Signup,
+    rules: &super::generate::Password,
+) -> Result<v1::SecretRequest, MakeRefused> {
+    let refused = |error: VaultError| MakeRefused::Refused(error.to_string());
+    let _one = MAKING_SIGNUPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = crate::transcript::now_ms();
+    let username = super::asks::check_username(&signup.username, signup.email).map_err(refused)?;
+    let spec = super::generate::password_spec(rules, 0).map_err(refused)?;
+    let latest = factory.vault.login_request(agent, origin).map_err(refused)?;
+    if let Some(waiting) = latest.as_ref().filter(|found| found.state() == v1::SecretRequestState::Pending) {
+        return Err(MakeRefused::Refused(format!("Your request {} for {} waits for the person.", waiting.id, waiting.login_site)));
+    }
+    let made = factory.vault.cardless_signups(Some(agent)).map_err(refused)?;
+    let again = latest.filter(|found| {
+        found.state() == v1::SecretRequestState::Granted
+            && found.login_outcome() == v1::SecretLoginOutcome::Refused
+            && made.iter().any(|(cardless, _)| cardless.id == found.id)
+    });
+    let used = factory.vault.cardless_uses(agent, now, CARDLESS_DAY_MS, FREE_SIGNUP_RETRIES).map_err(refused)?;
+    let full = used.iter().filter(|at| **at > now - CARDLESS_DAY_MS).count() >= MOST_CARDLESS_SIGNUPS;
+    let state = factory.vault.state(|_, _| false);
+    if let Some(again) = again
+        && let Some(login) = state.secrets.iter().find(|secret| secret.id == again.given_secret_id)
+    {
+        let retried = factory.vault.signup_retries(&again.id).map_err(refused)?;
+        if full && retried.iter().filter(|at| **at > now - CARDLESS_DAY_MS).count() >= FREE_SIGNUP_RETRIES {
+            return Err(MakeRefused::Cap);
+        }
+        let values = signup_values(&username, &spec).map_err(refused)?;
+        factory.vault.update_secret(&login.id, &login.name, &login.description, Some(&values)).map_err(refused)?;
+        drop(values);
+        factory.vault_changed();
+        factory.vault.change_signup(&again.id, Some(&username), Some(&super::generate::password_ask(&spec))).map_err(refused)?;
+        factory.vault.note_signup_retry(&again.id, now, CARDLESS_DAY_MS).map_err(refused)?;
+        let signing = factory.vault.set_login_outcome(&again.id, v1::SecretLoginOutcome::SigningIn).map_err(refused)?;
+        factory.vault_changed();
+        return Ok(signing);
+    }
+    if full {
+        return Err(MakeRefused::Cap);
+    }
+    let signup = super::asks::Signup { username: username.clone(), email: signup.email };
+    let asked =
+        factory.vault.record_cardless_signup(agent, &factory.agent_name(agent), origin, reason, signup, rules).map_err(refused)?;
+    match make_login(factory, &asked, origin, &username, &spec) {
+        Ok(made) => Ok(made),
+        Err(error) => {
+            if let Err(forgot) = factory.vault.forget_request(&asked.id) {
+                tracing::warn!(%forgot, "a cardless signup whose login wasn't made stays recorded");
+            }
+            factory.vault_changed();
+            Err(MakeRefused::Refused(error.to_string()))
+        }
+    }
+}
+
+/// A signup's login values: `username`, and a password the vault makes to
+/// `spec`.
+fn signup_values(username: &str, spec: &v1::PasswordSpec) -> Result<[Value; 2], VaultError> {
+    Ok([
+        Value { variable: super::logins::USERNAME.to_owned(), value: zeroize::Zeroizing::new(username.to_owned()), file: false, binary: false },
+        Value { variable: super::logins::PASSWORD.to_owned(), value: super::generate::make_password(spec)?, file: false, binary: false },
+    ])
+}
+
+/// The login for cardless signup `asked`, made and saved, given to its
+/// agent fill-only; `asked` as approved with it.
+fn make_login(
+    factory: &Arc<Factory>,
+    asked: &v1::SecretRequest,
+    origin: &str,
+    username: &str,
+    spec: &v1::PasswordSpec,
+) -> Result<v1::SecretRequest, VaultError> {
+    let agent = asked.agent_id.as_str();
+    let values = signup_values(username, spec)?;
+    let state = factory.vault.state(|_, _| false);
+    let wanted = asked.new_secret.clone().unwrap_or_default();
+    let name = free_name(&state.secrets, &asked.secret_name);
+    let secret = factory.vault.create_secret(&name, &wanted.description, &values, "")?;
+    drop(values);
+    // Hidden from every output from now on, before anyone can use it.
+    factory.vault_changed();
+    let given = (|| {
+        factory.vault.set_sites(&secret, &[origin.to_owned()])?;
+        factory.vault.grant_fill_only(&secret, agent, "")?;
+        factory.vault.decide_request(agent, &asked.id, Some((&secret, &name)), "", false)
+    })();
+    if let Err(error) = given {
+        if let Err(kept) = factory.vault.delete_secret(&secret) {
+            tracing::warn!(%kept, "a cardless signup's login that wasn't given stays in the vault");
+        }
+        return Err(error);
+    }
+    // Its tool call says so; the note of what changed needn't.
+    factory.told_secret(agent, &secret);
+    let signing = factory.vault.set_login_outcome(&asked.id, v1::SecretLoginOutcome::SigningIn)?;
+    factory.vault_changed();
+    Ok(signing)
 }
 
 /// `sites` with `origin` added, once.

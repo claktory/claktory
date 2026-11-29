@@ -315,7 +315,7 @@ async fn serve_via<S: Stream>(stream: S, factory: Arc<Factory>, via: Via) -> Res
             let connected = match factory.authorize(&knock, peer).await {
                 Authorized::Connected(connected) => connected,
                 Authorized::Member(connected, person) => {
-                    member = Some(person);
+                    member = Some((person, hello.org_pass.clone()));
                     connected
                 }
                 Authorized::Pending(waiting) => {
@@ -517,7 +517,8 @@ async fn serve_via<S: Stream>(stream: S, factory: Arc<Factory>, via: Via) -> Res
         endpoint_id: peer.as_ref().map(|peer| peer.endpoint_id.clone()).unwrap_or_default(),
         account_key,
         authority,
-        member: member.map(|member| member.person),
+        member_pass: member.as_ref().map(|(_, pass)| pass.clone()),
+        asker: asker_of(authority, member.map(|(member, _)| member.person)),
         workspace_patches,
         workspace_revision,
         held_transcript,
@@ -553,6 +554,12 @@ async fn serve_via<S: Stream>(stream: S, factory: Arc<Factory>, via: Via) -> Res
         // resume from.
         Workspaces::new(connection.workspace_patches).stripped(connection.authority)
     };
+    // An agent's command asks with no grants of its own: what it's sent
+    // is stripped instead (`crate::authority::strip_workspace_for`).
+    if authority != crate::authority::Authority::Tool {
+        sent.held_to(crate::grants::Watcher::new(&factory, connection.asker.clone(), &connection.zoom_device));
+        connection.presence.set_hears(sent.sees().hears());
+    }
     // A device on another machine gets the Workspace at most once a second,
     // and what a model writes at most every 0.1 s.
     if remote {
@@ -612,8 +619,10 @@ struct Connection {
     /// The person's (a paired device, this computer's app), or an agent's
     /// command's, held to the tool allowlist.
     authority: crate::authority::Authority,
-    /// With `Authority::Member`: the person it asks as.
-    member: Option<claktory_link::Principal>,
+    /// Whose grants hold its requests and what it's sent (`asker_of`).
+    asker: Option<crate::grants::Asker>,
+    /// With `Authority::Member`: the pass it showed for its person.
+    member_pass: Option<String>,
     /// The app applies WorkspacePatch.
     workspace_patches: bool,
     /// The Workspace it holds (Hello.workspace_revision), to resume from.
@@ -656,7 +665,55 @@ struct Connection {
 impl Connection {
     /// Who answers, for an answer handled now or held (`crate::held`).
     fn who(&self) -> crate::held::Who {
-        crate::held::Who { sent_from: self.sent_from.clone(), device_id: self.zoom_device.clone(), authority: self.authority.into() }
+        crate::held::Who {
+            sent_from: self.sent_from.clone(),
+            device_id: self.zoom_device.clone(),
+            authority: self.authority.into(),
+            member: match (&self.asker, &self.member_pass) {
+                (Some(crate::grants::Asker::Person(person)), Some(pass)) => {
+                    Some(crate::held::Member { person: person.to_string(), endpoint: self.endpoint_id.clone(), pass: pass.clone() })
+                }
+                _ => None,
+            },
+        }
+    }
+
+    /// Whether its asker's grants refuse `body`; with no asker, they do.
+    fn refused_by_grants(&self, factory: &Factory, body: &client_message::Body) -> Option<(ErrorCode, &'static str)> {
+        match &self.asker {
+            Some(asker) => crate::grants::refused(factory, asker, body),
+            None => Some(crate::grants::not_granted()),
+        }
+    }
+
+    /// Ends what it watches, which comes for it alone: once it may no
+    /// longer `use` this Claktory, nothing it opened goes on.
+    fn end_watching(&mut self, factory: &Arc<Factory>) {
+        self.files = crate::explorer::Watches::watch(factory);
+        self.views = crate::apps::Viewer::new(factory, &self.binding);
+        self.browser = crate::browser::Port::new(factory, &self.binding);
+        self.agent_browser = crate::browser_host::Port::new(factory, &self.sent_from.device, self.activity.clone());
+        self.presentation = crate::presentation::Port::new(factory, &self.binding);
+        self.dictations = crate::speech::dictation::Port::new();
+        self.dms = crate::dm_device::Port::new();
+        self.history = crate::history::Watch::new(factory);
+        self.watch = crate::watch::Port::new(factory);
+        self.activity_watch = crate::activity::Watch::new(factory);
+    }
+}
+
+/// Whose grants a connection with `authority` asks with, for both its
+/// requests and what it's sent: the owner's for the person's devices and
+/// this computer's own programs; its person's for a device of the
+/// organization's (`member`); none for an agent's command, held to its
+/// allowlist instead.
+pub(crate) fn asker_of(authority: crate::authority::Authority, member: Option<claktory_link::Principal>) -> Option<crate::grants::Asker> {
+    match authority {
+        crate::authority::Authority::Tool => None,
+        crate::authority::Authority::Person
+        | crate::authority::Authority::LocalUncontained
+        | crate::authority::Authority::TestPerson => Some(crate::grants::Asker::Owner),
+        crate::authority::Authority::Member => member.map(crate::grants::Asker::Person),
     }
 }
 
@@ -665,11 +722,12 @@ impl Connection {
 async fn session<S: Stream>(
     socket: &mut Socket<S>,
     factory: &Arc<Factory>,
-    connection: Connection,
+    mut connection: Connection,
     sent: &mut Workspaces,
     unpaired: Arc<tokio::sync::Notify>,
     refusal: crate::remote::Refusal,
 ) -> Result<(), ConnectionError> {
+    let mut grants_changed = crate::grants::watch(factory);
     let mut vault_session = crate::vault::requests::Session::new(connection.device.clone(), connection.zoom_device.clone());
     let mut reads = Reads::new(factory);
     // How long its answers are held (SetAnswerHold); None until it says.
@@ -720,9 +778,7 @@ async fn session<S: Stream>(
                 // The person's are held to their grants too (`crate::grants`):
                 // on a personal Claktory, its owner's `all`.
                 let refused = match connection.authority {
-                    crate::authority::Authority::Person => {
-                        message.body.as_ref().and_then(|body| crate::grants::refused(factory, &crate::grants::Asker::Owner, body))
-                    }
+                    crate::authority::Authority::Person => message.body.as_ref().and_then(|body| connection.refused_by_grants(factory, body)),
                     crate::authority::Authority::Tool => {
                         message.body.as_ref().is_some_and(crate::authority::needs_person).then(crate::authority::person_only)
                     }
@@ -733,11 +789,11 @@ async fn session<S: Stream>(
                         .as_ref()
                         .is_some_and(|body| !crate::authority::local_may(factory, body))
                         .then(crate::authority::not_on_windows)
-                        .or_else(|| message.body.as_ref().and_then(|body| crate::grants::refused(factory, &crate::grants::Asker::Owner, body))),
+                        .or_else(|| message.body.as_ref().and_then(|body| connection.refused_by_grants(factory, body))),
                     crate::authority::Authority::TestPerson => match &message.body {
                         Some(body) => match crate::authority::test_person_may(factory, body).await {
                             Err(why) => Some((ErrorCode::PersonOnly, why)),
-                            Ok(()) => crate::grants::refused(factory, &crate::grants::Asker::Owner, body),
+                            Ok(()) => connection.refused_by_grants(factory, body),
                         },
                         None => None,
                     },
@@ -745,10 +801,8 @@ async fn session<S: Stream>(
                     // away, even a request that came before the close.
                     crate::authority::Authority::Member => {
                         let closing = refusal.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some();
-                        match (&connection.member, &message.body) {
-                            (Some(person), Some(body)) if !closing => {
-                                crate::grants::refused(factory, &crate::grants::Asker::Person(person.clone()), body)
-                            }
+                        match &message.body {
+                            Some(body) if !closing => connection.refused_by_grants(factory, body),
                             _ => Some(crate::grants::not_granted()),
                         }
                     }
@@ -805,7 +859,14 @@ async fn session<S: Stream>(
                     _ => None,
                 };
                 let held_now = holding.is_some();
+                // One that goes at once is refused too while another device's
+                // answer to the same request is held.
+                let answered = match (&holding, &body) {
+                    (None, Some(request)) => crate::held::answered_already(factory, request).err(),
+                    _ => None,
+                };
                 let reply = match (holding, body) {
+                    _ if let Some(problem) = &answered => error(problem.code(), problem.to_string()),
                     (Some(shown), Some(request)) => {
                         // Its Device activity row comes at delivery, with how it went.
                         let activity = match &described {
@@ -813,7 +874,7 @@ async fn session<S: Stream>(
                             Some(crate::activity::Described::Attempt(entry)) => Some((connection.activity.clone(), entry.clone(), true)),
                             _ => None,
                         };
-                        Body::AnswerHeld(crate::held::hold(factory, request, shown, connection.who(), activity, answer_hold.unwrap_or(0)))
+                        answer(crate::held::hold(factory, request, shown, connection.who(), activity, answer_hold.unwrap_or(0)).await, Body::AnswerHeld)
                     }
                     (_, Some(client_message::Body::SetAnswerHold(request))) => {
                         answer_hold = Some(request.hold_ms);
@@ -865,6 +926,17 @@ async fn session<S: Stream>(
                 }
                 Err(RecvError::Closed) => return Ok(()),
             },
+            // Its grants changed: what it sees is cut again, the whole
+            // state sent as it now may see it.
+            Ok(()) = grants_changed.changed() => {
+                if sent.take_recut() {
+                    connection.presence.set_hears(sent.sees().hears());
+                    if !sent.sees().may(crate::grants::Permission::Use) {
+                        connection.end_watching(factory);
+                    }
+                    events = sync(socket, sent, factory, None).await?;
+                }
+            }
             // What's held for a device on another machine, its while up.
             () = until(sent.due()) => {
                 let due = sent.release_due();
@@ -888,13 +960,9 @@ async fn sync<S: Stream>(
     let pipe = snapshot.workspace.selected_pipe_id.clone();
     let workspace = ServerMessage { reply_to: 0, body: Some(Body::Workspace(Box::new(snapshot.workspace))), ..Default::default() };
     forward(socket, sent, workspace.encode_to_vec().into()).await?;
-    if let Some(transcript) = snapshot.transcript {
-        let message = ServerMessage {
-            reply_to: 0,
-            body: Some(Body::Transcript(transcript)),
-            transcript_revision: snapshot.transcript_revision,
-            ..Default::default()
-        };
+    if let Some(transcript) = snapshot.transcript.map(Body::Transcript).filter(|body| sent.sends(body)) {
+        let message =
+            ServerMessage { reply_to: 0, body: Some(transcript), transcript_revision: snapshot.transcript_revision, ..Default::default() };
         let frame: bytes::Bytes = message.encode_to_vec().into();
         // The conversation it holds, for its own Hello or resync: asked.
         sent.tally.asked();
@@ -1012,6 +1080,15 @@ fn handle<'a>(
         }
         Some(Request::RemoveComputer(request)) => crate::computers::remove(factory, &request.computer_id),
         Some(Request::JoinComputerOverSsh(request)) => crate::computers::ssh::join(factory, &request.computer_id),
+        Some(Request::DecideComputerRequest(request)) => {
+            return boxed(move || async move {
+                match crate::computers::requests::decide(factory, &request).await {
+                    Ok(Some(join)) => Body::ComputerJoin(join),
+                    Ok(None) => Body::Ack(v1::Ack {}),
+                    Err(problem) => error(problem.code(), problem.to_string()),
+                }
+            });
+        }
         Some(Request::PlaceAgent(request)) => {
             return ready(match crate::computers::moves::place(factory, &request) {
                 Ok(progress) => Body::PlacementProgress(progress),
@@ -1180,7 +1257,8 @@ fn handle<'a>(
         }
         // A remote device's app is on another machine: its path means nothing here.
         Some(Request::InstallUpdate(request)) => {
-            return acked(move || async move { factory.install_update(if remote { "" } else { &request.app_path }).await });
+            let by = (connection.activity.device_name.clone(), connection.activity.device_id.clone());
+            return acked(move || async move { factory.install_update(if remote { "" } else { &request.app_path }, (&by.0, &by.1)).await });
         }
         Some(Request::FocusProject(request)) => return acked(move || async move { factory.focus_project(&request.project_id).await }),
         Some(Request::ExpandFolder(request)) => {
@@ -1390,25 +1468,43 @@ fn handle<'a>(
                 Err(problem) => error(problem.code(), problem.to_string()),
             });
         }
+        // A file on another computer is read there: off the connection's thread.
         Some(Request::ListThreads(request)) => {
-            return ready(match factory.list_threads(&request.path) {
-                Ok(list) => Body::ThreadList(list),
-                Err(problem) => error(problem.code(), problem.to_string()),
+            let factory = factory.clone();
+            return boxed(move || async move {
+                match tokio::task::spawn_blocking(move || factory.list_threads(&request)).await.unwrap_or_else(stopped) {
+                    Ok(list) => Body::ThreadList(list),
+                    Err(problem) => error(problem.code(), problem.to_string()),
+                }
             });
         }
         Some(Request::CreateThread(request)) => {
-            return ready(match factory.create_thread(&request) {
-                Ok(thread) => Body::Thread(thread),
-                Err(problem) => error(problem.code(), problem.to_string()),
+            let factory = factory.clone();
+            return boxed(move || async move {
+                match tokio::task::spawn_blocking(move || factory.create_thread(&request)).await.unwrap_or_else(stopped) {
+                    Ok(thread) => Body::Thread(thread),
+                    Err(problem) => error(problem.code(), problem.to_string()),
+                }
             });
         }
         Some(Request::ReplyThread(request)) => factory.reply_thread(&request),
+        Some(Request::SeeThreadComments(request)) => factory.see_thread_comments(&request),
         Some(Request::EditComment(request)) => factory.edit_comment(&request),
         Some(Request::DeleteComment(request)) => factory.delete_comment(&request),
         Some(Request::SetThreadStatus(request)) => factory.set_thread_status(&request),
         Some(Request::ReaddressThread(request)) => factory.readdress_thread(&request),
-        Some(Request::ReattachThread(request)) => factory.reattach_thread(&request),
-        Some(Request::SendComments(request)) => factory.send_comments(&request),
+        Some(Request::ReattachThread(request)) => {
+            let factory = factory.clone();
+            return acked(move || async move {
+                tokio::task::spawn_blocking(move || factory.reattach_thread(&request)).await.unwrap_or_else(stopped)
+            });
+        }
+        Some(Request::SendComments(request)) => {
+            let factory = factory.clone();
+            return acked(move || async move {
+                tokio::task::spawn_blocking(move || factory.send_comments(&request)).await.unwrap_or_else(stopped)
+            });
+        }
         Some(Request::WatchFiles(request)) => {
             return acked(move || async move { factory.watch_files(&connection.files, &request.project_id).await });
         }
@@ -1958,9 +2054,18 @@ fn handle<'a>(
             });
         }
         Some(Request::CancelPairing(request)) => return acked(move || async move { factory.cancel_pairing(&request.device_id).await }),
-        // Remote access is on while devices are paired: only the relays are set here.
-        Some(Request::SetRemoteAccess(request)) if request.set_relays => {
-            return acked(move || async move { factory.set_relays(&request.relays).await });
+        // Remote access is on while devices are paired: only the relays and
+        // the lookup are set here.
+        Some(Request::SetRemoteAccess(request)) if request.set_relays || request.lookup.is_some() => {
+            return acked(move || async move {
+                if let Some(lookup) = &request.lookup {
+                    factory.set_lookup(lookup).await?;
+                }
+                if request.set_relays {
+                    factory.set_relays(&request.relays).await?;
+                }
+                Ok(())
+            });
         }
         Some(Request::SetRemoteAccess(_)) => Ok(()),
         // Empty, or from a newer client that this server doesn't know.
@@ -2047,6 +2152,11 @@ where
 {
     let answering = answering();
     Box::pin(async move { acknowledge(answering.await) })
+}
+
+/// What a request answers when the work it handed off stopped.
+fn stopped<T>(_: tokio::task::JoinError) -> Result<T, RequestError> {
+    Err(RequestError::Comments("Claktory stopped before this was done; try again.".to_owned()))
 }
 
 fn acknowledge(result: Result<(), RequestError>) -> Body {
@@ -2194,6 +2304,9 @@ async fn until(at: Option<std::time::Instant>) {
 
 /// Sends a message of the session's, counted.
 async fn out<S: Stream>(socket: &mut Socket<S>, sent: &mut Workspaces, reply_to: u64, body: Body) -> Result<(), ConnectionError> {
+    if reply_to == 0 && !sent.sends(&body) {
+        return Ok(());
+    }
     let message = ServerMessage { reply_to, body: Some(body), ..Default::default() };
     let frame: bytes::Bytes = message.encode_to_vec().into();
     sent.tally.count(&frame);

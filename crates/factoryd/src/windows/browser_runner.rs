@@ -22,6 +22,12 @@ use std::process::ExitCode;
 /// Windows with it too.
 pub(crate) const NO_PROMPTS: &str = "--deny-permission-prompts";
 
+/// Never on Windows: the Mac's runner run uncontained (`browser_runner`'s,
+/// elsewhere) is a debug Mac build's alone.
+pub(crate) const fn uncontained() -> bool {
+    false
+}
+
 /// `factoryd browser-runner …`: not on Windows.
 pub fn main(_args: &[String]) -> ExitCode {
     eprintln!("Claktory's browser runner runs on Linux only.");

@@ -9,6 +9,7 @@ import 'package:factory_app/connections.dart' show parsePairingCode;
 import 'package:factory_app/inbox.dart' show NeedsYouList;
 import 'package:factory_app/needs_you_focus.dart' show FocusStage;
 import 'package:factory_app/mobile/needs_you_phone.dart' show phoneThumbDockKey;
+import 'package:factory_app/name_role_line.dart' show NameRoleLine;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/scope.dart';
 import 'package:fixnum/fixnum.dart';
@@ -438,6 +439,53 @@ void main() {
       expect(inFoot('Kit sees what it printed.'), findsOneWidget);
     });
 
+    testWidgets('in focus mode, while its Claktory holds the Execute for '
+        'Undo, the foot offers nothing: no Execute that would move on', (
+      tester,
+    ) async {
+      final harness = await mac(tester);
+      harness.backend.heldAs = (message) => message.hasAnswerAsk()
+          ? AnswerHeld(
+              id: 'h1',
+              deliverAtMs: Int64(
+                DateTime.now()
+                    .add(const Duration(seconds: 6))
+                    .millisecondsSinceEpoch,
+              ),
+            )
+          : null;
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyN);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+      await settle(tester);
+      await tester.pump(const Duration(seconds: 2));
+      await settle(tester);
+      Finder onStage(String text) => find.descendant(
+        of: find.byType(FocusStage),
+        matching: find.textContaining(text, findRichText: true),
+      );
+      await tester.tap(onStage('Execute').last);
+      for (var i = 0; i < 20 && !harness.backend.sent.any(_answered); i++) {
+        await Future<void>.value();
+      }
+      // Held: no longer waiting, its card still pending.
+      final workspace = harness.backend.workspace.workspace.deepCopy();
+      workspace.agents.first.waitingSeqs.clear();
+      harness.backend.workspace.apply(workspace);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      final foot = find.byKey(const ValueKey('focus-ended'));
+      Finder inFoot(String text) =>
+          find.descendant(of: foot, matching: find.text(text)).hitTestable();
+      expect(inFoot('Execute'), findsNothing);
+      expect(inFoot('Next'), findsNothing);
+      expect(onStage("Run this command on Matt's Mac Studio?"), findsWidgets);
+      await tester.pump(const Duration(seconds: 6));
+      await settle(tester);
+    });
+
     testWidgets('it says it runs elsewhere only for an agent placed on '
         'another computer', (tester) async {
       final harness = await mac(
@@ -482,9 +530,8 @@ void main() {
       expect(find.textContaining('It runs there, not on this'), findsNothing);
     });
 
-    testWidgets('in the Needs you list it stays open with its run and Done', (
-      tester,
-    ) async {
+    testWidgets('in the Needs you list it stays open with its run and Done; '
+        'Done takes it out of the list', (tester) async {
       final harness = await mac(tester);
       harness.page.value = AppPage.inbox;
       await settle(tester);
@@ -508,6 +555,36 @@ void main() {
       await tester.tap(find.descendant(of: list, matching: find.text('Done')));
       await settle(tester);
       expect(CommandRunsShown.of(harness.backend).shows(_key), isFalse);
+      expect(_row(list, 'Kit'), findsNothing);
+      expect(_row(list, 'June'), findsOneWidget);
+    });
+
+    testWidgets('leaving the Needs you list lets go of a run shown there', (
+      tester,
+    ) async {
+      final harness = await mac(tester);
+      harness.page.value = AppPage.inbox;
+      await settle(tester);
+      final list = find.byType(NeedsYouList);
+      await tester.tap(find.descendant(of: list, matching: find.text('Kit')));
+      await settle(tester);
+      final execute = find.descendant(of: list, matching: find.text('Execute'));
+      await tester.ensureVisible(execute);
+      await settle(tester);
+      await tester.tap(execute);
+      await settle(tester);
+      await ran(tester, harness);
+      expect(_row(list, 'Kit'), findsOneWidget);
+      harness.page.value = AppPage.agent;
+      await settle(tester);
+      expect(CommandRunsShown.of(harness.backend).shows(_key), isFalse);
     });
   });
 }
+
+Finder _row(Finder list, String name) => find.descendant(
+  of: list,
+  matching: find.byWidgetPredicate(
+    (widget) => widget is NameRoleLine && widget.name == name,
+  ),
+);

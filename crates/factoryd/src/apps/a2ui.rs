@@ -354,6 +354,10 @@ enum Kind {
     Icon,
     /// A plain string.
     Text,
+    /// true or false, never a binding.
+    Bool,
+    /// What a dangerous control asks before it acts: {title, body?, label}.
+    Confirm,
     Options,
     /// A Button's menu: {title?, options: [{label, action, selected?,
     /// icon?, section?}]}: an icon after the words (a star, home), and the
@@ -374,7 +378,14 @@ fn catalog(component: &str) -> Option<Props> {
     use Kind::*;
     Some(match component {
         // title: a panel's title, as a Chart's label draws.
-        "Text" => &[("text", DynString, true), ("variant", Choice(&["heading", "body", "caption", "title"]), false)],
+        // tag: a short label in a capsule, tinted by its tone; copy: a
+        // button beside it copies the text.
+        "Text" => &[
+            ("text", DynString, true),
+            ("variant", Choice(&["heading", "body", "caption", "title", "tag"]), false),
+            ("tone", Choice(&["muted", "signal", "danger"]), false),
+            ("copy", Bool, false),
+        ],
         // A Row stacks its children one under another below stackBelow
         // points wide, as a phone's dashboard does.
         "Row" => &[
@@ -390,11 +401,13 @@ fn catalog(component: &str) -> Option<Props> {
         "Icon" => &[("name", Icon, true)],
         // A Button with a menu opens it over the page, and each option
         // has its own action; one without has an action of its own.
+        // A danger button asks before it acts (confirm).
         "Button" => &[
             ("child", Id, true),
             ("action", Action, false),
-            ("variant", Choice(&["default", "primary", "borderless"]), false),
+            ("variant", Choice(&["default", "primary", "borderless", "danger"]), false),
             ("menu", Menu, false),
+            ("confirm", Confirm, false),
         ],
         "TextField" => &[
             ("label", DynString, true),
@@ -404,16 +417,18 @@ fn catalog(component: &str) -> Option<Props> {
             // itself off as Claktory asking for the vault's passphrase.
             ("variant", Choice(&["shortText", "longText", "number"]), false),
         ],
-        "CheckBox" => &[("label", DynString, true), ("value", DynBool, true)],
+        // An action: the app hears each change as it's made.
+        "CheckBox" => &[("label", DynString, true), ("value", DynBool, true), ("action", Action, false)],
         "ChoicePicker" => &[
             ("label", DynString, false),
             ("options", Options, true),
+            ("action", Action, false),
             ("value", DynStringList, true),
             ("variant", Choice(&["mutuallyExclusive", "multipleSelection"]), false),
             ("displayStyle", Choice(&["checkbox", "chips"]), false),
         ],
         "Slider" => &[("label", DynString, false), ("min", Number, false), ("max", Number, true), ("value", DynNumber, true)],
-        "Tabs" => &[("tabs", Tabs, true)],
+        "Tabs" => &[("tabs", Tabs, true), ("selected", DynNumber, false)],
         "ProgressBar" => &[("value", DynNumber, true), ("label", DynString, false)],
         "EmptyState" => &[("title", DynString, true), ("body", DynString, false), ("icon", Text, false)],
         _ => return charts::catalog(component),
@@ -463,6 +478,12 @@ fn component_id(component: &Value, at: &str) -> Result<(String, Vec<String>), In
     }
     if name == "Button" && !fields.contains_key("action") && !fields.contains_key("menu") {
         return Err(invalid(format!("{at}/action"), "Button needs action or menu"));
+    }
+    if name == "Button" && fields.get("variant").and_then(Value::as_str) == Some("danger") && !fields.contains_key("confirm") {
+        return Err(invalid(format!("{at}/confirm"), "a danger Button needs confirm"));
+    }
+    if name == "Text" && fields.contains_key("tone") && fields.get("variant").and_then(Value::as_str) != Some("tag") {
+        return Err(invalid(format!("{at}/tone"), "tone is for variant \"tag\" only"));
     }
     charts::component(name, fields, at)?;
     Ok((id, left_out))
@@ -521,6 +542,23 @@ fn check(kind: Kind, value: &Value, at: &str) -> Result<(), Invalid> {
                 Err(invalid(at, "this is a string"))
             }
         }
+        Kind::Bool => {
+            if value.is_boolean() {
+                Ok(())
+            } else {
+                Err(invalid(at, "this is true or false"))
+            }
+        }
+        Kind::Confirm => {
+            let Value::Object(confirm) = value else { return Err(invalid(at, "confirm is {title, body, label}")) };
+            only(confirm, at, &["title", "body", "label"])?;
+            check(Kind::DynString, confirm.get("title").unwrap_or(&Value::Null), &format!("{at}/title"))?;
+            check(Kind::DynString, confirm.get("label").unwrap_or(&Value::Null), &format!("{at}/label"))?;
+            match confirm.get("body") {
+                Some(body) => check(Kind::DynString, body, &format!("{at}/body")),
+                None => Ok(()),
+            }
+        }
         Kind::Choice(choices) => match value.as_str() {
             Some(choice) if choices.contains(&choice) => Ok(()),
             _ => Err(invalid(at, format!("this is one of {}", choices.join(", ")))),
@@ -568,8 +606,11 @@ fn check(kind: Kind, value: &Value, at: &str) -> Result<(), Invalid> {
             Value::Array(options) if options.len() <= MAX_OPTIONS => options.iter().enumerate().try_for_each(|(index, option)| {
                 let here = format!("{at}/{index}");
                 let Value::Object(option) = option else { return Err(invalid(&here, "an option is {label, value}")) };
-                only(option, &here, &["label", "value"])?;
+                only(option, &here, &["label", "value", "confirm"])?;
                 check(Kind::DynString, option.get("label").unwrap_or(&Value::Null), &format!("{here}/label"))?;
+                if let Some(confirm) = option.get("confirm") {
+                    check(Kind::Confirm, confirm, &format!("{here}/confirm"))?;
+                }
                 check(Kind::Text, option.get("value").unwrap_or(&Value::Null), &format!("{here}/value"))
             }),
             _ => Err(invalid(at, format!("options are a list of at most {MAX_OPTIONS}"))),
@@ -587,13 +628,22 @@ fn check(kind: Kind, value: &Value, at: &str) -> Result<(), Invalid> {
                         let Value::Object(option) = option else {
                             return Err(invalid(&here, "an option is {label, action, selected}"));
                         };
-                        only(option, &here, &["label", "action", "selected", "icon", "section"])?;
+                        only(option, &here, &["label", "action", "selected", "icon", "section", "danger", "confirm"])?;
                         check(Kind::DynString, option.get("label").unwrap_or(&Value::Null), &format!("{here}/label"))?;
                         check(Kind::Action, option.get("action").unwrap_or(&Value::Null), &format!("{here}/action"))?;
-                        for (key, kind) in [("selected", Kind::DynBool), ("icon", Kind::Icon), ("section", Kind::DynString)] {
+                        for (key, kind) in [
+                            ("selected", Kind::DynBool),
+                            ("icon", Kind::Icon),
+                            ("section", Kind::DynString),
+                            ("danger", Kind::Bool),
+                            ("confirm", Kind::Confirm),
+                        ] {
                             if let Some(value) = option.get(key) {
                                 check(kind, value, &format!("{here}/{key}"))?;
                             }
+                        }
+                        if option.get("danger") == Some(&Value::Bool(true)) && !option.contains_key("confirm") {
+                            return Err(invalid(format!("{here}/confirm"), "a danger option needs confirm"));
                         }
                         Ok(())
                     })
@@ -830,6 +880,56 @@ mod tests {
         }
         let refused = apply(&mut content, json!({"version": "1.0", "updateDataModel": {"surfaceId": S, "path": "/b4", "value": chunk}}));
         assert!(refused.unwrap_err().contains("at most 4194304"));
+    }
+
+    #[test]
+    fn what_acts_dangerously_asks_first_and_tags_and_pickers_act_as_buttons_do() {
+        let components = |components: Value| json!({"version": "1.0", "updateComponents": {"surfaceId": S, "components": components}});
+        let confirm = json!({"title": "Remove Ana?", "body": {"@path": "/why"}, "label": "Remove"});
+        let removing = json!({"event": {"name": "remove"}});
+        let taken = [
+            json!([{"id": "x", "component": "Button", "child": "go_label", "variant": "danger", "action": removing, "confirm": confirm}]),
+            json!([{"id": "x", "component": "Button", "child": "go_label", "menu": {"options": [
+                {"label": "Remove", "action": removing, "danger": true, "confirm": confirm},
+                {"label": "Rename", "action": {"event": {"name": "rename"}}, "danger": false},
+            ]}}]),
+            json!([{"id": "x", "component": "Text", "text": "Admin", "variant": "tag", "tone": "signal", "copy": true}]),
+            json!([{"id": "x", "component": "Text", "text": "ana@urcompany.com", "copy": false}]),
+            json!([{"id": "x", "component": "Tabs", "tabs": [{"title": "People", "child": "go_label"}], "selected": {"@path": "/tab"}}]),
+            json!([{"id": "x", "component": "CheckBox", "label": "Admin", "value": true, "action": {"event": {"name": "admin"}}}]),
+            json!([{"id": "x", "component": "ChoicePicker", "options": [{"label": "Never", "value": "never", "confirm": confirm}],
+                    "value": ["never"], "action": {"event": {"name": "approval"}}}]),
+        ];
+        for message in taken {
+            apply(&mut created(), components(message.clone())).unwrap_or_else(|why| panic!("{message}: {why}"));
+        }
+        let refused = [
+            (json!([{"id": "x", "component": "Button", "child": "go_label", "variant": "danger", "action": removing}]), "a danger Button needs confirm"),
+            (json!([{"id": "x", "component": "Button", "child": "go_label", "menu": {"options": [{"label": "Remove", "action": removing, "danger": true}]}}]),
+             "a danger option needs confirm"),
+            (json!([{"id": "x", "component": "Button", "child": "go_label", "action": removing, "confirm": {"title": "Sure?"}}]), "/confirm/label"),
+            (json!([{"id": "x", "component": "Button", "child": "go_label", "action": removing, "confirm": {"title": "a", "label": "b", "tone": "x"}}]),
+             "\"tone\" isn't allowed"),
+            (json!([{"id": "x", "component": "Button", "child": "go_label", "menu": {"options": [{"label": "a", "action": removing, "danger": {"@path": "/d"}}]}}]),
+             "true or false"),
+            (json!([{"id": "x", "component": "Text", "text": "a", "tone": "danger"}]), "tone is for variant \"tag\" only"),
+            (json!([{"id": "x", "component": "Text", "text": "a", "variant": "tag", "tone": "loud"}]), "one of muted, signal, danger"),
+            (json!([{"id": "x", "component": "Text", "text": "a", "copy": "yes"}]), "true or false"),
+            (json!([{"id": "x", "component": "Tabs", "tabs": [{"title": "a", "child": "go_label"}], "selected": "first"}]), "a number"),
+        ];
+        for (message, expected) in refused {
+            let why = apply(&mut created(), components(message.clone())).expect_err(&message.to_string());
+            assert!(why.contains(expected), "{message}: {why}");
+        }
+
+        // A picker's action is one the renderer may send from it.
+        let mut content = created();
+        apply(&mut content, components(json!([{"id": "pick", "component": "CheckBox", "label": "Admin", "value": true,
+            "action": {"event": {"name": "admin"}}}])))
+        .unwrap();
+        let sent = json!({"version": "1.0", "action": {"name": "admin", "surfaceId": S, "sourceComponentId": "pick",
+            "timestamp": "2026-11-29T10:00:00Z", "context": {}}});
+        assert_eq!(content.check_renderer(S, &sent.to_string()), Ok(()));
     }
 
     #[test]

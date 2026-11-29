@@ -173,16 +173,21 @@ class _AgentLine extends StatelessWidget {
     final phone = isPhoneLayout(context);
     final role = wait.isNotEmpty ? wait : agent?.role ?? '';
     return Container(
-      // Taller with a role, for its line under the name, as in the sidebar.
-      height: phone
+      // Taller with a role, for its line under the name, as in the sidebar;
+      // growing with what it waits for, which wraps.
+      height: phone || wait.isNotEmpty
           ? null
-          : (agent?.role ?? '').isEmpty && wait.isEmpty
+          : (agent?.role ?? '').isEmpty
           ? 32
           : 40,
-      constraints: phone ? const BoxConstraints(minHeight: Touch.target) : null,
+      constraints: phone
+          ? const BoxConstraints(minHeight: Touch.target)
+          : wait.isNotEmpty
+          ? const BoxConstraints(minHeight: 40)
+          : null,
       padding: EdgeInsets.symmetric(
         horizontal: Space.s,
-        vertical: phone ? Space.xs : 0,
+        vertical: phone || wait.isNotEmpty ? Space.xs : 0,
       ),
       child: Row(
         children: [
@@ -202,6 +207,7 @@ class _AgentLine extends StatelessWidget {
                 color: agent == null ? palette.textFaint : palette.text,
               ),
               roleColor: palette.textFaint,
+              roleLines: wait.isEmpty ? 1 : null,
               trailing: place.isEmpty
                   ? null
                   : Flexible(

@@ -45,6 +45,37 @@ void main() {
     expect(find.byType(NameStep), findsNothing);
   });
 
+  testWidgets('the step takes focus from whatever held it before, so '
+      'typing goes in', (tester) async {
+    final harness = Harness(snapshot(name: 'Matt'), named: false);
+    final before = FocusNode();
+    addTearDown(before.dispose);
+    final asked = ValueNotifier(false);
+    await harness.show(
+      tester,
+      home: ValueListenableBuilder(
+        valueListenable: asked,
+        builder: (context, asked, _) => Column(
+          children: [
+            Focus(focusNode: before, child: const SizedBox(height: 10)),
+            if (asked) const Expanded(child: NameStep()),
+          ],
+        ),
+      ),
+    );
+    before.requestFocus();
+    await pumpFrames(tester);
+    expect(before.hasFocus, isTrue);
+
+    asked.value = true;
+    await pumpFrames(tester);
+    final field = find.descendant(
+      of: find.byType(NameStep),
+      matching: find.byType(EditableText),
+    );
+    expect(tester.widget<EditableText>(field).focusNode.hasFocus, isTrue);
+  });
+
   testWidgets('the name guessed from the email keeps its place once words '
       'are typed, so Continue stays under the pointer', (tester) async {
     final harness = Harness(

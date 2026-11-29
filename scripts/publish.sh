@@ -16,7 +16,7 @@
 #   install.sh    the online installer (scripts/install-online.sh), for
 #                 curl -fsSL https://github.com/claktory/claktory/releases/latest/download/install.sh | bash
 #
-#   scripts/publish.sh [--repo OWNER/NAME] [--notes TEXT] [--no-linux | --no-x86_64]
+#   scripts/publish.sh [--repo OWNER/NAME] [--notes TEXT] [--no-linux | --no-x86_64] [--image]
 #       to GitHub Releases, claktory/claktory unless --repo names another.
 #       Before building it checks that main is checked out and clean, and
 #       that no secret is anywhere in its history (scripts/check-secrets.sh,
@@ -43,6 +43,9 @@
 #   --no-x86_64 with the aarch64 Linux build only, made on this Mac: x86_64
 #               Linux backends keep the release they have, and a new
 #               x86_64 Linux install is refused until a release has one
+#   --image     with Claktory's container images too (scripts/image.sh), one
+#               made from each Linux build and named in the signed manifest
+#               under "image", for organizations' hosts
 #   FACTORY_LINUX_PREBUILT=DIR takes the Linux binaries scripts/prebuild-linux.sh
 #               built ahead for this release's source, backend version and
 #               channel, instead of building them while publishing
@@ -58,6 +61,13 @@
 #               pushed public all come from that commit. It refuses a
 #               release built from a commit that isn't on main, or for
 #               another channel.
+#   --windows DIR  with the Windows release scripts/build-windows.sh built
+#               into DIR from this release's source and version, with this
+#               channel stamped in (--update-url): its tarball for Windows
+#               backends ("windows" in latest.json) and its installer, as
+#               Claktory-Setup-<version>.exe and Claktory-Setup.exe
+#               (releases/latest/download/Claktory-Setup.exe is always the
+#               newest; latest.json names it as "windows_installer")
 #   --adhoc     allows a Mac app that isn't notarized (signed ad hoc): building
 #               one (scripts/release.sh --adhoc) and publishing it to GitHub;
 #               without it, both are refused.
@@ -152,10 +162,10 @@ sign_manifest() {
   fi
 }
 
-REPO="" LOCAL="" DEV=() NOTES="" LINUX=(x86_64 aarch64) BUILT=false ADHOC=false REPOINT=""
+REPO="" LOCAL="" DEV=() NOTES="" LINUX=(x86_64 aarch64) BUILT=false ADHOC=false REPOINT="" IMAGE=false WINDOWS=""
 DEFAULT_REPO="claktory/claktory"
 usage() {
-  echo "usage: scripts/publish.sh [--repo OWNER/NAME] [--notes TEXT] [--no-linux | --no-x86_64] [--built] [--adhoc] | --local DIR [--dev] [--no-linux | --no-x86_64] [--built]" >&2
+  echo "usage: scripts/publish.sh [--repo OWNER/NAME] [--notes TEXT] [--no-linux | --no-x86_64] [--built] [--adhoc] [--windows DIR] | --local DIR [--dev] [--no-linux | --no-x86_64] [--built] [--windows DIR]" >&2
   echo "       scripts/publish.sh [--repo OWNER/NAME | --local DIR] --repoint VERSION" >&2
   exit 2
 }
@@ -167,14 +177,29 @@ while (($#)); do
     --dev) DEV=(--dev); shift ;;
     --no-linux) LINUX=(); shift ;;
     --no-x86_64) LINUX=(aarch64); shift ;;
+    --image) IMAGE=true; shift ;;
     --built) BUILT=true; shift ;;
     --adhoc) ADHOC=true; shift ;;
     --repoint) REPOINT="${2:-}"; shift 2 || usage ;;
+    --windows) WINDOWS="${2:-}"; shift 2 || usage ;;
     *) usage ;;
   esac
 done
 if [[ -n "$REPO" && -n "$LOCAL" ]]; then usage; fi
 [[ -n "$LOCAL" ]] || REPO="${REPO:-$DEFAULT_REPO}"
+
+# An image's Debian packages are those of scripts/image.sh's SNAPSHOT day:
+# one more than 30 days old misses a month of security fixes, so it's moved
+# on, with the base image's digests, before images are published again.
+if $IMAGE; then
+  snapshot="$(sed -n 's/^SNAPSHOT=\([0-9]\{8\}\)T[0-9]\{6\}Z$/\1/p' "$ROOT/scripts/image.sh")"
+  [[ -n "$snapshot" ]] || { echo "scripts/image.sh names no SNAPSHOT day" >&2; exit 1; }
+  age=$(( ($(date -u +%s) - $(date -j -u -f %Y%m%d%H%M%S "${snapshot}000000" +%s)) / 86400 ))
+  (( age <= 30 )) || {
+    echo "the image's Debian packages are from $snapshot, $age days ago: move SNAPSHOT and the base digests in scripts/image.sh on before publishing images" >&2
+    exit 1
+  }
+fi
 
 # --repoint VERSION: pulls the releases after VERSION (#478, Bruno 34111).
 # The channel serves VERSION's own manifest again, byte for byte as it was
@@ -483,7 +508,7 @@ URL="$(url_of "$NAME")"
 # older one when this release only changed the app) and the channel.
 BACKEND_VERSION="$(cat "$RELEASE/backend-version")"
 FILES=("$STAGE/$NAME")
-LINUX_JSON=""
+LINUX_JSON="" IMAGE_JSON=""
 for arch in ${LINUX[@]+"${LINUX[@]}"}; do
   build="$STAGE/linux-$arch"
   mkdir -p "$build"
@@ -532,10 +557,43 @@ for arch in ${LINUX[@]+"${LINUX[@]}"}; do
     -C "$SRC" LICENSE.md \
     -C "$SRC/scripts" install-linux.sh claktory-wsl.sh
   FILES+=("$STAGE/$linux_name")
+  # Claktory's container image of this build, for organizations' hosts
+  # (scripts/image.sh): a host runs it only by the id named here.
+  if $IMAGE; then
+    image_name="claktory-image-linux-$arch.tar.xz"
+    image="$(SOURCE_DATE_EPOCH="$(git -C "$ROOT" log -1 --format=%ct "${SOURCE:-HEAD}")" "$ROOT/scripts/image.sh" "$arch" "$STAGE/$linux_name" "$STAGE/$image_name")" || exit 1
+    image_id="$(sed -n 's/^id \(sha256:[0-9a-f]\{64\}\)$/\1/p' <<<"$image")"
+    [[ -n "$image_id" && "$(sed -n 's/^sha256 //p' <<<"$image")" == "$(shasum -a 256 "$STAGE/$image_name" | cut -d' ' -f1)" ]] ||
+      { echo "scripts/image.sh gave no image id for linux-$arch" >&2; exit 1; }
+    FILES+=("$STAGE/$image_name")
+    [[ -n "$IMAGE_JSON" ]] && IMAGE_JSON+=$',\n'
+    IMAGE_JSON+="    \"linux-$arch\": {\"asset\": \"$image_name\", \"url\": \"$(url_of "$image_name")\", \"sha256\": \"$(shasum -a 256 "$STAGE/$image_name" | cut -d' ' -f1)\", \"size\": $(stat -f %z "$STAGE/$image_name"), \"id\": \"$image_id\"}"
+  fi
   # One line per build: the online installer reads it with sed, on machines without jq.
   [[ -n "$LINUX_JSON" ]] && LINUX_JSON+=$',\n'
   LINUX_JSON+="    \"$arch\": {\"url\": \"$(url_of "$linux_name")\", \"sha256\": \"$(shasum -a 256 "$STAGE/$linux_name" | cut -d' ' -f1)\", \"size\": $(stat -f %z "$STAGE/$linux_name")}"
 done
+
+# Windows: the release scripts/build-windows.sh built from this release's
+# source, version and channel (--windows DIR), checked again here.
+WINDOWS_JSON=""
+if [[ -n "$WINDOWS" ]]; then
+  [[ "$(cat "$WINDOWS/source" 2>/dev/null)" == "$SOURCE" ]] ||
+    { echo "the Windows release in $WINDOWS wasn't built from $SOURCE" >&2; exit 1; }
+  [[ "$(cat "$WINDOWS/update-url" 2>/dev/null)" == "$MANIFEST_URL" ]] ||
+    { echo "the Windows release in $WINDOWS wasn't built for $MANIFEST_URL (scripts/build-windows.sh --update-url)" >&2; exit 1; }
+  windows_name="factory-$VERSION-windows-x86_64.tar.gz"
+  setup_name="Claktory-Setup-${VERSION#v}.exe"
+  (cd "$WINDOWS" && shasum -a 256 -c SHA256SUMS >/dev/null) || { echo "$WINDOWS's files don't match its SHA256SUMS" >&2; exit 1; }
+  [[ -f "$WINDOWS/$windows_name" && -f "$WINDOWS/$setup_name" ]] || { echo "$WINDOWS has no $windows_name or $setup_name" >&2; exit 1; }
+  cp "$WINDOWS/$windows_name" "$WINDOWS/$setup_name" "$STAGE/"
+  cp "$STAGE/$setup_name" "$STAGE/Claktory-Setup.exe"
+  FILES+=("$STAGE/$windows_name" "$STAGE/$setup_name" "$STAGE/Claktory-Setup.exe")
+  WINDOWS_JSON="  \"windows\": {
+    \"x86_64\": {\"url\": \"$(url_of "$windows_name")\", \"sha256\": \"$(shasum -a 256 "$STAGE/$windows_name" | cut -d' ' -f1)\", \"size\": $(stat -f %z "$STAGE/$windows_name")}
+  },
+  \"windows_installer\": {\"url\": \"$(url_of "$setup_name")\", \"sha256\": \"$(shasum -a 256 "$STAGE/$setup_name" | cut -d' ' -f1)\", \"size\": $(stat -f %z "$STAGE/$setup_name")},"
+fi
 
 # The disk image people download to install on a Mac (scripts/make-dmg.sh):
 # Claktory-<version>.dmg, and the same as Claktory.dmg, so
@@ -588,6 +646,13 @@ ISSUED_MS="$(next_issued_ms "$STAGE")"
 CODEX_VERSION="$(codex_client_version "$SRC")"
 echo "codex_client_version $CODEX_VERSION"
 
+# The manifest's optional parts, each a few whole lines ending in a comma.
+# Built here rather than with ${VAR:+...} in the here-document, where the
+# first "}" of the image's object would end the expansion.
+OPTIONAL_JSON=""
+[[ -z "$DMG_JSON" ]] || OPTIONAL_JSON+="$DMG_JSON"$'\n'
+[[ -z "$WINDOWS_JSON" ]] || OPTIONAL_JSON+="$WINDOWS_JSON"$'\n'
+[[ -z "$IMAGE_JSON" ]] || OPTIONAL_JSON+="  \"image\": {"$'\n'"$IMAGE_JSON"$'\n'"  },"$'\n'
 # The top-level url is the Mac's, as every backend so far reads it; Linux
 # backends read theirs under "linux".
 cat >"$STAGE/latest.json" <<JSON
@@ -602,12 +667,12 @@ cat >"$STAGE/latest.json" <<JSON
   "size": $(stat -f %z "$STAGE/$NAME"),
   "min_macos": "$MIN_MACOS",
   "archs": [$ARCHS],
-${DMG_JSON:+$DMG_JSON
-}  "linux": {
+$OPTIONAL_JSON  "linux": {
 $LINUX_JSON
   }
 }
 JSON
+python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$STAGE/latest.json" || { echo "the latest.json this wrote isn't valid JSON" >&2; exit 1; }
 sign_manifest "$STAGE/latest.json"
 [[ ! -f "$STAGE/latest.json.sig" ]] || FILES+=("$STAGE/latest.json.sig")
 

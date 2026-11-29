@@ -91,6 +91,31 @@ async fn a_value_in_an_answer_a_reply_or_a_question_is_kept_hidden() {
     );
 }
 
+/// A value two secrets hold, written by the person to an agent given only
+/// one of them, is named after that one, never the one it wasn't given.
+#[tokio::test]
+async fn a_shared_value_the_person_writes_is_named_after_the_secret_the_agent_was_given() {
+    let (_dir, mut client, mut view) = site(false).await;
+    for name in ["Other", "Mine"] {
+        let secret = v1::CreateSecret {
+            name: name.into(),
+            entries: vec![v1::SecretEntry { variable: name.to_uppercase(), value: VALUE.into(), file: false }],
+            ..Default::default()
+        };
+        assert!(!matches!(apply_request(&mut client, &mut view, client_message::Body::CreateSecret(secret)).await, Body::Error(_)));
+    }
+    let vault = view.workspace.vault.as_ref().expect("the vault");
+    let mine = vault.secrets.iter().find(|secret| secret.name == "Mine").expect("Mine").id.clone();
+    let grant = client_message::Body::GrantSecret(v1::GrantSecret { id: mine, agent_id: "ana".into(), proof: None, fill_only: false });
+    assert!(!matches!(apply_request(&mut client, &mut view, grant).await, Body::Error(_)));
+    apply_request(&mut client, &mut view, select("ana")).await;
+    apply_request(&mut client, &mut view, send_message("ana", &format!("echo {VALUE}"))).await;
+    view.follow(&mut client, |view| view.entries.len() >= 2 && idle(view, "ana")).await;
+    let shown = format!("{:?}", view.entries);
+    assert!(shown.contains("echo [secret Mine/MINE]"), "{shown}");
+    assert!(!shown.contains("Other/") && !shown.contains(VALUE), "{shown}");
+}
+
 /// A value said before it was in the vault, then summarized by a model that
 /// copies it into the summary, is hidden in the summary as shown and as kept
 /// for the conversation that carries on from it.

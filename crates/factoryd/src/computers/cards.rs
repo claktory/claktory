@@ -12,7 +12,7 @@
 //!
 //! What comes back is the worker's word: home caps it, hides secrets in it
 //! as in a card run here, and trusts no number in it beyond showing it.
-//! A computer that's offline, or runs another version, runs nothing: the
+//! A computer that's offline, or runs a newer version, runs nothing: the
 //! card fails at once, saying so, rather than waiting.
 
 use std::path::{Path, PathBuf};
@@ -67,7 +67,7 @@ pub(crate) async fn execute(factory: &Arc<Factory>, agent: &str, ask: i64, comma
     let connection = match factory.computers.link(factory, computer) {
         Ok(connection) => connection,
         Err(Offline::Away) => return failed(run, format!("{name} is offline, so it didn't run.")),
-        Err(Offline::OtherVersion) => return failed(run, format!("{name} runs another version of Claktory until it updates, so it didn't run.")),
+        Err(Offline::OtherVersion) => return failed(run, format!("{name} runs a newer version of Claktory than this one, so it didn't run. Update Claktory, then try again.")),
         Err(Offline::Removed) => return failed(run, format!("{name} was removed from Claktory, so it didn't run.")),
     };
     let call = CardCall { command: command.command.clone(), cwd: PathBuf::from(&command.cwd), timeout_seconds: command.timeout_seconds };

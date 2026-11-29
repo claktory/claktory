@@ -1322,7 +1322,9 @@ class _ReconnectingLineState extends State<ReconnectingLine> {
     if (connection != null && connection.link == Link.failing) {
       return _failing(context, connection);
     }
-    final text = reconnectingText(touch: touchPlatform);
+    final text =
+        restartingForUpdate(_backend!) ??
+        reconnectingText(touch: touchPlatform);
     return Padding(
       padding: const EdgeInsets.fromLTRB(Space.xl, Space.s, Space.xl, 0),
       child: _tappable(

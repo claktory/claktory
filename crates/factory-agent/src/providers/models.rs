@@ -12,7 +12,7 @@ use crate::accounts::{
     Refused, account_name, account_noun, exhausted_message, key_label, mark_answered_by, mark_none_left, mark_refused, out_of_credit,
     refused, switch_note, usage_limit, usage_limit_claim,
 };
-use crate::auth::{AuthCheck, AuthInteraction, AuthResult, Env, RequestAuth, process_env, resolve_account_auth, resolve_provider_auth};
+use crate::auth::{AuthCheck, AuthEvent, AuthInteraction, AuthResult, Env, RequestAuth, process_env, resolve_account_auth, resolve_provider_auth};
 use crate::clock::now_ms;
 use crate::credentials::{Account, Credential, CredentialBacking, FileCredentialStore};
 use crate::errors::{Error, models_error};
@@ -352,6 +352,9 @@ const PERSONAL_KEEP_MS: u64 = 6 * 3_600_000;
 const PERSONAL_RETRY_MS: u64 = 10 * 60_000;
 /// How long a request waits to read it.
 const PROFILE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long signing in with a new API key waits for the provider to say
+/// whether it takes it: past this, the key is kept unchecked.
+const KEY_CHECK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 struct Inner {
     providers: Vec<Provider>,
@@ -1310,6 +1313,9 @@ impl Registry {
             () = cancel.cancelled() => return Err(Error::Aborted),
             credential = login => credential?,
         };
+        if matches!(credential, Credential::ApiKey { .. }) && provider.check_key.is_some() {
+            interaction.notify(AuthEvent::Progress { message: format!("Checking the key with {}…", provider.name) });
+        }
         tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(Error::Aborted),
@@ -1345,16 +1351,18 @@ impl Registry {
     }
 
     /// Asks the provider whether it accepts a new API key, so one it refuses
-    /// is never kept. A key that can't be checked (the provider is down, or
-    /// the server at its base URL has no such call) is kept: its first
-    /// request says what's wrong.
+    /// is never kept. A key that can't be checked (the provider is down or
+    /// slow, or the server at its base URL has no such call) is kept: its
+    /// first request says what's wrong. The person waits at most
+    /// `KEY_CHECK_WAIT` for it.
     async fn check_key(&self, provider: &Provider, credential: &Credential) -> Result<(), Error> {
         let (Credential::ApiKey { .. }, Some(check), Some(api_key)) = (credential, provider.check_key, &provider.api_key) else {
             return Ok(());
         };
         let Some(resolved) = api_key.resolve(&self.inner.env, Some(credential))? else { return Ok(()) };
         let base_url = resolved.auth.base_url.clone().unwrap_or_else(|| provider.base_url.to_owned());
-        match check(base_url, resolved.auth).await {
+        let checked = tokio::time::timeout(KEY_CHECK_WAIT, check(base_url, resolved.auth)).await;
+        match checked.unwrap_or_else(|_| KeyCheck::Unchecked(format!("no answer within {} s", KEY_CHECK_WAIT.as_secs()))) {
             KeyCheck::Accepted => Ok(()),
             KeyCheck::Refused(detail) => {
                 tracing::info!(provider = provider.id, %detail, "the provider refused a new API key");

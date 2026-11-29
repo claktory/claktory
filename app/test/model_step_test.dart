@@ -1,4 +1,9 @@
+import 'package:factory_app/message_box.dart' show MessageBox;
+import 'package:factory_app/model_step.dart' show keyNote;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
+import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -73,6 +78,7 @@ void main() {
     expect(find.text('Pro, Max or Ultra'), findsOneWidget);
     expect(find.text('Sign in with ChatGPT'), findsOneWidget);
     expect(find.text('Use an API key'), findsOneWidget);
+    expect(find.textContaining('From '), findsOneWidget);
     expect(find.text('Not now'), findsOneWidget);
 
     await tester.tap(find.text('Sign in with Claude'));
@@ -107,6 +113,41 @@ void main() {
     await pumpFrames(tester);
     expect(harness.last.selectAgent.agentId, 'rivet');
     expect(find.text('Connected'), findsNothing);
+  });
+
+  testWidgets("on a Mac, after Connected's Continue, Rivet's message box "
+      "has the keys, and the keypad's Enter sends", (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final harness = Harness(_fresh());
+    await harness.show(tester);
+    await pumpFrames(tester);
+    await tester.tap(find.text('Sign in with Claude'));
+    await pumpFrames(tester);
+    await harness.apply(tester, _connected());
+    await pumpFrames(tester);
+    await tester.tap(find.text('Continue'), kind: PointerDeviceKind.mouse);
+    await pumpFrames(tester);
+    final focused = FocusManager.instance.primaryFocus?.context;
+    expect(
+      focused?.findAncestorWidgetOfExactType<MessageBox>(),
+      isNotNull,
+      reason: 'focus is on ${FocusManager.instance.primaryFocus}',
+    );
+
+    // The keypad's Enter sends, as Return does.
+    await tester.enterText(
+      find.descendant(
+        of: find.byType(MessageBox),
+        matching: find.byType(EditableText),
+      ),
+      'hello',
+    );
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.numpadEnter);
+    await pumpFrames(tester);
+    expect(harness.backend.sent.last.sendMessage.text, 'hello');
+    debugDefaultTargetPlatformOverride = null;
   });
 
   testWidgets('Not now skips on every device and opens Rivet', (tester) async {
@@ -272,5 +313,17 @@ void main() {
       findsOneWidget,
     );
     expect(find.text('Connect…'), findsNothing);
+  });
+
+  test('Use an API key names every provider its list offers', () {
+    expect(
+      keyNote(['Anthropic', 'OpenAI', 'Gemini', 'OpenRouter']),
+      'From Anthropic, OpenAI, Gemini or OpenRouter',
+    );
+    expect(keyNote(['OpenRouter']), 'From OpenRouter');
+    expect(
+      keyNote(['Anthropic', 'OpenAI', 'Gemini', 'Grok', 'OpenRouter']),
+      'From Anthropic, OpenAI, Gemini and others',
+    );
   });
 }

@@ -17,6 +17,7 @@ import 'package:factory_app/layout.dart' show leaves;
 import 'package:factory_app/main.dart' show FactoryApp;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/rail.dart' show DeviceDrafts;
+import 'package:factory_app/settings_view.dart' show SettingRow;
 import 'package:factory_app/setup.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
@@ -193,7 +194,12 @@ Future<(RecordingBackend, FakeSetupChannel)> _app(
   }
   local.workspace.apply(snapshot.deepCopy());
   await pumpFrames(tester);
-  expect(find.text('Claktory on this PC'), findsOneWidget);
+  expect(
+    find.byWidgetPredicate(
+      (widget) => widget is SettingRow && widget.label == 'Claktory on this PC',
+    ),
+    findsOneWidget,
+  );
   return (local, channel);
 }
 
@@ -237,7 +243,7 @@ void main() {
     final semantics = tester.ensureSemantics();
     await _app(tester);
     showModal(
-      tester.element(find.text('Claktory on this PC')),
+      tester.element(find.text('Claktory on this PC').first),
       (context, close) => FormFrame(
         title: 'Sign out of Claktory?',
         fields: const [],

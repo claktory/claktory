@@ -22,6 +22,7 @@ pub(crate) mod browser;
 pub(crate) mod browser_control;
 pub(crate) mod checklist;
 pub(crate) mod comments;
+pub(crate) mod computers;
 pub(crate) mod conversations;
 pub(crate) mod database;
 pub(crate) mod devices;
@@ -242,7 +243,7 @@ pub(crate) fn view(factory: &Factory, inner: &Inner, agent: &str, key: &str) -> 
 
 /// Every extension, sorted by id, which is also the order of their prompt
 /// sections and tools.
-pub(crate) const ALL: [&dyn Extension; 29] = [
+pub(crate) const ALL: [&dyn Extension; 30] = [
     &agents::Agents,
     &app_grants::AppGrants,
     &ask::Ask,
@@ -250,6 +251,7 @@ pub(crate) const ALL: [&dyn Extension; 29] = [
     &browser_control::BrowserControl,
     &checklist::Checklist,
     &comments::Comments,
+    &computers::Computers,
     &conversations::Conversations,
     &database::Database,
     &devices::Devices,

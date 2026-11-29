@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart'
     show
         Clipboard,
@@ -1209,6 +1210,194 @@ class _Mentions {
   final Color? onFill;
 }
 
+/// A Markdown table in its place: its columns as wide as their words
+/// while the whole table fits, each wrapped down towards its longest word
+/// when it doesn't, so a side pane shows every column; a table wider than
+/// that still scrolls sideways, under a scroll bar that shows there's
+/// more.
+class _WideTable extends StatefulWidget {
+  const _WideTable({required this.table});
+
+  final Table table;
+
+  @override
+  State<_WideTable> createState() => _WideTableState();
+}
+
+class _WideTableState extends State<_WideTable> {
+  final _scroll = ScrollController();
+  final _place = _TablePlace();
+  var _wider = false;
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  bool _measured(ScrollMetricsNotification notification) {
+    final wider = notification.metrics.maxScrollExtent > 0;
+    if (wider != _wider) setState(() => _wider = wider);
+    return false;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    return _PlaceWidth(
+      place: _place,
+      child: NotificationListener<ScrollMetricsNotification>(
+        onNotification: _measured,
+        child: RawScrollbar(
+          controller: _scroll,
+          thumbVisibility: true,
+          // Under the table, never moved up into it by the screen's own
+          // edges (an iPad's home indicator).
+          padding: EdgeInsets.zero,
+          thumbColor: palette.textFaint.withValues(alpha: 0.5),
+          thickness: 6,
+          radius: const Radius.circular(3),
+          crossAxisMargin: 2,
+          child: NoDrawerGesture(
+            child: SingleChildScrollView(
+              controller: _scroll,
+              scrollDirection: Axis.horizontal,
+              padding: EdgeInsets.only(bottom: _wider ? Space.s + 2 : 0),
+              // Copied, a row's cells are tab-separated, rows on lines of
+              // their own, as a spreadsheet takes them. Selected where the
+              // pointer is at any zoom, scrolled sideways or not.
+              child: ScrolledSelection(
+                child: CopyShape(
+                  cells: true,
+                  child: _FitTable(place: _place, child: widget.table),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The width a [_WideTable] has, which its table, inside a scroll view
+/// that lets it be any width, fits itself to.
+class _TablePlace {
+  double width = double.infinity;
+  RenderBox? fit;
+}
+
+class _PlaceWidth extends SingleChildRenderObjectWidget {
+  const _PlaceWidth({required this.place, super.child});
+
+  final _TablePlace place;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderPlaceWidth(place);
+
+  @override
+  void updateRenderObject(BuildContext context, _RenderPlaceWidth render) {
+    render.place = place;
+  }
+}
+
+class _RenderPlaceWidth extends RenderProxyBox {
+  _RenderPlaceWidth(this.place);
+
+  _TablePlace place;
+
+  @override
+  void performLayout() {
+    final width = constraints.maxWidth;
+    if (width != place.width) {
+      place.width = width;
+      // Inside the scroll view the table's own constraints stay the same
+      // whatever this width, so nothing else lays it out again.
+      final fit = place.fit;
+      if (fit != null) {
+        invokeLayoutCallback<BoxConstraints>((_) => fit.markNeedsLayout());
+      }
+    }
+    super.performLayout();
+  }
+}
+
+class _FitTable extends SingleChildRenderObjectWidget {
+  const _FitTable({required this.place, super.child});
+
+  final _TablePlace place;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderFitTable(place);
+
+  @override
+  void updateRenderObject(BuildContext context, _RenderFitTable render) {
+    render.place = place;
+  }
+}
+
+class _RenderFitTable extends RenderProxyBox {
+  _RenderFitTable(this._place);
+
+  _TablePlace _place;
+  set place(_TablePlace value) {
+    if (identical(value, _place)) return;
+    if (identical(_place.fit, this)) _place.fit = null;
+    _place = value;
+    if (attached) _place.fit = this;
+    markNeedsLayout();
+  }
+
+  @override
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    _place.fit = this;
+  }
+
+  @override
+  void detach() {
+    if (identical(_place.fit, this)) _place.fit = null;
+    super.detach();
+  }
+
+  /// As wide as the place, or as the table's longest words side by side
+  /// when that's wider.
+  BoxConstraints _fitted(BoxConstraints constraints, RenderBox child) {
+    final most = math.min(
+      constraints.maxWidth,
+      math.max(_place.width, child.getMinIntrinsicWidth(double.infinity)),
+    );
+    return BoxConstraints(
+      minWidth: math.min(constraints.minWidth, most),
+      maxWidth: most,
+      minHeight: constraints.minHeight,
+      maxHeight: constraints.maxHeight,
+    );
+  }
+
+  @override
+  Size computeDryLayout(BoxConstraints constraints) {
+    final child = this.child;
+    if (child == null) return constraints.smallest;
+    return constraints.constrain(
+      child.getDryLayout(_fitted(constraints, child)),
+    );
+  }
+
+  @override
+  void performLayout() {
+    final child = this.child;
+    if (child == null) {
+      size = constraints.smallest;
+      return;
+    }
+    child.layout(_fitted(constraints, child), parentUsesSize: true);
+    size = constraints.constrain(child.size);
+  }
+}
+
 class _Renderer {
   _Renderer(
     this.palette,
@@ -1485,21 +1674,10 @@ class _Renderer {
       addRows(section, header: section.tag == 'thead');
     }
     if (rows.isEmpty) return const SizedBox.shrink();
-    return NoDrawerGesture(
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        // Copied, a row's cells are tab-separated, rows on lines of their
-        // own, as a spreadsheet takes them. Selected where the pointer is
-        // at any zoom, scrolled sideways or not.
-        child: ScrolledSelection(
-          child: CopyShape(
-            cells: true,
-            child: Table(
-              defaultColumnWidth: const IntrinsicColumnWidth(),
-              children: rows,
-            ),
-          ),
-        ),
+    return _WideTable(
+      table: Table(
+        defaultColumnWidth: const IntrinsicColumnWidth(),
+        children: rows,
       ),
     );
   }

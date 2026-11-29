@@ -242,10 +242,12 @@ async fn set(factory: Arc<Factory>, caller: String, args: SetArgs) -> Result<Too
     if model.is_empty() && effort.is_empty() {
         return Err("Give a model, an effort or both. Nothing was changed.".to_owned());
     }
-    let reason = args.reason.trim();
-    if reason.chars().count() > MOST_REASON {
+    if args.reason.trim().chars().count() > MOST_REASON {
         return Err(format!("Say why in {MOST_REASON} characters at most. Nothing was changed."));
     }
+    // Kept in History and told to the agent: hidden as its writer reads it.
+    let reason = factory.redaction_for(&caller).redact(args.reason.trim());
+    let reason = reason.as_str();
     // A model its provider's list doesn't have is checked with the provider
     // and added first; refused, the provider's word comes
     // before the ids that come close.

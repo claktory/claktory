@@ -10,11 +10,18 @@
 //! What's checked before the command runs, so a key made at a service is
 //! never lost to a refusal after: the vault is open, the name is free, the
 //! agent reads nothing from outside (not contained, not tainted by a pipe),
-//! it's within 5 saves an hour and 20 a day, and none of the secrets the
+//! it's within 5 tries an hour and 20 a day, and none of the secrets the
 //! command runs with is bound to sites or given to it only to fill. After
 //! it ran, the value is never another secret's (equal to one, holding one
 //! of 8 characters or more, or held in one), and the new secret asks each
 //! time when any of those secrets does: a copy never sheds a limit.
+//!
+//! Whether output is another secret's says something of that secret, so
+//! every try that gets as far as asking counts, refused or saved, and
+//! everything that doesn't depend on the vault is checked first: a guess
+//! costs a try whether it was right or not. A right one about a secret the
+//! command didn't run with tells the person which, since the agent may
+//! know that value now.
 
 use std::collections::HashMap;
 
@@ -42,9 +49,15 @@ CREATE TABLE IF NOT EXISTS secrets_saved (
 );
 CREATE INDEX IF NOT EXISTS secrets_saved_agent ON secrets_saved (agent, at);
 CREATE INDEX IF NOT EXISTS secrets_saved_at ON secrets_saved (at);
+-- Every try to save that was checked against the vault, saved or not.
+CREATE TABLE IF NOT EXISTS secrets_save_tries (
+    agent TEXT NOT NULL,
+    at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS secrets_save_tries_agent ON secrets_save_tries (agent, at);
 ";
 
-/// Saves an agent may make in an hour, and in a day.
+/// Tries to save an agent may make in an hour, and in a day.
 pub(crate) const PER_HOUR: i64 = 5;
 pub(crate) const PER_DAY: i64 = 20;
 
@@ -99,17 +112,20 @@ impl Vault {
         Ok(inherited)
     }
 
-    /// Whether `value` is another secret's: equal to one, holding one of 8
-    /// characters or more, or held in one.
-    fn holds_another(value: &[u8], others: &[factory_agent::SecretVariable]) -> bool {
+    /// The secret `value` is another secret's of, if it is: equal to one,
+    /// holding one of 8 characters or more, or held in one.
+    fn holds_another<'a>(value: &[u8], others: &'a [factory_agent::SecretVariable]) -> Option<&'a str> {
         let contains = |haystack: &[u8], needle: &[u8]| needle.len() <= haystack.len() && haystack.windows(needle.len()).any(|window| window == needle);
-        others.iter().any(|other| {
-            let other = other.bytes();
-            !other.is_empty()
-                && (other.as_slice() == value
-                    || (other.len() >= factory_agent::secrets::MIN_REDACTED && contains(value, &other))
-                    || (value.len() >= factory_agent::secrets::MIN_REDACTED && contains(&other, value)))
-        })
+        others
+            .iter()
+            .find(|other| {
+                let other = other.bytes();
+                !other.is_empty()
+                    && (other.as_slice() == value
+                        || (other.len() >= factory_agent::secrets::MIN_REDACTED && contains(value, &other))
+                        || (value.len() >= factory_agent::secrets::MIN_REDACTED && contains(&other, value)))
+            })
+            .map(|other| other.secret.as_str())
     }
 }
 
@@ -147,15 +163,19 @@ pub(crate) fn check(factory: &Factory, agent: &str, save: &SaveAs, parents: &[St
     let now = now_ms();
     let (hour, day) = {
         let db = factory.store.db();
+        // Saves kept before tries were counted count too.
         let count = |since: i64| -> i64 {
-            db.query_row("SELECT COUNT(*) FROM secrets_saved WHERE agent = ?1 AND at >= ?2", params![agent, since], |row| row.get(0))
-                .unwrap_or(i64::MAX)
+            let of = |table: &str| -> i64 {
+                db.query_row(&format!("SELECT COUNT(*) FROM {table} WHERE agent = ?1 AND at >= ?2"), params![agent, since], |row| row.get(0))
+                    .unwrap_or(i64::MAX)
+            };
+            of("secrets_save_tries").max(of("secrets_saved"))
         };
         (count(now - 3_600_000), count(now - 86_400_000))
     };
     if hour >= PER_HOUR || day >= PER_DAY {
         return Err(format!(
-            "You've saved {} secrets in the last {}, the most there can be: try again later, or ask the person. {not_run}",
+            "You've tried to save {} secrets in the last {}, the most there can be: try again later, or ask the person. {not_run}",
             if hour >= PER_HOUR { PER_HOUR } else { PER_DAY },
             if hour >= PER_HOUR { "hour" } else { "day" }
         ));
@@ -175,24 +195,31 @@ pub(crate) fn store(factory: &Factory, agent: &str, save: &SaveAs, parents: &[St
     if value.iter().all(u8::is_ascii_whitespace) {
         return Err("The command printed nothing to save, so nothing was saved.".to_owned());
     }
-    let mut others = factory.vault.every_variable().map_err(|error| format!("Claktory couldn't read the vault to check it ({error}). {nothing}"))?;
-    others.extend(factory.broker.hidden(&factory.vault));
-    if Vault::holds_another(value, &others) {
-        return Err(ANOTHER.to_owned());
-    }
     let variable = save.variable.trim().to_owned();
-    let value = match std::str::from_utf8(value) {
-        // A variable holds the line printed, without its line ending; a
-        // file holds exactly what was printed.
-        Ok(text) if !save.file => Value { variable, value: Zeroizing::new(text.trim_end_matches(['\n', '\r']).to_owned()), file: false, binary: false },
-        Ok(text) => Value { variable, value: Zeroizing::new(text.to_owned()), file: true, binary: false },
+    // A variable holds the line printed, without its line ending; a file
+    // holds exactly what was printed. What's compared is what would be kept.
+    let (value, kept): (Value, &[u8]) = match std::str::from_utf8(value) {
+        Ok(text) if !save.file => {
+            let line = text.trim_end_matches(['\n', '\r']);
+            (Value { variable, value: Zeroizing::new(line.to_owned()), file: false, binary: false }, line.as_bytes())
+        }
+        Ok(text) => (Value { variable, value: Zeroizing::new(text.to_owned()), file: true, binary: false }, value),
         Err(_) if save.file => {
             use base64::Engine as _;
             let encoded = base64::engine::general_purpose::STANDARD.encode(value);
-            Value { variable, value: Zeroizing::new(encoded), file: true, binary: true }
+            (Value { variable, value: Zeroizing::new(encoded), file: true, binary: true }, value)
         }
         Err(_) => return Err(format!("The output isn't text, so it can only be saved as a file: set file to true. {nothing}")),
     };
+    let mut others = factory.vault.every_variable().map_err(|error| format!("Claktory couldn't read the vault to check it ({error}). {nothing}"))?;
+    others.extend(factory.broker.hidden(&factory.vault));
+    tried(factory, agent);
+    if let Some(secret) = Vault::holds_another(kept, &others) {
+        if !parents.iter().any(|parent| parent.trim().eq_ignore_ascii_case(secret)) {
+            told_of(factory, agent, secret);
+        }
+        return Err(ANOTHER.to_owned());
+    }
     let name = save.name.trim();
     let description = save.description.trim();
     let id = factory.vault.create_secret(name, description, std::slice::from_ref(&value), agent).map_err(|error| format!("{error} {nothing}"))?;
@@ -212,6 +239,30 @@ pub(crate) fn store(factory: &Factory, agent: &str, save: &SaveAs, parents: &[St
     factory.vault_changed();
     tracing::info!(agent, secret = %id, "an agent saved a command's output as a secret");
     Ok(record.map(|id| id.to_string()).unwrap_or_default())
+}
+
+/// Counts a try of `agent`'s against the limits, and forgets those a day old.
+fn tried(factory: &Factory, agent: &str) {
+    let db = factory.store.db();
+    let now = now_ms();
+    let counted = db
+        .execute("INSERT INTO secrets_save_tries (agent, at) VALUES (?1, ?2)", params![agent, now])
+        .and_then(|_| db.execute("DELETE FROM secrets_save_tries WHERE at < ?1", [now - 86_400_000]));
+    if let Err(error) = counted {
+        tracing::error!(%error, "couldn't count a try to save a secret");
+    }
+}
+
+/// Tells the person that `agent`'s command printed `secret`'s value, or part
+/// of it, which it didn't run with.
+fn told_of(factory: &Factory, agent: &str, secret: &str) {
+    let config = factory.lock().config.clone();
+    let name = config.agent(agent).map_or_else(|| agent.to_owned(), |found| found.name.clone());
+    let what = format!(
+        "{name} printed your secret {secret}. Claktory didn't save it as a new secret, but {name}'s command had its value, or part of it, without being given {secret}. If you didn't expect that, change {secret} at its service."
+    );
+    crate::notify::host_alert(factory, &config, &what);
+    tracing::warn!(agent, secret, "a command's output held a secret it wasn't run with");
 }
 
 /// Keeps that `agent` saved the secret, for History and the limits: its
@@ -333,10 +384,10 @@ mod tests {
     fn a_value_is_another_secrets_when_equal_to_it_holding_it_or_held_in_it() {
         let others = [variable("gc-owner-token-0123"), variable("short")];
         for value in ["gc-owner-token-0123", "Bearer gc-owner-token-0123\n", "owner-token", "short"] {
-            assert!(Vault::holds_another(value.as_bytes(), &others), "{value}");
+            assert_eq!(Vault::holds_another(value.as_bytes(), &others), Some("Other"), "{value}");
         }
         for value in ["a-new-narrow-key-99", "token", "shorter", "Bearer short-lived"] {
-            assert!(!Vault::holds_another(value.as_bytes(), &others), "{value}");
+            assert_eq!(Vault::holds_another(value.as_bytes(), &others), None, "{value}");
         }
     }
 }

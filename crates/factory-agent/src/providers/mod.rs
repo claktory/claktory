@@ -25,6 +25,12 @@ pub mod openai_responses;
 pub mod openrouter;
 pub mod sdk;
 
+/// The environment variables providers read a key or token from
+/// (`EnvApiKeyAuth`, and Anthropic's own): when Claktory's environment has
+/// one, agents' commands inherit it, so its value is hidden like a secret's.
+pub const KEY_VARIABLES: [&str; 6] =
+    ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY"];
+
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 

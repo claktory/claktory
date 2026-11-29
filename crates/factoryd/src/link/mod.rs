@@ -19,7 +19,7 @@
 //! Nothing is trusted until the organization's documents say so: a
 //! personal Claktory lets no one in.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
@@ -130,6 +130,9 @@ pub struct Trust {
     pub addresses: HashMap<Key, Vec<String>>,
     /// The organization's relays.
     pub relays: Vec<String>,
+    /// The organization's lookup (directory `lookup`): a pkarr relay's URL,
+    /// asked with signed requests. None: nothing is published or looked up.
+    pub lookup: Option<String>,
     /// Devices whose passes no longer count.
     pub revoked_devices: HashSet<Key>,
     /// The organization's grants on this Claktory.
@@ -301,6 +304,11 @@ impl State {
         lock(&self.trust).devices.contains_key(device)
     }
 
+    /// Whether the organization revoked `device`.
+    pub(crate) fn revoked(&self, device: &Key) -> bool {
+        lock(&self.trust).revoked_devices.contains(device)
+    }
+
     /// Whether the tunnel should answer on every address, with relays: in
     /// an organization, or while there are Claktories to link with.
     pub(crate) fn wants_tunnel(&self) -> bool {
@@ -328,9 +336,38 @@ pub fn serve_method(factory: &Factory, name: &str, served: Served) {
     lock(&factory.links.methods).insert(name.to_owned(), served);
 }
 
+/// The organization's relays and lookup, as its directory gives them, for
+/// the tunnel of a Claktory in it.
+pub(crate) fn reached_through(factory: &Factory) -> (Vec<String>, claktory_lookup::Lookup) {
+    let trust = lock(&factory.links.trust);
+    let lookup = match trust.lookup.as_deref().map(str::parse::<url::Url>) {
+        None => claktory_lookup::Lookup::None,
+        Some(Ok(url)) if claktory_lookup::allowed(&url) => claktory_lookup::Lookup::Url { url, sign: true },
+        // Checked as it's published too: one that isn't is never asked,
+        // nor n0's in its place.
+        Some(_) => claktory_lookup::Lookup::None,
+    };
+    (trust.relays.clone(), lookup)
+}
+
+/// Who the door lets in for the organization, as the org Claktory knows
+/// them: its Claktories (directory) and its people's devices, none
+/// revoked.
+pub(crate) fn admitted_endpoints(factory: &Factory) -> BTreeSet<Key> {
+    let trust = lock(&factory.links.trust);
+    trust.claktories.iter().chain(trust.devices.keys()).copied().collect()
+}
+
 /// The organization's grants in force here.
 pub(crate) fn granted(factory: &Factory) -> Vec<Grant> {
     lock(&factory.links.trust).grants.clone()
+}
+
+/// The person the organization lists `device` under, if it lists it.
+pub(crate) fn listed_person(factory: &Factory, device: &Key) -> Option<Principal> {
+    let trust = lock(&factory.links.trust);
+    let listing = trust.devices.get(device)?;
+    Principal::org_person(&listing.email, trust.org?).ok()
 }
 
 /// Whose device `device` is, by the pass it shows: its person, as

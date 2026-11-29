@@ -407,12 +407,95 @@ pub fn failure_message(home: &Home) -> String {
     let Ok(bytes) = std::fs::read(home.update_failed_path()) else { return String::new() };
     match serde_json::from_slice::<Failed>(&bytes) {
         Ok(failed) if failed.version.is_empty() => {
-            format!("Claktory's backend kept stopping, so it went back to the one before. {}", failed.reason)
+            format!("Claktory on {} kept stopping, so it went back to the version before. {}", crate::remote::machine_name(), failed.reason)
         }
         Ok(failed) => {
-            format!("Claktory {} didn't start, so you're still on {}. {}", failed.version, failed.back_to, failed.reason)
+            format!("{} didn't start, so {} went back to the version before. {}", failed.version, crate::remote::machine_name(), failed.reason)
         }
         Err(_) => String::new(),
+    }
+}
+
+/// The last update installed here (Workspace.last_update), kept in the
+/// home across restarts.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub(crate) struct Record {
+    pub(crate) from: String,
+    pub(crate) to: String,
+    /// Who started it, and their device's id (`crate::activity::Actor`).
+    pub(crate) by: String,
+    pub(crate) by_device_id: String,
+    pub(crate) started_ms: i64,
+    /// When the new version first served an app; 0 until it has.
+    #[serde(default)]
+    pub(crate) done_ms: i64,
+    /// The backend stops now for the update: the next start follows it.
+    #[serde(default)]
+    restarting: bool,
+}
+
+impl Record {
+    pub(crate) fn view(&self) -> v1::UpdateRecord {
+        v1::UpdateRecord {
+            from: self.from.clone(),
+            to: self.to.clone(),
+            by: self.by.clone(),
+            by_device_id: self.by_device_id.clone(),
+            started_ms: self.started_ms,
+            done_ms: self.done_ms,
+        }
+    }
+
+    fn restart(&self) -> v1::UpdateRestart {
+        v1::UpdateRestart { from: self.from.clone(), to: self.to.clone(), by: self.by.clone(), at_ms: crate::transcript::now_ms() }
+    }
+}
+
+/// This start follows a restart for an update (`Record::restarting`).
+static AFTER_UPDATE: AtomicBool = AtomicBool::new(false);
+
+/// Whether this backend started after it, or the one before it, stopped to
+/// restart for an update: what that stop cut off, the update did.
+pub(crate) fn after_update() -> bool {
+    AFTER_UPDATE.load(Ordering::Relaxed)
+}
+
+/// The last update installed here, read as the backend starts, which
+/// takes in whether its own start follows that update's restart
+/// (`after_update`).
+pub(crate) fn last_update(home: &Home) -> Option<Record> {
+    let (record, after) = took_restart(home);
+    if after {
+        AFTER_UPDATE.store(true, Ordering::Relaxed);
+    }
+    record
+}
+
+/// The last update installed here, and whether this start follows its
+/// restart: true only once, at the first start after it.
+fn took_restart(home: &Home) -> (Option<Record>, bool) {
+    let read = std::fs::read(home.update_record_path()).ok().and_then(|data| serde_json::from_slice::<Record>(&data).ok());
+    let Some(mut record) = read else {
+        return (None, false);
+    };
+    if !record.restarting {
+        return (Some(record), false);
+    }
+    record.restarting = false;
+    if let Err(error) = write_json(&home.update_record_path(), &record) {
+        tracing::warn!(%error, "could not note the update's restart as done");
+    }
+    (Some(record), true)
+}
+
+/// Where this Claktory's updates come from (Workspace.update_source).
+pub(crate) fn source() -> v1::UpdateSource {
+    if crate::channel::url().is_some() {
+        v1::UpdateSource::Channel
+    } else if crate::channel::turned_off() {
+        v1::UpdateSource::Environment
+    } else {
+        v1::UpdateSource::ThisComputer
     }
 }
 
@@ -671,17 +754,65 @@ impl Factory {
         }
     }
 
+    /// Tells every connected app this backend stops now to restart for the
+    /// update `record`, and keeps it, so the next start knows.
+    fn restarting_for(&self, mut record: Record) {
+        record.restarting = true;
+        if let Err(error) = write_json(&self.home.update_record_path(), &record) {
+            tracing::warn!(%error, "could not keep the update's record");
+        }
+        record.restarting = false;
+        let mut inner = self.lock();
+        inner.update_restart = Some(record.restart());
+        inner.last_update = Some(record);
+        self.broadcast_workspace(&inner);
+    }
+
+    /// Before the second restart an update makes (Claktory's background
+    /// service brought up to date): said as the update's restart, when this
+    /// backend is the update's.
+    pub fn restarting_again(&self) {
+        let record = self.lock().last_update.clone().filter(|record| record.to == VERSION);
+        if let Some(record) = record {
+            self.restarting_for(record);
+        }
+    }
+
+    /// The update this backend is (on trial, or the version it brought),
+    /// once it has served an app: done.
+    pub(crate) fn note_update_done(self: &Arc<Self>) {
+        let on_trial = read_trial(&self.home).is_some();
+        if !self.lock().last_update.as_ref().is_some_and(|record| record.done_ms == 0 && (on_trial || record.to == VERSION)) {
+            return;
+        }
+        let factory = self.clone();
+        tokio::spawn(async move {
+            let mut served = factory.health.served.subscribe();
+            if served.wait_for(|served| *served).await.is_err() {
+                return;
+            }
+            let mut inner = factory.lock();
+            let Some(record) = inner.last_update.as_mut() else { return };
+            record.done_ms = crate::transcript::now_ms();
+            if let Err(error) = write_json(&factory.home.update_record_path(), record) {
+                tracing::warn!(%error, "could not note the update as done");
+            }
+            factory.broadcast_workspace(&inner);
+        });
+    }
+
     fn show_check(&self, check: v1::UpdateCheck) {
         let mut inner = self.lock();
         inner.update_check = check;
         self.broadcast_workspace(&inner);
     }
 
-    pub async fn install_update(self: &Arc<Self>, app_path: &str) -> Result<(), RequestError> {
+    /// Installs the update `by` (a device's name and id) asked for.
+    pub async fn install_update(self: &Arc<Self>, app_path: &str, by: (&str, &str)) -> Result<(), RequestError> {
         // Never while Claktory stops, and no stop while it
         // goes in: the backend's going away would read as a failed update.
         self.service.begin_update()?;
-        let installed = self.put_update_in(app_path).await;
+        let installed = self.put_update_in(app_path, by).await;
         if !matches!(installed, Ok(true)) {
             self.service.update_failed();
         }
@@ -689,7 +820,7 @@ impl Factory {
     }
 
     /// Installs the update; Ok(true) when this backend stops for the new one.
-    async fn put_update_in(self: &Arc<Self>, app_path: &str) -> Result<bool, RequestError> {
+    async fn put_update_in(self: &Arc<Self>, app_path: &str, by: (&str, &str)) -> Result<bool, RequestError> {
         let latest = self.lock().latest_release.clone();
         if latest.version.is_empty() {
             return Err(RequestError::NoRelease);
@@ -779,6 +910,15 @@ impl Factory {
             return Err(error.into());
         }
         tracing::info!(from = VERSION, to = %latest.backend, supervised, "updating");
+        let record = Record {
+            from: VERSION.to_owned(),
+            to: latest.backend.clone(),
+            by: by.0.to_owned(),
+            by_device_id: by.1.to_owned(),
+            started_ms: crate::transcript::now_ms(),
+            ..Record::default()
+        };
+        self.restarting_for(record);
         let factory = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(RESTART_DELAY).await;
@@ -1253,6 +1393,33 @@ mod tests {
         assert_eq!((older.state(), older.error.as_str()), (CheckState::Failed, "no network"));
         assert_eq!(answer_for("v0.1.16", &release(""), None).state(), CheckState::UpToDate);
         assert_eq!(answer_for("dev", &release("v0.1.3-dev.4"), None).state(), CheckState::Ready);
+    }
+
+    /// The start after an update's restart knows it followed one, so what
+    /// the restart cut off says the update did; the start after that
+    /// doesn't, and both keep the record.
+    #[test]
+    fn a_start_after_an_updates_restart_knows_it_once() {
+        let dir = std::env::temp_dir().join(format!("factoryd-update-record-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("home");
+        let home = Home::new(dir.clone());
+        assert_eq!(took_restart(&home), (None, false));
+
+        let record = Record {
+            from: "v0.1.30".into(),
+            to: "v0.1.31".into(),
+            by: "Ana's iPhone".into(),
+            by_device_id: "d1".into(),
+            started_ms: 5,
+            done_ms: 0,
+            restarting: true,
+        };
+        write_json(&home.update_record_path(), &record).expect("record");
+        let done = Record { restarting: false, ..record };
+        assert_eq!(took_restart(&home), (Some(done.clone()), true));
+        assert_eq!(took_restart(&home), (Some(done), false));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn bundle(at: &Path, marker: &str) {

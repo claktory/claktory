@@ -266,6 +266,19 @@ pub fn ask_signup_for_test(
     request
 }
 
+/// For tests: `agent`'s browser makes an account on `origin` as `username`
+/// with no card, as browser_sign_up does once the person needn't be asked;
+/// a refusal as `Cap` or `Refused("…")`.
+pub fn make_signup_for_test(
+    factory: &std::sync::Arc<crate::factory::Factory>,
+    agent: &str,
+    origin: &str,
+    username: &str,
+) -> Result<factory_protocol::v1::SecretRequest, String> {
+    let signup = super::asks::Signup { username: username.to_owned(), email: true };
+    super::requests::make_signup(factory, agent, origin, "", signup, &Default::default()).map_err(|refused| format!("{refused:?}"))
+}
+
 /// For tests: the username and the password of the login `agent` holds
 /// for `origin`, to look for the password where it must never be.
 #[cfg(feature = "test-hooks")]

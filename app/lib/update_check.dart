@@ -6,14 +6,12 @@ import 'dart:async';
 
 import 'package:flutter/widgets.dart';
 
-import 'android/android_app_updates.dart' show openAndroidAppUpdatePage;
-import 'app_source.dart' show AppSourceButton;
-import 'app_update.dart' show UpdateStage;
-import 'changelog.dart' show installedVersion;
-import 'claktory_identity.dart' show claktoryName, claktoryNameInSettings;
+import 'app_source.dart' show AppSource, appSource;
+import 'claktory_identity.dart' show claktoryName;
+import 'computers.dart' show computerStateText;
 import 'controls.dart';
 import 'identity.dart';
-import 'mobile/metrics.dart' show TypeScale;
+import 'mobile/metrics.dart' show TypeScale, glyphWithText;
 import 'protocol/factory/v1/factory.pb.dart';
 import 'scope.dart';
 import 'settings_view.dart' show SettingRequests, SettingRow, versionLabel;
@@ -122,6 +120,43 @@ String updateCadenceText(Workspace workspace) => workspace.os == 'macos'
     ? 'Claktory checks for updates every 15 minutes and when your Mac wakes.'
     : 'Claktory checks for updates every 15 minutes.';
 
+/// Whether [workspace]'s Claktory gets its updates from here: Check for
+/// updates and Update; not one updated where it runs (a container's
+/// image) or by its organization.
+bool updatesFromHere(Workspace workspace) => switch (workspace.updateSource) {
+  UpdateSource.UPDATE_SOURCE_ENVIRONMENT ||
+  UpdateSource.UPDATE_SOURCE_ORGANIZATION => false,
+  _ => true,
+};
+
+/// Where [workspace]'s Claktory ([claktory], "Claktory on Studio", running
+/// on [computer], "Studio") gets its updates, and how often it looks, in
+/// Settings → Version.
+String updateSourceText(
+  Workspace workspace,
+  String claktory,
+  String computer,
+) => switch (workspace.updateSource) {
+  UpdateSource.UPDATE_SOURCE_THIS_COMPUTER =>
+    '$claktory updates only to versions built on $computer.',
+  UpdateSource.UPDATE_SOURCE_ENVIRONMENT =>
+    '$claktory is updated where it runs, not from here.',
+  UpdateSource.UPDATE_SOURCE_ORGANIZATION =>
+    'Your organization updates $claktory.',
+  _ => updateCadenceText(workspace),
+};
+
+/// The last update installed ([Workspace.lastUpdate]), once its new
+/// version is running: "Updated to v0.1.32 by Ana's iPhone, 2 h ago".
+String? lastUpdateText(Workspace workspace, DateTime now) {
+  if (!workspace.hasLastUpdate()) return null;
+  final record = workspace.lastUpdate;
+  if (record.doneMs == 0 || record.to.isEmpty) return null;
+  final by = record.by.isEmpty ? '' : ' by ${record.by}';
+  return 'Updated to ${versionLabel(record.to)}$by, '
+      '${formatAge(record.doneMs.toInt(), now)}.';
+}
+
 /// The Version row: the version running here, Check for updates, and the
 /// answer in place under them, with Update when a release is ready. The
 /// same check on every device: the backend's.
@@ -129,10 +164,6 @@ class UpdateCheckRow extends StatefulWidget {
   const UpdateCheckRow({super.key, required this.workspace});
 
   final Workspace workspace;
-
-  /// Opens a page in tests in place of the browser.
-  @visibleForTesting
-  static Future<bool> Function(Uri)? debugOpen;
 
   @override
   State<UpdateCheckRow> createState() => _UpdateCheckRowState();
@@ -145,29 +176,17 @@ class _UpdateCheckRowState extends State<UpdateCheckRow> with SettingRequests {
   /// "Checked 4 min ago" stays true as the minutes pass.
   Timer? _minutes;
 
-  /// Android, its app first: asking the browser for the download page, and
-  /// whether it didn't open, since the last tap.
-  var _opening = false;
-  var _openFailed = false;
-
-  Future<void> _download() async {
-    setState(() {
-      _opening = true;
-      _openFailed = false;
-    });
-    final opened = await openAndroidAppUpdatePage(
-      open: UpdateCheckRow.debugOpen,
-    );
-    if (!mounted) return;
-    setState(() {
-      _opening = false;
-      _openFailed = !opened;
-    });
-  }
+  /// Where this app comes from, once the store says.
+  AppSource? _source;
 
   @override
   void initState() {
     super.initState();
+    unawaited(
+      appSource().then((source) {
+        if (mounted) setState(() => _source = source);
+      }),
+    );
     _minutes = Timer.periodic(const Duration(minutes: 1), (_) {
       if (mounted) setState(() {});
     });
@@ -199,9 +218,6 @@ class _UpdateCheckRowState extends State<UpdateCheckRow> with SettingRequests {
 
   bool get _updating => _run?.updating ?? false;
 
-  void _update() =>
-      unawaited(_run?.update(AppScope.scope(context), widget.workspace));
-
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
@@ -209,163 +225,147 @@ class _UpdateCheckRowState extends State<UpdateCheckRow> with SettingRequests {
     final scope = AppScope.scope(context);
     final workspace = widget.workspace;
     final check = workspace.updateCheck;
-    final replacesApp = replacesItself;
-    // This app's version, or the Claktory's where it doesn't replace itself
-    // (a phone: what Check for updates updates).
-    final version = replacesApp
-        ? installedVersion(workspace, scope.appBuild.version)
-        : workspace.version;
+    final appVersion = scope.appBuild.version;
+    final claktory = claktoryOn(scope.backend);
     final answer = updateCheckAnswer(
       check: check,
       workspace: workspace,
-      appVersion: scope.appBuild.version,
-      replacesApp: replacesApp,
+      appVersion: appVersion,
+      replacesApp: replacesItself,
       claktory: claktoryName(scope.backend),
       thisDevice: scope.backend.deviceId,
     );
     final busy =
         check.state == UpdateCheckState.UPDATE_CHECK_STATE_CHECKING ||
         check.state == UpdateCheckState.UPDATE_CHECK_STATE_DOWNLOADING;
+    final checkButton = Button(
+      label: 'Check for updates',
+      onPressed: busy || _updating
+          ? null
+          : () => run(AppScope.of(context).checkForUpdates),
+    );
+    final from = _source == null && replacesItself
+        ? 'from claktory.com'
+        : _source == null
+        ? ''
+        : 'from ${appComesFrom(_source)}';
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         SettingRow(
           label: 'Version',
           child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Wrap(
-                spacing: Space.m,
-                runSpacing: Space.s,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  if (version.isNotEmpty)
-                    Text(
-                      // On a phone or an iPad, the computer's: named, since
-                      // This iPhone has the app's own.
-                      [
-                        replacesApp
-                            ? versionLabel(version)
-                            : '${claktoryNameInSettings(scope.backend)} · '
-                                  'Claktory ${versionLabel(version)}',
-                        ?updateCheckedText(check, DateTime.now()),
-                      ].join(' · '),
-                      style: type.body.copyWith(
-                        color: palette.text,
-                        fontFeatures: const [FontFeature.tabularFigures()],
-                      ),
-                    ),
-                  Button(
-                    label: 'Check for updates',
-                    onPressed: busy || _updating
-                        ? null
-                        : () => run(AppScope.of(context).checkForUpdates),
-                  ),
-                ],
+              VersionRow(
+                thing: UpdateThing.claktory,
+                name: claktory,
+                detail: [
+                  if (workspace.version.isNotEmpty)
+                    versionLabel(workspace.version),
+                  ?updateCheckedText(check, DateTime.now()),
+                ].join(' · '),
+                trailing: updatesFromHere(workspace) ? checkButton : null,
               ),
-              const SizedBox(height: Space.xs),
-              Text(
-                updateCadenceText(workspace),
-                style: type.caption.copyWith(color: palette.textMuted),
+              VersionRow(
+                thing: UpdateThing.app,
+                name: 'This app',
+                detail: [
+                  versionLabel(appVersion),
+                  if (from.isNotEmpty) from,
+                ].join(' · '),
               ),
-              if (answer != null) ...[
-                const SizedBox(height: Space.s),
-                if (answer.behind case final behind?) ...[
-                  Text(
-                    answer.text,
-                    style: type.caption.copyWith(color: palette.text),
-                  ),
-                  const SizedBox(height: Space.xs),
-                  Text(
-                    behind,
-                    style: type.caption.copyWith(color: palette.textMuted),
-                  ),
-                  const SizedBox(height: Space.s),
-                  Button(
-                    label: _updating ? 'Updating…' : 'Update',
-                    primary: true,
-                    onPressed: _updating ? null : _update,
-                  ),
-                ] else
-                  Wrap(
-                    spacing: Space.m,
-                    runSpacing: Space.s,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      Text(
-                        answer.text,
-                        style: type.caption.copyWith(
-                          color: answer.failed
-                              ? palette.danger
-                              : answer.ready
-                              ? palette.text
-                              : palette.textMuted,
-                        ),
-                      ),
-                      if (answer.ready)
-                        Button(
-                          label: _updating ? 'Updating…' : 'Update',
-                          primary: true,
-                          onPressed: _updating ? null : _update,
-                        ),
-                      // An iPhone's or iPad's from its store, the one it
-                      // came from; none on a dev build.
-                      if (answer.appFirst && updatesHere && !replacesApp)
-                        const AppSourceButton(primary: true),
-                      // Android's app comes from its download page, not a
-                      // store.
-                      if (answer.appFirst && !updatesHere)
-                        Button(
-                          label: _opening ? 'Opening…' : 'Download',
-                          primary: true,
-                          onPressed: _opening ? null : _download,
-                        ),
-                    ],
-                  ),
-                // What the browser's download may ask on Android.
-                if (answer.appFirst && !updatesHere) ...[
-                  const SizedBox(height: Space.xs),
-                  Text(
-                    'Android may ask you to let your browser install apps.',
-                    style: type.caption.copyWith(color: palette.textMuted),
-                  ),
-                ],
-                if (_openFailed && answer.appFirst) ...[
-                  const SizedBox(height: Space.xs),
-                  Text(
-                    "Couldn't open the download page. Try again.",
-                    style: type.caption.copyWith(color: palette.danger),
-                  ),
-                ],
-              ],
-              if (_run?.progress case final progress? when _updating) ...[
+              for (final computer in workspace.computers)
+                VersionRow(
+                  thing: UpdateThing.computer,
+                  name: computer.name,
+                  detail: computerVersionText(computer, workspace.version),
+                  trailing:
+                      computer.version.isNotEmpty &&
+                          computer.updateCommand.isNotEmpty
+                      ? Button(
+                          label: 'Show the line…',
+                          onPressed: () =>
+                              AppScope.openSettingsAt(context, 'computers'),
+                        )
+                      : null,
+                ),
+              // An app-only release, or Claktory gone back: it's not half
+              // an update.
+              if (workspace.version.isNotEmpty &&
+                  isNewer(appVersion, workspace.version)) ...[
                 const SizedBox(height: Space.xs),
                 Text(
-                  switch (progress.stage) {
-                    UpdateStage.preparing => 'Getting the app ready…',
-                    UpdateStage.downloading =>
-                      'Downloading the app: '
-                          '${(progress.received / 1e6).toStringAsFixed(1)} of '
-                          '${(progress.size / 1e6).toStringAsFixed(1)} MB',
-                    UpdateStage.waiting when progress.size == 0 =>
-                      'Waiting for the connection…',
-                    UpdateStage.waiting =>
-                      'Waiting for the connection to carry on: '
-                          '${(progress.received / 1e6).toStringAsFixed(1)} of '
-                          '${(progress.size / 1e6).toStringAsFixed(1)} MB so far',
-                    UpdateStage.checking => 'Checking the new app…',
-                  },
-                  style: type.caption.copyWith(
-                    color: palette.textMuted,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                  ),
+                  'Some updates change only the app, so this app can be '
+                  'newer than $claktory.',
+                  style: type.caption.copyWith(color: palette.textMuted),
                 ),
               ],
-              if (_run?.failure case final failure?) ...[
-                const SizedBox(height: Space.xs),
+              if (lastUpdateText(workspace, DateTime.now()) case final last?)
                 Text(
-                  failure,
-                  style: type.caption.copyWith(color: palette.danger),
+                  last,
+                  style: type.caption.copyWith(color: palette.textMuted),
+                ),
+              const SizedBox(height: Space.s),
+              Text(
+                updateSourceText(
+                  workspace,
+                  claktory,
+                  claktoryComputer(scope.backend),
+                ),
+                style: type.caption.copyWith(color: palette.textMuted),
+              ),
+              // What the check found; an update ready, under way or just
+              // done, as the sidebar's box shows it, with its buttons.
+              UpdateOffer(
+                builder: (context, offer) => Padding(
+                  padding: const EdgeInsets.only(top: Space.s),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text(
+                        offer.title,
+                        style: type.label.copyWith(
+                          color: offer.phase == UpdatePhase.wentBack
+                              ? palette.danger
+                              : palette.text,
+                        ),
+                      ),
+                      UpdateRows(offer: offer),
+                      if (updateButtons(context, offer) case final buttons
+                          when buttons.isNotEmpty) ...[
+                        const SizedBox(height: Space.s),
+                        Wrap(
+                          spacing: Space.xs,
+                          runSpacing: Space.xs,
+                          children: buttons,
+                        ),
+                      ],
+                      // What the browser's download may ask on Android.
+                      if (offer.appFirst != null && !updatesHere) ...[
+                        const SizedBox(height: Space.xs),
+                        Text(
+                          'Android may ask you to let your browser install '
+                          'apps.',
+                          style: type.caption.copyWith(
+                            color: palette.textMuted,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+              if (answer != null &&
+                  !answer.ready &&
+                  !answer.appFirst &&
+                  !_updating) ...[
+                const SizedBox(height: Space.s),
+                Text(
+                  answer.text,
+                  style: type.caption.copyWith(
+                    color: answer.failed ? palette.danger : palette.textMuted,
+                  ),
                 ),
               ],
               // On Android, a new version of this app.
@@ -375,6 +375,102 @@ class _UpdateCheckRowState extends State<UpdateCheckRow> with SettingRequests {
         ),
         failureLine(palette),
       ],
+    );
+  }
+}
+
+/// A computer agents work on, in Settings → Version: the version its worker
+/// runs and how it gets [claktory]'s, once it has said; until then how it
+/// is.
+String computerVersionText(Computer computer, String claktory) {
+  final version = computer.version;
+  if (version.isEmpty) return computerStateText(computer);
+  final how = computer.updatingTo.isNotEmpty
+      ? 'updating to ${versionLabel(computer.updatingTo)}'
+      : !isNewer(claktory, version)
+      ? computer.updatesItself
+            ? 'updates by itself'
+            : ''
+      : computer.updatesItself && computer.updateCommand.isEmpty
+      ? "updates by itself when it's next online"
+      : 'needs one line run there to update. Its agents keep working '
+            'meanwhile.';
+  return [versionLabel(version), if (how.isNotEmpty) how].join(' · ');
+}
+
+/// One thing's version in Settings → Version: its glyph, its name, its
+/// version and where it comes from under the name, and a button at its
+/// end.
+class VersionRow extends StatelessWidget {
+  const VersionRow({
+    super.key,
+    required this.thing,
+    required this.name,
+    required this.detail,
+    this.trailing,
+  });
+
+  final UpdateThing thing;
+  final String name;
+  final String detail;
+  final Widget? trailing;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final type = TypeScale.of(context);
+    final words = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(name, style: type.body.copyWith(color: palette.text)),
+        if (detail.isNotEmpty)
+          Text(
+            detail,
+            style: type.caption.copyWith(
+              color: palette.textMuted,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+      ],
+    );
+    final trailing = this.trailing;
+    final named = Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(top: 2),
+          child: glyphWithText(context, updateThingGlyph(thing, palette)),
+        ),
+        const SizedBox(width: Space.s),
+        Expanded(child: words),
+      ],
+    );
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: Space.xs),
+      child: trailing == null
+          ? named
+          : LayoutBuilder(
+              // The button at the row's end, or under the words where the
+              // two don't fit side by side.
+              builder: (context, constraints) =>
+                  constraints.maxWidth <
+                      MediaQuery.textScalerOf(context).scale(360)
+                  ? Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        named,
+                        const SizedBox(height: Space.s),
+                        trailing,
+                      ],
+                    )
+                  : Row(
+                      children: [
+                        Expanded(child: named),
+                        const SizedBox(width: Space.m),
+                        trailing,
+                      ],
+                    ),
+            ),
     );
   }
 }

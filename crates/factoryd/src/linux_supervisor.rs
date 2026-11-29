@@ -110,7 +110,7 @@ fn restart_service() -> Result<(), String> {
 /// Once the backend is past its update's trial, under the supervisor:
 /// brings the supervisor's copy up to date (`refresh`) and restarts the
 /// service to run it.
-pub async fn update(home: Home) {
+pub async fn update(home: Home, restarting: impl FnOnce() + Send) {
     if std::env::var_os(crate::update::SUPERVISED).is_none() {
         return;
     }
@@ -128,6 +128,7 @@ pub async fn update(home: Home) {
     match done {
         Ok(Ok(Refreshed::Replaced)) if under_systemd() => {
             tracing::warn!("the supervisor is this release's now; restarting the service to run it");
+            restarting();
             if let Err(error) = restart_service() {
                 tracing::error!(%error, "could not restart the service; the new supervisor runs from its next start");
             }

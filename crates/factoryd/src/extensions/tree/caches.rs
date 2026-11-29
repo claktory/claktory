@@ -1,23 +1,29 @@
 //! Build caches stay bounded on their own. Builds fill disks: a Rust target/
 //! grows by gigabytes a day in each checkout an agent builds in. So Factory
 //! looks at every agent's checkout, and every project folder, every few
-//! minutes and finds the build caches in them. While nothing works there,
-//! it first deletes what Rust builds leave behind and never use again:
-//! object files (`*.rcgu.o`) in `target/**/deps` older than a few hours. On
-//! macOS, rustc 1.88 and later leaves a new set at every rebuild with debug
-//! info and never deletes the old (rust-lang/rust#161824), about a GB per
-//! test run of a large crate; cargo still finds everything fresh without
-//! them. Then, when the place's caches together still take more than the
-//! budget (`resources.build_cache_gb`, 25 GB unless changed), it clears
-//! them until it's under. First it trims Rust's targets, largest first:
-//! their incremental state (`<profile>/incremental`, most of a target) and
-//! test binaries a newer build of the same test replaced. The next build
-//! takes longer than a warm one but far less than a cold one (#454). Only
-//! when that isn't enough does it clear whole caches, largest first. Each
-//! is moved aside at once and deleted in the background. The agents that
-//! work there hear of a cache cleared: one working now after its current
-//! step, an idle one at its next run (the stale objects and a trim go
-//! unannounced: nothing starts cold).
+//! minutes and finds the build caches in them. It first deletes what Rust
+//! builds leave behind and never use again: object files (`*.rcgu.o`) in
+//! `target/**/deps` older than a few hours. On macOS, rustc 1.88 and later
+//! leaves a new set at every rebuild with debug info and never deletes the
+//! old (rust-lang/rust#161824), about a GB per test run of a large crate;
+//! cargo still finds everything fresh without them. So are test binaries a
+//! newer build of the same test replaced.
+//!
+//! Beyond that, a busy checkout keeps its build, however big: a full test
+//! build of a large workspace is ten GB or more, and clearing it by a
+//! budget per checkout meant rebuilding it many times a day. Caches are
+//! cleared by the disk instead: only while a volume has less free than its
+//! floor (`resources.build_cache_floor_gb`, 60 GB unless changed, or 15% of
+//! the volume if that's smaller). Then the caches of places where nothing
+//! works go, least recently written first, until it's back above the floor
+//! with a tenth to spare. If that isn't enough, Rust targets in places over
+//! the budget (`resources.build_cache_gb`) are trimmed, whatever their
+//! agents do: their incremental state (`<profile>/incremental`, most of a
+//! target) and replaced test binaries. The next build takes longer than a
+//! warm one but far less than a cold one. Each cache cleared is moved aside
+//! at once and deleted in the background. The agents that work there hear
+//! of it: one working now after its current step, an idle one at its next
+//! run (the stale objects and a trim go unannounced: nothing starts cold).
 //!
 //! Only folders known to be build caches are ever touched: a `target/` next
 //! to a Cargo.toml, a Flutter `build/` or `.dart_tool/` next to a
@@ -127,11 +133,21 @@ pub(crate) struct State {
     notes: Mutex<HashMap<String, Vec<String>>>,
     /// Wakes the sweep when its interval changes.
     wake: std::sync::Arc<tokio::sync::Notify>,
+    /// A test's disk, in place of every volume's: its size and what's free.
+    #[cfg(feature = "test-hooks")]
+    disk: Mutex<Option<(u64, u64)>>,
 }
 
 impl Default for State {
     fn default() -> State {
-        State { every_ms: AtomicU64::new(10 * 60_000), found: Mutex::default(), notes: Mutex::default(), wake: std::sync::Arc::default() }
+        State {
+            every_ms: AtomicU64::new(10 * 60_000),
+            found: Mutex::default(),
+            notes: Mutex::default(),
+            wake: std::sync::Arc::default(),
+            #[cfg(feature = "test-hooks")]
+            disk: Mutex::default(),
+        }
     }
 }
 
@@ -155,6 +171,13 @@ impl Factory {
     pub fn set_build_cache_every(&self, every: Duration) {
         self.build_caches.every_ms.store(u64::try_from(every.as_millis()).unwrap_or(u64::MAX), Ordering::Relaxed);
         self.build_caches.wake.notify_one();
+    }
+
+    /// The sweep sees every volume as one of `total` bytes with `free` free,
+    /// growing by what it clears.
+    #[cfg(feature = "test-hooks")]
+    pub fn set_build_cache_disk(&self, total: u64, free: u64) {
+        *self.build_caches.disk.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((total, free));
     }
 }
 
@@ -338,13 +361,9 @@ fn rust_target(dir: &Path) -> bool {
 }
 
 /// What a trim of a Rust target takes away, with what each takes: its
-/// profiles' incremental state, and the executables in their `deps` (test
-/// binaries, mostly) that a newer build of the same name replaced and that
-/// are older than `SUPERSEDED`. The newest of each name stays, so the
-/// tests built last run without linking again. None of it makes the next
-/// build a cold one.
+/// profiles' incremental state, and the test binaries a newer build
+/// replaced (`superseded`). None of it makes the next build a cold one.
 fn trimmable(target: &Path, deadline: Instant) -> Vec<(PathBuf, u64)> {
-    let Some(stale) = SystemTime::now().checked_sub(SUPERSEDED) else { return Vec::new() };
     let mut found = Vec::new();
     for profile in profiles(target) {
         let incremental = profile.join("incremental");
@@ -352,9 +371,25 @@ fn trimmable(target: &Path, deadline: Instant) -> Vec<(PathBuf, u64)> {
             let size = measure(&incremental, deadline).bytes;
             found.push((incremental, size));
         }
-        let Ok(entries) = std::fs::read_dir(profile.join("deps")) else { continue };
-        // By name (`all` of `all-0123456789abcdef`): the executables, newest first.
-        let mut builds: HashMap<String, Vec<(SystemTime, PathBuf, u64)>> = HashMap::new();
+    }
+    found.extend(superseded(target));
+    found
+}
+
+/// The executables in a Rust target's `deps` (test binaries, mostly) that a
+/// newer build of the same test replaced more than `SUPERSEDED` ago, with
+/// what each takes. A test is its name (`all` of `all-0123456789abcdef`)
+/// and the source it's built from, which its dep-info file names first:
+/// two crates' `tests/all` both make an `all`, and both are current. The
+/// newest of each stays, so the tests built last run without building again.
+fn superseded(target: &Path) -> Vec<(PathBuf, u64)> {
+    let Some(stale) = SystemTime::now().checked_sub(SUPERSEDED) else { return Vec::new() };
+    let mut found = Vec::new();
+    for profile in profiles(target) {
+        let deps = profile.join("deps");
+        let Ok(entries) = std::fs::read_dir(&deps) else { continue };
+        // By test, newest first.
+        let mut builds: HashMap<(String, Option<String>), Vec<Build>> = HashMap::new();
         for entry in entries.filter_map(Result::ok) {
             let file = entry.file_name();
             let file = file.to_string_lossy();
@@ -367,7 +402,8 @@ fn trimmable(target: &Path, deadline: Instant) -> Vec<(PathBuf, u64)> {
                 continue;
             }
             let Ok(modified) = metadata.modified() else { continue };
-            builds.entry(name.to_owned()).or_default().push((modified, entry.path(), metadata.blocks() * 512));
+            let source = built_from(&deps.join(format!("{file}.d")));
+            builds.entry((name.to_owned(), source)).or_default().push((modified, entry.path(), metadata.blocks() * 512));
         }
         for mut versions in builds.into_values() {
             versions.sort_by_key(|version| std::cmp::Reverse(version.0));
@@ -375,6 +411,27 @@ fn trimmable(target: &Path, deadline: Instant) -> Vec<(PathBuf, u64)> {
         }
     }
     found
+}
+
+/// A build of a test: when it was made, where it is and what it takes.
+type Build = (SystemTime, PathBuf, u64);
+
+/// The first source a Rust dep-info file names (`out: src/main.rs …`), as
+/// written there; None without one.
+fn built_from(dep_info: &Path) -> Option<String> {
+    let mut first = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(std::fs::File::open(dep_info).ok()?), &mut first).ok()?;
+    let (_, sources) = first.split_once(": ")?;
+    let mut source = String::new();
+    let mut chars = sources.trim_end().chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => source.extend(chars.next()),
+            ' ' => break,
+            c => source.push(c),
+        }
+    }
+    (!source.is_empty()).then_some(source)
 }
 
 /// Opens a folder to set its time: Windows wants write-attributes access.
@@ -607,11 +664,63 @@ pub(crate) fn take_note(factory: &Factory, agent: &str) -> Option<Queued> {
     Some(note)
 }
 
-/// Looks at every place once: measures its caches and, for a place over the
-/// budget, trims its Rust targets while nothing works there (its agents may
-/// be between steps), then clears whole caches while its agents are idle.
+/// A volume holding places, as the sweep found it.
+struct Volume {
+    mount: String,
+    total: u64,
+    free: u64,
+}
+
+impl Volume {
+    /// Below this much free, caches on it are cleared: the floor set, or
+    /// 15% of the volume if that's smaller, so a small disk isn't below it
+    /// all the time.
+    fn floor(&self, floor: u64) -> u64 {
+        floor.min(self.total / 100 * FLOOR_PERCENT)
+    }
+}
+
+/// The most of a volume the floor may ask to keep free, in percent.
+const FLOOR_PERCENT: u64 = 15;
+
+/// The volume `path` is on: where it's mounted, its size and what's free.
+fn volume(factory: &Factory, path: &Path) -> Option<Volume> {
+    #[cfg(feature = "test-hooks")]
+    if let Some((total, free)) = *factory.build_caches.disk.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        return Some(Volume { mount: "test".to_owned(), total, free });
+    }
+    let _ = factory;
+    let (mount, total, free) = crate::extensions::resources::sample::volume_of(path)?;
+    Some(Volume { mount, total, free })
+}
+
+/// `bytes` were freed on a volume: what a test's disk has free grows by them.
+fn freed(factory: &Factory, bytes: u64) {
+    #[cfg(feature = "test-hooks")]
+    if let Some((_, free)) = factory.build_caches.disk.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
+        *free += bytes;
+    }
+    let _ = (factory, bytes);
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a setting in GB, never negative
+fn bytes_of(gb: f64) -> u64 {
+    (gb * 1e9) as u64
+}
+
+/// Looks at every place once and measures its caches. Above a volume's
+/// floor (`resources.build_cache_floor_gb`), caches there keep their builds:
+/// only test binaries a newer build replaced go, which nothing rebuilds.
+/// Below it, the caches of places where nothing works are cleared, least
+/// recently written first, until the volume is back above it with a tenth
+/// to spare; then, if it's still below, quiet Rust targets of places over
+/// the budget (`resources.build_cache_gb`) are trimmed, whatever their
+/// agents do. A cache where an agent works is never cleared whole.
 pub(crate) fn sweep(factory: &Arc<Factory>) {
-    let budget_gb = factory.lock().config.resources.build_cache_gb;
+    let (budget, floor) = {
+        let inner = factory.lock();
+        (bytes_of(inner.config.resources.build_cache_gb), bytes_of(inner.config.resources.build_cache_floor_gb))
+    };
     let deadline = Instant::now() + SWEEP_BUDGET;
     let mut places = places(factory);
     let mut seen = HashSet::new();
@@ -629,98 +738,161 @@ pub(crate) fn sweep(factory: &Arc<Factory>) {
             }
         }
         place.caches = caches.into_iter().filter(|cache| seen.insert(cache.clone())).map(|cache| measure(&cache, deadline)).collect();
-        place.caches.sort_by_key(|cache| std::cmp::Reverse(cache.bytes));
     }
-    // 0: never cleared on its own.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // a budget in bytes
-    let budget = (budget_gb * 1e9) as u64;
-    if budget > 0 {
-        for place in &mut places {
-            let mut total: u64 = place.caches.iter().map(|cache| cache.bytes).sum();
-            if total <= budget {
-                continue;
-            }
-            let workers = workers(factory, place);
-            // Trims first, largest first, whatever the place's agents are
-            // doing: only a quiet target, and the next build isn't a cold
-            // one (Polpo's disk.md, item 1).
-            for cache in &mut place.caches {
-                if total <= budget {
-                    break;
-                }
-                if in_use(cache, TRIM_QUIET) || !rust_target(&cache.path) {
-                    continue;
-                }
-                let found = trimmable(&cache.path, deadline);
-                if found.is_empty() {
-                    continue;
-                }
-                // Asked again just before: a build may have started.
-                if written_lately(&cache.path, TRIM_QUIET) || cargo_locked(&cache.path) {
-                    continue;
-                }
-                let freed = trim(factory, &cache.path, &found);
-                if freed > 0 {
-                    tracing::info!(cache = %cache.path.display(), size = %gb(cache.bytes), freed = %gb(freed), budget = %gb(budget), "trimmed a build cache over budget");
-                    cache.bytes = cache.bytes.saturating_sub(freed);
-                    total = total.saturating_sub(freed);
-                }
-            }
-            if total <= budget {
-                place.caches.sort_by_key(|cache| std::cmp::Reverse(cache.bytes));
-                continue;
-            }
-            // Whole caches only while nothing works there: the next build
-            // is cold. Not while one of its agents runs, nor has a
-            // background task or a watch running.
-            let tasks = occupied(factory);
-            if let Some(agent) = {
-                let inner = factory.lock();
-                workers
-                    .iter()
-                    .find(|agent| tasks.contains(*agent) || inner.agents.get(agent.as_str()).is_some_and(|runtime| runtime.running))
-                    .cloned()
-            } {
-                tracing::info!(place = %place.path.display(), %agent, total = %gb(total), budget = %gb(budget), "build caches over budget after a trim; left while an agent works or its task or watch runs");
-                place.caches.sort_by_key(|cache| std::cmp::Reverse(cache.bytes));
-                continue;
-            }
-            let mut kept = Vec::new();
-            for cache in std::mem::take(&mut place.caches) {
-                if total <= budget || in_use(&cache, RECENT) {
-                    kept.push(cache);
-                    continue;
-                }
-                // The last checks, and the clearing, under the lock a tool
-                // call's start waits for: none of the place's agents is in
-                // one, and none starts until the cache is moved aside.
-                let mut inner = factory.lock();
-                if let Some(agent) = workers.iter().find(|agent| mid_tool(&inner, agent)) {
-                    tracing::info!(place = %place.path.display(), %agent, total = %gb(total), "build caches over budget; left while an agent runs a tool");
-                    kept.push(cache);
-                    continue;
-                }
-                if written_lately(&cache.path, RECENT) || cargo_locked(&cache.path) {
-                    kept.push(cache);
-                    continue;
-                }
-                match clear(factory, &cache.path) {
-                    Ok(()) => {
-                        tracing::info!(cache = %cache.path.display(), size = %gb(cache.bytes), budget = %gb(budget), "cleared a build cache over budget");
-                        total -= cache.bytes;
-                        tell(factory, Some((factory, &mut inner)), place, &workers, &cache);
-                    }
-                    Err(error) => {
-                        tracing::warn!(cache = %cache.path.display(), %error, "could not clear a build cache");
-                        kept.push(cache);
-                    }
-                }
-            }
-            place.caches = kept;
+    // Replaced test binaries, from every quiet Rust target: the newest
+    // build of each test stays, so nothing rebuilds.
+    for cache in places.iter_mut().flat_map(|place| place.caches.iter_mut()) {
+        if in_use(cache, TRIM_QUIET) || !rust_target(&cache.path) {
+            continue;
         }
+        let found = superseded(&cache.path);
+        if found.is_empty() || written_lately(&cache.path, TRIM_QUIET) || cargo_locked(&cache.path) {
+            continue;
+        }
+        let gone = trim(factory, &cache.path, &found);
+        if gone > 0 {
+            tracing::info!(cache = %cache.path.display(), count = found.len(), freed = %gb(gone), "deleted test binaries a newer build replaced");
+            cache.bytes = cache.bytes.saturating_sub(gone);
+            freed(factory, gone);
+        }
+    }
+    if floor > 0 {
+        let mut volumes: Vec<(String, Vec<usize>)> = Vec::new();
+        let mut space: HashMap<String, Volume> = HashMap::new();
+        for (at, place) in places.iter().enumerate() {
+            if place.caches.is_empty() {
+                continue;
+            }
+            let Some(volume) = volume(factory, &place.path) else { continue };
+            match volumes.iter_mut().find(|(mount, _)| *mount == volume.mount) {
+                Some((_, held)) => held.push(at),
+                None => volumes.push((volume.mount.clone(), vec![at])),
+            }
+            space.entry(volume.mount.clone()).or_insert(volume);
+        }
+        for (mount, held) in volumes {
+            let Some(volume) = space.get(&mount) else { continue };
+            let below = volume.floor(floor);
+            if volume.free >= below {
+                continue;
+            }
+            let enough = below + below / 10;
+            tracing::info!(volume = %mount, free = %gb(volume.free), floor = %gb(below), "a volume is below the build caches' floor");
+            let mut free = clear_idle(factory, &mut places, &held, volume.free, enough);
+            if free < below && budget > 0 {
+                free = trim_over_budget(factory, &mut places, &held, budget, deadline, free, enough);
+            }
+            if free < below {
+                tracing::info!(volume = %mount, free = %gb(free), floor = %gb(below), "still below the build caches' floor: the rest is where agents work");
+            }
+        }
+    }
+    for place in &mut places {
+        place.caches.sort_by_key(|cache| std::cmp::Reverse(cache.bytes));
     }
     *factory.build_caches.found.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = places;
     crate::extensions::resources::show_caches(factory);
+}
+
+/// Clears the caches of `held` places where nothing works, least recently
+/// written first, until `free` reaches `enough`; returns what's free then.
+fn clear_idle(factory: &Arc<Factory>, places: &mut [Place], held: &[usize], mut free: u64, enough: u64) -> u64 {
+    let busy = working(factory);
+    let mut idle: Vec<(usize, Vec<String>)> = Vec::new();
+    for &at in held {
+        let workers = workers(factory, &places[at]);
+        if workers.iter().any(|agent| busy.contains(agent)) {
+            continue;
+        }
+        idle.push((at, workers));
+    }
+    let mut order: Vec<(i64, usize, usize)> = idle
+        .iter()
+        .enumerate()
+        .flat_map(|(which, (at, _))| places[*at].caches.iter().enumerate().map(move |(cache, found)| (found.newest, which, cache)))
+        .collect();
+    order.sort_unstable();
+    let mut cleared: Vec<(usize, PathBuf)> = Vec::new();
+    for (_, which, index) in order {
+        if free >= enough {
+            break;
+        }
+        let (at, workers) = &idle[which];
+        let place = &places[*at];
+        let cache = &place.caches[index];
+        if in_use(cache, RECENT) {
+            continue;
+        }
+        // The last checks, and the clearing, under the lock a tool call's
+        // start waits for: none of the place's agents is in one, and none
+        // starts until the cache is moved aside.
+        let mut inner = factory.lock();
+        if let Some(agent) = workers.iter().find(|agent| mid_tool(&inner, agent)) {
+            tracing::info!(place = %place.path.display(), %agent, "a build cache left while an agent runs a tool");
+            continue;
+        }
+        if written_lately(&cache.path, RECENT) || cargo_locked(&cache.path) {
+            continue;
+        }
+        match clear(factory, &cache.path) {
+            Ok(()) => {
+                tracing::info!(cache = %cache.path.display(), size = %gb(cache.bytes), free = %gb(free), "cleared a build cache, least recently written, to free disk");
+                free += cache.bytes;
+                freed(factory, cache.bytes);
+                tell(factory, Some((factory, &mut inner)), place, workers, cache);
+                cleared.push((*at, cache.path.clone()));
+            }
+            Err(error) => tracing::warn!(cache = %cache.path.display(), %error, "could not clear a build cache"),
+        }
+    }
+    for (at, path) in cleared {
+        places[at].caches.retain(|cache| cache.path != path);
+    }
+    free
+}
+
+/// Trims the quiet Rust targets of `held` places whose caches take more than
+/// `budget`, largest first, whatever their agents do, until `free` reaches
+/// `enough`; returns what's free then.
+fn trim_over_budget(
+    factory: &Factory,
+    places: &mut [Place],
+    held: &[usize],
+    budget: u64,
+    deadline: Instant,
+    mut free: u64,
+    enough: u64,
+) -> u64 {
+    for &at in held {
+        let place = &mut places[at];
+        let mut total: u64 = place.caches.iter().map(|cache| cache.bytes).sum();
+        place.caches.sort_by_key(|cache| std::cmp::Reverse(cache.bytes));
+        for cache in &mut place.caches {
+            if free >= enough || total <= budget {
+                break;
+            }
+            if in_use(cache, TRIM_QUIET) || !rust_target(&cache.path) {
+                continue;
+            }
+            let found = trimmable(&cache.path, deadline);
+            // Asked again just before: a build may have started.
+            if found.is_empty() || written_lately(&cache.path, TRIM_QUIET) || cargo_locked(&cache.path) {
+                continue;
+            }
+            let gone = trim(factory, &cache.path, &found);
+            if gone > 0 {
+                tracing::info!(cache = %cache.path.display(), size = %gb(cache.bytes), freed = %gb(gone), budget = %gb(budget), "trimmed a build cache over budget to free disk");
+                cache.bytes = cache.bytes.saturating_sub(gone);
+                total = total.saturating_sub(gone);
+                free += gone;
+                freed(factory, gone);
+            }
+        }
+        if free >= enough {
+            break;
+        }
+    }
+    free
 }
 
 /// Clears one build cache when asked (Rivet, the Resources panel): it must
@@ -913,6 +1085,32 @@ mod tests {
         found.sort();
         assert_eq!(found, ["aarch64-apple-darwin/release/incremental", "debug/deps/all-0000000000000001", "debug/incremental"]);
         assert!(oldest.exists() && recent.exists() && newest.exists() && only.exists(), "only found, nothing deleted");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Test binaries on Windows end in .exe, which a trim leaves alone.
+    #[cfg(unix)]
+    #[test]
+    fn two_crates_tests_of_one_name_are_both_kept_and_each_one_s_older_build_goes() {
+        let root = dir("superseded");
+        let deps = root.join("target/debug/deps");
+        std::fs::create_dir_all(&deps).expect("mkdir");
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        let build = |file: &str, source: &str, modified: SystemTime| {
+            let path = deps.join(file);
+            std::fs::write(&path, b"binary").expect("write");
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("mode");
+            std::fs::File::options().write(true).open(&path).expect("open").set_modified(modified).expect("age");
+            let dep_info = format!("{}: {source} /work/common/mod.rs\n\n{source}:\n", path.display());
+            std::fs::write(deps.join(format!("{file}.d")), dep_info).expect("dep info");
+        };
+        build("all-0000000000000001", "/work/crates/factoryd/tests/all/main.rs", old - Duration::from_secs(60));
+        build("all-0000000000000002", "/work/crates/factoryd/tests/all/main.rs", old);
+        build("all-0000000000000003", "/work/crates/my\\ agent/tests/all/main.rs", old - Duration::from_secs(120));
+
+        let found: Vec<PathBuf> = superseded(&root.join("target")).into_iter().map(|(path, _)| path).collect();
+        assert_eq!(found, [deps.join("all-0000000000000001")], "the other crate's tests are current, however old");
+        assert_eq!(built_from(&deps.join("all-0000000000000003.d")).as_deref(), Some("/work/crates/my agent/tests/all/main.rs"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

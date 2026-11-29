@@ -421,6 +421,45 @@ struct Inner {
     armed: Vec<(String, Vec<String>, i64)>,
     /// Checks that the person saved the recovery key, running now.
     checks: recovery::Checks,
+    /// For each secret, the other secrets holding one of its values, as
+    /// last read (`every_variable`): SecretInfo.same_value_as.
+    shared: HashMap<String, Vec<String>>,
+}
+
+/// Values at least this long held by two secrets are said to be the same
+/// (SecretInfo.same_value_as); shorter ones are hidden only from the
+/// agents given them, and two of them alike says nothing.
+const MIN_SHARED: usize = 8;
+
+/// For each secret (by id, `owners` beside `variables`), the others that
+/// hold one of its values, sorted.
+fn same_values(owners: &[String], variables: &[factory_agent::SecretVariable]) -> HashMap<String, Vec<String>> {
+    let mut by_value: HashMap<&[u8], Vec<&str>> = HashMap::new();
+    for (owner, variable) in owners.iter().zip(variables) {
+        let value = variable.value.as_bytes().trim_ascii();
+        if value.len() < MIN_SHARED {
+            continue;
+        }
+        let holders = by_value.entry(value).or_default();
+        if !holders.contains(&owner.as_str()) {
+            holders.push(owner);
+        }
+    }
+    let mut shared: HashMap<String, Vec<String>> = HashMap::new();
+    for holders in by_value.values().filter(|holders| holders.len() > 1) {
+        for &holder in holders {
+            let others = shared.entry(holder.to_owned()).or_default();
+            for &other in holders {
+                if other != holder && !others.iter().any(|known| known == other) {
+                    others.push(other.to_owned());
+                }
+            }
+        }
+    }
+    for others in shared.values_mut() {
+        others.sort();
+    }
+    shared
 }
 
 fn aad(parts: &[&str]) -> Vec<u8> {
@@ -1450,6 +1489,7 @@ impl Vault {
         }
         let mut state = inner.state.clone().unwrap_or_default();
         for secret in &mut state.secrets {
+            secret.same_value_as = inner.shared.get(&secret.id).cloned().unwrap_or_default();
             for grant in &mut secret.grants {
                 let tasks = inner.recent.get(&(secret.id.clone(), grant.agent_id.clone())).map_or(&[][..], Vec::as_slice);
                 grant.running_tasks = tasks.iter().filter(|task| running(&grant.agent_id, task)).count() as u32;
@@ -1476,6 +1516,35 @@ impl Vault {
         let Ok((id, _)) = Self::secret_id(db, secret) else { return Vec::new() };
         query(db, "SELECT DISTINCT agent, task FROM uses WHERE secret = ?1 AND kind = 'use' AND task != ''", [&id], crate::store::row2)
             .unwrap_or_default()
+    }
+
+    /// Notes that `agent`'s task, which started with the secret, is to
+    /// stop as it was taken back: kept, so a task on a computer that's
+    /// offline now is stopped once it's back (`to_stop`).
+    pub(crate) fn stopping(&self, secret: &str, agent: &str, task: &str) -> Result<(), VaultError> {
+        let inner = self.lock();
+        let db = Self::db(&inner)?;
+        let (id, name) = Self::secret_id(db, secret)?;
+        Self::log(db, &id, &name, "stop", agent, task, &format!("its task {task} was stopped"))
+    }
+
+    /// Whether `agent`'s task is one to stop: one a take-back stopped
+    /// (`stopping`), or one that started with a secret deleted since. Task
+    /// ids aren't used again for an agent, so neither can be an older
+    /// task's.
+    pub(crate) fn to_stop(&self, agent: &str, task: &str) -> bool {
+        let inner = self.lock();
+        let Some(db) = &inner.db else { return false };
+        db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM uses WHERE agent = ?1 AND task = ?2
+               AND (kind = 'stop' OR (kind = 'use' AND secret NOT IN (SELECT id FROM secrets))))",
+            [agent, task],
+            |row| row.get(0),
+        )
+        .unwrap_or_else(|error| {
+            tracing::error!(%error, agent, task, "could not read whether a task is to stop");
+            false
+        })
     }
 
     fn tasks_of(db: &Connection, secret: &str, agent: &str) -> Result<Vec<String>, VaultError> {
@@ -1900,7 +1969,7 @@ impl Vault {
     /// Every value in the vault, to hide in what agents and the app are
     /// shown; none while it's locked.
     pub(crate) fn every_variable(&self) -> Result<Vec<factory_agent::SecretVariable>, VaultError> {
-        let inner = self.lock();
+        let mut inner = self.lock();
         // Locked, no value is in memory to hide.
         let (Ok(vmk), Ok(db)) = (Self::open_vmk(&inner), Self::db(&inner)) else { return Ok(Vec::new()) };
         let listed = db.prepare("SELECT id, name, kind, meta, sites != '' FROM secrets").and_then(|mut statement| {
@@ -1910,6 +1979,7 @@ impl Vault {
         });
         let secrets = listed?;
         let mut variables = Vec::new();
+        let mut owners = Vec::new();
         // One by one: a secret that can't be read can't be given to a
         // command either, so leaving it out leaves every value that can
         // reach a command still hidden.
@@ -1936,6 +2006,7 @@ impl Vault {
             // What isn't secret (a region, a login's username) stays readable.
             let public = connections::public_of(&kind, &meta, sites);
             for value in values.into_iter().filter(|value| !public.contains(&value.variable)) {
+                owners.push(id.clone());
                 variables.push(factory_agent::SecretVariable {
                     secret: name.clone(),
                     variable: value.variable,
@@ -1945,6 +2016,11 @@ impl Vault {
                     binary: value.binary,
                 });
             }
+        }
+        let shared = same_values(&owners, &variables);
+        if shared != inner.shared {
+            inner.shared = shared;
+            inner.state = None;
         }
         Ok(variables)
     }
@@ -2288,6 +2364,33 @@ mod tests {
         assert_eq!(vault.revoke("Cloudflare", "builder", "").expect("revoke by name"), "Cloudflare");
         let kinds: Vec<String> = vault.uses("", 0).expect("uses").into_iter().map(|row| row.kind).collect();
         assert_eq!(kinds, ["revoke", "use", "use", "use", "grant", "grant"]);
+    }
+
+    #[test]
+    fn a_task_is_to_stop_once_a_take_back_stopped_it_or_its_secret_is_deleted() {
+        let dir = temp();
+        let vault = vault(&dir);
+        vault.create(Some("correct horse battery"), true).expect("create").expect("recovery");
+        let kept = vault.create_secret("Kept", "", &[value("KEPT", "k".repeat(20).as_str())], "").expect("kept");
+        let gone = vault.create_secret("Gone", "", &[value("GONE", "g".repeat(20).as_str())], "").expect("gone");
+        for (task, secret) in [("task-1", "Kept"), ("task-2", "Kept"), ("task-3", "Gone")] {
+            let used = factory_agent::SecretUse {
+                agent: "mei".into(),
+                secrets: vec![secret.into()],
+                command: "sleep 30".into(),
+                task: Some(task.into()),
+                started: now_ms() as u64,
+            };
+            vault.record_use(&factory_agent::Redactor::default(), &used).expect("use");
+        }
+        assert!(!["task-1", "task-2", "task-3"].iter().any(|task| vault.to_stop("mei", task)));
+        vault.stopping(&kept, "mei", "task-1").expect("kept");
+        vault.delete_secret(&gone).expect("deleted");
+        let to_stop = |agent: &str, task: &str| vault.to_stop(agent, task);
+        assert_eq!(
+            [to_stop("mei", "task-1"), to_stop("mei", "task-2"), to_stop("mei", "task-3"), to_stop("kai", "task-1")],
+            [true, false, true, false]
+        );
     }
 
     #[test]

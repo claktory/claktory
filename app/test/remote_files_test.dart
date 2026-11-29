@@ -5,10 +5,14 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:factory_app/controls.dart' show Button;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
+import 'package:factory_app/scope.dart' show AppPage;
 import 'package:factory_app/viewers/file_cache.dart';
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show LogicalKeyboardKey;
+import 'package:flutter/widgets.dart' show Size;
 import 'package:flutter_test/flutter_test.dart';
 
 import 'files_test.dart' as files;
@@ -183,6 +187,75 @@ void main() {
         .toList();
     expect(reads, isNotEmpty);
     expect(reads.every((read) => read.computerId == 'c1'), isTrue);
+  }, variant: _mac);
+
+  const report = '/home/mei/.claktory-worker/agents/a1/report.md';
+
+  /// Builder, on c1, asking for [report] to be reviewed.
+  Future<Harness> showReview(WidgetTester tester) async {
+    final workspace = snapshot()
+      ..computers.add(
+        Computer(
+          id: 'c1',
+          name: 'Build box',
+          state: ComputerState.COMPUTER_STATE_CONNECTED,
+        ),
+      );
+    workspace.agents.firstWhere((agent) => agent.id == 'a1')
+      ..computerId = 'c1'
+      ..waitingSeqs.add(Int64(7));
+    final harness = Harness(workspace);
+    harness.backend.appliesLayouts = true;
+    harness.backend.files[report] = FileContent(
+      path: report,
+      mime: 'text/markdown',
+      size: Int64(9),
+      data: utf8.encode('# Report\n'),
+    );
+    harness.backend.entriesById['a1/7'] = Entry(
+      seq: Int64(7),
+      timestampMs: Int64(1007),
+      askPerson: AskPerson(
+        id: 'ask7',
+        title: 'Review the report',
+        reviewPath: report,
+        state: AskPersonState.ASK_PERSON_STATE_PENDING,
+      ),
+    );
+    await harness.show(tester, size: const Size(1440, 900));
+    return harness;
+  }
+
+  void readThere(Harness harness) {
+    final reads = _reads(harness).where((read) => read.path == report);
+    expect(reads, isNotEmpty);
+    expect(reads.map((read) => read.computerId).toSet(), {'c1'});
+  }
+
+  testWidgets("a review's file from an agent on another computer opens "
+      'there from Needs you', (tester) async {
+    final harness = await showReview(tester);
+    harness.page.value = AppPage.inbox;
+    await _working(tester);
+    await tester.tap(find.widgetWithText(Button, 'Review'));
+    await _working(tester);
+    readThere(harness);
+    expect(find.textContaining('Report'), findsWidgets);
+  }, variant: _mac);
+
+  testWidgets("a review's file from an agent on another computer shows on "
+      "focus mode's stage, read there", (tester) async {
+    final harness = await showReview(tester);
+    await _working(tester);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyN);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await _working(tester);
+    expect(find.text('Review the report'), findsWidgets);
+    readThere(harness);
+    expect(find.textContaining('Report'), findsWidgets);
   }, variant: _mac);
 
   group('kept on this device', () {

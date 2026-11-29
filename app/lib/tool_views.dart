@@ -798,7 +798,12 @@ List<_Recipient> _recipients(BuildContext context, ToolCallInfo call) {
   }
   final asked = to is List
       ? to.map(_string).toList()
-      : [call.argument('to') ?? ''];
+      // Still being written: the names of a list as each is written whole,
+      // so they show with the message rather than after it.
+      : (call.input == null ? partialJsonStrings(call.call.input, 'to') : null)
+            ?.map(visibleCodes)
+            .toList() ??
+        [call.argument('to') ?? ''];
   return [
     for (final name in asked)
       if (name.trim().isNotEmpty)
@@ -2617,6 +2622,35 @@ String? partialJsonString(String json, String? key) {
     i++;
   }
   return out.toString();
+}
+
+/// The strings of the list [key] in [json], an object still being written:
+/// each one written whole so far, in order; null when [key] isn't a list,
+/// or isn't written yet.
+List<String>? partialJsonStrings(String json, String key) {
+  final match = RegExp('"${RegExp.escape(key)}"\\s*:\\s*\\[').firstMatch(json);
+  if (match == null) return null;
+  final out = <String>[];
+  var i = match.end;
+  while (i < json.length && json[i] != ']') {
+    if (json[i] != '"') {
+      i++;
+      continue;
+    }
+    var end = i + 1;
+    while (end < json.length && json[end] != '"') {
+      end += json[end] == r'\' ? 2 : 1;
+    }
+    if (end >= json.length) break;
+    try {
+      final value = jsonDecode(json.substring(i, end + 1));
+      if (value is String) out.add(value);
+    } on FormatException {
+      break;
+    }
+    i = end + 1;
+  }
+  return out;
 }
 
 extension on String {

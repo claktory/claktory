@@ -24,6 +24,7 @@ import 'notifications.dart';
 import 'phone.dart' show phoneLayoutShowing;
 import 'people/secret_clipboard.dart' show startClipboardSweeps;
 import 'people/start_messages.dart';
+import 'held_answers.dart' show AnswerHolds;
 import 'rail.dart';
 import 'scope.dart';
 import 'setup.dart';
@@ -401,9 +402,15 @@ class _FactoryAppState extends State<FactoryApp> {
                   ),
                 ),
               );
-              return SetupScope(
-                setup: _setup,
-                child: BrowserScope(host: _browser, child: scope),
+              return AnswerHolds(
+                backends: [
+                  for (final claktory in ClaktoriesScope.of(context)!.all)
+                    claktory.backend,
+                ],
+                child: SetupScope(
+                  setup: _setup,
+                  child: BrowserScope(host: _browser, child: scope),
+                ),
               );
             },
           ),

@@ -16,9 +16,9 @@ import 'card_files.dart';
 import 'characters/character.dart';
 import 'command_card.dart';
 import 'files_on.dart';
-import 'inbox.dart' show NeedsYouItem;
+import 'inbox.dart' show NeedsYouChip, NeedsYouItem;
 import 'needs_you_entries.dart' show NeedsYouEntries;
-import 'review_tile.dart' show ReviewFileTile;
+import 'review_tile.dart' show ReviewFileCheck, ReviewFileTile;
 import 'controls.dart';
 import 'errands/tab_screens.dart' show showCheckView;
 import 'decision.dart';
@@ -264,6 +264,7 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
     super.didUpdateWidget(old);
     // Recovery codes, only while the card waits on screen (#435 W8b).
     if (!_pendingAsk(widget.ask)) _codes = null;
+    _checkFile();
     // A code card's end, felt (Prosciutto): filled in, or the page changed.
     if (widget.ask.code && _pendingAsk(old.ask) && !_pendingAsk(widget.ask)) {
       if (widget.ask.actionError.isNotEmpty) {
@@ -300,6 +301,7 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
     _backend?.attachments.removeListener(_filesChanged);
     if (_backend case final backend?) {
       CommandRunsShown.of(backend).removeListener(_runsShownChanged);
+      ReviewFileCheck.of(backend).removeListener(_runsShownChanged);
     }
     // The draft stays with the card's key, for wherever it shows next.
     _listened?.removeListener(_typing);
@@ -466,7 +468,8 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
             !dismiss &&
             !done &&
             widget.ask.wantsText &&
-            text.isEmpty)) {
+            text.isEmpty) ||
+        (step == null && !dismiss && choice.isEmpty && _unopened != null)) {
       if (_dock) throw const AnswerNotSent();
       return;
     }
@@ -664,12 +667,60 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
     _backend?.attachments.removeListener(_filesChanged);
     if (_backend case final old?) {
       CommandRunsShown.of(old).removeListener(_runsShownChanged);
+      ReviewFileCheck.of(old).removeListener(_runsShownChanged);
     }
     _backend = backend
       ..connected.addListener(_connectedChanged)
       ..attachments.addListener(_filesChanged);
     CommandRunsShown.of(backend).addListener(_runsShownChanged);
+    ReviewFileCheck.of(backend).addListener(_runsShownChanged);
+    _checkedFor = null;
+    _checkFile();
     _listen();
+  }
+
+  /// The request whose file was last checked, by its revision: changed,
+  /// it's checked again.
+  int? _checkedFor;
+
+  /// A file to review is read where it is (one byte) once per version of
+  /// its request, so Approve waits while it can't be opened.
+  void _checkFile() {
+    final ask = widget.ask;
+    final backend = _backend;
+    if (backend == null ||
+        ask.reviewPath.isEmpty ||
+        ask.wantsText ||
+        !_pendingAsk(ask) ||
+        _checkedFor == ask.revision) {
+      return;
+    }
+    _checkedFor = ask.revision;
+    final path = ask.reviewPath;
+    final computerId = _computerId;
+    // After this frame: what it learns redraws the cards showing it.
+    Future.microtask(
+      () => ReviewFileCheck.of(backend).check(path, computerId: computerId),
+    );
+  }
+
+  String get _computerId =>
+      _backend?.workspace.agent(widget.agentId)?.computerId ?? '';
+
+  /// Why Approve waits: the file to review doesn't open, in the line that
+  /// says so. Null when it does, before that's known, or when the answer
+  /// is words (a question that wants them).
+  String? get _unopened {
+    final ask = widget.ask;
+    final backend = _backend;
+    if (backend == null ||
+        ask.reviewPath.isEmpty ||
+        ask.wantsText ||
+        !_pendingAsk(ask)) {
+      return null;
+    }
+    return ReviewFileCheck.of(backend)
+        .line(ask.reviewPath, computerId: _computerId);
   }
 
   /// Its Needs you key ('agent:kai/7').
@@ -1057,6 +1108,7 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
       );
     }
     final wantsText = ask.wantsText;
+    final unopened = _unopened;
     return CardAnswer(
       key: key,
       docked: true,
@@ -1070,9 +1122,9 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
       typed: typed && !wantsText,
       busy: busy,
       error: _waiting ? null : _error,
-      status: _waiting ? _error : null,
+      status: _waiting ? _error : (_error == null ? unopened : null),
       filesKey: _filesKey,
-      onYes: busy || (wantsText && !typed)
+      onYes: busy || (wantsText && !typed) || unopened != null
           ? null
           : () => _fromDock(() => _answer(dismiss: false)),
       onSubmit: busy ? null : () => _fromDock(_reply),
@@ -2350,8 +2402,10 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
           controller: _text,
           builder: (context, typed) {
             final words = typed && !wantsText && !choosing;
+            final unopened = _unopened;
             final line =
                 _status ??
+                unopened ??
                 (choosing && typed
                     ? choiceWordsLine
                     : words
@@ -2403,7 +2457,10 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
                 primary: true,
                 onPressed: choosing
                     ? (_busy || (!typed && !_holdsFiles) ? null : _reply)
-                    : _busy || (wantsText && !typed) || (words && !takes)
+                    : _busy ||
+                          (wantsText && !typed) ||
+                          (words && !takes) ||
+                          unopened != null
                     ? null
                     : () => _answer(dismiss: false),
               ),
@@ -3493,6 +3550,8 @@ void openReview(
   ({int seq, int talkSeen})? card,
 }) {
   if (card != null) rememberReviewTalk(agentId, card.seq, card.talkSeen);
+  // Opened from Needs you's drop-down, which would cover the file.
+  NeedsYouChip.foldAround(context);
   // In focus mode, over its stage, answering its request.
   if (openOverStage(
     context,

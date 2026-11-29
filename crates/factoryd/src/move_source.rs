@@ -1186,12 +1186,7 @@ mod tests {
     use crate::move_export::Service;
 
     fn temp() -> PathBuf {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("move-source-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp");
-        dir
+        crate::test_dir::create(&std::env::temp_dir())
     }
 
     /// A small Claktory, stopped, with a database.

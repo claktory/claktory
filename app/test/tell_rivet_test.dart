@@ -1,6 +1,7 @@
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/tell_rivet.dart';
 import 'package:fixnum/fixnum.dart';
+import 'package:flutter/foundation.dart' show TargetPlatform;
 import 'package:flutter/widgets.dart' show Size;
 import 'package:flutter_test/flutter_test.dart';
 
@@ -128,10 +129,10 @@ void main() {
       box(tester).controller.text,
       errorRequest(
         "Factory 2026.11.18-1700 didn't start.",
-        about: 'Updating to Claktory 2026.11.18-1700 was undone.',
+        about: 'Claktory on this Mac went back to 2026.11.18-1600.',
       ),
     );
-  });
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
   group('while Rivet waits out a usage limit (U5)', () {
     const said = 'Waiting for your Claude usage to reset at Fri 18:57';

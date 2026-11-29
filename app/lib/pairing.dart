@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 
@@ -7,16 +8,20 @@ import 'package:flutter/widgets.dart';
 
 import 'approve_elsewhere.dart';
 import 'backend.dart' show Backend, RequestFailure;
+import 'card_answer.dart' show CardAnswer, PublishesAnswer;
 import 'claktory_problem.dart'
     show ClaktoryProblemPage, ProblemAction, ProblemText;
 import 'controls.dart';
+import 'decision.dart' show CardLine, CardRow;
 import 'devices.dart' show thisDeviceKind;
 import 'identity.dart';
 import 'markdown.dart' show CodeBlock;
+import 'mobile/haptics.dart';
 import 'mobile/input.dart' show InputKind;
 import 'mobile/metrics.dart' show TypeScale;
 import 'protocol/factory/v1/factory.pb.dart';
 import 'scope.dart';
+import 'transcript.dart' show deviceGlyph;
 import 'visible_codes.dart' show nameInText;
 
 /// The four digits a new device shows while it waits to be allowed, and
@@ -260,24 +265,58 @@ class DeviceNumberField extends StatelessWidget {
   const DeviceNumberField({
     super.key,
     required this.controller,
+    this.focusNode,
     this.onSubmitted,
     this.autofocus = false,
+    this.semanticsLabel = 'Number on its screen',
+    this.large = false,
   });
 
   final TextEditingController controller;
+  final FocusNode? focusNode;
   final ValueChanged<String>? onSubmitted;
   final bool autofocus;
+
+  /// The digits large and monospaced, as the other device shows them,
+  /// where the field is the page's one task.
+  final bool large;
+
+  static const _largeDigits = TextStyle(
+    fontFamily: TextStyles.mono,
+    fontSize: 28,
+    height: 1.2,
+    fontWeight: FontWeight.w500,
+    letterSpacing: 6,
+    fontFeatures: [FontFeature.tabularFigures()],
+  );
+
+  /// Large digits grow with the text size up to about the largest body
+  /// text, so four of them still fit a small phone's width.
+  static const _largestScale = 2.0;
+
+  static TextScaler _scaler(BuildContext context, {required bool large}) {
+    final scaler = MediaQuery.textScalerOf(context);
+    return large ? scaler.clamp(maxScaleFactor: _largestScale) : scaler;
+  }
+
+  /// What a screen reader calls it: where the number is.
+  final String semanticsLabel;
 
   /// How wide the field is where it sits beside or under other things:
   /// room for all four digits and the caret at the text size it shows
   /// (Zucchero's row 265: at the largest, a fixed width hid one), and never
   /// narrower than [least].
-  static double widthFor(BuildContext context, {double least = 96}) {
-    final style = TypeScale.of(context).body;
+  static double widthFor(
+    BuildContext context, {
+    double least = 96,
+    bool large = false,
+  }) {
+    final body = TypeScale.of(context).body;
+    final style = large ? body.merge(_largeDigits) : body;
     final digits = TextPainter(
       text: TextSpan(text: '00000', style: style),
       textDirection: TextDirection.ltr,
-      textScaler: MediaQuery.textScalerOf(context),
+      textScaler: _scaler(context, large: large),
       maxLines: 1,
     )..layout();
     // The field's own padding and border, a phone's being the wider.
@@ -287,21 +326,32 @@ class DeviceNumberField extends StatelessWidget {
   }
 
   @override
-  Widget build(BuildContext context) => TextField(
-    controller: controller,
-    placeholder: '0000',
-    kind: InputKind.number,
-    autofocus: autofocus,
-    semanticsLabel: 'Number on its screen',
-    inputFormatters: [
-      FilteringTextInputFormatter.digitsOnly,
-      LengthLimitingTextInputFormatter(4),
-    ],
-    // A number pad has no Done key: scrolled into view, the field brings
-    // Allow under it into sight too.
-    scrollPadding: const EdgeInsets.fromLTRB(20, 20, 20, 160),
-    onSubmitted: onSubmitted,
-  );
+  Widget build(BuildContext context) {
+    final field = TextField(
+      controller: controller,
+      focusNode: focusNode,
+      placeholder: '0000',
+      style: large ? _largeDigits : null,
+      // Never a one-time code's: the number is read off the new device's
+      // screen, and one offered from Messages would be accepted unread.
+      kind: InputKind.number,
+      autofocus: autofocus,
+      semanticsLabel: semanticsLabel,
+      inputFormatters: [
+        FilteringTextInputFormatter.digitsOnly,
+        LengthLimitingTextInputFormatter(4),
+      ],
+      // A number pad has no Done key: scrolled into view, the field brings
+      // Allow under it into sight too.
+      scrollPadding: const EdgeInsets.fromLTRB(20, 20, 20, 160),
+      onSubmitted: onSubmitted,
+    );
+    if (!large) return field;
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: _largestScale,
+      child: field,
+    );
+  }
 }
 
 /// Whether [a] and [b] are the same request to be allowed: the same
@@ -338,10 +388,37 @@ Future<String?> decideDevice(
   }
 }
 
-/// A device waiting to be allowed on this Claktory, as Needs you shows it
-/// (#352 P4): the name it gave itself, what to do if it isn't the
-/// person's, the number its screen shows to type, and Allow or Don't
-/// allow. [device] null once it no longer waits: how it ended here.
+/// A waiting device's name in Needs you's head, always in quotes as its own
+/// claim: “Matt's iPad”, or "A device" when it gave none.
+String deviceHeadName(PendingDevice device) =>
+    device.name.isEmpty ? 'A device' : '“${nameInText(device.name)}”';
+
+/// What the head says after the name, in the role's place: "signed in as
+/// you" when it showed it's signed in as the owner, else nothing.
+String deviceHeadRole(PendingDevice device) =>
+    device.signedIn ? 'signed in as you' : '';
+
+/// What a waiting device asks, its request's title: "“Matt's iPad” wants to
+/// connect".
+String deviceRequestTitle(PendingDevice device) =>
+    '${deviceHeadName(device)} wants to connect';
+
+/// What Allow waits for, while the number isn't typed in full.
+String deviceNumberWait(PendingDevice device) => device.name.isEmpty
+    ? 'Type the number the device shows.'
+    : 'Type the number ${deviceHeadName(device)} shows.';
+
+/// The number field, to a screen reader, which reads no quotes.
+String deviceNumberLabel(PendingDevice device) => device.name.isEmpty
+    ? 'Number shown on the device'
+    : 'Number shown on ${nameInText(device.name)}';
+
+/// A device waiting to be allowed on this Claktory, as Needs you shows it:
+/// who it is (unless a head above already says so), what it asks, what to
+/// do if it isn't the person's in the warning box, the number its screen
+/// shows to type, and Don't allow or Allow. Opened, the number field takes
+/// the focus, so the digits go straight in. [device] null once it no
+/// longer waits: how it ended here.
 class AllowDeviceCard extends StatefulWidget {
   const AllowDeviceCard({super.key, required this.device});
 
@@ -351,18 +428,43 @@ class AllowDeviceCard extends StatefulWidget {
   State<AllowDeviceCard> createState() => _AllowDeviceCardState();
 }
 
-class _AllowDeviceCardState extends State<AllowDeviceCard> {
+class _AllowDeviceCardState extends State<AllowDeviceCard>
+    with PublishesAnswer {
   final _number = TextEditingController();
+  final _focus = FocusNode(debugLabel: 'device number');
   var _deciding = false;
   String? _error;
 
   /// How it ended here: Allowed, or Not allowed.
   String? _ended;
 
+  /// The digits as the line last saw them: typing again takes a wrong
+  /// number's error away.
+  var _typed = '';
+
   @override
   void initState() {
     super.initState();
-    _number.addListener(() => setState(() {}));
+    _number.addListener(
+      () => setState(() {
+        if (_number.text == _typed) return;
+        _typed = _number.text;
+        if (!_deciding) _error = null;
+      }),
+    );
+    _focusField();
+  }
+
+  /// The card shows only once the person opened its request, so the
+  /// digits they type go in. Asked outright, after the frame: autofocus
+  /// leaves it alone when what opened it (a row a Mac's click focuses, a
+  /// chevron) already has the keys.
+  void _focusField() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && widget.device != null && !approvesElsewhere) {
+        _focus.requestFocus();
+      }
+    });
   }
 
   @override
@@ -376,16 +478,49 @@ class _AllowDeviceCardState extends State<AllowDeviceCard> {
       _number.clear();
       _error = null;
       _ended = null;
+      _focusField();
     }
   }
 
   @override
   void dispose() {
     _number.dispose();
+    _focus.dispose();
     super.dispose();
   }
 
-  Future<void> _decide(PendingDevice device, {required bool allow}) async {
+  /// Allow and Don't allow for a dock drawing the card's row (a phone's
+  /// thumb row above the keyboard, focus mode's foot): the card keeps its
+  /// field, the dock its buttons, which stay in sight as the field scrolls.
+  @override
+  CardAnswer? answerNow() {
+    final device = widget.device;
+    if (device == null || approvesElsewhere) return null;
+    final typed = isDeviceNumber(_number.text);
+    return CardAnswer(
+      key: 'device:${device.deviceId}',
+      docked: false,
+      rowDocked: bareInDock,
+      yes: 'Allow',
+      no: "Don't allow",
+      busy: _deciding,
+      error: _error,
+      line: _error == null && !typed ? deviceNumberWait(device) : null,
+      onYes: _deciding || !typed
+          ? null
+          : () => _decide(device, allow: true, rethrowing: true),
+      onNo: _deciding
+          ? null
+          : (_) => _decide(device, allow: false, rethrowing: true),
+    );
+  }
+
+  /// [rethrowing] for a dock's buttons: refused, it throws too.
+  Future<void> _decide(
+    PendingDevice device, {
+    required bool allow,
+    bool rethrowing = false,
+  }) async {
     setState(() {
       _deciding = true;
       _error = null;
@@ -401,9 +536,17 @@ class _AllowDeviceCardState extends State<AllowDeviceCard> {
       _deciding = false;
       _error = error;
       if (error == null) _ended = allow ? 'Allowed.' : 'Not allowed.';
-      // A wrong number: typed again from the start.
-      if (error != null && allow) _number.clear();
     });
+    // A wrong number stays, selected, so typing again replaces it.
+    if (error != null && allow) {
+      unawaited(Haptics.warning());
+      _number.selection = TextSelection(
+        baseOffset: 0,
+        extentOffset: _number.text.length,
+      );
+      _focus.requestFocus();
+    }
+    if (error != null && rethrowing) throw RequestFailure(error);
   }
 
   @override
@@ -411,6 +554,7 @@ class _AllowDeviceCardState extends State<AllowDeviceCard> {
     final palette = Palette.of(context);
     final type = TypeScale.of(context);
     final device = widget.device;
+    publishAnswer();
     if (device == null) {
       return Text(
         _error ?? _ended ?? 'It stopped waiting.',
@@ -419,22 +563,22 @@ class _AllowDeviceCardState extends State<AllowDeviceCard> {
         ),
       );
     }
-    final ready = !_deciding && isDeviceNumber(_number.text);
+    final typed = isDeviceNumber(_number.text);
+    final ready = !_deciding && typed;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       spacing: Space.s,
       children: [
+        // A head above already names it: Needs you's opened row, focus
+        // mode's stage, a phone's page.
+        if (!bare) _DeviceHead(device),
         Text(
-          device.signedIn
-              ? '${deviceCallingItself(device)}, signed in as you, wants to '
-                    'connect.'
-              : '${deviceCallingItself(device)} wants to connect.',
-          style: type.body.copyWith(color: palette.text),
+          deviceRequestTitle(device),
+          style: type.emphasis.copyWith(color: palette.text),
         ),
-        Text(
+        const _DeviceWarning(
           "If you didn't just set up a new device, don't allow it. Someone "
           'may be using your email: secure it.',
-          style: type.body.copyWith(color: palette.textMuted),
         ),
         // Allowed on a phone or Mac, never here (approve_elsewhere.dart).
         if (approvesElsewhere)
@@ -445,9 +589,16 @@ class _AllowDeviceCardState extends State<AllowDeviceCard> {
             child: Align(
               alignment: AlignmentDirectional.centerStart,
               child: SizedBox(
-                width: DeviceNumberField.widthFor(context, least: 120),
+                width: DeviceNumberField.widthFor(
+                  context,
+                  least: 120,
+                  large: touchFirst(context),
+                ),
                 child: DeviceNumberField(
+                  large: touchFirst(context),
                   controller: _number,
+                  focusNode: _focus,
+                  semanticsLabel: deviceNumberLabel(device),
                   onSubmitted: (_) {
                     if (ready) _decide(device, allow: true);
                   },
@@ -455,28 +606,112 @@ class _AllowDeviceCardState extends State<AllowDeviceCard> {
               ),
             ),
           ),
-          if (_error case final error?)
-            Text(error, style: type.caption.copyWith(color: palette.danger)),
-          Wrap(
-            alignment: WrapAlignment.end,
-            spacing: Space.s,
-            runSpacing: Space.s,
-            children: [
-              Button(
-                label: "Don't allow",
-                onPressed: _deciding
-                    ? null
-                    : () => _decide(device, allow: false),
-              ),
-              Button(
+          // On a dock's page its row is the dock's, under the thumb.
+          // The dock's row says what Allow waits for; a refusal shows
+          // here, by the number it's about, and is read out as it comes.
+          if (bareInDock && _error != null)
+            Semantics(
+              liveRegion: true,
+              child: CardLine(_error!, color: palette.danger),
+            ),
+          if (!bareInDock)
+            CardRow(
+              line: switch ((_error, _deciding, typed)) {
+                (final error?, _, _) => CardLine(error, color: palette.danger),
+                (null, true, _) => const CardLine('Sending…'),
+                (null, false, false) => CardLine(deviceNumberWait(device)),
+                (null, false, true) => null,
+              },
+              quiet: [
+                Button(
+                  label: "Don't allow",
+                  filled: true,
+                  onPressed: _deciding
+                      ? null
+                      : () => _decide(device, allow: false),
+                ),
+              ],
+              primary: Button(
                 label: 'Allow',
                 primary: true,
                 onPressed: ready ? () => _decide(device, allow: true) : null,
               ),
-            ],
-          ),
+            ),
         ],
       ],
+    );
+  }
+}
+
+/// Who asks, where no row above says it: the device's glyph and
+/// "“Matt's iPad” · signed in as you".
+class _DeviceHead extends StatelessWidget {
+  const _DeviceHead(this.device);
+
+  final PendingDevice device;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final type = TypeScale.of(context);
+    final role = deviceHeadRole(device);
+    return Row(
+      children: [
+        ExcludeSemantics(
+          child: ExtensionGlyph(
+            icon: deviceGlyph(device.kind),
+            name: '',
+            color: palette.textMuted,
+          ),
+        ),
+        const SizedBox(width: Space.s),
+        Flexible(
+          child: Text.rich(
+            TextSpan(
+              children: [
+                TextSpan(
+                  text: deviceHeadName(device),
+                  style: TextStyle(
+                    color: palette.text,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                if (role.isNotEmpty)
+                  TextSpan(
+                    text: ' · $role',
+                    style: TextStyle(color: palette.textMuted),
+                  ),
+              ],
+            ),
+            style: type.caption,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// What to do if the device isn't the person's, in Claktory's warning box
+/// (as the app access card's "Why Claktory asks you").
+class _DeviceWarning extends StatelessWidget {
+  const _DeviceWarning(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    return Container(
+      padding: const EdgeInsets.all(Space.s),
+      decoration: BoxDecoration(
+        color: palette.signal.withValues(alpha: 0.06),
+        border: Border.all(color: palette.signal.withValues(alpha: 0.4)),
+        borderRadius: BorderRadius.circular(Radii.control),
+      ),
+      child: Text(
+        text,
+        style: TypeScale.of(context).body.copyWith(color: palette.text),
+      ),
     );
   }
 }

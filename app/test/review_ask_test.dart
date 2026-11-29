@@ -3,7 +3,9 @@
 // conversation, expanded, so every comment on it goes to the agent; the
 // person ends it with Approve (a note if they like) or Dismiss.
 import 'package:factory_app/ask_card.dart';
+import 'package:factory_app/controls.dart' show Button;
 import 'package:factory_app/layout.dart' show leaves, viewerKindFor;
+import 'package:factory_app/review_tile.dart' show reviewFileCheckEvery;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/scope.dart';
 import 'package:fixnum/fixnum.dart';
@@ -46,6 +48,13 @@ Entry _review() => Entry(
 
 Future<Harness> _inNeedsYou(WidgetTester tester, Harness harness) async {
   harness.backend.entriesById['fugo/7'] = _review();
+  // It opens: Approve doesn't wait on it.
+  harness.backend.files[_path] = FileContent(
+    path: _path,
+    mime: 'text/markdown',
+    size: Int64(1),
+    data: '#'.codeUnits,
+  );
   await harness.show(tester);
   await settle(tester);
   harness.page.value = AppPage.inbox;
@@ -146,6 +155,66 @@ void main() {
     expect(answer.text, '');
     expect(answer.dismiss, isFalse);
     expect(answer.reply, isFalse);
+  });
+
+  testWidgets("a file that doesn't open: Approve waits until it does, the "
+      'card saying why', (tester) async {
+    final harness = Harness(_workspace());
+    harness.backend.entriesById['fugo/7'] = _review();
+    await harness.show(tester);
+    await settle(tester);
+    harness.page.value = AppPage.inbox;
+    await settle(tester);
+    await settle(tester);
+    await tester.tap(find.text('Review the threat model'));
+    await settle(tester);
+    await tester.pump();
+    const line =
+        "Can't open threat-model.md. You can approve once it opens, and "
+        'reply or dismiss now.';
+    expect(find.text(line), findsOneWidget);
+    Button approve() => tester.widget<Button>(
+      find.ancestor(of: find.text('Approve'), matching: find.byType(Button)),
+    );
+    expect(approve().onPressed, isNull);
+    await tester.tap(find.text('Approve'));
+    await settle(tester);
+    expect(harness.backend.sent.where((m) => m.hasAnswerAsk()), isEmpty);
+
+    harness.backend.files[_path] = FileContent(
+      path: _path,
+      mime: 'text/markdown',
+      size: Int64(1),
+      data: '#'.codeUnits,
+    );
+    await tester.pump(reviewFileCheckEvery);
+    await settle(tester);
+    expect(find.text(line), findsNothing);
+    expect(approve().onPressed, isNotNull);
+    await tester.tap(find.text('Approve'));
+    await settle(tester);
+    final answer = harness.backend.sent.lastWhere((m) => m.hasAnswerAsk());
+    expect(answer.answerAsk.dismiss, isFalse);
+  });
+
+  testWidgets("a file that doesn't open can still be dismissed", (
+    tester,
+  ) async {
+    final harness = Harness(_workspace());
+    harness.backend.entriesById['fugo/7'] = _review();
+    await harness.show(tester);
+    await settle(tester);
+    harness.page.value = AppPage.inbox;
+    await settle(tester);
+    await settle(tester);
+    await tester.tap(find.text('Review the threat model'));
+    await settle(tester);
+    await tester.pump();
+    expect(find.textContaining("Can't open threat-model.md."), findsOneWidget);
+    await tester.tap(find.text('Dismiss'));
+    await settle(tester);
+    final answer = harness.backend.sent.lastWhere((m) => m.hasAnswerAsk());
+    expect(answer.answerAsk.dismiss, isTrue);
   });
 
   testWidgets('an ordinary question has no file', (tester) async {
