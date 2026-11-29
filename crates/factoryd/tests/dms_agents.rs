@@ -174,6 +174,23 @@ async fn an_agents_message_is_sent_only_once_the_person_approves_exactly_it() {
     select(&mut client, &mut view, "mike").await;
     view.follow(&mut client, |view| idle(view, "mike")).await;
 
+    // While Matt's secrets are locked, Claktory can't tell a value of his
+    // in a message, so Mike neither proposes nor drafts one; once they're
+    // open, he can.
+    factory.set_vault_passphrase_cost("argon2id m=1024 t=1 p=1");
+    let made = apply_request(&mut client, &mut view, Request::NewRecoveryKey(v1::NewRecoveryKey { proof: None, ..Default::default() })).await;
+    let v1::server_message::Body::RecoveryKey(key) = made else { panic!("expected a recovery key, got {made:?}") };
+    factory.lock_vault_for_test();
+    let args = json!({"conversation": conversation, "text": "The key is wJalrXUtnFEMI-K7MDENG"});
+    let proposed = call(&mut client, &mut view, "mike", "dm_send", &args).await;
+    let drafted = call(&mut client, &mut view, "mike", "dm_draft", &args).await;
+    assert!(proposed.contains("secrets are locked") && proposed.ends_with("Nothing was proposed."), "{proposed}");
+    assert!(drafted.contains("secrets are locked") && drafted.ends_with("Nothing was kept."), "{drafted}");
+    assert!(view.workspace.dm_sends.is_empty());
+    let open = v1::ChangePassphrase { old_passphrase: key.key, new_passphrase: "correct horse battery".into() };
+    let opened = apply_request(&mut client, &mut view, Request::ChangePassphrase(open)).await;
+    assert!(matches!(opened, v1::server_message::Body::VaultSession(_)), "the secrets didn't open: {opened:?}");
+
     // No device has given this Claktory its channel yet: nothing is proposed.
     let args = json!({"conversation": conversation, "text": "Too soon"});
     let said = call(&mut client, &mut view, "mike", "dm_send", &args).await;
@@ -240,14 +257,24 @@ async fn an_agents_message_is_sent_only_once_the_person_approves_exactly_it() {
     assert!(opened.extra("incarnation").as_str().is_some_and(|incarnation| !incarnation.is_empty()));
 
     // Changed while it waits: the same proposal, a new revision and sequence.
-    let args = json!({"conversation": conversation, "text": "See you at 7", "replaces": id});
+    // It names a secret of Matt's that Mike wasn't given: Matt's devices are
+    // told which, and what they show, and send, names none.
+    let cloud = v1::CreateSecret {
+        name: "Cloud".into(),
+        entries: vec![v1::SecretEntry { variable: "KEY".into(), value: "Vq8RtZ3mWk2LpX9sNb4HjC7dFy6GaE1u".into(), file: false }],
+        ..Default::default()
+    };
+    assert!(!matches!(apply_request(&mut client, &mut view, Request::CreateSecret(cloud)).await, v1::server_message::Body::Error(_)));
+    select(&mut client, &mut view, "mike").await;
+    let args = json!({"conversation": conversation, "text": "See you at 7 [secret Cloud/KEY]", "replaces": id});
     let said = call(&mut client, &mut view, "mike", "dm_send", &args).await;
     assert!(said.starts_with("Changed your message") && proposal_in(&said) == id, "{said}");
     let (status, stale) = phone.approve(&group, &opened).await;
     assert_eq!(status, 409, "what the phone opened isn't what waits now: {stale}");
     let shown = phone.proposals().await;
     let changed = phone.open(&channel, &shown[0]).await;
-    assert_eq!((changed.content.text.as_deref(), changed.extra("sequence")), (Some("See you at 7"), &json!(2)));
+    assert_eq!((changed.content.text.as_deref(), changed.extra("sequence")), (Some("See you at 7 [secret]"), &json!(2)));
+    assert_eq!(changed.extra("holds_secrets"), &json!("Cloud"));
 
     // Matt's tablet joins the channel: it couldn't open what was sent
     // before, so Mike's waiting proposal comes again, for every device.
@@ -269,7 +296,8 @@ async fn an_agents_message_is_sent_only_once_the_person_approves_exactly_it() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     };
     let reposted = tablet.open(&channel, &shown[0]).await;
-    assert_eq!((reposted.content.text.as_deref(), reposted.extra("sequence")), (Some("See you at 7"), &json!(3)));
+    assert_eq!((reposted.content.text.as_deref(), reposted.extra("sequence")), (Some("See you at 7 [secret]"), &json!(3)));
+    assert_eq!(reposted.extra("holds_secrets"), &json!("Cloud"));
     assert_eq!(reposted.shown["id"], json!(id), "the same proposal");
 
     // Matt approves exactly what his tablet shows: it encrypts it to Bo
@@ -285,7 +313,7 @@ async fn an_agents_message_is_sent_only_once_the_person_approves_exactly_it() {
     let read = bo.catch_up(&group).await;
     let message = read.iter().find_map(|(_, content)| content.clone()).expect("Bo got it");
     let by = message.by_agent.clone().expect("by an agent");
-    assert_eq!((message.text.as_deref(), by.agent_id.as_str(), by.name.as_str(), by.claktory_id.as_str()), (Some("See you at 7"), "mike", "Mike", offer.claktory_id.as_str()));
+    assert_eq!((message.text.as_deref(), by.agent_id.as_str(), by.name.as_str(), by.claktory_id.as_str()), (Some("See you at 7 [secret]"), "mike", "Mike", offer.claktory_id.as_str()));
 
     // Taken back while it waits: it leaves Needs you, nothing is sent.
     view.follow(&mut client, |view| idle(view, "mike")).await;

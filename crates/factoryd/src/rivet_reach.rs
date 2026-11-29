@@ -111,6 +111,7 @@ pub(crate) fn reach(body: &Body) -> Vec<Reach> {
         | Body::SetFocusMode(_)
         | Body::SetFocusLayout(_)
         | Body::DiffReviewFile(_)
+        | Body::ResolveAgentPaths(_)
         | Body::FocusProject(_)
         | Body::ExpandFolder(_)
         | Body::ShowAllFiles(_)

@@ -22,6 +22,7 @@
 use factory_protocol::v1::{self, NeedsYouOutcome as Outcome, NeedsYouRecordKind as Kind, entry::Kind as Entry};
 use std::collections::{BTreeSet, HashMap};
 
+use factory_agent::Redactor;
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
 use serde_json::Value;
 
@@ -520,6 +521,7 @@ fn gather(
 /// `names`: each agent's name now, by id.
 fn from_factory(
     db: &Connection,
+    hide: &Redactor,
     window: &Window,
     names: &HashMap<String, String>,
     projects: &HashMap<String, String>,
@@ -546,11 +548,12 @@ fn from_factory(
             // Talked through on its card and ended with Resolve.
             let outcome = if row.get::<_, bool>(13)? { Outcome::Resolved } else { outcome };
             let mut found = Row::new(kind, id.to_string(), row.get(1)?, outcome, row.get(5)?, row.get(6)?);
-            let agents_title: String = row.get(2)?;
+            let agents_title = hide.redact(&row.get::<_, String>(2)?).into_owned();
+            let answer = hide.redact(&row.get::<_, String>(3)?).into_owned();
             found.title = cut(&command.as_ref().map_or_else(|| agents_title.clone(), crate::command_cards::heading), MAX_TITLE);
-            found.reply = cut(&row.get::<_, String>(3)?, MAX_REPLY);
+            found.reply = cut(&answer, MAX_REPLY);
             found.taint = row.get(7)?;
-            let reason: String = row.get(11)?;
+            let reason = hide.redact(&row.get::<_, String>(11)?).into_owned();
             found.reason = cut(&reason, MAX_REPLY);
             found.updates = updates(row.get(12)?);
             found.procedure = Procedure::of(row.get::<_, Option<String>>(14)?.as_deref(), row.get(10)?, row.get(13)?);
@@ -564,7 +567,7 @@ fn from_factory(
                 found.handoff = Some(v1::ErrandHandoff { agreement: String::new(), ..handoff.wire() });
             }
             found.action_error = cut(&row.get::<_, String>(16)?, MAX_REPLY);
-            Ok(found.searched(&[&row.get::<_, String>(9)?, &row.get::<_, String>(3)?, &reason, &agents_title, &words]))
+            Ok(found.searched(&[&hide.redact(&row.get::<_, String>(9)?), &answer, &reason, &agents_title, &words]))
         },
     )?);
     found.add(rows(
@@ -573,15 +576,16 @@ fn from_factory(
          WHERE state IN ('approved', 'dismissed', 'withdrawn') AND decided >= ?1 AND decided < ?2 ORDER BY decided DESC LIMIT ?3",
         window,
         |row| {
-            let text: String = row.get(2)?;
+            let text = hide.redact(&row.get::<_, String>(2)?).into_owned();
             let outcome = withdrawn(row, 4, outcome(row, 4, 7, ("approved", Outcome::Approved), Outcome::Dismissed)?)?;
             let mut found = Row::new(Kind::Proposal, row.get::<_, i64>(0)?.to_string(), row.get(1)?, outcome, row.get(5)?, row.get(6)?);
             found.title = cut(text.lines().find(|line| !line.trim().is_empty()).unwrap_or_default(), MAX_TITLE);
-            found.reply = cut(&row.get::<_, String>(3)?, MAX_REPLY);
-            let reason: String = row.get(8)?;
+            let comment = hide.redact(&row.get::<_, String>(3)?).into_owned();
+            found.reply = cut(&comment, MAX_REPLY);
+            let reason = hide.redact(&row.get::<_, String>(8)?).into_owned();
             found.reason = cut(&reason, MAX_REPLY);
             found.updates = updates(row.get(9)?);
-            Ok(found.searched(&[&text, &row.get::<_, String>(3)?, &reason]))
+            Ok(found.searched(&[&text, &comment, &reason]))
         },
     )?);
     found.add(rows(
@@ -736,7 +740,7 @@ fn from_factory(
     from_given_up(db, window, names, found)?;
     from_access_given_up(db, window, names, found)?;
     from_saved(db, window, names, found)?;
-    from_alerts(db, window, found)?;
+    from_alerts(db, hide, window, found)?;
     from_protected(db, window, found)?;
     from_recovery_key_changes(db, window, found)?;
     from_browser_switches(db, window, names, found)?;
@@ -811,10 +815,11 @@ fn from_protected(db: &Connection, window: &Window, found: &mut Found) -> rusqli
 
 /// The alerts the person read (`notify::alerts`): its words as sent (none
 /// when withheld), and the device it was read on.
-fn from_alerts(db: &Connection, window: &Window, found: &mut Found) -> rusqlite::Result<()> {
+fn from_alerts(db: &Connection, hide: &Redactor, window: &Window, found: &mut Found) -> rusqlite::Result<()> {
     let read = crate::notify::alerts::between(db, window.since, window.before, i64::from(MAX_SCAN) + 1)?;
     found.changes(read, |read| {
-        let alert = read.alert;
+        let mut alert = read.alert;
+        (alert.title, alert.text) = (hide.redact(&alert.title).into_owned(), hide.redact(&alert.text).into_owned());
         let mut row = Row::new(Kind::Alert, alert.id.clone(), alert.agent_id.clone(), Outcome::Read, alert.sent_ms, read.read);
         row.title = cut(&alert.title, MAX_TITLE);
         let searched = [alert.text.clone(), alert.from_name.clone()];
@@ -1295,10 +1300,13 @@ impl Factory {
         } else {
             None
         };
+        // Rows kept before values were hidden, or with a value saved since,
+        // show and search hidden too.
+        let hide = self.redaction.current();
         let keep = |row: &Row| query.is_empty() || row.search.contains(&query) || agents.contains(&row.agent);
         let (mut rows, unscanned) = gather(window, limit, keep, |window| {
             let mut found = Found::default();
-            from_factory(&self.store.db(), window, &names, &projects, &mut found)?;
+            from_factory(&self.store.db(), &hide, window, &names, &projects, &mut found)?;
             if let Some(db) = &vault {
                 from_vault(db, window, &mut found)?;
             }

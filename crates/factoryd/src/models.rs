@@ -334,6 +334,7 @@ impl Models for Registry {
                         out_of_credit: account.out_of_credit,
                         method_id: account.kind.to_owned(),
                         sign_in_again: account.sign_in_again,
+                        sign_in_again_ms: i64::try_from(account.refused_since).unwrap_or(0),
                         credit: None,
                         fable_exhausted_until: i64::try_from(account.fable_exhausted_until).unwrap_or(0),
                         fable_in_use: account.fable_in_use,

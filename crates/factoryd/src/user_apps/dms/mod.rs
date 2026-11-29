@@ -774,9 +774,17 @@ async fn draft_message(factory: &Arc<Factory>, agent: &str, args: DraftArgs) -> 
     if text.trim().is_empty() || text.len() > MAX_TEXT {
         return Err("A draft has 1 to 16,384 bytes of text.".to_owned());
     }
-    if let Some(secrets) = crate::pipes::agents::secrets_in(factory, &text, &[]) {
-        return Err(format!("That draft holds the secret {secrets}, which never goes in a message. Nothing was kept."));
-    }
+    // A secret it wasn't given is named to the person alone, on their device
+    // with the draft, which has its values hidden: the agent hears what it
+    // would of any draft.
+    let (holds, text) = match crate::pipes::agents::secrets_in(factory, Some(agent), &text, &[]) {
+        crate::pipes::agents::Scan::Clean => (None, crate::pipes::outgoing_text(factory, &text)),
+        crate::pipes::agents::Scan::Ungiven(secrets) => (Some(secrets), crate::pipes::outgoing_text(factory, &text)),
+        crate::pipes::agents::Scan::Secrets(secrets) => {
+            return Err(format!("That draft holds the secret {secrets}, which never goes in a message. Nothing was kept."));
+        }
+        crate::pipes::agents::Scan::Locked => return Err(format!("{} Nothing was kept.", crate::pipes::agents::locked_for_agent(&person))),
+    };
     let id = match args.replaces.map(|id| id.trim().to_owned()).filter(|id| !id.is_empty()) {
         Some(id) if valid_draft_id(&id) => id,
         Some(_) => return Err("That isn't one of your drafts' ids.".to_owned()),
@@ -790,7 +798,15 @@ async fn draft_message(factory: &Arc<Factory>, agent: &str, args: DraftArgs) -> 
     let route = format!("conversations/{conversation}/agent-drafts/{id}");
     // The draft goes sealed in this Claktory's channel with the person's
     // devices, never as text the service can read.
-    let draft = SealedDraft { actor: &actor, agent_name: &one_line(&name, 64), id: &id, conversation: &conversation, generation, text: &text };
+    let draft = SealedDraft {
+        actor: &actor,
+        agent_name: &one_line(&name, 64),
+        id: &id,
+        conversation: &conversation,
+        generation,
+        text: &text,
+        holds,
+    };
     let answer = sealed_draft(factory, &route, &draft).await.map_err(|why| why.unwrap_or_else(|problem| refused(factory, problem)))?;
     drafted(factory, &person, &conversation, &answer)
 }
@@ -813,6 +829,9 @@ fn drafted(factory: &Factory, person: &str, conversation: &str, answer: &[u8]) -
 
 /// An agent's draft, to seal in the channel.
 struct SealedDraft<'a> {
+    /// The vault's secrets it holds that its agent wasn't given, by name:
+    /// for the person's device to say with the draft.
+    holds: Option<String>,
     actor: &'a Actor,
     agent_name: &'a str,
     id: &'a str,
@@ -851,6 +870,7 @@ async fn sealed_draft(factory: &Arc<Factory>, route: &str, draft: &SealedDraft<'
                     ("contact_generation".to_owned(), json!(generation)),
                 ]
                 .into_iter()
+                .chain(draft.holds.as_ref().map(|holds| ("holds_secrets".to_owned(), json!(holds))))
                 .collect(),
             };
             let envelope = step.channel_send(&content)?;

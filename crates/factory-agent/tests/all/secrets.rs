@@ -446,3 +446,102 @@ async fn save_as_gives_the_output_to_the_vault_alone() {
     assert!(!dir.path().join("ran").exists(), "it ran");
     assert!(stored.lock().is_empty());
 }
+
+/// A command moved to the background shows how its output ends so far,
+/// and the same whether that end is the start of a value in the vault or
+/// not: what's left out there never tells an agent how a value begins,
+/// one it wasn't given included.
+#[tokio::test]
+async fn what_a_moved_command_showed_last_never_tells_how_a_value_begins() {
+    let dir = tempfile::tempdir().unwrap();
+    let watched = watched(dir.path());
+    let (secrets, _) = vault();
+    let tool = bash(dir.path(), Some(&watched.background));
+    let mut shown = Vec::new();
+    for guess in [&PROD[..8], "prod-seq"] {
+        let args = json!({"command": format!("printf 'Filler, then {guess}'; sleep 2"), "timeout": 0.5});
+        let (result, _) = call(&tool, args, Some(&secrets)).await;
+        let result = text(&result.expect("moved"));
+        let so_far = result.split("Output so far ends with:\n").nth(1).and_then(|rest| rest.lines().next()).expect("its output so far");
+        shown.push(so_far.to_owned());
+    }
+    assert_eq!(shown[0].len(), shown[1].len(), "{shown:?}");
+    assert!(shown.iter().all(|so_far| !so_far.contains("prod-se")), "{shown:?}");
+}
+
+/// A value said before it was in the vault is sent to the model hidden
+/// once it is: the person's words, the reply's text and tool calls, and the
+/// tool's result, but never a thinking block, whose signature binds its
+/// bytes. The conversation itself keeps them, as its tools ran with them.
+#[tokio::test]
+async fn a_value_put_in_the_vault_after_it_was_said_is_sent_hidden_from_then_on() {
+    const LATER: &str = "said-before-9Qx2Lm7Wv4";
+    let model = luna();
+    let said = vec![
+        factory_agent::Message::User(factory_agent::UserMessage::text(format!("The key is {LATER}."), 1)),
+        factory_agent::Message::Assistant(reply(
+            &model,
+            vec![
+                AssistantPart::Thinking { thinking: format!("They said {LATER}."), thinking_signature: Some("signed".into()), redacted: None },
+                AssistantPart::Text { text: format!("Noted {LATER}."), text_signature: None },
+                AssistantPart::ToolCall {
+                    id: "a".into(),
+                    name: "bash".into(),
+                    arguments: json!({"command": format!("echo {LATER}")}),
+                    thought_signature: None,
+                },
+            ],
+        )),
+        factory_agent::Message::ToolResult(factory_agent::ToolResultMessage {
+            tool_call_id: "a".into(),
+            tool_name: "bash".into(),
+            content: vec![ToolResultPart::Text { text: LATER.into() }],
+            details: Value::Null,
+            usage: None,
+            is_error: false,
+            timestamp: 2,
+            started: None,
+        }),
+    ];
+    let (secrets, _) = vault();
+    let redaction = secrets.redaction.clone();
+    let sent: Arc<Mutex<Vec<factory_agent::Message>>> = Arc::default();
+    let seen = sent.clone();
+    let stream: StreamFn = Arc::new(move |model, context, _options| {
+        *seen.lock() = context.messages;
+        let (sink, stream) = event_stream();
+        let message = reply(model, vec![AssistantPart::Text { text: "Done".into(), text_signature: None }]);
+        sink.push(StreamEvent::Start { partial: message.clone() });
+        sink.push(StreamEvent::Done { reason: message.stop_reason, message });
+        Ok(stream)
+    });
+    let mut agent = Agent::new(AgentOptions {
+        system_prompt: "You are a coding agent.".into(),
+        model,
+        thinking_level: ThinkingLevel::Medium,
+        tools: Vec::new(),
+        messages: said.clone(),
+        stream,
+        session_id: Some("june".into()),
+        transform_context: None,
+        should_stop_after_turn: None,
+        before_tool_call: None,
+        compact_at: None,
+        inbox: None,
+        after_compaction: None,
+        secrets: Some(secrets),
+        fallback_model: None,
+    });
+    redaction.set(Redactor::new(&[variable("Stripe", "STRIPE_KEY", KEY, false), variable("Later", "LATER", LATER, false)]));
+    tokio::time::timeout(HANG, agent.prompt("Go on")).await.expect("no hang").expect("ran");
+
+    let sent = serde_json::to_value(&*sent.lock()).unwrap();
+    let thinking = sent[1]["content"][0].clone();
+    assert_eq!(thinking["thinking"], json!(format!("They said {LATER}.")), "the thinking block as it was: {thinking}");
+    let mut rest = sent.clone();
+    rest[1]["content"][0] = Value::Null;
+    let rest = rest.to_string();
+    assert!(!rest.contains(LATER), "the value went to the model: {rest}");
+    assert_eq!(rest.matches("[secret Later/LATER]").count(), 4, "said, noted, run and its output, each hidden: {rest}");
+    assert_eq!(agent.state.messages[..3], said[..], "the conversation keeps what was said");
+}

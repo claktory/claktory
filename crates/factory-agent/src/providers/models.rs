@@ -77,6 +77,8 @@ pub struct AccountInfo {
     /// The provider refused to refresh its sign-in: skipped until it's
     /// signed in to again.
     pub sign_in_again: bool,
+    /// When it first refused, in ms since 1970; 0 when it hasn't.
+    pub refused_since: u64,
     /// Factory stored it, so it can be signed out of; a key from the
     /// environment can't.
     pub stored: bool,
@@ -780,6 +782,7 @@ impl Registry {
                 exhausted_until: if account.exhausted_until > now { account.exhausted_until } else { 0 },
                 out_of_credit: account.out_of_credit_since != 0,
                 sign_in_again: account.refused_since != 0,
+                refused_since: account.refused_since,
                 stored: account.id != ENV_ACCOUNT,
                 in_use: in_use == Some(position),
                 fable_exhausted_until: if fable && account.fable_exhausted_until > now { account.fable_exhausted_until } else { 0 },

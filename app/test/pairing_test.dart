@@ -309,6 +309,15 @@ void main() {
       ),
       findsOneWidget,
     );
+    // A Claktory on Windows allows no device itself: what to do there.
+    expect(
+      find.text(
+        'On Windows? In Claktory on Studio, open Settings → Account, sign '
+        'out, then sign in with the same email. Then connect this Mac again '
+        'within 30 minutes.',
+      ),
+      findsOneWidget,
+    );
     await tester.tap(find.text('Cancel'));
     await pumpFrames(tester);
     expect(harness.connections.current, isNull);

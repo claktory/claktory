@@ -49,6 +49,7 @@ mod registry;
 mod retry;
 mod schema;
 mod secrets;
+mod secrets_oracle;
 mod sse;
 mod stream;
 mod system_notes;

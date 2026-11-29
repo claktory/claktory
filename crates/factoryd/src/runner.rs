@@ -813,7 +813,10 @@ impl Factory {
         // Quarantined, it messages no one, sees no project folder, secret or app.
         let roster = if quarantined { BTreeMap::new() } else { crate::extensions::agents::roster(&inner.config, &agent) };
         let folders = if quarantined { BTreeMap::new() } else { folder_lines(&inner.config, &agent) };
-        let names = model_lines(&inner.models);
+        // A new Claktory's first day: models coming and going are news its
+        // agents hear of only after it, in one note.
+        let first_day_over = crate::onboarding::first_day_over(&self.store, factory_agent::clock::now_ms() as i64);
+        let names = if first_day_over { model_lines(&inner.models) } else { frame.models.clone() };
         let secrets = if quarantined { BTreeMap::new() } else { self.vault.granted(id) };
         let apps = if quarantined { BTreeMap::new() } else { crate::apps::granted(self, &inner.config, id) };
         let pipes = crate::pipes::agents::granted(self, &inner.config, id);
@@ -1644,7 +1647,7 @@ impl Factory {
             })
         });
         let save = Some(factory_agent::secrets::Save { check, store });
-        factory_agent::Secrets { agent: id.to_owned(), resolve, used, redaction: self.redaction.clone(), filter, save }
+        factory_agent::Secrets { agent: id.to_owned(), resolve, used, redaction: self.redaction_for(id), filter, save }
     }
 }
 

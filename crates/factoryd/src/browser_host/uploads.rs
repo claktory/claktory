@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
 use crate::browser_runner::wire::MAX_UPLOAD as CAP;
 
 /// A file opened for an upload: the file, its name and its size.

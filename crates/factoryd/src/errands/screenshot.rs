@@ -445,7 +445,6 @@ pub(crate) fn folder(home: &crate::home::Home, agent: &str) -> std::path::PathBu
 /// and never through a symbolic link; the newest `KEPT` stay. Its path.
 pub(crate) fn keep(home: &crate::home::Home, agent: &str, picture: &Picture) -> Result<std::path::PathBuf, String> {
     use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
     let couldnt = |error: std::io::Error| format!("couldn't keep the screenshot: {error}");
     let bytes = base64::engine::general_purpose::STANDARD.decode(&picture.data).map_err(|_| "couldn't keep the screenshot".to_owned())?;
     let folder = folder(home, agent);
@@ -453,7 +452,7 @@ pub(crate) fn keep(home: &crate::home::Home, agent: &str, picture: &Picture) -> 
         Ok(found) if found.is_dir() => {}
         Ok(_) => return Err("couldn't keep the screenshot: its folder isn't a folder".to_owned()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&folder).map_err(couldnt)?;
+            make_folder(&folder).map_err(couldnt)?;
         }
         Err(error) => return Err(couldnt(error)),
     }
@@ -461,7 +460,7 @@ pub(crate) fn keep(home: &crate::home::Home, agent: &str, picture: &Picture) -> 
     for attempt in 1..=99 {
         let name = if attempt == 1 { format!("{stamp}.jpg") } else { format!("{stamp}-{attempt}.jpg") };
         let path = folder.join(&name);
-        let opened = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&path);
+        let opened = create_picture(&path);
         match opened {
             Ok(mut file) => {
                 file.write_all(&bytes).map_err(couldnt)?;
@@ -473,6 +472,30 @@ pub(crate) fn keep(home: &crate::home::Home, agent: &str, picture: &Picture) -> 
         }
     }
     Err("couldn't keep the screenshot: too many this second".to_owned())
+}
+
+/// Makes `folder` (its parent is there), this user's alone.
+#[cfg(unix)]
+fn make_folder(folder: &std::path::Path) -> std::io::Result<()> {
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(folder)
+}
+
+#[cfg(windows)]
+fn make_folder(folder: &std::path::Path) -> std::io::Result<()> {
+    factory_agent::windows::private::create_dir(folder)
+}
+
+/// Creates the new file `path`, this user's alone, never through a link:
+/// a name that's there already, a link included, is refused.
+#[cfg(unix)]
+fn create_picture(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(path)
+}
+
+#[cfg(windows)]
+fn create_picture(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    factory_agent::windows::private::create_new(path)
 }
 
 /// Deletes all but the newest `KEPT` screenshots in `folder`.
@@ -918,7 +941,6 @@ mod tests {
 
     #[test]
     fn a_screenshot_is_kept_as_the_very_picture_the_model_gets_privately_and_only_the_newest_twenty() {
-        use std::os::unix::fs::PermissionsExt as _;
         let root = std::env::temp_dir().join(format!("claktory-shots-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let home = crate::home::Home::new(root.clone());
@@ -926,7 +948,7 @@ mod tests {
         let picture = |byte: u8| Picture { data: base64::engine::general_purpose::STANDARD.encode([byte; 64]), width: 8, height: 8 };
         let first = keep(&home, "ana", &picture(7)).expect("kept");
         assert_eq!(std::fs::read(&first).unwrap(), vec![7u8; 64], "the file is the picture's bytes");
-        assert_eq!(std::fs::metadata(&first).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(private(&first), "only this user reads it");
         assert!(first.starts_with(home.agent_dir("ana")));
         let second = keep(&home, "ana", &picture(8)).expect("kept again");
         assert_ne!(first, second, "a second in the same second gets a name of its own");
@@ -939,10 +961,34 @@ mod tests {
         // A folder swapped for a link elsewhere isn't written through.
         let elsewhere = root.join("elsewhere");
         std::fs::create_dir_all(&elsewhere).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, folder(&home, "ana")).unwrap();
+        link_folder(&elsewhere, &folder(&home, "ana"));
         assert!(keep(&home, "ana", &picture(9)).is_err());
         assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    fn private(path: &std::path::Path) -> bool {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777 == 0o600
+    }
+
+    #[cfg(windows)]
+    fn private(path: &std::path::Path) -> bool {
+        factory_agent::windows::system::is_private_path(path).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn link_folder(target: &std::path::Path, link: &std::path::Path) {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    /// A junction: Windows lets any user make one, where a symbolic link
+    /// takes a privilege.
+    #[cfg(windows)]
+    fn link_folder(target: &std::path::Path, link: &std::path::Path) {
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
     }
 
     #[tokio::test]

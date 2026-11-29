@@ -122,7 +122,7 @@ pub async fn read_file(cwd: &Path, args: &Value, cancel: &CancellationToken) -> 
     let shown: Vec<String> =
         lines.get(offset - 1..end).unwrap_or(&[]).iter().enumerate().map(|(i, line)| format!("{}: {line}", offset + i)).collect();
     let text = format!("{}\n[Lines {offset}-{end} of {}]", bounded(&shown.join("\n")), lines.len());
-    Ok(ToolResult::text(text, json!({"path": args.path, "offset": offset, "end": end, "totalLines": lines.len()})))
+    Ok(ToolResult::text(text, json!({"path": args.path, "absolute": target, "offset": offset, "end": end, "totalLines": lines.len()})))
 }
 
 #[derive(Deserialize)]
@@ -138,7 +138,7 @@ pub async fn write_file(cwd: &Path, args: &Value, cancel: &CancellationToken) ->
     let existed = tokio::fs::metadata(&target).await.is_ok();
     replace_file(&target, &args.content).await?;
     let text = format!("{} {} ({} characters).", if existed { "Replaced" } else { "Created" }, args.path, utf16_len(&args.content));
-    Ok(ToolResult::text(text, json!({"path": args.path, "existed": existed})))
+    Ok(ToolResult::text(text, json!({"path": args.path, "absolute": target, "existed": existed})))
 }
 
 #[derive(Deserialize)]
@@ -332,5 +332,5 @@ pub async fn edit_file(cwd: &Path, args: &Value, cancel: &CancellationToken) -> 
     if !loose.is_empty() {
         text = format!("{} matched only after ignoring whitespace.\n{text}", loose.join(", "));
     }
-    Ok(ToolResult::text(text, json!({"path": args.path, "diff": diff})))
+    Ok(ToolResult::text(text, json!({"path": args.path, "absolute": target, "diff": diff})))
 }

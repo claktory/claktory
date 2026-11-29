@@ -91,10 +91,19 @@ fn shown_name(path: &Path) -> String {
 
 /// Copies the files `handles` names from the pipe's inbox into its report
 /// store, after every check; refused as a whole when one fails, naming
-/// `field`, the type's field for them.
-pub(crate) fn take(factory: &Factory, record: &Record, handles: &[String], field: &str, limits: Limits, now: i64) -> Result<Vec<Taken>, Refusal> {
+/// `field`, the type's field for them. With them, the vault's secrets they
+/// hold that `liaison` wasn't given, by name, for the person alone.
+pub(crate) fn take(
+    factory: &Factory,
+    record: &Record,
+    liaison: &str,
+    handles: &[String],
+    field: &str,
+    limits: Limits,
+    now: i64,
+) -> Result<(Vec<Taken>, Option<String>), Refusal> {
     if handles.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let refused = |code: &'static str| Refusal { code, field: Some(field.to_owned()) };
     let limits = limits.effective();
@@ -129,9 +138,12 @@ pub(crate) fn take(factory: &Factory, record: &Record, handles: &[String], field
     }
     let contents: Vec<Vec<u8>> = files.iter().map(|(_, bytes)| bytes.clone()).collect();
     let names: String = files.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join("\n");
-    if crate::pipes::agents::secrets_in(factory, &names, &contents).is_some() {
-        return Err(refused("secret"));
-    }
+    let ungiven = match crate::pipes::agents::secrets_in(factory, Some(liaison), &names, &contents) {
+        crate::pipes::agents::Scan::Clean => None,
+        crate::pipes::agents::Scan::Secrets(_) => return Err(refused("secret")),
+        crate::pipes::agents::Scan::Ungiven(secrets) => Some(secrets),
+        crate::pipes::agents::Scan::Locked => return Err(refused("secrets_locked")),
+    };
     let store = store(factory, &record.id);
     crate::remote::private_dir(&store).map_err(|_| refused("not_kept"))?;
     let mut taken = Vec::new();
@@ -144,7 +156,7 @@ pub(crate) fn take(factory: &Factory, record: &Record, handles: &[String], field
         }
         taken.push(Taken { name, file, size: bytes.len() as u64, image });
     }
-    Ok(taken)
+    Ok((taken, ungiven))
 }
 
 /// Keeps `files` as report `report`'s, in place of any it had.

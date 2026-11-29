@@ -659,6 +659,14 @@ impl Agent {
                 *user = user.for_model();
             }
         }
+        // A value put in the vault after it was said goes hidden from then
+        // on, in this copy only: the conversation keeps what tools ran with.
+        if let Some(secrets) = &self.secrets {
+            let hide = secrets.redaction.current();
+            for message in &mut messages {
+                hide.redact_message(message);
+            }
+        }
         Ok(LlmContext {
             system_prompt: Some(self.state.system_prompt.clone()),
             messages,

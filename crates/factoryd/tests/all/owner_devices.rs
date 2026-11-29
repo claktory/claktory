@@ -1639,28 +1639,6 @@ async fn a_device_that_signed_in_since_it_connected_is_asked_once_to_connect_aga
     assert!(!matches!(&answer, Body::Error(error) if error.message == not_signed_in.1), "{answer:?}");
 }
 
-/// The Windows app's token signs this Claktory in only while it
-/// has never been signed in, by what it keeps: not after a sign-in, nor
-/// after the sign-out that follows.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_windows_app_signs_in_only_a_claktory_never_signed_in() {
-    let dir = temp_dir();
-    let instance = Instance::start(&dir).await;
-    let (addr, studio) = open(&dir, &instance.url).await;
-    let sign_in_asked = Request::AccountSignIn(v1::AccountSignIn { email: "matt@example.com".into() });
-    let send = Request::SendMessage(v1::SendMessage::default());
-    let pairing = Request::CreatePairing(v1::CreatePairing::default());
-    assert!(factoryd::authority::local_may_for_tests(&studio, &sign_in_asked));
-    assert!(factoryd::authority::local_may_for_tests(&studio, &send));
-    assert!(!factoryd::authority::local_may_for_tests(&studio, &pairing));
-    let (mut mac, _, _) = Client::connect(addr).await;
-    sign_in(&mut mac, &instance, "matt@example.com").await;
-    assert!(!factoryd::authority::local_may_for_tests(&studio, &sign_in_asked));
-    mac.ok(Request::AccountSignOut(v1::AccountSignOut {})).await;
-    assert!(!factoryd::authority::local_may_for_tests(&studio, &sign_in_asked), "signed out, but signed in before");
-    assert!(factoryd::authority::local_may_for_tests(&studio, &send));
-}
-
 /// A secret, so this Claktory has a vault to seal.
 fn a_secret() -> Request {
     Request::CreateSecret(v1::CreateSecret {
@@ -1889,4 +1867,93 @@ async fn account_authorize_says_why_it_ended_with_its_own_code_and_what_to_do() 
         ]
     );
     assert!(joins.iter().all(|record| record.server_join.as_ref().is_some_and(|join| !join.name.is_empty())), "what it called itself: {joins:?}");
+}
+
+/// The Windows app on this computer: a Hello on the loopback port with the
+/// app's token, held to what Claktory on Windows may do.
+async fn windows_app(addr: std::net::SocketAddr, factory: &factoryd::Factory) -> Client {
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    factory.set_app_token_for_test(TOKEN);
+    let mut app = Client::open(addr).await;
+    let hello =
+        v1::Hello { protocol_version: PROTOCOL_VERSION, client_version: "windows test".into(), token: TOKEN.into(), ..Default::default() };
+    app.send(v1::ClientMessage { id: 1, body: Some(Request::Hello(hello)) }).await;
+    let Some(Body::Welcome(_)) = app.receive().await.body else { panic!("expected welcome") };
+    let Some(Body::Workspace(_)) = app.receive().await.body else { panic!("expected the workspace") };
+    app
+}
+
+const ONLY_THE_SAME_ACCOUNT: &str =
+    "This PC can sign in again only to matt@example.com, the account it was signed in to. If that account's email changed, sign in on your phone, tablet or Mac.";
+
+fn signed_in_ms(dir: &Path) -> i64 {
+    let text = std::fs::read_to_string(dir.join("home/account/account.json")).expect("account.json");
+    serde_json::from_str::<serde_json::Value>(&text).expect("json")["signed_in_ms"].as_i64().unwrap_or_default()
+}
+
+/// A Claktory whose only computer is a Windows PC, whose app can't Allow:
+/// past the first device's window, the person removes the device they lost
+/// and signs in again on the PC, to the same account, and the phone that
+/// waited is in at once, as the first. The PC signs in again to no other
+/// account, and what it removes or signs out of, every device hears of.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_windows_pc_lets_a_waiting_device_in_by_signing_in_again_to_its_own_account() {
+    let dir = temp_dir();
+    let instance = Instance::start(&dir).await;
+    let (addr, factory, mut client, mut view, local) = signed_in_at(&dir, &instance).await;
+    let account = account_id(&dir);
+    let mut app = windows_app(addr, &factory).await;
+
+    // The first phone is in at once, and then lost.
+    let lost = new_device().await;
+    let (mut lost_app, answer) = knock(&local, &lost, "", &assertion(&instance, &account, &lost)).await;
+    let lost_id = welcomed(&mut lost_app, answer).await.device_id;
+    drop(lost_app);
+
+    // Half an hour on, a new phone waits for an Allow no one can give.
+    factoryd::age_account_sign_in_for_tests(&factory, Duration::from_secs(31 * 60));
+    let phone = new_device().await;
+    let (_, answer) = knock(&local, &phone, "", &assertion(&instance, &account, &phone)).await;
+    assert!(matches!(answer, Body::PairingPending(_)), "{answer:?}");
+
+    // The PC removes the lost one, and says so.
+    app.ok(Request::UnpairDevice(v1::UnpairDevice { device_id: lost_id })).await;
+    view.follow(&mut client, |view| view.workspace.alerts.iter().any(|alert| alert.title.contains("” was removed on "))).await;
+    // Still past the window: it waits.
+    let (_, answer) = knock(&local, &phone, "", &assertion(&instance, &account, &phone)).await;
+    assert!(matches!(answer, Body::PairingPending(_)), "{answer:?}");
+
+    // Never to another account, and nothing is sent for one.
+    let answer = app.request(Request::AccountSignIn(v1::AccountSignIn { email: "someone@example.com".into() })).await;
+    assert_eq!(refused(&answer.body), (ErrorCode::InvalidRequest, ONLY_THE_SAME_ACCOUNT.to_owned()));
+
+    // A device waiting from before, for this account.
+    let stranger = new_device().await;
+    let (_, answer) = knock(&local, &stranger, "", &assertion(&instance, &account, &stranger)).await;
+    assert!(matches!(answer, Body::PairingPending(_)), "{answer:?}");
+
+    // Signed in again, to its own account: the window opens again, and the
+    // phone that waited is in at once; one showing another account's
+    // sign-in now isn't.
+    let before = signed_in_ms(&dir);
+    sign_in(&mut app, &instance, "matt@example.com").await;
+    assert!(signed_in_ms(&dir) > before);
+    assert_eq!(account_id(&dir), account);
+    let (_, answer) = knock(&local, &stranger, "", &assertion(&instance, "someone-else", &stranger)).await;
+    assert_eq!(refused(&answer).0, ErrorCode::OtherAccount);
+    let (mut phone_app, answer) = knock(&local, &phone, "", &assertion(&instance, &account, &phone)).await;
+    let welcome = welcomed(&mut phone_app, answer).await;
+    assert_eq!(welcome.confirm_by_ms, 0, "it's the owner's");
+
+    // Signed out from the PC, every device hears of it; and it signs in
+    // again only to the account it was signed in to.
+    app.ok(Request::AccountSignOut(v1::AccountSignOut {})).await;
+    view.follow(&mut client, |view| {
+        view.workspace.alerts.iter().any(|alert| alert.title.ends_with(" signed out of your Claktory account"))
+    })
+    .await;
+    let answer = app.request(Request::AccountSignIn(v1::AccountSignIn { email: "someone@example.com".into() })).await;
+    assert_eq!(refused(&answer.body), (ErrorCode::InvalidRequest, ONLY_THE_SAME_ACCOUNT.to_owned()));
+    sign_in(&mut app, &instance, "matt@example.com").await;
+    assert_eq!(account_id(&dir), account);
 }

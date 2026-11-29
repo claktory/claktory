@@ -345,3 +345,62 @@ async fn a_first_save_and_a_new_choice_say_only_what_changed() {
     let changed = records.iter().find(|record| record.title == "You changed the report type \u{201C}Recipe\u{201D}").expect("the edit");
     assert!(!changed.widens, "a choice carries no words of theirs");
 }
+
+/// While the person's secrets are locked, Claktory can't tell a value of
+/// theirs in a report, so none is forwarded: it's refused for the locked
+/// secrets and kept as refused. Once they're open, the same report goes.
+#[tokio::test]
+async fn a_report_while_the_persons_secrets_are_locked_is_refused_until_theyre_open() {
+    let (factory, mut client, mut view, first, _second) = setup().await;
+    factory.set_vault_passphrase_cost("argon2id m=1024 t=1 p=1");
+    let key = crate::pipes::recovery_key(&mut client, &mut view).await;
+    apply_request(&mut client, &mut view, forward(&first, "ingrid", &["task_request"])).await;
+    view.follow(&mut client, |view| view.agent("ingrid").reads_reports).await;
+    let task = serde_json::json!({"title": "Translate the page", "needed": "In Italian", "priority": "high", "due": "2026-12-01"});
+
+    factory.lock_vault_for_test();
+    let locked = later(&mut client, &mut view, "scout", "handoff_submit", &submit(&first, "task_request", task.clone())).await;
+    let page = list(&mut client, &mut view, &first).await;
+
+    assert_eq!(locked, "refused: secrets_locked");
+    assert!(page.reports.iter().any(|report| report.refused_code == "secrets_locked"), "{page:?}");
+    assert!(
+        page.reports.iter().all(|report| report.state() != v1::PipeReportState::New),
+        "a report was forwarded while the secrets were locked: {page:?}"
+    );
+
+    crate::pipes::open_secrets(&mut client, &mut view, &key).await;
+    let again = serde_json::json!({"pipe": first, "type": "task_request", "fields": task, "token": "after-open"}).to_string();
+    let said = later(&mut client, &mut view, "scout", "handoff_submit", &again).await;
+    assert!(said.starts_with("accepted #"), "{said}");
+}
+
+/// A report holding a value of the vault's, which no liaison is given, is
+/// answered exactly as a clean one is, and waits for the person, who's told
+/// which secret it holds: a refusal would tell the other side which of its
+/// guesses is a value.
+#[tokio::test]
+async fn a_report_holding_a_secret_is_answered_as_a_clean_one_and_waits_for_the_person() {
+    let (_factory, mut client, mut view, first, _second) = setup().await;
+    let secret = v1::CreateSecret {
+        name: "PIN".into(),
+        entries: vec![v1::SecretEntry { variable: "PIN".into(), value: "4821".into(), file: false }],
+        ..Default::default()
+    };
+    apply_request(&mut client, &mut view, Request::CreateSecret(secret)).await;
+    apply_request(&mut client, &mut view, forward(&first, "ingrid", &["task_request"])).await;
+    view.follow(&mut client, |view| view.agent("ingrid").reads_reports).await;
+    let task = |needed: &str| serde_json::json!({"title": "Open the door", "needed": needed, "priority": "high", "due": "2026-12-01"});
+
+    let clean = later(&mut client, &mut view, "scout", "handoff_submit", &submit(&first, "task_request", task("Is it 4822"))).await;
+    let holding = later(&mut client, &mut view, "scout", "handoff_submit", &submit(&first, "task_request", task("Is it 4821"))).await;
+    let status = later(&mut client, &mut view, "scout", "handoff_status", &serde_json::json!({"pipe": first}).to_string()).await;
+    let page = list(&mut client, &mut view, &first).await;
+
+    assert_eq!((clean.as_str(), holding.as_str()), ("accepted #1", "accepted #2"));
+    assert_eq!(status, "#1: new\n#2: new");
+    let held = page.reports.iter().find(|report| report.number == 2).expect("the report holding it");
+    assert_eq!((held.state(), held.refused_code.as_str(), held.refused_field.as_str()), (v1::PipeReportState::Waiting, "secret", "PIN"));
+    let clean = page.reports.iter().find(|report| report.number == 1).expect("the clean one");
+    assert_eq!(clean.state(), v1::PipeReportState::New);
+}

@@ -195,6 +195,15 @@ pub fn refusal(refused: bool, message: String) -> Error {
     if refused { Error::Models { code: crate::errors::REFUSED, message } } else { Error::Other(message) }
 }
 
+/// The names of the fields a token endpoint's answer lacks: `texts` absent
+/// or empty, `numbers` absent or not a number. Only their names, since what
+/// the answer does hold is tokens, which never go into an error or the log.
+pub(crate) fn missing_fields<'a>(answer: &serde_json::Value, texts: &[&'a str], numbers: &[&'a str]) -> Vec<&'a str> {
+    let texts = texts.iter().filter(|name| answer[**name].as_str().is_none_or(str::is_empty));
+    let numbers = numbers.iter().filter(|name| answer[**name].as_f64().is_none());
+    texts.chain(numbers).copied().collect()
+}
+
 pub trait OAuthFlow: Send + Sync {
     fn name(&self) -> &str;
     fn is_subscription(&self) -> bool;

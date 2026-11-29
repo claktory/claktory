@@ -98,14 +98,15 @@ async fn the_windows_apps_token_uses_claktory_but_never_the_boundary_set() {
     let local = devices.iter().find(|device| device["local"] == true).expect("this computer's app");
     assert!(local.get("account_key").is_none_or(|key| key == ""), "{local}");
 
-    // Once the person signed in elsewhere, signing in is theirs.
+    // Once signed in, it signs in again only to that account.
     let (mut mac, _, _) = Client::connect(addr).await;
     sign_in(&mut mac, &instance, "matt@example.com").await;
     let (mut app, _) = hello(addr, windows).await;
     let answer = app.request(Request::AccountSignIn(v1::AccountSignIn { email: "someone@example.com".into() })).await;
-    assert_eq!(refused(&answer.body), (ErrorCode::PersonOnly, NOT_ON_WINDOWS.to_owned()));
-    let answer = app.request(Request::AccountSignOut(v1::AccountSignOut {})).await;
-    assert_eq!(refused(&answer.body).0, ErrorCode::PersonOnly);
+    assert_eq!(
+        refused(&answer.body),
+        (ErrorCode::InvalidRequest, "This PC can sign in again only to matt@example.com, the account it was signed in to. If that account's email changed, sign in on your phone, tablet or Mac.".to_owned())
+    );
     // The person's own app still may.
     let answer = mac.request(Request::ShowRecoveryKey(v1::ShowRecoveryKey::default())).await;
     assert!(!matches!(&answer.body, Body::Error(error) if error.code() == ErrorCode::PersonOnly), "{:?}", answer.body);

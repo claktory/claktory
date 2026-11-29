@@ -5998,6 +5998,8 @@ class Backend implements AppViewTransport {
       case ServerMessage_Body.addDeviceRequested:
       // DiffReviewFile's answer, to the asker (a reworked file under review).
       case ServerMessage_Body.reviewFileDiff:
+      // ResolveAgentPaths' answer, to the asker: which paths are files.
+      case ServerMessage_Body.agentPaths:
         _pending.remove(message.replyTo.toInt())?.complete(message);
       case ServerMessage_Body.deviceVouched:
         // VouchDevice's answer, to this app only (#529).

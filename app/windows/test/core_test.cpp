@@ -12,6 +12,7 @@
 #include "core/json.h"
 #include "core/command_line.h"
 #include "core/launcher_plan.h"
+#include "core/links.h"
 #include "core/window_geometry.h"
 
 using claktory::ConnectionStore;
@@ -424,6 +425,47 @@ void LauncherDeletesOnlyVersionsNeitherPointerNames() {
   CHECK(stale.empty());
 }
 
+void OnlyTheAppsLinksAreTaken() {
+  CHECK(claktory::IsAppLink("claktory://add?code=factory%3A%2F%2F%3Ft%3Dab"));
+  CHECK(claktory::IsAppLink("claktory-dev://add?code=x"));
+  CHECK(claktory::IsAppLink("claktory-debug://add?code=x"));
+  CHECK(claktory::IsAppLink("factory://?t=ab&e=cd"));
+  // Windows hands the scheme over as it was typed.
+  CHECK(claktory::IsAppLink("Claktory://add?code=x"));
+  // Toast starts, paths, other schemes and look-alikes aren't links.
+  CHECK(!claktory::IsAppLink("-Embedding"));
+  CHECK(!claktory::IsAppLink("C:\\Users\\a\\claktory.txt"));
+  CHECK(!claktory::IsAppLink("https://claktory.com/pair#t=ab"));
+  CHECK(!claktory::IsAppLink("claktoryx://add"));
+  CHECK(!claktory::IsAppLink("claktory"));
+  CHECK(!claktory::IsAppLink(""));
+  // A space, a control character or a byte past ASCII: not as a browser
+  // hands a link over.
+  CHECK(!claktory::IsAppLink("claktory://add?code=a b"));
+  CHECK(!claktory::IsAppLink("claktory://add?code=a\nb"));
+  CHECK(!claktory::IsAppLink("claktory://add?code=\xc3\xa9"));
+  // As long as the app takes, and no longer.
+  std::string longest = "claktory://add?code=";
+  longest.append(claktory::kLinkMaxLength - longest.size(), 'a');
+  CHECK(claktory::IsAppLink(longest));
+  CHECK(!claktory::IsAppLink(longest + "a"));
+  auto links = claktory::AppLinks(
+      {"-Embedding", "claktory://add?code=1", "x", "factory://?t=2"});
+  CHECK(links.size() == 2 && links[0] == "claktory://add?code=1" &&
+        links[1] == "factory://?t=2");
+}
+
+void AStartFromALinkCarriesNothingElse() {
+  // `claktory:x" --after "123`, handed to the open command unencoded.
+  std::vector<std::string> injected = {"claktory:x", "--after", "123"};
+  auto links = claktory::AppLinks(injected);
+  CHECK(links.size() == 1 && links[0] == "claktory:x");
+  CHECK(claktory::NonLinkArguments(injected).empty());
+  // Without a link, the arguments are the app's.
+  auto own = claktory::NonLinkArguments({"--after", "123", "-Embedding"});
+  CHECK(own.size() == 3 && own[0] == "--after" && own[2] == "-Embedding");
+}
+
 }  // namespace
 
 int main() {
@@ -449,6 +491,8 @@ int main() {
   TheAppFindsItsLauncherTwoFoldersUp();
   CommandLinesQuoteAsWindowsReadsThem();
   LauncherDeletesOnlyVersionsNeitherPointerNames();
+  OnlyTheAppsLinksAreTaken();
+  AStartFromALinkCarriesNothingElse();
   std::printf("%d checks, %d failed\n", checks, failures);
   return failures == 0 ? 0 : 1;
 }

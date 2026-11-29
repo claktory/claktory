@@ -115,6 +115,11 @@ struct Saved {
     /// When it last signed in (the code was given), in ms since 1970; 0 for
     /// a sign-in from before this was kept, which is never new.
     signed_in_ms: i64,
+    /// The account and email it was last signed in with, kept across
+    /// sign-outs: the Windows app signs it in again only to that account
+    /// (`windows_app_may_sign_in_to`).
+    last_account_id: String,
+    last_email: String,
     /// The move epoch (`<home>/move-epoch`, #217) its token and backend key
     /// were last changed for: a Claktory that moved here changes them once
     /// (`after_move`), so the copy it moved from can't use them.
@@ -238,6 +243,8 @@ struct Pending {
     /// code: AccountAuthorize, or a code the account answered with
     /// `authorization_pending`.
     approval: Option<Approval>,
+    /// The only account it may end signed in to, by id; empty for any.
+    only_account: String,
 }
 
 /// A request to join the account waiting for the person's approval, polled
@@ -973,6 +980,9 @@ impl State {
         let (email, service) = match inner.pending.as_ref().filter(|_| !switching) {
             Some(pending) => (pending.start.email.clone(), pending.service.clone()),
             None if saved.signed_in() => (saved.email.clone(), saved.service.clone()),
+            // Signed out on Windows, the account it signs in to again
+            // (`windows_app_may_sign_in_to`), for the app to fill in.
+            None if cfg!(windows) => (saved.last_email.clone(), configured_service(config)),
             None => (String::new(), configured_service(config)),
         };
         // Cleaned as read: one kept before names were cleaned may hide characters.
@@ -1165,10 +1175,19 @@ fn changed(factory: &Factory) {
 
 /// AccountSignIn: emails a code. Signing in again while signed in (another
 /// email, or after a removal) replaces the sign-in once the code is given.
-pub(crate) async fn sign_in(factory: &Arc<Factory>, email: &str) -> Result<(), RequestError> {
+pub(crate) async fn sign_in(factory: &Arc<Factory>, email: &str, by: SignInBy) -> Result<(), RequestError> {
     let config = enabled(factory)?;
     let Some(email) = api::normalize_email(email) else {
         return Err(refused(ErrorCode::InvalidRequest, "Enter an email address, like you@example.com."));
+    };
+    let only_account = match by {
+        SignInBy::Person => String::new(),
+        SignInBy::WindowsApp => match windows_app_may_sign_in_to(factory) {
+            WindowsAppSignIn::Any => String::new(),
+            WindowsAppSignIn::Only { account_id, email: kept } if api::normalize_email(&kept).as_deref() == Some(email.as_str()) => account_id,
+            WindowsAppSignIn::Only { email: kept, .. } => return Err(only_the_same_account(&kept)),
+            WindowsAppSignIn::None => return Err(only_the_same_account("")),
+        },
     };
     let account = &factory.account;
     let _busy = account.busy.lock().await;
@@ -1182,7 +1201,56 @@ pub(crate) async fn sign_in(factory: &Arc<Factory>, email: &str) -> Result<(), R
         version: crate::update::VERSION.to_owned(),
         platform: platform(),
     };
-    send_code(factory, &service, &service_key, key_from, &verifying, start).await
+    send_code(factory, &service, &service_key, key_from, &verifying, start, only_account).await
+}
+
+/// Who asks to sign in: the person (a paired device, or this Mac's app), or
+/// the Windows app, whose token the same user's programs can read too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SignInBy {
+    Person,
+    WindowsApp,
+}
+
+/// Which accounts the Windows app may sign this Claktory in to.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WindowsAppSignIn {
+    /// Any: it has never been signed in, so this is the person setting it
+    /// up.
+    Any,
+    /// Only the one it was signed in to, again: an agent driving the app
+    /// could otherwise sign it in to an outside account, whose device would
+    /// then join as its first.
+    Only { account_id: String, email: String },
+    /// None: it was signed in before, to an account it didn't keep.
+    None,
+}
+
+/// What the Windows app's sign-in is refused with, for another account
+/// than `email`'s.
+fn only_the_same_account(email: &str) -> RequestError {
+    let why = if email.is_empty() {
+        "This PC can sign in again only to the account it was signed in to.".to_owned()
+    } else {
+        format!(
+            "This PC can sign in again only to {email}, the account it was signed in to. If that account's email changed, sign in on your phone, tablet or Mac."
+        )
+    };
+    refused(ErrorCode::InvalidRequest, why)
+}
+
+pub(crate) fn windows_app_may_sign_in_to(factory: &Factory) -> WindowsAppSignIn {
+    if never_signed_in(factory) {
+        return WindowsAppSignIn::Any;
+    }
+    let inner = factory.account.lock();
+    let saved = &inner.saved;
+    let (account_id, email) =
+        if saved.account_id.is_empty() { (&saved.last_account_id, &saved.last_email) } else { (&saved.account_id, &saved.email) };
+    if account_id.is_empty() {
+        return WindowsAppSignIn::None;
+    }
+    WindowsAppSignIn::Only { account_id: account_id.clone(), email: email.clone() }
 }
 
 /// The service to sign in at, as `config` says, with its key checked
@@ -1224,6 +1292,7 @@ async fn send_code(
     key_from: Option<i64>,
     verifying: &VerifyingKey,
     mut start: SignInStart,
+    only_account: String,
 ) -> Result<(), RequestError> {
     let account = &factory.account;
     let mut asked = account.call(service, Some(verifying), "POST", "/v1/sign-in/start", &start, None).await;
@@ -1260,6 +1329,7 @@ async fn send_code(
                 from => from,
             },
             approval: None,
+            only_account,
         });
     }
     account.save();
@@ -1279,7 +1349,7 @@ pub(crate) async fn resend(factory: &Arc<Factory>) -> Result<(), RequestError> {
     let Some(verifying) = api::verifying_key(&pending.service_key) else {
         return Err(refused(ErrorCode::Internal, "The service's key is unreadable."));
     };
-    send_code(factory, &pending.service, &pending.service_key, pending.key_from, &verifying, pending.start).await
+    send_code(factory, &pending.service, &pending.service_key, pending.key_from, &verifying, pending.start, pending.only_account).await
 }
 
 /// AccountSignInCancel (V6): drops the sign-in waiting for its code; the
@@ -1380,6 +1450,7 @@ pub(crate) async fn authorize(factory: &Arc<Factory>, email: &str) -> Result<(),
             expires_ms: now_ms() + started.expires_in.clamp(1, APPROVAL_LONGEST) * 1000,
             code_from: String::new(),
             approval: Some(Approval::new(started.interval)),
+            only_account: String::new(),
         });
     }
     account.save();
@@ -1564,6 +1635,14 @@ pub fn apps_connected_for_tests(factory: &Factory) -> usize {
     factory.clients()
 }
 
+/// Tests only: its sign-in happened `ago` earlier than it did, as if that
+/// much time had passed since.
+#[cfg(feature = "test-hooks")]
+pub fn age_sign_in_for_tests(factory: &Factory, ago: Duration) {
+    let mut inner = factory.account.lock();
+    inner.saved.signed_in_ms -= ago.as_millis() as i64;
+}
+
 /// Tests only: this Claktory's backend key, public half.
 #[cfg(feature = "test-hooks")]
 pub fn backend_key_for_tests(factory: &Factory) -> VerifyingKey {
@@ -1626,8 +1705,8 @@ pub(crate) fn allowed_device_word(factory: &Factory, account_key: Option<&str>, 
 /// Whether this Claktory has never been signed in to an account, by what it
 /// keeps (not by whether it's signed in now): no sign-in time kept (a
 /// sign-out keeps it), no check-in ever made, and no sign-out still to tell
-/// a service of. The Windows app's token signs in only then
-/// (`authority::Class::LocalBeforeFirstSignIn`).
+/// a service of. The Windows app's token signs in to any account only then
+/// (`windows_app_may_sign_in_to`).
 pub(crate) fn never_signed_in(factory: &Factory) -> bool {
     let inner = factory.account.lock();
     let saved = &inner.saved;
@@ -1745,6 +1824,37 @@ async fn complete(
     let Some(share) = ephemeral.open(&signed_in.sealed_share, &signed_in.claktory_id, signed_in.epoch) else {
         return Err(sign_in_error(&pending.service, Failure::Unreachable("a share that doesn't open".to_owned())));
     };
+    if !pending.only_account.is_empty() && signed_in.account_id != pending.only_account {
+        let signed_in_now = {
+            let mut inner = account.lock();
+            inner.pending = None;
+            inner.saved.signed_in()
+        };
+        tracing::warn!("refused a sign-in from the Windows app to another account than this Claktory's");
+        // The other account's sign-in ends at the service too. Signed in
+        // here meanwhile, the backend key stays: that sign-in uses it.
+        if !signed_in_now {
+            let (_, key) = account.identity()?;
+            let out = SigningOut {
+                service: pending.service.clone(),
+                service_key: signed_in.service_key.clone(),
+                machine_token: signed_in.machine_token.clone(),
+                backend_key: hex(key.as_bytes()),
+                since_ms: now_ms(),
+                tries: 0,
+            };
+            if !account.tell_signed_out(&out).await {
+                tracing::warn!("couldn't end the other account's sign-in at the service");
+            }
+            account.new_key();
+        }
+        changed(factory);
+        let kept = match windows_app_may_sign_in_to(factory) {
+            WindowsAppSignIn::Only { email, .. } => email,
+            WindowsAppSignIn::Any | WindowsAppSignIn::None => String::new(),
+        };
+        return Err(only_the_same_account(&kept));
+    }
     let local = account.local_share()?;
     // The vault's account protector from before, if it's locked: its share
     // is the last epoch's, which the new token may ask for once.
@@ -1758,6 +1868,8 @@ async fn complete(
         inner.saved.service_key_from = pending.key_from;
         inner.saved.account_id = signed_in.account_id.clone();
         inner.saved.email = signed_in.email.clone();
+        inner.saved.last_account_id = signed_in.account_id.clone();
+        inner.saved.last_email = signed_in.email.clone();
         inner.saved.machine_token = signed_in.machine_token.clone();
         inner.saved.epoch = signed_in.epoch;
         // Signing in again signs out the app vouched for before.
@@ -1831,8 +1943,9 @@ async fn complete(
 /// work for anyone holding a copy. When it can't be reached, it's told
 /// later (`tell_sign_outs`), and the app says so meanwhile. Here it signs
 /// out either way, with a new backend key for the next sign-in. An open
-/// vault opens by itself again, with a key on disk.
-pub(crate) async fn sign_out(factory: &Arc<Factory>) -> Result<(), RequestError> {
+/// vault opens by itself again, with a key on disk. Answers whether it was
+/// signed in.
+pub(crate) async fn sign_out(factory: &Arc<Factory>) -> Result<bool, RequestError> {
     enabled(factory)?;
     let account = &factory.account;
     let _busy = account.busy.lock().await;
@@ -1848,6 +1961,7 @@ pub(crate) async fn sign_out(factory: &Arc<Factory>) -> Result<(), RequestError>
             tries: 0,
         })
     };
+    let was_signed_in = out.is_some();
     if let Some(mut out) = out {
         let (_, key) = account.identity()?;
         out.backend_key = hex(key.as_bytes());
@@ -1866,6 +1980,10 @@ pub(crate) async fn sign_out(factory: &Arc<Factory>) -> Result<(), RequestError>
         inner.pending = None;
         inner.problem.clear();
         let saved = &mut inner.saved;
+        if !saved.account_id.is_empty() {
+            saved.last_account_id = saved.account_id.clone();
+            saved.last_email = saved.email.clone();
+        }
         for field in [&mut saved.service, &mut saved.service_key, &mut saved.account_id, &mut saved.email, &mut saved.machine_token] {
             field.clear();
         }
@@ -1883,7 +2001,7 @@ pub(crate) async fn sign_out(factory: &Arc<Factory>) -> Result<(), RequestError>
     // Devices let in through the account are turned away (row 713), each
     // after the answer it's being sent.
     factory.account_open();
-    Ok(())
+    Ok(was_signed_in)
 }
 
 /// How long after `tries` failed tries a sign-out is sent again: a minute,

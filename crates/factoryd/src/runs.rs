@@ -166,7 +166,7 @@ impl Factory {
         for (agent, task) in self.store.running_tasks()? {
             if task.lost() {
                 let kept = task.clone();
-                let done = task.lost_end(&self.redaction);
+                let done = task.lost_end(&self.redaction_for(&agent));
                 if let Err(error) = self.store.end_task(&agent, &done) {
                     tracing::error!(%agent, task = %done.id, %error, "could not record the end of a background task");
                 }
@@ -226,7 +226,7 @@ impl Factory {
         });
         for (agent, task) in watched {
             let factory = Arc::downgrade(self);
-            let redaction = self.redaction.clone();
+            let redaction = self.redaction_for(&agent);
             tokio::spawn(async move {
                 let done = task.wait_detached(&redaction).await;
                 if let Some(factory) = factory.upgrade() {

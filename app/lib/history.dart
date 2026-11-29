@@ -163,7 +163,7 @@ class AgentHistory extends ChangeNotifier {
     _places = places..changes.addListener(_changed);
     _back.clear();
     _forward.clear();
-    _here = _Step(places.read());
+    _here = workspace.received ? _Step(places.read()) : null;
     notifyListeners();
   }
 
@@ -298,6 +298,12 @@ class AgentHistory extends ChangeNotifier {
     _settling = null;
     final places = _places;
     if (places == null) return;
+    // Until the workspace is here, the window shows nothing to go back to:
+    // what it shows once it is starts the history.
+    if (!workspace.received) {
+      _here = null;
+      return;
+    }
     final now = places.read();
     final here = _here;
     final restoring = _restoring;

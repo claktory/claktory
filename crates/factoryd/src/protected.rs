@@ -398,6 +398,7 @@ pub(crate) fn view(factory: &Factory, config: &Config) -> Vec<v1::ProtectedPlace
                 text: text_words,
                 agent_id: agent,
                 root: text,
+                needs_you_since_ms: 0,
             }
         })
         .collect()

@@ -164,7 +164,8 @@ async fn pasted_input_and_exchange_failures_use_pis_texts() {
     );
     let invalid = login_error(&flow, &bare()).await;
     assert!(
-        invalid.starts_with(&format!("Token exchange returned invalid JSON. url={}; body={{not json; details=Error: ", flow.token_url)),
+        invalid.starts_with(&format!("Token exchange returned invalid JSON. url={}; details=Error: ", flow.token_url))
+            && !invalid.contains("{not json"),
         "{invalid}"
     );
 }
@@ -210,7 +211,22 @@ async fn refresh_rotates_the_credential_five_minutes_early_and_reports_failures(
     );
     let invalid = flow.refresh(stale, CancellationToken::new()).await.unwrap_err().to_string();
     assert!(
-        invalid.starts_with(&format!("Anthropic token refresh returned invalid JSON. url={}; body=nope; details=Error: ", flow.token_url)),
+        invalid.starts_with(&format!("Anthropic token refresh returned invalid JSON. url={}; details=Error: ", flow.token_url))
+            && !invalid.contains("nope"),
         "{invalid}"
     );
+}
+
+/// An answer to a refresh without one of its fields names the missing
+/// field, never what the answer holds: its access token would land in the
+/// error and the log.
+#[tokio::test]
+async fn a_refresh_answer_missing_a_field_names_it_and_holds_no_token() {
+    const ACCESS: &str = "sk-ant-oat01-Zt4Wq9LmR2xKv7Bn5Hc8Jd3Fs6Gy1Pa0";
+    let server = serve(vec![served_json(200, json!({"access_token": ACCESS, "expires_in": 3600}))]).await;
+    let flow = flow(&server);
+    let stale = Credential::Oauth { access: "a1".into(), refresh: "r1".into(), expires: 0, account_id: None, extra: Default::default() };
+    let missing = flow.refresh(stale, CancellationToken::new()).await.unwrap_err().to_string();
+    assert!(missing.contains("refresh_token"), "{missing}");
+    assert!(!missing.contains(ACCESS) && !missing.contains(&ACCESS[..16]), "the error holds the access token: {missing}");
 }

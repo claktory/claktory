@@ -5,7 +5,7 @@
 
 use zeroize::Zeroizing;
 
-use super::{Value, too_short, too_short_warning, valid_variable};
+use super::{Short, Value, valid_variable};
 
 pub(crate) struct Parsed {
     /// In the order they appear; a variable set twice keeps its last value.
@@ -63,8 +63,8 @@ pub(crate) fn parse(text: &str) -> Parsed {
         let value = Zeroizing::new(value);
         if value.is_empty() {
             warnings.push(format!("{key} is empty."));
-        } else if too_short(&value) {
-            warnings.push(too_short_warning(key));
+        } else {
+            warnings.extend(Short::of(&value).warning(key));
         }
         if let Some(earlier) = values.iter_mut().find(|earlier| earlier.variable == key) {
             warnings.push(format!("{key} is set twice; the last one is kept."));

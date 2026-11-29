@@ -141,6 +141,7 @@ pub(crate) fn keep(factory: &Factory, mut alert: v1::Alert) -> String {
     if alert.withheld {
         (alert.title, alert.text) = (String::new(), String::new());
     }
+    (alert.title, alert.text) = (factory.redaction.redact(&alert.title), factory.redaction.redact(&alert.text));
     let kept = factory.store.db().execute(
         "INSERT INTO alerts (id, agent, from_name, title, text, urgent, withheld, sent, seq, device_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![

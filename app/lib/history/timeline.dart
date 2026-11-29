@@ -418,6 +418,14 @@ class HistoryLog {
     runs.insert(i, start, i < starts.length ? math.min(end, starts[i]) : end);
   }
 
+  /// Whether [node] was working at any time after [from] up to [to].
+  bool ranBetween(int node, double from, double to) {
+    final runs = _runs[node];
+    if (runs == null || runs.length == 0) return false;
+    final i = _upper(runs.starts, to) - 1;
+    return i >= 0 && runs.ends[i] > from;
+  }
+
   /// Whether [node] was working at [t].
   bool running(int node, double t) {
     final runs = _runs[node];

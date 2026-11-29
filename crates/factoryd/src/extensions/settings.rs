@@ -32,7 +32,10 @@ static MANIFEST: Manifest = Manifest {
     id: ID,
     name: "Settings",
     icon: "gauge",
+    #[cfg(target_os = "macos")]
     description: "Lets an admin agent read and change the settings Claktory keeps outside the settings file, as you would in Settings: advanced diagnostics, keeping this Mac awake, notifications, the checklist's intervals, panes, the voice model and the app dock.",
+    #[cfg(not(target_os = "macos"))]
+    description: "Lets an admin agent read and change the settings Claktory keeps outside the settings file, as you would in Settings: advanced diagnostics, notifications, the checklist's intervals, panes, the voice model and the app dock.",
     default_enabled: false,
     options: &[],
 };
@@ -58,8 +61,9 @@ impl Extension for Settings {
             return Vec::new();
         }
         let person = inner.config.person();
+        let awake = if cfg!(target_os = "macos") { " keeping this Mac awake," } else { "" };
         vec![PromptSection::static_text(format!(
-            "## Settings\n\nSome of Settings lives in factory.db, not the settings file: advanced diagnostics, keeping this Mac awake, notifications and each agent's Notify me, the checklist's intervals, the pane limit, the voice model and the app dock. Read and change those with the settings tool, never by editing the settings file or the database; change one only when {person} asks. Turning advanced diagnostics off deletes everything they kept: only when {person} explicitly asks.\n"
+            "## Settings\n\nSome of Settings lives in factory.db, not the settings file: advanced diagnostics,{awake} notifications and each agent's Notify me, the checklist's intervals, the pane limit, the voice model and the app dock. Read and change those with the settings tool, never by editing the settings file or the database; change one only when {person} asks. Turning advanced diagnostics off deletes everything they kept: only when {person} explicitly asks.\n"
         ))]
     }
 

@@ -93,8 +93,10 @@ class FormFrame extends StatelessWidget {
   final VoidCallback? onSubmit;
   final VoidCallback onCancel;
 
-  /// The cancel button's words, such as "Not now".
-  final String cancelLabel;
+  /// The cancel button's words, such as "Not now"; null for none, where
+  /// there's nothing to decide ("Can't use this link": only OK). Esc and a
+  /// click outside still close it.
+  final String? cancelLabel;
 
   /// A less common action, on the left of the buttons (e.g. delete).
   final Widget? secondary;
@@ -185,8 +187,10 @@ class FormFrame extends StatelessWidget {
                       Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Button(label: cancelLabel, onPressed: onCancel),
-                          const SizedBox(width: Space.s),
+                          if (cancelLabel case final cancelLabel?) ...[
+                            Button(label: cancelLabel, onPressed: onCancel),
+                            const SizedBox(width: Space.s),
+                          ],
                           Button(
                             label: submitLabel,
                             onPressed: onSubmit,
@@ -252,9 +256,10 @@ class FormFrame extends StatelessWidget {
       const SizedBox(height: Space.s),
       // Centred under it, as the permission sheets' Not now.
       if (secondary != null) Center(child: secondary),
-      Center(
-        child: QuietLink(label: cancelLabel, onTap: onCancel),
-      ),
+      if (cancelLabel case final cancelLabel?)
+        Center(
+          child: QuietLink(label: cancelLabel, onTap: onCancel),
+        ),
     ];
     // At the largest text sizes even the buttons may not fit: all of it
     // scrolls together then.
@@ -311,14 +316,17 @@ class FormFrame extends StatelessWidget {
               style: type.emphasis.copyWith(color: palette.text),
             ),
     );
-    final cancel = _BarButton(
-      label: cancelLabel,
-      onTap: !dirty
-          ? onCancel
-          : () async {
-              if (await confirmDiscard(context)) onCancel();
-            },
-    );
+    final cancelLabel = this.cancelLabel;
+    final Widget cancel = cancelLabel == null
+        ? const SizedBox.shrink()
+        : _BarButton(
+            label: cancelLabel,
+            onTap: !dirty
+                ? onCancel
+                : () async {
+                    if (await confirmDiscard(context)) onCancel();
+                  },
+          );
     final action = _BarButton(
       label: submitLabel,
       onTap: onSubmit,
@@ -334,7 +342,7 @@ class FormFrame extends StatelessWidget {
         // the bar does, in it or under it (Lucy: at AX5 it took a quarter
         // of the screen).
         final stacked =
-            !_fitsBar(context, cancelLabel, constraints.maxWidth / 4) ||
+            !_fitsBar(context, cancelLabel ?? '', constraints.maxWidth / 4) ||
             !_fitsBar(context, submitLabel, constraints.maxWidth / 4) ||
             (largeText(context) &&
                 !_titleFitsBar(context, type, constraints.maxWidth / 2));

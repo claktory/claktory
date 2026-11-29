@@ -1505,6 +1505,33 @@ pub(crate) struct Knock<'a> {
 /// the account alone, without Allow: the fresh server's case.
 pub const FIRST_DEVICE_WINDOW: Duration = Duration::from_secs(30 * 60);
 
+/// Whether a device signed in to this Claktory's account is in at once, as
+/// its first: within `FIRST_DEVICE_WINDOW` of this Claktory signing in, and
+/// while no other device is in (or, signed in with no code, the device that
+/// approved it, `Owner::first_device`).
+fn first_through_account(devices: &[Device], owner: Option<&Owner>, now: i64) -> bool {
+    let fresh = owner.is_some_and(|owner| owner.signed_in_ms > 0 && now - owner.signed_in_ms < FIRST_DEVICE_WINDOW.as_millis() as i64);
+    fresh
+        && owner
+            .and_then(|owner| owner.first_device)
+            .unwrap_or_else(|| !devices.iter().any(|device| !device.local && !device.endpoint_id.is_empty()))
+}
+
+/// Lets `device` in as the first through the account, from the tunnel's
+/// `endpoint_id`, for `account`; whatever it was waiting for goes.
+fn let_in_first(device: &mut Device, endpoint_id: &str, account: &str, now: i64) {
+    device.endpoint_id = endpoint_id.to_owned();
+    device.confirmed_as = account.to_owned();
+    device.allowed_ms = Some(now);
+    device.allowed_by = ALLOWED_BY_FIRST_DEVICE.to_owned();
+    device.allow_alert = true;
+    device.pending_endpoint_id.clear();
+    device.pending_kind = 0;
+    device.pending_since = None;
+    device.pending_signed_in = false;
+    device.code_expires = None;
+}
+
 /// This Claktory's account, for `admit`.
 pub(crate) struct Owner {
     pub account_id: String,
@@ -1845,6 +1872,7 @@ fn admit(
     // assertion on every Hello, since anything that borrows the device's
     // tunnel shares its key.
     if found.is_none() && pending.is_none() && !peer.endpoint_id.is_empty() {
+        let first = first_through_account(devices, owner, now);
         let mut known = false;
         for (index, device) in devices.iter_mut().enumerate().filter(|(_, device)| device.discovered && !device.local) {
             if device.endpoint_id == peer.endpoint_id {
@@ -1854,9 +1882,19 @@ fn admit(
                 }
             } else if device.endpoint_id.is_empty() && device.awaiting(now) && device.pending_endpoint_id == peer.endpoint_id {
                 known = true;
-                if signed_in {
-                    device.pending_kind = knock.kind.into();
-                    pending = Some(index);
+                match &shown {
+                    // Waiting since before this Claktory signed in again
+                    // (a Windows PC's way to let a device in): in, as the
+                    // first would be.
+                    Some(Ok(account)) if first => {
+                        let_in_first(device, &peer.endpoint_id, account, now);
+                        found = Some(index);
+                    }
+                    Some(Ok(_)) => {
+                        device.pending_kind = knock.kind.into();
+                        pending = Some(index);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1870,12 +1908,7 @@ fn admit(
         if found.is_none() && pending.is_none() {
             match &shown {
                 Some(Ok(account)) => {
-                    let fresh = owner
-                        .is_some_and(|owner| owner.signed_in_ms > 0 && now - owner.signed_in_ms < FIRST_DEVICE_WINDOW.as_millis() as i64);
-                    let first = fresh
-                        && owner
-                            .and_then(|owner| owner.first_device)
-                            .unwrap_or_else(|| !devices.iter().any(|device| !device.local && !device.endpoint_id.is_empty()));
+                    let first = first_through_account(devices, owner, now);
                     let name = own_name(knock.name);
                     let (id, name) = new_id(devices, if name.is_empty() { UNNAMED } else { &name });
                     let mut device = Device {
@@ -1888,11 +1921,7 @@ fn admit(
                         ..Device::default()
                     };
                     if first {
-                        device.endpoint_id.clone_from(&peer.endpoint_id);
-                        device.confirmed_as.clone_from(account);
-                        device.allowed_ms = Some(now);
-                        device.allowed_by = ALLOWED_BY_FIRST_DEVICE.to_owned();
-                        device.allow_alert = true;
+                        let_in_first(&mut device, &peer.endpoint_id, account, now);
                         found = Some(devices.len());
                     } else {
                         device.code_expires = Some(now + CODE_LIFETIME.as_millis() as i64);

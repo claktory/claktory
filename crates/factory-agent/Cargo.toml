@@ -41,6 +41,7 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 webpki-roots = "1"
 zeroize = "1"
+zxcvbn = { version = "3.1", default-features = false }
 
 # Agents' commands on Windows (src/windows): Job Objects, CreateProcessW with
 # an attribute list, DACLs, Known Folders. Already in the tree through tokio.

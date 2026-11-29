@@ -176,11 +176,18 @@ pub enum Class {
     /// The Windows app's token too (local, uncontained: §9's position B):
     /// everything an ordinary session needs.
     Local,
-    /// The Windows app's token only while this Claktory has never been
-    /// signed in (`account::never_signed_in`): the person signs in on
-    /// Windows by typing the emailed code (§9's onboarding). After the
-    /// first sign-in, the person's.
-    LocalBeforeFirstSignIn,
+    /// The Windows app's token signs in by typing the emailed code: to any
+    /// account while this Claktory has never been signed in (§9's
+    /// onboarding), and after that only to the account it was signed in to
+    /// (`account::windows_app_may_sign_in_to`), which the sign-in checks
+    /// before keeping it. Signing in again to the same account is how a
+    /// Windows-only person opens the first-device window again.
+    LocalSignIn,
+    /// The Windows app's token too, with an alert on every device
+    /// (`windows_app_did`): signing out and removing another device. They
+    /// take nothing but the person's own devices' reach, so an agent
+    /// driving the app gains nothing by them, and isn't silent.
+    LocalAlerted,
     /// The Windows app's token unless it approves (or answers) a proposal
     /// whose grants change a pipe's settings, which only the person may.
     LocalUnlessPipeGrant,
@@ -400,6 +407,7 @@ pub fn class(body: &Body) -> Class {
         | Body::SetFocusMode(_)
         | Body::SetFocusLayout(_)
         | Body::DiffReviewFile(_)
+        | Body::ResolveAgentPaths(_)
         | Body::WatchTranscript(_)
         | Body::DismissAllowNotice(_)
         | Body::SetSecretSites(_)
@@ -414,14 +422,13 @@ pub fn class(body: &Body) -> Class {
         Body::AccountSignIn(_)
         | Body::AccountVerify(_)
         | Body::AccountResend(_)
-        | Body::AccountSignInCancel(_) => Class::LocalBeforeFirstSignIn,
+        | Body::AccountSignInCancel(_) => Class::LocalSignIn,
+        Body::AccountSignOut(_) | Body::UnpairDevice(_) => Class::LocalAlerted,
         Body::CreatePairing(_)
-        | Body::UnpairDevice(_)
         | Body::WithdrawPairing(_)
         | Body::SetRemoteAccess(_)
         | Body::NewRecoveryKey(_)
         | Body::DeleteSealedCopy(_)
-        | Body::AccountSignOut(_)
         | Body::SetAccountService(_)
         | Body::ShowRecoveryKey(_)
         | Body::ApproveDevice(_)
@@ -490,8 +497,7 @@ pub fn class(body: &Body) -> Class {
 /// Claktory as it is now.
 pub(crate) fn local_may(factory: &crate::Factory, body: &Body) -> bool {
     match class(body) {
-        Class::Tool | Class::Local => true,
-        Class::LocalBeforeFirstSignIn => crate::account::never_signed_in(factory),
+        Class::Tool | Class::Local | Class::LocalSignIn | Class::LocalAlerted => true,
         Class::LocalUnlessPipeGrant => match body {
             Body::DecideProposal(decision) if decision.approve || decision.reply => {
                 // One that isn't a proposal is refused by its handler.
@@ -505,6 +511,17 @@ pub(crate) fn local_may(factory: &crate::Factory, body: &Body) -> bool {
         },
         Class::Person => false,
     }
+}
+
+/// Tells the person, on every device, what the Windows app did of
+/// `Class::LocalAlerted`: an alert in Needs you saying `what`, which names
+/// this Claktory, since it's read on other devices too.
+pub(crate) fn windows_app_did(factory: &crate::Factory, what: &str) {
+    let config = factory.lock().config.clone();
+    let settings = crate::notify::settings(factory);
+    let note = crate::notify::Note::new(v1::NotifyKind::Alert, "host".to_owned(), config.claktory_name());
+    let (_, delivered) = crate::notify::alert(factory, &config, &settings, note, what, "");
+    tracing::info!(?delivered, what, "told the person what the Windows app did");
 }
 
 /// Why the test person can't send something.
@@ -540,7 +557,7 @@ enum TestPersonRule {
 fn test_person_rule(body: &Body) -> TestPersonRule {
     use TestPersonRule::{ByCard, May, Refused, UnlessPipeGrant};
     match class(body) {
-        Class::Person | Class::LocalBeforeFirstSignIn => return Refused(BOUNDARY),
+        Class::Person | Class::LocalSignIn | Class::LocalAlerted => return Refused(BOUNDARY),
         Class::LocalUnlessPipeGrant => return UnlessPipeGrant,
         Class::Tool | Class::Local | Class::LocalUnlessBrowserCard => {}
     }
@@ -1274,7 +1291,10 @@ mod tests {
             Body::AccountResend(v1::AccountResend::default()),
             Body::AccountSignInCancel(v1::AccountSignInCancel::default()),
         ] {
-            assert_eq!(class(&body), Class::LocalBeforeFirstSignIn, "{body:?}");
+            assert_eq!(class(&body), Class::LocalSignIn, "{body:?}");
+        }
+        for body in [Body::AccountSignOut(v1::AccountSignOut::default()), Body::UnpairDevice(v1::UnpairDevice::default())] {
+            assert_eq!(class(&body), Class::LocalAlerted, "{body:?}");
         }
         assert_eq!(class(&Body::DecideProposal(v1::DecideProposal::default())), Class::LocalUnlessPipeGrant);
         assert_eq!(class(&Body::AnswerAsk(v1::AnswerAsk::default())), Class::LocalUnlessBrowserCard);
@@ -1285,7 +1305,6 @@ mod tests {
             Body::CreatePairing(v1::CreatePairing::default()),
             Body::SetRemoteAccess(v1::SetRemoteAccess::default()),
             Body::ProveAllowedDevice(v1::ProveAllowedDevice::default()),
-            Body::AccountSignOut(v1::AccountSignOut::default()),
             Body::SetAccountService(v1::SetAccountService::default()),
             Body::UseRecoveryKey(v1::UseRecoveryKey::default()),
             Body::ShowRecoveryCodes(v1::ShowRecoveryCodes::default()),
@@ -1425,7 +1444,7 @@ mod tests {
         for body in &requests {
             let rule = test_person_rule(body);
             match class(body) {
-                Class::Person | Class::LocalBeforeFirstSignIn => assert_eq!(rule, Refused(BOUNDARY), "{body:?}"),
+                Class::Person | Class::LocalSignIn | Class::LocalAlerted => assert_eq!(rule, Refused(BOUNDARY), "{body:?}"),
                 Class::LocalUnlessPipeGrant => assert_eq!(rule, UnlessPipeGrant, "{body:?}"),
                 Class::Tool | Class::Local | Class::LocalUnlessBrowserCard => may += usize::from(rule == May),
             }

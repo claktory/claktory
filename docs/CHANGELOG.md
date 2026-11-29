@@ -6,6 +6,32 @@ Every change adds a line under `## Unreleased`: "Added …", "Fixed …", "Chang
 
 ## Unreleased
 
+## v0.1.30
+Released 2026-11-29 05:59 UTC.
+Your secrets stay safer from agents, requests about pipes are quicker to answer, and Claktory asks you to set things up only once they matter.
+- Changed: Claktory asks for things only once there's something to protect. It asks you to save your recovery key when you add your first secret or after your first day, and to keep your Mac awake once you've sent an agent its first task.
+- Changed: Requests about pipes and secrets are quicker to answer. A new pipe's approval sums up its settings in one box with Change…, a paused pipe shows the last messages before it stopped, and a request to use a secret says when it expires and shows Expired once it has.
+- Changed: When Rivet suggests moving an agent to a newer model, it says what that does to the cost. It doesn't suggest one in your first day, for an agent whose model you chose in the last week, or while that agent is working. Its notes about new models also wait until after your first day, and Claktory no longer calls a provider's models new the first time it reads their list.
+- Changed: Rivet shows you the files it makes for you, such as a page or a plan, beside its conversation as soon as they're written.
+- Changed: When Rivet runs on a key that bills you for each use, its greeting says which model it uses and how to choose another.
+- Fixed: An agent can no longer find out a short, easy-to-guess secret you didn't give it by trying guesses and seeing which one Claktory hides. Agents see such a value hidden only when you gave them its secret, a pipe message or report holding it waits for you instead of being refused, a waiting report says which of your secrets it holds, and Settings → Secrets warns you about each value that's easy to guess. Nothing an agent sends to another Claktory carries a value of yours or a secret's name. (friend bug #122)
+- Fixed: While your secrets are locked, Claktory doesn't let messages out through pipes, since it can't check them for your secrets then, and a pipe's report it refused says your secrets were locked. Unlock your secrets, then send again. (friend bug #112)
+- Fixed: A secret's value said in a conversation before you saved it as a secret is hidden there too from then on, in what you see, what agents read and what Claktory keeps.
+- Fixed: When a command moves to the background, the output it showed so far never gives away any part of a secret's value.
+- Fixed: When a provider's answer to a sign-in is incomplete or unreadable, the error says which part is missing instead of repeating the answer, which could include your sign-in.
+- Fixed: Files in a pipe open with a click in Claktory's own viewers, the way files in a conversation do, and a picture shows as a thumbnail. Files that come with a message waiting for you to let it in open once you do. (friend bug #103)
+- Fixed: A background task still running when Claktory restarts or updates is stopped at its time limit, counted from when it started, instead of running on with no limit.
+- Fixed: On a Linux server, updates now also bring fixes to how Claktory starts again when it stops answering. Before, those stayed as they were when it was installed.
+- Fixed: Record key… in Settings → Shortcuts now takes the keys you press, on a Mac beside a conversation and on an iPad when Settings fills the window. A key it can't take says why, with the keys as you see them, such as ⌘].
+- Fixed: Going Back past the first place you opened no longer makes your next Forward do nothing.
+- Fixed: In Share replay videos, "of N agents" always counts the team on screen, agents who worked only briefly count as working, and the end card says "agents worked". Make video also starts on your first click after you change Made for.
+- Fixed: While a Claktory waits for one of your devices to approve its sign-in, Settings → Account no longer offers Manage account or Delete account… for an account it isn't signed in to yet.
+- Fixed: Double-clicking a pinned agent now scrolls all the way to its row when its lead was folded too, and works when you hold the second click a moment, as on an iPad with a trackpad.
+- Fixed: At large text sizes, the confirmation for a move an agent started scrolls instead of running off the top of the screen, so you can read all of it before you choose.
+- Fixed: When Claktory can't use a link you opened, its message now has just OK, and opening more such links while it's showing doesn't stack more messages on top.
+- Fixed: After you turn Claktory off, a conversation no longer also says it's reconnecting.
+- Fixed: On Windows and Linux, the Settings extension no longer mentions keeping a Mac awake.
+
 ## v0.1.29
 Released 2026-11-28 23:07 UTC.
 Answer requests faster with Reply and one-tap Dismiss, see what each device did in Device activity, and share a replay of your Claktory worth posting.

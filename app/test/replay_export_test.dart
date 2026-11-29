@@ -387,7 +387,11 @@ void main() {
         await cover(tester, video, privacy);
         final days = replayDay(video.from, video.end);
         expect(find.text(period.replaceFirst('3', '$days')), findsOneWidget);
-        for (final figure in ['2 agents', '6 messages', '57.6B tokens']) {
+        for (final figure in [
+          '2 agents worked',
+          '6 messages',
+          '57.6B tokens',
+        ]) {
           expect(find.text(figure, findRichText: true), findsOneWidget);
         }
         final atOnce = tester.widget<Text>(find.text('Up to 2 at once'));
@@ -403,6 +407,43 @@ void main() {
             findsNothing,
           );
         }
+      });
+    }
+
+    for (final (after, shows) in [(0.18, false), (0.3, true)]) {
+      testWidgets("toward the end the team dims first: the card's lines come "
+          'in only after it has (${after}s in: ${shows ? 'in' : 'none'})', (
+        tester,
+      ) async {
+        final video = ReplayVideo(busy(), length: ReplayLength.half);
+        const privacy = ReplayPrivacy();
+        final entering = video.seconds - ReplayVideo.cardFor;
+        video.step(
+          ((entering + after) * replayFps).round(),
+          ShareWords(video.scene, privacy),
+        );
+        await Harness(claktoryWorkspace()).show(
+          tester,
+          size: const Size(1000, 1000),
+          home: Align(
+            alignment: Alignment.topLeft,
+            child: ReplayStage(
+              video: video,
+              shape: ReplayShape.x,
+              privacy: privacy,
+              person: Person(),
+            ),
+          ),
+        );
+        final period = tester.widget<Opacity>(
+          find
+              .ancestor(
+                of: find.textContaining('In '),
+                matching: find.byType(Opacity),
+              )
+              .first,
+        );
+        expect(period.opacity, shows ? greaterThan(0) : 0);
       });
     }
 
@@ -448,7 +489,7 @@ void main() {
         ReplayVideo(replay, length: ReplayLength.half),
         const ReplayPrivacy(),
       );
-      expect(find.text('1 agent', findRichText: true), findsOneWidget);
+      expect(find.text('1 agent worked', findRichText: true), findsOneWidget);
       expect(find.textContaining('at once'), findsNothing);
     });
 
@@ -1064,6 +1105,38 @@ void main() {
       await pumpFrames(tester);
       expect(find.textContaining('Nothing has happened'), findsNothing);
       expect(make().onPressed, isNotNull);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('Make video stays where it is whatever the video is made '
+        'for, so a click aimed at it lands', (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final harness = Harness(claktoryWorkspace());
+      harness.backend
+        ..historyReply = fixtureOverview()
+        ..historyPages = [fixtureEvents()];
+      await harness.show(tester, size: const Size(1440, 1100));
+      harness.page.value = AppPage.map;
+      await pumpFrames(tester);
+      await tester.tap(
+        find.descendant(
+          of: find.byType(MapModeSwitch),
+          matching: find.text('History'),
+        ),
+      );
+      await pumpFrames(tester);
+      await tester.tap(find.text('Share replay…'));
+      await pumpFrames(tester);
+      final at = tester.getCenter(find.text('Make video'));
+      for (final shape in ReplayShape.values) {
+        tester
+            .widget<Select<ReplayShape>>(find.byType(Select<ReplayShape>))
+            .onChanged(shape);
+        await pumpFrames(tester);
+        expect(find.text(shape.caption), findsOneWidget);
+        expect(tester.getCenter(find.text('Make video')), at, reason: '$shape');
+      }
       expect(tester.takeException(), isNull);
     });
 
@@ -1880,8 +1953,8 @@ void main() {
     });
 
     test('the tally never counts more working than agents, keeps the '
-        "end's working count over the rewind, and no team gone for a frame "
-        'shows', () {
+        "end's working count over the rewind, and counts the board's team "
+        'on every frame; the rewind ends at the start', () {
       final (:overview, :events) = momentsHistory();
       // History begins an hour before anyone's there: the replay's first
       // frame, at its start, has no team.
@@ -1906,36 +1979,81 @@ void main() {
         length: ReplayLength.half,
       );
       final words = ShareWords(video.scene, const ReplayPrivacy());
-      final shown = <({int working, int agents})>[];
+      final shown = <({int working, int agents, int team})>[];
       int? atRewind;
       for (var i = 0; i < video.frames; i++) {
         video.step(i, words);
-        shown.add((working: video.shownWorking, agents: video.shownAgents));
+        shown.add((
+          working: video.shownWorking,
+          agents: video.shownAgents,
+          team: video.working.total,
+        ));
         expect(video.shownWorking, lessThanOrEqualTo(video.shownAgents));
         if (video.part == ReplayPart.rewind) {
           atRewind ??= video.shownWorking;
-          expect(
-            video.shownWorking,
-            math.min(atRewind, video.shownAgents),
-          );
+          expect(video.shownWorking, math.min(atRewind, video.shownAgents));
         }
       }
       final first = frameAt(ReplayVideo.replayStart);
       expect(video.scene.agentsAt(video.video.log, video.from).total, 0);
-      expect(shown[first].agents, shown[first - 1].agents);
-      expect(shown[first].agents, greaterThan(0));
+      // Never another team than the picture's, the rewind's end included.
+      for (final frame in shown) {
+        expect(frame.agents, frame.team);
+      }
+      // Back at the start by the rewind's last frame: nothing of the end's
+      // team is left for the replay to fade.
+      expect(shown[first - 1].team, shown[first].team);
       expect(atRewind, greaterThan(0));
+      video.dispose();
+    });
+
+    test('an agent working only seconds at a time still counts as working '
+        'on the frames that stand for them', () {
+      final (:overview, :events) = momentsHistory();
+      // Only Rivet works: ten seconds every three hours, from hour 10.
+      events
+        ..runNode.clear()
+        ..runStart.clear()
+        ..runMs.clear();
+      for (var m = 0; m < 12; m++) {
+        events
+          ..runNode.add(rivet)
+          ..runStart.add(Int64(m == 0 ? 10 * hour : 3 * hour))
+          ..runMs.add(Int64(10000));
+      }
+      final timeline = HistoryTimeline.of(overview);
+      final video = ReplayVideo(
+        HistoryController(_NoSource())
+          ..timeline = timeline
+          ..scene = HistoryScene.build(timeline)
+          ..log = (HistoryLog()..add(events))
+          ..loaded = true,
+        length: ReplayLength.half,
+      );
+      final words = ShareWords(video.scene, const ReplayPrivacy());
+      var counted = 0;
+      var atTheInstant = 0;
+      for (var i = 0; i < video.frames; i++) {
+        video.step(i, words);
+        if (video.part != ReplayPart.replay) continue;
+        counted = math.max(counted, video.working.working);
+        if (video.video.log.running(rivet, video.time)) atTheInstant++;
+      }
+      // A frame here stands for far more than a minute: at the frames'
+      // own instants Rivet is never at work.
+      expect(atTheInstant, 0);
+      expect(counted, 1);
       video.dispose();
     });
 
     test('the working count holds each value half a second at least', () {
       final (:overview, :events) = momentsHistory();
-      // Rivet working on and off every ten minutes from hour 10 to 20.
-      for (var m = 0; m < 60; m++) {
+      // Rivet working on and off every hour from hour 10 to 20.
+      for (var m = 0; m < 10; m++) {
         events
           ..runNode.add(rivet)
-          ..runStart.add(Int64(m == 0 ? -20 * hour : 10 * 60000))
-          ..runMs.add(Int64(5 * 60000));
+          ..runStart.add(Int64(m == 0 ? -20 * hour : hour))
+          ..runMs.add(Int64(30 * 60000));
       }
       final timeline = HistoryTimeline.of(overview);
       final video = ReplayVideo(

@@ -92,10 +92,11 @@ impl AnthropicOAuth {
             .post_json(body, cancel)
             .await
             .map_err(|error| crate::auth::refusal(error.is_refused(), format!("{request_error} details=Error: {error}")))?;
-        let invalid =
-            |detail: String| Error::Other(format!("{invalid_error} url={}; body={text}; details=Error: {detail}", self.token_url));
+        let invalid = |detail: String| Error::Other(format!("{invalid_error} url={}; details=Error: {detail}", self.token_url));
         let data = serde_json::from_str(&text).map_err(|error| invalid(error.to_string()))?;
-        credential_from(&data).ok_or_else(|| invalid("missing access_token, refresh_token or expires_in".into()))
+        credential_from(&data).ok_or_else(|| {
+            invalid(format!("missing {}", crate::auth::missing_fields(&data, &["access_token", "refresh_token"], &["expires_in"]).join(", ")))
+        })
     }
 
     fn authorize_url(&self, challenge: &str, state: &str, port: u16) -> String {

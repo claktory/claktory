@@ -468,10 +468,18 @@ pub(crate) fn uninstall(setup: &Setup) -> RemovalReport {
 /// (the helpers its backend started) ends. When this factoryd runs from it,
 /// as the installer's uninstaller runs the home's, it's moved aside first
 /// (Windows lets a running program be renamed, never deleted), and deleted
-/// once it's ended by a process of its own.
-fn remove_folder(root: &Path, folder: &Path) -> std::io::Result<()> {
+/// once it's ended by a process of its own. When this factoryd's current
+/// folder is in it (the installer starts it in its own folder), it moves to
+/// `root` first: Windows never deletes a folder a process is in.
+pub fn remove_folder(root: &Path, folder: &Path) -> std::io::Result<()> {
+    let inside = |path: &Path| {
+        super::fs::canonical(path).ok().zip(super::fs::canonical(folder).ok()).is_some_and(|(path, folder)| path.starts_with(folder))
+    };
+    if std::env::current_dir().is_ok_and(|here| inside(&here)) {
+        std::env::set_current_dir(root)?;
+    }
     if let Ok(me) = std::env::current_exe()
-        && super::fs::canonical(&me).ok().zip(super::fs::canonical(folder).ok()).is_some_and(|(me, folder)| me.starts_with(folder))
+        && inside(&me)
     {
         let name = format!(".removing-{}", crate::transcript::now_ms());
         let aside = root.join(&name);

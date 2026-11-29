@@ -226,6 +226,26 @@ String keysLabel(String keys) {
       : [...held, key(chord.key)].join('+');
 }
 
+/// The backend's words about [keys] (a refusal, say), with each of [keys]
+/// as people read them here: "⌘]" for "Primary+]", and on a Mac or an iPad
+/// ⌘ and ⌃ for the modifiers it names Primary and Control.
+String inKeysHere(String text, Iterable<String> keys) {
+  var out = text;
+  for (final each in {
+    ...keys,
+  }.toList()..sort((a, b) => b.length.compareTo(a.length))) {
+    out = out
+        .replaceAll('"$each"', keysLabel(each))
+        .replaceAll(each, keysLabel(each));
+  }
+  if (_primaryIsMeta) {
+    out = out
+        .replaceAll(RegExp(r'\bPrimary\b'), '⌘')
+        .replaceAll(RegExp(r'\bControl\b'), '⌃');
+  }
+  return out;
+}
+
 /// An action's bindings as its Claktory says them: those in effect, the
 /// defaults Restore defaults puts back, and whether they're the person's.
 typedef ShortcutState = ({

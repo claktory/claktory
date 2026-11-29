@@ -412,11 +412,14 @@ class HistoryScene {
   }();
 
   /// How many agents were there at [t], and how many of them were working
-  /// then ([log]'s runs): in [project] only, when given.
+  /// then ([log]'s runs): in [project] only, when given. With [since], at
+  /// any time after it up to [t]: a frame of a video stands for that span,
+  /// and a run shorter than it would never be on one.
   ({int working, int total}) agentsAt(
     HistoryLog log,
     double t, {
     String? project,
+    double? since,
   }) {
     var total = 0;
     var working = 0;
@@ -431,7 +434,11 @@ class HistoryScene {
         if (!chipInProject(i, t, project)) continue;
       }
       total++;
-      if (log.running(node, t)) working++;
+      if (since != null && since < t
+          ? log.ranBetween(node, since, t)
+          : log.running(node, t)) {
+        working++;
+      }
     }
     return (working: working, total: total);
   }

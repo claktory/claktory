@@ -74,6 +74,7 @@ cargo clippy --workspace --all-targets
 cd app && flutter analyze
 scripts/app-test.py
 scripts/check-comments.py --added main
+scripts/check-lock-order.py
 ```
 
 `scripts/app-test.py` runs the app's whole suite in a dozen bundles, one compile each, instead of one compile per file (~200 MB written per file, ~70 GB a run). A file that fails in its bundle runs again on its own, and that result counts; its header says how files are grouped. While you work, run one file as before: `cd app && flutter test test/usage_test.dart`.

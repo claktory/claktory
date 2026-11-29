@@ -1582,9 +1582,11 @@ async fn a_usage_read_marks_a_refused_sign_in() {
     stale["expires"] = json!(0);
     store_accounts(&file, "revoked", vec![stale]);
     let registry = Registry::with_providers(FileCredentialStore::new(file), no_env(), vec![provider]);
+    let before = now_ms();
     let read = registry.account_usage("revoked", Some("s")).await.expect_err("refused");
     assert!(read.is_refused(), "{read}");
-    assert!(registry.accounts("revoked").await.expect("accounts")[0].sign_in_again);
+    let refused = registry.accounts("revoked").await.expect("accounts").remove(0);
+    assert!(refused.sign_in_again && refused.refused_since >= before, "since when: {}", refused.refused_since);
     assert!(registry.account_usage("revoked", Some("s")).await.expect("skipped").is_none());
     assert_eq!(refreshes.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

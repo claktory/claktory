@@ -951,7 +951,14 @@ async fn handle(
                 notify: notify.map(|mode| v1::NotifyMode::try_from(mode).unwrap_or_default()),
                 why: Some(&why),
             };
-            factory.update_agent(&agent_id, change).await
+            // Another model than it had: a form saved as it was chooses nothing.
+            let before = factory.lock().config.agent(&agent_id).map(|agent| agent.model.clone());
+            let chosen = model.as_deref().is_some_and(|model| !model.trim().is_empty() && before.as_deref() != Some(model));
+            let updated = factory.update_agent(&agent_id, change).await;
+            if chosen && updated.is_ok() {
+                crate::upgrades::model_chosen(factory, &agent_id);
+            }
+            updated
         }
         Some(Request::SelectAgent(request)) => factory.select_agent(&request.agent_id).await,
         Some(Request::SendMessage(request)) if request.voice && request.checklist_item != 0 => {
@@ -1284,7 +1291,14 @@ async fn handle(
             return answer(vault::set_locked_mode(factory, vault_session, &request).await, Body::VaultSession);
         }
         Some(Request::DecideSecretRequest(request)) => vault::decide_request(factory, &request),
-        Some(Request::AccountSignIn(request)) => crate::account::sign_in(factory, &request.email).await,
+        Some(Request::AccountSignIn(request)) => {
+            let by = if connection.authority == crate::authority::Authority::LocalUncontained {
+                crate::account::SignInBy::WindowsApp
+            } else {
+                crate::account::SignInBy::Person
+            };
+            crate::account::sign_in(factory, &request.email, by).await
+        }
         Some(Request::AccountVerify(request)) => crate::account::verify(factory, &request.code).await.map(|account_id| {
             // Signed in on a paired device, it's that device's owner's (#365 R5).
             if let Some(account_id) = account_id {
@@ -1325,7 +1339,12 @@ async fn handle(
             )
             .await
         }
-        Some(Request::AccountSignOut(_)) => crate::account::sign_out(factory).await,
+        Some(Request::AccountSignOut(_)) => crate::account::sign_out(factory).await.map(|was_signed_in| {
+            if was_signed_in && connection.authority == crate::authority::Authority::LocalUncontained {
+                let name = factory.lock().config.claktory_name();
+                crate::authority::windows_app_did(factory, &format!("{name} signed out of your Claktory account"));
+            }
+        }),
         Some(Request::SkipAccountSignIn(_)) => crate::account::skip(factory),
         // Pipes (#196): `crate::pipes`.
         Some(Request::CreatePipeInvite(request)) => return answer(crate::pipes::create_invite(factory, &request).await, Body::PipeInvite),
@@ -1586,6 +1605,12 @@ async fn handle(
         }
         // session() reads them on their own (Reads); answered the same here.
         Some(Request::ReadFile(request)) => return read_file(factory.home.root().to_owned(), request).await,
+        Some(Request::ResolveAgentPaths(request)) => {
+            return match crate::agent_paths::resolve(factory, request).await {
+                Ok(paths) => Body::AgentPaths(paths),
+                Err(problem) => error(problem.code(), problem.to_string()),
+            };
+        }
         Some(Request::SetLayout(request)) => {
             crate::extensions::viewer::set_layout(factory, &request.agent_id, request.root, request.focus.as_deref())
         }
@@ -1603,7 +1628,17 @@ async fn handle(
         Some(Request::UpdateGoal(request)) => crate::extensions::checklist::person_update_goal(factory, &request),
         // Only a Claktory that moved away answers this (move_import::moved).
         Some(Request::DeleteMovedCopy(_)) => return error(ErrorCode::InvalidRequest, "This Claktory hasn't moved to another computer."),
-        Some(Request::UnpairDevice(request)) => factory.unpair_device(&request.device_id).await,
+        Some(Request::UnpairDevice(request)) => {
+            let removed = crate::remote::devices(&factory.home).ok().and_then(|devices| {
+                devices.into_iter().find(|device| !device.local && (device.id == request.device_id || device.name == request.device_id))
+            });
+            factory.unpair_device(&request.device_id).await.map(|()| {
+                if let Some(removed) = removed.filter(|_| connection.authority == crate::authority::Authority::LocalUncontained) {
+                    let name = factory.lock().config.claktory_name();
+                    crate::authority::windows_app_did(factory, &format!("“{}” was removed on {name}", removed.name));
+                }
+            })
+        }
         Some(Request::ApproveDevice(request)) => {
             let tool = connection.authority == crate::authority::Authority::Tool;
             let asker = crate::remote::Asker { device: connection.zoom_device.clone(), tool, from_terminal: tool && request.from_terminal };

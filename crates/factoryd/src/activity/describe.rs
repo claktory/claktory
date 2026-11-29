@@ -189,6 +189,7 @@ fn described(factory: Option<&Factory>, body: &Body) -> Described {
         | Body::SetLayout(_)
         | Body::LoadEntries(_)
         | Body::DiffReviewFile(_)
+        | Body::ResolveAgentPaths(_)
         | Body::StartUpload(_)
         | Body::UploadChunk(_)
         | Body::FinishUpload(_)
@@ -1182,6 +1183,7 @@ mod tests {
         "ReadPipeInvite",
         "ReattachThread",
         "RefreshModels",
+        "ResolveAgentPaths",
         "RestoreArrangement",
         "ScreenOpened",
         "SearchConversation",

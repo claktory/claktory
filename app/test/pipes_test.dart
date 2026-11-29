@@ -118,6 +118,16 @@ Finder _labeled(String label) => find.byWidgetPredicate(
   (widget) => widget is Semantics && widget.properties.label == label,
 );
 
+/// Opens an approval card's settings, folded into their box, as Change…
+/// does.
+Future<void> unfold(WidgetTester tester) async {
+  final change = find.text('Change…');
+  if (change.evaluate().isEmpty) return;
+  await tester.ensureVisible(change.first);
+  await tester.tap(change.first);
+  await settle(tester);
+}
+
 void main() {
   Future<Harness> show(
     WidgetTester tester,
@@ -1022,6 +1032,7 @@ void main() {
         )..suggestedLiaisonName = 'Kai',
       ], selected: 'pipe1'),
     );
+    await unfold(tester);
 
     expect(find.text('Ana wants to connect'), findsOneWidget);
     expect(find.text('“We run the website.”'), findsOneWidget);
@@ -1132,6 +1143,7 @@ void main() {
         ),
       ], selected: 'pipe1'),
     );
+    await unfold(tester);
     expect(
       find.text(
         'Messages from the other side reach your agents as they arrive.',
@@ -1208,6 +1220,7 @@ void main() {
         ),
       ], selected: 'pipe1'),
     );
+    await unfold(tester);
     final incoming = find.text('Review messages before your agents read them');
     await tester.ensureVisible(incoming);
     await tester.tap(incoming);
@@ -1922,6 +1935,7 @@ void main() {
         tester,
         boundary(_pipe(state: PipeState.PIPE_STATE_APPROVAL, digits: '4821')),
       );
+      await unfold(tester);
       expect(find.text(held), findsOneWidget);
       expect(toggle(tester, 'Freya').onChanged, isNull);
       await turn(tester, 'Freya');
@@ -2004,6 +2018,7 @@ void main() {
       ], selected: 'pipe1');
       snapshot.agents[1].role = 'Liaison';
       final harness = await show(tester, snapshot);
+      await unfold(tester);
       expect(find.text(liaisonNote), findsOneWidget);
       for (final name in ['June', 'Omar']) {
         final line = find.byWidgetPredicate(
@@ -2395,6 +2410,7 @@ void main() {
           _pipe(state: PipeState.PIPE_STATE_APPROVAL, digits: '4821'),
         ], selected: 'pipe1'),
       );
+      await unfold(tester);
       final omar = find.text('Omar').last;
       await tester.tap(omar);
       await tester.pump();
@@ -2484,6 +2500,7 @@ void main() {
       harness.backend.transcript.load(transcript ?? conversation(proposal));
       await harness.show(tester, size: size);
       await settle(tester);
+      await unfold(tester);
       return harness;
     }
 

@@ -101,6 +101,7 @@ async fn pipes_between_two_claktories() {
     rivet_continues_a_looped_pipe_only_for_the_pause_it_showed().await;
     rivet_shares_a_website_only_once_the_person_approves_its_card().await;
     a_loop_pause_says_what_paused_it_on_both_sides().await;
+    a_value_never_leaves_in_clear_whatever_the_person_allowed().await;
 }
 
 async fn two_claktories_pair_approve_and_their_agents_talk() {
@@ -842,4 +843,56 @@ async fn a_loop_pause_says_what_paused_it_on_both_sides() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let lines = pipes::messages_for_test(&b.factory, &joined.id);
     assert!(!lines.iter().any(|line| line.text.contains("so the pipe is paused")), "B paused for the post that waited: {lines:?}");
+}
+
+/// Messages held for review, whose values the person saves as secrets
+/// Lea wasn't given before letting them go: the other side gets them as the
+/// person saw them, each value hidden and named by no secret, and a file
+/// holding one isn't sent at all.
+async fn a_value_never_leaves_in_clear_whatever_the_person_allowed() {
+    const STRONG: &str = "Yh4Rt8nB2cXwQ6";
+    const IN_FILE: &str = "Pm3Wd7Kq9Lz2Vb";
+    let (mut a, b, knocked, joined) = open_pair().await;
+    let review = v1::UpdatePipe { pipe_id: knocked.id.clone(), review_outgoing: Some(true), ..Default::default() };
+    assert!(matches!(a.request(Request::UpdatePipe(review)).await, Body::Ack(_)));
+    let site = a.view.workspace.projects.iter().find(|project| project.id == "site").expect("Site").path.clone();
+    let outbox = std::fs::read_dir(Path::new(&site).join("pipes")).expect("pipes").next().expect("a folder").expect("entry").path().join("outbox");
+    std::fs::create_dir_all(&outbox).expect("the outbox");
+    std::fs::write(outbox.join("key.txt"), format!("key: {IN_FILE}")).expect("file");
+    for text in [format!("Second key {STRONG} here"), "Door 7731 now.".to_owned()] {
+        let held = a.call("lea", "pipe_send", &serde_json::json!({ "text": text }).to_string()).await;
+        assert!(held.starts_with("Held for"), "{held}");
+    }
+    let held = a.call("lea", "pipe_send", r#"{"text": "The key.", "files": ["key.txt"]}"#).await;
+    assert!(held.starts_with("Held for"), "{held}");
+    for (name, value) in [("Second", STRONG), ("Door", "7731"), ("Third", IN_FILE)] {
+        let secret = v1::CreateSecret {
+            name: name.into(),
+            entries: vec![v1::SecretEntry { variable: "VALUE".into(), value: value.into(), file: false }],
+            ..Default::default()
+        };
+        assert!(!matches!(a.request(Request::CreateSecret(secret)).await, Body::Error(_)));
+    }
+    let held: Vec<u64> = pipes::messages_for_test(&a.factory, &knocked.id)
+        .iter()
+        .filter(|message| message.state() == v1::PipeMessageState::Held)
+        .map(|message| message.seq)
+        .collect();
+    assert_eq!(held.len(), 3);
+    for seq in held {
+        let allow = v1::DecidePipeMessage { pipe_id: knocked.id.clone(), seq, allow: true, ..Default::default() };
+        a.request(Request::DecidePipeMessage(allow)).await;
+    }
+
+    b.message(&joined.id, "Second key [secret] here").await;
+    b.message(&joined.id, "Door [secret] now.").await;
+    let file = pipes::messages_for_test(&a.factory, &knocked.id).into_iter().find(|message| message.text == "The key.").expect("it");
+    assert_eq!(
+        (file.state(), file.note.as_str()),
+        (v1::PipeMessageState::Refused, "It contains your secret Third: a file holding a secret can't go through a pipe.")
+    );
+    let theirs = b.stored(false);
+    for value in [STRONG, "7731", IN_FILE, "[secret Second", "[secret Door", "[secret Third"] {
+        assert!(!theirs.contains(value), "{value} reached the other side");
+    }
 }

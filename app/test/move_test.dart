@@ -835,14 +835,26 @@ void main() {
       );
     });
 
-    testWidgets('on a phone at the largest text, it fits', (tester) async {
+    testWidgets('on a phone at the largest text, it scrolls: its heading '
+        'on screen first, then Confirm and Cancel move', (tester) async {
       tester.platformDispatcher.textScaleFactorTestValue = 2;
       addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
       final move = await gate(tester, size: const Size(390, 844));
       move.set(confirm());
       await tester.pump();
       expect(tester.takeException(), isNull);
-      expect(find.text('Confirm'), findsOneWidget);
+      final heading = find.text(
+        'Move this Claktory to the computer named cloud-box?',
+      );
+      expect(tester.getRect(heading).top, greaterThanOrEqualTo(0));
+      for (final label in ['Confirm', 'Cancel move']) {
+        await tester.ensureVisible(find.text(label));
+        await tester.pump();
+        expect(find.text(label).hitTestable(), findsOneWidget, reason: label);
+      }
+      await tester.tap(find.text('Confirm'));
+      await tester.pump();
+      expect(move.asked, ['confirm']);
     });
 
     testWidgets('on a phone it sits at the foot: the header and banners '

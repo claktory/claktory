@@ -32,6 +32,7 @@ class DmProposal {
     this.epoch = 0,
     this.clientMessageId = '',
     this.proposalDigest = '',
+    this.holdsSecrets = '',
   });
 
   factory DmProposal.fromJson(Map<String, Object?> json) {
@@ -68,6 +69,7 @@ class DmProposal {
     required String agentName,
     required String text,
     required String clientMessageId,
+    String holdsSecrets = '',
   }) => DmProposal(
     id: id,
     revision: revision,
@@ -89,6 +91,7 @@ class DmProposal {
         ? clientMessageId
         : this.clientMessageId,
     proposalDigest: proposalDigest,
+    holdsSecrets: holdsSecrets,
   );
 
   final String id;
@@ -130,6 +133,11 @@ class DmProposal {
   /// leaf, so the word is checked by what it opens.
   final String proposalDigest;
 
+  /// The person's secrets in [text] that its agent wasn't given, by name
+  /// ("AWS, PIN"), as its Claktory sealed it: only a device says so, since
+  /// approving sends from it. Empty when none, and before it's opened.
+  final String holdsSecrets;
+
   bool get pending => state == 'pending';
 
   /// What approving it names: SHA-256, lowercase hex, of the envelope's
@@ -159,6 +167,7 @@ class DmAgentDraft {
     this.conversationId = '',
     this.envelope = '',
     this.draftDigest = '',
+    this.holdsSecrets = '',
   });
 
   factory DmAgentDraft.fromJson(Map<String, Object?> json) {
@@ -187,6 +196,7 @@ class DmAgentDraft {
     required String claktoryId,
     required String agentName,
     required String text,
+    String holdsSecrets = '',
   }) => DmAgentDraft(
     id: id,
     agentName: agentName,
@@ -197,6 +207,7 @@ class DmAgentDraft {
     conversationId: conversationId,
     envelope: envelope,
     draftDigest: draftDigest,
+    holdsSecrets: holdsSecrets,
   );
 
   final String id;
@@ -218,6 +229,10 @@ class DmAgentDraft {
   /// Through the home, no [envelope]: which channel message it is,
   /// SHA-256 lowercase hex of its MLS bytes.
   final String draftDigest;
+
+  /// As [DmProposal.holdsSecrets]: what the person's own Send of it would
+  /// carry.
+  final String holdsSecrets;
 }
 
 /// Whether [rune] changes how text reads without showing itself: controls

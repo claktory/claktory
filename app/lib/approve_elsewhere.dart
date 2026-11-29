@@ -9,6 +9,14 @@
 // agent the browser, recovery codes, the account service). Its backend refuses
 // those acts from it all the same (PERSON_ONLY); the app doesn't offer them,
 // and says where they're done instead.
+//
+// Three account acts stay on Windows, so a person whose only computer is
+// the PC is never stranded: signing out, signing in again (to the account
+// it was signed in to only, which its backend checks), and removing another
+// device. A phone then joins without a code in the 30 minutes after the
+// sign-in, as the first device does. None lets anyone in that the person's
+// own account doesn't, and the backend raises an alert on every device for
+// a sign-out or a removal made here.
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 
@@ -72,10 +80,6 @@ const recoveryCodesElsewhereText =
 /// Where a recovery key would show, or be saved or used.
 const recoveryElsewhereText =
     'To see, save or use your recovery key, use your phone, tablet or Mac.';
-
-/// Where this Claktory, signed in before, would be signed in again.
-const signInElsewhereText =
-    'To sign it in again, use your phone, tablet or Mac.';
 
 /// [approveElsewhereText] (or [text]) in the muted body style, where the
 /// code, the QR code or the buttons would be.

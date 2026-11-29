@@ -463,7 +463,12 @@ pub struct Factory {
     /// (`pipes::share_listener`).
     pub(crate) share_listeners: crate::pipes::share_listener::Listeners,
     /// Hides the vault's values in what agents and the app are shown.
+    /// Every value, for what the person sees and what goes out.
     pub(crate) redaction: factory_agent::Redaction,
+    /// What each agent's own output hides (`views`).
+    pub(crate) views: crate::views::Views,
+    /// Hiding values said before they were in the vault (`crate::rehide`).
+    pub(crate) rehide: crate::rehide::State,
     /// This Claktory's color until the person picks one (`remote::key_color`).
     pub(crate) key_color: &'static str,
     /// The seed of the person's avatar until they shuffle it (`crate::person`).
@@ -502,6 +507,8 @@ pub struct Factory {
     pub(crate) transcript_log: crate::transcript::resume::Log,
     /// Keeping the Mac awake while agents work (P1).
     pub(crate) keep_awake: crate::keep_awake::KeepAwake,
+    /// Since when Claktory's own requests have waited (`crate::since`).
+    since: crate::since::Since,
     /// Commands Execute cards are running (`crate::command_cards`).
     pub(crate) command_runs: crate::command_cards::Runs,
     /// Errands in Claktory's browser (`crate::errands`).
@@ -890,6 +897,7 @@ impl Factory {
         // sleeping the Mac: Claktory Dev's clearing would undo its hold.
         let real = home.root().file_name().is_some_and(|name| name == ".factory");
         let keep_awake = crate::keep_awake::KeepAwake::load(&store, crate::keep_awake::Machine::this(), real);
+        let since = crate::since::Since::load(&store);
         let mut state: State = store.state()?;
         if state.selected_agent.as_deref().is_some_and(|id| config.agent(id).is_none()) {
             state.selected_agent = None;
@@ -936,6 +944,9 @@ impl Factory {
         let key_color = crate::remote::key_color(&home);
         let key_seed = crate::remote::key_seed(&home);
         let vault = crate::vault::Vault::open_or_make(home.root().join("vault"));
+        let (hidden, partial) = hidden(&vault, Vec::new());
+        let views = crate::views::Views::default();
+        views.set(&hidden, partial, |_| std::collections::BTreeSet::new());
         let account = crate::account::State::new(&home, inner.config.account.enabled);
         let home_for_speech = home.clone();
         let onboarding = crate::onboarding::State::load(&store, created, &inner.models, crate::service::runs_here(&home))?;
@@ -983,7 +994,9 @@ impl Factory {
             broker: crate::connectors::Broker::default(),
             viewer,
             annotations: crate::annotations::State::default(),
-            redaction: factory_agent::Redaction::new(factory_agent::Redactor::new(&vault.every_variable())),
+            redaction: factory_agent::Redaction::new(redactor(&hidden, partial)),
+            views,
+            rehide: crate::rehide::State::new(&vault),
             vault,
             vault_moved: Arc::default(),
             dm_leaf: crate::user_apps::dms::leaf::State::default(),
@@ -1009,6 +1022,7 @@ impl Factory {
             resumes: Arc::default(),
             transcript_log: crate::transcript::resume::Log::default(),
             keep_awake,
+            since,
             command_runs: crate::command_cards::Runs::default(),
             errands: crate::errands::Errands::default(),
             service,
@@ -1087,6 +1101,7 @@ impl Factory {
         tokio::spawn(crate::remote::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::extensions::devices::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::onboarding::monitor(Arc::downgrade(&factory)));
+        tokio::spawn(crate::onboarding::recovery_key_day(Arc::downgrade(&factory)));
         tokio::spawn(crate::extensions::resources::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::extensions::tree::caches::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::idle::monitor(Arc::downgrade(&factory)));
@@ -1104,6 +1119,7 @@ impl Factory {
         tokio::spawn(crate::speech::voice::work(Arc::downgrade(&factory)));
         tokio::spawn(crate::notify::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::disk::monitor(Arc::downgrade(&factory)));
+        tokio::spawn(crate::rehide::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::browser::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::browser_hours::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::pipes::spend::monitor(Arc::downgrade(&factory)));
@@ -1179,6 +1195,14 @@ impl Factory {
     /// changed() resolves at the Workspace's next change (`activity`).
     pub(crate) fn activity(&self) -> tokio::sync::watch::Receiver<u64> {
         self.activity.subscribe()
+    }
+
+    /// Tests: locks the vault, as a restart in locked mode leaves it, with
+    /// nothing else restarted.
+    #[cfg(feature = "test-hooks")]
+    pub fn lock_vault_for_test(&self) {
+        self.vault.forget_key();
+        self.vault_changed();
     }
 
     /// Tests: a backend whose home holds `stall-once` takes it away and,
@@ -2149,8 +2173,10 @@ impl Factory {
     /// agent reads it after its current step, an idle one starts on it.
     pub(crate) fn enqueue(self: &Arc<Self>, inner: &mut Inner, id: &str, mut queued: Queued) -> Result<(), rusqlite::Error> {
         // No secret's value reaches an agent, or factory.db, in a message:
-        // another agent's, a task's output, a monitor's, or one pasted by the person.
-        let redactor = self.redaction.current();
+        // another agent's, a task's output, a monitor's, or one pasted by the
+        // person. What came from agents is hidden as the agent's own view
+        // hides it, so it can't tell its guesses from values by sending them.
+        let redactor = if queued.event.is_some() { self.redaction_for(id).current() } else { self.redaction.current() };
         if !redactor.is_empty() {
             queued.text = redactor.redact(&queued.text).into_owned();
             if let Some(event) = queued.event.as_mut() {
@@ -2163,6 +2189,9 @@ impl Factory {
             provenance.message = u64::try_from(queued.id).unwrap_or_default();
         }
         let person = queued.event.is_none();
+        if person {
+            self.keep_awake.task_sent();
+        }
         inner.agents.entry(id.to_owned()).or_default().queue.push(queued);
         // The person's message to an agent waiting out a usage limit doesn't
         // queue dead: it makes the agent ask the provider again now, since
@@ -2292,7 +2321,18 @@ impl Factory {
         if let Err(error) = crate::answered_on::restore(&self.store, id, &mut transcript) {
             tracing::error!(agent = %id, %error, "could not read which devices its cards were decided from");
         }
+        // What was said before a value was in the vault reads hidden, as
+        // the agent's view hides it; again under the lock if the vault
+        // gained one meanwhile, since what `crate::rehide` hides at once is
+        // only what's held.
+        let view = self.redaction_for(id);
+        let hid = view.current();
+        transcript.hide(&hid);
         let mut inner = self.lock();
+        let hide = view.current();
+        if !Arc::ptr_eq(&hid, &hide) {
+            transcript.hide(&hide);
+        }
         let runtime = inner.agents.entry(id.to_owned()).or_default();
         runtime.used_ms = crate::transcript::now_ms();
         if runtime.transcript.is_none() {
@@ -3169,7 +3209,7 @@ impl Factory {
         let mut agent_browser = self.agent_browser.view(self, &config.browser);
         let mut agent_browsers = self.agent_browser.agent_views(config);
         crate::browser_hours::dress(self, config, agent_browser.as_mut(), &mut agent_browsers);
-        v1::Workspace {
+        let mut workspace = v1::Workspace {
             provider_waits,
             alerts,
             alerts_unread,
@@ -3306,7 +3346,9 @@ impl Factory {
                 resource_alerts_to_admins: config.resources.alerts_to_admins,
                 resource_alert_agents: crate::extensions::resources::hearers(config, &inner.models),
             }),
-        }
+        };
+        self.since.stamp(&self.store, &mut workspace, crate::transcript::now_ms());
+        workspace
     }
 }
 
@@ -3589,6 +3631,22 @@ fn expand_home(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
+/// What's hidden: every value in the vault and `more`, and whether that's
+/// partial: a vault on disk but not open (locked, or unreadable), before
+/// reading its values or after, since it may open or lock in between.
+fn hidden(vault: &crate::vault::Vault, more: Vec<factory_agent::SecretVariable>) -> (Vec<factory_agent::SecretVariable>, bool) {
+    let locked = || vault.on_disk() && !vault.is_open();
+    let before = locked();
+    let mut hidden = vault.every_variable();
+    hidden.extend(more);
+    (hidden, before || locked())
+}
+
+fn redactor(hidden: &[factory_agent::SecretVariable], partial: bool) -> factory_agent::Redactor {
+    let redactor = factory_agent::Redactor::new(hidden);
+    if partial { redactor.partial() } else { redactor }
+}
+
 /// Readers see the old file or the new one, never a mix.
 pub(crate) async fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
@@ -3614,10 +3672,16 @@ impl Factory {
         }
     }
 
+    /// What `agent` reads is hidden with: its view (`views`).
+    pub(crate) fn redaction_for(&self, agent: &str) -> factory_agent::Redaction {
+        self.views.of(agent, || self.vault.given(agent))
+    }
+
     pub(crate) fn vault_changed(&self) {
-        let mut hidden = self.vault.every_variable();
-        hidden.extend(self.broker.hidden(&self.vault));
-        self.redaction.set(factory_agent::Redactor::new(&hidden));
+        let (hidden, partial) = hidden(&self.vault, self.broker.hidden(&self.vault));
+        self.redaction.set(redactor(&hidden, partial));
+        self.views.set(&hidden, partial, |agent| self.vault.given(agent));
+        crate::rehide::vault_changed(self);
         self.vault_moved.notify_one();
         // A secret added or gone may fit a waiting request now, or no more.
         crate::vault::requests::refresh_fitting(self);

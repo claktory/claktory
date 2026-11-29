@@ -492,13 +492,42 @@ pub fn up(request: Up) -> Result<Sandbox, Failure> {
         let model = if request.claude { Some(request.model.clone().unwrap_or(None)) } else { request.model.clone() };
         start(&mut sandbox, request.account, model.as_ref(), &ports)
     });
-    if let Err(failure) = started {
-        // Whatever started goes again, and the folder with it.
+    if let Err(mut failure) = started {
+        // Whatever started goes again, and the folder with it; its logs
+        // stay, where the failure now says.
         stop(&sandbox);
+        if let Some(kept) = keep_logs(&root, &dir) {
+            failure.message = failure.message.replace(&dir.display().to_string(), &kept.display().to_string());
+        }
         let _ = std::fs::remove_dir_all(&dir);
         return Err(failure);
     }
     Ok(sandbox)
+}
+
+/// The folder under `root` where a sandbox that didn't start keeps its
+/// logs: never a sandbox's own name, which can't hold `_`.
+const FAILED: &str = "_failed";
+
+/// Moves the logs of the sandbox in `dir`, which didn't start, to
+/// `root/_failed/<name>`, in place of an earlier failure's; where they are,
+/// or None when there were none.
+fn keep_logs(root: &Path, dir: &Path) -> Option<PathBuf> {
+    let kept = root.join(FAILED).join(dir.file_name()?);
+    let _ = std::fs::remove_dir_all(&kept);
+    let logs: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| path.is_file() && path.extension().is_some_and(|extension| extension == "log"))
+        .collect();
+    if logs.is_empty() {
+        return None;
+    }
+    std::fs::create_dir_all(&kept).ok()?;
+    for log in logs {
+        let _ = std::fs::rename(&log, kept.join(log.file_name()?));
+    }
+    Some(kept)
 }
 
 fn start(sandbox: &mut Sandbox, account: bool, model: Option<&Option<PathBuf>>, taken: &[u16]) -> Result<(), Failure> {
@@ -983,6 +1012,12 @@ pub fn restart(sandbox: &mut Sandbox, kill: bool) -> Result<(), Failure> {
             wait_for(Duration::from_secs(10), || !alive(pid, &factoryd), || true)
                 .map_err(|why| Failure::failed(format!("factoryd didn't stop ({why}).")))?;
         }
+        // A process on its way out can look gone while its port still takes
+        // connections: the new one is waited for only once the old one's
+        // port has closed, so the port answering is the new one.
+        let address = SocketAddr::from(([127, 0, 0, 1], sandbox.port));
+        wait_for(Duration::from_secs(10), || TcpStream::connect(address).is_err(), || true)
+            .map_err(|why| Failure::failed(format!("factoryd's port didn't close ({why}).")))?;
     }
     launch(sandbox)
 }
@@ -1069,6 +1104,25 @@ pub fn env_lines(sandbox: &Sandbox) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sandbox_that_didnt_start_keeps_its_logs_apart() {
+        let root = std::env::temp_dir().join(format!("claktory-qa-failed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("mv");
+        std::fs::create_dir_all(dir.join("home")).unwrap();
+        std::fs::write(dir.join("factoryd.log"), "could not make the vault").unwrap();
+        std::fs::write(dir.join("sandbox.json"), "{}").unwrap();
+        let kept = keep_logs(&root, &dir).expect("kept");
+        assert_eq!(std::fs::read_to_string(kept.join("factoryd.log")).unwrap(), "could not make the vault");
+        assert!(!kept.join("sandbox.json").exists() && !kept.join("home").exists(), "only the logs");
+        assert!(check_name(kept.parent().unwrap().file_name().unwrap().to_str().unwrap()).is_err(), "never a sandbox's name");
+        std::fs::write(dir.join("factoryd.log"), "the next try").unwrap();
+        let again = keep_logs(&root, &dir).expect("kept again");
+        assert_eq!(std::fs::read_to_string(again.join("factoryd.log")).unwrap(), "the next try", "the latest failure's");
+        assert!(keep_logs(&root, &dir).is_none(), "no logs left, nothing kept");
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn a_sandbox_is_owned_by_the_agent_whose_checkout_made_it() {

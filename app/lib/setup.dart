@@ -391,6 +391,7 @@ class MacSetup extends ChangeNotifier {
     this.lostFor = const Duration(seconds: 5),
     this.lookEvery = const Duration(seconds: 2),
     this.stopCheckEvery = const Duration(milliseconds: 500),
+    this.stopWithin = const Duration(seconds: 30),
     this.elsewhere,
     this.ask = true,
   }) {
@@ -421,6 +422,13 @@ class MacSetup extends ChangeNotifier {
   /// went, the app asks whether it has stopped, so it says so at once
   /// rather than Reconnecting….
   final Duration stopCheckEvery;
+
+  /// How long, at least, it keeps asking before it waits as for a lost
+  /// connection: once the backend stops answering, it may still be
+  /// finishing its writes and closing its tunnel, and on Windows its
+  /// supervisor waits for that, up to about 12 seconds, before --check
+  /// says it stopped.
+  final Duration stopWithin;
 
   /// The person chose a Claktory on another computer instead: this Mac
   /// gets none. Null where that isn't offered.
@@ -763,10 +771,13 @@ class MacSetup extends ChangeNotifier {
     if (connected.value) _stopExpected = true;
   }
 
-  /// Asks until it says it's stopped (a moment, while launchd stops it),
-  /// for a few seconds at most; then as for any lost connection.
+  /// Asks until it says it's stopped (a moment, while launchd or the
+  /// supervisor stops it), for [stopWithin]; then waits as for any lost
+  /// connection.
   Future<void> _untilStopped() async {
-    for (var tries = 0; tries < 20; tries++) {
+    final tries =
+        (stopWithin.inMicroseconds / stopCheckEvery.inMicroseconds).ceil();
+    for (var tried = 0; tried < tries; tried++) {
       if (_disposed || connected.value || _stage != SetupStage.done) return;
       final check = await channel.install(const ['install', '--check']);
       _heard(check);

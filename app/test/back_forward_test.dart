@@ -125,6 +125,42 @@ void main() {
     expect(_selected(harness), 'a');
   }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
+  testWidgets("before the workspace arrives there's nowhere to go back "
+      'to: Back past the first agent does nothing, and Forward still goes '
+      'to the next', (tester) async {
+    final harness = Harness(
+      Workspace(
+        agents: [_agent('a', 'Ana'), _agent('k', 'Kai'), _agent('l', 'Lea')],
+        selectedAgentId: 'a',
+        settings: Settings(userName: 'Matt'),
+      ),
+    )..backend.appliesLayouts = true;
+    final snapshot = harness.backend.workspace.workspace;
+    harness.backend.workspace.clear();
+    harness.backend.onSend = (message) {
+      if (message.hasSelectAgent()) {
+        harness.backend.workspace.apply(
+          harness.backend.workspace.workspace.deepCopy()
+            ..selectedAgentId = message.selectAgent.agentId,
+        );
+      }
+    };
+    await harness.show(tester, size: const Size(1400, 900));
+    await settle(tester);
+    harness.backend.workspace.apply(snapshot);
+    await settle(tester);
+    await _pick(tester, 'Kai');
+    await _pick(tester, 'Lea');
+
+    await _back(tester);
+    await _back(tester);
+    expect(_selected(harness), 'a');
+    await _back(tester);
+    expect(_selected(harness), 'a', reason: 'nothing before it');
+    await _forward(tester);
+    expect(_selected(harness), 'k');
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
   testWidgets('Settings beside the conversation, then one of its sections: '
       'Back goes to the section before, then closes Settings; Forward opens '
       'it again', (tester) async {

@@ -12,7 +12,10 @@
 //!    and kept only in this Claktory's records (`keep_records`). It's
 //!    created with a protected DACL for this user and SYSTEM only, and a name
 //!    that already exists is refused rather than joined.
-//! 2. After a restart a job is found again by its name, and trusted only if
+//! 2. After a restart a job is found again by its name, which lasts as
+//!    long as a handle to the job is open: the command and what it starts
+//!    inherit one that only reads it (`Job::keeper`), so the name outlives
+//!    the backend that made it. It's trusted only if
 //!    this user owns it with the private DACL (45257 (a)) and, while the
 //!    process it was made for still runs (pid and creation time, never a pid
 //!    alone), that process is in it (IsProcessInJob).
@@ -29,7 +32,7 @@
 
 use hashbrown::HashMap;
 use parking_lot::Mutex;
-use std::os::windows::io::{AsRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -95,8 +98,31 @@ impl Job {
         Ok(job)
     }
 
-    /// The job named `name`, if it's still there (its processes, or a
-    /// handle to it, keep it).
+    /// A handle to it that allows only reading it, inheritable, for the
+    /// command it's made for to hold (`spawn`). A job's name lasts only
+    /// while a handle to it is open, not while its processes run: held by
+    /// the command and by what that starts, it keeps the job findable by
+    /// the next backend once this one, and its handles, are gone.
+    pub(crate) fn keeper(&self) -> std::io::Result<OwnedHandle> {
+        let mut copy: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+        // SAFETY: duplicates this process's own open job handle into itself.
+        check(unsafe {
+            windows_sys::Win32::Foundation::DuplicateHandle(
+                windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                self.raw(),
+                windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                &raw mut copy,
+                JOB_OBJECT_QUERY,
+                1,
+                0,
+            )
+        })?;
+        // SAFETY: the fresh copy DuplicateHandle gave us, ours alone.
+        Ok(unsafe { OwnedHandle::from_raw_handle(copy) })
+    }
+
+    /// The job named `name`, if it's still there: while a handle to it is
+    /// open somewhere (`keeper`).
     fn open(name: &str) -> std::io::Result<Job> {
         let text = wide(name)?;
         // SAFETY: a NUL-terminated name; the handle is checked and owned.
@@ -428,6 +454,41 @@ mod tests {
         let record = Record { created: 1, ..record };
         assert!(matches!(find(&record), Found::Ours));
         with(|jobs| jobs.forget(record.pid));
+    }
+
+    #[test]
+    fn a_commands_job_is_found_again_once_the_backend_that_made_it_lets_go() {
+        use super::super::spawn::{Command, Output, spawn};
+        let system = std::env::var_os("SystemRoot").expect("SystemRoot");
+        let cmd = Path::new(&system).join("System32").join("cmd.exe");
+        let log = std::env::temp_dir().join(format!("claktory-job-kept-{}.log", std::process::id()));
+        // The shell starts a program that outlives it, and ends, as `server &` does.
+        let (child, pid) = spawn(Command {
+            program: &cmd,
+            args: vec!["/d".into(), "/c".into(), "start /b ping -n 60 127.0.0.1".into()],
+            environment: std::env::vars_os().collect(),
+            cwd: &std::env::temp_dir(),
+            stdout: Output::File(std::fs::File::create(&log).unwrap()),
+            stderr: None,
+        })
+        .expect("spawns");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async move {
+            let mut child = child;
+            child.wait().await.unwrap();
+        });
+        let record = with(|jobs| jobs.records.get(&pid).cloned()).expect("recorded");
+        // The backend that made it goes, and every handle it had with it.
+        with(|jobs| jobs.open.remove(&pid));
+        assert!(matches!(find(&record), Found::Ours), "found again by its name while ping runs in it");
+        assert!(alive(pid), "ping still runs");
+        assert!(stop(pid), "and is stopped");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while alive(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(!alive(pid), "nothing of it runs");
+        let _ = std::fs::remove_file(log);
     }
 
     #[test]

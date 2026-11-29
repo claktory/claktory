@@ -3,7 +3,7 @@
 // Claktory shows none on Windows, and says where it's done instead. Each is
 // pumped as Windows, and the same surface as a Mac shows what Windows
 // mustn't, so the check can't pass by finding nothing anywhere.
-import 'package:factory_app/account.dart' show AccountSettings;
+import 'package:factory_app/account.dart' show AccountSettings, SignInStep;
 import 'package:factory_app/approve_elsewhere.dart';
 import 'package:factory_app/ask_card.dart' show AskPersonCard;
 import 'package:factory_app/claktory_problem.dart';
@@ -298,8 +298,9 @@ void main() {
     expect(find.text(addDeviceElsewhereText), findsOneWidget);
     expect(find.text("Confirm it's yours"), findsNothing);
     expect(find.text('Confirm…'), findsNothing);
-    // Nor Remove, which could leave no phone or Mac to approve with.
-    expect(_buttons(tester), isNot(contains('Remove')));
+    // Remove for the other device only, never this PC's own: a lost phone
+    // would otherwise keep another from joining as the first device.
+    expect(_buttons(tester).where((label) => label == 'Remove'), hasLength(1));
 
     // Every way to a code shows none.
     await _pump(tester, TargetPlatform.windows, PairDeviceForm(close: () {}));
@@ -501,8 +502,8 @@ void main() {
     }
   });
 
-  _windows("this Claktory's account: a first sign-in only, never signing in "
-      'again or switching to another account', (tester) async {
+  _windows("this Claktory's account: signing out and in again, never "
+      'switching to another account', (tester) async {
     Future<void> settings(ClaktoryAccount account) => _pump(
       tester,
       TargetPlatform.windows,
@@ -516,16 +517,16 @@ void main() {
       ),
     );
     expect(_buttons(tester), contains('Sign in…'));
-    // Signed in before, then out: not again from here.
+    // Signed in before, then out: again, to that account (its backend
+    // refuses any other), so a PC with no other device isn't stranded.
     await settings(
       ClaktoryAccount(
         state: ClaktoryAccountState.CLAKTORY_ACCOUNT_STATE_SIGNED_OUT,
         lastCheckInMs: Int64(_now),
       ),
     );
-    expect(_buttons(tester), isNot(contains('Sign in…')));
-    expect(find.text(signInElsewhereText), findsOneWidget);
-    // Signed in: no Switch account….
+    expect(_buttons(tester), contains('Sign in…'));
+    // Signed in: Sign out…, and no Switch account….
     await settings(
       ClaktoryAccount(
         state: ClaktoryAccountState.CLAKTORY_ACCOUNT_STATE_SIGNED_IN,
@@ -534,12 +535,12 @@ void main() {
       ),
     );
     expect(_buttons(tester), isNot(contains('Switch account…')));
-    expect(_buttons(tester), isNot(contains('Sign out…')));
+    expect(_buttons(tester), contains('Sign out…'));
     // Nor another account service (SetAccountService).
     expect(_buttons(tester), isNot(contains('Change…')));
     expect(_buttons(tester), isNot(contains('Show recovery key…')));
     expect(_buttons(tester), isNot(contains('Make a new recovery key…')));
-    // Removed at the account: not signed in again from here.
+    // Removed at the account: signed in again from here too.
     await settings(
       ClaktoryAccount(
         state: ClaktoryAccountState.CLAKTORY_ACCOUNT_STATE_REVOKED,
@@ -547,7 +548,45 @@ void main() {
         lastCheckInMs: Int64(_now),
       ),
     );
-    expect(_buttons(tester), isNot(contains('Sign in again')));
+    expect(_buttons(tester), contains('Sign in again'));
+  });
+
+  _windows('signing in again, the code step offers no other email; a first '
+      'sign-in does', (tester) async {
+    Future<void> codeStep({required bool before}) => _pump(
+      tester,
+      TargetPlatform.windows,
+      const SignInStep(),
+      workspace: _workspace()
+        ..account = ClaktoryAccount(
+          state: ClaktoryAccountState.CLAKTORY_ACCOUNT_STATE_AWAITING_CODE,
+          email: 'matt@example.com',
+          lastCheckInMs: before ? Int64(_now) : Int64(0),
+        ),
+    );
+    // Signed out, the address it was signed in with is filled in.
+    await _pump(
+      tester,
+      TargetPlatform.windows,
+      const SignInStep(),
+      workspace: _workspace()
+        ..account = ClaktoryAccount(
+          state: ClaktoryAccountState.CLAKTORY_ACCOUNT_STATE_SIGNED_OUT,
+          email: 'matt@example.com',
+          lastCheckInMs: Int64(_now),
+        ),
+    );
+    expect(
+      tester
+          .widgetList<EditableText>(find.byType(EditableText))
+          .map((field) => field.controller.text),
+      contains('matt@example.com'),
+    );
+    await codeStep(before: true);
+    expect(find.text('Check your email'), findsOneWidget);
+    expect(_buttons(tester), isNot(contains('Use a different email')));
+    await codeStep(before: false);
+    expect(_buttons(tester), contains('Use a different email'));
   });
 
   _windows('the recovery key never shows, and is never saved or used here', (

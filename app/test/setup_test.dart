@@ -138,6 +138,7 @@ void main() {
       Duration startWithin = const Duration(seconds: 30),
       Duration lostFor = const Duration(seconds: 5),
       Duration lookEvery = const Duration(seconds: 2),
+      Duration stopCheckEvery = const Duration(milliseconds: 500),
     }) {
       connected = ValueNotifier(false);
       reconnects = 0;
@@ -148,6 +149,7 @@ void main() {
         startWithin: startWithin,
         lostFor: lostFor,
         lookEvery: lookEvery,
+        stopCheckEvery: stopCheckEvery,
       );
     }
 
@@ -258,6 +260,43 @@ void main() {
           held: true,
         );
         // At its next look, well within the 5 s a lost connection waits.
+        await until(() => setup.stage == SetupStage.stopped);
+        expect(setup.stage, SetupStage.stopped);
+      });
+
+      test('asked to stop: still finishing for a while (its writes, a '
+          "Windows supervisor's wait), it keeps looking and says turned off "
+          'once it is', () async {
+        final channel = FakeSetupChannel(
+          results: {
+            'install --check': const InstallResult(
+              result: 'already_installed',
+              running: true,
+            ),
+          },
+        );
+        final setup = setupWith(
+          channel,
+          lostFor: const Duration(hours: 1),
+          stopCheckEvery: const Duration(milliseconds: 5),
+        );
+        addTearDown(setup.dispose);
+        connected.value = true;
+        await setup.start();
+        setup.expectStop();
+        // The port quiet, its supervisor still waiting for it: 15 s of
+        // looks at 0.5 s.
+        channel.results['install --check'] = const InstallResult(
+          result: 'already_installed',
+          running: false,
+        );
+        connected.value = false;
+        await checked(channel, 1 + 30);
+        expect(setup.stage, SetupStage.done);
+        channel.results['install --check'] = const InstallResult(
+          result: 'stopped',
+          held: true,
+        );
         await until(() => setup.stage == SetupStage.stopped);
         expect(setup.stage, SetupStage.stopped);
       });

@@ -142,7 +142,10 @@ $Q down qa1                            # or: down --all (only yours)
   $Q wait a 'pipes[0].state' PIPE_STATE_APPROVAL
   ```
 
-- **Logs:** each sandbox's folder has `factoryd.log` and `account.log`.
+- **Logs:** each sandbox's folder has `factoryd.log` and `account.log`. A
+  sandbox that doesn't start is removed, but its logs stay in `_failed/NAME`
+  beside the sandboxes, as the failure says, until the next one of that name
+  fails.
 - **Without an account service:** `up --no-account` starts a Claktory with
   signing in off.
 - **Speech recognition:** `up --speech MODEL` starts a Claktory whose voice

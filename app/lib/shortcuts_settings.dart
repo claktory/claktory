@@ -49,6 +49,10 @@ class _ActionShortcutsState extends State<_ActionShortcuts>
     with SettingRequests {
   var _recording = false;
 
+  /// The backend's refusal of the keys last recorded, in this device's
+  /// words: a key to choose differently, not a failure to report.
+  String? _refused;
+
   ShortcutState get _state => widget.state;
 
   /// What it shows: Claktory's own first, on or off, then the person's.
@@ -65,12 +69,15 @@ class _ActionShortcutsState extends State<_ActionShortcuts>
   ];
 
   /// [bindings] in effect from now on, in the order they show.
-  void _set(List<KeyBinding> bindings) => run(
-    () => AppScope.of(context).setShortcut(
-      widget.action.id,
-      bindings: [for (final binding in bindings) toProto(binding)],
-    ),
-  );
+  Future<void> _set(List<KeyBinding> bindings) {
+    if (_refused != null) setState(() => _refused = null);
+    return run(
+      () => AppScope.of(context).setShortcut(
+        widget.action.id,
+        bindings: [for (final binding in bindings) toProto(binding)],
+      ),
+    );
+  }
 
   void _turn(KeyBinding binding, bool on) => _set([
     for (final row in _rows)
@@ -82,10 +89,30 @@ class _ActionShortcutsState extends State<_ActionShortcuts>
       if (!sameBinding(b, binding)) b,
   ]);
 
-  void _recorded(String keys) {
-    setState(() => _recording = false);
-    _set([..._state.bindings, (keys: keys, platforms: const [])]);
+  Future<void> _recorded(String keys) async {
+    setState(() {
+      _recording = false;
+      _refused = null;
+    });
+    await _set([..._state.bindings, (keys: keys, platforms: const [])]);
+    final refusal = failure;
+    if (!mounted || refusal == null) return;
+    setState(() {
+      failure = null;
+      _refused = inKeysHere(refusal, [
+        keys,
+        for (final actions in defaultBindings.values)
+          for (final binding in actions) binding.keys,
+        for (final binding in _state.bindings) binding.keys,
+      ]);
+    });
   }
+
+  void _record(bool on) => setState(() {
+    _recording = on;
+    _refused = null;
+    failure = null;
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -145,17 +172,14 @@ class _ActionShortcutsState extends State<_ActionShortcuts>
               _Recorder(
                 action: label,
                 onKeys: _recorded,
-                onCancel: () => setState(() => _recording = false),
+                onCancel: () => _record(false),
               )
             else
               Wrap(
                 spacing: Space.s,
                 runSpacing: Space.s,
                 children: [
-                  Button(
-                    label: 'Record key…',
-                    onPressed: () => setState(() => _recording = true),
-                  ),
+                  Button(label: 'Record key…', onPressed: () => _record(true)),
                   if (_state.changed)
                     Button(
                       label: 'Restore defaults',
@@ -167,6 +191,14 @@ class _ActionShortcutsState extends State<_ActionShortcuts>
                     ),
                 ],
               ),
+            if (_refused case final refused?)
+              Padding(
+                padding: const EdgeInsets.only(top: Space.s),
+                child: Text(
+                  refused,
+                  style: type.caption.copyWith(color: palette.danger),
+                ),
+              ),
             failureLine(palette),
           ],
         ),
@@ -176,8 +208,9 @@ class _ActionShortcutsState extends State<_ActionShortcuts>
 }
 
 /// Waits for the keys to record: modifiers and one key. Esc on its own
-/// cancels.
-class _Recorder extends StatelessWidget {
+/// cancels. It takes the keys as it shows, even from what held them around
+/// it (an expanded pane), which autofocus alone wouldn't.
+class _Recorder extends StatefulWidget {
   const _Recorder({
     required this.action,
     required this.onKeys,
@@ -189,18 +222,49 @@ class _Recorder extends StatelessWidget {
   final VoidCallback onCancel;
 
   @override
+  State<_Recorder> createState() => _RecorderState();
+}
+
+class _RecorderState extends State<_Recorder> {
+  final _keys = FocusNode(debugLabel: 'Shortcut recorder');
+
+  /// What had the keys before, which gets them back once it's done.
+  FocusNode? _before;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _before = FocusManager.instance.primaryFocus;
+      _keys.requestFocus();
+    });
+  }
+
+  @override
+  void dispose() {
+    final before = _before;
+    if (_keys.hasFocus && before != null && before.context != null) {
+      before.requestFocus();
+    }
+    _keys.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
+    final action = widget.action;
     return Focus(
-      autofocus: true,
+      focusNode: _keys,
       onKeyEvent: (node, event) {
         if (event is! KeyDownEvent) return KeyEventResult.handled;
         final keys = keysOf(event, HardwareKeyboard.instance);
         if (keys == null) return KeyEventResult.handled;
         if (keys == 'Escape') {
-          onCancel();
+          widget.onCancel();
         } else {
-          onKeys(keys);
+          widget.onKeys(keys);
         }
         return KeyEventResult.handled;
       },
@@ -213,7 +277,7 @@ class _Recorder extends StatelessWidget {
             ),
           ),
           const SizedBox(width: Space.m),
-          Button(label: 'Cancel', onPressed: onCancel),
+          Button(label: 'Cancel', onPressed: widget.onCancel),
         ],
       ),
     );

@@ -175,13 +175,14 @@ class _PairingWaitViewState extends State<PairingWaitView> {
         final target = backend.target;
         // Whoever chose it (the account service's list, say), it reads
         // as a name: nothing in it turns the sentence around (row 1784).
-        final machine = target != null && target.name.isNotEmpty
+        final named = target != null && target.name.isNotEmpty
             ? nameInText(target.name)
             : wait?.pending.machine.isNotEmpty ?? false
             ? nameInText(wait!.pending.machine)
             : target != null
             ? nameInText(target.label)
-            : 'your Mac';
+            : null;
+        final machine = named ?? 'your Mac';
         if (refused != null) {
           return ClaktoryProblemPage(
             title: "Couldn't connect to $machine",
@@ -214,6 +215,12 @@ class _PairingWaitViewState extends State<PairingWaitView> {
               'No other device connected yet? Use one that’s signed in to '
               'your Claktory account.',
             ),
+            // A Claktory on Windows never allows a device itself; signed in
+            // again, it lets the first device in for 30 minutes
+            // (approve_elsewhere.dart). This device can't tell what system
+            // the Claktory runs on while it waits.
+            const SizedBox(height: Space.s),
+            ProblemText(windowsJoinText(named ?? 'your PC', thisDeviceKind)),
           ],
           // Taken back there too, so it leaves that Claktory's list at
           // once rather than when it runs out (#603).
@@ -228,6 +235,13 @@ class _PairingWaitViewState extends State<PairingWaitView> {
     );
   }
 }
+
+/// What a device waiting on a Claktory on Windows does when nothing else
+/// can allow it.
+String windowsJoinText(String machine, String device) =>
+    'On Windows? In Claktory on $machine, open Settings → Account, sign '
+    'out, then sign in with the same email. Then connect this $device again '
+    'within 30 minutes.';
 
 /// Whether [number] is a waiting device's number in full: four digits.
 bool isDeviceNumber(String number) => RegExp(r'^\d{4}$').hasMatch(number);

@@ -609,6 +609,7 @@ class TextField extends StatefulWidget {
     this.scrollPadding = const EdgeInsets.all(20),
     this.editItems,
     this.semanticsLabel,
+    this.style,
   });
 
   final TextEditingController controller;
@@ -656,6 +657,10 @@ class TextField extends StatefulWidget {
   /// or not: "Message to June". Without it the placeholder speaks for it
   /// while it's empty, and nothing once it isn't.
   final String? semanticsLabel;
+
+  /// Over the field's own text style, for its text and its placeholder: a
+  /// code's digits large and monospaced, say.
+  final TextStyle? style;
 
   @override
   State<TextField> createState() => _TextFieldState();
@@ -737,7 +742,9 @@ class _TextFieldState extends State<TextField>
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
     final phone = touchFirst(context);
-    final style = TypeScale.of(context).body.copyWith(color: palette.text);
+    final style = TypeScale.of(
+      context,
+    ).body.copyWith(color: palette.text).merge(widget.style);
     final singleLine = widget.maxLines == 1;
     final setup = widget.kind?.setup;
     final obscure = widget.obscureText || (setup?.obscureText ?? false);

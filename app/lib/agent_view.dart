@@ -1254,15 +1254,20 @@ class _ReconnectingLineState extends State<ReconnectingLine> {
 
   void _changed() {
     final backend = _backend!;
-    // Turned away, the footer says so and what to do; this isn't that.
-    final down = !backend.connected.value && backend.refused.value == null;
+    final connection = Connection(backend);
+    // Turned away, turned off or kept from running, the footer says so and
+    // what to do; none of them is reconnecting.
+    final down =
+        !backend.connected.value &&
+        backend.refused.value == null &&
+        connection.link != Link.off &&
+        connection.link != Link.blocked;
     if (!down) {
       _wait?.cancel();
       _wait = null;
       if (_shown) setState(() => _shown = false);
       return;
     }
-    final connection = Connection(backend);
     final was = _connection;
     _connection = connection;
     if (_shown &&

@@ -1110,7 +1110,7 @@ pub(crate) fn reply_target(factory: &Factory, receiver: &str, checklist: &str, i
 /// empty actor). Apart from the agent's notes, so a blocked item still
 /// shows what it asked.
 pub(crate) fn replied(factory: &Factory, item: &factory_agent::ChecklistItemRef, text: &str) {
-    let recorded = record(&factory.store.db(), &item.agent, item.id, now_ms(), "", "reply", text);
+    let recorded = record(&factory.store.db(), &item.agent, item.id, now_ms(), "", "reply", &factory.redaction.redact(text));
     if let Err(error) = recorded {
         tracing::warn!(agent = %item.agent, item = item.id, %error, "a reply wasn't kept in the item's history");
     }
@@ -1834,29 +1834,33 @@ impl Extension for Checklist {
                 return None;
             }
         };
+        // Kept as each agent's view hides them: the person sees every value
+        // hidden.
+        let hide = factory.redaction.current();
+        let hide = |text: &str| hide.redact(text).into_owned();
         let mut shown = Vec::new();
         for item in &items {
             // A card waiting about it: one its owning agent filed naming it.
             let has_pending_ask = (item.blocked_on == "person" || item.wait.is_person())
                 && asked_about(factory, owning(agent, &item.owner), &item_key(agent, item.id));
             // An item waited on reads by its text, as it is now.
-            let blocked_on = match item.wait {
+            let blocked_on = hide(&match item.wait {
                 Wait::Item => text_of(&factory.store, &item.wait_ref).unwrap_or_else(|| item.blocked_on.clone()),
                 _ => item.blocked_on.clone(),
-            };
+            });
             let mut log = Vec::new();
             for change in &item.log {
-                log.push(v1::ChecklistUpdate { time: change.time, text: change.text.clone(), author: change.actor.clone() });
+                log.push(v1::ChecklistUpdate { time: change.time, text: hide(&change.text), author: change.actor.clone() });
             }
             shown.push(v1::ChecklistItem {
                 id: item.id,
-                text: item.text.clone(),
+                text: hide(&item.text),
                 status: item.status.proto().into(),
                 owner: item.owner.clone(),
                 created: item.created,
                 updated: item.updated,
                 log,
-                note: item.blocked_note.clone(),
+                note: hide(&item.blocked_note),
                 blocked_on,
                 blocked_since_ms: item.blocked_since.unwrap_or_default(),
                 has_pending_ask,
@@ -1879,14 +1883,14 @@ impl Extension for Checklist {
             .into_iter()
             .map(|goal| v1::Goal {
                 id: goal.id,
-                text: goal.text,
+                text: hide(&goal.text),
                 status: goal.status.proto().into(),
                 created: goal.created,
                 updated: goal.updated,
                 log: goal
                     .log
                     .into_iter()
-                    .map(|change| v1::ChecklistUpdate { time: change.time, text: change.text, author: change.actor })
+                    .map(|change| v1::ChecklistUpdate { time: change.time, text: hide(&change.text), author: change.actor })
                     .collect(),
             })
             .collect();
@@ -1971,7 +1975,11 @@ struct AddArgs {
 
 fn run_add(factory: &Factory, agent: &str, args: serde_json::Value) -> Result<ToolResult, String> {
     let args: AddArgs = serde_json::from_value(args).map_err(|error| error.to_string())?;
-    let texts: Vec<String> = args.items.iter().map(|text| text.trim().to_owned()).filter(|text| !text.is_empty()).collect();
+    // Kept as the agent's own view hides what it reads, since it reads
+    // them back: the person's view hides them on read.
+    let view = factory.redaction_for(agent);
+    let texts: Vec<String> =
+        args.items.iter().map(|text| view.redact(text.trim())).filter(|text| !text.is_empty()).collect();
     if texts.is_empty() {
         return Err("Nothing to add: every item was empty.".to_owned());
     }
@@ -2134,6 +2142,7 @@ fn waitable(factory: &Factory, from: &str, on: &str) -> Result<(), String> {
 
 fn run_update(factory: &Arc<Factory>, agent: &str, args: serde_json::Value) -> Result<ToolResult, String> {
     let args: UpdateArgs = serde_json::from_value(args).map_err(|error| error.to_string())?;
+    let view = factory.redaction_for(agent);
     let person = factory.lock().config.person().to_ascii_lowercase();
     let mut updates = Vec::new();
     for arg in args.updates {
@@ -2150,8 +2159,8 @@ fn run_update(factory: &Arc<Factory>, agent: &str, args: serde_json::Value) -> R
             None => None,
         };
         let (wait, retry_at) = typed_wait(factory, agent, arg.id, &arg)?;
-        let text = arg.text.map(|text| text.trim().to_owned()).filter(|text| !text.is_empty());
-        let note = arg.note.map(|note| note.trim().to_owned()).filter(|note| !note.is_empty());
+        let text = arg.text.map(|text| view.redact(text.trim())).filter(|text| !text.is_empty());
+        let note = arg.note.map(|note| view.redact(note.trim())).filter(|note| !note.is_empty());
         // The person however named ("Person", their name) keys the daily
         // reminder, so it's kept as the one word.
         let blocked_on = arg.blocked_on.map(|on| on.trim().to_owned()).filter(|on| !on.is_empty()).map(|on| {
@@ -2461,7 +2470,9 @@ fn goal_status(name: &str) -> Option<Status> {
 
 fn run_goals(factory: &Factory, agent: &str, args: serde_json::Value) -> Result<ToolResult, String> {
     let args: GoalsArgs = serde_json::from_value(args).map_err(|error| error.to_string())?;
-    let texts: Vec<String> = args.add.iter().map(|text| text.trim().to_owned()).filter(|text| !text.is_empty()).collect();
+    let view = factory.redaction_for(agent);
+    let texts: Vec<String> =
+        args.add.iter().map(|text| view.redact(text.trim())).filter(|text| !text.is_empty()).collect();
     if texts.is_empty() && args.updates.is_empty() {
         return Err("Nothing to do: give goals to add, or updates.".to_owned());
     }
@@ -2474,7 +2485,7 @@ fn run_goals(factory: &Factory, agent: &str, args: serde_json::Value) -> Result<
             Some(name) => Some(goal_status(name).ok_or_else(|| format!("G{}: status must be open, done or dropped", arg.id))?),
             None => None,
         };
-        let text = arg.text.map(|text| text.trim().to_owned()).filter(|text| !text.is_empty());
+        let text = arg.text.map(|text| view.redact(text.trim())).filter(|text| !text.is_empty());
         updates.push(GoalUpdate { id: arg.id, text, status, remove: arg.remove });
     }
     let mut said = Vec::new();
@@ -2507,7 +2518,8 @@ fn checklist_on(factory: &Factory, agent: &str) -> Result<(), crate::factory::Re
 pub(crate) fn person_add_goal(factory: &Arc<Factory>, request: &v1::AddGoal) -> Result<(), crate::factory::RequestError> {
     use crate::factory::RequestError;
     checklist_on(factory, &request.agent_id)?;
-    let text = request.text.trim();
+    let text = factory.redaction.redact(request.text.trim());
+    let text = text.as_str();
     if text.is_empty() {
         return Err(RequestError::Empty("A goal"));
     }
@@ -2542,7 +2554,7 @@ pub(crate) fn person_update_goal(factory: &Arc<Factory>, request: &v1::UpdateGoa
         Some(text) if text.chars().count() > GOAL_LENGTH => {
             return Err(RequestError::Checklist(format!("A goal is at most {GOAL_LENGTH} characters.")));
         }
-        other => other.map(str::to_owned),
+        other => other.map(|text| factory.redaction.redact(text)),
     };
     let before = goals(&factory.store, &request.agent_id, false)?.into_iter().find(|goal| goal.id == id);
     let Some(before) = before else { return Err(RequestError::Checklist(format!("There's no goal G{id}."))) };

@@ -92,6 +92,7 @@ Thread _moment(
 
 Future<Harness> _showVideo(
   WidgetTester tester, {
+  String path = _path,
   int size = 9 * 1024 * 1024,
   List<Thread> threads = const [],
   bool ranged = true,
@@ -100,10 +101,10 @@ Future<Harness> _showVideo(
   final data = List<int>.filled(size, 7);
   final harness = await showPanes(
     tester,
-    beside('video', _path),
+    beside('video', path),
     files: {
-      _path: FileContent(
-        path: _path,
+      path: FileContent(
+        path: path,
         mime: 'video/mp4',
         size: Int64(size),
         data: data,
@@ -115,7 +116,7 @@ Future<Harness> _showVideo(
   harness.backend.rangedReads = ranged;
   tester.view.physicalSize = const Size(2000, 900);
   harness.backend.threads.apply(
-    ThreadList(path: _path, versionSha256: 'v1', threads: threads),
+    ThreadList(path: path, versionSha256: 'v1', threads: threads),
   );
   // Writing the copy is real work on the disk, slower on a loaded machine:
   // until it plays, if it's going to.
@@ -276,6 +277,14 @@ void main() {
     await tester.tap(find.bySemanticsLabel('Play').first);
     await settle(tester);
     expect(player.state.value.playing, isTrue);
+  });
+
+  testWidgets("a video on a Windows Claktory plays from a copy named by its "
+      'file, not its whole path', (tester) async {
+    await _showVideo(tester, path: r'C:\Users\me\w\river.mp4');
+    final opened = FakePlayback.made.single.opened!;
+    expect(opened, endsWith('-river.mp4'));
+    expect(opened, isNot(contains(r'C:\')));
   });
 
   testWidgets('a video changed since its seal says who sealed it', (

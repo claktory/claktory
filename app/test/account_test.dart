@@ -709,6 +709,8 @@ void main() {
     expect(find.text('Show recovery key…'), findsNothing);
     expect(find.text('Make a new recovery key…'), findsNothing);
     expect(find.text('Switch account…'), findsNothing);
+    expect(find.textContaining('Manage account at'), findsNothing);
+    expect(find.text('Delete account…'), findsNothing);
     await tester.tap(find.text('Cancel sign-in'));
     await pumpFrames(tester);
     expect(harness.last.hasAccountSignInCancel(), isTrue);
@@ -779,6 +781,9 @@ void main() {
     );
     expect(find.text('Switch account…'), findsNothing);
     expect(find.text('Sign out…'), findsOneWidget);
+    // Still signed in to the account it has: its site's links stay.
+    expect(find.textContaining('Manage account at'), findsOneWidget);
+    expect(find.text('Delete account…'), findsOneWidget);
     await tester.tap(find.text('Cancel switch'));
     await pumpFrames(tester);
     expect(harness.last.hasAccountSignInCancel(), isTrue);

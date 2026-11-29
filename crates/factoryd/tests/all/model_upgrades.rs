@@ -27,6 +27,8 @@ struct Versions {
     more: std::sync::Mutex<Vec<String>>,
     /// How many times its list was read.
     fetches: AtomicU64,
+    /// While true, a read of its list waits.
+    hold: tokio::sync::watch::Sender<bool>,
 }
 
 impl Versions {
@@ -42,6 +44,7 @@ impl Versions {
             read: AtomicU64::new(read),
             more: std::sync::Mutex::default(),
             fetches: AtomicU64::new(0),
+            hold: tokio::sync::watch::Sender::new(false),
         })
     }
 }
@@ -70,8 +73,17 @@ impl Models for Versions {
         self.scripted.providers()
     }
 
+    /// Echo N runs as Echo does, at $N and $5N per million input and
+    /// output tokens.
     fn resolve(&self, id: &str) -> Option<Model> {
-        self.scripted.resolve(id)
+        let Some(version) = id.strip_prefix("scripted/echo-").and_then(|version| version.parse::<f64>().ok()) else {
+            return self.scripted.resolve(id);
+        };
+        let mut model = self.scripted.resolve(MODEL)?;
+        model.id = id.trim_start_matches("scripted/").to_owned();
+        model.cost.input = version;
+        model.cost.output = 5.0 * version;
+        Some(model)
     }
 
     fn stream(&self) -> StreamFn {
@@ -97,9 +109,12 @@ impl Models for Versions {
     }
 
     fn fetch_models<'a>(&'a self, _provider: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, factory_agent::Error>> {
-        let newest = self.newest.load(Ordering::Relaxed);
-        self.fetches.fetch_add(1, Ordering::Relaxed);
-        Box::pin(async move { Ok(Some(newest.to_string().into_bytes())) })
+        let mut hold = self.hold.subscribe();
+        Box::pin(async move {
+            let _ = hold.wait_for(|held| !held).await;
+            self.fetches.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(self.newest.load(Ordering::Relaxed).to_string().into_bytes()))
+        })
     }
 
     fn take_models(&self, _provider: &str, body: &[u8]) -> Result<bool, String> {
@@ -108,11 +123,26 @@ impl Models for Versions {
     }
 }
 
-/// A Claktory on `models` in `dir`, and a client of it.
+/// A Claktory on `models` in `dir` past its first day, and a client of it.
 async fn start(dir: &Path, models: Arc<Versions>) -> (Client, View, Arc<Factory>) {
+    let started = start_on_first_day(dir, models).await;
+    first_day_over(dir);
+    started
+}
+
+/// A Claktory on `models` in `dir`, as new, and a client of it.
+async fn start_on_first_day(dir: &Path, models: Arc<Versions>) -> (Client, View, Arc<Factory>) {
     let (addr, factory) = crate::common::start_with_models(dir, models).await;
     let (client, workspace, _) = Client::connect(addr).await;
     (client, View { workspace, ..View::default() }, factory)
+}
+
+fn sql(dir: &Path, statement: &str) {
+    rusqlite::Connection::open(dir.join("home/factory.db")).expect("factory.db").execute_batch(statement).expect("sql");
+}
+
+fn first_day_over(dir: &Path) {
+    sql(dir, "UPDATE first_start SET started_ms = 0");
 }
 
 /// The Claktory events Rivet's conversation has, as their full text.
@@ -131,9 +161,9 @@ async fn read_list(client: &mut Client, view: &mut View) {
     assert!(matches!(read, Body::Ack(_)), "{read:?}");
 }
 
-/// Rivet on a model that can run, Mike on Echo 1, Rivet's conversation
-/// open.
-async fn mike_on_echo_1(client: &mut Client, view: &mut View) {
+/// Rivet on a model that can run, Mike on Echo 1 (chosen long ago),
+/// Rivet's conversation open.
+async fn mike_on_echo_1(dir: &Path, client: &mut Client, view: &mut View) {
     let model = |agent: &str, model: &str| {
         Request::UpdateAgent(v1::UpdateAgent {
             agent_id: agent.into(),
@@ -145,6 +175,7 @@ async fn mike_on_echo_1(client: &mut Client, view: &mut View) {
     apply_request(client, view, model("rivet", MODEL)).await;
     apply_request(client, view, create_agent("", "Mike", "Builds things.")).await;
     assert!(matches!(apply_request(client, view, model("mike", "scripted/echo-1")).await, Body::Ack(_)));
+    sql(dir, "UPDATE models_chosen SET chosen_ms = 0");
     apply_request(client, view, Request::SelectAgent(v1::SelectAgent { agent_id: "rivet".into() })).await;
 }
 
@@ -153,7 +184,7 @@ async fn rivet_hears_once_of_a_newer_version_of_a_model_agents_run_on() {
     let dir = temp_dir();
     let models = Versions::new(1);
     let (mut client, mut view, factory) = start(&dir, models.clone()).await;
-    mike_on_echo_1(&mut client, &mut view).await;
+    mike_on_echo_1(&dir, &mut client, &mut view).await;
     let mike = "mike";
 
     // Nothing newer: nothing said.
@@ -167,9 +198,8 @@ async fn rivet_hears_once_of_a_newer_version_of_a_model_agents_run_on() {
     assert!(
         news[0].starts_with(&format!(
             "Scripted has a newer version of a model your agents run on: Echo 2 (scripted/echo-2).\n\n\
-             These agents run on an older version:\n- Mike ({mike}), on Echo 1 (scripted/echo-1)\n\n\
-             Ask the person before anything changes"
-        )),
+             These agents run on an older version:\n- Mike ({mike}), on Echo 1 (scripted/echo-1)\n\n"
+        )) && news[0].contains("\n\nAsk the person before anything changes"),
         "{}",
         news[0]
     );
@@ -201,7 +231,7 @@ async fn a_newer_model_already_out_when_claktory_first_saw_the_list_isnt_news() 
     // Echo 2 is out already: Mike was put on Echo 1 by choice.
     let models = Versions::listing(2, 2);
     let (mut client, mut view, _factory) = start(&dir, models.clone()).await;
-    mike_on_echo_1(&mut client, &mut view).await;
+    mike_on_echo_1(&dir, &mut client, &mut view).await;
     read_list(&mut client, &mut view).await;
     assert!(rivets_news(&view).is_empty(), "{:?}", rivets_news(&view));
     // Echo 3 comes out: news.
@@ -216,7 +246,7 @@ async fn this_versions_first_start_tells_rivet_once_of_every_newer_model_already
     let dir = temp_dir();
     let models = Versions::listing(1, 1);
     let (mut client, mut view, factory) = start(&dir, models.clone()).await;
-    mike_on_echo_1(&mut client, &mut view).await;
+    mike_on_echo_1(&dir, &mut client, &mut view).await;
     apply_request(&mut client, &mut view, create_agent("", "Ana", "Writes.")).await;
     let talk =
         Request::UpdateAgent(v1::UpdateAgent { agent_id: "ana".into(), model: Some("scripted/talk-1".into()), ..Default::default() });
@@ -348,4 +378,125 @@ async fn an_agent_on_a_codex_model_codex_dropped_moves_to_the_closest_it_lists()
     view.follow(&mut client, |view| on(view, "mike").is_some_and(|(model, _)| model != "openai-codex/gpt-5.5")).await;
     assert_eq!(on(&view, "mike"), Some(("openai-codex/gpt-6.2-sol".to_owned(), "off".to_owned())));
     assert_eq!(on(&view, "ana"), Some(("openai-codex/gpt-5.6-sol".to_owned(), "off".to_owned())), "Codex still lists it");
+}
+
+/// What the scripted provider's list read last, as Workspace says.
+fn read_at(view: &View) -> u64 {
+    view.workspace.providers.iter().find(|provider| provider.id == "scripted").map_or(0, |provider| provider.models_fetched_ms)
+}
+
+/// A provider just signed in to shows the models Claktory came with until
+/// its own list is read: what that first read adds was out already, and
+/// isn't news. A later one is, with what it costs on a key.
+#[tokio::test]
+async fn a_provider_s_first_list_brings_no_news_and_a_later_model_comes_with_its_price() {
+    let dir = temp_dir();
+    let models = Versions::listing(1, 2);
+    models.hold.send_replace(true);
+    let (mut client, mut view, _factory) = start(&dir, models.clone()).await;
+    mike_on_echo_1(&dir, &mut client, &mut view).await;
+    models.hold.send_replace(false);
+    view.follow(&mut client, |view| read_at(view) > 0).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(rivets_news(&view).is_empty(), "Echo 2 was out before the list was read: {:?}", rivets_news(&view));
+
+    models.newest.store(3, Ordering::Relaxed);
+    read_list(&mut client, &mut view).await;
+    view.follow(&mut client, |view| !rivets_news(view).is_empty()).await;
+    let news = rivets_news(&view);
+    assert_eq!(news.len(), 1, "{news:?}");
+    assert!(
+        news[0].contains(
+            "The person pays Scripted per use. Echo 3 costs $3 per million input tokens and $15 per million output tokens; \
+             Echo 1 costs $1 per million input tokens and $5 per million output tokens. Say in the request, in plain words, what moving does to the cost"
+        ),
+        "{}",
+        news[0]
+    );
+}
+
+/// A newer model waits out the Claktory's first day, the week after the
+/// person chose an agent's model, and the agent's work; then it's raised,
+/// once.
+#[tokio::test]
+async fn a_newer_model_waits_for_the_first_day_the_person_s_choice_and_the_agent_s_work() {
+    let dir = temp_dir();
+    let models = Versions::new(1);
+    let (mut client, mut view, _factory) = start_on_first_day(&dir, models.clone()).await;
+    mike_on_echo_1(&dir, &mut client, &mut view).await;
+    models.newest.store(2, Ordering::Relaxed);
+    read_list(&mut client, &mut view).await;
+    let held = || -> i64 {
+        rusqlite::Connection::open(dir.join("home/factory.db"))
+            .expect("factory.db")
+            .query_row("SELECT held FROM models_seen WHERE model = 'scripted/echo-2'", [], |row| row.get(0))
+            .expect("Echo 2 seen")
+    };
+    assert_eq!(held(), 1, "held on the first day");
+
+    // The first day over, but the person just chose Mike's model.
+    first_day_over(&dir);
+    for model in [MODEL, "scripted/echo-1"] {
+        let chosen =
+            Request::UpdateAgent(v1::UpdateAgent { agent_id: "mike".into(), model: Some(model.into()), ..Default::default() });
+        assert!(matches!(apply_request(&mut client, &mut view, chosen).await, Body::Ack(_)));
+    }
+    read_list(&mut client, &mut view).await;
+    assert_eq!(held(), 1, "held: the person chose Echo 1 for Mike just now");
+
+    // Chosen over a week ago, but Mike is at work.
+    sql(&dir, &format!("UPDATE models_chosen SET chosen_ms = chosen_ms - {}", 8 * 24 * 3600 * 1000_i64));
+    apply_request(&mut client, &mut view, crate::common::send_message("mike", r#"call bash {"command":"sleep 2"}"#)).await;
+    view.follow(&mut client, |view| view.agent("mike").status() == v1::AgentStatus::Working).await;
+    read_list(&mut client, &mut view).await;
+    assert_eq!(held(), 1, "held while Mike works");
+    assert!(rivets_news(&view).is_empty());
+
+    // Mike done: raised, once.
+    view.follow(&mut client, |view| view.agent("mike").status() == v1::AgentStatus::Idle).await;
+    read_list(&mut client, &mut view).await;
+    view.follow(&mut client, |view| !rivets_news(view).is_empty()).await;
+    assert!(rivets_news(&view)[0].contains(": Echo 2 (scripted/echo-2)"), "{:?}", rivets_news(&view));
+    assert_eq!(held(), 0);
+    read_list(&mut client, &mut view).await;
+    assert_eq!(rivets_news(&view).len(), 1);
+}
+
+/// On a new Claktory's first day its agents aren't told of models coming
+/// and going: news no one asked for. After it, one note says it all.
+#[tokio::test]
+async fn models_coming_and_going_are_news_only_after_the_first_day() {
+    let dir = temp_dir();
+    let models = Versions::new(1);
+    let (mut client, mut view, _factory) = start_on_first_day(&dir, models.clone()).await;
+    let rivet = Request::UpdateAgent(v1::UpdateAgent {
+        agent_id: "rivet".into(),
+        model: Some(MODEL.into()),
+        effort: Some("off".into()),
+        ..Default::default()
+    });
+    apply_request(&mut client, &mut view, rivet).await;
+    apply_request(&mut client, &mut view, Request::SelectAgent(v1::SelectAgent { agent_id: "rivet".into() })).await;
+    let replies = |view: &View| view.entries.iter().filter(|entry| matches!(entry.kind, Some(v1::entry::Kind::Assistant(_)))).count();
+    let told = |view: &View| {
+        view.entries.iter().any(
+            |entry| matches!(&entry.kind, Some(v1::entry::Kind::Event(event)) if event.text.contains("Models now available: ") && event.text.contains("scripted/new-1")),
+        )
+    };
+    let say = async |client: &mut Client, view: &mut View, text: &str| {
+        let before = replies(view);
+        apply_request(client, view, crate::common::send_message("rivet", text)).await;
+        view.follow(client, |view| replies(view) > before && view.agent("rivet").status() == v1::AgentStatus::Idle).await;
+    };
+    say(&mut client, &mut view, "hello").await;
+    models.more.lock().expect("lock").push("scripted/new-1".to_owned());
+    models.newest.store(2, Ordering::Relaxed);
+    read_list(&mut client, &mut view).await;
+    view.follow(&mut client, |view| view.workspace.models.iter().any(|model| model.id == "scripted/new-1")).await;
+    say(&mut client, &mut view, "again").await;
+    assert!(!told(&view), "not on the first day");
+
+    first_day_over(&dir);
+    say(&mut client, &mut view, "and again").await;
+    assert!(told(&view), "{:?}", crate::common::describe(&view.entries));
 }

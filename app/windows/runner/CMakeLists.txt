@@ -8,6 +8,7 @@ add_library(claktory_core STATIC
   "core/command_line.cpp"
   "core/json.cpp"
   "core/launcher_plan.cpp"
+  "core/links.cpp"
   "core/window_geometry.cpp"
 )
 apply_standard_settings(claktory_core)
@@ -27,6 +28,7 @@ add_executable(${BINARY_NAME} WIN32
   "file_dialogs.cpp"
   "file_store.cpp"
   "flutter_window.cpp"
+  "links_channel.cpp"
   "main.cpp"
   "network_channel.cpp"
   "notifications_channel.cpp"

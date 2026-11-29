@@ -103,6 +103,8 @@ class ProposalCard extends StatelessWidget {
       ),
       text: proposal.text,
       notes: [
+        if (proposal.holdsSecrets.isNotEmpty)
+          _HoldsSecrets(proposal.holdsSecrets),
         if (hidden)
           Text(
             'This message has hidden characters, shown in red as codes. '
@@ -162,6 +164,7 @@ class AgentDraftCard extends StatelessWidget {
       ),
       text: draft.text,
       notes: [
+        if (draft.holdsSecrets.isNotEmpty) _HoldsSecrets(draft.holdsSecrets),
         if (hasHidden(draft.text))
           Text(
             'This reply has hidden characters, shown in red as codes.',
@@ -183,6 +186,33 @@ class AgentDraftCard extends StatelessWidget {
       ],
     );
   }
+}
+
+/// The person's secrets an agent put in what it suggests ("Holds your
+/// secrets AWS and PIN"), in `danger`: the device sends it, so this is the
+/// only warning before it goes.
+class _HoldsSecrets extends StatelessWidget {
+  const _HoldsSecrets(this.names);
+
+  final String names;
+
+  @override
+  Widget build(BuildContext context) => Text(
+    holdsSecretsText(names),
+    style: TypeScale.of(context).caption
+        .copyWith(color: Palette.of(context).danger),
+  );
+}
+
+/// What [_HoldsSecrets] says.
+String holdsSecretsText(String names) {
+  final each = [
+    for (final name in names.split(','))
+      if (name.trim().isNotEmpty) name.trim(),
+  ];
+  if (each.length < 2) return 'Holds your secret ${each.join()}';
+  final last = each.removeLast();
+  return 'Holds your secrets ${each.join(', ')} and $last';
 }
 
 /// "your friend" when the chat's friend has no name.

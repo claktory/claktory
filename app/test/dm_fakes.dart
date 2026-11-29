@@ -100,6 +100,10 @@ class FakeWorker {
   /// or refusing.
   Object? Function(String route)? refuse;
 
+  /// Awaited before [route] is answered, when it gives a future: a
+  /// service slow to answer, so the app shows frames meanwhile.
+  Future<void>? Function(String route)? hold;
+
   /// Devices ("account/leaf") whose sign-in is too old for a new key.
   final staleSignIn = <String>{};
   var _welcomeId = 0;
@@ -152,6 +156,7 @@ class FakeWorker {
     final uri = Uri.parse(path);
     final route = '$method ${uri.path.replaceFirst('/v1/apps/dms/', '')}';
     log.add(route);
+    if (hold?.call(route) case final held?) await held;
     if (refuse?.call(route) case final Exception error) throw error;
     if (signedOut[account]?.contains(leaf) ?? false) {
       _refuse(401, 'unauthorized');

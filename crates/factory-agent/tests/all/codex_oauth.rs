@@ -115,7 +115,7 @@ async fn device_code_failures_use_pis_texts() {
     assert_eq!(login_error(&flow, &interaction).await, "OpenAI Codex device code request failed with status 500: down");
     let server = serve(vec![served_json(200, json!({"device_auth_id": "dev-1"}))]).await;
     let flow = codex_flow(&server, 0);
-    assert_eq!(login_error(&flow, &interaction).await, "Invalid OpenAI Codex device code response: {\"device_auth_id\":\"dev-1\"}");
+    assert_eq!(login_error(&flow, &interaction).await, "Invalid OpenAI Codex device code response: missing user_code, interval");
     let server = serve(vec![
         served_json(200, json!({"device_auth_id": "dev-1", "user_code": "X", "interval": 0})),
         served_json(401, json!({"error": {"code": "expired_token"}})),
@@ -132,7 +132,7 @@ async fn device_code_failures_use_pis_texts() {
     ])
     .await;
     let flow = codex_flow(&server, 0);
-    assert_eq!(login_error(&flow, &interaction).await, "Invalid OpenAI Codex device auth token response: {\"authorization_code\":\"c\"}");
+    assert_eq!(login_error(&flow, &interaction).await, "Invalid OpenAI Codex device auth token response: missing code_verifier");
     let unknown = scripted(|_, _| Some("carrier-pigeon".into()));
     assert_eq!(login_error(&flow, &unknown).await, "Unknown OpenAI Codex login method: carrier-pigeon");
     let cancelled = scripted(|_, _| Some("device_code".into()));
@@ -284,10 +284,11 @@ async fn refresh_rotates_the_credential_and_token_errors_use_pis_texts() {
         flow.refresh(stale.clone(), CancellationToken::new()).await.unwrap_err().to_string(),
         "OpenAI Codex token refresh failed (401): nope"
     );
-    assert_eq!(
-        flow.refresh(stale.clone(), CancellationToken::new()).await.unwrap_err().to_string(),
-        format!("OpenAI Codex token refresh response missing fields: {{\"access_token\":\"{}\"}}", token("acct_new"))
-    );
+    // An answer without one of the fields names it, never what the answer
+    // holds: its access token would land in the error and the log.
+    let missing = flow.refresh(stale.clone(), CancellationToken::new()).await.unwrap_err().to_string();
+    assert!(missing.contains("refresh_token"), "{missing}");
+    assert!(!missing.contains(&token("acct_new")) && !missing.contains("access_token\":"), "{missing}");
     assert_eq!(flow.refresh(stale, CancellationToken::new()).await.unwrap_err().to_string(), "Failed to extract accountId from token");
     assert_eq!(flow.name(), "OpenAI (ChatGPT Plus/Pro)");
     assert!(flow.is_subscription());

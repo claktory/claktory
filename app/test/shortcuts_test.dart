@@ -4,6 +4,7 @@
 // removes them and restores the defaults, all through the backend.
 import 'package:factory_app/agent_view.dart';
 import 'package:factory_app/controls.dart' show Toggle;
+import 'package:factory_app/layout.dart' show chatKind, leaves;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/scope.dart';
 import 'package:factory_app/shortcuts.dart';
@@ -11,6 +12,7 @@ import 'package:factory_app/shortcuts_settings.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart' show EditableText, Focus;
 import 'package:flutter_test/flutter_test.dart';
 
 import 'harness.dart';
@@ -221,8 +223,134 @@ void main() {
     await _chord(tester, [
       LogicalKeyboardKey.metaLeft,
     ], LogicalKeyboardKey.bracketLeft);
-    expect(find.textContaining('already goes Back by default'), findsOneWidget);
+    expect(
+      find.text("⌘[ already goes Back by default, so it can't go Forward too."),
+      findsOneWidget,
+      reason: 'the keys as the rows show them, with nothing to ask Rivet',
+    );
+    expect(find.textContaining('Ask Rivet'), findsNothing);
     expect(_sets(harness).last.action, 'forward');
+
+    harness.backend.refuse =
+        '"Primary+Control+b" can\'t have Primary and Control together: '
+        'Primary is Ctrl on Windows and Linux.';
+    await tester.tap(find.text('Record key…').last);
+    await settle(tester);
+    expect(
+      find.textContaining('already goes Back'),
+      findsNothing,
+      reason: 'a new recording starts clear',
+    );
+    await _chord(tester, [
+      LogicalKeyboardKey.controlLeft,
+      LogicalKeyboardKey.metaLeft,
+    ], LogicalKeyboardKey.keyB);
+    expect(
+      find.text(
+        "⌃⌘B can't have ⌘ and ⌃ together: ⌘ is Ctrl on Windows and Linux.",
+      ),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('Record key…').last);
+    await settle(tester);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await settle(tester);
+    expect(find.textContaining('together'), findsNothing);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+  testWidgets('recording takes the keys even while something around it had '
+      "them, as an iPad's expanded Settings does", (tester) async {
+    final harness = await _show(tester);
+    await _openShortcuts(tester, harness);
+    // Something around it holds the keys, as an expanded pane does.
+    final around = Focus.of(tester.element(find.byType(ShortcutSettings)))
+      ..requestFocus();
+    await settle(tester);
+    await tester.tap(find.text('Record key…').first);
+    await settle(tester);
+    await _chord(tester, [
+      LogicalKeyboardKey.metaLeft,
+      LogicalKeyboardKey.shiftLeft,
+    ], LogicalKeyboardKey.keyJ);
+    expect(find.textContaining('Press the keys'), findsNothing);
+    expect([
+      for (final b in _sets(harness).last.bindings) b.keys,
+    ], contains('Primary+Shift+j'));
+    // Recorded, the keys go back to what had them (Esc leaves the pane).
+    expect(around.hasFocus, isTrue);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+  testWidgets("on a Mac, from Settings beside the conversation while the "
+      'message box has the keys: recording takes every chord, ⌘] included, '
+      'and Esc cancels only the recording', (tester) async {
+    final harness = Harness(
+      Workspace(
+        agents: [
+          for (final (id, name) in [('a', 'Ana'), ('k', 'Kai')])
+            Agent(
+              id: id,
+              name: name,
+              modelAvailable: true,
+              layout: ViewNode(
+                id: 'chat',
+                leaf: ViewLeaf(kind: chatKind),
+              ),
+            ),
+        ],
+        selectedAgentId: 'a',
+        settings: Settings(userName: 'Matt'),
+        shortcuts: _shortcuts(),
+      ),
+    )..backend.appliesLayouts = true;
+    await harness.show(tester, size: const Size(1400, 900));
+    await settle(tester);
+    await tester.tap(find.bySemanticsLabel('Settings'));
+    await settle(tester);
+    await tester.tap(find.text('Shortcuts').first);
+    await settle(tester);
+    expect(find.byType(ShortcutSettings), findsOneWidget);
+    expect(
+      leaves(harness.backend.workspace.agent('a')!.layout)
+          .any((leaf) => leaf.leaf.kind == 'settings'),
+      isTrue,
+      reason: 'Settings beside the conversation',
+    );
+    Future<void> record() async {
+      await tester.tap(
+        find.byType(EditableText).first,
+        kind: PointerDeviceKind.mouse,
+      );
+      await settle(tester);
+      await tester.tap(
+        find.text('Record key…').first,
+        kind: PointerDeviceKind.mouse,
+      );
+      await settle(tester);
+      expect(find.textContaining('Press the keys'), findsOneWidget);
+    }
+
+    await record();
+    await _chord(tester, [
+      LogicalKeyboardKey.controlLeft,
+      LogicalKeyboardKey.metaLeft,
+    ], LogicalKeyboardKey.keyB);
+    expect(_sets(harness).last.bindings.last.keys, 'Primary+Control+b');
+
+    await record();
+    await _chord(tester, [
+      LogicalKeyboardKey.metaLeft,
+    ], LogicalKeyboardKey.bracketRight);
+    expect(_sets(harness).last.bindings.last.keys, 'Primary+]');
+    expect(_selected(harness), 'a', reason: 'recorded, not gone Forward');
+    expect(find.byType(ShortcutSettings), findsOneWidget);
+
+    final sent = _sets(harness).length;
+    await record();
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await settle(tester);
+    expect(find.textContaining('Press the keys'), findsNothing);
+    expect(find.byType(ShortcutSettings), findsOneWidget, reason: 'still open');
+    expect(_sets(harness), hasLength(sent));
   }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
   testWidgets('Esc cancels recording, sending nothing', (tester) async {

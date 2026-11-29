@@ -233,14 +233,16 @@ class _DeviceRowState extends State<_DeviceRow> with SettingRequests {
                 )
               : () => run(() => AppScope.of(context).confirmDevice(device.id)),
         ),
-      // Removing a device could leave the person no phone or Mac to approve
-      // with: done there, never on Windows.
       if (deviceActivityAvailable(AppScope.of(context).workspace.workspace))
         Button(
           label: 'Activity',
           onPressed: () => openDeviceActivity(context, device: device.id),
         ),
-      if (!approvesElsewhere) Button(label: 'Remove', onPressed: _unpair),
+      // On Windows, another device only, with an alert on every device
+      // (approve_elsewhere.dart): a lost one would otherwise keep a phone
+      // from joining as the first device.
+      if (!approvesElsewhere || !widget.thisDevice)
+        Button(label: 'Remove', onPressed: _unpair),
     ];
     return Container(
       padding: const EdgeInsets.symmetric(vertical: Space.s),

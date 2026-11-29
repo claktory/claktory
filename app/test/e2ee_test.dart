@@ -433,6 +433,37 @@ void main() {
   });
 
   group('no other device (row 630)', () {
+    test(
+      'started over in the same launch, its Claktory enrolls again '
+      'under the new key at once, not ten minutes after it last did',
+      () async {
+        final worker = FakeWorker();
+        final phone = await _ready(worker, 'matt', 'phone');
+        final link = phone.e2ee.claktory = FakeClaktoryLink(
+          worker,
+          'matt',
+          leafId: 'mac-mini#1',
+        );
+        await phone.e2ee.sync();
+        expect(link.enrollments, hasLength(1));
+
+        await phone.e2ee.startOver();
+        expect(phone.e2ee.setup, DmSetup.addThisDevice);
+        phone.skipSecrets(100);
+        expect(
+          await phone.e2ee.startNewKey(),
+          isNull,
+          reason: phone.e2ee.problem,
+        );
+        await phone.e2ee.sync();
+        expect(link.enrollments, hasLength(2));
+        expect(
+          phone.device.lists['matt']!.leaves.map((each) => each.leafId),
+          contains('mac-mini#1'),
+        );
+      },
+    );
+
     test('a device with no keys makes a new security key for the account '
         'and is ready', () async {
       final worker = FakeWorker();

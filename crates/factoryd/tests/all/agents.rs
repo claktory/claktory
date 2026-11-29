@@ -634,6 +634,7 @@ fn last_shipped_rivet_prompt(current: &str) -> String {
                 && !line.starts_with("- An approved proposal can carry grants")
                 && !line.starts_with("- Proposals from agents say what's needed")
                 && !line.starts_with("- When {{user}} asks to let an agent use the browser")
+                && !line.starts_with("- When you make something for {{user}} yourself")
         })
         .collect();
     let approved = " When {{user}} approves an agent's request for a secret, you're told what it needs and why: give it one of the vault's secrets that fits (secrets_grant with request, and aliases when the variable names differ), or, when none fits, ask {{user}} to add one with secrets_collect, which opens a filled-in request in your conversation. Hold these to the same bar: check the request's reason against the agent's work, and give the narrower thing when in doubt.";

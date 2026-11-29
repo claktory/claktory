@@ -27,22 +27,27 @@ Agent _agent(
 );
 
 /// Twelve projects of five agents each above "Last", folded, where June
-/// reports to Lead, folded too; June is pinned.
-Workspace _workspace({bool open = false}) => Workspace(
-  projects: [
-    for (var p = 0; p < 12; p++) Project(id: 'p$p', name: 'Project $p'),
-    Project(id: 'last', name: 'Last', collapsed: !open),
-  ],
-  agents: [
-    for (var p = 0; p < 12; p++)
-      for (var a = 0; a < 5; a++)
-        _agent('a$p-$a', 'Agent $p-$a', project: 'p$p'),
-    _agent('lead', 'Lead', project: 'last', collapsed: !open),
-    _agent('june', 'June', project: 'last', lead: 'lead'),
-  ],
-  settings: Settings(pinnedAgents: ['june']),
-  highlights: true,
-);
+/// reports to Lead, folded too ([leadOpen] apart from the project, as the
+/// Claktory's answers can come), after [bakers] more of Last's agents;
+/// June is pinned.
+Workspace _workspace({bool open = false, bool? leadOpen, int bakers = 0}) =>
+    Workspace(
+      projects: [
+        for (var p = 0; p < 12; p++) Project(id: 'p$p', name: 'Project $p'),
+        Project(id: 'last', name: 'Last', collapsed: !open),
+      ],
+      agents: [
+        for (var p = 0; p < 12; p++)
+          for (var a = 0; a < 5; a++)
+            _agent('a$p-$a', 'Agent $p-$a', project: 'p$p'),
+        for (var b = 0; b < bakers; b++)
+          _agent('baker$b', 'Baker $b', project: 'last'),
+        _agent('lead', 'Lead', project: 'last', collapsed: !(leadOpen ?? open)),
+        _agent('june', 'June', project: 'last', lead: 'lead'),
+      ],
+      settings: Settings(pinnedAgents: ['june']),
+      highlights: true,
+    );
 
 /// June's rows in the sidebar: her pin, then her row in the tree.
 final _june = find.descendant(
@@ -125,6 +130,87 @@ void main() {
       await tester.pump(const Duration(seconds: 2));
     });
   }
+
+  testWidgets('its project and its lead opening apart, the lead after the '
+      'project has finished growing: it scrolls only once the lead is open, '
+      'its row whole in view', (tester) async {
+    final harness = Harness(_workspace(bakers: 18));
+    await harness.show(tester, size: const Size(1200, 700));
+    await settle(tester);
+    final list = tester
+        .state<ScrollableState>(
+          find
+              .ancestor(
+                of: find.text('Project 0'),
+                matching: find.byType(Scrollable),
+              )
+              .first,
+        )
+        .position;
+    list.jumpTo(list.maxScrollExtent);
+    await settle(tester);
+
+    await _click(tester);
+    await tester.pump(const Duration(milliseconds: 80));
+    await _click(tester);
+    await tester.pump();
+    await harness.apply(
+      tester,
+      _workspace(open: true, leadOpen: false, bakers: 18)
+        ..selectedAgentId = 'june',
+    );
+    for (var frame = 0; frame < 40; frame++) {
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    expect(harness.backend.highlights.glows, isEmpty);
+    await harness.apply(
+      tester,
+      _workspace(open: true, bakers: 18)..selectedAgentId = 'june',
+    );
+    for (var frame = 0; frame < 90; frame++) {
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    final row = _june.last;
+    expect(row.hitTestable(), findsOneWidget);
+    final viewport = tester.getRect(
+      find.ancestor(of: row, matching: find.byType(Scrollable)).first,
+    );
+    // Whole, in the list: the last row of the list sits at its end.
+    final box = tester.getRect(row);
+    expect(box.top, greaterThanOrEqualTo(viewport.top));
+    expect(box.bottom, lessThanOrEqualTo(viewport.bottom));
+    expect(harness.backend.highlights.glows.map((g) => g.key), ['tree:june']);
+    await tester.pump(const Duration(seconds: 2));
+  });
+
+  testWidgets('a second click held a moment before it is let go is still '
+      'a double click: timed from the first release to the second press', (
+    tester,
+  ) async {
+    final harness = Harness(_workspace());
+    await harness.show(tester, size: const Size(1200, 700));
+    await settle(tester);
+    final at = tester.getCenter(_pin);
+    // As an iPad's pointer double click came: a quick first click, 199 ms
+    // between, and a second click held 248 ms.
+    final first = await tester.startGesture(at, kind: PointerDeviceKind.mouse);
+    await tester.pump(const Duration(milliseconds: 51));
+    await first.up();
+    await tester.pump(const Duration(milliseconds: 199));
+    final second = await tester.startGesture(at, kind: PointerDeviceKind.mouse);
+    await tester.pump(const Duration(milliseconds: 248));
+    await second.up();
+    await tester.pump();
+    expect(harness.backend.sent.where((m) => m.hasSelectAgent()).length, 1);
+    expect(
+      harness.backend.sent
+          .where((m) => m.hasSetProjectCollapsed())
+          .single
+          .setProjectCollapsed,
+      SetProjectCollapsed(projectId: 'last', collapsed: false),
+    );
+    await tester.pump(const Duration(seconds: 2));
+  });
 
   testWidgets('two clicks far apart in time are two single clicks', (
     tester,

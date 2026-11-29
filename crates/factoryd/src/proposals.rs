@@ -172,7 +172,7 @@ fn propose(
     item: Option<&str>,
     grants: &[crate::proposal_grants::Asked],
 ) -> Result<ToolResult, String> {
-    let text = text.trim().to_owned();
+    let text = factory.redaction_for(agent).redact(text.trim());
     if text.is_empty() {
         return Err("The message is empty; nothing was proposed.".to_owned());
     }
@@ -408,7 +408,8 @@ pub(crate) fn decide(
     revision: Option<u32>,
     by: Option<&factory_agent::SentFrom>,
 ) -> Result<(), RequestError> {
-    let comment = crate::decisions::comment(comment)?;
+    let comment = factory.redaction.redact(crate::decisions::comment(comment)?);
+    let comment = comment.as_str();
     if reply && comment.is_empty() {
         return Err(RequestError::Proposal("Write an answer, or approve or dismiss the proposal.".to_owned()));
     }
@@ -716,7 +717,7 @@ fn update(factory: &Arc<Factory>, agent: &str, args: UpdateArgs) -> Result<ToolR
     let unknown = || format!("You have no proposal {given}: proposal_withdraw without id lists yours. Nothing was changed.");
     let number = card_number(given).ok_or_else(unknown)?;
     let reason = update_reason(args.reason.as_deref())?;
-    let text = args.message.trim().to_owned();
+    let text = factory.redaction_for(agent).redact(args.message.trim());
     if text.is_empty() {
         return Err("The message is empty: give the whole new message. Nothing was changed.".to_owned());
     }

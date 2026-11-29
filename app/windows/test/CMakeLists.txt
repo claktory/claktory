@@ -14,6 +14,7 @@ add_executable(core_test
   "${RUNNER}/core/window_geometry.cpp"
   "${RUNNER}/core/command_line.cpp"
   "${RUNNER}/core/launcher_plan.cpp"
+  "${RUNNER}/core/links.cpp"
 )
 target_compile_features(core_test PRIVATE cxx_std_17)
 target_include_directories(core_test PRIVATE "${RUNNER}")

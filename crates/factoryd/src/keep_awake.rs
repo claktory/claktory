@@ -102,6 +102,9 @@ impl Machine {
 struct State {
     answer: Option<bool>,
     asked: bool,
+    /// The person sent an agent a message since Claktory started: a laptop
+    /// asks only once there's work they asked for, never at setup.
+    task_sent: bool,
     /// Plugged in, when last looked at.
     plugged_in: bool,
     /// `caffeinate -s`, while it holds the Mac awake.
@@ -146,11 +149,20 @@ impl KeepAwake {
         };
         let plugged_in = !machine.laptop;
         let lid = Arc::new(crate::lid_closed::Lid::load(store, machine.available && machine.lid && real, real));
-        KeepAwake { machine, state: Mutex::new(State { answer, asked, plugged_in, holding: None }), changed: Arc::default(), lid }
+        KeepAwake { machine, state: Mutex::new(State { answer, asked, task_sent: false, plugged_in, holding: None }), changed: Arc::default(), lid }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The person sent an agent a message.
+    pub(crate) fn task_sent(&self) {
+        let mut state = self.state();
+        if !state.task_sent {
+            state.task_sent = true;
+            self.changed.notify_one();
+        }
     }
 
     /// A run started or ended.
@@ -187,15 +199,15 @@ impl KeepAwake {
     }
 
     /// Holds the Mac awake while `working`, it's on and `plugged_in`, else
-    /// lets it sleep; the first work on a laptop asks. Whether anything
-    /// shown changed.
+    /// lets it sleep; on a laptop, the first work after the person sent a
+    /// message asks. Whether anything shown changed.
     fn follow(&self, store: &Store, working: bool, plugged_in: bool) -> bool {
         if !self.machine.available {
             return false;
         }
         let mut state = self.state();
         let mut changed = false;
-        if working && self.machine.laptop && !state.asked {
+        if working && self.machine.laptop && !state.asked && state.task_sent {
             state.asked = true;
             changed = true;
             save(store, &state);
@@ -333,12 +345,16 @@ mod tests {
     const DESKTOP: Machine = Machine { available: true, laptop: false, power: Power::Mains, lid: false };
 
     #[test]
-    fn a_laptop_asks_once_agents_work_and_a_yes_holds_it_awake_only_while_they_do_on_power() {
+    fn a_laptop_asks_once_agents_work_on_a_task_and_a_yes_holds_it_awake_only_while_they_do_on_power() {
         let (_dir, store) = store();
         let keep = KeepAwake::load(&store, LAPTOP, false);
         assert!(!keep.view("Studio").ask && !keep.view("Studio").on, "nothing has worked yet, and a laptop is off until asked");
         assert!(keep.follow(&store, false, true), "plugged in, as looked at");
         assert!(keep.view("Studio").plugged_in && !keep.view("Studio").ask && !keep.view("Studio").holding);
+        // Setup's own work (Rivet's greeting) protects nothing yet.
+        assert!(!keep.follow(&store, true, true));
+        assert!(!keep.view("Studio").ask, "no task sent yet");
+        keep.task_sent();
         assert!(keep.follow(&store, true, true));
         let asking = keep.view("Studio");
         assert!(asking.ask && !asking.answered && !asking.holding, "{asking:?}");

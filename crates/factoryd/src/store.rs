@@ -88,7 +88,7 @@ CREATE TABLE show_all (project TEXT PRIMARY KEY);
 /// Changes to the schema since `SCHEMA`, in order: database version n+1 has
 /// the first n+1 of them. Older backends (after a rollback) ignore tables they
 /// don't know.
-const MIGRATIONS: [&str; 146] = [
+const MIGRATIONS: [&str; 151] = [
     "
 -- Agents with a run that finished or failed since the person last opened them.
 CREATE TABLE unseen (agent TEXT PRIMARY KEY);
@@ -316,6 +316,15 @@ ALTER TABLE tasks ADD COLUMN folder TEXT;
     crate::account::joins::SCHEMA,
     crate::browser_hours::SCHEMA,
     crate::pipes::identity::CHANGE_SEEN,
+    crate::onboarding::FIRST_START,
+    crate::upgrades::HOLDS,
+    crate::since::SCHEMA,
+    "
+-- When each background task is stopped at its time limit, in ms since 1970,
+-- so a task Claktory takes up again after a restart keeps it.
+ALTER TABLE tasks ADD COLUMN deadline INTEGER;
+",
+    crate::rehide::SCHEMA,
 ];
 
 /// The database held (`Store::db`).
@@ -718,7 +727,7 @@ impl Store {
 
     pub(crate) fn start_task(&self, agent: &str, task: &Task, origin: Option<&crate::activity::origin::Origin>) -> Result<(), rusqlite::Error> {
         self.db().execute(
-            "INSERT INTO tasks (agent, task, command, pid, log, started, folder, origin) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO tasks (agent, task, command, pid, log, started, folder, origin, deadline) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 agent,
                 task.id,
@@ -727,7 +736,8 @@ impl Store {
                 task.log.to_string_lossy(),
                 now_ms(),
                 task.folder.to_string_lossy(),
-                origin.map(crate::activity::origin::Origin::to_json)
+                origin.map(crate::activity::origin::Origin::to_json),
+                (task.deadline > 0).then(|| i64::try_from(task.deadline).unwrap_or(i64::MAX))
             ],
         )?;
         Ok(())
@@ -782,8 +792,9 @@ impl Store {
 
     pub(crate) fn running_tasks(&self) -> Result<Vec<(String, Task)>, rusqlite::Error> {
         let db = self.db();
-        let mut statement =
-            db.prepare("SELECT agent, task, command, pid, log, started, COALESCE(folder, '') FROM tasks WHERE ended IS NULL ORDER BY id")?;
+        let mut statement = db.prepare(
+            "SELECT agent, task, command, pid, log, started, COALESCE(folder, ''), COALESCE(deadline, 0) FROM tasks WHERE ended IS NULL ORDER BY id",
+        )?;
         let mut rows = statement.query([])?;
         let mut tasks = Vec::new();
         while let Some(row) = rows.next()? {
@@ -796,6 +807,7 @@ impl Store {
                 log: log.into(),
                 started: u64::try_from(started).unwrap_or(0),
                 folder: row.get::<_, String>(6)?.into(),
+                deadline: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
             };
             tasks.push((row.get(0)?, task));
         }

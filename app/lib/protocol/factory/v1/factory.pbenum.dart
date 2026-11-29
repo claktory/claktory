@@ -138,6 +138,29 @@ class MonitorAction extends $pb.ProtobufEnum {
   const MonitorAction._(super.value, super.name);
 }
 
+class AgentPathKind extends $pb.ProtobufEnum {
+  /// Nothing is there (or it can't be read).
+  static const AgentPathKind AGENT_PATH_KIND_MISSING =
+      AgentPathKind._(0, _omitEnumNames ? '' : 'AGENT_PATH_KIND_MISSING');
+  static const AgentPathKind AGENT_PATH_KIND_FILE =
+      AgentPathKind._(1, _omitEnumNames ? '' : 'AGENT_PATH_KIND_FILE');
+  static const AgentPathKind AGENT_PATH_KIND_FOLDER =
+      AgentPathKind._(2, _omitEnumNames ? '' : 'AGENT_PATH_KIND_FOLDER');
+
+  static const $core.List<AgentPathKind> values = <AgentPathKind>[
+    AGENT_PATH_KIND_MISSING,
+    AGENT_PATH_KIND_FILE,
+    AGENT_PATH_KIND_FOLDER,
+  ];
+
+  static final $core.List<AgentPathKind?> _byValue =
+      $pb.ProtobufEnum.$_initByValueList(values, 2);
+  static AgentPathKind? valueOf($core.int value) =>
+      value < 0 || value >= _byValue.length ? null : _byValue[value];
+
+  const AgentPathKind._(super.value, super.name);
+}
+
 class FileSealState extends $pb.ProtobufEnum {
   /// No seals.
   static const FileSealState FILE_SEAL_STATE_UNSPECIFIED =

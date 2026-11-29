@@ -46,6 +46,31 @@ CREATE TABLE models_catch_up (due INTEGER NOT NULL);
 INSERT INTO models_catch_up (due) SELECT 1 WHERE EXISTS (SELECT 1 FROM runs) OR EXISTS (SELECT 1 FROM messages);
 ";
 
+pub(crate) const HOLDS: &str = "
+-- A newer model that came out while it couldn't be raised yet (the
+-- Claktory's first day, its agents' models just chosen or at work): raised
+-- once its hold is over.
+ALTER TABLE models_seen ADD COLUMN held INTEGER NOT NULL DEFAULT 0;
+-- When the person last chose each agent's model, in ms since 1970: a newer
+-- one isn't offered for it in the week after.
+CREATE TABLE models_chosen (agent TEXT PRIMARY KEY, chosen_ms INTEGER NOT NULL);
+";
+
+/// How long after the person chose an agent's model no newer one is
+/// offered for it.
+const CHOSEN_HOLD_MS: i64 = 7 * 24 * 3600 * 1000;
+
+/// The person chose `agent`'s model now.
+pub(crate) fn model_chosen(factory: &Factory, agent: &str) {
+    let now = factory_agent::clock::now_ms() as i64;
+    if let Err(error) = factory.store.db().execute(
+        "INSERT INTO models_chosen (agent, chosen_ms) VALUES (?1, ?2) ON CONFLICT (agent) DO UPDATE SET chosen_ms = ?2",
+        rusqlite::params![agent, now],
+    ) {
+        tracing::warn!(%error, agent, "could not note that the person chose an agent's model");
+    }
+}
+
 /// An agent on an older version of a newer model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OnOlder {
@@ -118,14 +143,91 @@ fn names(agents: &[OnOlder]) -> String {
     }
 }
 
+/// Whether the person pays `provider` for each use of its models: always
+/// on OpenRouter, otherwise when the account requests go to first is an API
+/// key rather than a subscription.
+pub(crate) fn bills_per_use(providers: &[v1::Provider], provider: &str) -> bool {
+    let Some(known) = providers.iter().find(|known| known.id == provider) else { return false };
+    if known.signed_in_with.is_empty() {
+        return false;
+    }
+    if provider == "openrouter" {
+        return true;
+    }
+    match known.accounts.first() {
+        Some(account) => account.method_id == crate::models::API_KEY,
+        None => known.methods.iter().any(|method| method.id == crate::models::API_KEY && method.label == known.signed_in_with),
+    }
+}
+
+/// "$3" or "$0.25".
+fn usd(amount: f64) -> String {
+    let cents = format!("{amount:.2}");
+    let trimmed = cents.trim_end_matches('0').trim_end_matches('.');
+    format!("${trimmed}")
+}
+
+/// A model's price per million input and output tokens, in words; None
+/// when Claktory doesn't know it.
+fn price(factory: &Factory, model: &str) -> Option<String> {
+    let cost = factory.models.resolve(model)?.cost;
+    (cost.input > 0.0 || cost.output > 0.0)
+        .then(|| format!("{} per million input tokens and {} per million output tokens", usd(cost.input), usd(cost.output)))
+}
+
+/// What moving costs, for Rivet to say in plain words in its request:
+/// prices per use on a key, none on a subscription.
+fn cost_text(factory: &Factory, newer: &Newer, providers: &[v1::Provider], person: &str) -> String {
+    let Some(provider_id) = newer.model.split_once('/').map(|(provider, _)| provider) else { return String::new() };
+    if providers.iter().all(|known| known.id != provider_id || known.signed_in_with.is_empty()) {
+        return String::new();
+    }
+    if !bills_per_use(providers, provider_id) {
+        return format!(
+            "{person} signs in to {} with a subscription, so moving costs no money per use; say so in the request.",
+            newer.provider
+        );
+    }
+    let Some(new_price) = price(factory, &newer.model) else {
+        return format!(
+            "{person} pays {} per use, and Claktory doesn't know {}'s price: say so in the request.",
+            newer.provider, newer.name
+        );
+    };
+    let mut text = format!("{person} pays {} per use. {} costs {new_price}", newer.provider, newer.name);
+    let mut older: Vec<&OnOlder> = Vec::new();
+    for agent in &newer.agents {
+        if !older.iter().any(|seen| seen.model == agent.model) {
+            older.push(agent);
+        }
+    }
+    for agent in older {
+        match price(factory, &agent.model) {
+            Some(old_price) => {
+                let _ = write!(text, "; {} costs {old_price}", agent.model_name);
+            }
+            None => {
+                let _ = write!(text, "; Claktory doesn't know {}'s price", agent.model_name);
+            }
+        }
+    }
+    text.push_str(
+        ". Say in the request, in plain words, what moving does to the cost (about how many times as much, or less), with these prices.",
+    );
+    text
+}
+
 /// What Rivet is told: it stands alone.
-fn event_text(newer: &Newer, person: &str, can_set: bool) -> String {
+fn event_text(newer: &Newer, person: &str, can_set: bool, cost: &str) -> String {
     let Newer { model, name, provider, agents } = newer;
     let mut text = format!(
         "{provider} has a newer version of a model your agents run on: {name} ({model}).\n\nThese agents run on an older version:\n"
     );
     for agent in agents {
         let _ = writeln!(text, "- {} ({}), on {} ({})", agent.name, agent.id, agent.model_name, agent.model);
+    }
+    if !cost.is_empty() {
+        let _ = writeln!(text, "\n{cost}");
     }
     let _ = write!(
         text,
@@ -254,21 +356,63 @@ fn came_out(factory: &Factory, listed: &[String]) -> Noted {
 fn announced(factory: &Factory, newer: &[Newer]) {
     let db = factory.store.db();
     for one in newer {
-        if let Err(error) = db.execute("UPDATE models_seen SET announced = 1 WHERE model = ?1", rusqlite::params![one.model]) {
+        if let Err(error) = db.execute("UPDATE models_seen SET announced = 1, held = 0 WHERE model = ?1", rusqlite::params![one.model]) {
             tracing::warn!(%error, model = one.model, "could not note a newer model as announced");
         }
     }
 }
 
+/// Holds a newer model back, or lets it go (`held` false) when no agent
+/// runs on an older version any more.
+fn hold(factory: &Factory, model: &str, held: bool) {
+    if let Err(error) = factory.store.db().execute("UPDATE models_seen SET held = ?2 WHERE model = ?1", rusqlite::params![model, held]) {
+        tracing::warn!(%error, model, "could not note a newer model as held");
+    }
+}
+
+/// What holds newer models back now.
+struct Holds {
+    first_day_over: bool,
+    /// Newer models held before.
+    held: HashSet<String>,
+    /// Agents whose model the person chose in the last week.
+    chosen: HashSet<String>,
+}
+
+fn holds(factory: &Factory) -> Holds {
+    let now = factory_agent::clock::now_ms() as i64;
+    let db = factory.store.db();
+    let read = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> HashSet<String> {
+        let rows = db.prepare(sql).and_then(|mut statement| {
+            statement.query_map(params, |row| row.get(0))?.collect::<rusqlite::Result<HashSet<String>>>()
+        });
+        rows.unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read what holds newer models back");
+            HashSet::new()
+        })
+    };
+    let held = read("SELECT model FROM models_seen WHERE held = 1 AND announced = 0", &[]);
+    let chosen = read("SELECT agent FROM models_chosen WHERE chosen_ms > ?1", &[&(now - CHOSEN_HOLD_MS)]);
+    drop(db);
+    Holds { first_day_over: crate::onboarding::first_day_over(&factory.store, now), held, chosen }
+}
+
 /// Looks for newer versions of the models agents run on, and announces each
 /// new one once: to Rivet, or to the person when no admin agent can take it.
 pub(crate) fn check(factory: &Arc<Factory>) {
-    let (found, rivet, config, listed) = {
+    let (found, rivet, config, listed, providers, working) = {
         let inner = factory.lock();
         let found = newer(&inner.config, &inner.models, &inner.providers);
         let listed: Vec<String> = inner.models.iter().map(|model| model.id.clone()).collect();
-        (found, rivet(&inner.config, &inner.models), inner.config.clone(), listed)
+        let working: HashSet<String> = inner.agents.iter().filter(|(_, agent)| agent.running).map(|(id, _)| id.clone()).collect();
+        (found, rivet(&inner.config, &inner.models), inner.config.clone(), listed, inner.providers.clone(), working)
     };
+    // A provider just signed in to lists the models Claktory came with
+    // until its own list is read: what that read adds was out already.
+    let listed: Vec<String> = listed
+        .into_iter()
+        .filter(|model| model.split_once('/').is_none_or(|(provider, _)| !crate::catalog::first_read_due(factory, provider)))
+        .collect();
     let noted = came_out(factory, &listed);
     let (caught_up, found): (Vec<Newer>, Vec<Newer>) = found.into_iter().partition(|one| noted.catch_up.contains(&one.model));
     if !caught_up.is_empty() {
@@ -286,14 +430,28 @@ pub(crate) fn check(factory: &Arc<Factory>) {
             None => tell_person(factory, &config, catch_up_person_text(&caught_up)),
         }
     }
-    for newer in found.into_iter().filter(|one| noted.fresh.contains(&one.model)) {
+    // Raised only after the Claktory's first day, never for an agent whose
+    // model the person chose in the last week, and never while one it names
+    // works: held until then.
+    let holds = holds(factory);
+    for gone in holds.held.iter().filter(|model| !found.iter().any(|one| &one.model == *model)) {
+        hold(factory, gone, false);
+    }
+    for mut newer in found.into_iter().filter(|one| noted.fresh.contains(&one.model) || holds.held.contains(&one.model)) {
+        newer.agents.retain(|agent| !holds.chosen.contains(&agent.id));
+        if !holds.first_day_over || newer.agents.is_empty() || newer.agents.iter().any(|agent| working.contains(&agent.id)) {
+            tracing::info!(model = newer.model, "a newer model is out: held for now");
+            hold(factory, &newer.model, true);
+            continue;
+        }
         announced(factory, std::slice::from_ref(&newer));
         tracing::info!(model = newer.model, agents = newer.agents.len(), "a newer model is out");
         match &rivet {
             Some((rivet, can_set)) => {
                 let count = newer.agents.len();
                 let summary = format!("{} is out: {count} agent{} on an older version", newer.name, if count == 1 { "" } else { "s" });
-                let text = event_text(&newer, config.person(), *can_set);
+                let cost = cost_text(factory, &newer, &providers, config.person_capitalized());
+                let text = event_text(&newer, config.person(), *can_set, &cost);
                 factory.deliver_event(rivet, text, host_event(summary));
             }
             None => tell_person(factory, &config, person_text(&newer)),
@@ -317,6 +475,26 @@ mod tests {
 
     fn agent(id: &str, name: &str, model: &str) -> crate::config::AgentConfig {
         serde_json::from_value(serde_json::json!({"id": id, "name": name, "model": model, "effort": "high"})).unwrap()
+    }
+
+    #[test]
+    fn openrouter_and_keys_bill_per_use_and_subscriptions_dont() {
+        let account = |method: &str| v1::Account { method_id: method.to_owned(), ..Default::default() };
+        let provider = |id: &str, accounts: Vec<v1::Account>| v1::Provider {
+            id: id.to_owned(),
+            signed_in_with: "signed in".to_owned(),
+            accounts,
+            ..Default::default()
+        };
+        let providers = [
+            provider("anthropic", vec![account("oauth"), account("api_key")]),
+            provider("openai", vec![account("api_key")]),
+            provider("openrouter", vec![account("oauth")]),
+            v1::Provider { id: "grok".into(), accounts: vec![account("api_key")], ..Default::default() },
+        ];
+        let per_use: Vec<bool> =
+            ["anthropic", "openai", "openrouter", "grok", "gemini"].iter().map(|id| bills_per_use(&providers, id)).collect();
+        assert_eq!(per_use, [false, true, true, false, false], "requests go to the first account; a provider signed out bills nothing");
     }
 
     #[test]
@@ -351,7 +529,7 @@ mod tests {
         let agents: Vec<&str> = sol.agents.iter().map(|agent| agent.id.as_str()).collect();
         assert_eq!(agents, ["mike", "ana"], "not Lena (on it), not Omar (luna is a sibling)");
 
-        let text = event_text(sol, "Matt", true);
+        let text = event_text(sol, "Matt", true, "");
         assert_eq!(
             text,
             "OpenAI Codex has a newer version of a model your agents run on: GPT-6.2 Sol (openai-codex/gpt-6.2-sol).\n\n\
@@ -362,7 +540,7 @@ mod tests {
              If Matt says yes, move each one with models_set, giving only the model (openai-codex/gpt-6.2-sol), so each keeps its effort where GPT-6.2 Sol has it. \
              If Matt dismisses the request or says no, change nothing. Never move an agent without Matt's yes. Claktory tells you about each newer model once."
         );
-        let text = event_text(sol, "Matt", false);
+        let text = event_text(sol, "Matt", false, "");
         assert!(
             text.contains("in each agent's settings, under Model, pick GPT-6.2 Sol. Change nothing yourself.")
                 && !text.contains("models_set")

@@ -2,8 +2,9 @@
 // Claktory the code is for (after asking); and a pairing code itself (`factory://?t=…&e=…`, or the same as
 // `claktory://`), which the iPhone's
 // Camera opens from a Mac's QR code. The Mac's app takes them
-// (AppDelegate.swift), the iPhone's (SceneDelegate) and Android's
-// (MainActivity) too, and https://claktory.com/pair#<the code's query>,
+// (AppDelegate.swift), the iPhone's (SceneDelegate), Android's
+// (MainActivity) and Windows' (links_channel.h, where the app only says
+// where it's done instead: approve_elsewhere.dart) too, and https://claktory.com/pair#<the code's query>,
 // the page a QR code may open, as a Universal Link or App Link; Claktory
 // Dev's scheme is claktory-dev, and debug
 // builds' claktory-debug, so claktory:// always opens the real Claktory.
@@ -118,6 +119,7 @@ class AppLinks extends ChangeNotifier {
     TargetPlatform.macOS,
     TargetPlatform.iOS,
     TargetPlatform.android,
+    TargetPlatform.windows,
   };
 
   /// [link] opened the app. One too long is refused unread.
@@ -320,6 +322,31 @@ class _LinkOpenerState extends State<LinkOpener> {
     super.dispose();
   }
 
+  /// A "Can't use this link" is open: another link refused meanwhile
+  /// shows nothing more, rather than a second box over it saying the same.
+  var _refusing = false;
+
+  /// Says a link can't be used, with only OK: there's nothing to decide.
+  void _cannotUse(String Function(BuildContext context) why) {
+    if (_refusing) return;
+    _refusing = true;
+    unawaited(
+      showModal(
+        context,
+        (context, close) => FormFrame(
+          title: "Can't use this link",
+          body: why(context),
+          fields: const [],
+          error: null,
+          submitLabel: 'OK',
+          onSubmit: close,
+          onCancel: close,
+          cancelLabel: null,
+        ),
+      ).whenComplete(() => _refusing = false),
+    );
+  }
+
   void _next() {
     if (!mounted) return;
     final link = _links.take();
@@ -329,18 +356,7 @@ class _LinkOpenerState extends State<LinkOpener> {
     // Windows takes no code, a link's included: refused, unread, with where
     // it's done (approve_elsewhere.dart).
     if (approvesElsewhere) {
-      showModal(
-        context,
-        (context, close) => FormFrame(
-          title: "Can't use this link",
-          body: addClaktoryElsewhereText,
-          fields: const [],
-          error: null,
-          submitLabel: 'OK',
-          onSubmit: close,
-          onCancel: close,
-        ),
-      );
+      _cannotUse((_) => addClaktoryElsewhereText);
       return;
     }
     // A link takes the person out of the phone's menu, as a deep link
@@ -350,21 +366,12 @@ class _LinkOpenerState extends State<LinkOpener> {
     final target = asked.target;
     final connections = AppScope.scope(context).connections;
     if (target == null) {
-      showModal(
-        context,
-        (context, close) => FormFrame(
-          title: "Can't use this link",
-          // The screen it's pasted on, by its name on this device.
-          body:
-              'This link has no Claktory code in it. Paste the code in '
-              '${isPhoneLayout(context) ? 'Connect to your Claktory' : 'Connect to another Claktory'} '
-              'instead.',
-          fields: const [],
-          error: null,
-          submitLabel: 'OK',
-          onSubmit: close,
-          onCancel: close,
-        ),
+      // The screen it's pasted on, by its name on this device.
+      _cannotUse(
+        (context) =>
+            'This link has no Claktory code in it. Paste the code in '
+            '${isPhoneLayout(context) ? 'Connect to your Claktory' : 'Connect to another Claktory'} '
+            'instead.',
       );
       return;
     }

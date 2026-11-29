@@ -63,6 +63,8 @@ const SHIPPED_RIVET_PROMPTS: &[&str] = &[
     "54e3b85ea81f1187fdee1343feba7f65314ff6c2839f108f9556ed4dd72e8311",
     // The machine's alerts only when they matter to Claktory; what the person turns down is remembered.
     "f9a254694df4feb6d9648230afffbbbaacb0c8b408abf1b91ecf04adb444faf9",
+    // What Rivet makes for the person, shown beside its conversation unasked.
+    "55d706e54aed0d742eef5938286dc6575d3b86ae1889c271bbda1fef845d1ebb",
 ];
 /// Rivet is interactive, so it gets medium effort, the Opus 5.5 default.
 const RIVET_EFFORT: &str = "medium";

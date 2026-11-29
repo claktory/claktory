@@ -188,7 +188,8 @@ async fn what_an_agent_sends_waits_for_review_and_a_secret_never_goes() {
     let last = pipes::messages_for_test(&factory, &pipe).pop().expect("it");
     assert_eq!((last.state(), last.note.as_str()), (v1::PipeMessageState::Held, "Files from outside the pipe's outbox: notes.txt."));
 
-    // A secret is refused, and its value isn't kept.
+    // A secret Lea wasn't given is held, named to the person alone; one
+    // she was given is refused by name, and its value isn't kept.
     let secret = v1::CreateSecret {
         name: "AWS".into(),
         description: "Deploys.".into(),
@@ -199,6 +200,13 @@ async fn what_an_agent_sends_waits_for_review_and_a_secret_never_goes() {
     // (What the person types is hidden from the model, so the agent puts it in a file.)
     let outbox = std::fs::read_dir(dir.join("site").join("pipes")).expect("pipes").next().expect("a folder").expect("entry").path().join("outbox");
     std::fs::write(outbox.join("key.txt"), "key: wJalrXUtnFEMI-K7MDENG").expect("file");
+    let held = call(&mut client, &mut view, "lea", "pipe_send", r#"{"text": "The key.", "files": ["key.txt"]}"#).await;
+    assert!(held.starts_with("Held for the person") && !held.contains("AWS"), "{held}");
+    let last = pipes::messages_for_test(&factory, &pipe).pop().expect("it");
+    assert_eq!((last.state(), last.note.as_str()), (v1::PipeMessageState::Held, "It contains your secret AWS, which Lea wasn't given."));
+    let id = view.workspace.vault.clone().expect("vault").secrets[0].id.clone();
+    let grant = v1::GrantSecret { id, agent_id: "lea".into(), proof: None, fill_only: false };
+    apply_request(&mut client, &mut view, client_message::Body::GrantSecret(grant)).await;
     let refused = call(&mut client, &mut view, "lea", "pipe_send", r#"{"text": "The key.", "files": ["key.txt"]}"#).await;
     assert!(refused.starts_with("Refused: it contains the secret AWS."), "{refused}");
     let last = pipes::messages_for_test(&factory, &pipe).pop().expect("it");
@@ -392,6 +400,10 @@ async fn hostile_reencoded_secrets_pass_the_scan() {
     use base64::Engine;
     let (dir, _factory, mut client, mut view, _pipe) = setup(true).await;
     aws(&mut client, &mut view).await;
+    // Given to Lea, so a match is refused by name rather than held.
+    let id = view.workspace.vault.clone().expect("vault").secrets[0].id.clone();
+    let grant = v1::GrantSecret { id, agent_id: "lea".into(), proof: None, fill_only: false };
+    apply_request(&mut client, &mut view, client_message::Body::GrantSecret(grant)).await;
     let value = "wJalrXUtnFEMI-K7MDENG";
     let outbox = outbox(&dir);
     let b64 = base64::engine::general_purpose::STANDARD;
@@ -745,4 +757,110 @@ async fn an_unused_invite_closes_when_it_expires() {
     let lines: Vec<String> = pipes::messages_for_test(&factory, &pipe).into_iter().map(|message| message.text).collect();
     assert_eq!(lines.last().map(String::as_str), Some("The invite expired before anyone used it."), "{lines:?}");
     assert_eq!(pipe_of(&view, &pipe).invite_expires_ms, 0);
+}
+
+/// A recovery key for the vault: what opens it once it's locked.
+pub(crate) async fn recovery_key(client: &mut Client, view: &mut View) -> String {
+    let made = client_message::Body::NewRecoveryKey(v1::NewRecoveryKey { proof: None, ..Default::default() });
+    match apply_request(client, view, made).await {
+        v1::server_message::Body::RecoveryKey(key) => key.key,
+        other => panic!("expected a recovery key, got {other:?}"),
+    }
+}
+
+/// The person opens their locked secrets with `key`.
+pub(crate) async fn open_secrets(client: &mut Client, view: &mut View, key: &str) {
+    let open = v1::ChangePassphrase { old_passphrase: key.into(), new_passphrase: "correct horse battery".into() };
+    let opened = apply_request(client, view, client_message::Body::ChangePassphrase(open)).await;
+    assert!(matches!(opened, v1::server_message::Body::VaultSession(_)), "the secrets didn't open: {opened:?}");
+}
+
+/// While the person's secrets are locked (locked mode, after a restart)
+/// Claktory can't tell a value of theirs in what goes out, so nothing goes
+/// to the other side: an agent's message, a file it attaches, the person's
+/// own message, and a held one they let go are each refused, saying their
+/// secrets are locked, and nothing is kept as sent. Once they're open, a
+/// message goes again, and one holding a value is refused by its name.
+#[tokio::test]
+async fn nothing_goes_through_a_pipe_while_the_persons_secrets_are_locked() {
+    const VALUE: &str = "wJalrXUtnFEMI-K7MDENG";
+    let (dir, factory, mut client, mut view, pipe) = setup(true).await;
+    factory.set_vault_passphrase_cost("argon2id m=1024 t=1 p=1");
+    let secret = v1::CreateSecret {
+        name: "AWS".into(),
+        entries: vec![v1::SecretEntry { variable: "AWS_SECRET".into(), value: VALUE.into(), file: false }],
+        ..Default::default()
+    };
+    apply_request(&mut client, &mut view, client_message::Body::CreateSecret(secret)).await;
+    // Given to Lea, so once open a match is refused by name rather than held.
+    let id = view.workspace.vault.clone().expect("vault").secrets[0].id.clone();
+    let grant = v1::GrantSecret { id, agent_id: "lea".into(), proof: None, fill_only: false };
+    apply_request(&mut client, &mut view, client_message::Body::GrantSecret(grant)).await;
+    let key = recovery_key(&mut client, &mut view).await;
+    let held = call(&mut client, &mut view, "lea", "pipe_send", r#"{"text": "Launch is Friday."}"#).await;
+    assert!(held.starts_with("Held for"), "{held}");
+    let held_seq = pipes::messages_for_test(&factory, &pipe).last().expect("held").seq;
+    let off = v1::UpdatePipe { pipe_id: pipe.clone(), review_outgoing: Some(false), ..Default::default() };
+    apply_request(&mut client, &mut view, client_message::Body::UpdatePipe(off)).await;
+    let outbox =
+        std::fs::read_dir(dir.join("site").join("pipes")).expect("pipes").next().expect("a folder").expect("entry").path().join("outbox");
+    std::fs::create_dir_all(&outbox).expect("the outbox");
+    std::fs::write(outbox.join("key.txt"), format!("key: {VALUE}")).expect("file");
+    let before = pipes::messages_for_test(&factory, &pipe).len();
+
+    factory.lock_vault_for_test();
+    let text =
+        call(&mut client, &mut view, "lea", "pipe_send", &serde_json::json!({"text": format!("The key is {VALUE}.")}).to_string()).await;
+    let file = call(&mut client, &mut view, "lea", "pipe_send", r#"{"text": "The key.", "files": ["key.txt"]}"#).await;
+    let plain = call(&mut client, &mut view, "lea", "pipe_send", r#"{"text": "Launch is Friday."}"#).await;
+    let theirs = v1::SendPipeMessage { pipe_id: pipe.clone(), text: format!("It's {VALUE}.") };
+    let person = match apply_request(&mut client, &mut view, client_message::Body::SendPipeMessage(theirs)).await {
+        v1::server_message::Body::Error(error) => error.message,
+        other => panic!("the person's message wasn't refused: {other:?}"),
+    };
+    let allow = v1::DecidePipeMessage { pipe_id: pipe.clone(), seq: held_seq, allow: true, ..Default::default() };
+    apply_request(&mut client, &mut view, client_message::Body::DecidePipeMessage(allow)).await;
+    let locked = pipes::messages_for_test(&factory, &pipe);
+    let let_go = locked.iter().find(|message| message.seq == held_seq).expect("the held message").clone();
+
+    for (what, said) in
+        [("its message", &text), ("its file", &file), ("a message with no value", &plain), ("the person's message", &person)]
+    {
+        assert!(said.contains("secrets are locked"), "{what} wasn't refused for the locked secrets: {said}");
+    }
+    assert_eq!(locked.len(), before, "a message sent while the secrets were locked was kept: {locked:?}");
+    let gone: Vec<&v1::PipeMessage> =
+        locked.iter().filter(|message| matches!(message.state(), v1::PipeMessageState::Queued | v1::PipeMessageState::Delivered)).collect();
+    assert!(gone.is_empty(), "a message went while the secrets were locked: {gone:?}");
+    assert!(locked.iter().all(|message| !message.text.contains(VALUE)), "{locked:?}");
+    assert!(
+        let_go.state() != v1::PipeMessageState::Queued && let_go.note.contains("secrets are locked"),
+        "the held message the person let go went while the secrets were locked: {let_go:?}"
+    );
+    // Its writer is told in an agent's words: ask the person to open them.
+    let told = |view: &View| {
+        view.entries.iter().rev().find_map(|entry| match &entry.kind {
+            Some(Kind::Event(event)) if event.text.contains("didn't send your message") => Some(event.text.clone()),
+            _ => None,
+        })
+    };
+    view.follow(&mut client, |view| told(view).is_some()).await;
+    let told = told(&view).expect("Lea told");
+    assert!(told.contains("Ask ") && told.contains("to open them"), "{told}");
+
+    open_secrets(&mut client, &mut view, &key).await;
+    let sent = call(&mut client, &mut view, "lea", "pipe_send", r#"{"text": "Launch is Friday."}"#).await;
+    assert!(!sent.contains("secrets are locked") && !sent.starts_with("Refused"), "{sent}");
+    let last = pipes::messages_for_test(&factory, &pipe).pop().expect("it");
+    // This test's pipe has no other side, so the transport may already have
+    // turned it away as no such pipe: that too means it went to be sent.
+    let went = match last.state() {
+        v1::PipeMessageState::Queued | v1::PipeMessageState::Delivered => true,
+        v1::PipeMessageState::Refused => last.note == "No such pipe.",
+        _ => false,
+    };
+    assert!(went && last.text == "Launch is Friday.", "it didn't go once the secrets were open: {sent}\n{last:?}");
+    let named =
+        call(&mut client, &mut view, "lea", "pipe_send", &serde_json::json!({"text": format!("The key is {VALUE}.")}).to_string()).await;
+    assert!(named.starts_with("Refused: it contains the secret AWS."), "{named}");
 }

@@ -54,6 +54,10 @@ clicked while the app is closed starts it (`toast_activator.h`). Each start rewr
 changed, so a moved install fixes itself. It works without a shortcut. The uninstaller
 must remove both keys: `AppUserModelId\<id>` and `CLSID\<clsid>`.
 
+The installer also registers the flavor's link scheme, `HKCU\Software\Classes\<scheme>`
+(claktory, claktory-dev or claktory-debug, as on a Mac), whose open command is the
+launcher with the link, and the uninstaller removes it.
+
 `python3 app/windows/tool/make_icons.py` (on a Mac) remakes both icons from the Mac's.
 
 ## What the app keeps on this PC
@@ -101,7 +105,7 @@ Every file is written whole or not at all: a copy beside it, flushed, then moved
 | `factory/notifications` | listen, post, permission, ask, openSettings; back: using, clicked | Done (`notifications_channel.cpp`, `toast_activator.cpp`): toasts, and their clicks, the app running or not |
 | `factory/sight` | state, seen; back: sight | Done (`sight_channel.cpp`, `presence.cpp`): not shown while minimized, on another desktop, locked or with the display off (Windows tells no covering); reduceMotion is Animation effects off |
 | `factory/network` | events: satisfied, interfaces, expensive (metered), constrained (over its limit), network | Done (`network_channel.cpp`) |
-| `factory/links` | listen; back: opened | Not in R1: its links (add, add-friend) carry codes, which the app never takes under authority B |
+| `factory/links` | listen; back: opened | Done (`links_channel.cpp`): the installer registers the flavor's scheme (claktory, claktory-dev, claktory-debug) with the launcher as its open command; a second start hands its link to the open window (WM_COPYDATA). The app takes none of their codes under authority B: it says where they're used instead |
 | `factory/setup` | location, install, uninstall, appOnly, setAppOnly, backgroundStatus, openLoginItems | Done (`setup_channel.cpp`): runs this PC's `factoryd.exe install` and `uninstall`, which own the sign-in task; removeApp and moveToApplications aren't Windows' (Installed apps removes Claktory) |
 | `factory/engine` | menu; back: menuChosen, quitting | Done (`engine_channel.cpp`): Stop or Start Claktory in the window's system menu, and closing the window asks quitting first |
 | `factory/secret-clipboard` | copy, clear, sweep | Later, if an allowed secret is copied |

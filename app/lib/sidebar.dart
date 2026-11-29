@@ -1653,12 +1653,18 @@ class _RowState extends State<_Row> {
   var _focused = false;
   final _focus = FocusNode(debugLabel: 'sidebar row');
 
-  /// The pointer's last press, and the click before it, if it was one.
+  /// The pointer's last press and when it came, and the click before it,
+  /// if it was one: when it was let go, and where.
   TapDownDetails? _down;
+  DateTime? _downAt;
   ({DateTime at, Offset where})? _clicked;
 
+  /// A double click is timed from the first click's release to the second
+  /// press, as the platforms time theirs: a second click held a moment
+  /// before it's let go is still one.
   void _tapped() {
     final down = _down;
+    final downAt = _downAt;
     final before = _clicked;
     final pointer =
         down != null &&
@@ -1668,7 +1674,8 @@ class _RowState extends State<_Row> {
     if (widget.onDoubleClick case final double?
         when pointer &&
             before != null &&
-            now.difference(before.at) <= kDoubleTapTimeout &&
+            downAt != null &&
+            downAt.difference(before.at) <= kDoubleTapTimeout &&
             (down.globalPosition - before.where).distance <= kDoubleTapSlop) {
       _clicked = null;
       double();
@@ -1727,61 +1734,66 @@ class _RowState extends State<_Row> {
             defaultTargetPlatform == TargetPlatform.macOS
             ? _focus.requestFocus
             : null,
-        child: GestureDetector(
-          onTapDown: (details) => _down = details,
-          onTap: _tapped,
-          onSecondaryTap: widget.onSecondaryTap,
-          // A phone's right click.
-          onLongPress: widget.holdForMenu ? widget.onSecondaryTap : null,
-          child: AnimatedContainer(
-            duration: Motion.fast,
-            curve: Curves.easeOut,
-            // On a phone, a finger's size at least, growing with the text.
-            height: phone ? null : widget.height,
-            constraints: phone
-                ? BoxConstraints(
-                    minHeight: PhonePlatformPolicy.least(
-                      context,
-                      DenseList.of(context)
-                          ? (widget.height > 28
-                                ? Touch.denseRow
-                                : Touch.denseLine)
-                          : (widget.height > 28 ? Touch.row : Touch.target),
-                    ),
-                  )
-                : null,
-            padding: const EdgeInsets.symmetric(horizontal: Space.s),
-            decoration: BoxDecoration(
-              color: widget.selected
-                  ? palette.selected
-                  : _hovered
-                  ? palette.hover
-                  : const Color(0x00000000),
-              borderRadius: BorderRadius.circular(Radii.control),
-              border: Border.all(
-                color: _focused ? palette.signal : const Color(0x00000000),
-              ),
-            ),
-            child: widget.underlay == null
-                ? widget.builder(context, _hovered)
-                : Stack(
-                    clipBehavior: Clip.none,
-                    // A phone's row grows: its content stays in the middle.
-                    alignment: phone
-                        ? AlignmentDirectional.centerStart
-                        : AlignmentDirectional.topStart,
-                    children: [
-                      // Out to the row's edges, through its padding.
-                      Positioned(
-                        left: -Space.s,
-                        right: -Space.s,
-                        top: 0,
-                        bottom: 0,
-                        child: widget.underlay!,
+        // When the press came, not when the tap is known (up to
+        // kPressTimeout later).
+        child: Listener(
+          onPointerDown: (_) => _downAt = clock.now(),
+          child: GestureDetector(
+            onTapDown: (details) => _down = details,
+            onTap: _tapped,
+            onSecondaryTap: widget.onSecondaryTap,
+            // A phone's right click.
+            onLongPress: widget.holdForMenu ? widget.onSecondaryTap : null,
+            child: AnimatedContainer(
+              duration: Motion.fast,
+              curve: Curves.easeOut,
+              // On a phone, a finger's size at least, growing with the text.
+              height: phone ? null : widget.height,
+              constraints: phone
+                  ? BoxConstraints(
+                      minHeight: PhonePlatformPolicy.least(
+                        context,
+                        DenseList.of(context)
+                            ? (widget.height > 28
+                                  ? Touch.denseRow
+                                  : Touch.denseLine)
+                            : (widget.height > 28 ? Touch.row : Touch.target),
                       ),
-                      widget.builder(context, _hovered),
-                    ],
-                  ),
+                    )
+                  : null,
+              padding: const EdgeInsets.symmetric(horizontal: Space.s),
+              decoration: BoxDecoration(
+                color: widget.selected
+                    ? palette.selected
+                    : _hovered
+                    ? palette.hover
+                    : const Color(0x00000000),
+                borderRadius: BorderRadius.circular(Radii.control),
+                border: Border.all(
+                  color: _focused ? palette.signal : const Color(0x00000000),
+                ),
+              ),
+              child: widget.underlay == null
+                  ? widget.builder(context, _hovered)
+                  : Stack(
+                      clipBehavior: Clip.none,
+                      // A phone's row grows: its content stays in the middle.
+                      alignment: phone
+                          ? AlignmentDirectional.centerStart
+                          : AlignmentDirectional.topStart,
+                      children: [
+                        // Out to the row's edges, through its padding.
+                        Positioned(
+                          left: -Space.s,
+                          right: -Space.s,
+                          top: 0,
+                          bottom: 0,
+                          child: widget.underlay!,
+                        ),
+                        widget.builder(context, _hovered),
+                      ],
+                    ),
+            ),
           ),
         ),
       ),
@@ -4344,6 +4356,10 @@ final _revealing = ValueNotifier<String?>(null);
 /// first): past that, nothing scrolls.
 const _revealFor = Duration(seconds: 3);
 
+/// How long the row's place must hold still before [revealInTree] scrolls
+/// to it.
+const _revealSettled = Duration(milliseconds: 100);
+
 /// Brings [agent]'s row in the sidebar's tree into view, its project, the
 /// Projects section and the agents it's under opened if folded, scrolled
 /// to smoothly (at once with Reduce Motion), and points at it once with
@@ -4370,31 +4386,52 @@ void revealInTree(BuildContext context, Agent agent) {
   ) {
     if (lead.collapsed) fireAndLog(backend.setAgentCollapsed(lead.id, false));
   }
+  // Opened as the Claktory has it: each opening comes back in a Workspace
+  // of its own, the lead's maybe after the project's has finished growing.
+  bool opened() {
+    final now = backend.workspace.workspace;
+    if (now.projectsCollapsed) return false;
+    if (projectById(now, agent.projectId)?.collapsed ?? false) return false;
+    final byId = {for (final other in now.agents) other.id: other};
+    final seen = <String>{};
+    for (
+      var lead = byId[agent.parentId];
+      lead != null && seen.add(lead.id);
+      lead = byId[lead.parentId]
+    ) {
+      if (lead.collapsed) return false;
+    }
+    return true;
+  }
+
   _revealing.value = agent.id;
   final until = clock.now().add(_revealFor);
-  (({double top, double length})?, Duration)? laidOut;
+  ({double top, double length})? laidOut;
+  Duration? since;
   void look(Duration _) {
     if (_revealing.value != agent.id) return;
     final row = _treeRows[agent.id];
-    if (row != null && row.mounted) {
+    if (row != null && row.mounted && opened()) {
       // Once a project and a lead opening above it have finished growing
       // (one inside the other, the outer chases the inner, so longer than
-      // either): where it lies and the list's length the same over two
-      // frames time passed between. Every row stays built meanwhile: the
-      // list's length is only guessed past the rows it has built.
-      final now = (
-        row.layoutInList(),
-        SchedulerBinding.instance.currentFrameTimeStamp,
-      );
-      final before = laidOut;
-      laidOut = now;
-      if (before != null && before.$1 == now.$1 && before.$2 != now.$2) {
+      // either): where it lies and the list's length the same for
+      // [_revealSettled], longer than the frames an opening takes to start
+      // moving. Every row stays built meanwhile: the list's length is only
+      // guessed past the rows it has built.
+      final now = row.layoutInList();
+      final at = SchedulerBinding.instance.currentFrameTimeStamp;
+      if (now == null || now != laidOut) {
+        laidOut = now;
+        since = at;
+      } else if (at - since! >= _revealSettled) {
         unawaited(() async {
           await row.reveal(still: still);
           if (_revealing.value == agent.id) _revealing.value = null;
         }());
         return;
       }
+    } else {
+      laidOut = null;
     }
     if (clock.now().isAfter(until)) {
       _revealing.value = null;

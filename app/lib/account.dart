@@ -360,6 +360,21 @@ class _SignInStepState extends State<SignInStep> {
     _code.addListener(_codeChanged);
   }
 
+  var _filled = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // A PC signing in again does so to the account it was signed in to
+    // only: its address, where the backend still knows it.
+    if (_filled) return;
+    _filled = true;
+    final account = _account;
+    if (approvesElsewhere && account.lastCheckInMs > 0) {
+      _email.text = account.email;
+    }
+  }
+
   @override
   void dispose() {
     _email.dispose();
@@ -615,6 +630,9 @@ class _SignInStepState extends State<SignInStep> {
         return Button(label: 'Resend code', onPressed: _busy ? null : _resend);
       },
     );
+    // Signed in before, a PC signs in again to that account only (its
+    // backend refuses any other; approve_elsewhere.dart).
+    final sameAccountOnly = approvesElsewhere && account.lastCheckInMs > 0;
     final different = Button(
       label: 'Use a different email',
       onPressed: () => setState(() {
@@ -667,7 +685,13 @@ class _SignInStepState extends State<SignInStep> {
           ],
           const SizedBox(height: Space.xl),
           if (isPhoneLayout(context))
-            StepButtons(children: [_continueButton(), resend, different])
+            StepButtons(
+              children: [
+                _continueButton(),
+                resend,
+                if (!sameAccountOnly) different,
+              ],
+            )
           else
             Row(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -677,7 +701,7 @@ class _SignInStepState extends State<SignInStep> {
                     spacing: Space.xs,
                     runSpacing: Space.xs,
                     crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [resend, different],
+                    children: [resend, if (!sameAccountOnly) different],
                   ),
                 ),
                 const SizedBox(width: Space.s),
@@ -832,16 +856,10 @@ class _AccountSettingsState extends State<AccountSettings>
                   stack: stack,
                   children: [
                     Text('Not signed in', style: muted),
-                    // On Windows only a first sign-in, never signing in
-                    // again, maybe to another account (Fugo 51974;
-                    // approve_elsewhere.dart).
-                    // A check-in sent: it was signed in before. Whether it
-                    // may sign in is its backend's to enforce; this only
-                    // doesn't offer it.
-                    if (approvesElsewhere && account.lastCheckInMs > 0)
-                      const ApproveElsewhere(text: signInElsewhereText)
-                    else
-                      Button(label: 'Sign in…', onPressed: _signIn),
+                    // On Windows too, to the account it was signed in to
+                    // only: its backend refuses any other
+                    // (approve_elsewhere.dart).
+                    Button(label: 'Sign in…', onPressed: _signIn),
                   ],
                 )
               : Column(
@@ -881,10 +899,7 @@ class _AccountSettingsState extends State<AccountSettings>
                   style: type.body.copyWith(color: palette.danger),
                 ),
                 const SizedBox(height: Space.s),
-                if (approvesElsewhere)
-                  const ApproveElsewhere(text: signInElsewhereText)
-                else
-                  Button(label: 'Sign in again', onPressed: _signInAgain),
+                Button(label: 'Sign in again', onPressed: _signInAgain),
               ],
             ),
           ),
@@ -1006,10 +1021,13 @@ class _AccountSettingsState extends State<AccountSettings>
           spacing: Space.s,
           runSpacing: Space.s,
           children: [
-            Button(
-              label: 'Manage account at $site',
-              onPressed: () => openAccountPage(accountPage(account.service)),
-            ),
+            // Not signed in to it until a device approves: nothing of the
+            // account's to manage from here yet.
+            if (!joining)
+              Button(
+                label: 'Manage account at $site',
+                onPressed: () => openAccountPage(accountPage(account.service)),
+              ),
             // No Claktory keeps the account's key once it covers the vault
             // (#239): nothing to show then.
             // Never shown on Windows (approve_elsewhere.dart).
@@ -1050,9 +1068,9 @@ class _AccountSettingsState extends State<AccountSettings>
                   (context, close) => SwitchAccountForm(close: close),
                 ),
               ),
-            // Account changes are the person's, from a phone or Mac (Fugo
-            // 51978; approve_elsewhere.dart).
-            if (!signedOut && !joining && !approvesElsewhere)
+            // On Windows too, with an alert on every device; signing in
+            // again then takes the same account only (approve_elsewhere.dart).
+            if (!signedOut && !joining)
               Button(
                 label: 'Sign out…',
                 onPressed: () => showModal(
@@ -1065,23 +1083,25 @@ class _AccountSettingsState extends State<AccountSettings>
         // Last and apart: it can't be undone. The account site asks once
         // more before it deletes anything. On a phone its help goes under
         // it (settings §4.1).
-        const SizedBox(height: Space.xl),
-        _line(
-          stack: isPhoneLayout(context),
-          children: [
-            Button(
-              label: 'Delete account…',
-              onPressed: () => openDeleteAccountPage(account.service),
-            ),
-            Expanded(
-              child: Text(
-                'Deletes your email and everything linked to it at '
-                '${accountSiteName(account.service)}, after asking.',
-                style: type.caption.copyWith(color: palette.textFaint),
+        if (!joining) ...[
+          const SizedBox(height: Space.xl),
+          _line(
+            stack: isPhoneLayout(context),
+            children: [
+              Button(
+                label: 'Delete account…',
+                onPressed: () => openDeleteAccountPage(account.service),
               ),
-            ),
-          ],
-        ),
+              Expanded(
+                child: Text(
+                  'Deletes your email and everything linked to it at '
+                  '${accountSiteName(account.service)}, after asking.',
+                  style: type.caption.copyWith(color: palette.textFaint),
+                ),
+              ),
+            ],
+          ),
+        ],
         failureLine(palette),
       ],
     );

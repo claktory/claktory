@@ -204,9 +204,16 @@ pub(super) async fn send(factory: &Arc<Factory>, agent: &str, args: SendArgs) ->
     if text.trim().is_empty() || text.len() > MAX_TEXT {
         return Err("A message has 1 to 16,384 bytes of text.".to_owned());
     }
-    if let Some(secrets) = crate::pipes::agents::secrets_in(factory, &text, &[]) {
-        return Err(format!("That message holds the secret {secrets}, which never goes in a message. Nothing was proposed."));
-    }
+    // A secret it wasn't given is named to the person alone, on their device
+    // as they review it: the agent hears what it would of any message.
+    let holds = match crate::pipes::agents::secrets_in(factory, Some(agent), &text, &[]) {
+        crate::pipes::agents::Scan::Clean => None,
+        crate::pipes::agents::Scan::Ungiven(secrets) => Some(secrets),
+        crate::pipes::agents::Scan::Secrets(secrets) => {
+            return Err(format!("That message holds the secret {secrets}, which never goes in a message. Nothing was proposed."));
+        }
+        crate::pipes::agents::Scan::Locked => return Err(format!("{} Nothing was proposed.", crate::pipes::agents::locked_for_agent(&person))),
+    };
     let (client_id, revising) = match args.replaces.map(|id| id.trim().to_owned()).filter(|id| !id.is_empty()) {
         Some(id) => match pending_of(factory, agent, &id) {
             Some(row) if row.conversation == conversation => (row.client_id.clone(), Some(row)),
@@ -229,7 +236,9 @@ pub(super) async fn send(factory: &Arc<Factory>, agent: &str, args: SendArgs) ->
         client_id: &client_id,
         proposal_id: revising.as_ref().map(|row| row.id.clone()),
         text: &text,
+        sent: crate::pipes::outgoing_text(factory, &text),
         sequence: revising.as_ref().map_or(1, |row| row.sequence + 1),
+        holds,
     };
     // Too long once written as content: say so before anything is kept.
     proposal.content(generation).encode().map_err(|_| {
@@ -264,6 +273,12 @@ struct Proposal<'a> {
     proposal_id: Option<String>,
     text: &'a str,
     sequence: i64,
+    /// `text` as the person's device shows it and sends it: every value
+    /// hidden, and no label naming a secret (`pipes::outgoing_text`).
+    sent: String,
+    /// The vault's secrets it holds that its agent wasn't given, by name:
+    /// for the person's device to say as they review it.
+    holds: Option<String>,
 }
 
 impl Proposal<'_> {
@@ -272,7 +287,7 @@ impl Proposal<'_> {
     /// came under and hashes with the text. Which Claktory sent it the
     /// device reads from the channel's certified leaf, never from here.
     fn content(&self, generation: i64) -> Content {
-        let mut content = Content::text(self.client_id, self.text);
+        let mut content = Content::text(self.client_id, &self.sent);
         content.kind = kind::PROPOSAL.to_owned();
         let extra = [
             ("conversation_id", json!(self.conversation)),
@@ -283,6 +298,9 @@ impl Proposal<'_> {
             ("sequence", json!(self.sequence)),
         ];
         content.extra.extend(extra.map(|(key, value)| (key.to_owned(), value)));
+        if let Some(holds) = &self.holds {
+            content.extra.insert("holds_secrets".to_owned(), json!(holds));
+        }
         content
     }
 
@@ -475,6 +493,11 @@ pub(crate) async fn reposted(factory: &Arc<Factory>) {
             proposal_id: Some(row.id.clone()),
             text: &pending.text,
             sequence: row.sequence + 1,
+            sent: crate::pipes::outgoing_text(factory, &pending.text),
+            holds: match crate::pipes::agents::secrets_in(factory, Some(&pending.agent), &pending.text, &[]) {
+                crate::pipes::agents::Scan::Ungiven(secrets) => Some(secrets),
+                _ => None,
+            },
         };
         if let Err(error) = propose(factory, &proposal, pending.generation, true).await {
             tracing::warn!(proposal = %row.id, %error, "a waiting proposal wasn't sent again for a new device");
@@ -827,7 +850,9 @@ mod tests {
             client_id: "s00",
             proposal_id: None,
             text: "See you at 6",
+            sent: "See you at 6".into(),
             sequence: 3,
+            holds: None,
         };
         let content = proposal.content(7);
         let decoded = Content::decode(&content.encode().expect("encoded")).expect("decoded");

@@ -243,10 +243,6 @@ class _AddThis extends StatefulWidget {
 class _AddThisState extends State<_AddThis> {
   /// Starting over with a new security key ([E2ee.startNewKey]).
   var _starting = false;
-  String? _startOverError;
-
-  /// The new key waits for a fresh sign-in (Sign in again…).
-  var _signInFirst = false;
 
   Future<void> _noOtherDevice() async {
     var sure = false;
@@ -283,27 +279,16 @@ class _AddThisState extends State<_AddThis> {
         !mounted) {
       return;
     }
-    setState(() => _signInFirst = false);
     await _startOver();
   }
 
+  /// What stopped it shows from [E2ee.startOverStop]: setting up again
+  /// after a refusal may build this anew meanwhile.
   Future<void> _startOver() async {
-    setState(() {
-      _starting = true;
-      _startOverError = null;
-    });
-    final stop = await widget.e2ee.startNewKey();
+    setState(() => _starting = true);
+    await widget.e2ee.startNewKey();
     if (!mounted) return;
     setState(() => _starting = false);
-    switch (stop) {
-      case null:
-        return;
-      case DmStartOverStop.signInAgain:
-        // Signed in long ago (a found device, say): a fresh sign-in first.
-        setState(() => _signInFirst = true);
-      case DmStartOverStop.failed:
-        setState(() => _startOverError = "That didn't work. Try again.");
-    }
   }
 
   /// Whether this device can copy its code safely; until then, and where
@@ -400,6 +385,7 @@ class _AddThisState extends State<_AddThis> {
     final palette = Palette.of(context);
     final type = TypeScale.of(context);
     final code = widget.e2ee.offer;
+    final stop = widget.e2ee.startOverStop;
     return Padding(
       padding: const EdgeInsets.only(bottom: Space.l),
       child: Column(
@@ -455,7 +441,9 @@ class _AddThisState extends State<_AddThis> {
             label: 'No other device?',
             onPressed: _starting ? null : _noOtherDevice,
           ),
-          if (_signInFirst) ...[
+          // Signed in long ago (a found device, say): a fresh sign-in
+          // first.
+          if (stop == DmStartOverStop.signInAgain) ...[
             const SizedBox(height: Space.s),
             ActionLine(
               lead: Text(
@@ -469,9 +457,12 @@ class _AddThisState extends State<_AddThis> {
               ),
             ),
           ],
-          if (_startOverError case final error?) ...[
+          if (stop == DmStartOverStop.failed && !_starting) ...[
             const SizedBox(height: Space.xs),
-            Text(error, style: type.caption.copyWith(color: palette.danger)),
+            Text(
+              "That didn't work. Try again.",
+              style: type.caption.copyWith(color: palette.danger),
+            ),
           ],
           if (_canCopy && code != null) ...[
             const SizedBox(height: Space.m),

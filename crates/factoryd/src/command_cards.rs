@@ -629,14 +629,14 @@ fn save(factory: &Factory, ask: i64, run: &Run) {
 }
 
 /// What a run printed: the end of what was read, from a character's start,
-/// with the vault's values hidden.
-fn shown(factory: &Factory, kept: &[u8], total: usize) -> (String, bool) {
+/// with the values hidden that the agent's view hides.
+fn shown(redactor: &factory_agent::Redactor, kept: &[u8], total: usize) -> (String, bool) {
     let mut start = kept.len().saturating_sub(SHOWN);
     while start < kept.len() && (kept[start] & 0xC0) == 0x80 {
         start += 1;
     }
     let text = String::from_utf8_lossy(&kept[start..]);
-    (factory.redaction.redact(&text), total > kept.len() - start)
+    (redactor.redact(&text).into_owned(), total > kept.len() - start)
 }
 
 /// The person approved card `ask` of `agent`'s on `device`: its command
@@ -788,7 +788,7 @@ async fn execute(factory: &Arc<Factory>, agent: &str, ask: i64, command: &Comman
             }
             () = tokio::time::sleep_until(drain_until.unwrap_or(deadline)), if drain_until.is_some() => {}
             _ = ticks.tick() => {
-                let (text, truncated) = shown(factory, &kept, total);
+                let (text, truncated) = shown(&factory.redaction_for(agent).current(), &kept, total);
                 let duration = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
                 let waiting = asking_in(pgid).map_or_else(String::new, |name| {
                     format!("Waiting for a fingerprint or password on {} ({name}).", command.machine)
@@ -818,7 +818,7 @@ async fn execute(factory: &Arc<Factory>, agent: &str, ask: i64, command: &Comman
         }
         signal_group(pgid, libc::SIGKILL);
     }
-    let (text, truncated) = shown(factory, &kept, total);
+    let (text, truncated) = shown(&factory.redaction_for(agent).current(), &kept, total);
     run.output = text;
     run.truncated = truncated;
     run.duration = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);

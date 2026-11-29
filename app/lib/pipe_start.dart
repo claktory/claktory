@@ -359,7 +359,11 @@ class _PipeStartCardState extends State<PipeStartCard> with PublishesAnswer {
             [
               _dismissButton(),
               if (_canScan)
-                Button(label: 'Scan code', onPressed: _busy ? null : _scan),
+                Button(
+                  label: 'Scan code',
+                  filled: true,
+                  onPressed: _busy ? null : _scan,
+                ),
             ],
             ListenableBuilder(
               listenable: _code,
@@ -382,6 +386,7 @@ class _PipeStartCardState extends State<PipeStartCard> with PublishesAnswer {
         [
           Button(
             label: 'Back',
+            filled: true,
             onPressed: _busy
                 ? null
                 : () => setState(() {
@@ -463,8 +468,11 @@ class _PipeStartCardState extends State<PipeStartCard> with PublishesAnswer {
     );
   }
 
-  Widget _dismissButton() =>
-      Button(label: 'Dismiss', onPressed: _busy ? null : _dismiss);
+  Widget _dismissButton() => Button(
+    label: 'Dismiss',
+    filled: true,
+    onPressed: _busy ? null : _dismiss,
+  );
 
   /// The card's row: the error, if any, in its line, then
   /// the [quiet] buttons and the [primary].
@@ -531,17 +539,20 @@ class _PipeStartCardState extends State<PipeStartCard> with PublishesAnswer {
         [
           if (pipe != null)
             Button(
-              label: 'Open pipe',
+              label: 'Go to pipe',
+              filled: true,
               onPressed: () => openPipe(context, pipe),
             ),
           if (!_qr)
             Button(
               label: 'Show QR code',
+              filled: true,
               onPressed: () => setState(() => _qr = true),
             ),
           if (share)
             Button(
               label: _copied ? 'Copied' : 'Copy code',
+              filled: true,
               onPressed: () => _copy(invite.code, expires),
             ),
         ],
@@ -603,7 +614,11 @@ class _PipeStartCardState extends State<PipeStartCard> with PublishesAnswer {
         ),
         if (pipe != null) ...[
           const SizedBox(width: Space.s),
-          Button(label: 'Open pipe', onPressed: () => openPipe(context, pipe)),
+          Button(
+            label: 'Go to pipe',
+            filled: true,
+            onPressed: () => openPipe(context, pipe),
+          ),
         ],
       ],
     );

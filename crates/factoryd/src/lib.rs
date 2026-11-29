@@ -3,6 +3,7 @@
 
 mod account;
 mod activity;
+mod agent_paths;
 mod answered_on;
 mod annotations;
 mod app_archive;
@@ -62,10 +63,13 @@ mod ink;
 mod iroh_link;
 pub mod install;
 mod keep_awake;
+mod since;
 /// Keeping a laptop's agents working with its lid closed (#371); public
 /// for tests' stand-in helper.
 pub mod lid_closed;
 pub mod launch_agent;
+#[cfg(unix)]
+pub mod linux_supervisor;
 mod locking;
 mod login;
 mod manual;
@@ -95,6 +99,7 @@ mod proposal_grants;
 mod proposals;
 pub mod protected;
 mod provider_waits;
+mod rehide;
 pub mod remote;
 mod repeats;
 #[doc(hidden)]
@@ -103,6 +108,7 @@ pub mod review_watch;
 mod rivet_reach;
 mod runner;
 mod runs;
+mod views;
 mod seals;
 mod shortcuts;
 mod service;
@@ -139,6 +145,8 @@ pub use account::anchor::anchor_for_tests as anchor_account_for_tests;
 pub use account::backend_key_for_tests as account_backend_key_for_tests;
 #[cfg(feature = "test-hooks")]
 pub use account::ring_bell_for_tests as ring_account_bell_for_tests;
+#[cfg(feature = "test-hooks")]
+pub use account::age_sign_in_for_tests as age_account_sign_in_for_tests;
 #[cfg(feature = "test-hooks")]
 pub use account::apps_connected_for_tests;
 /// For tests: a Factory done with, whose home another now uses.

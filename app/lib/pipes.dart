@@ -1,6 +1,9 @@
 import 'back_to_needs_you.dart' show BackToNeedsYou;
 
 import 'dart:async';
+import 'dart:math' as math;
+
+import 'package:clock/clock.dart';
 
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -9,16 +12,22 @@ import 'agent_name.dart';
 import 'approve_elsewhere.dart';
 import 'avatar.dart';
 import 'backend.dart';
+import 'focus_mode.dart'
+    show leaveFocusModeForConversation, needsYouIsFocusMode;
+import 'inbox.dart' show NeedsYouItem, NeedsYouKind, openNeedsYouItem;
 import 'card_answer.dart'
     show
+        AnswerDock,
         AnswerNotSent,
         CardAnswer,
         PublishesAnswer,
         ReplyButton,
+        UnderHead,
         insteadLine,
         noComment,
         wordsCantGoLine;
 import 'characters/character.dart';
+import 'command_card.dart' show CommandBlock;
 import 'controls.dart';
 import 'decision.dart';
 import 'dictation.dart' show cardWordsIn;
@@ -27,14 +36,23 @@ import 'conversation_find.dart';
 import 'find.dart' show FindHighlight, FindScope;
 import 'forms.dart';
 import 'identity.dart';
+import 'explorer.dart' show openFile;
+import 'ipad/document_host.dart' show ipadProjectDocument;
+import 'layout.dart' show viewerLeaf;
+import 'mobile/back.dart' show BackHandle, CallbackBackToken, PhoneBack;
 import 'mobile/header.dart' show HeaderButton, PhoneHeader;
-import 'mobile/metrics.dart' show TypeScale;
+import 'mobile/navigation.dart' show PhoneRoute, PhoneRoutes;
+import 'needs_you_focus.dart' show openOverStage;
+import 'pane_chrome.dart' show PaneChrome, PhonePane;
+import 'viewers/registry.dart' show viewerBody, viewerIcon, viewerTitle;
+import 'mobile/metrics.dart' show Metrics, TypeScale;
 import 'mobile/page_find.dart' show PhonePageFind, phonePageSearch;
 import 'mobile/input.dart' show InputKind;
 import 'mobile/lines.dart' show ActionLine;
 import 'mobile/popover.dart' show presentPopover;
 import 'account.dart' show askSignIn;
-import 'mobile/presentation.dart' show SheetAction, showActions;
+import 'mobile/presentation.dart'
+    show SheetAction, confirmDiscard, presentSheet, showActions;
 import 'pairing.dart' show PairingDigits;
 import 'pipe_groups.dart' show groupOf, moveToGroup, removeFromGroup;
 import 'pipe_start.dart' show PipeInviteQr, copyInviteCode, pipeInviteCheck;
@@ -50,9 +68,9 @@ import 'scope.dart';
 import 'selection.dart';
 import 'state.dart' show PipeChat;
 import 'taint_label.dart' show TaintLabel, taintPages, taintRead;
-import 'transcript.dart' show Bubble, userAvatarSize;
+import 'transcript.dart' show Bubble, SentFiles, userAvatarSize;
 import 'usage.dart' show formatUntil;
-import 'visible_codes.dart' show nameInText, proseCodes, visibleCodes;
+import 'visible_codes.dart' show nameInText, proseCodes;
 import 'waiting.dart' show EntryReveal;
 
 /// A pipe's color: its portal glyph, its header's bar and its line on the
@@ -308,6 +326,17 @@ void openPipe(BuildContext context, Pipe pipe) {
   fireAndLog(AppScope.of(context).selectPipe(pipe.id));
 }
 
+/// Opens [pipe] at its message [seq], as Go to pipe would: from focus
+/// mode's stage, leaving it with the sitting kept.
+void openPipeAt(BuildContext context, Pipe pipe, int seq) {
+  final item = NeedsYouItem.pipe(NeedsYouKind.pipeHeld, pipe.id, seq: seq);
+  if (AnswerDock.of(context) != null && needsYouIsFocusMode(context)) {
+    leaveFocusModeForConversation(context, item);
+  } else {
+    openNeedsYouItem(context, item);
+  }
+}
+
 /// A portal: an open ring with a smaller one inside, off center, as if
 /// looking down a tunnel to somewhere else. A pipe's glyph wherever it
 /// shows (the sidebar, its header, the Map).
@@ -360,8 +389,12 @@ class _PortalPainter extends CustomPainter {
 }
 
 /// A pipe in the main pane: its header, then what it waits for (approval,
-/// the other side) or its chat, and the person's box to write in.
-class PipeView extends StatelessWidget {
+/// the other side) or its chat, and the person's box to write in. A file
+/// that came or went over it opens in its place ([openPipeFile]), under
+/// "‹" and the pipe's name, which goes back to the pipe as it was. Which
+/// file shows is navigation, like which page shows: kept here, gone with
+/// the pipe.
+class PipeView extends StatefulWidget {
   const PipeView({super.key, required this.pipe, this.onMenu});
 
   final Pipe pipe;
@@ -370,7 +403,74 @@ class PipeView extends StatelessWidget {
   final VoidCallback? onMenu;
 
   @override
+  State<PipeView> createState() => _PipeViewState();
+}
+
+class _PipeViewState extends State<PipeView> {
+  /// The file open in the pipe's place, by its absolute path.
+  String? _file;
+
+  /// Back (an Android tablet's) goes to the pipe first while a file shows.
+  PhoneBack? _back;
+  BackHandle? _backHandle;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final back = isPhoneLayout(context) ? null : PhoneBack.maybeOf(context);
+    if (!identical(back, _back)) {
+      _back = back;
+      _backHandle?.release();
+      _backHandle = null;
+      _holdBack();
+    }
+  }
+
+  @override
+  void didUpdateWidget(PipeView old) {
+    super.didUpdateWidget(old);
+    if (old.pipe.id != widget.pipe.id && _file != null) {
+      _file = null;
+      _holdBack();
+    }
+  }
+
+  @override
+  void dispose() {
+    _backHandle?.release();
+    super.dispose();
+  }
+
+  void _holdBack() {
+    if (_file == null) {
+      _backHandle?.release();
+      _backHandle = null;
+    } else {
+      _backHandle ??= _back?.registerNavigation(
+        CallbackBackToken(
+          onBack: () {
+            if (mounted) _closeFile();
+          },
+        ),
+      );
+    }
+  }
+
+  void _openFile(String path) {
+    setState(() => _file = path);
+    _holdBack();
+  }
+
+  void _closeFile() {
+    setState(() => _file = null);
+    _holdBack();
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final pipe = widget.pipe;
+    final onMenu = widget.onMenu;
+    final file = _file;
     final palette = Palette.of(context);
     final store = AppScope.of(context).workspace;
     final project = store.project(pipe.projectId);
@@ -395,7 +495,7 @@ class PipeView extends StatelessWidget {
       ),
       _ => _PipeChatView(pipe: pipe),
     };
-    return DefaultTextStyle(
+    final view = DefaultTextStyle(
       style: TextStyles.body.copyWith(color: palette.text),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -417,6 +517,253 @@ class PipeView extends StatelessWidget {
           Expanded(child: body),
           if (liaison == null) _PipeFoot(pipe: pipe),
         ],
+      ),
+    );
+    return _PipeFileHost(
+      open: _openFile,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          // Kept while a file shows, so Back finds the pipe as it was.
+          Offstage(
+            offstage: file != null,
+            child: TickerMode(enabled: file == null, child: view),
+          ),
+          if (file != null)
+            KeyedSubtree(
+              key: ValueKey('file/$file'),
+              child: _PipeFileViewer(
+                pipe: pipe,
+                path: file,
+                onBack: _closeFile,
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Opens [path], a file that came or went over a pipe, in the app's own
+/// viewer: over focus mode's stage there; on a phone, a page over what
+/// shows; in a pipe's view, in the pipe's place; anywhere else beside the
+/// selected agent's conversation, as a conversation's files open.
+void openPipeFile(BuildContext context, String path) {
+  if (openOverStage(context, path)) return;
+  if (PhoneRoutes.of(context) case final routes?) {
+    unawaited(
+      routes.push<void>(
+        PhoneRoute(
+          id: 'file:$path',
+          edgeToEdge: deviceIdiom(context) != Idiom.pad,
+          builder: (context) {
+            final leaf = viewerLeaf(path).leaf;
+            return PaneChrome(
+              phone: PhonePane(title: viewerTitle(leaf), onBack: routes.pop),
+              child: Builder(
+                builder: (context) =>
+                    ipadProjectDocument(context, leaf) ??
+                    viewerBody(context, leaf),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+    return;
+  }
+  if (_PipeFileHost.maybeOf(context) case final host?) {
+    host.open(path);
+    return;
+  }
+  openFile(context, path);
+}
+
+/// Where a pipe's files open in its place ([PipeView]).
+class _PipeFileHost extends InheritedWidget {
+  const _PipeFileHost({required this.open, required super.child});
+
+  final ValueChanged<String> open;
+
+  static _PipeFileHost? maybeOf(BuildContext context) =>
+      context.getInheritedWidgetOfExactType<_PipeFileHost>();
+
+  @override
+  bool updateShouldNotify(_PipeFileHost old) => false;
+}
+
+/// A pipe's file in the pipe's place: its header "‹" and the pipe's name,
+/// the file's name, then the viewer's details and controls; Esc goes back
+/// to the pipe.
+class _PipeFileViewer extends StatelessWidget {
+  const _PipeFileViewer({
+    required this.pipe,
+    required this.path,
+    required this.onBack,
+  });
+
+  final Pipe pipe;
+  final String path;
+  final VoidCallback onBack;
+
+  @override
+  Widget build(BuildContext context) {
+    final leaf = viewerLeaf(path).leaf;
+    Widget body(BuildContext context) =>
+        ipadProjectDocument(context, leaf) ?? viewerBody(context, leaf);
+    final Widget viewer;
+    if (isPhoneLayout(context)) {
+      viewer = PaneChrome(
+        phone: PhonePane(title: viewerTitle(leaf), onBack: onBack),
+        child: Builder(builder: body),
+      );
+    } else {
+      viewer = PaneChrome(
+        header: (details, controls, {pinned = const []}) => _bar(
+          context,
+          leaf,
+          details: details,
+          controls: [...controls, ...pinned],
+        ),
+        child: Builder(builder: body),
+      );
+    }
+    return CallbackShortcuts(
+      bindings: {const SingleActivator(LogicalKeyboardKey.escape): onBack},
+      child: FocusScope(autofocus: true, child: viewer),
+    );
+  }
+
+  Widget _bar(
+    BuildContext context,
+    ViewLeaf leaf, {
+    required String details,
+    required List<Widget> controls,
+  }) {
+    final palette = Palette.of(context);
+    return WindowDrag(
+      child: Container(
+        height: titleBarHeight,
+        padding: const EdgeInsets.symmetric(horizontal: Space.m),
+        decoration: BoxDecoration(
+          color: palette.canvas,
+          border: Border(bottom: BorderSide(color: palette.hairline)),
+        ),
+        child: LayoutBuilder(
+          builder: (context, box) => Row(
+            children: [
+              ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: box.maxWidth / 3),
+                child: _BackToPipe(pipe: pipe, onTap: onBack),
+              ),
+              const SizedBox(width: Space.s),
+              SizedBox(
+                width: 14,
+                child: Center(child: viewerIcon(leaf, palette.textMuted)),
+              ),
+              const SizedBox(width: Space.s),
+              Expanded(
+                child: Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        viewerTitle(leaf),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TypeScale.of(context).label.copyWith(
+                          color: palette.text,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    if (details.isNotEmpty) ...[
+                      const SizedBox(width: Space.s),
+                      Flexible(
+                        child: Text(
+                          details,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyles.caption.copyWith(
+                            color: palette.textFaint,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              // A narrow window cuts the viewer's controls from their end.
+              ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: box.maxWidth / 3),
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  physics: const NeverScrollableScrollPhysics(),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: controls,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// "‹" and the pipe's name at the top left of a pipe's file shown in its
+/// place: back to the pipe.
+class _BackToPipe extends StatelessWidget {
+  const _BackToPipe({required this.pipe, required this.onTap});
+
+  final Pipe pipe;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final touch = touchFirst(context);
+    return Semantics(
+      button: true,
+      label: 'Back to ${pipe.name}',
+      onTap: onTap,
+      excludeSemantics: true,
+      child: Pressable(
+        onTap: onTap,
+        builder: (context, hovered) {
+          final color = hovered ? palette.text : palette.textMuted;
+          return Container(
+            constraints: BoxConstraints(
+              minHeight: touch ? Metrics.of(context).target : 24,
+            ),
+            padding: const EdgeInsets.only(left: Space.xs, right: Space.s),
+            decoration: BoxDecoration(
+              color: hovered ? palette.hover : const Color(0x00000000),
+              borderRadius: BorderRadius.circular(Radii.control),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                ExtensionGlyph(
+                  icon: 'chevron-left',
+                  name: '',
+                  color: color,
+                  size: 14,
+                ),
+                const SizedBox(width: 2),
+                Flexible(
+                  child: Text(
+                    proseCodes(pipe.name),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyles.label.copyWith(color: color),
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
       ),
     );
   }
@@ -1043,6 +1390,8 @@ class PipeIdentityNotice extends StatefulWidget {
   final Pipe pipe;
 
   /// In a card of its own (Needs you), not as a band under the header.
+  /// Under a head that already names the pipe ([UnderHead]) it has no box
+  /// of its own, the title once, and its action at the row's trailing end.
   final bool inline;
 
   @override
@@ -1149,6 +1498,43 @@ class _PipeIdentityNoticeState extends State<PipeIdentityNotice>
             onPressed: _busy ? null : () => unawaited(_trust()),
           )
         : Button(label: 'OK', onPressed: _busy ? null : _accept);
+    if (UnderHead.on(context)) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: Space.s,
+        children: [
+          Text(
+            title,
+            style: type.emphasis.copyWith(
+              color: danger ? palette.danger : palette.text,
+            ),
+          ),
+          Text(
+            body,
+            style: type.body.copyWith(
+              color: danger ? palette.text : palette.textMuted,
+            ),
+          ),
+          if (approvesElsewhere)
+            const ApproveElsewhere()
+          else
+            CardRow(
+              line: _error == null
+                  ? null
+                  : CardLine(_error!, color: palette.danger),
+              primary: Button(
+                label: danger ? 'Trust this Claktory…' : 'OK',
+                primary: true,
+                onPressed: _busy
+                    ? null
+                    : danger
+                    ? () => unawaited(_trust())
+                    : _accept,
+              ),
+            ),
+        ],
+      );
+    }
     return Container(
       padding: widget.inline
           ? const EdgeInsets.all(Space.m)
@@ -1334,6 +1720,62 @@ class _PipeSpendNoticeState extends State<PipeSpendNotice> {
   }
 }
 
+/// What came or goes with a message over a pipe, as files sent in a
+/// conversation show: a picture as its thumbnail, any other file as a
+/// chip, each opening in the app's viewers (and Share… held). One that
+/// came while the message waits to be let in stays shut until it is:
+/// nothing from the other side is opened before the person lets it in.
+class PipeFiles extends StatelessWidget {
+  const PipeFiles({super.key, required this.message, this.end = false});
+
+  final PipeMessage message;
+
+  /// At the end, beside this side's own message.
+  final bool end;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final alignment = end ? WrapAlignment.end : WrapAlignment.start;
+    if (message.state == PipeMessageState.PIPE_MESSAGE_STATE_HELD_INCOMING) {
+      return Column(
+        crossAxisAlignment: end
+            ? CrossAxisAlignment.end
+            : CrossAxisAlignment.start,
+        spacing: Space.xs,
+        children: [
+          Wrap(
+            spacing: Space.xs,
+            runSpacing: Space.xs,
+            alignment: alignment,
+            children: [
+              for (final file in message.files)
+                _Mark(
+                  text: '${proseCodes(file.name)} · ${formatBytes(file.size)}',
+                  color: palette.textMuted,
+                ),
+            ],
+          ),
+          Text(
+            message.files.length == 1
+                ? 'It opens once you let this message in.'
+                : 'They open once you let this message in.',
+            style: TextStyles.caption.copyWith(color: palette.textFaint),
+          ),
+        ],
+      );
+    }
+    return SentFiles(
+      [
+        for (final file in message.files)
+          Attachment(name: file.name, size: file.size, path: file.path),
+      ],
+      alignment: alignment,
+      open: openPipeFile,
+    );
+  }
+}
+
 /// A quiet mark in a hairline capsule, such as "Not verified".
 class _Mark extends StatelessWidget {
   const _Mark({required this.text, required this.color});
@@ -1509,6 +1951,7 @@ class _StateButtonState extends State<_StateButton> with PublishesAnswer {
     return CardAnswer(
       key: key,
       docked: false,
+      rowDocked: bareInDock,
       yes: widget.label,
       no: '',
       busy: _busy,
@@ -1522,6 +1965,9 @@ class _StateButtonState extends State<_StateButton> with PublishesAnswer {
     publishAnswer();
     // A pipe's state is the person's: never from Windows.
     if (approvesElsewhere) return const SizedBox.shrink();
+    // A dock that stands alone under the card draws the button, and why
+    // it was refused.
+    if (widget.answers != null && bareInDock) return const SizedBox.shrink();
     final palette = Palette.of(context);
     return Row(
       mainAxisSize: MainAxisSize.min,
@@ -1554,9 +2000,15 @@ class PipeApprovalCard extends StatefulWidget {
     required this.pipe,
     this.inline = false,
     this.ask,
+    this.leaveForChange,
   });
 
   final Pipe pipe;
+
+  /// Where a form's edits would be lost (a drop-down that folds at an
+  /// outside click): Change… calls this, to leave, then opens the
+  /// pipe's view with its card's settings open there.
+  final VoidCallback? leaveForChange;
 
   /// Just the card, where something else places it (Needs you); else
   /// centred in the pipe's view.
@@ -1571,9 +2023,19 @@ class PipeApprovalCard extends StatefulWidget {
   State<PipeApprovalCard> createState() => _PipeApprovalCardState();
 }
 
-/// How wide an approval card's action line must be for its words to sit
-/// beside its buttons; narrower, they go above them.
-const _approvalBesideAt = 440.0;
+/// The pipe whose view is to open its approval card's settings, asked for
+/// by Change… where the card couldn't open them in place.
+final _changeAsked = ValueNotifier<String?>(null);
+
+/// Opens [pipe]'s view with its approval card's settings open.
+void openPipeApprovalSettings(BuildContext context, Pipe pipe) {
+  _changeAsked.value = pipe.id;
+  openPipe(context, pipe);
+}
+
+/// Narrower than this, an approval card's settings open in a sheet
+/// rather than in place.
+const _changeInPlaceAt = 400.0;
 
 /// An agent's card asking the person to approve a pipe (AskPerson's
 /// pipe_approval), as [PipeApprovalCard] shows it: what the agent
@@ -1981,6 +2443,18 @@ class _PipeApprovalCardState extends State<PipeApprovalCard>
       _read(widget.pipe);
     }
     _comment.addListener(_typing);
+    _changeAsked.addListener(_asked);
+    _asked();
+  }
+
+  /// The settings open in place (the box unfolded into the form).
+  var _editing = false;
+
+  /// Change… from elsewhere asked this pipe's view to open the settings.
+  void _asked() {
+    if (widget.inline || _changeAsked.value != widget.pipe.id) return;
+    _changeAsked.value = null;
+    if (mounted) setState(() => _editing = true);
   }
 
   /// A comment typed or cleared turns the dock's Submit on or off.
@@ -2160,6 +2634,7 @@ class _PipeApprovalCardState extends State<PipeApprovalCard>
 
   @override
   void dispose() {
+    _changeAsked.removeListener(_asked);
     _liaisonName.dispose();
     _comment.dispose();
     super.dispose();
@@ -2180,7 +2655,10 @@ class _PipeApprovalCardState extends State<PipeApprovalCard>
     final lead = _shownLead;
     final liaison = lead == _liaison;
     if (approve && liaison && _liaisonName.text.trim().isEmpty) {
-      setState(() => _error = 'Name the liaison agent.');
+      setState(() {
+        _error = 'Name the liaison agent.';
+        _editing = true;
+      });
       if (rethrowing) throw const AnswerNotSent();
       return;
     }
@@ -2273,6 +2751,304 @@ class _PipeApprovalCardState extends State<PipeApprovalCard>
 
   bool _canRunOf(Agent agent) => _canRun[agent.id] ?? _canRunByDefault(agent);
 
+  /// The settings as a form: who may use it (and of them, who can run
+  /// commands), the lead, a new liaison's name and the reviews, each
+  /// change made through [change].
+  List<Widget> _form(BuildContext context, void Function(VoidCallback) change) {
+    final palette = Palette.of(context);
+    final pipe = widget.pipe;
+    final store = AppScope.of(context).workspace;
+    final agents = store.agentsIn(pipe.projectId);
+    final lead = _shownLead;
+    final ask = widget.ask;
+    final wider = _wider();
+    final inProject = {for (final agent in agents) agent.id};
+    final outside = [
+      for (final id in _sendOnly)
+        if (!inProject.contains(id)) ?store.agent(id),
+    ];
+    return [
+      Text(
+        'Who may use it',
+        style: TextStyles.label.copyWith(color: palette.text),
+      ),
+      const SizedBox(height: Space.xs),
+      for (final agent in [...agents, ...outside])
+        Padding(
+          padding: const EdgeInsets.only(top: Space.xs),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _Narrowed(
+                note: wider.contains('removed:${agent.id}')
+                    ? 'Since ${ask?.agent} asked, ${agent.name} was taken out '
+                          'of the pipe.'
+                    : wider.contains('sendOnly:${agent.id}')
+                    ? 'Since ${ask?.agent} asked, ${agent.name} was made to '
+                          'only send to the pipe.'
+                    : null,
+                child: _MemberLine(
+                  agent: agent,
+                  value: _members.contains(agent.id),
+                  held: pipeHeldReason(pipe, agent.id),
+                  onChanged: (on) => change(() {
+                    if (on) {
+                      _members.add(agent.id);
+                    } else {
+                      _members.remove(agent.id);
+                    }
+                  }),
+                ),
+              ),
+              if (_members.contains(agent.id))
+                if (_sendOnly.contains(agent.id))
+                  _SendOnlyLine(agent: agent, pipe: pipe)
+                else
+                  _Narrowed(
+                    note: wider.contains('commands:${agent.id}')
+                        ? 'Since ${ask?.agent} asked, ${agent.name} was '
+                              'limited to the pipe.'
+                        : null,
+                    child: _CommandsLine(
+                      agent: agent,
+                      pipe: pipe,
+                      value: _canRunOf(agent),
+                      onChanged: (on) => change(() => _canRun[agent.id] = on),
+                    ),
+                  ),
+            ],
+          ),
+        ),
+      const SizedBox(height: Space.m),
+      Field(
+        label: 'Lead',
+        note: lead == _liaison
+            ? liaisonNote
+            : 'Told of each message that comes in. The others '
+                  'read the pipe when they choose.',
+        child: Select<String>(
+          value: lead,
+          options: [
+            const SelectOption(_liaison, 'A new liaison agent'),
+            for (final agent in agents)
+              if (_members.contains(agent.id) && !_sendOnly.contains(agent.id))
+                SelectOption(agent.id, agent.name),
+          ],
+          onChanged: (lead) => change(() => _lead = lead),
+        ),
+      ),
+      if (lead == _liaison)
+        Field(
+          label: "Liaison's name",
+          child: TextField(controller: _liaisonName),
+        ),
+      _Narrowed(
+        note: wider.contains('reviewIncoming')
+            ? 'Since ${ask?.agent} asked, Review incoming was turned on in '
+                  'the pipe.'
+            : null,
+        child: _ReviewIncomingField(
+          value: _reviewIncoming,
+          onChanged: (on) => change(() => _reviewIncoming = on),
+        ),
+      ),
+      _Narrowed(
+        note: wider.contains('reviewOutgoing')
+            ? 'Since ${ask?.agent} asked, Review outgoing was turned on in '
+                  'the pipe.'
+            : null,
+        child: _ReviewOutgoingField(
+          value: _reviewOutgoing,
+          onChanged: (on) => change(() => _reviewOutgoing = on),
+        ),
+      ),
+      // Its reports already go somewhere, from the project's default.
+      if (forwardApprovalLine(
+            store.workspace,
+            pipe,
+            liaison: lead == _liaison ? _liaisonName.text : '',
+          )
+          case final line?)
+        Padding(
+          padding: const EdgeInsets.only(bottom: Space.m),
+          child: Text(
+            line,
+            style: TextStyles.body.copyWith(color: palette.textMuted),
+          ),
+        ),
+    ];
+  }
+
+  /// The settings as they are now, in the form's own words, one line each.
+  List<String> _summary(BuildContext context) {
+    final store = AppScope.of(context).workspace;
+    String name(String id) => store.agent(id)?.name ?? id;
+    String listed(List<String> names) => names.length < 2
+        ? names.join()
+        : '${names.sublist(0, names.length - 1).join(', ')} and ${names.last}';
+    final lead = _shownLead;
+    final liaison = _liaisonName.text.trim();
+    final others = [
+      for (final id in _members)
+        if (id != lead) name(id),
+    ];
+    return [
+      lead == _liaison
+          ? 'Lead: ${liaison.isEmpty ? 'Liaison' : liaison}, a new agent that '
+                'only works on this pipe'
+          : 'Lead: ${name(lead)}',
+      'Other agents: ${others.isEmpty ? 'none' : listed(others)}',
+      switch ((_reviewIncoming, _reviewOutgoing)) {
+        (true, true) => 'Review: all messages',
+        (true, false) => 'Review: messages coming in',
+        (false, true) => 'Review: messages going out',
+        (false, false) => 'Review: none, messages go straight through',
+      },
+    ];
+  }
+
+  /// Change…: in place where there's room, in a sheet on a phone or in a
+  /// narrow pane, or in the pipe's own view from where edits would be
+  /// lost.
+  void _openChange(double width) {
+    if (widget.leaveForChange case final leave?) {
+      leave();
+      openPipeApprovalSettings(context, widget.pipe);
+      return;
+    }
+    if (!isPhoneLayout(context) && width >= _changeInPlaceAt) {
+      setState(() => _editing = true);
+      return;
+    }
+    unawaited(_changeInSheet());
+  }
+
+  /// The settings in the app's tall sheet, with Cancel, which drops what
+  /// was changed in it, and Done, which keeps it for Approve.
+  Future<void> _changeInSheet() async {
+    final before = _Kept.of(this);
+    var changed = false;
+    void drop() {
+      if (!mounted) return;
+      setState(() {
+        before.restore(this);
+        _touched = before.touched;
+      });
+    }
+
+    final kept = await presentSheet<bool>(
+      context,
+      title: "Pipe settings",
+      tall: true,
+      closeButton: false,
+      shouldClose: () async => !changed || await confirmDiscard(context),
+      builder: (context, close) => StatefulBuilder(
+        builder: (context, setSheet) => Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Expanded(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.all(Space.m),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: _form(context, (fn) {
+                    changed = true;
+                    _change(fn);
+                    setSheet(() {});
+                  }),
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.all(Space.m),
+              child: Row(
+                spacing: Space.s,
+                children: [
+                  Expanded(
+                    child: Button(
+                      label: 'Cancel',
+                      filled: true,
+                      onPressed: () => close(false),
+                    ),
+                  ),
+                  Expanded(
+                    child: Button(
+                      label: 'Done',
+                      primary: true,
+                      onPressed: () => close(true),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (kept != true) drop();
+  }
+
+  /// The settings folded into one box, with Change…, or open in it as the
+  /// form with Done.
+  Widget _settingsBox(BuildContext context) {
+    final palette = Palette.of(context);
+    final type = TypeScale.of(context);
+    return Container(
+      padding: const EdgeInsets.all(Space.m),
+      decoration: BoxDecoration(
+        border: Border.all(color: palette.hairline),
+        borderRadius: BorderRadius.circular(Radii.control),
+      ),
+      // Open whenever something in it was narrowed under the person, so
+      // what's said about it shows.
+      child: _editing || _wider().isNotEmpty
+          ? Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                ..._form(context, _change),
+                if (_wider().isEmpty)
+                  Align(
+                    alignment: AlignmentDirectional.centerEnd,
+                    child: Button(
+                      label: 'Done',
+                      filled: true,
+                      onPressed: () => setState(() => _editing = false),
+                    ),
+                  ),
+              ],
+            )
+          : LayoutBuilder(
+              builder: (context, box) {
+                final lines = Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  spacing: Space.xs,
+                  children: [
+                    for (final line in _summary(context))
+                      Text(
+                        line,
+                        style: type.body.copyWith(color: palette.text),
+                      ),
+                  ],
+                );
+                final change = Button(
+                  label: 'Change…',
+                  filled: true,
+                  semanticLabel: "Change the pipe's settings",
+                  onPressed: () => _openChange(box.maxWidth),
+                );
+                return Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(child: lines),
+                    const SizedBox(width: Space.s),
+                    change,
+                  ],
+                );
+              },
+            ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     publishAnswer();
@@ -2281,8 +3057,6 @@ class _PipeApprovalCardState extends State<PipeApprovalCard>
     final peer = pipe.peer;
     final store = AppScope.of(context).workspace;
     final project = store.project(pipe.projectId);
-    final agents = store.agentsIn(pipe.projectId);
-    final lead = _shownLead;
     final ask = widget.ask;
     // Who a comment goes to as a reply; none, no Submit.
     final replyTo = ask != null
@@ -2297,15 +3071,8 @@ class _PipeApprovalCardState extends State<PipeApprovalCard>
         ask != null &&
         askedFrom != null &&
         askedFrom.key != _PipeSettings.of(pipe).key;
-    final wider = _wider();
     final busy = _busy || (ask?.busy ?? false);
     final error = _error ?? ask?.error;
-    // Those of another project that only send to it are on the card too.
-    final inProject = {for (final agent in agents) agent.id};
-    final outside = [
-      for (final id in _sendOnly)
-        if (!inProject.contains(id)) ?store.agent(id),
-    ];
     // Their words, on a card to decide on: what reorders text shows by
     // its code (proseCodes).
     final who = [
@@ -2314,13 +3081,18 @@ class _PipeApprovalCardState extends State<PipeApprovalCard>
       if (peer.claktoryName.isNotEmpty) proseCodes(peer.claktoryName),
     ];
     final caption = TextStyles.caption.copyWith(color: palette.textFaint);
+    // Under a head that already names the pipe, or standing alone in a
+    // dock: no box of its own, and who wants to connect as its title, once.
+    final headed = bare;
     final card = Container(
-      padding: const EdgeInsets.all(Space.l),
-      decoration: BoxDecoration(
-        color: pipeColor.withValues(alpha: 0.06),
-        border: Border.all(color: pipeColor.withValues(alpha: 0.55)),
-        borderRadius: BorderRadius.circular(Radii.panel),
-      ),
+      padding: headed ? EdgeInsets.zero : const EdgeInsets.all(Space.l),
+      decoration: headed
+          ? null
+          : BoxDecoration(
+              color: pipeColor.withValues(alpha: 0.06),
+              border: Border.all(color: pipeColor.withValues(alpha: 0.55)),
+              borderRadius: BorderRadius.circular(Radii.panel),
+            ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -2332,22 +3104,29 @@ class _PipeApprovalCardState extends State<PipeApprovalCard>
             spacing: Space.s,
             runSpacing: Space.xs,
             children: [
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const PortalGlyph(size: 20),
-                  const SizedBox(width: Space.xs + 2),
-                  Flexible(
-                    child: Text(
-                      '${pipePeerName(pipe, start: true)} wants to connect',
-                      style: TextStyles.caption.copyWith(
-                        color: pipeColor,
-                        fontWeight: FontWeight.w600,
+              if (headed)
+                Text(
+                  '${pipePeerName(pipe, start: true)} wants to connect',
+                  style: TypeScale.of(context).emphasis
+                      .copyWith(color: palette.text),
+                )
+              else
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const PortalGlyph(size: 20),
+                    const SizedBox(width: Space.xs + 2),
+                    Flexible(
+                      child: Text(
+                        '${pipePeerName(pipe, start: true)} wants to connect',
+                        style: TextStyles.caption.copyWith(
+                          color: pipeColor,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
                     ),
-                  ),
-                ],
-              ),
+                  ],
+                ),
               PipeVerifiedMark(pipe: pipe),
             ],
           ),
@@ -2355,7 +3134,12 @@ class _PipeApprovalCardState extends State<PipeApprovalCard>
           Text(
             '${peer.projectName.isEmpty ? 'Their project' : proseCodes(peer.projectName)} '
             'with your ${project?.name ?? 'project'}',
-            style: TextStyles.emphasis.copyWith(color: palette.text),
+            style: headed
+                ? TypeScale.of(context).body.copyWith(
+                    color: palette.text,
+                    fontWeight: FontWeight.w600,
+                  )
+                : TextStyles.emphasis.copyWith(color: palette.text),
           ),
           if (who.isNotEmpty) ...[
             const SizedBox(height: Space.xs),
@@ -2400,116 +3184,8 @@ class _PipeApprovalCardState extends State<PipeApprovalCard>
             ),
           ],
           const SizedBox(height: Space.l),
-          Text(
-            'Who may use it',
-            style: TextStyles.label.copyWith(color: palette.text),
-          ),
-          const SizedBox(height: Space.xs),
-          for (final agent in [...agents, ...outside])
-            Padding(
-              padding: const EdgeInsets.only(top: Space.xs),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  _Narrowed(
-                    note: wider.contains('removed:${agent.id}')
-                        ? 'Since ${ask?.agent} asked, ${agent.name} was taken out '
-                              'of the pipe.'
-                        : wider.contains('sendOnly:${agent.id}')
-                        ? 'Since ${ask?.agent} asked, ${agent.name} was made to '
-                              'only send to the pipe.'
-                        : null,
-                    child: _MemberLine(
-                      agent: agent,
-                      value: _members.contains(agent.id),
-                      held: pipeHeldReason(pipe, agent.id),
-                      onChanged: (on) => _change(() {
-                        if (on) {
-                          _members.add(agent.id);
-                        } else {
-                          _members.remove(agent.id);
-                        }
-                      }),
-                    ),
-                  ),
-                  if (_members.contains(agent.id))
-                    if (_sendOnly.contains(agent.id))
-                      _SendOnlyLine(agent: agent, pipe: pipe)
-                    else
-                      _Narrowed(
-                        note: wider.contains('commands:${agent.id}')
-                            ? 'Since ${ask?.agent} asked, ${agent.name} was '
-                                  'limited to the pipe.'
-                            : null,
-                        child: _CommandsLine(
-                          agent: agent,
-                          pipe: pipe,
-                          value: _canRunOf(agent),
-                          onChanged: (on) =>
-                              _change(() => _canRun[agent.id] = on),
-                        ),
-                      ),
-                ],
-              ),
-            ),
+          _settingsBox(context),
           const SizedBox(height: Space.m),
-          Field(
-            label: 'Lead',
-            note: lead == _liaison
-                ? liaisonNote
-                : 'Told of each message that comes in. The others '
-                      'read the pipe when they choose.',
-            child: Select<String>(
-              value: lead,
-              options: [
-                const SelectOption(_liaison, 'A new liaison agent'),
-                for (final agent in agents)
-                  if (_members.contains(agent.id) &&
-                      !_sendOnly.contains(agent.id))
-                    SelectOption(agent.id, agent.name),
-              ],
-              onChanged: (lead) => _change(() => _lead = lead),
-            ),
-          ),
-          if (lead == _liaison)
-            Field(
-              label: "Liaison's name",
-              child: TextField(controller: _liaisonName),
-            ),
-          _Narrowed(
-            note: wider.contains('reviewIncoming')
-                ? 'Since ${ask?.agent} asked, Review incoming was turned on in '
-                      'the pipe.'
-                : null,
-            child: _ReviewIncomingField(
-              value: _reviewIncoming,
-              onChanged: (on) => _change(() => _reviewIncoming = on),
-            ),
-          ),
-          _Narrowed(
-            note: wider.contains('reviewOutgoing')
-                ? 'Since ${ask?.agent} asked, Review outgoing was turned on in '
-                      'the pipe.'
-                : null,
-            child: _ReviewOutgoingField(
-              value: _reviewOutgoing,
-              onChanged: (on) => _change(() => _reviewOutgoing = on),
-            ),
-          ),
-          // Its reports already go somewhere, from the project's default.
-          if (forwardApprovalLine(
-                store.workspace,
-                pipe,
-                liaison: lead == _liaison ? _liaisonName.text : '',
-              )
-              case final line?)
-            Padding(
-              padding: const EdgeInsets.only(bottom: Space.m),
-              child: Text(
-                line,
-                style: TextStyles.body.copyWith(color: palette.textMuted),
-              ),
-            ),
           // The field first, open from the start.
           // Approved, the lead chosen here hears it; declined, the agent
           // that set the pipe up (or Rivet): only this side's agents.
@@ -2559,73 +3235,49 @@ class _PipeApprovalCardState extends State<PipeApprovalCard>
                       : palette.textFaint,
                 ),
               );
-              // On the narrowest cards the two wrap, rather than spill.
-              final buttons = Wrap(
-                alignment: WrapAlignment.end,
-                spacing: Space.s,
-                runSpacing: Space.xs,
-                children: [
-                  // Approved on a phone or Mac (approve_elsewhere.dart).
-                  if (approvesElsewhere)
-                    const ApproveElsewhere(text: pipeElsewhereText)
-                  else if (replying)
-                    SubmitButton(
-                      onPressed: busy
-                          ? null
-                          : ask != null
-                          ? ask.onReply
-                          : () => _reply(replyTo),
-                    )
-                  else ...[
+              // Approved on a phone or Mac (approve_elsewhere.dart).
+              if (approvesElsewhere) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    words,
+                    const SizedBox(height: Space.s),
+                    const ApproveElsewhere(text: pipeElsewhereText),
+                  ],
+                );
+              }
+              return CardRow(
+                line: words,
+                quiet: [
+                  if (!replying)
                     if (ask != null)
                       // The card's own: its agent is told, the pipe still
                       // waits.
                       Button(
                         label: 'Dismiss',
+                        filled: true,
                         onPressed: busy ? null : ask.onDismiss,
                       )
                     else
                       Button(
                         label: 'Decline',
+                        filled: true,
                         onPressed: busy ? null : () => _decide(false),
                       ),
-                    Button(
-                      label: 'Approve',
-                      primary: true,
-                      onPressed: busy ? null : () => _decide(true),
-                    ),
-                  ],
                 ],
-              );
-              // Words beside the buttons while they keep a line's worth of
-              // room; narrower, above them, whole.
-              return LayoutBuilder(
-                builder: (context, box) {
-                  // The note in place of the buttons goes under the words
-                  // (approve_elsewhere.dart).
-                  final beside =
-                      !approvesElsewhere && box.maxWidth >= _approvalBesideAt;
-                  if (beside) {
-                    return Row(
-                      children: [
-                        Expanded(child: words),
-                        const SizedBox(width: Space.s),
-                        buttons,
-                      ],
-                    );
-                  }
-                  return Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      words,
-                      const SizedBox(height: Space.s),
-                      Align(
-                        alignment: AlignmentDirectional.centerEnd,
-                        child: buttons,
+                primary: replying
+                    ? SubmitButton(
+                        onPressed: busy
+                            ? null
+                            : ask != null
+                            ? ask.onReply
+                            : () => _reply(replyTo),
+                      )
+                    : Button(
+                        label: 'Approve',
+                        primary: true,
+                        onPressed: busy ? null : () => _decide(true),
                       ),
-                    ],
-                  );
-                },
               );
             },
           ),
@@ -2643,6 +3295,60 @@ class _PipeApprovalCardState extends State<PipeApprovalCard>
       ),
     );
   }
+}
+
+/// An approval card's choices as they were, to go back to when the
+/// person cancels what they changed in the settings' sheet.
+class _Kept {
+  _Kept.of(_PipeApprovalCardState card)
+    : members = {...card._members},
+      canRun = {...card._canRun},
+      sendOnly = {...card._sendOnly},
+      lead = card._lead,
+      liaisonName = card._liaisonName.text,
+      reviewIncoming = card._reviewIncoming,
+      reviewOutgoing = card._reviewOutgoing,
+      touched = card._touched;
+
+  final Set<String> members;
+  final Map<String, bool> canRun;
+  final Set<String> sendOnly;
+  final String lead;
+  final String liaisonName;
+  final bool reviewIncoming;
+  final bool reviewOutgoing;
+  final bool touched;
+
+  void restore(_PipeApprovalCardState card) {
+    card._members
+      ..clear()
+      ..addAll(members);
+    card._canRun
+      ..clear()
+      ..addAll(canRun);
+    card._sendOnly
+      ..clear()
+      ..addAll(sendOnly);
+    card._lead = lead;
+    card._liaisonName.text = liaisonName;
+    card._reviewIncoming = reviewIncoming;
+    card._reviewOutgoing = reviewOutgoing;
+  }
+}
+
+/// When a request runs out unanswered, for its head: "expires in 2 h"
+/// once under 3 hours are left, "expires in 40 min" under an hour, and
+/// "expires in under a minute"; null before then, when it doesn't say
+/// ([expiresMs] 0) or once it has run out.
+String? expiresInWords(int expiresMs, DateTime now) {
+  if (expiresMs <= 0) return null;
+  final left = DateTime.fromMillisecondsSinceEpoch(expiresMs).difference(now);
+  if (left.isNegative || left >= const Duration(hours: 3)) return null;
+  if (left < const Duration(minutes: 1)) return 'expires in under a minute';
+  if (left < const Duration(hours: 1)) {
+    return 'expires in ${left.inMinutes} min';
+  }
+  return 'expires in ${left.inHours} h';
 }
 
 /// A pipe's own settings, the ones its approval card shows: whom it has,
@@ -2971,6 +3677,7 @@ class PipeMessageView extends StatefulWidget {
     required this.pipe,
     required this.message,
     this.framed = false,
+    this.quoted = false,
   });
 
   final Pipe pipe;
@@ -2979,6 +3686,10 @@ class PipeMessageView extends StatefulWidget {
   /// As a card among a liaison's conversation ("From Ana's Claktory"),
   /// rather than a bubble in the pipe's own chat.
   final bool framed;
+
+  /// Quoted on a card, not live: dimmed a step, cut to a few lines, with
+  /// no state or decision of its own.
+  final bool quoted;
 
   @override
   State<PipeMessageView> createState() => _PipeMessageViewState();
@@ -3190,8 +3901,9 @@ class _PipeMessageViewState extends State<PipeMessageView>
         },
       );
     }
+    final quoted = widget.quoted;
     final bubble = Opacity(
-      opacity: dropped ? 0.5 : 1,
+      opacity: dropped ? 0.5 : (quoted ? 0.8 : 1),
       child: Bubble(
         color: color,
         outgoing: mine,
@@ -3206,9 +3918,15 @@ class _PipeMessageViewState extends State<PipeMessageView>
               decorationColor: white ? const Color(0xFFFFFFFF) : palette.text,
             ),
           ),
+          maxLines: quoted ? (isPhoneLayout(context) ? 6 : 3) : null,
+          overflow: quoted ? TextOverflow.ellipsis : null,
         ),
       ),
     );
+    // Waiting for the person, under a head that already names the pipe:
+    // what it asks as the title, the bubble, Claktory's note and the
+    // answer row at the trailing end.
+    final asks = underHead && !quoted ? _asks(palette, time) : null;
     final side = mine ? CrossAxisAlignment.end : CrossAxisAlignment.start;
     final inset = EdgeInsets.only(
       left: mine ? 0 : Space.m,
@@ -3219,7 +3937,7 @@ class _PipeMessageViewState extends State<PipeMessageView>
                     : 0)
           : 0,
     );
-    return Column(
+    final shown = Column(
       crossAxisAlignment: side,
       children: [
         if (from != null)
@@ -3238,22 +3956,127 @@ class _PipeMessageViewState extends State<PipeMessageView>
         if (message.files.isNotEmpty)
           Padding(
             padding: inset.copyWith(top: Space.xs),
-            child: Wrap(
-              spacing: Space.xs,
-              runSpacing: Space.xs,
-              alignment: mine ? WrapAlignment.end : WrapAlignment.start,
-              children: [
-                for (final file in message.files)
-                  _Mark(
-                    text:
-                        '${proseCodes(file.name)} · ${formatBytes(file.size)}',
-                    color: palette.textMuted,
-                  ),
-              ],
-            ),
+            child: PipeFiles(message: message, end: mine),
           ),
-        Padding(padding: inset.copyWith(top: 2), child: _state(palette, time)),
+        if (quoted)
+          Padding(
+            padding: inset.copyWith(top: 2),
+            child: Text(
+              time,
+              style: TextStyles.caption.copyWith(color: palette.textFaint),
+            ),
+          )
+        else if (asks == null)
+          Padding(
+            padding: inset.copyWith(top: 2),
+            child: _state(palette, time),
+          ),
       ],
+    );
+    if (asks == null) return shown;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          asks.title,
+          style: TypeScale.of(context).emphasis.copyWith(color: palette.text),
+        ),
+        const SizedBox(height: Space.m),
+        shown,
+        const SizedBox(height: Space.xs),
+        asks.answer,
+      ],
+    );
+  }
+
+  /// What a held message asks, as a headed card's title, and its answer
+  /// below the bubble; null once it's decided.
+  ({String title, Widget answer})? _asks(Palette palette, String time) {
+    final message = widget.message;
+    final held = message.state == PipeMessageState.PIPE_MESSAGE_STATE_HELD;
+    if (!held &&
+        message.state != PipeMessageState.PIPE_MESSAGE_STATE_HELD_INCOMING) {
+      return null;
+    }
+    final peer = pipePeerClaktory(widget.pipe);
+    final note = message.note;
+    final faint = TextStyles.caption.copyWith(color: palette.textMuted);
+    final hearer = pipeDecisionHearer(
+      AppScope.of(context).workspace.workspace,
+      widget.pipe,
+      message,
+    );
+    final replies = held && hearer != null;
+    final yes = held ? 'Send' : 'Let in';
+    Widget row(bool typed) => CardRow(
+      line: _error != null
+          ? CardLine(_error!, color: palette.danger)
+          : replies && typed
+          ? CardLine(wordsCantGoLine(yes))
+          : null,
+      quiet: [
+        Button(
+          label: 'Discard',
+          filled: true,
+          onPressed: _busy ? null : () => _decide(false),
+        ),
+      ],
+      primary: Button(
+        label: yes,
+        primary: true,
+        onPressed: _busy || replies && typed ? null : () => _decide(true),
+      ),
+    );
+    return (
+      title: held
+          ? 'Send this message to $peer?'
+          : 'Let in a message from $peer?',
+      answer: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            held
+                ? note.isEmpty
+                      ? 'Waiting for you to send it · $time'
+                      : 'Waiting for you to send it · $note · $time'
+                : note.isEmpty
+                ? 'Over this pipe’s limits: let it in, or discard it. · $time'
+                : '$note · $time',
+            style: faint,
+          ),
+          const SizedBox(height: Space.m),
+          if (approvesElsewhere)
+            const ApproveElsewhere(text: pipeElsewhereText)
+          else if (bareInDock)
+            // On focus mode's stage the field and buttons are its foot's.
+            const SizedBox.shrink()
+          else if (hearer != null)
+            CardAnswerBlock(
+              field: (focus) => DecisionComment(
+                controller: _comment,
+                focusNode: focus,
+                agent: hearer,
+                peer: peer,
+                enabled: !_busy,
+                onSubmit: replies ? () => _decide(false, reply: true) : null,
+                attach: replies
+                    ? ReplyButton(
+                        controller: _comment,
+                        onReply: _busy
+                            ? null
+                            : () => _decide(false, reply: true),
+                      )
+                    : null,
+              ),
+              row: CommentTyped(
+                controller: _comment,
+                builder: (context, typed) => row(typed),
+              ),
+            )
+          else
+            row(false),
+        ],
+      ),
     );
   }
 
@@ -3330,18 +4153,7 @@ class _PipeMessageViewState extends State<PipeMessageView>
           if (message.files.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(top: Space.xs),
-              child: Wrap(
-                spacing: Space.xs,
-                runSpacing: Space.xs,
-                children: [
-                  for (final file in message.files)
-                    _Mark(
-                      text:
-                          '${proseCodes(file.name)} · ${formatBytes(file.size)}',
-                      color: palette.textMuted,
-                    ),
-                ],
-              ),
+              child: PipeFiles(message: message),
             ),
           const SizedBox(height: Space.xs),
           _state(palette, time, start: true),
@@ -3409,6 +4221,7 @@ class _PipeMessageViewState extends State<PipeMessageView>
         children: [
           Button(
             label: decide.$1,
+            filled: true,
             onPressed: _busy ? null : () => _decide(false),
           ),
           const SizedBox(width: Space.s),
@@ -3621,7 +4434,8 @@ Widget? pipeStateBar(BuildContext context, Pipe pipe) {
 }
 
 /// A pipe the loop breaker paused, for the person to look at and continue:
-/// what happened, and Continue. The pipe's foot says it too.
+/// what happened, the last messages that passed through it, quoted, and
+/// Continue. The pipe's foot says it too.
 class PipeLoopCard extends StatelessWidget {
   const PipeLoopCard({super.key, required this.pipe});
 
@@ -3630,31 +4444,193 @@ class PipeLoopCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
+    final type = TypeScale.of(context);
+    final continues = _StateButton(
+      pipe: pipe,
+      action: PipeAction.PIPE_ACTION_RESUME,
+      label: 'Continue',
+      primary: true,
+      answers: 'pipe:${pipe.id}/loop',
+    );
+    final quoted = pipe.loopMessages;
+    final quotes = [
+      if (quoted.isNotEmpty) ...[
+        const SizedBox(height: Space.m),
+        for (final message in quoted)
+          Padding(
+            padding: const EdgeInsets.only(bottom: Space.s),
+            child: PipeMessageView(pipe: pipe, message: message, quoted: true),
+          ),
+        Align(
+          alignment: AlignmentDirectional.centerStart,
+          child: _CardLink(
+            label: 'Read it all in the pipe',
+            onTap: () => openPipeAt(context, pipe, quoted.first.seq.toInt()),
+          ),
+        ),
+      ],
+    ];
+    // Under a head that already names the pipe: the title once, the last
+    // messages, and Continue at the row's trailing end.
+    if (!UnderHead.on(context)) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            pipeLoopText(pipe),
+            style: TextStyles.body.copyWith(color: palette.textMuted),
+          ),
+          ...quotes,
+          const SizedBox(height: Space.s),
+          if (approvesElsewhere)
+            const ApproveElsewhere(text: pipeChangeElsewhereText)
+          else
+            Align(alignment: Alignment.centerRight, child: continues),
+        ],
+      );
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text(
-          pipeLoopText(pipe),
-          style: TextStyles.body.copyWith(color: palette.textMuted),
-        ),
+        Text(pipeLoopTitle, style: type.emphasis.copyWith(color: palette.text)),
         const SizedBox(height: Space.s),
+        Text(
+          pipeLoopBody(pipe, quoting: quoted.isNotEmpty),
+          style: type.body.copyWith(color: palette.textMuted),
+        ),
+        ...quotes,
+        const SizedBox(height: Space.m),
         if (approvesElsewhere)
           const ApproveElsewhere(text: pipeChangeElsewhereText)
         else
-          Align(
-            alignment: Alignment.centerRight,
-            child: _StateButton(
-              pipe: pipe,
-              action: PipeAction.PIPE_ACTION_RESUME,
-              label: 'Continue',
-              primary: true,
-              answers: 'pipe:${pipe.id}/loop',
-            ),
+          CardRow(
+            line: const CardLine('They pick up where they left off.'),
+            primary: continues,
           ),
       ],
     );
   }
 }
+
+/// A link on a card, in the link colour: underlined faintly at rest and
+/// fully under the pointer, a finger's height on a touch screen.
+class _CardLink extends StatelessWidget {
+  const _CardLink({required this.label, required this.onTap});
+
+  final String label;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final touch = touchFirst(context);
+    return Semantics(
+      link: true,
+      label: label,
+      onTap: onTap,
+      excludeSemantics: true,
+      child: Pressable(
+        onTap: onTap,
+        builder: (context, hovered) => ConstrainedBox(
+          constraints: BoxConstraints(
+            minHeight: touch ? Metrics.of(context).target : 0,
+          ),
+          child: Align(
+            alignment: AlignmentDirectional.centerStart,
+            widthFactor: 1,
+            child: Text(
+              label,
+              style: TypeScale.of(context).body.copyWith(
+                color: palette.link,
+                decoration: touch ? null : TextDecoration.underline,
+                decorationColor: palette.link.withValues(
+                  alpha: hovered ? 1 : 0.35,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// A message over a pipe's limits, waiting for the person to let it in
+/// or send it: under a head that names the pipe ([UnderHead]) what it asks
+/// once, its bubble and its answer; elsewhere as the pipe's chat shows it.
+class PipeHeldCard extends StatelessWidget {
+  const PipeHeldCard({super.key, required this.pipe, required this.message});
+
+  final Pipe pipe;
+  final PipeMessage message;
+
+  @override
+  Widget build(BuildContext context) =>
+      PipeMessageView(pipe: pipe, message: message);
+}
+
+/// A message to a pipe no agent leads: the message, that no agent has seen
+/// it, and the pipe's settings, to choose a lead.
+class PipeUnansweredCard extends StatelessWidget {
+  const PipeUnansweredCard({
+    super.key,
+    required this.pipe,
+    required this.message,
+  });
+
+  final Pipe pipe;
+  final PipeMessage message;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    // Under a head that already names the pipe: the title once, and Pipe
+    // settings… at the row's trailing end.
+    final headed = UnderHead.on(context);
+    final waits =
+        pipe.leadId.isEmpty && pipe.state != PipeState.PIPE_STATE_CLOSED;
+    final settings = Button(
+      label: 'Pipe settings…',
+      filled: true,
+      onPressed: () => showPipeSettings(context, pipe),
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (headed) ...[
+          Text(
+            pipeUnanswered,
+            style: TypeScale.of(context).emphasis.copyWith(color: palette.text),
+          ),
+          const SizedBox(height: Space.m),
+        ],
+        PipeMessageView(pipe: pipe, message: message),
+        // Answered by no agent until one leads the pipe.
+        if (waits) ...[
+          const SizedBox(height: Space.s),
+          Text(
+            pipeChooseLead,
+            style: TextStyles.caption.copyWith(color: palette.textFaint),
+          ),
+          const SizedBox(height: Space.xs),
+          if (headed)
+            CardRow(quiet: [settings])
+          else
+            Align(alignment: Alignment.centerLeft, child: settings),
+        ],
+      ],
+    );
+  }
+}
+
+/// A paused pipe's card's title.
+const pipeLoopTitle = 'Paused: agents kept talking on their own';
+
+/// Why the loop breaker paused [pipe], under [pipeLoopTitle]; [quoting]
+/// when the card quotes their last messages after it.
+String pipeLoopBody(Pipe pipe, {required bool quoting}) =>
+    'Claktory paused it so they don’t go on without you or '
+    '${pipePeerName(pipe)}.${quoting ? ' Their last messages:' : ''}';
 
 /// Why the loop breaker paused [pipe].
 String pipeLoopText(Pipe pipe) =>
@@ -5185,7 +6161,54 @@ class _SecretApprovalCardState extends State<SecretApprovalCard>
   }
 
   @override
+  void initState() {
+    super.initState();
+    _expireAt();
+  }
+
+  @override
+  void didUpdateWidget(SecretApprovalCard old) {
+    super.didUpdateWidget(old);
+    if (old.approval.expiresMs != widget.approval.expiresMs) _expireAt();
+  }
+
+  /// Shows when it expires once under 3 hours are left, counting down a
+  /// minute at a time, and turns to its expired state when it runs out.
+  Timer? _expiry;
+  void _expireAt() {
+    _expiry?.cancel();
+    final at = widget.approval.expiresMs.toInt();
+    if (at <= 0) return;
+    final left = DateTime.fromMillisecondsSinceEpoch(at)
+        .difference(clock.now());
+    if (left <= Duration.zero) return;
+    const shown = Duration(hours: 3);
+    final next = left > shown
+        ? left - shown
+        : left > const Duration(minutes: 1)
+        ? Duration(milliseconds: math.max(1, left.inMilliseconds % 60000))
+        : left;
+    _expiry = Timer(next, () {
+      if (!mounted) return;
+      setState(() {});
+      _expireAt();
+    });
+  }
+
+  /// Still waiting, and past when it expires: the backend says so only
+  /// once it's answered, so the card says it from the time.
+  bool get _expired {
+    final approval = widget.approval;
+    final at = approval.expiresMs.toInt();
+    return approval.state ==
+            SecretApprovalState.SECRET_APPROVAL_STATE_PENDING &&
+        at > 0 &&
+        clock.now().millisecondsSinceEpoch >= at;
+  }
+
+  @override
   void dispose() {
+    _expiry?.cancel();
     _comment.dispose();
     super.dispose();
   }
@@ -5195,7 +6218,8 @@ class _SecretApprovalCardState extends State<SecretApprovalCard>
   @override
   CardAnswer? answerNow() {
     final approval = widget.approval;
-    if (approval.state != SecretApprovalState.SECRET_APPROVAL_STATE_PENDING) {
+    if (approval.state != SecretApprovalState.SECRET_APPROVAL_STATE_PENDING ||
+        _expired) {
       return null;
     }
     // On focus mode's stage, its field and buttons are the stage's foot.
@@ -5299,39 +6323,63 @@ class _SecretApprovalCardState extends State<SecretApprovalCard>
     final agent = AppScope.of(context).workspace.agent(approval.agentId);
     final color = agentColor(agent?.color ?? 'slate');
     final name = agent?.name ?? approval.agentId;
+    final expired = _expired;
     final pending =
-        approval.state == SecretApprovalState.SECRET_APPROVAL_STATE_PENDING;
+        approval.state == SecretApprovalState.SECRET_APPROVAL_STATE_PENDING &&
+        !expired;
     final secrets = approval.secretNames.join(', ');
     final decided = approval.decidedMs.toInt();
+    // Under a head that already names the agent, or standing alone in a
+    // dock: no box of its own, and what it wants as its title, once.
+    final headed = bare;
+    final expires = expiresInWords(approval.expiresMs.toInt(), clock.now());
     return Container(
-      padding: const EdgeInsets.all(Space.l),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.06),
-        border: Border.all(
-          color: color.withValues(alpha: pending ? 0.55 : 0.25),
-        ),
-        borderRadius: BorderRadius.circular(Radii.panel),
-      ),
+      padding: headed ? EdgeInsets.zero : const EdgeInsets.all(Space.l),
+      decoration: headed
+          ? null
+          : BoxDecoration(
+              color: color.withValues(alpha: 0.06),
+              border: Border.all(
+                color: color.withValues(alpha: pending ? 0.55 : 0.25),
+              ),
+              borderRadius: BorderRadius.circular(Radii.panel),
+            ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Row(
-            children: [
-              if (agent != null) ...[
-                AgentCharacter(agent: agent, size: 20),
-                const SizedBox(width: Space.xs + 2),
-              ],
-              Flexible(
-                child: Text(
-                  '$name wants to use $secrets',
-                  style: TextStyles.caption.copyWith(
-                    color: color,
-                    fontWeight: FontWeight.w600,
+          if (headed)
+            Text(
+              '$name wants to use $secrets',
+              style: TypeScale.of(context).emphasis
+                  .copyWith(color: palette.text),
+            )
+          else
+            Row(
+              children: [
+                if (agent != null) ...[
+                  AgentCharacter(agent: agent, size: 20),
+                  const SizedBox(width: Space.xs + 2),
+                ],
+                Flexible(
+                  child: Text.rich(
+                    TextSpan(
+                      children: [
+                        TextSpan(text: '$name wants to use $secrets'),
+                        if (pending ? expires : null case final expires?)
+                          TextSpan(
+                            text: ' · $expires',
+                            style: TextStyle(color: palette.signal),
+                          ),
+                      ],
+                    ),
+                    style: TextStyles.caption.copyWith(
+                      color: color,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
-              ),
-            ],
-          ),
+              ],
+            ),
           // Where the command may come from: the web pages it read.
           TaintLabel(taint: approval.taint, agent: name),
           const SizedBox(height: Space.xs),
@@ -5340,23 +6388,9 @@ class _SecretApprovalCardState extends State<SecretApprovalCard>
             style: TextStyles.body.copyWith(color: palette.textMuted),
           ),
           const SizedBox(height: Space.s),
-          Container(
-            padding: const EdgeInsets.all(Space.s),
-            decoration: BoxDecoration(
-              color: palette.sidebar,
-              border: Border.all(color: palette.hairline),
-              borderRadius: BorderRadius.circular(Radii.control),
-            ),
-            // The command to approve, as tool calls show it: every hidden
-            // character by its code.
-            child: Text(
-              visibleCodes(approval.command),
-              style: TextStyles.caption.copyWith(
-                fontFamily: TextStyles.mono,
-                color: palette.text,
-              ),
-            ),
-          ),
+          // The command to approve, every hidden character by its code,
+          // with its Copy.
+          CommandBlock(approval.command, label: 'Copy command'),
           // Running on after it starts, it holds the secret all along.
           if (approval.keepsRunning) ...[
             const SizedBox(height: Space.xs),
@@ -5403,6 +6437,7 @@ class _SecretApprovalCardState extends State<SecretApprovalCard>
                   quiet: [
                     Button(
                       label: "Don't allow",
+                      filled: true,
                       onPressed: _busy ? null : () => _decide(false),
                     ),
                   ],
@@ -5414,7 +6449,9 @@ class _SecretApprovalCardState extends State<SecretApprovalCard>
                 ),
               ),
             ),
-          ] else
+          ] else if (expired)
+            CardLine('Expired. $name can ask again.')
+          else
             Row(
               children: [
                 if (approval.state !=

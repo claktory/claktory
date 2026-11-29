@@ -8,6 +8,7 @@
 //! (`older`). A segment is written a message at a time, as JSON Lines
 //! (`log`).
 
+mod hide;
 mod images;
 pub(crate) mod log;
 pub(crate) mod resume;
@@ -26,6 +27,7 @@ use factory_agent::{
 use factory_protocol::v1::{self, Entry, NoticeLevel, ToolCallState, entry::Kind};
 use serde::{Deserialize, Serialize};
 
+pub(crate) use hide::{forget_older, rewrite};
 pub use older::Older;
 use older::{Index, Next, Section, Stamp};
 
@@ -1517,7 +1519,10 @@ pub(crate) async fn page_of(
     match page {
         Page::Here(entries, more) => Some((entries, more)),
         Page::Older(page) => match tokio::task::spawn_blocking(move || page.read()).await {
-            Ok(Ok(page)) => Some(page),
+            Ok(Ok((mut entries, more))) => {
+                hide_read(factory, id, &mut entries);
+                Some((entries, more))
+            }
             Ok(Err(error)) => {
                 tracing::warn!(agent = %id, %error, "could not read a conversation's older entries");
                 None
@@ -1551,7 +1556,11 @@ pub(crate) async fn entries_of(factory: &crate::factory::Factory, id: &str, seqs
     };
     let (older, missing) = older;
     match tokio::task::spawn_blocking(move || older.entries(&missing)).await {
-        Ok(Ok(read)) => found.extend(read),
+        Ok(Ok(mut read)) => {
+            let hide = factory.redaction_for(id).current();
+            read.values_mut().for_each(|entry| _ = hide::hide_entry(&hide, entry));
+            found.extend(read);
+        }
         Ok(Err(error)) => tracing::warn!(agent = %id, %error, "could not read a conversation's older entries"),
         Err(_) => {}
     }
@@ -1613,7 +1622,10 @@ pub(crate) async fn scan_back(factory: &crate::factory::Factory, id: &str, befor
     for at in sections {
         let read = older.clone();
         let entries = match tokio::task::spawn_blocking(move || read.section(at)).await {
-            Ok(Ok(entries)) => entries,
+            Ok(Ok(mut entries)) => {
+                hide_read(factory, id, &mut entries);
+                entries
+            }
             Ok(Err(error)) => {
                 tracing::warn!(agent = %id, %error, "could not read a conversation's older entries");
                 return;
@@ -1625,6 +1637,15 @@ pub(crate) async fn scan_back(factory: &crate::factory::Factory, id: &str, befor
                 return;
             }
         }
+    }
+}
+
+/// Entries of `id`'s conversation read back from disk, which may predate
+/// a value in the vault, hidden as the entries held are (`Transcript::hide`).
+fn hide_read(factory: &crate::factory::Factory, id: &str, entries: &mut [Entry]) {
+    let hide = factory.redaction_for(id).current();
+    for entry in entries {
+        hide::hide_entry(&hide, entry);
     }
 }
 

@@ -299,7 +299,11 @@ void main() {
     expect(appLinks.take(), isNotNull);
   });
 
-  for (final platform in [TargetPlatform.android, TargetPlatform.iOS]) {
+  for (final platform in [
+    TargetPlatform.android,
+    TargetPlatform.iOS,
+    TargetPlatform.windows,
+  ]) {
     test(
       '${platform.name} listens once: what waited, then what comes',
       () async {
@@ -364,7 +368,8 @@ void main() {
     expect(harness.connections.current?.code, _code);
   });
 
-  testWidgets("a link without a code says it can't be used", (tester) async {
+  testWidgets("a link without a code says it can't be used, with only OK, "
+      'and once however often it comes', (tester) async {
     final harness = Harness(Workspace());
     await harness.show(tester);
     appLinks.receive('claktory://add?code=nonsense');
@@ -378,10 +383,18 @@ void main() {
       ),
       findsOneWidget,
     );
+    expect(find.text('Cancel'), findsNothing);
+    appLinks.receive('claktory://add?code=nonsense');
+    await settle(tester);
+    expect(find.text("Can't use this link"), findsOneWidget);
     await tester.tap(find.text('OK'));
     await settle(tester);
     expect(find.text("Can't use this link"), findsNothing);
     expect(harness.connections.saved, isEmpty);
+    // Closed, the next one says so again.
+    appLinks.receive('claktory://add?code=nonsense');
+    await settle(tester);
+    expect(find.text("Can't use this link"), findsOneWidget);
   });
 
   group('on a phone', () {

@@ -281,6 +281,7 @@ Map<String, Object?> _proposal({
   String conversation = 'v1',
   String? sealedFor,
   String from = _mini,
+  String holds = '',
 }) => {
   'id': id,
   'revision': revision,
@@ -309,6 +310,7 @@ Map<String, Object?> _proposal({
           'incarnation': 'inc-1',
           'agent_name': agentName,
           'sequence': revision,
+          if (holds.isNotEmpty) 'holds_secrets': holds,
         }),
       ),
     ),
@@ -330,6 +332,7 @@ Map<String, Object?> _agentDraft({
   String name = 'June',
   String text = 'Maybe Friday?',
   String conversation = 'v1',
+  String holds = '',
 }) => {
   'id': id,
   'agent': {'name': name, 'claktory_id': 'mac-mini'},
@@ -352,6 +355,7 @@ Map<String, Object?> _agentDraft({
           'draft_id': id,
           'conversation_id': conversation,
           'contact_generation': 3,
+          if (holds.isNotEmpty) 'holds_secrets': holds,
         }),
       ),
     ),
@@ -2210,6 +2214,26 @@ void main() {
         ),
         findsNothing,
       );
+      await close(tester);
+    });
+
+    testWidgets("a proposal or a draft holding the person's secrets says "
+        'which, from what its Claktory sealed, never the listing', (
+      tester,
+    ) async {
+      service.proposals.add(
+        _proposal(text: 'The key is AKIA…', holds: 'AWS, PIN, SSH')
+          ..['holds_secrets'] = 'nothing',
+      );
+      service.agentDrafts.addAll([
+        _agentDraft(id: 'd1', text: 'Use 4321', holds: 'PIN'),
+        _agentDraft(id: 'd2', name: 'Mike', text: 'Not this week.'),
+      ]);
+      await show(tester, _conversation());
+      expect(find.text('Holds your secrets AWS, PIN and SSH'), findsOneWidget);
+      expect(find.text('Holds your secret PIN'), findsOneWidget);
+      expect(find.textContaining('Holds your secret'), findsNWidgets(2));
+      expect(holdsSecretsText('AWS, PIN'), 'Holds your secrets AWS and PIN');
       await close(tester);
     });
 

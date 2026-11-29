@@ -498,7 +498,7 @@ class _VideoViewerState extends State<VideoViewer>
         seals = first.hasSeals() ? first.seals : null;
         failure = null;
       });
-      final name = path.split('/').last;
+      final name = path.split(RegExp(r'[/\\]')).last;
       final version = first.sha256.isEmpty
           ? '${DateTime.now().microsecondsSinceEpoch}'
           : first.sha256.substring(0, first.sha256.length.clamp(0, 16));
@@ -819,7 +819,7 @@ class _VideoViewerState extends State<VideoViewer>
       body = problem;
     } else if (!state.ready) {
       body = LoadingProgress(
-        name: path.split('/').last,
+        name: path.split(RegExp(r'[/\\]')).last,
         label: 'Loading video…',
         received: _received,
         size: _size,

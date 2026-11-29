@@ -39,7 +39,8 @@ async fn a_new_claktory_asks_for_a_model_and_rivet_greets_once_one_is_connected(
     let (_other, workspace, _) = Client::connect(addr).await;
     assert_eq!(step(&View { workspace, ..View::default() }), OnboardingStep::Skipped);
 
-    // Connected: done, and Rivet, moved to a model that runs, greets.
+    // Connected: done, and Rivet, moved to a model that runs, greets,
+    // saying it runs on a key billed per use.
     sign_in(&mut client, &mut view).await;
     view.follow(&mut client, |view| step(view) == OnboardingStep::Done).await;
     view.follow(&mut client, |view| view.agent("rivet").model == MODEL).await;
@@ -50,7 +51,8 @@ async fn a_new_claktory_asks_for_a_model_and_rivet_greets_once_one_is_connected(
     assert_eq!(event.summary, "The person connected a model");
     assert!(
         matches!(&view.entries[1].kind, Some(Kind::Assistant(text)) if text.text.contains("The person just set up Claktory and connected Scripted key. Greet them in two sentences")
-            && text.text.contains("You run on Echo now")),
+            && text.text.contains("You run on Echo now")
+            && text.text.contains("Scripted bills the person for each use of its models. So add one plain line to your greeting: you run on Echo, which Scripted bills per use, and the person can choose another model by clicking Echo at the top of your conversation.")),
         "{:?}",
         view.entries[1]
     );

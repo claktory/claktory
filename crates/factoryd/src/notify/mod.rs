@@ -1302,6 +1302,9 @@ pub(crate) fn deliver(factory: &Factory, config: &Config, settings: &Notificatio
 /// Sends `note` to the connected apps and pushes it to the devices that
 /// aren't connected.
 fn send(factory: &Factory, config: &Config, settings: &NotificationsConfig, note: &Note, now: i64) -> Delivered {
+    // It shows on a lock screen: every secret's value hidden, before it's
+    // shortened.
+    let note = &Note { who: factory.redaction.redact(&note.who), what: factory.redaction.redact(&note.what), ..note.clone() };
     let (title, body) = text(note, settings.preview);
     let collapse = match note.kind {
         Kind::Alert => format!("{}:alert", note.source),

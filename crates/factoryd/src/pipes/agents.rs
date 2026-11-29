@@ -490,12 +490,38 @@ pub(crate) fn sha256(bytes: &[u8]) -> String {
     crate::encoding::hex(&sha2::Sha256::digest(bytes))
 }
 
-/// The secrets in `text` or the files' contents, by name ("AWS, Stripe");
-/// None when none is. It knows a secret in plain text and in common
+/// What the secret check found in something about to leave.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Scan {
+    Clean,
+    /// The secrets in it, by name ("AWS, Stripe"), all of them given to the
+    /// agent that wrote it (or written by the person).
+    Secrets(String),
+    /// The secrets in it, by name, one at least not given to the agent that
+    /// wrote it: named only to the person, since telling the agent would
+    /// tell it which of its guesses is a value.
+    Ungiven(String),
+    /// The vault is locked, so its values can't be looked for.
+    Locked,
+}
+
+/// What the person reads when Claktory can't check what they send.
+pub(crate) const LOCKED: &str = "Your secrets are locked, so Claktory can't check this for them. Open them, then send it again.";
+
+/// What an agent reads when Claktory can't check what it sends.
+pub(crate) fn locked_for_agent(person: &str) -> String {
+    format!("{person}'s secrets are locked, so Claktory can't check this for them. Ask {person} to open them, then send it again.")
+}
+
+/// Whether `text` or the files' contents, written by `agent` (None: by the
+/// person), hold a secret. It knows a secret in plain text and in common
 /// encodings, not every way of hiding one, and a value already hidden as
 /// "[secret NAME/…]" when NAME is the vault's.
-pub(crate) fn secrets_in(factory: &Factory, text: &str, files: &[Vec<u8>]) -> Option<String> {
+pub(crate) fn secrets_in(factory: &Factory, agent: Option<&str>, text: &str, files: &[Vec<u8>]) -> Scan {
     let redactor = factory.redaction.current();
+    if redactor.is_partial() {
+        return Scan::Locked;
+    }
     let mut names = BTreeSet::new();
     let mut found = |redacted: &str| {
         for part in redacted.split("[secret ").skip(1) {
@@ -530,7 +556,15 @@ pub(crate) fn secrets_in(factory: &Factory, text: &str, files: &[Vec<u8>]) -> Op
         let vault = factory.vault.state(|_, _| false);
         names.extend(vault.secrets.into_iter().map(|secret| secret.name).filter(|name| marked.contains(name)));
     }
-    (!names.is_empty()).then(|| names.into_iter().collect::<Vec<_>>().join(", "))
+    if names.is_empty() {
+        return Scan::Clean;
+    }
+    let ungiven = agent.is_some_and(|agent| {
+        let given = factory.vault.given(agent);
+        names.iter().any(|name| !given.contains(name))
+    });
+    let names = names.into_iter().collect::<Vec<_>>().join(", ");
+    if ungiven { Scan::Ungiven(names) } else { Scan::Secrets(names) }
 }
 
 fn send(factory: &Arc<Factory>, agent: &str, args: SendArgs, attached: &Attached) -> Result<ToolResult, String> {
@@ -621,11 +655,15 @@ fn send(factory: &Arc<Factory>, agent: &str, args: SendArgs, attached: &Attached
         files: files.clone(),
         ..Message::default()
     };
-    if let Some(secrets) = secrets_in(factory, &text, &contents) {
+    let (secrets, ungiven) = match secrets_in(factory, Some(agent), &text, &contents) {
+        Scan::Clean => (None, None),
+        Scan::Secrets(secrets) => (Some(secrets), None),
+        Scan::Ungiven(secrets) => (None, Some(secrets)),
+        Scan::Locked => return Err(format!("Not sent: {}", locked_for_agent(&person))),
+    };
+    if let Some(secrets) = secrets {
         let note = format!("It contains your secret {secrets}.");
-        // Kept as the app shows it: never the value.
-        let text = factory.redaction.current().redact(&base.text).into_owned();
-        super::add(factory, &record.id, Message { state: MessageState::Refused, note, text, ..base });
+        super::add(factory, &record.id, Message { state: MessageState::Refused, note, ..base });
         return Err(format!(
             "Refused: it contains the secret {secrets}. Claktory refuses the secrets it recognizes, plain or in common encodings, in a pipe's messages; {person} can see it was refused."
         ));
@@ -656,6 +694,11 @@ fn send(factory: &Arc<Factory>, agent: &str, args: SendArgs, attached: &Attached
     if steered(factory, &record, agent) {
         notes.push(format!("{name} only sends to this pipe, and has read from outside this Claktory."));
         whys.push("you only send to this pipe and have read from outside this Claktory (a web page, or a pipe you read)".to_owned());
+    }
+    // Which secret, and that it's one, is for the person alone.
+    if let Some(secrets) = ungiven {
+        notes.push(format!("It contains your secret {secrets}, which {name} wasn't given."));
+        whys.push(format!("{person} looks at it first"));
     }
     if record.review || !whys.is_empty() {
         let held = super::add(factory, &record.id, Message { state: MessageState::Held, note: notes.join(" "), ..base })

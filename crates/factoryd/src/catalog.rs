@@ -185,6 +185,14 @@ fn fetchable(factory: &Factory, provider: &str) -> bool {
         && factory.lock().providers.iter().any(|known| known.id == provider && !known.signed_in_with.is_empty())
 }
 
+/// Whether the provider's own list is still to be read for the first time:
+/// until then (or a read fails) its models are the ones Claktory came with.
+pub(crate) fn first_read_due(factory: &Factory, provider: &str) -> bool {
+    fetchable(factory, provider)
+        && factory.catalog.status().get(provider).is_none_or(|status| status.fetched_ms == 0 && status.failed_at.is_none())
+        && !path(&factory.home, provider).exists()
+}
+
 /// Fetches each provider's list while it's signed in: when the kept one is
 /// older than `REFRESH`, there's none, or another version of Claktory read
 /// it.
@@ -331,23 +339,22 @@ async fn fetch(factory: &Arc<Factory>, provider: &str) -> Result<(), String> {
     if let Ok(true) = result {
         factory.refresh_models().await;
     }
+    let now = factory_agent::clock::now_ms();
     if result.is_ok() {
+        // Read first, so what's new is judged against a list from the provider.
+        set(&|status| *status = Status { fetched_ms: now, ..Status::default() });
         crate::upgrades::check(factory);
         off_dropped_codex_models(factory).await;
     }
-    let now = factory_agent::clock::now_ms();
-    match &result {
-        Ok(_) => set(&|status| *status = Status { fetched_ms: now, ..Status::default() }),
-        Err(error) => {
-            tracing::warn!(provider, %error, "could not read the provider's model list: the one there is stays");
-            let signed_out = refused.load(std::sync::atomic::Ordering::Relaxed);
-            set(&|status| {
-                status.fetching = false;
-                status.error.clone_from(error);
-                status.signed_out = signed_out;
-                status.failed_at = Some(Instant::now());
-            });
-        }
+    if let Err(error) = &result {
+        tracing::warn!(provider, %error, "could not read the provider's model list: the one there is stays");
+        let signed_out = refused.load(std::sync::atomic::Ordering::Relaxed);
+        set(&|status| {
+            status.fetching = false;
+            status.error.clone_from(error);
+            status.signed_out = signed_out;
+            status.failed_at = Some(Instant::now());
+        });
     }
     result.map(|_| ())
 }

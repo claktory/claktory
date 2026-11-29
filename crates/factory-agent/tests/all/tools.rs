@@ -135,10 +135,15 @@ async fn ranged_reads_and_new_files_preserve_untouched_crlf_and_unicode_source()
     let created =
         run(&tools, "write_file", json!({"path": "src/code.ts", "content": "// 😀\r\nconst a = 1;\r\nconst b = 2;\r\n"})).await.unwrap();
     assert_eq!(text(&created), "Created src/code.ts (35 characters).");
-    assert_eq!(created.details, json!({"path": "src/code.ts", "existed": false}));
+    // Where it is, as the app opens it: the path given, resolved.
+    let absolute = tools.path("src/code.ts");
+    assert_eq!(created.details, json!({"path": "src/code.ts", "absolute": absolute, "existed": false}));
     let read = run(&tools, "read_file", json!({"path": "src/code.ts", "offset": 2, "limit": 1})).await.unwrap();
     assert_eq!(text(&read), "2: const a = 1;\n[Lines 2-2 of 4]");
-    assert_eq!(read.details, json!({"path": "src/code.ts", "offset": 2, "end": 2, "totalLines": 4}));
+    assert_eq!(read.details, json!({"path": "src/code.ts", "absolute": absolute, "offset": 2, "end": 2, "totalLines": 4}));
+    let edited =
+        run(&tools, "edit_file", json!({"path": "./src/../src/code.ts", "edits": [{"oldText": "const b", "newText": "const b"}]})).await.unwrap();
+    assert_eq!(edited.details["absolute"], json!(absolute));
     let whole = run(&tools, "read_file", json!({"path": "src/code.ts"})).await.unwrap();
     assert_eq!(text(&whole), "1: // 😀\n2: const a = 1;\n3: const b = 2;\n4: \n[Lines 1-4 of 4]");
     let beyond = run(&tools, "read_file", json!({"path": "src/code.ts", "offset": 10, "limit": null})).await.unwrap();

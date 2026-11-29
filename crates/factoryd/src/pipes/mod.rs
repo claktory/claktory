@@ -907,6 +907,10 @@ pub(crate) fn add(factory: &Factory, pipe: &str, mut message: Message) -> Option
     if message.created == 0 {
         message.created = now_ms();
     }
+    if message.state == MessageState::Refused {
+        message.text = factory.redaction.current().redact(&message.text).into_owned();
+        message.note = factory.redaction.current().redact(&message.note).into_owned();
+    }
     let files = serde_json::to_string(&message.files).unwrap_or_else(|_| "[]".to_owned());
     let stored = factory.store.db().execute(
         &format!("INSERT INTO pipe_messages (pipe, {COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"),
@@ -955,6 +959,15 @@ pub(crate) fn line_for_share(factory: &Factory, pipe: &str, text: impl Into<Stri
 
 /// Changes a message's state (and note); returns it as it is now.
 pub(crate) fn set_state(factory: &Factory, pipe: &str, seq: u64, state: MessageState, note: Option<&str>) -> Option<Message> {
+    if state == MessageState::Refused {
+        hide_refused(factory, pipe, seq);
+    }
+    // Its note is Claktory's words or the other side's, never an agent's.
+    let note = match (state, note) {
+        (MessageState::Refused, Some(note)) => Some(factory.redaction.current().redact(note).into_owned()),
+        (_, note) => note.map(str::to_owned),
+    };
+    let note = note.as_deref();
     {
         let db = factory.store.db();
         let seq = i64::try_from(seq).unwrap_or(i64::MAX);
@@ -974,6 +987,22 @@ pub(crate) fn set_state(factory: &Factory, pipe: &str, seq: u64, state: MessageS
     shown(factory, pipe, &message);
     factory.broadcast_workspace(&factory.lock());
     Some(message)
+}
+
+/// A refused message never goes, so it's kept as the app shows it, every
+/// value hidden, one saved after it was written included.
+fn hide_refused(factory: &Factory, pipe: &str, seq: u64) {
+    let Some(message) = message(factory, pipe, seq) else { return };
+    let hidden = factory.redaction.current().redact(&message.text).into_owned();
+    if hidden != message.text {
+        let changed = factory.store.db().execute(
+            "UPDATE pipe_messages SET text = ?3 WHERE pipe = ?1 AND seq = ?2",
+            params![pipe, i64::try_from(seq).unwrap_or(i64::MAX), hidden],
+        );
+        if let Err(error) = changed {
+            tracing::error!(%pipe, %error, "could not hide a refused pipe message's secrets");
+        }
+    }
 }
 
 /// A held message goes back to its writer with the person's reply:
@@ -1112,6 +1141,9 @@ fn shown(factory: &Factory, pipe: &str, message: &Message) {
 /// that reaches the other side reads.
 fn for_person(factory: &Factory, pipe: &str, message: &Message) -> v1::PipeMessage {
     let mut shown = message.to_proto();
+    let redactor = factory.redaction.current();
+    shown.text = redactor.redact(&shown.text).into_owned();
+    shown.note = redactor.redact(&shown.note).into_owned();
     if message.replied {
         shown.note = crate::needs_you::note_of(factory, "pipe_message", &format!("{pipe}:{}", message.seq));
     } else if message.state == MessageState::Discarded && message.author == Author::MyAgent {
@@ -2258,10 +2290,13 @@ pub(crate) fn close_with(factory: &Factory, id: &str, why: &str) {
     }
 }
 
+/// The note of a message the pipe closed on before the other side had it.
+const UNSENT: &str = "The pipe closed before it went.";
+
 /// A closed pipe's queue is dropped, on either side: what it still held
 /// never goes, so it's shown as not sent rather than waiting for ever.
 fn unsent(factory: &Factory, pipe: &str) {
-    let note = "The pipe closed before it went.";
+    let note = UNSENT;
     let marked = {
         let db = factory.store.db();
         let mark = || -> rusqlite::Result<Vec<i64>> {
@@ -2277,7 +2312,9 @@ fn unsent(factory: &Factory, pipe: &str) {
         })
     };
     for seq in marked {
-        if let Some(message) = message(factory, pipe, u64::try_from(seq).unwrap_or_default()) {
+        let seq = u64::try_from(seq).unwrap_or_default();
+        hide_refused(factory, pipe, seq);
+        if let Some(message) = message(factory, pipe, seq) {
             shown(factory, pipe, &message);
         }
     }
@@ -2415,8 +2452,12 @@ pub(crate) fn send_person(factory: &Arc<Factory>, request: &v1::SendPipeMessage)
         return Err(RequestError::Pipe("That's more than a pipe message can hold (16 KB).".to_owned()));
     }
     let name = factory.person_capitalized();
-    if let Some(secrets) = agents::secrets_in(factory, &text, &[]) {
-        return Err(RequestError::Pipe(format!("It contains your secret {secrets}, so it wasn't sent.")));
+    match agents::secrets_in(factory, None, &text, &[]) {
+        agents::Scan::Clean => {}
+        agents::Scan::Secrets(secrets) | agents::Scan::Ungiven(secrets) => {
+            return Err(RequestError::Pipe(format!("It contains your secret {secrets}, so it wasn't sent.")));
+        }
+        agents::Scan::Locked => return Err(RequestError::Pipe(agents::LOCKED.to_owned())),
     }
     let message = Message {
         msg_id: random_hex(16),
@@ -2454,19 +2495,27 @@ pub(crate) const PEER_REFUSED: &str = "The other side refused it.";
 /// (a held one may have changed since the person saw it), and nothing in
 /// it may be a secret now. Refused otherwise, saying why.
 pub(crate) fn transmit(factory: &Arc<Factory>, pipe: &str, message: &Message, via: Via) {
-    if let Err((why, advice)) = unchanged(factory, message) {
-        set_state(factory, pipe, message.seq, MessageState::Refused, Some(&why));
-        if let Some(record) = factory.pipes.get(pipe) {
-            let note = format!(" {why}{advice}");
-            agents::tell_noted(factory, &message.agent, &record, Some("Claktory"), "didn't send your message", &message.text, &note);
+    match unchanged(factory, message) {
+        Ok(()) => {}
+        Err(Stop::Hold(note)) => {
+            set_state(factory, pipe, message.seq, MessageState::Held, Some(&note));
+            return;
         }
-        return;
+        Err(Stop::Refuse(why, advice)) => {
+            refuse(factory, pipe, message, &why, &format!(" {why}{advice}"));
+            return;
+        }
+        // The person's words for the person, the agent's for the agent.
+        Err(Stop::Locked) => {
+            refuse(factory, pipe, message, agents::LOCKED, &format!(" {}", agents::locked_for_agent(&factory.person_capitalized())));
+            return;
+        }
     }
     let files = message.files.iter().map(|file| pipe_link::OutFile { name: file.name.clone(), path: file.path.clone() }).collect();
     // Its writer only sends, as it stands now: the other side's loop
     // breaker leaves it out too.
     let sends_only = matches!(via, Via::Agent { .. }) && factory.pipes.get(pipe).is_some_and(|record| record.sends_only(&message.agent));
-    let outgoing = Outgoing { msg_id: message.msg_id.clone(), via, text: message.text.clone(), files, sends_only };
+    let outgoing = Outgoing { msg_id: message.msg_id.clone(), via, text: outgoing_text(factory, &message.text), files, sends_only };
     match pipe_link::send(factory, pipe, outgoing) {
         Ok(_) => {
             set_state(factory, pipe, message.seq, MessageState::Queued, None);
@@ -2474,6 +2523,45 @@ pub(crate) fn transmit(factory: &Arc<Factory>, pipe: &str, message: &Message, vi
         Err(error) => {
             set_state(factory, pipe, message.seq, MessageState::Refused, Some(&error.to_string()));
         }
+    }
+}
+
+/// `text` as it leaves for the other side: every value in the vault now
+/// hidden, as the person saw it, and then each label says only "[secret]"
+/// (`unnamed`). A value never leaves in clear, whatever the person allowed.
+pub(crate) fn outgoing_text(factory: &Factory, text: &str) -> String {
+    unnamed(&factory.redaction.current().redact(text))
+}
+
+/// `text` with each hidden value's label, "[secret NAME/VARIABLE]", saying
+/// only "[secret]", so it names none of the person's secrets.
+fn unnamed(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("[secret ") {
+        let label = &rest[at..];
+        match label.find(']') {
+            Some(end) if label[..end].contains('/') && !label[..end].contains('\n') => {
+                out.push_str(&rest[..at]);
+                out.push_str("[secret]");
+                rest = &label[end + 1..];
+            }
+            _ => {
+                out.push_str(&rest[..at + 1]);
+                rest = &label[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A message that can't go: refused, `why` its note, and its writer told
+/// so in `told`.
+fn refuse(factory: &Arc<Factory>, pipe: &str, message: &Message, why: &str, told: &str) {
+    set_state(factory, pipe, message.seq, MessageState::Refused, Some(why));
+    if let Some(record) = factory.pipes.get(pipe) {
+        agents::tell_noted(factory, &message.agent, &record, Some("Claktory"), "didn't send your message", &message.text, told);
     }
 }
 
@@ -2611,26 +2699,53 @@ pub(crate) fn withdraw_held(factory: &Factory, pipe: &str, seq: u64, agent: &str
 /// History reads it by name).
 const WITHDRAWN_NOTE: &str = "pipe_withdrawn";
 
+/// Why a message can't go now.
+enum Stop {
+    /// Why, as the app shows it after "Not sent:", and what its writer
+    /// could do, for the event it gets.
+    Refuse(String, &'static str),
+    /// It waits for the person, with this note for them alone: it holds a
+    /// secret its writer wasn't given, which only the person may let go.
+    Hold(String),
+    /// The person's secrets are locked, so it can't be checked.
+    Locked,
+}
+
 /// The message's files are as they were scanned, and nothing it carries is
-/// a secret. Otherwise why it can't go, as the app shows it after "Not
-/// sent:", and what its writer could do, for the event it gets.
-fn unchanged(factory: &Factory, message: &Message) -> Result<(), (String, &'static str)> {
+/// a secret, unless the person let it go knowing which.
+fn unchanged(factory: &Factory, message: &Message) -> Result<(), Stop> {
     let mut contents = Vec::with_capacity(message.files.len());
     for file in &message.files {
-        let bytes = std::fs::read(&file.path).map_err(|_| (format!("{} is gone.", file.name), ""))?;
+        let bytes = std::fs::read(&file.path).map_err(|_| Stop::Refuse(format!("{} is gone.", file.name), ""))?;
         if !file.sha256.is_empty() && agents::sha256(&bytes) != file.sha256 {
             // A file the person attached is sent from their upload.
             let uploads = factory.home.agent_dir(&message.agent).join("uploads");
             let attached = file.path.starts_with(&uploads) || uploads.canonicalize().is_ok_and(|real| file.path.starts_with(real));
             let when = if attached { "it was attached" } else { "the message was written" };
-            return Err((format!("{} changed after {when}.", file.name), " Send it again to send the new version."));
+            return Err(Stop::Refuse(format!("{} changed after {when}.", file.name), " Send it again to send the new version."));
         }
         contents.push(bytes);
     }
-    if let Some(secrets) = agents::secrets_in(factory, &message.text, &contents) {
-        return Err((format!("It contains your secret {secrets}."), ""));
+    let writer = (message.author == Author::MyAgent).then_some(message.agent.as_str());
+    // A file can't go with its values hidden in place, so one holding any
+    // never goes, whatever the person allowed.
+    match agents::secrets_in(factory, writer, "", &contents) {
+        agents::Scan::Clean => {}
+        agents::Scan::Secrets(secrets) | agents::Scan::Ungiven(secrets) => {
+            return Err(Stop::Refuse(format!("It contains your secret {secrets}: a file holding a secret can't go through a pipe."), ""));
+        }
+        agents::Scan::Locked => return Err(Stop::Locked),
     }
-    Ok(())
+    match agents::secrets_in(factory, writer, &message.text, &[]) {
+        agents::Scan::Clean => Ok(()),
+        // The person saw it with the values hidden, and it goes so (`outgoing_text`).
+        agents::Scan::Ungiven(_) if message.state == MessageState::Held => Ok(()),
+        agents::Scan::Ungiven(secrets) => {
+            Err(Stop::Hold(format!("It contains your secret {secrets}, which {} wasn't given.", message.name)))
+        }
+        agents::Scan::Secrets(secrets) => Err(Stop::Refuse(format!("It contains your secret {secrets}."), "")),
+        agents::Scan::Locked => Err(Stop::Locked),
+    }
 }
 
 /// Removes a held incoming message's own folder (where its files waited).
@@ -2826,7 +2941,9 @@ impl pipe_link::Store for Link {
 
     fn delivered(&self, factory: &Arc<Factory>, pipe: &str, msg_id: &str) {
         if let Some(message) = by_msg_id(factory, pipe, msg_id) {
-            set_state(factory, pipe, message.seq, MessageState::Delivered, None);
+            // It had left before the pipe closed, so it went after all.
+            let note = (message.note == UNSENT).then_some("");
+            set_state(factory, pipe, message.seq, MessageState::Delivered, note);
         }
     }
 
@@ -3008,6 +3125,13 @@ pub fn digits_for_test(factory: &Arc<Factory>, pipe: &str, digits: &str) {
 pub fn refused_for_test(factory: &Arc<Factory>, pipe: &str, seq: u64, reason: &str) {
     let msg_id = message(factory, pipe, seq).expect("the message").msg_id;
     pipe_link::Store::refused(&Link, factory, pipe, &msg_id, reason);
+}
+
+/// Tests: the other side has a message, as the transport says.
+#[doc(hidden)]
+pub fn delivered_for_test(factory: &Arc<Factory>, pipe: &str, seq: u64) {
+    let msg_id = message(factory, pipe, seq).expect("the message").msg_id;
+    pipe_link::Store::delivered(&Link, factory, pipe, &msg_id);
 }
 
 /// Tests: a message of the person's, handed to the transport and waiting in
@@ -3224,6 +3348,13 @@ pub fn messages_for_test(factory: &Factory, pipe: &str) -> Vec<v1::PipeMessage> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn what_leaves_names_no_secret_in_a_label() {
+        assert_eq!(super::unnamed("Is it [secret PIN/BANK_PIN]? [secret AWS/KEY]"), "Is it [secret]? [secret]");
+        assert_eq!(super::unnamed("a [secret] or [secret plan] or [secret a\nb/c]"), "a [secret] or [secret plan] or [secret a\nb/c]");
+        assert_eq!(super::unnamed("ends [secret A/B"), "ends [secret A/B");
+    }
+
     /// The other side's words about itself arrive without what
     /// could hide or reorder text where they show.
     #[test]

@@ -16,13 +16,13 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::stream::BoxFuture;
-use crate::types::{ToolResult, ToolResultPart};
+use crate::types::{AssistantMessage, AssistantPart, Message, ToolResult, ToolResultPart, UserContent, UserPart};
 
 /// Values this many bytes long or more are hidden wherever they appear.
 pub const MIN_REDACTED: usize = 8;
 
 /// Shorter values from this many bytes are hidden only as a whole word
-/// (`opens_token`, `closes_token`): inside a word, host or path they'd hide
+/// (`bounds`): inside a word or a longer number they'd hide
 /// ordinary text. Shorter still, they aren't hidden at all.
 pub const MIN_TOKEN: usize = 4;
 
@@ -193,8 +193,9 @@ pub struct Secrets {
 /// each of the 3 alignments it can have inside longer data, without
 /// padding), hex (lower and upper case), percent-encoded and JSON-escaped,
 /// becomes "[secret AWS/AWS_SECRET_ACCESS_KEY]". Forms of `LONG` bytes or
-/// more (a large file's) are found by their pieces instead: any part of one
-/// at least 2 × `PIECE` long is hidden, the whole of it too.
+/// more (a large file's) are found by their pieces instead: each whole piece
+/// of one, `PIECE` bytes at each multiple of it, in a part at least
+/// 2 × `PIECE` long; the whole form too.
 #[derive(Clone, Default)]
 pub struct Redactor {
     /// What it was built from, so it can be extended (`with`): each value's
@@ -219,6 +220,9 @@ pub struct Redactor {
     plain: Arc<Plain>,
     /// The longest pattern, in bytes.
     longest: usize,
+    /// Whether some values it should hide couldn't be read (the vault is
+    /// locked), so finding nothing doesn't mean there's nothing.
+    partial: bool,
 }
 
 impl fmt::Debug for Redactor {
@@ -228,6 +232,7 @@ impl fmt::Debug for Redactor {
             .field("patterns", &self.replacements.len())
             .field("long", &self.pieces.forms.len())
             .field("plain", &self.plain.forms.len())
+            .field("partial", &self.partial)
             .finish()
     }
 }
@@ -266,9 +271,18 @@ struct Span<'r> {
     start: usize,
     end: usize,
     replacement: &'r str,
-    /// A long form's part that reaches the end of the text before the
-    /// form's own end: more of it may follow in a stream.
-    open: bool,
+    /// A long form's part that stops inside the form: the form, how far
+    /// into it the part goes, and where in the text the part ends (its
+    /// `end` is the text's).
+    follow: Option<Follow>,
+}
+
+/// Where a long form's part stopped inside the form (`Span::follow`).
+#[derive(Clone, Copy)]
+struct Follow {
+    form: u32,
+    to: usize,
+    at: usize,
 }
 
 impl Pieces {
@@ -296,11 +310,18 @@ impl Pieces {
     }
 
     /// Each stretch of `bytes` that's part of a long form and holds one of
-    /// its indexed pieces, as long as it goes.
+    /// its indexed pieces, as long as it goes a whole piece at a time (the
+    /// form's last, shorter one whole too), so where it stops says nothing
+    /// of whether the text's next byte is the form's. A part that stops
+    /// inside the form hides the rest of the text, and one that starts
+    /// inside it all of the text before: anything shorter would end where
+    /// the part does, a piece further when the text's next bytes complete
+    /// one. Unless it's inside a whole form found there (a multi-line
+    /// value's other forms match its first line, say).
     fn runs<'r>(&'r self, bytes: &[u8]) -> Vec<Span<'r>> {
-        let mut runs = Vec::new();
+        let mut found: Vec<(Span<'r>, bool, bool)> = Vec::new();
         if self.forms.is_empty() || bytes.len() < PIECE {
-            return runs;
+            return Vec::new();
         }
         let power = (1..PIECE).fold(1u64, |power, _| power.wrapping_mul(BASE));
         let mut hash = piece_hash(&bytes[..PIECE]);
@@ -313,7 +334,7 @@ impl Pieces {
                 hash = hash.wrapping_sub(gone).wrapping_mul(BASE).wrapping_add(u64::from(bytes[at + PIECE - 1]) + 1);
             }
             let first = self.index.partition_point(|entry| entry.0 < hash);
-            let mut best: Option<(Span<'r>, u32)> = None;
+            let mut best: Option<((Span<'r>, bool, bool), u32)> = None;
             for &(_, id, offset) in self.index[first..].iter().take_while(|entry| entry.0 == hash) {
                 if current.is_some_and(|(end, form)| at < end && form == id) {
                     continue;
@@ -324,28 +345,46 @@ impl Pieces {
                     continue;
                 }
                 let (mut start, mut from) = (at, offset);
-                while start > 0 && from > 0 && bytes[start - 1] == form[from - 1] {
-                    start -= 1;
-                    from -= 1;
+                while from >= PIECE && start >= PIECE && bytes[start - PIECE..start] == form[from - PIECE..from] {
+                    start -= PIECE;
+                    from -= PIECE;
                 }
                 let (mut end, mut to) = (at + PIECE, offset + PIECE);
-                while end < bytes.len() && to < form.len() && bytes[end] == form[to] {
-                    end += 1;
-                    to += 1;
+                let next = |to: usize| (form.len() - to).min(PIECE);
+                while to < form.len() && end + next(to) <= bytes.len() && bytes[end..end + next(to)] == form[to..to + next(to)] {
+                    end += next(to);
+                    to += next(to);
                 }
-                let open = end == bytes.len() && to < form.len();
-                if best.as_ref().is_none_or(|(span, _)| end - start > span.end - span.start) {
-                    best = Some((Span { start, end, replacement, open }, id));
+                let follow = (to < form.len()).then_some(Follow { form: id, to, at: end });
+                let span = Span { start, end, replacement, follow };
+                if best.as_ref().is_none_or(|((best, _, _), _)| end - start > best.end - best.start) {
+                    best = Some(((span, from == 0, to == form.len()), id));
                 }
             }
-            if let Some((span, id)) = best {
-                if current.is_none_or(|(end, _)| span.end > end) {
-                    current = Some((span.end, id));
+            if let Some((run, id)) = best {
+                if current.is_none_or(|(end, _)| run.0.end > end) {
+                    current = Some((run.0.end, id));
                 }
-                runs.push(span);
+                found.push(run);
             }
         }
-        runs
+        let whole: Vec<(usize, usize)> =
+            found.iter().filter(|(_, starts, ends)| *starts && *ends).map(|(span, _, _)| (span.start, span.end)).collect();
+        found
+            .into_iter()
+            .filter(|(span, starts, ends)| {
+                (*starts && *ends) || !whole.iter().any(|&(start, end)| start <= span.start && span.end <= end)
+            })
+            .map(|(mut span, starts, ends)| {
+                if !starts {
+                    span.start = 0;
+                }
+                if !ends {
+                    span.end = bytes.len();
+                }
+                span
+            })
+            .collect()
     }
 
     /// Whether `bytes` is, whole, part of a long form.
@@ -401,7 +440,7 @@ impl Plain {
         let mut spans = Vec::new();
         for plain in &self.forms {
             for start in memchr::memmem::find_iter(bytes, plain.form.as_slice()) {
-                spans.push(Span { start, end: start + plain.form.len(), replacement: &plain.replacement, open: false });
+                spans.push(Span { start, end: start + plain.form.len(), replacement: &plain.replacement, follow: None });
             }
         }
         spans
@@ -452,7 +491,17 @@ impl Redactor {
         }
         let mut values = (*self.values).clone();
         values.extend(new);
-        Redactor::build(values)
+        Redactor { partial: self.partial, ..Redactor::build(values) }
+    }
+
+    /// This redactor, known to lack some values it should hide.
+    pub fn partial(self) -> Redactor {
+        Redactor { partial: true, ..self }
+    }
+
+    /// Whether it lacks some values it should hide (`partial`).
+    pub fn is_partial(&self) -> bool {
+        self.partial
     }
 
     fn build(values: Vec<Hidden>) -> Redactor {
@@ -533,6 +582,7 @@ impl Redactor {
             pieces: Arc::new(pieces),
             plain: Arc::new(plain),
             longest,
+            partial: false,
         }
     }
 
@@ -581,7 +631,7 @@ impl Redactor {
                     start: found.start(),
                     end: found.end(),
                     replacement: &self.replacements[found.pattern().as_usize()],
-                    open: false,
+                    follow: None,
                 })
                 .collect(),
             None => Vec::new(),
@@ -592,8 +642,13 @@ impl Redactor {
             for found in tokens.find_overlapping_iter(bytes) {
                 let (start, end) = (found.start(), found.end());
                 let ahead = if start == 0 { before } else { Some(bytes[start - 1]) };
-                if opens_token(ahead) && closes_token(bytes.get(end).copied()) {
-                    spans.push(Span { start, end, replacement: &self.token_replacements[found.pattern().as_usize()], open: false });
+                if bounds(ahead) && bounds(bytes.get(end).copied()) {
+                    spans.push(Span {
+                        start,
+                        end,
+                        replacement: &self.token_replacements[found.pattern().as_usize()],
+                        follow: None,
+                    });
                 }
             }
         }
@@ -619,9 +674,14 @@ impl Redactor {
                 Some(last) if span.start < last.end => {
                     if span.end > last.end {
                         last.end = span.end;
-                        last.open = span.open;
+                        last.follow = span.follow;
                     } else if span.end == last.end {
-                        last.open |= span.open;
+                        // The form the text went furthest in is the one
+                        // that may go on.
+                        last.follow = match (last.follow, span.follow) {
+                            (Some(kept), Some(found)) if found.at > kept.at => Some(found),
+                            (kept, found) => kept.or(found),
+                        };
                     }
                 }
                 _ => merged.push(span),
@@ -687,16 +747,90 @@ impl Redactor {
 
     /// Every string in a JSON value.
     pub fn redact_value(&self, value: &mut Value) {
-        match value {
-            Value::String(text) => {
-                if let Cow::Owned(redacted) = self.redact(text) {
-                    *text = redacted;
-                }
-            }
-            Value::Array(items) => items.iter_mut().for_each(|item| self.redact_value(item)),
-            Value::Object(fields) => fields.values_mut().for_each(|field| self.redact_value(field)),
-            _ => {}
+        self.hide_value(value);
+    }
+
+    /// Every text in a message, tool calls' arguments and tool results'
+    /// details included, but never a thinking block: its signature binds its
+    /// bytes, and a provider refuses one changed. Whether anything was hidden.
+    pub fn redact_message(&self, message: &mut Message) -> bool {
+        if self.is_empty() {
+            return false;
         }
+        match message {
+            Message::User(user) => match &mut user.content {
+                UserContent::Text(text) => self.hide(text),
+                UserContent::Parts(parts) => parts.iter_mut().fold(false, |hid, part| match part {
+                    UserPart::Text { text } => self.hide(text) | hid,
+                    UserPart::Image { .. } => hid,
+                }),
+            },
+            Message::Assistant(reply) => self.redact_reply(reply),
+            Message::ToolResult(result) => {
+                let texts = result.content.iter_mut().fold(false, |hid, part| match part {
+                    ToolResultPart::Text { text } => self.hide(text) | hid,
+                    ToolResultPart::Image { .. } => hid,
+                });
+                self.hide_value(&mut result.details) | texts
+            }
+            Message::System(system) => self.hide(&mut system.text),
+        }
+    }
+
+    /// A model's reply with its text and its tool calls' arguments hidden,
+    /// its thinking as it was. Whether anything was hidden.
+    pub fn redact_reply(&self, reply: &mut AssistantMessage) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let parts = reply.content.iter_mut().fold(false, |hid, part| match part {
+            AssistantPart::Text { text, .. } => self.hide(text) | hid,
+            AssistantPart::ToolCall { arguments, .. } => self.hide_value(arguments) | hid,
+            AssistantPart::Thinking { .. } => hid,
+        });
+        match &mut reply.error_message {
+            Some(error) => self.hide(error) | parts,
+            None => parts,
+        }
+    }
+
+    fn hide(&self, text: &mut String) -> bool {
+        match self.redact(text) {
+            Cow::Owned(hidden) => {
+                *text = hidden;
+                true
+            }
+            Cow::Borrowed(_) => false,
+        }
+    }
+
+    fn hide_value(&self, value: &mut Value) -> bool {
+        match value {
+            Value::String(text) => self.hide(text),
+            Value::Array(items) => items.iter_mut().fold(false, |hid, item| self.hide_value(item) | hid),
+            Value::Object(fields) => fields.values_mut().fold(false, |hid, field| self.hide_value(field) | hid),
+            _ => false,
+        }
+    }
+
+    /// How much a text cut short for good loses at its end, in bytes: as
+    /// long as the longest form a value takes, rounded up, whatever the
+    /// text. So what's left ends in no piece of a value, and how much went
+    /// says nothing of which values start where it was cut.
+    pub fn cut_loss(&self) -> usize {
+        // A long form's run that may go on holds its last two pieces and
+        // what follows, short of a third.
+        let held = if self.pieces.is_empty() { 0 } else { 3 * PIECE };
+        if self.is_empty() { 0 } else { self.longest().saturating_sub(1).max(held).div_ceil(CUT_STEP) * CUT_STEP }
+    }
+
+    /// `text`, cut short for good at its end (a reader stopped there):
+    /// whole values hidden, then its last `cut_loss` bytes left out. What
+    /// shows, and how many characters were left out.
+    pub fn cut_end(&self, text: &str) -> (String, usize) {
+        let hidden = self.redact(text);
+        let keep = char_floor(&hidden, hidden.len().saturating_sub(self.cut_loss()));
+        (hidden[..keep].to_owned(), hidden[keep..].chars().count())
     }
 
     /// The longest form of a value it hides, in bytes: a stream holds back
@@ -707,21 +841,81 @@ impl Redactor {
     }
 }
 
-/// Whether a short value may start after `byte` (None: the start of the
-/// text): a space, a quote, `=` or `:`, as in `pin=1234` or `"1234"`.
-fn opens_token(byte: Option<u8>) -> bool {
-    byte.is_none_or(|byte| byte.is_ascii_whitespace() || matches!(byte, b'"' | b'\'' | b'`' | b'=' | b':'))
+/// What `Redactor::cut_loss` rounds up to.
+const CUT_STEP: usize = 64;
+
+/// The last char boundary of `text` at or before `at`.
+fn char_floor(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
 }
 
-/// Whether a short value may end before `byte` (None: the end of the text):
-/// a space, a quote, `,`, `;` or `&`.
-fn closes_token(byte: Option<u8>) -> bool {
-    byte.is_none_or(|byte| byte.is_ascii_whitespace() || matches!(byte, b'"' | b'\'' | b'`' | b',' | b';' | b'&'))
+/// Whether a short value may start after or end before `byte` (None: the
+/// text's start or end): any ASCII byte but a letter, a digit or `_`, so
+/// `pin(1234)`, `1234?` or `"1234"`, never inside a word or a longer number.
+fn bounds(byte: Option<u8>) -> bool {
+    byte.is_none_or(|byte| byte.is_ascii() && !byte.is_ascii_alphanumeric() && byte != b'_')
 }
 
 /// A value as the redactor keeps it: its label, bytes, and whether they're
 /// text.
 type Hidden = (Arc<str>, Zeroizing<Vec<u8>>, bool);
+
+/// Whether `value` (its ends' whitespace aside, as it's hidden) is too
+/// strong to find by guessing: `STRONG_BYTES` or more, or a shorter one a
+/// guesser needs 2^40 tries for (`guesses_log10`). Hiding a weak value from
+/// an agent that wasn't given it would tell it which guess is the value.
+pub fn hard_to_guess(value: &[u8]) -> bool {
+    const LEAST_GUESSES_LOG10: f64 = 12.04;
+    let value = value.trim_ascii();
+    value.len() >= STRONG_BYTES || std::str::from_utf8(value).is_ok_and(|text| guesses_log10(text) >= LEAST_GUESSES_LOG10)
+}
+
+/// From this many bytes a value counts as too strong to guess, whatever
+/// it is: an agent that guesses at one hidden from it needs more tries
+/// than it has.
+pub const STRONG_BYTES: usize = 8;
+
+/// Whether a value of `STRONG_BYTES` or more, hidden from every agent,
+/// still has a common pattern (a word, a date, a keyboard run) that makes
+/// it quick to find by guessing at what comes back hidden: under 10^9 tries.
+pub fn findable_by_guessing(value: &[u8]) -> bool {
+    const FEWEST_GUESSES_LOG10: f64 = 9.0;
+    let value = value.trim_ascii();
+    (STRONG_BYTES..16).contains(&value.len())
+        && std::str::from_utf8(value).is_ok_and(|text| {
+            let estimate = zxcvbn::zxcvbn(text, &[]);
+            !all_bruteforce(&estimate) && estimate.guesses_log10() < FEWEST_GUESSES_LOG10
+        })
+}
+
+/// Whether zxcvbn found no pattern in what it estimated: its count is then
+/// 10 a character, too few for a random key.
+fn all_bruteforce(estimate: &zxcvbn::Entropy) -> bool {
+    estimate.sequence().iter().all(|found| matches!(found.pattern, zxcvbn::matching::patterns::MatchPattern::BruteForce))
+}
+
+/// How many tries guessing `text` takes, as a power of 10: zxcvbn's count
+/// when it finds a pattern in it, otherwise every string of its length
+/// from the kinds of character it uses (`all_bruteforce`).
+fn guesses_log10(text: &str) -> f64 {
+    let estimate = zxcvbn::zxcvbn(text, &[]);
+    if !all_bruteforce(&estimate) {
+        return estimate.guesses_log10();
+    }
+    type Kind = (fn(char) -> bool, u32);
+    let kinds: [Kind; 4] = [
+        (|c| c.is_ascii_lowercase(), 26),
+        (|c| c.is_ascii_uppercase(), 26),
+        (|c| c.is_ascii_digit(), 10),
+        (|c| !c.is_ascii_alphanumeric(), 33),
+    ];
+    let alphabet: u32 = kinds.iter().filter(|(kind, _)| text.chars().any(kind)).map(|(_, size)| size).sum();
+    text.chars().count() as f64 * f64::from(alphabet.max(1)).log10()
+}
 
 /// A variable as the redactor keeps it.
 fn entry(variable: &SecretVariable) -> Hidden {
@@ -853,17 +1047,30 @@ fn percent_encoded(value: &[u8], upper: bool) -> Zeroizing<Vec<u8>> {
 pub struct StreamRedactor {
     redactor: Arc<Redactor>,
     pending: Vec<u8>,
-    /// What it holds is the end of a long form's part whose replacement
-    /// went out already.
-    inside: bool,
+    /// After a long form's part that stopped inside the form.
+    after: After,
     /// The last byte that went out, which decides whether a short value
     /// right after it stands as a word of its own.
     before: Option<u8>,
 }
 
+/// What a stream does after a long form's part that went as far as it
+/// had come and stopped inside the form, as `Redactor::redact` hides the
+/// rest of a text after one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum After {
+    /// Nothing such.
+    No,
+    /// It may go on: the next whole piece decides. The form, and how far
+    /// into it the stream has come.
+    Following { form: u32, to: usize },
+    /// It stopped: nothing more of the stream shows.
+    Hidden,
+}
+
 impl StreamRedactor {
     pub fn new(redactor: Arc<Redactor>) -> StreamRedactor {
-        StreamRedactor { redactor, pending: Vec::new(), inside: false, before: None }
+        StreamRedactor { redactor, pending: Vec::new(), after: After::No, before: None }
     }
 
     /// What can be shown of the text so far, redacted.
@@ -892,6 +1099,9 @@ impl StreamRedactor {
         if self.redactor.is_empty() {
             return std::mem::take(&mut self.pending);
         }
+        if !self.follow(false) {
+            return Vec::new();
+        }
         let mut cut = self.redactor.undecided(&self.pending);
         while text && cut > 0 && cut < self.pending.len() && self.pending[cut] & 0xC0 == 0x80 {
             cut -= 1;
@@ -899,41 +1109,63 @@ impl StreamRedactor {
         self.take(cut, text)
     }
 
+    /// After a long form's part that stopped inside the form, takes off
+    /// what goes on with it a whole piece at a time, unshown: whether it
+    /// can go on now (the whole form came), and otherwise waits, or hides
+    /// the rest. `end`: nothing more comes.
+    fn follow(&mut self, end: bool) -> bool {
+        loop {
+            match self.after {
+                After::No => return true,
+                After::Hidden => {
+                    self.pending.clear();
+                    return false;
+                }
+                After::Following { form: id, to } => {
+                    let form = &self.redactor.pieces.forms[id as usize].0;
+                    let next = (form.len() - to).min(PIECE);
+                    if self.pending.len() < next {
+                        if end {
+                            self.after = After::Hidden;
+                            continue;
+                        }
+                        return false;
+                    }
+                    if self.pending[..next] != form[to..to + next] {
+                        self.after = After::Hidden;
+                        continue;
+                    }
+                    self.pending.drain(..next);
+                    self.after = if to + next == form.len() {
+                        self.before = form.last().copied();
+                        After::No
+                    } else {
+                        After::Following { form: id, to: to + next }
+                    };
+                }
+            }
+        }
+    }
+
     /// Takes off what's before `cut` (and any value it found that starts
-    /// there), redacted. A long form's part that may go on is hidden at
-    /// once, and only its last 2 × `PIECE` bytes are held, so what comes
-    /// next is still known for what it is; the replacement isn't repeated
-    /// as the part goes on.
+    /// there), redacted. A long form's part that stops inside the form,
+    /// where the text ends, is hidden at once, and what comes after it is
+    /// followed (`follow`).
     fn take(&mut self, mut cut: usize, text: bool) -> Vec<u8> {
         let mut out = Vec::new();
         let mut last = 0;
-        let mut inside = false;
-        for (index, span) in self.redactor.spans(&self.pending, text, self.before).into_iter().enumerate() {
+        let mut follow = None;
+        for span in self.redactor.spans(&self.pending, text, self.before) {
             if span.start >= cut {
                 break;
             }
             out.extend_from_slice(&self.pending[last..span.start]);
-            let shown = index == 0 && span.start == 0 && self.inside;
-            if span.open && cut < self.pending.len() {
-                let mut held = span.end.saturating_sub(2 * PIECE);
-                while text && held > span.start && self.pending[held] & 0xC0 == 0x80 {
-                    held -= 1;
-                }
-                if held <= span.start {
-                    cut = span.start;
-                    inside = shown;
-                    break;
-                }
-                if !shown {
-                    out.extend_from_slice(span.replacement.as_bytes());
-                }
-                last = held;
-                cut = held;
-                inside = true;
+            out.extend_from_slice(span.replacement.as_bytes());
+            if let Some(found) = span.follow {
+                follow = Some(found);
+                last = found.at;
+                cut = found.at;
                 break;
-            }
-            if !shown {
-                out.extend_from_slice(span.replacement.as_bytes());
             }
             last = span.end;
             cut = cut.max(span.end);
@@ -943,24 +1175,61 @@ impl StreamRedactor {
             self.before = Some(byte);
         }
         self.pending.drain(..cut.max(last));
-        self.inside = inside;
+        if let Some(found) = follow {
+            self.after = After::Following { form: found.form, to: found.to };
+            if self.follow(false) {
+                out.extend(self.advance_after(text));
+            }
+        }
         out
+    }
+
+    /// What can be shown once a followed part turned out to be the whole
+    /// form, of what's left.
+    fn advance_after(&mut self, text: bool) -> Vec<u8> {
+        let mut cut = self.redactor.undecided(&self.pending);
+        while text && cut > 0 && cut < self.pending.len() && self.pending[cut] & 0xC0 == 0x80 {
+            cut -= 1;
+        }
+        self.take(cut, text)
     }
 
     /// The rest, at the end of the stream, redacted.
     pub fn finish(&mut self) -> String {
-        if self.redactor.is_empty() {
-            return utf8(std::mem::take(&mut self.pending));
-        }
-        utf8(self.take(self.pending.len(), true))
+        utf8(self.finish_bytes_as(true))
     }
 
     /// The rest, at the end of a stream of bytes, redacted.
     pub fn finish_bytes(&mut self) -> Vec<u8> {
+        self.finish_bytes_as(false)
+    }
+
+    fn finish_bytes_as(&mut self, text: bool) -> Vec<u8> {
         if self.redactor.is_empty() {
             return std::mem::take(&mut self.pending);
         }
-        self.take(self.pending.len(), false)
+        if !self.follow(true) {
+            return Vec::new();
+        }
+        let mut out = self.take(self.pending.len(), text);
+        // A part found now that stopped inside the form: nothing follows.
+        if !self.follow(true) {
+            return out;
+        }
+        out.extend(self.take(self.pending.len(), text));
+        out
+    }
+
+    /// What shows of `shown`, the end of what it gave out so far, when the
+    /// stream stops here for good: what it holds never shows, and with it
+    /// as much of `shown` as makes `Redactor::cut_loss` in all, whatever the
+    /// text, so how much went says nothing of what it held.
+    pub fn stopped<'a>(&self, shown: &'a str) -> &'a str {
+        // After a long form's part nothing more shows anyway, however much
+        // it holds: what goes is the same, whatever came after the part.
+        let held = if self.after == After::No { self.pending.len() } else { 0 };
+        let more = self.redactor.cut_loss().saturating_sub(held);
+        &shown[..char_floor(shown, shown.len().saturating_sub(more))]
     }
 
     /// What it's holding back, unredacted, in bytes.
@@ -1093,6 +1362,54 @@ mod tests {
     }
 
     #[test]
+    fn a_text_cut_for_good_loses_the_same_whatever_value_it_ended_in() {
+        let redactor = redactor();
+        let ends = [&KEY[..1], &KEY[..12], "Q", "an ending of its own", ""];
+        let cut: Vec<(String, usize)> = ends.iter().map(|end| redactor.cut_end(&format!("{} {end}", "filler ".repeat(40)))).collect();
+        for ((shown, left_out), end) in cut.iter().zip(ends) {
+            let whole = format!("{} {end}", "filler ".repeat(40));
+            assert_eq!(whole.len() - shown.len(), redactor.cut_loss(), "{end:?}");
+            assert_eq!(*left_out, redactor.cut_loss(), "{end:?}");
+            assert!(!shown.contains(&KEY[..4]), "{shown:?}");
+        }
+        let (shown, _) = redactor.cut_end(&format!("{KEY} {}", "filler ".repeat(40)));
+        assert!(shown.starts_with("[secret AWS/AWS_SECRET_ACCESS_KEY] "), "whole values hidden first: {shown}");
+        assert_eq!(Redactor::default().cut_end("all of it"), ("all of it".to_owned(), 0));
+    }
+
+    #[test]
+    fn a_short_value_is_hidden_beside_punctuation_but_never_inside_a_word_or_number() {
+        let redactor = Redactor::new(&[variable("PIN", "BANK_PIN", "4821")]);
+        for beside in ["Is it 4821?", "4821.", "pin(4821)", "[4821]", "4821!", "<4821>", "pin=4821", "\"4821\"", "4821"] {
+            assert!(!redactor.redact(beside).contains("4821"), "{beside}");
+        }
+        for inside in ["a4821", "4821_x", "48210", "14821", "4821é"] {
+            assert_eq!(redactor.redact(inside), inside);
+        }
+    }
+
+    #[test]
+    fn only_values_too_strong_to_guess_are_hard_to_guess() {
+        for weak in ["1234", "4821", "7731", "482913", "Tr0ub4", "abc123", "", "  4821\n"] {
+            assert!(!hard_to_guess(weak.as_bytes()), "{weak}");
+        }
+        for strong in ["k7#Qv9!", "Xq7z!Rw", "password1", "Summer2024!", "48213907", "Nq2Vx8Lk4Pz7Hd", "wJalrXUtnFEMI/K7MDENG"] {
+            assert!(hard_to_guess(strong.as_bytes()), "{strong}");
+        }
+        assert!(!hard_to_guess(&[0xff, 0x00, 0x13]), "short bytes that aren't text");
+    }
+
+    #[test]
+    fn a_value_hidden_from_every_agent_is_findable_only_with_a_common_pattern_under_16_bytes() {
+        for findable in ["password1", "Summer2024!", "12345678", "qwertyuiop"] {
+            assert!(findable_by_guessing(findable.as_bytes()), "{findable}");
+        }
+        for not in ["Nq2Vx8Lk4Pz7Hd", "k7#Qv9!mZ", "Yh4Rt8nB", "Zx8Cv2Bn", "4821", "password1password1"] {
+            assert!(!findable_by_guessing(not.as_bytes()), "{not}");
+        }
+    }
+
+    #[test]
     fn public_variables_are_set_but_never_hidden() {
         let region = SecretVariable { public: true, ..variable("AWS", "AWS_REGION", "eu-central-1") };
         let text = format!("arn:aws:s3:eu-central-1 {KEY}");
@@ -1142,9 +1459,12 @@ mod tests {
         assert_eq!(redactor.redact("123456"), hidden);
         assert_eq!(redactor.redact("{\"pin\": \"123456\", \"to\": 'x:123456;'}"), format!("{{\"pin\": \"{hidden}\", \"to\": 'x:{hidden};'}}"));
         assert_eq!(redactor.redact("?pin=123456&next"), format!("?pin={hidden}&next"));
-        for kept in ["a1234567b", "order 1234567", "https://123456.example.com/123456/x", "v123456", "123456.5"] {
+        for kept in ["a1234567b", "order 1234567", "v123456", "123456_5", "0123456"] {
             assert!(matches!(redactor.redact(kept), Cow::Borrowed(_)), "{kept}");
         }
+        // Beside punctuation it stands apart, in an address too.
+        assert_eq!(redactor.redact("https://123456.example.com/x"), format!("https://{hidden}.example.com/x"));
+        assert_eq!(redactor.redact("123456.5"), format!("{hidden}.5"));
         // Inside a longer match that isn't a word, a word is still found.
         assert_eq!(redactor.redact("1234567 123456"), format!("1234567 {hidden}"));
     }
@@ -1363,13 +1683,14 @@ mod tests {
         // Raw, whole and in part (head -c, a hexdump's slice).
         let raw = [&b"before "[..], &bytes, b" after"].concat();
         assert_eq!(redactor.redact_bytes(&raw).as_ref(), b"before [secret Big/BLOB] after");
+        // A part cut off inside its pieces takes what's right beside it too.
         let part = [&b"x"[..], &bytes[5000..5100], b"y"].concat();
-        assert_eq!(redactor.redact_bytes(&part).as_ref(), b"x[secret Big/BLOB]y");
+        assert_eq!(redactor.redact_bytes(&part).as_ref(), b"[secret Big/BLOB]");
         // Hex, base64 at each alignment, and wrapped as openssl and base64 print it.
         let hexed = hex(&bytes);
         assert_eq!(redactor.redact(&format!("{hexed}\n")), format!("{hidden}\n"));
         assert_eq!(redactor.redact(&hexed.to_uppercase()), hidden);
-        assert_eq!(redactor.redact(&format!("= {} =", &hexed[999..1999])), format!("= {hidden} ="));
+        assert_eq!(redactor.redact(&format!("= {} =", &hexed[999..1999])), hidden);
         for prefix in [&b""[..], b"x", b"xy"] {
             for engine in [&STANDARD_NO_PAD, &URL_SAFE_NO_PAD] {
                 let data = engine.encode([prefix, &bytes].concat());
@@ -1474,8 +1795,35 @@ mod tests {
         let hidden = "[secret Creds/JSON]";
         assert_eq!(redactor.redact(&format!("{value}\n")), format!("{hidden}\n"));
         assert_eq!(redactor.redact(&format!(": {} :", lines[123])), format!(": {hidden} :"));
+        // A part cut off inside its pieces hides a piece's length beside it.
         let middle = &value[1000..3000];
-        assert_eq!(redactor.redact(&format!("[{middle}]")), format!("[{hidden}]"));
+        let around = format!("{}[{middle}]{}", "<".repeat(PIECE), ">".repeat(PIECE));
+        let shown = redactor.redact(&around);
+        assert_eq!(shown.trim_start_matches('<').trim_end_matches('>'), hidden, "{shown}");
+        assert_eq!(redactor.redact(&format!("[{}]", &value[1024..2976])), hidden);
+    }
+
+    #[test]
+    fn a_long_value_streamed_whole_hides_only_itself_and_in_part_the_rest() {
+        let lines: Vec<String> = (0..400).map(|line| hex(&noise(20, line + 1))).collect();
+        let value = lines.join("\n");
+        let redactor = Arc::new(Redactor::new(&[variable("Creds", "JSON", &value)]));
+        let streamed = |text: &str, chunk: usize| {
+            let mut stream = StreamRedactor::new(redactor.clone());
+            let mut out = String::new();
+            for piece in text.as_bytes().chunks(chunk) {
+                out.push_str(&stream.push(std::str::from_utf8(piece).expect("ascii")));
+            }
+            out + &stream.finish()
+        };
+        for chunk in [7, 100, 4096, 1 << 20] {
+            // Other forms' parts in a piece of it may take what came
+            // before in the same chunk; what follows it always shows.
+            let whole = streamed(&format!("start\n{value}\ndone\n"), chunk);
+            assert!(whole.ends_with("[secret Creds/JSON]\ndone\n") && whole.matches("[secret").count() == 1, "{chunk}: {whole}");
+            let part = streamed(&format!("start\n{}\ndone\n", &value[..2000]), chunk);
+            assert!(part.ends_with("[secret Creds/JSON]") && !part.contains(&value[1000..1032]), "{chunk}: {part}");
+        }
     }
 
     #[test]

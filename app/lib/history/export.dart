@@ -470,6 +470,15 @@ class ReplayVideo {
   late final int _rewindFrom = (rewindAt * replayFps).ceil();
   late final List<Rect> _rewound = _rewindCameras();
 
+  /// How far back the rewind has gone at [p], 0 to 1: all the way on its
+  /// last frame, so the replay's first frame finds the board, the camera
+  /// and the counters already at the start, with nothing of the end left
+  /// to fade.
+  static double _rewoundAt(double p) {
+    final last = ((replayStart * replayFps).ceil() - 1) / replayFps;
+    return ((p - rewindAt) / (last - rewindAt)).clamp(0.0, 1.0);
+  }
+
   List<Rect> _rewindCameras() {
     final a = _endFit;
     final b = _startFit;
@@ -498,9 +507,7 @@ class ReplayVideo {
         _team(scene.at(_historyAt(p), project: video.project)),
       );
       teams.add(team);
-      var most = Curves.easeInOutCubic.transform(
-        (p - rewindAt) / (replayStart - rewindAt),
-      );
+      var most = Curves.easeInOutCubic.transform(_rewoundAt(p));
       if (team != null && !holds(view(most), team)) {
         var least = 0.0;
         for (var k = 0; k < 24; k++) {
@@ -1047,11 +1054,9 @@ class ReplayVideo {
   var _shownSince = 0.0;
   static const holdWorking = 0.5;
 
-  /// The agents the top block counts: one fewer only once it has held
-  /// [holdWorking], so a team gone for a frame (the replay's first, at the
-  /// period's start before anyone's there) doesn't flash a smaller one.
+  /// The agents the top block counts: the board's on the same frame, so
+  /// its "of" never says another team than the one in the picture.
   var shownAgents = 0;
-  var _fewerSince = 0.0;
 
   /// The messages in flight at the frame stepped to, as comets, and the
   /// chips they just reached.
@@ -1183,18 +1188,13 @@ class ReplayVideo {
     );
     final (:working, :total) = this.working;
     final replaying = part == ReplayPart.replay || part == ReplayPart.toCard;
-    if (dt == null || !replaying || total >= shownAgents) {
-      shownAgents = total;
-      _fewerSince = p;
-    } else if (p - _fewerSince >= holdWorking) {
-      shownAgents = total;
-    }
+    final starts =
+        dt != null && part == ReplayPart.replay && _partAt(p - dt) != part;
+    shownAgents = total;
     // The working count holds each value a while, so a count bouncing
     // between two doesn't make its line twitch. Over the rewind it keeps
     // the end's, and the replay starts from its own; it's never more than
     // the agents counted.
-    final starts =
-        dt != null && part == ReplayPart.replay && _partAt(p - dt) != part;
     if (dt == null ||
         starts ||
         shownWorking > shownAgents ||
@@ -1232,11 +1232,7 @@ class ReplayVideo {
   /// goes, then the replay at its pace.
   double _historyAt(double p) => switch (_partAt(p)) {
     ReplayPart.rewind =>
-      end -
-          (end - from) *
-              Curves.easeInCubic.transform(
-                (p - rewindAt) / (replayStart - rewindAt),
-              ),
+      end - (end - from) * Curves.easeInCubic.transform(_rewoundAt(p)),
     ReplayPart.replay => video.historyAt(
       math.min(p - replayStart, video.warp!.duration),
     ),
@@ -1300,10 +1296,26 @@ class ReplayVideo {
   /// How many messages had been sent by now.
   int get messages => _sent[video.log.upperBound(time)] - _sentBefore;
 
-  /// How many agents there are now, and how many of them are working.
-  ({int working, int total}) get working => frame == null
-      ? (working: 0, total: 0)
-      : scene.agentsAt(video.log, time, project: video.project);
+  /// How many agents there are now, and how many of them are working: in
+  /// the replay, any time since the frame before, since each frame stands
+  /// for minutes or hours of history; never more than ever worked at once.
+  ({int working, int total}) get working {
+    if (frame == null) return (working: 0, total: 0);
+    final before = at - 1 / replayFps;
+    final replaying =
+        _partAt(before) == ReplayPart.replay &&
+        (part == ReplayPart.replay || part == ReplayPart.toCard);
+    final counted = scene.agentsAt(
+      video.log,
+      time,
+      project: video.project,
+      since: replaying ? _historyAt(before) : null,
+    );
+    return (
+      working: math.min(counted.working, math.max(worked.atOnce, 1)),
+      total: counted.total,
+    );
+  }
 
   /// How many agents there are now.
   int get agents => working.total;
@@ -1844,7 +1856,7 @@ class ReplayStage extends StatelessWidget {
     return (
       period: period,
       figures: [
-        (captionCount(agents), agents == 1 ? 'agent' : 'agents'),
+        (captionCount(agents), agents == 1 ? 'agent worked' : 'agents worked'),
         (captionCount(messages), messages == 1 ? 'message' : 'messages'),
         if (tokens != null)
           (captionCount(tokens), tokens == 1 ? 'token' : 'tokens'),
@@ -1878,6 +1890,20 @@ class ReplayStage extends StatelessWidget {
   static const _lineIn = 0.3;
   static const _topOut = 0.15;
 
+  /// Toward the end, the team dims this long before the card's lines come
+  /// in, so no line shows over the bright team.
+  static const _dimLead = 0.2;
+
+  /// How dim the team is under the card, 0 to 1: as the card shows, but
+  /// toward the end all of it within [_dimLead], before the lines come.
+  double _dim() {
+    if (video.part != ReplayPart.toCard) return video.card;
+    final from = video.seconds - ReplayVideo.cardFor;
+    return Curves.easeOut.transform(
+      ((video.at - from) / _dimLead).clamp(0.0, 1.0),
+    );
+  }
+
   /// How much of the card's line [j] of [n] shows, and how far below its
   /// place it is: on the peak they go out and up, the last first; toward
   /// the end they rise in, the first first.
@@ -1901,15 +1927,16 @@ class ReplayStage extends StatelessWidget {
         );
         return (opacity: 1 - f, dy: -12 * f);
       case ReplayPart.toCard:
-        // Only once the top block has gone, all in by the card's.
+        // Only once the top block has gone and the team has dimmed, all
+        // in by the card's.
         final stagger = n < 2
             ? 0.0
             : math.min(
                 0.08,
-                (ReplayVideo.cardEntrance - _topOut - _lineIn) / (n - 1),
+                (ReplayVideo.cardEntrance - _dimLead - _lineIn) / (n - 1),
               );
         final start =
-            video.seconds - ReplayVideo.cardFor + _topOut + stagger * j;
+            video.seconds - ReplayVideo.cardFor + _dimLead + stagger * j;
         final f = Curves.easeOut.transform(
           ((at - start) / _lineIn).clamp(0.0, 1.0),
         );
@@ -2070,7 +2097,8 @@ class ReplayStage extends StatelessWidget {
       shown,
     );
     final dimmed = shape == ReplayShape.vertical ? 0.4 : 0.26;
-    final scrim = shape == ReplayShape.vertical ? 0.0 : 0.35 * card;
+    final dim = _dim();
+    final scrim = shape == ReplayShape.vertical ? 0.0 : 0.35 * dim;
     final words = _cardWords();
     final lines = 1 + words.figures.length + (words.atOnce.isEmpty ? 0 : 1);
     // The board between the words: it never runs under them, the comets
@@ -2081,12 +2109,12 @@ class ReplayStage extends StatelessWidget {
       if (!tall)
         (
           area: Rect.lerp(replayArea, cardArea, card)!,
-          opacity: 1 - (1 - dimmed) * card,
+          opacity: 1 - (1 - dimmed) * dim,
           band: 0,
         )
       else ...[
-        if (card < 1) (area: replayArea, opacity: 1 - card, band: 0),
-        if (card > 0) (area: cardArea, opacity: dimmed * card, band: 1),
+        if (dim < 1) (area: replayArea, opacity: 1 - dim, band: 0),
+        if (dim > 0) (area: cardArea, opacity: dimmed * dim, band: 1),
       ],
     ];
     Widget board(({Rect area, double opacity, double band}) layer) {
@@ -2130,7 +2158,7 @@ class ReplayStage extends StatelessWidget {
                       flashes: _flashes(still),
                       transform: transform,
                       activity: video.activity,
-                      card: card,
+                      card: dim,
                     ),
                   ),
                 ],
@@ -2849,29 +2877,34 @@ class _ReplayExportState extends State<ReplayExport>
     }
     final person = AppScope.of(context).workspace.workspace.person;
     final logical = _shape.logical;
-    final preview = Center(
-      child: ConstrainedBox(
-        constraints: BoxConstraints(
-          maxWidth: phone ? double.infinity : 360,
-          maxHeight: phone ? 360 : 360,
-        ),
-        child: AspectRatio(
-          aspectRatio: logical.width / logical.height,
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              border: Border.all(color: palette.hairline),
-              borderRadius: BorderRadius.circular(Radii.control),
-            ),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(Radii.control),
-              child: FittedBox(
-                child: RepaintBoundary(
-                  key: _stage,
-                  child: ReplayStage(
-                    video: _video,
-                    shape: _shape,
-                    privacy: _privacy,
-                    person: person,
+    // As tall whatever it's made for, the wide shape's too, so changing
+    // Made for leaves the sheet and its Make video where they were.
+    final preview = SizedBox(
+      height: phone ? null : 360,
+      child: Center(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxWidth: phone ? double.infinity : 360,
+            maxHeight: phone ? 360 : 360,
+          ),
+          child: AspectRatio(
+            aspectRatio: logical.width / logical.height,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                border: Border.all(color: palette.hairline),
+                borderRadius: BorderRadius.circular(Radii.control),
+              ),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(Radii.control),
+                child: FittedBox(
+                  child: RepaintBoundary(
+                    key: _stage,
+                    child: ReplayStage(
+                      video: _video,
+                      shape: _shape,
+                      privacy: _privacy,
+                      person: person,
+                    ),
                   ),
                 ),
               ),
@@ -2934,9 +2967,16 @@ class _ReplayExportState extends State<ReplayExport>
       choice<ReplayShape>('Made for', _shape, [
         for (final shape in ReplayShape.values) (shape, shape.title),
       ], (shape) => setState(() => _chosenShape = shape)),
-      Text(
-        _shape.caption,
-        style: type.caption.copyWith(color: palette.textMuted),
+      // As many lines as the longest caption, for the same reason.
+      IndexedStack(
+        index: _shape.index,
+        children: [
+          for (final shape in ReplayShape.values)
+            Text(
+              shape.caption,
+              style: type.caption.copyWith(color: palette.textMuted),
+            ),
+        ],
       ),
       choice<ReplayLength>(
         'Length',

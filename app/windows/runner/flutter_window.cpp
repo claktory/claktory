@@ -2,13 +2,15 @@
 
 #include <optional>
 #include <string>
+#include <utility>
 
 #include "app_messages.h"
 #include "flutter/generated_plugin_registrant.h"
 #include "utils.h"
 
-FlutterWindow::FlutterWindow(const flutter::DartProject& project)
-    : project_(project) {}
+FlutterWindow::FlutterWindow(const flutter::DartProject& project,
+                             std::vector<std::string> links)
+    : project_(project), links_(std::move(links)) {}
 
 FlutterWindow::~FlutterWindow() {}
 
@@ -41,6 +43,7 @@ bool FlutterWindow::OnCreate() {
   sight_channel_ = std::make_unique<SightChannel>(messenger, *presence_);
   setup_channel_ = std::make_unique<SetupChannel>(messenger, GetHandle());
   engine_channel_ = std::make_unique<EngineChannel>(messenger, GetHandle());
+  links_channel_ = std::make_unique<LinksChannel>(messenger, std::move(links_));
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
@@ -67,6 +70,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  links_channel_ = nullptr;
   engine_channel_ = nullptr;
   setup_channel_ = nullptr;
   sight_channel_ = nullptr;
@@ -98,6 +102,13 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   if (engine_channel_ &&
       engine_channel_->OnWindowMessage(message, wparam, lparam)) {
     return 0;
+  }
+
+  // A link handed over by a second start of the app (links_channel.h).
+  if (message == WM_COPYDATA && links_channel_ && lparam != 0 &&
+      links_channel_->OnCopyData(
+          *reinterpret_cast<const COPYDATASTRUCT*>(lparam))) {
+    return TRUE;
   }
 
   // Give Flutter, including plugins, an opportunity to handle window messages.

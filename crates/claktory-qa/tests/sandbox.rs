@@ -51,9 +51,10 @@ fn built() -> bool {
     let bin = Path::new(QA).parent().expect("bin");
     // A factoryd with the QA person names its token's file; one without has
     // no person for a sandbox's driver.
-    let with_person = std::fs::read(bin.join("factoryd"))
+    let program = |name: &str| bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let with_person = std::fs::read(program("factoryd"))
         .is_ok_and(|factoryd| factoryd.windows(b"qa-person-token".len()).any(|window| window == b"qa-person-token"));
-    if with_person && bin.join("claktory-account").is_file() {
+    if with_person && program("claktory-account").is_file() {
         return true;
     }
     if std::env::var("CLAKTORY_QA_SKIP_E2E").is_ok_and(|skip| skip == "1") {
@@ -120,10 +121,10 @@ fn a_sandbox_comes_up_is_driven_and_goes() {
         refused(root, &["cli", "one", "account", "sign-in", "--email", "a@b.c", "--service", "https://account.claktory.com"])
             .contains("on this computer")
     );
-    let home = std::env::home_dir().expect("home");
-    let real = Command::new(QA).args(["list"]).env("CLAKTORY_QA_ROOT", home.join(".factory")).output().expect("list");
+    let real_root = factoryd::home::instance_root(false).expect("the real Claktory's folder");
+    let real = Command::new(QA).args(["list"]).env("CLAKTORY_QA_ROOT", &real_root).output().expect("list");
     assert_eq!(real.status.code(), Some(3), "{}", String::from_utf8_lossy(&real.stdout));
-    assert!(!home.join(".factory/sandboxes").exists(), "nothing was made there");
+    assert!(!real_root.join("sandboxes").exists(), "nothing was made there");
 
     // Gone, processes and folder.
     let folder = PathBuf::from(up["folder"].as_str().expect("folder"));
@@ -262,7 +263,7 @@ fn agents_in_a_sandbox_run_on_the_scripted_model() {
 /// Whether the factoryd beside claktory-qa has the QA provider override
 /// (built with factoryd's qa-provider feature, as scripts/qa.sh builds it).
 fn qa_build() -> bool {
-    let factoryd = Path::new(QA).parent().expect("bin").join("factoryd");
+    let factoryd = Path::new(QA).parent().expect("bin").join(format!("factoryd{}", std::env::consts::EXE_SUFFIX));
     let bytes = std::fs::read(factoryd).unwrap_or_default();
     let var = b"FACTORY_QA_ANTHROPIC_URL";
     bytes.windows(var.len()).any(|window| window == var)
@@ -384,7 +385,9 @@ fn an_agent_holding_three_large_images_doesnt_compact_after_a_restart() {
         let png = noisy_png(1100, 800, number);
         assert!(png.len() > 2_000_000, "{} bytes", png.len());
         std::fs::write(&path, png).expect("png");
-        paths.push(path.to_str().expect("path").to_owned());
+        // Quoted for the agent's shell, where a Windows path's backslashes
+        // would be escapes.
+        paths.push(format!("'{}'", path.to_str().expect("path")));
     }
     ok(root, &["up", "five", "--no-account", "--script", script.to_str().expect("path")]);
     ok(root, &["send", "five", "CreateProject", r#"{"name": "Site"}"#]);

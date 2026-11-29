@@ -242,4 +242,38 @@ void main() {
     await pumpFrames(tester);
     expect(find.text('Show all'), findsNothing);
   });
+
+  testWidgets("a field's own style goes over its text and its placeholder, "
+      'keeping their colors', (tester) async {
+    final controller = TextEditingController();
+    addTearDown(controller.dispose);
+    const digits = TextStyle(
+      fontSize: 28,
+      fontFamily: 'GeistMono',
+      fontFeatures: [FontFeature.tabularFigures()],
+    );
+    await Harness(workspace()).show(
+      tester,
+      home: Align(
+        alignment: Alignment.topLeft,
+        child: SizedBox(
+          width: 200,
+          child: TextField(
+            controller: controller,
+            placeholder: '0000',
+            style: digits,
+          ),
+        ),
+      ),
+    );
+    await settle(tester);
+    final placeholder = tester.widget<Text>(find.text('0000')).style!;
+    expect(placeholder.fontSize, 28);
+    expect(placeholder.fontFamily, 'GeistMono');
+    final editable = tester.widget<EditableText>(find.byType(EditableText));
+    expect(editable.style.fontSize, 28);
+    expect(editable.style.fontFeatures, digits.fontFeatures);
+    expect(editable.style.color, isNotNull);
+    expect(placeholder.color, isNot(editable.style.color));
+  });
 }

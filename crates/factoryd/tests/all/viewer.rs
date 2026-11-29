@@ -603,3 +603,34 @@ async fn a_kept_copy_is_opened_again_without_reading_it_again() {
     let gone = content(client.request(ask(0, 0, &fresh.sha256)).await.body);
     assert_eq!((gone.error, gone.unchanged), (format!("No such file: {}", notes.display()), false));
 }
+
+/// The paths an agent wrote, resolved from its folder as its tools would:
+/// each is a file, a folder or nothing, so the app links only what's there.
+#[tokio::test]
+async fn an_agent_s_paths_resolve_from_its_folder_to_files_folders_or_nothing() {
+    let dir = temp_dir();
+    let (addr, _factory) = start(&dir).await;
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    let site = dir.join("site");
+    apply_request(&mut client, &mut view, create_project("Site", &site)).await;
+    apply_request(&mut client, &mut view, create_agent("site", "Builder", "")).await;
+    std::fs::create_dir_all(site.join("docs")).expect("mkdir");
+    std::fs::write(site.join("docs/plan.md"), "the plan").expect("write");
+    let ask = |agent: &str| {
+        client_message::Body::ResolveAgentPaths(v1::ResolveAgentPaths {
+            agent_id: agent.into(),
+            paths: vec!["docs/plan.md".into(), "docs".into(), "gone.md".into()],
+        })
+    };
+    let Body::AgentPaths(found) = client.request(ask("builder")).await.body else { panic!("expected AgentPaths") };
+    let kinds: Vec<_> = found.paths.iter().map(|path| (path.written.as_str(), path.kind())).collect();
+    assert_eq!(
+        kinds,
+        [("docs/plan.md", v1::AgentPathKind::File), ("docs", v1::AgentPathKind::Folder), ("gone.md", v1::AgentPathKind::Missing)]
+    );
+    let paths: Vec<_> = found.paths.iter().map(|path| path.path.clone()).collect();
+    assert!(std::path::Path::new(&paths[0]).is_absolute() && std::fs::read_to_string(&paths[0]).expect("the file") == "the plan", "{paths:?}");
+    assert!(std::path::Path::new(&paths[1]).is_dir() && paths[2].is_empty(), "{paths:?}");
+    assert!(matches!(client.request(ask("nobody")).await.body, Body::Error(_)), "no such agent");
+}

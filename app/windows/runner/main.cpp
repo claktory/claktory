@@ -13,7 +13,9 @@
 
 #include "app_paths.h"
 #include "flavor.h"
+#include "core/links.h"
 #include "flutter_window.h"
+#include "links_channel.h"
 #include "toast_activator.h"
 #include "utils.h"
 #include "window_placement.h"
@@ -21,16 +23,26 @@
 namespace {
 
 // One app per Windows session: a second launch (the Start menu clicked again,
-// say) brings the window already open to the front and leaves. The mutex is
-// in this session's namespace, so another account signed in on the same PC
-// has its own.
-bool AnotherIsRunning(HANDLE* mutex) {
+// a link) hands its links to the window already open, brings it to the front
+// and leaves. The mutex is in this session's namespace, so another account
+// signed in on the same PC has its own.
+bool AnotherIsRunning(HANDLE* mutex, const std::vector<std::string>& links) {
   std::wstring name = std::wstring(L"Local\\") + flavor::kAppId;
   *mutex = ::CreateMutexW(nullptr, TRUE, name.c_str());
   if (*mutex != nullptr && ::GetLastError() != ERROR_ALREADY_EXISTS) {
     return false;
   }
   HWND window = ::FindWindowW(flavor::kAppId, nullptr);
+  // The other start may not have its window yet: a link waits for it a
+  // little, rather than being lost.
+  for (int tries = 0; window == nullptr && !links.empty() && tries < 100;
+       ++tries) {
+    ::Sleep(100);
+    window = ::FindWindowW(flavor::kAppId, nullptr);
+  }
+  if (window != nullptr && !links.empty() && !SendLinks(window, links)) {
+    Log("the open window didn't take a link");
+  }
   if (window != nullptr) {
     if (::IsIconic(window)) ::ShowWindow(window, SW_RESTORE);
     ::SetForegroundWindow(window);
@@ -93,8 +105,11 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     CreateAndAttachConsole();
   }
 
+  std::vector<std::string> arguments = GetCommandLineArguments();
+  std::vector<std::string> links = claktory::AppLinks(arguments);
+
   HANDLE mutex = nullptr;
-  if (AnotherIsRunning(&mutex)) {
+  if (AnotherIsRunning(&mutex, links)) {
     if (mutex != nullptr) ::CloseHandle(mutex);
     return EXIT_SUCCESS;
   }
@@ -119,7 +134,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   flutter::DartProject project(L"data");
 
   std::vector<std::string> command_line_arguments;
-  for (auto& argument : GetCommandLineArguments()) {
+  // Links go to the links channel, and a start from one takes no other
+  // argument (core/links.h).
+  for (auto& argument : claktory::NonLinkArguments(arguments)) {
     // Windows started the app for a toast clicked (toast_activator.h): the
     // click itself comes through COM once the window is up.
     if (IsComStartArgument(argument)) continue;
@@ -128,7 +145,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
 
   project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
 
-  FlutterWindow window(project);
+  if (!links.empty()) Log("a link opened the app");
+  FlutterWindow window(project, std::move(links));
   bool maximized = false;
   RECT frame = InitialWindowFrame(&maximized);
   if (!window.Create(flavor::kAppName, frame, maximized)) {

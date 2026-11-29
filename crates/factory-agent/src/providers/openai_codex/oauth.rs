@@ -105,7 +105,10 @@ async fn read_token_response(response: reqwest::Response, operation: &str) -> Re
         (Some(access), Some(refresh), Some(expires_in)) if !access.is_empty() && !refresh.is_empty() => {
             Ok(Token { access: access.to_owned(), refresh: refresh.to_owned(), expires: now_ms() + (expires_in * 1000.0) as u64 })
         }
-        _ => Err(Error::Other(format!("OpenAI Codex token {operation} response missing fields: {json}"))),
+        _ => {
+            let missing = crate::auth::missing_fields(&json, &["access_token", "refresh_token"], &["expires_in"]).join(", ");
+            Err(Error::Other(format!("OpenAI Codex token {operation} response missing fields: {missing}")))
+        }
     }
 }
 
@@ -206,7 +209,13 @@ impl CodexOAuth {
             (Some(id), Some(code), Some(interval)) if !id.is_empty() && !code.is_empty() && interval.is_finite() && interval >= 0.0 => {
                 Ok(Device { device_auth_id: id.to_owned(), user_code: code.to_owned(), interval_seconds: interval })
             }
-            _ => Err(Error::Other(format!("Invalid OpenAI Codex device code response: {json}"))),
+            _ => {
+                let mut missing = crate::auth::missing_fields(&json, &["device_auth_id", "user_code"], &[]);
+                if !interval.is_some_and(|interval| interval.is_finite() && interval >= 0.0) {
+                    missing.push("interval");
+                }
+                Err(Error::Other(format!("Invalid OpenAI Codex device code response: missing {}", missing.join(", "))))
+            }
         }
     }
 
@@ -222,7 +231,10 @@ impl CodexOAuth {
                 (Some(code), Some(verifier)) if !code.is_empty() && !verifier.is_empty() => {
                     Poll::Complete { code: code.to_owned(), verifier: verifier.to_owned() }
                 }
-                _ => Poll::Failed(format!("Invalid OpenAI Codex device auth token response: {json}")),
+                _ => Poll::Failed(format!(
+                    "Invalid OpenAI Codex device auth token response: missing {}",
+                    crate::auth::missing_fields(&json, &["authorization_code", "code_verifier"], &[]).join(", ")
+                )),
             });
         }
         if status == 403 || status == 404 {

@@ -32,6 +32,11 @@ const CONFIRMED: &str = "recovery-confirmed";
 /// protector's hash.
 const USED: &str = "recovery-used";
 
+/// How long after the vault was made its recovery key waits to be asked
+/// about while the vault holds nothing it would bring back but the sign-ins
+/// made at setup.
+const ASK_AFTER_MS: i64 = 24 * HOUR_MS;
+
 /// The checks running now, by device, and when wrong groups were typed.
 #[derive(Default)]
 pub(super) struct Checks {
@@ -131,10 +136,44 @@ impl Vault {
             return Ok(false);
         }
         let kept: bool = db.query_row("SELECT COUNT(*) > 0 FROM kept WHERE name = 'recovery'", [], |row| row.get(0))?;
-        if !kept || generation(db)?.is_none() {
+        if !kept || generation(db)?.is_none() || Self::asked_from(db, now_ms())?.is_some() {
             return Ok(false);
         }
         Ok(!Self::own_confirmed(inner, vmk)?)
+    }
+
+    /// When the person is first asked to save the recovery key, while that's
+    /// still to come at `now`: a day after the vault was made, unless a
+    /// secret comes first. Until then there's nothing for it to recover but
+    /// the sign-ins made at setup, and the first day belongs to the first
+    /// tasks. None once it's asked.
+    fn asked_from(db: &Connection, now: i64) -> Result<Option<i64>, VaultError> {
+        let secrets: bool = db.query_row("SELECT COUNT(*) > 0 FROM secrets", [], |row| row.get(0))?;
+        if secrets {
+            return Ok(None);
+        }
+        let created: Option<i64> = db.query_row("SELECT created FROM vault", [], |row| row.get(0)).optional()?;
+        Ok(created.map(|created| created.saturating_add(ASK_AFTER_MS)).filter(|at| *at > now))
+    }
+
+    /// When the person is first asked to save the recovery key, if that's
+    /// still to come.
+    pub(crate) fn recovery_asked_from(&self) -> Option<i64> {
+        let inner = self.lock();
+        let db = Self::db(&inner).ok()?;
+        Self::asked_from(db, now_ms()).ok().flatten()
+    }
+
+    /// Reads the recovery key's state again, its day over.
+    pub(crate) fn recovery_day_over(&self) {
+        self.lock().state = None;
+    }
+
+    /// Tests: the vault made a day ago, so its recovery key is asked about.
+    #[cfg(test)]
+    pub(super) fn made_a_day_ago(&self) {
+        let inner = self.lock();
+        Self::db(&inner).expect("open").execute("UPDATE vault SET created = created - ?1", [ASK_AFTER_MS]).expect("aged");
     }
 
     /// Whether ShowRecoveryKey shows a key (VaultState.recovery_key_showable):
@@ -240,6 +279,12 @@ mod tests {
     use super::*;
 
     fn vault() -> Vault {
+        let vault = new_vault();
+        vault.made_a_day_ago();
+        vault
+    }
+
+    fn new_vault() -> Vault {
         let dir = std::env::temp_dir().join(format!("vault-recovery-{}", crypto::hex(&crypto::random::<8>())));
         Vault::open_or_make(dir.join("vault"))
     }
@@ -250,6 +295,29 @@ mod tests {
 
     fn group(key: &str, check: &v1::RecoveryKeyCheck) -> String {
         key.split('-').nth(check.group as usize - 1).expect("group").to_owned()
+    }
+
+    #[test]
+    fn a_new_vault_s_recovery_key_waits_for_a_secret_or_a_day() {
+        let vault = new_vault();
+        vault.recovery_key("mac").expect("made");
+        assert!(!unconfirmed(&vault), "nothing in it yet but setup's sign-ins");
+        assert!(vault.recovery_asked_from().is_some_and(|at| at > now_ms()));
+        vault.made_a_day_ago();
+        assert!(vault.recovery_asked_from().is_none());
+        assert!(unconfirmed(&vault), "a day on");
+
+        let vault = new_vault();
+        vault.recovery_key("mac").expect("made");
+        Vault::db(&vault.lock())
+            .expect("open")
+            .execute(
+                "INSERT INTO secrets (id, name, description, version, sealed_dek, owner, created, updated) VALUES ('s1', 'AWS', '', 1, x'', '', 0, 0)",
+                [],
+            )
+            .expect("a secret");
+        assert!(vault.recovery_asked_from().is_none());
+        assert!(unconfirmed(&vault), "a secret comes first");
     }
 
     #[test]

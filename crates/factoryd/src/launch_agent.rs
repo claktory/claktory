@@ -164,7 +164,7 @@ pub(crate) struct NewSupervisor {
     pub(crate) staged: PathBuf,
 }
 
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     match (std::fs::read(a), std::fs::read(b)) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
@@ -174,7 +174,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// What the supervisor at `program` does, as a number
 /// (`update::SUPERVISOR_VERSION`); 0 for one from before it, which doesn't
 /// answer, or one that can't be run or doesn't answer within 5 s.
-fn supervisor_version(program: &Path) -> u32 {
+pub(crate) fn supervisor_version(program: &Path) -> u32 {
     let Ok(mut child) = Command::new(program)
         .arg("supervisor-version")
         .stdin(std::process::Stdio::null())

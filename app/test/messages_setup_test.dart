@@ -182,6 +182,49 @@ void main() {
     });
   });
 
+  group('a start over that fails says so, though setting up again takes '
+      'frames', () {
+    for (final stale in [true, false]) {
+      testWidgets(stale ? 'a sign-in too old' : 'refused', (tester) async {
+        final worker = FakeWorker();
+        await _first(worker);
+        final ipad = FakeEndpoint(worker, 'matt', 'ipad')..skipSecrets(100);
+        await ipad.e2ee.start();
+        if (stale) {
+          worker.staleSignIn.add('matt/ipad');
+        } else {
+          worker.refuse = (route) => route == 'POST me/keys/rotate'
+              ? Exception('too many new keys today')
+              : null;
+        }
+        // After the refusal, the keys come back slowly.
+        worker.hold = (route) =>
+            route == 'GET keys/matt' &&
+                worker.log.contains('POST me/keys/rotate')
+            ? Future<void>.delayed(const Duration(milliseconds: 300))
+            : null;
+        await _show(tester, ipad.e2ee);
+        await tester.tap(find.text('No other device?'));
+        await _settle(tester);
+        await tester.tap(find.text('Start over'));
+        // Frame by frame, as a screen draws while it waits.
+        for (var frame = 0; frame < 60; frame++) {
+          await tester.pump(const Duration(milliseconds: 16));
+        }
+        await _settle(tester);
+        expect(ipad.e2ee.setup, DmSetup.addThisDevice);
+        expect(
+          find.text('For your security, sign in again to start over.'),
+          stale ? findsOneWidget : findsNothing,
+        );
+        expect(
+          find.text("That didn't work. Try again."),
+          stale ? findsNothing : findsOneWidget,
+        );
+      });
+    }
+  });
+
   testWidgets('the first device sets up, then lists itself', (tester) async {
     final worker = FakeWorker();
     final phone = FakeEndpoint(worker, 'matt', 'phone', name: 'iPhone');

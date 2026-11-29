@@ -616,7 +616,7 @@ async fn run_with_secrets(
     drop(environment);
     drop(files);
     let CheckRun::Ran { code, output } = run else { return run };
-    let redactor = factory.redaction.current().with(&variables);
+    let redactor = factory.redaction_for(agent).current().with(&variables);
     // Cut at the most it reads, its end may be part of a value: that goes.
     let output = if output.len() as u64 >= CHECK_OUTPUT {
         let mut keep = output.len().saturating_sub(redactor.longest());

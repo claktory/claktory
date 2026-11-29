@@ -5,9 +5,12 @@
 #include <flutter/flutter_view_controller.h>
 
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "device_channel.h"
 #include "engine_channel.h"
+#include "links_channel.h"
 #include "network_channel.h"
 #include "notifications_channel.h"
 #include "presence.h"
@@ -20,8 +23,10 @@
 // talks to Windows through (README.md lists them).
 class FlutterWindow : public Win32Window {
  public:
-  // Creates a new FlutterWindow hosting a Flutter view running |project|.
-  explicit FlutterWindow(const flutter::DartProject& project);
+  // Creates a new FlutterWindow hosting a Flutter view running |project|,
+  // opened with |links| (links_channel.h).
+  FlutterWindow(const flutter::DartProject& project,
+                std::vector<std::string> links);
   virtual ~FlutterWindow();
 
  protected:
@@ -34,6 +39,9 @@ class FlutterWindow : public Win32Window {
  private:
   // The project to run.
   flutter::DartProject project_;
+
+  // The links the app was started with, until the links channel takes them.
+  std::vector<std::string> links_;
 
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
@@ -50,6 +58,7 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<SightChannel> sight_channel_;
   std::unique_ptr<SetupChannel> setup_channel_;
   std::unique_ptr<EngineChannel> engine_channel_;
+  std::unique_ptr<LinksChannel> links_channel_;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

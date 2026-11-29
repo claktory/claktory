@@ -34,7 +34,7 @@ pub(crate) mod saved;
 pub(crate) mod signins;
 pub(crate) mod sites;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -89,7 +89,7 @@ CREATE TABLE variables (
     file INTEGER NOT NULL,
     -- The value's last 4 characters, or '' when it's under 12.
     hint TEXT NOT NULL,
-    -- Too short to hide in agents' output (`too_short`).
+    -- How short the value is (`Short`).
     short INTEGER NOT NULL,
     -- Sealed with the secret's key.
     sealed_value BLOB NOT NULL,
@@ -249,15 +249,54 @@ CREATE TABLE browser_accounts (
 /// it and its resolving the secrets (`Vault::arm`).
 const ARMED_MS: i64 = 60_000;
 
-/// Whether a value is too short to hide in agents' output: under
-/// `MIN_TOKEN` bytes once trimmed, as the redactor reads it.
-pub(super) fn too_short(value: &str) -> bool {
-    value.trim_ascii().len() < factory_agent::secrets::MIN_TOKEN
+/// How easily a value is had, kept in `variables.short` as its number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Short {
+    No = 0,
+    /// Under `MIN_TOKEN` bytes once trimmed, as the redactor reads it:
+    /// hidden from no one.
+    Unhidden = 1,
+    /// Easy to guess (`hard_to_guess`): hidden only from agents given it,
+    /// so the others may see it.
+    Guessable = 2,
+    /// Hidden from every agent, but with a pattern that makes it quick to
+    /// find by guessing (`findable_by_guessing`).
+    Findable = 3,
 }
 
-/// The warning for a variable whose value is `too_short`.
-pub(super) fn too_short_warning(variable: &str) -> String {
-    format!("{variable} is too short to hide, so agents may see it if a command prints it.")
+impl Short {
+    pub(super) fn of(value: &str) -> Short {
+        if value.trim_ascii().len() < factory_agent::secrets::MIN_TOKEN {
+            Short::Unhidden
+        } else if !factory_agent::secrets::hard_to_guess(value.as_bytes()) {
+            Short::Guessable
+        } else if factory_agent::secrets::findable_by_guessing(value.as_bytes()) {
+            Short::Findable
+        } else {
+            Short::No
+        }
+    }
+
+    fn stored(stored: i64) -> Short {
+        match stored {
+            0 => Short::No,
+            1 => Short::Unhidden,
+            3 => Short::Findable,
+            _ => Short::Guessable,
+        }
+    }
+
+    /// What the person is told of a variable this easily had.
+    pub(super) fn warning(self, variable: &str) -> Option<String> {
+        match self {
+            Short::No => None,
+            Short::Unhidden => Some(format!("{variable} is too short to hide, so agents may see it if a command prints it.")),
+            Short::Guessable => {
+                Some(format!("{variable} is easy to guess, so agents you haven't given it to may see it if a command prints it."))
+            }
+            Short::Findable => Some(format!("{variable} is easy to guess. Agents won't see it, but an agent could find it out by guessing.")),
+        }
+    }
 }
 /// A value shows its last 4 characters from this many on.
 const HINTED: usize = 12;
@@ -717,8 +756,22 @@ impl Vault {
         self.lock().passphrase_params = Some(params);
     }
 
+    /// Tests: forgets the key, as a restart in locked mode leaves it.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn forget_key(&self) {
+        let mut inner = self.lock();
+        inner.vmk = None;
+        inner.state = None;
+    }
+
     pub(crate) fn exists(&self) -> bool {
         self.lock().db.is_some()
+    }
+
+    /// Whether a vault is kept on disk, read or not: one that couldn't be
+    /// read is still there to look for.
+    pub(crate) fn on_disk(&self) -> bool {
+        self.db_path().exists()
     }
 
     pub(crate) fn is_open(&self) -> bool {
@@ -1089,7 +1142,7 @@ impl Vault {
             let hint = if hidden { String::new() } else { hint(&value.value) };
             db.execute(
                 "INSERT INTO variables (secret, position, name, file, hint, short, sealed_value, binary) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![id, position, value.variable, value.file, hint, too_short(&value.value), sealed, value.binary],
+                params![id, position, value.variable, value.file, hint, Short::of(&value.value) as i64, sealed, value.binary],
             )?;
         }
         Ok(sealed_dek)
@@ -1446,11 +1499,11 @@ impl Vault {
             let mut shorts = Vec::new();
             let mut variables = db.prepare("SELECT name, hint, file, short FROM variables WHERE secret = ?1 ORDER BY position")?;
             for row in variables.query_map([&secret.id], |row| {
-                Ok((v1::SecretVariable { name: row.get(0)?, hint: row.get(1)?, file: row.get(2)? }, row.get::<_, bool>(3)?))
+                Ok((v1::SecretVariable { name: row.get(0)?, hint: row.get(1)?, file: row.get(2)? }, Short::stored(row.get(3)?)))
             })? {
                 let (mut variable, short) = row?;
-                if short {
-                    shorts.push(variable.name.clone());
+                if short != Short::No {
+                    shorts.push((variable.name.clone(), short));
                 }
                 if hides_its_hint(&variable.name) {
                     variable.hint.clear();
@@ -1493,8 +1546,8 @@ impl Vault {
             // Typed only into its sites, a value never reaches an agent's output.
             // A login's username isn't hidden at all (`connections::public_of`).
             if secret.sites.is_empty() || secret.grants.iter().any(|grant| !grant.fill_only) {
-                for name in shorts.iter().filter(|name| secret.sites.is_empty() || *name != logins::USERNAME) {
-                    secret.warnings.push(too_short_warning(name));
+                for (name, short) in shorts.iter().filter(|(name, _)| secret.sites.is_empty() || name != logins::USERNAME) {
+                    secret.warnings.extend(short.warning(name));
                 }
             }
             Self::connection_view(db, &mut secret)?;
@@ -1536,6 +1589,35 @@ impl Vault {
                 crypto::mac_matches(key, &grant_message(&inner.vault_id, secret, agent, *granted, aliases, *fill_only), mac)
             })
             .map(|(_, _, aliases, fill_only)| Grant { aliases: aliases_of(&aliases), fill_only }))
+    }
+
+    /// The names of the secrets `agent` was given for its own use: granted
+    /// to its commands (not only to be filled in), never asking each time
+    /// (until a use is allowed, it hasn't been given), and not a website's
+    /// login, which Claktory types for it. Empty while the vault is locked.
+    pub(crate) fn given(&self, agent: &str) -> BTreeSet<String> {
+        let inner = self.lock();
+        let Ok(key) = Self::grant_key(&inner) else { return BTreeSet::new() };
+        let read = || -> Result<BTreeSet<String>, VaultError> {
+            let rows: Vec<(String, String)> = crate::store::query(
+                Self::db(&inner)?,
+                "SELECT secrets.id, secrets.name FROM grants JOIN secrets ON secrets.id = grants.secret
+                 WHERE grants.agent = ?1 AND secrets.ask = 0 AND secrets.sites = ''",
+                [agent],
+                crate::store::row2,
+            )?;
+            let mut given = BTreeSet::new();
+            for (id, name) in rows {
+                if Self::is_granted(&inner, &key, &id, agent)? {
+                    given.insert(name);
+                }
+            }
+            Ok(given)
+        };
+        read().unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read the secrets an agent was given");
+            BTreeSet::new()
+        })
     }
 
     /// The secrets granted to `agent`, by id, as it's told of them: "Name
@@ -1817,12 +1899,12 @@ impl Vault {
                 // What isn't secret (a region, a login's username) stays readable.
                 let public = connections::public_of(&kind, &meta, sites);
                 let values = Self::values_of(db, &inner.vault_id, vmk, &id)?;
-                // Values kept before `too_short` took its measure are
+                // Values kept before `Short` took its measure are
                 // measured again, now they can be read.
                 for value in &values {
                     db.execute(
                         "UPDATE variables SET short = ?3 WHERE secret = ?1 AND name = ?2 AND short != ?3",
-                        params![id, value.variable, too_short(&value.value)],
+                        params![id, value.variable, Short::of(&value.value) as i64],
                     )?;
                 }
                 for value in values.into_iter().filter(|value| !public.contains(&value.variable)) {
@@ -2171,16 +2253,34 @@ mod tests {
         ] {
             assert!(matches!(vault.create_secret(name, "", &values, ""), Err(VaultError::Invalid(_))), "{name} {values:?}");
         }
-        let id =
-            vault.create_secret("Resend", "Mail.", &[value("RESEND_API_KEY", "re_123456789abcdef"), value("PIN", "123")], "").expect("ok");
+        let id = vault
+            .create_secret(
+                "Resend",
+                "Mail.",
+                &[
+                    value("RESEND_API_KEY", "re_123456789abcdef"),
+                    value("PIN", "123"),
+                    value("CODE", " 4821ab\n"),
+                    value("WORD", "password"),
+                ],
+                "",
+            )
+            .expect("ok");
         assert!(matches!(vault.create_secret("resend", "", &[value("X", "y")], ""), Err(VaultError::Invalid(_))), "names are unique");
         let state = vault.state(|_, _| false);
         let secret = &state.secrets[0];
         assert_eq!(
             secret.variables.iter().map(|variable| (variable.name.as_str(), variable.hint.as_str())).collect::<Vec<_>>(),
-            [("RESEND_API_KEY", "cdef"), ("PIN", "")]
+            [("RESEND_API_KEY", "cdef"), ("PIN", ""), ("CODE", ""), ("WORD", "")]
         );
-        assert_eq!(secret.warnings, ["PIN is too short to hide, so agents may see it if a command prints it."]);
+        assert_eq!(
+            secret.warnings,
+            [
+                "PIN is too short to hide, so agents may see it if a command prints it.",
+                "CODE is easy to guess, so agents you haven't given it to may see it if a command prints it.",
+                "WORD is easy to guess. Agents won't see it, but an agent could find it out by guessing."
+            ]
+        );
         assert_eq!(
             vault.update_secret(&id, "Resend mail", "Mail, again.", Some(&[value("RESEND_API_KEY", "re_new_value_here")])).expect("update"),
             "Resend"

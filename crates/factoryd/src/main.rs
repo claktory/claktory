@@ -1134,6 +1134,9 @@ async fn serve(instance: Instance, handed: Option<factoryd::vault::handoff::Hand
     // On Windows, the supervisor's own copy, when its version went up.
     #[cfg(windows)]
     tokio::spawn(factoryd::windows::supervisor_copy::update(home.clone()));
+    // On Linux, the systemd service's supervisor, the same way.
+    #[cfg(target_os = "linux")]
+    tokio::spawn(factoryd::linux_supervisor::update(home.clone()));
     tracing::info!(%addr, home = %home.root().display(), version = factoryd::update::VERSION, "factoryd listening");
     // SIGTERM (the supervisor stopping, at a restart or shutdown): what's
     // being written is finished first. On Windows, the supervisor's stop

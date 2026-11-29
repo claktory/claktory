@@ -118,9 +118,9 @@ String? updateCheckedText(UpdateCheck check, DateTime now) =>
 
 /// How often Claktory checks for updates, by the computer it runs on: a
 /// Mac's sleep holds checks back, so it checks again when it wakes.
-String updateCadenceText(Workspace workspace) => workspace.os == 'linux'
-    ? 'Claktory checks for updates every 15 minutes.'
-    : 'Claktory checks for updates every 15 minutes and when your Mac wakes.';
+String updateCadenceText(Workspace workspace) => workspace.os == 'macos'
+    ? 'Claktory checks for updates every 15 minutes and when your Mac wakes.'
+    : 'Claktory checks for updates every 15 minutes.';
 
 /// The Version row: the version running here, Check for updates, and the
 /// answer in place under them, with Update when a release is ready. The

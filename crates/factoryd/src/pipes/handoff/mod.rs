@@ -794,9 +794,15 @@ pub(crate) fn submit(factory: &Arc<Factory>, submission: &Submission<'_>) -> Str
         Ok(checked) => checked,
         Err(refusal) => return refused(refusal),
     };
-    if crate::pipes::agents::secrets_in(factory, &checked.text(schema), &[]).is_some() {
-        return refused(schema::Refusal::new("secret"));
-    }
+    // A secret the liaison wasn't given is named to the person alone: the
+    // report is taken as any other and waits for them, so the other side
+    // can't tell which of its guesses is one of the vault's values.
+    let mut ungiven = match crate::pipes::agents::secrets_in(factory, Some(submission.liaison), &checked.text(schema), &[]) {
+        crate::pipes::agents::Scan::Clean => None,
+        crate::pipes::agents::Scan::Secrets(_) => return refused(schema::Refusal::new("secret")),
+        crate::pipes::agents::Scan::Ungiven(secrets) => Some(secrets),
+        crate::pipes::agents::Scan::Locked => return refused(schema::Refusal::new("secrets_locked")),
+    };
     let revised = match submission.revises {
         Some(number) => {
             let found = reports_where(
@@ -805,7 +811,12 @@ pub(crate) fn submit(factory: &Arc<Factory>, submission: &Submission<'_>) -> Str
                 &[&record.id, &number, &submission.liaison.to_owned()],
             );
             match found.into_iter().next() {
-                Some(report) if report.state == "new" && report.read.is_none() && report.revision == forward.revision && report.schema == schema.id => {
+                Some(report)
+                    if matches!(report.state.as_str(), "new" | "waiting")
+                        && report.read.is_none()
+                        && report.revision == forward.revision
+                        && report.schema == schema.id =>
+                {
                     Some(report)
                 }
                 _ => return refused(schema::Refusal::new("cannot_revise")),
@@ -822,10 +833,18 @@ pub(crate) fn submit(factory: &Arc<Factory>, submission: &Submission<'_>) -> Str
         Some(Value::Array(items)) => items.into_iter().filter_map(|item| item.as_str().map(str::to_owned)).collect(),
         _ => Vec::new(),
     };
-    let files = match attachments::take(factory, record, &handles, &files_field, forward.limits, now) {
-        Ok(files) => files,
+    let files = match attachments::take(factory, record, submission.liaison, &handles, &files_field, forward.limits, now) {
+        Ok((files, in_files)) => {
+            ungiven = match (ungiven, in_files) {
+                (Some(text), Some(files)) => Some(format!("{text}, {files}")),
+                (text, files) => text.or(files),
+            };
+            files
+        }
         Err(refusal) => return refused(refusal),
     };
+    let state = if ungiven.is_some() { "waiting" } else { "new" };
+    let held = ungiven.unwrap_or_default();
     let fields = serde_json::to_string(&checked.fields).unwrap_or_default();
     // Reading a report marks no one; the column stays, empty.
     let taint = "{}".to_owned();
@@ -836,9 +855,12 @@ pub(crate) fn submit(factory: &Arc<Factory>, submission: &Submission<'_>) -> Str
         let kept = match &revised {
             Some(report) => db
                 .execute(
-                    "UPDATE pipe_handoff_reports SET fields = ?1, text_bytes = ?2, taint = ?3, after_seq = ?4, received = ?5, delivered = NULL, type_version = ?7
+                    "UPDATE pipe_handoff_reports SET fields = ?1, text_bytes = ?2, taint = ?3, after_seq = ?4, received = ?5, delivered = NULL, type_version = ?7,
+                     state = CASE WHEN ?8 = 'waiting' THEN 'waiting' ELSE state END,
+                     refused_code = CASE WHEN ?8 = 'waiting' THEN 'secret' ELSE refused_code END,
+                     refused_field = CASE WHEN ?8 = 'waiting' THEN ?9 ELSE refused_field END
                      WHERE id = ?6",
-                    params![fields, text_bytes, taint, after_seq, now, report.id, schema.version],
+                    params![fields, text_bytes, taint, after_seq, now, report.id, schema.version, state, held],
                 )
                 .map(|_| (report.id, report.number)),
             None => db
@@ -846,8 +868,8 @@ pub(crate) fn submit(factory: &Arc<Factory>, submission: &Submission<'_>) -> Str
                 .and_then(|number| {
                     db.execute(
                         "INSERT INTO pipe_handoff_reports
-                         (pipe, number, liaison, schema, revision, recipient, fields, text_bytes, token, after_seq, taint, received, state, type_version)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'new', ?13)",
+                         (pipe, number, liaison, schema, revision, recipient, fields, text_bytes, token, after_seq, taint, received, state, type_version, refused_code, refused_field)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                         params![
                             record.id,
                             number,
@@ -861,7 +883,10 @@ pub(crate) fn submit(factory: &Arc<Factory>, submission: &Submission<'_>) -> Str
                             after_seq,
                             taint,
                             now,
-                            schema.version
+                            state,
+                            schema.version,
+                            if held.is_empty() { "" } else { "secret" },
+                            held
                         ],
                     )
                     .map(|_| (db.last_insert_rowid(), number))
@@ -879,7 +904,9 @@ pub(crate) fn submit(factory: &Arc<Factory>, submission: &Submission<'_>) -> Str
     if !files.is_empty() || revised.is_some() {
         attachments::keep(factory, &record.id, id, &files, now);
     }
-    wake::wake(factory, &forward.recipient);
+    if state == "new" {
+        wake::wake(factory, &forward.recipient);
+    }
     factory.broadcast_workspace(&factory.lock());
     format!("accepted #{number}")
 }
@@ -1012,7 +1039,8 @@ pub(crate) fn decide_waiting(factory: &Arc<Factory>, pipe: &str, send: bool) -> 
             .store
             .db()
             .execute(
-                "UPDATE pipe_handoff_reports SET state = 'new', revision = ?2, recipient = ?3, delivered = NULL WHERE pipe = ?1 AND state = 'waiting'",
+                "UPDATE pipe_handoff_reports SET state = 'new', revision = ?2, recipient = ?3, delivered = NULL, refused_code = '', refused_field = ''
+                 WHERE pipe = ?1 AND state = 'waiting'",
                 params![pipe, forward.revision, forward.recipient],
             )
             .map_err(|error| error.to_string())?;

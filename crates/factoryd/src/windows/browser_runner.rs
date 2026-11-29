@@ -17,6 +17,11 @@ pub mod gate;
 
 use std::process::ExitCode;
 
+/// Chrome's flag that refuses every permission a page asks for, with no
+/// prompt, as the runner's Chrome does; errands' tests start a Chrome on
+/// Windows with it too.
+pub(crate) const NO_PROMPTS: &str = "--deny-permission-prompts";
+
 /// `factoryd browser-runner …`: not on Windows.
 pub fn main(_args: &[String]) -> ExitCode {
     eprintln!("Claktory's browser runner runs on Linux only.");

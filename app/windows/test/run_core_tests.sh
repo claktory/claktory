@@ -16,5 +16,6 @@ ${CXX:-c++} -std=c++17 -Wall -Wextra -Werror -Wconversion -Wno-sign-conversion \
   "$runner/core/window_geometry.cpp" \
   "$runner/core/command_line.cpp" \
   "$runner/core/launcher_plan.cpp" \
+  "$runner/core/links.cpp" \
   -o "$out/core_test"
 "$out/core_test"

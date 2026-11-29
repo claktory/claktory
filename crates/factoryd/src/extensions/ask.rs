@@ -400,9 +400,22 @@ struct AskArgs {
 
 /// Records the agent's question, or says why not. The result names it, so
 /// its conversation shows it after the call.
+/// What the person writes on a card, as it's kept and shown: every
+/// secret's value in it hidden, as in their messages.
+fn hidden(factory: &Factory, text: &str) -> String {
+    factory.redaction.redact(text)
+}
+
+/// What `agent` writes on a card, as it's kept and read back: hidden as
+/// its own view hides what it reads, so reading back its words never tells
+/// it which of them is a value it wasn't given.
+fn written(factory: &Factory, agent: &str, text: &str) -> String {
+    factory.redaction_for(agent).redact(text)
+}
+
 fn ask(factory: &Arc<Factory>, agent: &str, args: AskArgs) -> Result<ToolResult, String> {
-    let title = args.title.split_whitespace().collect::<Vec<_>>().join(" ");
-    let body = args.body.trim().to_owned();
+    let title = written(factory, agent, &args.title.split_whitespace().collect::<Vec<_>>().join(" "));
+    let body = written(factory, agent, args.body.trim());
     if title.is_empty() || body.is_empty() {
         return Err("Give a title and a body: what you need, and why. Nothing was asked.".to_owned());
     }
@@ -410,10 +423,15 @@ fn ask(factory: &Arc<Factory>, agent: &str, args: AskArgs) -> Result<ToolResult,
         return Err(format!("The title is a short line (at most {MAX_TITLE} characters); put the rest in the body. Nothing was asked."));
     }
     if let Some(command) = args.command.clone() {
+        // Execute runs exactly what the card shows, so a value in it can't be
+        // hidden: it's refused.
+        if written(factory, agent, &command) != command {
+            return Err("The command holds a secret's value, which a request never shows. Nothing was asked.".to_owned());
+        }
         return ask_to_run(factory, agent, args, &title, &body, &command);
     }
     let steps: Vec<Step> =
-        args.steps.unwrap_or_default().iter().map(|step| Step { text: step.trim().to_owned(), ..Step::default() }).collect();
+        args.steps.unwrap_or_default().iter().map(|step| Step { text: written(factory, agent, step.trim()), ..Step::default() }).collect();
     if !steps.is_empty() {
         if !(MIN_STEPS..=MAX_STEPS).contains(&steps.len()) {
             return Err(format!(
@@ -1378,7 +1396,7 @@ async fn answer_card(factory: &Arc<Factory>, request: &v1::AnswerAsk, device: &s
     // Dismissing, the text is the person's optional comment.
     let state = if dismiss { "dismissed" } else { "answered" };
     // A code card keeps no code: it's in the page now.
-    let answer = if code.is_some() && !dismiss { "" } else { text };
+    let answer = if code.is_some() && !dismiss { String::new() } else { hidden(factory, text) };
     let decided = now_ms();
     // Kept only if nothing answered or changed it meanwhile.
     let claimed = factory.store.db().execute(
@@ -1393,7 +1411,7 @@ async fn answer_card(factory: &Arc<Factory>, request: &v1::AnswerAsk, device: &s
         crate::errands::code::drop_codes(factory, number);
     }
     (ask.state, ask.answer, ask.decided, ask.answer_attachments, ask.replied, ask.awaits) =
-        (state.to_owned(), answer.to_owned(), Some(decided), attachments, request.reply, request.reply);
+        (state.to_owned(), answer, Some(decided), attachments, request.reply, request.reply);
     // Its entry shows the decision, and no longer waits for the person.
     let person = {
         let mut inner = factory.lock();
@@ -1922,7 +1940,16 @@ pub(crate) fn ask_to_approve_with(
     }
     db.execute(
         "INSERT INTO asks (agent, title, body, wants_text, created, state, answer, taint, action, action_description, action_reason) VALUES (?1, ?2, ?3, 0, ?4, 'pending', '', ?5, ?6, ?7, ?8)",
-        params![asker, title, body, now_ms(), taint.as_ref().map(serde_json::Value::to_string), action, description, reason],
+        params![
+            asker,
+            written(factory, asker, title),
+            written(factory, asker, body),
+            now_ms(),
+            taint.as_ref().map(serde_json::Value::to_string),
+            action,
+            description,
+            written(factory, asker, reason)
+        ],
     )
     .map_err(couldnt)?;
     Ok(db.last_insert_rowid().to_string())
@@ -1970,6 +1997,7 @@ pub(crate) fn item_named(factory: &Factory, me: &str, key: &str) -> String {
 /// once, stops counting against new ones, and shows as withdrawn; the item
 /// it was about stays as it was, for the agent to update.
 fn withdraw(factory: &Arc<Factory>, agent: &str, args: WithdrawArgs) -> Result<ToolResult, String> {
+    let args = WithdrawArgs { reason: args.reason.map(|reason| written(factory, agent, &reason)), ..args };
     let person = {
         let inner = factory.lock();
         super::caller(&inner.config, agent)?;
@@ -2177,6 +2205,13 @@ fn restepped(old: &[Step], new: &[String]) -> Result<Vec<Step>, String> {
 /// again in Needs you and nothing notifies the person again. An answer to
 /// the version before is refused (`seen`).
 fn update(factory: &Arc<Factory>, agent: &str, args: UpdateArgs) -> Result<ToolResult, String> {
+    let args = UpdateArgs {
+        title: args.title.map(|title| written(factory, agent, &title)),
+        body: args.body.map(|body| written(factory, agent, &body)),
+        steps: args.steps.map(|steps| steps.iter().map(|step| written(factory, agent, step)).collect()),
+        reason: args.reason.map(|reason| written(factory, agent, &reason)),
+        ..args
+    };
     let person = {
         let inner = factory.lock();
         super::caller(&inner.config, agent)?;
@@ -2380,7 +2415,7 @@ fn resolve(factory: &Arc<Factory>, agent: &str, request: &v1::AnswerAsk, mut ask
     if ask.thread.is_empty() {
         return Err(RequestError::Ask("Only a request talked over with its agent can be resolved: answer or dismiss it.".to_owned()));
     }
-    let comment = request.text.trim().to_owned();
+    let comment = hidden(factory, request.text.trim());
     // Files with it (#511), kept with their comment.
     let attachments = factory.attachments(agent, &request.attachments)?;
     let stored = Some(&attachments).filter(|list| !list.is_empty()).and_then(|list| serde_json::to_string(list).ok());
@@ -2450,6 +2485,13 @@ struct ReplyArgs {
 /// then the agent's), opens again in Needs you as a new version, with a new
 /// title, body or steps if given, and notifies as a new question does.
 fn reply(factory: &Arc<Factory>, agent: &str, args: ReplyArgs) -> Result<ToolResult, String> {
+    let args = ReplyArgs {
+        text: written(factory, agent, &args.text),
+        title: args.title.map(|title| written(factory, agent, &title)),
+        body: args.body.map(|body| written(factory, agent, &body)),
+        steps: args.steps.map(|steps| steps.iter().map(|step| written(factory, agent, step)).collect()),
+        ..args
+    };
     let (person, named) = {
         let inner = factory.lock();
         super::caller(&inner.config, agent)?;
@@ -2797,7 +2839,7 @@ fn step(factory: &Arc<Factory>, agent: &str, request: &v1::AnswerAsk, mut ask: R
     }
     let before = serde_json::to_string(&ask.steps).unwrap_or_default();
     let now = now_ms();
-    let comment = request.text.trim().to_owned();
+    let comment = hidden(factory, request.text.trim());
     // Files with the step (#511), kept on it, and as the card's latest
     // answer, as its comment is, for its agent to answer on.
     let attachments = factory.attachments(agent, &request.attachments)?;
@@ -3201,7 +3243,7 @@ pub(crate) fn change_action(
             "UPDATE asks SET title = ?3, body = ?4, action = ?5, action_description = ?6, action_reason = ?7,
              revision = revision + 1, updated = ?8, update_reason = ?7
              WHERE id = ?1 AND agent = ?2 AND state = 'pending' AND revision = ?9",
-            params![id, agent, title, body, action, description, reason, now_ms(), revision],
+            params![id, agent, written(factory, agent, title), written(factory, agent, body), action, description, written(factory, agent, reason), now_ms(), revision],
         )
         .map_err(|error| format!("Couldn't change it: {error}"))?;
     if changed == 0 {

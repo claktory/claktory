@@ -322,6 +322,50 @@ async fn a_background_task_outlives_whoever_started_it_and_can_be_picked_up_agai
     assert_eq!(done.tail, "late\n");
 }
 
+/// A `sleep 300` in a process group of its own, reaped as soon as it ends.
+#[cfg(unix)]
+fn sleeping_group() -> u32 {
+    use std::os::unix::process::CommandExt;
+    let mut child = std::process::Command::new("sleep").arg("300").process_group(0).spawn().expect("sleep");
+    let pid = child.id();
+    std::thread::spawn(move || child.wait());
+    pid
+}
+
+// A process group as the pid; on Windows a task is its job.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_task_picked_up_again_is_stopped_at_its_deadline_or_at_the_longest_any_task_runs() {
+    use factory_agent::tools::bash::{boot_time_ms, group_alive};
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("time").as_millis() as u64;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("task-1.log");
+    std::fs::write(&log, "serving\n").expect("log");
+    let pid = sleeping_group();
+    let task = factory_agent::Task {
+        id: "task-1".into(),
+        command: "sleep 300".into(),
+        pid,
+        log: log.clone(),
+        started: now - 60_000,
+        folder: Default::default(),
+        deadline: now + 1_000,
+    };
+    let done = tokio::time::timeout(HANG, task.wait_detached(&factory_agent::Redaction::default())).await.expect("stopped in time");
+    assert_eq!(done.status, "stopped at its time limit (1m 01s)");
+    assert!(!group_alive(pid));
+
+    // Recorded before tasks kept their deadline: two hours from its start.
+    let started = now - 7_200_000 - 1_000;
+    if boot_time_ms().is_some_and(|boot| boot < started) {
+        let pid = sleeping_group();
+        let task = factory_agent::Task { id: "task-2".into(), command: "sleep 300".into(), pid, log, started, folder: Default::default(), deadline: 0 };
+        let done = tokio::time::timeout(HANG, task.wait_detached(&factory_agent::Redaction::default())).await.expect("stopped at once");
+        assert_eq!(done.status, "stopped at its time limit (2h 00m)");
+        assert!(!group_alive(pid));
+    }
+}
+
 // A process group as the pid; on Windows a task is its job.
 #[cfg(unix)]
 #[tokio::test]
@@ -338,7 +382,7 @@ async fn a_task_from_before_the_computer_restarted_has_ended_whatever_has_its_pi
     // Its pid is now this test's own process group, which is alive.
     // SAFETY: getpgrp has no preconditions.
     let pid = unsafe { libc::getpgrp() } as u32;
-    let task = factory_agent::Task { id: "task-1".into(), command: "cargo build".into(), pid, log, started: boot - 60_000, folder: Default::default() };
+    let task = factory_agent::Task { id: "task-1".into(), command: "cargo build".into(), pid, log, started: boot - 60_000, folder: Default::default(), deadline: 0 };
     let done = tokio::time::timeout(HANG, task.wait_detached(&factory_agent::Redaction::default())).await.expect("at once");
     assert_eq!((done.status.as_str(), done.seconds), ("the computer restarted", None));
     assert!(done.text().contains("The computer restarted while it ran, which ended it."), "{}", done.text());

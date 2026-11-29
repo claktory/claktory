@@ -271,3 +271,47 @@ async fn after_a_restart_an_agent_hears_once_of_every_task_it_ended() {
         factory_agent::windows::job::stop(pid as u32);
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_task_taken_up_again_after_a_restart_keeps_its_time_limit() {
+    use std::os::unix::process::CommandExt;
+    let dir = temp_dir();
+    let (addr, _old) = start(&dir).await;
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    apply_request(&mut client, &mut view, create_project("Site", &dir.join("site"))).await;
+    apply_request(&mut client, &mut view, create_agent("site", "Builder", "")).await;
+    let args = serde_json::json!({"command": "sleep 300", "run_in_background": true, "timeout": 3600}).to_string();
+    let started = call(&mut client, &mut view, "builder", "bash", &args).await;
+    assert!(started.starts_with("Started task-1"), "{started}");
+    let db = rusqlite::Connection::open(dir.join("home/factory.db")).expect("db");
+    let (pid, started, deadline): (i64, i64, i64) =
+        db.query_row("SELECT pid, started, deadline FROM tasks WHERE task = 'task-1'", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).expect("task-1");
+    assert!((deadline - started - 3_600_000).abs() < 5_000, "{started} {deadline}");
+
+    // Another, started a minute ago with a minute and a second to run,
+    // which this Claktory doesn't watch: the next one takes it up.
+    let mut sleep = std::process::Command::new("sleep").arg("300").process_group(0).spawn().expect("sleep");
+    let other = sleep.id();
+    std::thread::spawn(move || sleep.wait());
+    let log = dir.join("task-2.log");
+    std::fs::write(&log, "").expect("log");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("time").as_millis() as i64;
+    db.execute(
+        "INSERT INTO tasks (agent, task, command, pid, log, started, folder, deadline) VALUES ('builder', 'task-2', 'sleep 300', ?1, ?2, ?3, '', ?4)",
+        rusqlite::params![other, log.to_string_lossy(), now - 60_000, now + 1_000],
+    )
+    .expect("task-2");
+
+    let (_addr, _new) = start(&dir).await;
+    let status = || -> Option<String> { db.query_row("SELECT status FROM tasks WHERE task = 'task-2'", [], |row| row.get(0)).expect("status") };
+    let waited = std::time::Instant::now();
+    while status().is_none() && waited.elapsed() < std::time::Duration::from_secs(30) {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(status().as_deref(), Some("stopped at its time limit (1m 01s)"));
+    assert!(!factory_agent::tools::bash::group_alive(other));
+    // SAFETY: ends the test's own sleep, by its process group.
+    unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+}

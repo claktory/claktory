@@ -335,7 +335,7 @@ void main() {
       findsOneWidget,
     );
     expect(find.text('Make invite'), findsNothing);
-    await tester.tap(find.text('Open pipe'));
+    await tester.tap(find.text('Go to pipe'));
     await settle(tester);
     expect(harness.last.selectPipe.pipeId, 'pipe9');
   });

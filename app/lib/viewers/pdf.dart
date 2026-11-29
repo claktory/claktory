@@ -270,7 +270,7 @@ class _PdfViewerState extends State<PdfViewer> with FileLoading<PdfViewer> {
         'To open PDFs here, update Claktory on the computer it runs on.',
       );
     }
-    final name = path.split('/').last;
+    final name = path.split(RegExp(r'[/\\]')).last;
     String? cached;
     if (cache != null) {
       final kept = await cache.find(path, originalVariant);

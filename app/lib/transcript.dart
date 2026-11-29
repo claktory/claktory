@@ -3135,13 +3135,25 @@ class _UserText extends StatelessWidget {
 /// picture as a thumbnail, any other file as a chip, both opening in a
 /// viewer beside the conversation.
 class SentFiles extends StatelessWidget {
-  const SentFiles(this.files, {super.key});
+  const SentFiles(
+    this.files, {
+    super.key,
+    this.alignment = WrapAlignment.end,
+    this.open = openFile,
+  });
 
   final List<Attachment> files;
 
+  /// At the message's side: the end for the person's own.
+  final WrapAlignment alignment;
+
+  /// Opens a file in a viewer: beside the selected agent's conversation
+  /// unless given, as a pipe's view opens its own in its place.
+  final void Function(BuildContext context, String path) open;
+
   @override
   Widget build(BuildContext context) => Wrap(
-    alignment: WrapAlignment.end,
+    alignment: alignment,
     spacing: Space.xs,
     runSpacing: Space.xs,
     children: [
@@ -3151,11 +3163,11 @@ class SentFiles extends StatelessWidget {
           path: file.path,
           all: [for (final file in files) file.path],
           child: isImageName(file.name)
-              ? _Thumbnail(file)
+              ? _Thumbnail(file, open)
               : AttachmentChip(
                   name: file.name,
                   size: file.size.toInt(),
-                  onOpen: () => openFile(context, file.path),
+                  onOpen: () => open(context, file.path),
                 ),
         ),
     ],
@@ -3263,9 +3275,10 @@ class _LocalPicture extends StatelessWidget {
 /// the whole original, kept on the device for next time. One that
 /// can't be shown is a chip instead.
 class _Thumbnail extends StatefulWidget {
-  const _Thumbnail(this.file);
+  const _Thumbnail(this.file, this.open);
 
   final Attachment file;
+  final void Function(BuildContext context, String path) open;
 
   /// The biggest picture fetched for a thumbnail, where its Claktory
   /// sends the original rather than a preview.
@@ -3366,7 +3379,7 @@ class _ThumbnailState extends State<_Thumbnail> {
   @override
   Widget build(BuildContext context) {
     final file = widget.file;
-    void open() => openFile(context, file.path);
+    void open() => widget.open(context, file.path);
     final chip = AttachmentChip(
       name: file.name,
       size: file.size.toInt(),

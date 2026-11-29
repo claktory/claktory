@@ -107,6 +107,9 @@ pub struct Task {
     pub started: u64,
     /// The folder it started in; empty if unknown.
     pub folder: PathBuf,
+    /// When it's stopped at its time limit, in ms since 1970, however many
+    /// times Claktory restarts meanwhile; 0 if unknown.
+    pub deadline: u64,
 }
 
 impl Task {
@@ -125,21 +128,38 @@ impl Task {
     /// the end of its output.
     /// A task started before the computer last started was ended by its
     /// restart, whatever process has its pid now.
+    /// It's stopped at its deadline, as it would have been had Claktory not
+    /// restarted (one recorded without, at the longest any task may run).
     pub async fn wait_detached(self, redaction: &Redaction) -> Finished {
         if self.recorded_exit().is_none() && started_before_boot(self.started) {
             let mut done = self.finished(RESTARTED.to_owned(), &redaction.current());
             done.seconds = None;
             return done;
         }
+        let deadline = match (self.deadline, self.started) {
+            (0, 0) => None,
+            (0, started) => Some(started + (MAX_BACKGROUND_SECS * 1000.0) as u64),
+            (deadline, _) => Some(deadline),
+        };
+        let mut timed_out = false;
         let mut measured = Instant::now();
         while self.recorded_exit().is_none() && group_alive(self.pid) {
+            if !timed_out && deadline.is_some_and(|deadline| crate::clock::now_ms() >= deadline) {
+                timed_out = true;
+                stop_group(self.pid);
+            }
             sleep(Duration::from_secs(1)).await;
             if measured.elapsed() >= task_logs::CHECK_EVERY {
                 measured = Instant::now();
                 capped(&self).await;
             }
         }
-        self.finished("stopped".to_owned(), &redaction.current())
+        let limit = deadline.map(|deadline| deadline.saturating_sub(self.started) as f64 / 1000.0);
+        let mut done = self.finished("stopped".to_owned(), &redaction.current());
+        if timed_out {
+            done.status = format!("{TIME_LIMIT} ({})", took(limit.unwrap_or_default()));
+        }
+        done
     }
 
     /// Whether this task, which this process no longer watches (it was
@@ -912,9 +932,11 @@ async fn start_background(cwd: &Path, args: BashArgs, background: &Background, i
     let environment = background.with(injected.environment(files.0.as_deref().unwrap_or(cwd))?);
     let (child, pid) = spawn_wrapped(cwd, &args.command, &log, file, &environment, injected.filter(), background.agent())?;
     files.keep();
-    let task = Task { id, command: args.command, pid, log, started: crate::clock::now_ms(), folder: cwd.to_path_buf() };
-    injected.used(&task.command, Some(task.id.clone()), task.started);
     let limit = args.timeout.unwrap_or(BACKGROUND_TIMEOUT_SECS).min(MAX_BACKGROUND_SECS);
+    let started = crate::clock::now_ms();
+    let deadline = started + (limit * 1000.0) as u64;
+    let task = Task { id, command: args.command, pid, log, started, folder: cwd.to_path_buf(), deadline };
+    injected.used(&task.command, Some(task.id.clone()), task.started);
     let started = format!(
         "Started {} in the background ({}). Its output goes to {}. You'll get an event when it finishes; until then, read the log to check on it, or stop it with `{}`. It's stopped if it runs past {}.",
         task.id,
@@ -1089,10 +1111,10 @@ async fn run_logged(
                     kill_armed = true;
                 } else {
                     read_more(&mut reader, &mut decoder, &mut redactor, &mut captured, update)?;
-                    let task = Task { id, command: args.command, pid, log, started, folder: cwd.to_path_buf() };
+                    let task = Task { id, command: args.command, pid, log, started, folder: cwd.to_path_buf(), deadline: 0 };
                     files.keep();
                     injected.used(&task.command, Some(task.id.clone()), started);
-                    return Ok(moved(task, child, &captured, Moved::Timeout(timeout), began, background, injected.redactor.clone()));
+                    return Ok(moved(task, child, so_far(&captured, &redactor), Moved::Timeout(timeout), began, background, injected.redactor.clone()));
                 }
             }
             () = detach.cancelled(), if stopped.is_none() => {
@@ -1103,10 +1125,10 @@ async fn run_logged(
                     kill_armed = true;
                 } else {
                     read_more(&mut reader, &mut decoder, &mut redactor, &mut captured, update)?;
-                    let task = Task { id, command: args.command, pid, log, started, folder: cwd.to_path_buf() };
+                    let task = Task { id, command: args.command, pid, log, started, folder: cwd.to_path_buf(), deadline: 0 };
                     files.keep();
                     injected.used(&task.command, Some(task.id.clone()), started);
-                    return Ok(moved(task, child, &captured, Moved::ForMessage, began, background, injected.redactor.clone()));
+                    return Ok(moved(task, child, so_far(&captured, &redactor), Moved::ForMessage, began, background, injected.redactor.clone()));
                 }
             }
             () = cancel.cancelled(), if stopped.is_none() => {
@@ -1143,7 +1165,7 @@ async fn run_logged(
     }
     drop(files);
     injected.used(&args.command, None, started);
-    let task = Task { id, command: args.command, pid, log, started, folder: cwd.to_path_buf() };
+    let task = Task { id, command: args.command, pid, log, started, folder: cwd.to_path_buf(), deadline: 0 };
     let recorded = task.recorded_exit();
     let _ = std::fs::remove_file(task.status_path());
     let (exit_code, exit_signal) = match recorded {
@@ -1182,22 +1204,29 @@ enum Moved {
 
 /// The command moved to the background: it runs on as a task, and the agent
 /// hears when it ends.
+/// How a command's output ends so far, as it moves to the background. It
+/// goes on in the log: what `stream` holds back isn't shown here, and the
+/// end shown is cut by the same amount whatever it held.
+fn so_far(captured: &Captured, stream: &StreamRedactor) -> String {
+    match &captured.whole {
+        Some(whole) => utf16_tail(stream.stopped(whole), PREVIEW_TAIL).to_owned(),
+        None => stream.stopped(&captured.tail).to_owned(),
+    }
+}
+
 fn moved(
-    task: Task,
+    mut task: Task,
     child: Child,
-    captured: &Captured,
+    so_far: String,
     why: Moved,
     began: std::time::Instant,
     background: &Background,
     redactor: Arc<Redactor>,
 ) -> ToolResult {
     let (id, pid, log) = (task.id.clone(), task.pid, task.log.clone());
+    task.deadline = crate::clock::now_ms() + (MOVED_LIMIT_SECS * 1000.0) as u64;
     (background.started)(&task);
     tokio::spawn(watch(child, task, MOVED_LIMIT_SECS, background.finished.clone(), redactor));
-    let so_far = match &captured.whole {
-        Some(whole) => utf16_tail(whole, PREVIEW_TAIL).to_owned(),
-        None => captured.tail.clone(),
-    };
     let ran = took(began.elapsed().as_secs_f64());
     let (why, advice) = match why {
         Moved::Timeout(timeout) => (

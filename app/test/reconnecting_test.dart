@@ -2,6 +2,7 @@ import 'package:factory_app/agent_view.dart';
 import 'package:factory_app/connection.dart' show ConnectionDialog;
 import 'package:factory_app/connections.dart';
 import 'package:factory_app/rail.dart' show PhoneConnectionWord;
+import 'package:factory_app/setup.dart' show LocalEngine, localEngine;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/tunnel/api/tunnel.dart';
 import 'package:flutter/widgets.dart';
@@ -49,6 +50,27 @@ void main() {
     await tester.pump(const Duration(seconds: 2));
     expect(find.text(reconnectingText(touch: true)), findsNothing);
   });
+
+  for (final engine in [LocalEngine.off, LocalEngine.blocked]) {
+    testWidgets("this computer's own Claktory ${engine.name}: the "
+        "conversation doesn't say it's reconnecting", (tester) async {
+      addTearDown(() => localEngine.value = LocalEngine.running);
+      final harness = Harness(snapshot(selected: 'a1'));
+      harness.backend.transcript.load(Transcript(agentId: 'a1'));
+      await harness.show(tester);
+      await settle(tester);
+
+      localEngine.value = engine;
+      harness.backend.connected.value = false;
+      await tester.pump(const Duration(seconds: 3));
+      expect(find.text(reconnectingText(touch: true)), findsNothing);
+
+      // Started again, a drop is reconnecting as ever.
+      localEngine.value = LocalEngine.running;
+      await tester.pump(const Duration(seconds: 2));
+      expect(find.text(reconnectingText(touch: true)), findsOneWidget);
+    });
+  }
 
   for (final size in [const Size(1200, 900), const Size(393, 852)]) {
     testWidgets("once its tries fail, it says it can't connect and what to "

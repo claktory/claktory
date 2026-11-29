@@ -186,12 +186,15 @@ void main() {
       findsOneWidget,
     );
 
-    await harness.apply(tester, workspace.deepCopy()..os = 'linux');
-    await settle(tester);
-    expect(
-      find.text('Claktory checks for updates every 15 minutes.'),
-      findsOneWidget,
-    );
+    for (final os in ['linux', 'windows']) {
+      await harness.apply(tester, workspace.deepCopy()..os = os);
+      await settle(tester);
+      expect(
+        find.text('Claktory checks for updates every 15 minutes.'),
+        findsOneWidget,
+        reason: os,
+      );
+    }
   });
 
   testWidgets('back at the front after 15 minutes away, the Claktory is '

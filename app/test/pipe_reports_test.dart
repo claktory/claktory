@@ -354,6 +354,55 @@ void main() {
     expect(find.text('Yes'), findsOneWidget);
   });
 
+  testWidgets('reports waiting because they hold secrets of yours their '
+      'agent was never given name them beside Send and Discard, found past '
+      'the newest page', (tester) async {
+    final pipe = _pipe(counts: PipeReportCounts(today: 60, waiting: 3));
+    PipeReport holding(int id, String secrets) => _report(
+      id,
+      'Keys',
+      state: PipeReportState.PIPE_REPORT_STATE_WAITING,
+      refused: 'secret',
+    )..refusedField = secrets;
+    final harness = Harness(_workspace(pipe: pipe, selectedPipe: 'pipe1'))
+      ..backend.pipeReports = [
+        for (var id = 100; id > 40; id--) _report(id, 'Report $id'),
+        holding(9, 'AWS, PIN'),
+        holding(8, 'PIN'),
+        _report(7, 'Moved', state: PipeReportState.PIPE_REPORT_STATE_WAITING),
+      ];
+    await harness.show(tester, size: const Size(1200, 900));
+    harness.backend.pipeChat.load(PipeTranscript(pipeId: 'pipe1'));
+    await settle(tester);
+    await settle(tester);
+
+    expect(
+      find.text(
+        '1 report is waiting because where they go changed. 2 reports are '
+        'waiting because they hold your secrets AWS and PIN.',
+      ),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('Send to Ingrid'));
+    await settle(tester);
+    expect(harness.last.decidePipeReports.send, isTrue);
+
+    expect(
+      waitingReportsText(1, [holding(9, 'AWS')]),
+      '1 report is waiting because it holds your secret AWS.',
+    );
+    expect(
+      reportStateText(holding(9, 'AWS, PIN')),
+      'Holds your secrets AWS and PIN',
+    );
+    expect(
+      reportStateText(
+        _report(7, '', state: PipeReportState.PIPE_REPORT_STATE_WAITING),
+      ),
+      'Waiting for you',
+    );
+  });
+
   testWidgets("a report's attachments show by Claktory's name and size; an "
       'image is read through Claktory, any other file never', (tester) async {
     final harness = await show(tester, _workspace());
@@ -651,6 +700,7 @@ void main() {
       ('type', '', 'Not forwarded: this pipe doesn’t forward this report type'),
       ('out_of_range', 'votes', 'Not forwarded: votes out of range'),
       ('date', 'due', 'Not forwarded: due not a real day'),
+      ('secrets_locked', '', 'Not forwarded: your secrets were locked'),
       ('nonsense', '', 'Not forwarded'),
     ]) {
       expect(reportRefusedText(code, field: field), text);

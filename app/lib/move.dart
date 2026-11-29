@@ -1159,32 +1159,39 @@ class _FloatingConfirm extends StatelessWidget {
     );
     // On a phone or iPad at the foot, over the message box, as an action
     // sheet: the header (its menu, its drawer) and the banners under it
-    // stay in reach. On a Mac under the title bar.
+    // stay in reach. On a Mac under the title bar. Taller than the screen
+    // (large text), it scrolls, its heading first, rather than running off
+    // the top.
     if (touch) {
       return Positioned(
         left: 0,
         right: 0,
+        top: 0,
         bottom: MediaQuery.viewInsetsOf(context).bottom,
         child: SafeArea(
-          top: false,
-          child: Padding(padding: const EdgeInsets.all(Space.s), child: card),
+          child: Padding(
+            padding: const EdgeInsets.all(Space.s),
+            child: Align(
+              alignment: Alignment.bottomCenter,
+              child: SingleChildScrollView(child: card),
+            ),
+          ),
         ),
       );
     }
-    return Positioned(
-      left: 0,
-      right: 0,
-      top: 0,
+    return Positioned.fill(
       child: SafeArea(
-        bottom: false,
         child: Padding(
           padding: const EdgeInsets.fromLTRB(
             Space.s,
             titleBarHeight + Space.s,
             Space.s,
-            0,
+            Space.s,
           ),
-          child: card,
+          child: Align(
+            alignment: Alignment.topCenter,
+            child: SingleChildScrollView(child: card),
+          ),
         ),
       ),
     );

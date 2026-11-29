@@ -1036,6 +1036,11 @@ class E2ee extends ChangeNotifier {
   /// What went wrong last, for the log and a failure's detail.
   String problem = '';
 
+  /// Why the last [startNewKey] stopped, until the next: kept here, since
+  /// setting up again after it shows other screens meanwhile, and the
+  /// person must still see why.
+  DmStartOverStop? startOverStop;
+
   DmDevice? _device;
 
   /// The store, once open.
@@ -1483,9 +1488,12 @@ class E2ee extends ChangeNotifier {
   /// devices under the old key (Ghiaccio, Fugo). Its old messages aren't
   /// here; friends see the key changed. Null once done.
   Future<DmStartOverStop?> startNewKey() async {
+    startOverStop = null;
     final device = _device;
     if (device == null || setup != DmSetup.addThisDevice) {
-      return DmStartOverStop.failed;
+      startOverStop = DmStartOverStop.failed;
+      _notify();
+      return startOverStop;
     }
     _dropOffer();
     final identity = await _newSecret();
@@ -1513,18 +1521,21 @@ class E2ee extends ChangeNotifier {
     } catch (error) {
       // Not made: back to waiting to be added, with nothing kept.
       problem = '$error';
+      startOverStop =
+          error is UserAppError && error.problem == UserAppProblem.signInAgain
+          ? DmStartOverStop.signInAgain
+          : DmStartOverStop.failed;
       await keys.delete(DmKeyName.identity);
       await _forgetStore();
       await start();
-      return error is UserAppError &&
-              error.problem == UserAppProblem.signInAgain
-          ? DmStartOverStop.signInAgain
-          : DmStartOverStop.failed;
+      return startOverStop;
     } finally {
       identity.fillRange(0, identity.length, 0);
     }
     // What stopped an earlier try (a sign-in too old) no longer stands.
     problem = '';
+    // Its Claktory enrolls again under the new key.
+    _linkedMs = -1;
     try {
       await _topUpKeyPackages(force: true);
       _set(DmSetup.ready);
@@ -5925,6 +5936,7 @@ class E2ee extends ChangeNotifier {
       agentName: _oneLine(text('agent_name'), 64),
       text: content.text ?? '',
       clientMessageId: content.clientMessageId,
+      holdsSecrets: _oneLine(text('holds_secrets'), 256),
     );
   }
 
@@ -5942,11 +5954,16 @@ class E2ee extends ChangeNotifier {
       digest: draft.draftDigest,
     );
     if (content == null) return null;
-    if (_extra(content)['conversation_id'] != conversation) return null;
+    final extra = _extra(content);
+    if (extra['conversation_id'] != conversation) return null;
     return draft.opened(
       claktoryId: draft.claktoryId,
       agentName: _oneLine(content.byAgent?.name ?? '', 64),
       text: content.text ?? '',
+      holdsSecrets: switch (extra['holds_secrets']) {
+        final String names => _oneLine(names, 256),
+        _ => '',
+      },
     );
   }
 

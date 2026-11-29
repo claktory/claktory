@@ -20,6 +20,7 @@ import 'forms.dart' show FormFrame;
 import 'identity.dart';
 import 'mobile/drawer.dart' show largeText;
 import 'mobile/metrics.dart';
+import 'people/review_view.dart' show holdsSecretsText;
 import 'pipe_timeline.dart' show pipeLiaison;
 import 'pipes.dart' show PortalGlyph;
 import 'report_types.dart';
@@ -99,6 +100,30 @@ ReportValue? _titleValue(PipeReport report, ReportSchema? schema) {
   return null;
 }
 
+/// Why [count] reports wait for the person, from those of them found
+/// ([found]): where they go changed, or they hold secrets of the person's
+/// that the agent who wrote them wasn't given, named.
+String waitingReportsText(int count, Iterable<PipeReport> found) {
+  final holding = [
+    for (final report in found)
+      if (report.refusedCode == 'secret') report,
+  ];
+  final secrets = {
+    for (final report in holding)
+      for (final name in report.refusedField.split(','))
+        if (name.trim().isNotEmpty) name.trim(),
+  };
+  final yours = holdsSecretsText(secrets.join(',')).replaceFirst('Holds ', '');
+  final moved = count - holding.length;
+  String some(int n) => n == 1 ? '1 report is' : '$n reports are';
+  return [
+    if (moved > 0) '${some(moved)} waiting because where they go changed.',
+    if (holding.isNotEmpty)
+      '${some(holding.length)} waiting because '
+          '${holding.length == 1 ? 'it holds' : 'they hold'} $yours.',
+  ].join(' ');
+}
+
 /// A report's title: its own, or its kind's first text field's first
 /// line, or its number.
 String reportTitle(PipeReport report, {ReportSchema? schema}) =>
@@ -122,6 +147,7 @@ String reportRefusedText(String code, {String field = ''}) {
     'too_large' => 'an attachment over 2 MB',
     'no_forward' => 'this pipe forwards reports to no one',
     'type' => 'this pipe doesn’t forward this report type',
+    'secrets_locked' => 'your secrets were locked',
     'out_of_range' =>
       field.isEmpty ? 'a number out of range' : '$field out of range',
     'date' => field.isEmpty ? 'not a real day' : '$field not a real day',
@@ -155,7 +181,10 @@ String reportStateText(
         ? ''
         : _fieldWord(report.refusedField, schema),
   ),
-  PipeReportState.PIPE_REPORT_STATE_WAITING => 'Waiting for you',
+  PipeReportState.PIPE_REPORT_STATE_WAITING =>
+    report.refusedCode == 'secret' && report.refusedField.isNotEmpty
+        ? holdsSecretsText(report.refusedField)
+        : 'Waiting for you',
   PipeReportState.PIPE_REPORT_STATE_DISCARDED => 'Discarded',
   _ => 'New',
 };
@@ -651,6 +680,9 @@ class PipeReportsStrip extends StatefulWidget {
 class _PipeReportsStripState extends State<PipeReportsStrip> {
   List<PipeReport> _latest = const [];
 
+  /// The reports waiting for the person, as far as they were found.
+  List<PipeReport> _waiting = const [];
+
   /// The kinds' versions [_latest] were written in, no longer current.
   List<ReportSchema> _older = const [];
   var _busy = false;
@@ -685,19 +717,45 @@ class _PipeReportsStripState extends State<PipeReportsStrip> {
   Future<void> _load() async {
     if (!mounted || !_shown) return;
     final asked = ++_asked;
+    final backend = AppScope.of(context);
     try {
-      final page = await AppScope.of(context)
-          .listPipeReports(ListPipeReports(pipeId: widget.pipe.id, limit: 3));
+      final page = await backend.listPipeReports(
+        ListPipeReports(pipeId: widget.pipe.id, limit: 3),
+      );
+      final waiting = widget.pipe.reports.waiting > 0
+          ? await _waitingReports(backend, widget.pipe.reports.waiting)
+          : const <PipeReport>[];
       if (mounted && asked == _asked) {
         setState(() {
           _latest = page.reports;
           _older = page.schemas;
+          _waiting = waiting;
           _error = null;
         });
       }
     } on RequestFailure catch (failure) {
       if (mounted && asked == _asked) setState(() => _error = failure.message);
     }
+  }
+
+  /// The pipe's [count] reports waiting, newest first: read a page at a
+  /// time until all are found, at most 200 reports back.
+  Future<List<PipeReport>> _waitingReports(Backend backend, int count) async {
+    final found = <PipeReport>[];
+    var before = Int64.ZERO;
+    for (var page = 0; page < 4 && found.length < count; page++) {
+      final got = await backend.listPipeReports(
+        ListPipeReports(pipeId: widget.pipe.id, beforeId: before, limit: 50),
+      );
+      found.addAll(
+        got.reports.where(
+          (report) => report.state == PipeReportState.PIPE_REPORT_STATE_WAITING,
+        ),
+      );
+      if (!got.more || got.reports.isEmpty) break;
+      before = got.reports.last.id;
+    }
+    return found;
   }
 
   Future<void> _decide({required bool send}) async {
@@ -795,9 +853,7 @@ class _PipeReportsStripState extends State<PipeReportsStrip> {
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     Text(
-                      '${counts.waiting} '
-                      '${counts.waiting == 1 ? 'report is' : 'reports are'} '
-                      'waiting because where they go changed.',
+                      waitingReportsText(counts.waiting, _waiting),
                       style: type.body.copyWith(color: palette.text),
                     ),
                     // Sending them on or not is the person's.

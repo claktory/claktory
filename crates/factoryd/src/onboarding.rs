@@ -34,6 +34,26 @@ pub(crate) const SCHEMA: &str = "
 CREATE TABLE onboarding (step TEXT PRIMARY KEY, state TEXT NOT NULL);
 ";
 
+pub(crate) const FIRST_START: &str = "
+-- When this Claktory first started, in ms since 1970: 0 for one whose
+-- agents had worked before it was kept. Its first day belongs to its
+-- first tasks: chores and news wait (crate::onboarding::first_day_over).
+CREATE TABLE first_start (started_ms INTEGER NOT NULL);
+INSERT INTO first_start (started_ms)
+SELECT CASE WHEN EXISTS (SELECT 1 FROM runs) OR EXISTS (SELECT 1 FROM messages) THEN 0
+            ELSE CAST(strftime('%s', 'now') AS INTEGER) * 1000 END;
+";
+
+/// How long a new Claktory's first day lasts.
+pub(crate) const FIRST_DAY_MS: i64 = 24 * 3600 * 1000;
+
+/// Whether this Claktory's first day is over at `now_ms`: true when
+/// factory.db can't say, rather than holding things back for ever.
+pub(crate) fn first_day_over(store: &Store, now_ms: i64) -> bool {
+    let started: rusqlite::Result<i64> = store.db().query_row("SELECT started_ms FROM first_start", [], |row| row.get(0));
+    started.map_or(true, |started| now_ms >= started.saturating_add(FIRST_DAY_MS))
+}
+
 /// The model Rivet moves to when the first model available is a provider's
 /// and its own can't run, by provider; otherwise the provider's first.
 const PREFERRED: &[&str] =
@@ -190,12 +210,45 @@ async fn model_connected(factory: &Arc<Factory>) {
     let mut text = format!(
         "{person_capitalized} just set up Claktory and connected {connected}. Greet them in two sentences, and ask what they want their agents to do first."
     );
-    if let Some(name) = moved {
+    if let Some(name) = &moved {
         text.push_str(&format!(
             " You run on {name} now, since your model before couldn't run on what {person} connected; {person} can change it in your settings."
+        ));
+    }
+    let running = factory.lock().config.agents.iter().find(|agent| agent.id == rivet).map(|agent| agent.model.clone());
+    if let Some(running) = running
+        && let Some((provider, _)) = running.split_once('/')
+        && crate::upgrades::bills_per_use(&providers, provider)
+    {
+        let name = models.iter().find(|candidate| candidate.id == running).map_or(running.as_str(), |found| found.name.as_str());
+        let provider_name = providers.iter().find(|known| known.id == provider).map_or(provider, |known| known.name.as_str());
+        text.push_str(&format!(
+            " {provider_name} bills {person} for each use of its models. So add one plain line to your greeting: you run on {name}, which {provider_name} bills per use, and {person} can choose another model by clicking {name} at the top of your conversation."
         ));
     }
     let summary = format!("{person_capitalized} connected a model");
     let event = host_event(summary);
     factory.deliver_event(&rivet, text, event);
+}
+
+/// How often a vault made since Claktory started is looked for.
+const VAULT_LOOK: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// Asks the person to save the recovery key a day after setup made it,
+/// unless a secret asked first: every device sees Needs you change then.
+pub(crate) async fn recovery_key_day(factory: Weak<Factory>) {
+    loop {
+        let Some(strong) = factory.upgrade() else { return };
+        let asked_from = strong.vault.recovery_asked_from();
+        let wait = asked_from.map_or(VAULT_LOOK, |at| {
+            std::time::Duration::from_millis(u64::try_from(at - crate::transcript::now_ms()).unwrap_or(0)).min(VAULT_LOOK)
+        });
+        drop(strong);
+        tokio::time::sleep(wait).await;
+        let Some(strong) = factory.upgrade() else { return };
+        if asked_from.is_some() && strong.vault.recovery_asked_from().is_none() {
+            strong.vault.recovery_day_over();
+            strong.broadcast_workspace(&strong.lock());
+        }
+    }
 }

@@ -5,7 +5,8 @@
 //! - PROC_THREAD_ATTRIBUTE_JOB_LIST: the process is in its job as it's
 //!   created, so nothing it runs is ever outside it, even for an instant.
 //! - PROC_THREAD_ATTRIBUTE_HANDLE_LIST: it inherits only the handles named
-//!   here, its stdin, stdout and stderr, never one of the backend's (its
+//!   here, its stdin, stdout and stderr and a read-only handle to its own
+//!   job (`Job::keeper`), never one of the backend's (its
 //!   database, the vault's handoff, the tunnel's sockets), whatever else
 //!   happens to be inheritable in this process at that moment.
 //!
@@ -76,7 +77,9 @@ pub fn spawn(command: Command<'_>) -> std::io::Result<(Child, u32)> {
     };
     let stdout_raw = stdout.as_raw_handle();
     let stderr_raw = stderr.as_ref().map_or(stdout_raw, AsRawHandle::as_raw_handle);
-    let mut handles: Vec<HANDLE> = vec![stdin.as_raw_handle(), stdout_raw];
+    // The command keeps its job's name alive past this backend (`Job::keeper`).
+    let keeper = job.keeper()?;
+    let mut handles: Vec<HANDLE> = vec![stdin.as_raw_handle(), stdout_raw, keeper.as_raw_handle()];
     if stderr_raw != stdout_raw {
         handles.push(stderr_raw);
     }
@@ -117,7 +120,7 @@ pub fn spawn(command: Command<'_>) -> std::io::Result<(Child, u32)> {
     })?;
     drop(attributes);
     // The child has its own copies now.
-    drop((stdin, stdout, stderr));
+    drop((stdin, stdout, stderr, keeper));
     // SAFETY: fresh handles CreateProcessW gave us.
     let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
     // SAFETY: as above; the thread's handle isn't needed.

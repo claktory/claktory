@@ -767,3 +767,39 @@ async fn a_quarantined_member_sends_no_alert() {
     assert!(!said.starts_with("Sent") && !said.starts_with("Not"), "{said}");
     assert!(notes.is_empty() && view.workspace.alerts.is_empty(), "{notes:?}");
 }
+
+/// An agent's alert holding a secret's value (written in an encoding the
+/// person's message to it didn't show) has the value hidden in Needs you,
+/// as kept, and on the lock screen.
+#[tokio::test]
+async fn a_value_in_an_alert_is_hidden_in_needs_you_and_the_notification() {
+    const VALUE: &str = "QZJ7wvq3KpL9mRt2YbNH";
+    let (dir, _factory, mut client, mut view) = setup(v1::DeviceKind::Desktop).await;
+    let secret = v1::CreateSecret {
+        name: "AWS".into(),
+        entries: vec![v1::SecretEntry { variable: "AWS_SECRET".into(), value: VALUE.into(), file: false }],
+        ..Default::default()
+    };
+    apply_request(&mut client, &mut view, client_message::Body::CreateSecret(secret)).await;
+    let mut notes = Vec::new();
+    let escaped = format!(r#"call notify_person {{"title": "Key \u0051{rest}", "text": "It's \u0051{rest}."}}"#, rest = &VALUE[1..]);
+    let said = run(&mut client, &mut view, &mut notes, "builder", &escaped).await;
+    let shown: Vec<String> = view.workspace.alerts.iter().map(|alert| format!("{} {}", alert.title, alert.text)).collect();
+    let db = rusqlite::Connection::open(crate::common::home(&dir).db_path()).expect("factory.db");
+    let kept: Vec<String> = db
+        .prepare("SELECT title || ' ' || text FROM alerts")
+        .expect("alerts")
+        .query_map([], |row| row.get(0))
+        .expect("rows")
+        .collect::<rusqlite::Result<_>>()
+        .expect("read");
+
+    assert!(said.starts_with("Sent"), "{said}");
+    assert!(!shown.is_empty() && !kept.is_empty() && !notes.is_empty(), "no alert: {said}");
+    assert!(shown.iter().all(|alert| !alert.contains(VALUE)), "Needs you shows the value: {shown:?}");
+    assert!(kept.iter().all(|alert| !alert.contains(VALUE)), "the alert keeps the value: {kept:?}");
+    assert!(
+        notes.iter().all(|note| !note.title.contains(VALUE) && !note.body.contains(VALUE)),
+        "the notification shows the value: {notes:?}"
+    );
+}

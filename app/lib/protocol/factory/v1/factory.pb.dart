@@ -297,6 +297,7 @@ enum ClientMessage_Body {
   diffReviewFile,
   setFocusLayout,
   setBrowserHours,
+  resolveAgentPaths,
   notSet
 }
 
@@ -578,6 +579,7 @@ class ClientMessage extends $pb.GeneratedMessage {
     DiffReviewFile? diffReviewFile,
     SetFocusLayout? setFocusLayout,
     SetBrowserHours? setBrowserHours,
+    ResolveAgentPaths? resolveAgentPaths,
   }) {
     final result = ClientMessage._();
     if (id != null) result.id = id;
@@ -897,6 +899,7 @@ class ClientMessage extends $pb.GeneratedMessage {
     if (diffReviewFile != null) result.diffReviewFile = diffReviewFile;
     if (setFocusLayout != null) result.setFocusLayout = setFocusLayout;
     if (setBrowserHours != null) result.setBrowserHours = setBrowserHours;
+    if (resolveAgentPaths != null) result.resolveAgentPaths = resolveAgentPaths;
     return result;
   }
 
@@ -1186,6 +1189,7 @@ class ClientMessage extends $pb.GeneratedMessage {
     286: ClientMessage_Body.diffReviewFile,
     287: ClientMessage_Body.setFocusLayout,
     288: ClientMessage_Body.setBrowserHours,
+    289: ClientMessage_Body.resolveAgentPaths,
     0: ClientMessage_Body.notSet
   };
   static final $pb.BuilderInfo _i = $pb.BuilderInfo(
@@ -1467,7 +1471,8 @@ class ClientMessage extends $pb.GeneratedMessage {
       285,
       286,
       287,
-      288
+      288,
+      289
     ])
     ..a<$fixnum.Int64>(1, _omitFieldNames ? '' : 'id', $pb.PbFieldType.OU6,
         defaultOrMaker: $fixnum.Int64.ZERO)
@@ -2045,6 +2050,8 @@ class ClientMessage extends $pb.GeneratedMessage {
         subBuilder: SetFocusLayout.$_createMessage)
     ..aOM<SetBrowserHours>(288, _omitFieldNames ? '' : 'setBrowserHours',
         subBuilder: SetBrowserHours.$_createMessage)
+    ..aOM<ResolveAgentPaths>(289, _omitFieldNames ? '' : 'resolveAgentPaths',
+        subBuilder: ResolveAgentPaths.$_createMessage)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -2344,6 +2351,7 @@ class ClientMessage extends $pb.GeneratedMessage {
   @$pb.TagNumber(286)
   @$pb.TagNumber(287)
   @$pb.TagNumber(288)
+  @$pb.TagNumber(289)
   ClientMessage_Body whichBody() => _ClientMessage_BodyByTag[$_whichOneof(0)]!;
   @$pb.TagNumber(2)
   @$pb.TagNumber(3)
@@ -2620,6 +2628,7 @@ class ClientMessage extends $pb.GeneratedMessage {
   @$pb.TagNumber(286)
   @$pb.TagNumber(287)
   @$pb.TagNumber(288)
+  @$pb.TagNumber(289)
   void clearBody() => $_clearField($_whichOneof(0));
 
   @$pb.TagNumber(1)
@@ -5912,6 +5921,19 @@ class ClientMessage extends $pb.GeneratedMessage {
   void clearSetBrowserHours() => $_clearField(288);
   @$pb.TagNumber(288)
   SetBrowserHours ensureSetBrowserHours() => $_ensure(275);
+
+  /// Which paths an agent wrote (in its words, or a card's text) are files,
+  /// to show them as links. Answered to the asker only with AgentPaths.
+  @$pb.TagNumber(289)
+  ResolveAgentPaths get resolveAgentPaths => $_getN(276);
+  @$pb.TagNumber(289)
+  set resolveAgentPaths(ResolveAgentPaths value) => $_setField(289, value);
+  @$pb.TagNumber(289)
+  $core.bool hasResolveAgentPaths() => $_has(276);
+  @$pb.TagNumber(289)
+  void clearResolveAgentPaths() => $_clearField(289);
+  @$pb.TagNumber(289)
+  ResolveAgentPaths ensureResolveAgentPaths() => $_ensure(276);
 }
 
 /// Reads each place (ProtectedPlace.root; others are skipped) now, and keeps
@@ -7909,6 +7931,7 @@ enum ServerMessage_Body {
   agentTabViewEnded,
   agentTabNote,
   reviewFileDiff,
+  agentPaths,
   notSet
 }
 
@@ -8014,6 +8037,7 @@ class ServerMessage extends $pb.GeneratedMessage {
     AgentTabViewEnded? agentTabViewEnded,
     AgentTabNote? agentTabNote,
     ReviewFileDiff? reviewFileDiff,
+    AgentPaths? agentPaths,
   }) {
     final result = ServerMessage._();
     if (replyTo != null) result.replyTo = replyTo;
@@ -8124,6 +8148,7 @@ class ServerMessage extends $pb.GeneratedMessage {
     if (agentTabViewEnded != null) result.agentTabViewEnded = agentTabViewEnded;
     if (agentTabNote != null) result.agentTabNote = agentTabNote;
     if (reviewFileDiff != null) result.reviewFileDiff = reviewFileDiff;
+    if (agentPaths != null) result.agentPaths = agentPaths;
     return result;
   }
 
@@ -8233,6 +8258,7 @@ class ServerMessage extends $pb.GeneratedMessage {
     102: ServerMessage_Body.agentTabViewEnded,
     103: ServerMessage_Body.agentTabNote,
     104: ServerMessage_Body.reviewFileDiff,
+    105: ServerMessage_Body.agentPaths,
     0: ServerMessage_Body.notSet
   };
   static final $pb.BuilderInfo _i = $pb.BuilderInfo(
@@ -8334,7 +8360,8 @@ class ServerMessage extends $pb.GeneratedMessage {
       101,
       102,
       103,
-      104
+      104,
+      105
     ])
     ..a<$fixnum.Int64>(1, _omitFieldNames ? '' : 'replyTo', $pb.PbFieldType.OU6,
         defaultOrMaker: $fixnum.Int64.ZERO)
@@ -8534,6 +8561,8 @@ class ServerMessage extends $pb.GeneratedMessage {
         subBuilder: AgentTabNote.$_createMessage)
     ..aOM<ReviewFileDiff>(104, _omitFieldNames ? '' : 'reviewFileDiff',
         subBuilder: ReviewFileDiff.$_createMessage)
+    ..aOM<AgentPaths>(105, _omitFieldNames ? '' : 'agentPaths',
+        subBuilder: AgentPaths.$_createMessage)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -8653,6 +8682,7 @@ class ServerMessage extends $pb.GeneratedMessage {
   @$pb.TagNumber(102)
   @$pb.TagNumber(103)
   @$pb.TagNumber(104)
+  @$pb.TagNumber(105)
   ServerMessage_Body whichBody() => _ServerMessage_BodyByTag[$_whichOneof(0)]!;
   @$pb.TagNumber(2)
   @$pb.TagNumber(3)
@@ -8749,6 +8779,7 @@ class ServerMessage extends $pb.GeneratedMessage {
   @$pb.TagNumber(102)
   @$pb.TagNumber(103)
   @$pb.TagNumber(104)
+  @$pb.TagNumber(105)
   void clearBody() => $_clearField($_whichOneof(0));
 
   @$pb.TagNumber(1)
@@ -9967,6 +9998,18 @@ class ServerMessage extends $pb.GeneratedMessage {
   void clearReviewFileDiff() => $_clearField(104);
   @$pb.TagNumber(104)
   ReviewFileDiff ensureReviewFileDiff() => $_ensure(99);
+
+  /// The answer to ResolveAgentPaths.
+  @$pb.TagNumber(105)
+  AgentPaths get agentPaths => $_getN(100);
+  @$pb.TagNumber(105)
+  set agentPaths(AgentPaths value) => $_setField(105, value);
+  @$pb.TagNumber(105)
+  $core.bool hasAgentPaths() => $_has(100);
+  @$pb.TagNumber(105)
+  void clearAgentPaths() => $_clearField(105);
+  @$pb.TagNumber(105)
+  AgentPaths ensureAgentPaths() => $_ensure(100);
 }
 
 class Hello extends $pb.GeneratedMessage {
@@ -17616,6 +17659,219 @@ class RunCommand extends $pb.GeneratedMessage {
   void clearArgs() => $_clearField(3);
 }
 
+/// Which of these paths an agent wrote are there, and whether each is a
+/// file or a folder, each resolved as the agent's own file tools would: from
+/// the folder it works in, from the home folder ("~/notes.md"), or absolute.
+/// At most 200 paths; past that, the rest aren't looked at. Answered to the
+/// asker only with AgentPaths, or Error for an agent that doesn't exist.
+class ResolveAgentPaths extends $pb.GeneratedMessage {
+  factory ResolveAgentPaths({
+    $core.String? agentId,
+    $core.Iterable<$core.String>? paths,
+  }) {
+    final result = ResolveAgentPaths._();
+    if (agentId != null) result.agentId = agentId;
+    if (paths != null) result.paths.addAll(paths);
+    return result;
+  }
+
+  ResolveAgentPaths._();
+
+  factory ResolveAgentPaths.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      ResolveAgentPaths()..mergeFromBuffer(data, registry);
+  factory ResolveAgentPaths.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      ResolveAgentPaths()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'ResolveAgentPaths',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'factory.v1'),
+      createEmptyInstance: ResolveAgentPaths.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'agentId')
+    ..pPS(2, _omitFieldNames ? '' : 'paths')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ResolveAgentPaths clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  ResolveAgentPaths copyWith(void Function(ResolveAgentPaths) updates) =>
+      super.copyWith((message) => updates(message as ResolveAgentPaths))
+          as ResolveAgentPaths;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use ResolveAgentPaths() / ResolveAgentPaths.new instead')
+  static ResolveAgentPaths create() => ResolveAgentPaths._();
+  static $pb.GeneratedMessage $_createMessage() => ResolveAgentPaths._();
+  @$core.override
+  ResolveAgentPaths createEmptyInstance() => ResolveAgentPaths._();
+  @$core.pragma('dart2js:noInline')
+  static ResolveAgentPaths getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<ResolveAgentPaths>(
+          ResolveAgentPaths.$_createMessage);
+  static ResolveAgentPaths? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.String get agentId => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set agentId($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasAgentId() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearAgentId() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  $pb.PbList<$core.String> get paths => $_getList(1);
+}
+
+/// The answer to ResolveAgentPaths: each path asked, in the order asked.
+class AgentPaths extends $pb.GeneratedMessage {
+  factory AgentPaths({
+    $core.String? agentId,
+    $core.Iterable<AgentPath>? paths,
+  }) {
+    final result = AgentPaths._();
+    if (agentId != null) result.agentId = agentId;
+    if (paths != null) result.paths.addAll(paths);
+    return result;
+  }
+
+  AgentPaths._();
+
+  factory AgentPaths.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      AgentPaths()..mergeFromBuffer(data, registry);
+  factory AgentPaths.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      AgentPaths()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'AgentPaths',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'factory.v1'),
+      createEmptyInstance: AgentPaths.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'agentId')
+    ..pPM<AgentPath>(2, _omitFieldNames ? '' : 'paths',
+        subBuilder: AgentPath.$_createMessage)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  AgentPaths clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  AgentPaths copyWith(void Function(AgentPaths) updates) =>
+      super.copyWith((message) => updates(message as AgentPaths)) as AgentPaths;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use AgentPaths() / AgentPaths.new instead')
+  static AgentPaths create() => AgentPaths._();
+  static $pb.GeneratedMessage $_createMessage() => AgentPaths._();
+  @$core.override
+  AgentPaths createEmptyInstance() => AgentPaths._();
+  @$core.pragma('dart2js:noInline')
+  static AgentPaths getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<AgentPaths>(AgentPaths.$_createMessage);
+  static AgentPaths? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.String get agentId => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set agentId($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasAgentId() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearAgentId() => $_clearField(1);
+
+  @$pb.TagNumber(2)
+  $pb.PbList<AgentPath> get paths => $_getList(1);
+}
+
+class AgentPath extends $pb.GeneratedMessage {
+  factory AgentPath({
+    $core.String? written,
+    $core.String? path,
+    AgentPathKind? kind,
+  }) {
+    final result = AgentPath._();
+    if (written != null) result.written = written;
+    if (path != null) result.path = path;
+    if (kind != null) result.kind = kind;
+    return result;
+  }
+
+  AgentPath._();
+
+  factory AgentPath.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      AgentPath()..mergeFromBuffer(data, registry);
+  factory AgentPath.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      AgentPath()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'AgentPath',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'factory.v1'),
+      createEmptyInstance: AgentPath.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'written')
+    ..aOS(2, _omitFieldNames ? '' : 'path')
+    ..aE<AgentPathKind>(3, _omitFieldNames ? '' : 'kind',
+        enumValues: AgentPathKind.values)
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  AgentPath clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  AgentPath copyWith(void Function(AgentPath) updates) =>
+      super.copyWith((message) => updates(message as AgentPath)) as AgentPath;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use AgentPath() / AgentPath.new instead')
+  static AgentPath create() => AgentPath._();
+  static $pb.GeneratedMessage $_createMessage() => AgentPath._();
+  @$core.override
+  AgentPath createEmptyInstance() => AgentPath._();
+  @$core.pragma('dart2js:noInline')
+  static AgentPath getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<AgentPath>(AgentPath.$_createMessage);
+  static AgentPath? _defaultInstance;
+
+  /// As asked.
+  @$pb.TagNumber(1)
+  $core.String get written => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set written($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasWritten() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearWritten() => $_clearField(1);
+
+  /// Absolute and resolved; empty when nothing is there.
+  @$pb.TagNumber(2)
+  $core.String get path => $_getSZ(1);
+  @$pb.TagNumber(2)
+  set path($core.String value) => $_setString(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasPath() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearPath() => $_clearField(2);
+
+  @$pb.TagNumber(3)
+  AgentPathKind get kind => $_getN(2);
+  @$pb.TagNumber(3)
+  set kind(AgentPathKind value) => $_setField(3, value);
+  @$pb.TagNumber(3)
+  $core.bool hasKind() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearKind() => $_clearField(3);
+}
+
 /// Reads a file on Factory's machine, for a viewer: the app may be on another
 /// machine. Answered to the asker only with FileContent (whose `error` says
 /// why it couldn't be read), never with Error.
@@ -23492,6 +23748,7 @@ class ProtectedPlace extends $pb.GeneratedMessage {
     $core.String? title,
     $core.String? text,
     $core.String? agentId,
+    $fixnum.Int64? needsYouSinceMs,
   }) {
     final result = ProtectedPlace._();
     if (root != null) result.root = root;
@@ -23503,6 +23760,7 @@ class ProtectedPlace extends $pb.GeneratedMessage {
     if (title != null) result.title = title;
     if (text != null) result.text = text;
     if (agentId != null) result.agentId = agentId;
+    if (needsYouSinceMs != null) result.needsYouSinceMs = needsYouSinceMs;
     return result;
   }
 
@@ -23529,6 +23787,7 @@ class ProtectedPlace extends $pb.GeneratedMessage {
     ..aOS(7, _omitFieldNames ? '' : 'title')
     ..aOS(8, _omitFieldNames ? '' : 'text')
     ..aOS(9, _omitFieldNames ? '' : 'agentId')
+    ..aInt64(10, _omitFieldNames ? '' : 'needsYouSinceMs')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -23642,6 +23901,17 @@ class ProtectedPlace extends $pb.GeneratedMessage {
   $core.bool hasAgentId() => $_has(8);
   @$pb.TagNumber(9)
   void clearAgentId() => $_clearField(9);
+
+  /// needs_you: since when, in ms since 1970; 0 otherwise, or when it was
+  /// raised before Claktory kept the time. (checked_ms is the last check.)
+  @$pb.TagNumber(10)
+  $fixnum.Int64 get needsYouSinceMs => $_getI64(9);
+  @$pb.TagNumber(10)
+  set needsYouSinceMs($fixnum.Int64 value) => $_setInt64(9, value);
+  @$pb.TagNumber(10)
+  $core.bool hasNeedsYouSinceMs() => $_has(9);
+  @$pb.TagNumber(10)
+  void clearNeedsYouSinceMs() => $_clearField(10);
 }
 
 /// A place macOS protects (Workspace.protected_roots).
@@ -23727,6 +23997,7 @@ class BackendService extends $pb.GeneratedMessage {
     $core.bool? restoring,
     $core.bool? canStop,
     $core.bool? stopping,
+    $fixnum.Int64? byHandSinceMs,
   }) {
     final result = BackendService._();
     if (state != null) result.state = state;
@@ -23735,6 +24006,7 @@ class BackendService extends $pb.GeneratedMessage {
     if (restoring != null) result.restoring = restoring;
     if (canStop != null) result.canStop = canStop;
     if (stopping != null) result.stopping = stopping;
+    if (byHandSinceMs != null) result.byHandSinceMs = byHandSinceMs;
     return result;
   }
 
@@ -23758,6 +24030,7 @@ class BackendService extends $pb.GeneratedMessage {
     ..aOB(4, _omitFieldNames ? '' : 'restoring')
     ..aOB(5, _omitFieldNames ? '' : 'canStop')
     ..aOB(6, _omitFieldNames ? '' : 'stopping')
+    ..aInt64(7, _omitFieldNames ? '' : 'byHandSinceMs')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -23847,6 +24120,17 @@ class BackendService extends $pb.GeneratedMessage {
   $core.bool hasStopping() => $_has(5);
   @$pb.TagNumber(6)
   void clearStopping() => $_clearField(6);
+
+  /// BY_HAND: since when it was found so, in ms since 1970; 0 otherwise, or
+  /// when it was found before Claktory kept the time.
+  @$pb.TagNumber(7)
+  $fixnum.Int64 get byHandSinceMs => $_getI64(6);
+  @$pb.TagNumber(7)
+  set byHandSinceMs($fixnum.Int64 value) => $_setInt64(6, value);
+  @$pb.TagNumber(7)
+  $core.bool hasByHandSinceMs() => $_has(6);
+  @$pb.TagNumber(7)
+  void clearByHandSinceMs() => $_clearField(7);
 }
 
 /// Puts Claktory's background service back in charge (BackendService
@@ -23984,6 +24268,7 @@ class ProviderWait extends $pb.GeneratedMessage {
     $core.Iterable<$core.String>? chatIds,
     $core.String? title,
     $core.String? text,
+    $fixnum.Int64? sinceMs,
   }) {
     final result = ProviderWait._();
     if (providerId != null) result.providerId = providerId;
@@ -23994,6 +24279,7 @@ class ProviderWait extends $pb.GeneratedMessage {
     if (chatIds != null) result.chatIds.addAll(chatIds);
     if (title != null) result.title = title;
     if (text != null) result.text = text;
+    if (sinceMs != null) result.sinceMs = sinceMs;
     return result;
   }
 
@@ -24018,6 +24304,7 @@ class ProviderWait extends $pb.GeneratedMessage {
     ..pPS(6, _omitFieldNames ? '' : 'chatIds')
     ..aOS(7, _omitFieldNames ? '' : 'title')
     ..aOS(8, _omitFieldNames ? '' : 'text')
+    ..aInt64(9, _omitFieldNames ? '' : 'sinceMs')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -24114,6 +24401,18 @@ class ProviderWait extends $pb.GeneratedMessage {
   $core.bool hasText() => $_has(7);
   @$pb.TagNumber(8)
   void clearText() => $_clearField(8);
+
+  /// Since when it has waited: when its first agent or chat began waiting,
+  /// in ms since 1970 (not kept across a restart, which starts the wait
+  /// again).
+  @$pb.TagNumber(9)
+  $fixnum.Int64 get sinceMs => $_getI64(8);
+  @$pb.TagNumber(9)
+  set sinceMs($fixnum.Int64 value) => $_setInt64(8, value);
+  @$pb.TagNumber(9)
+  $core.bool hasSinceMs() => $_has(8);
+  @$pb.TagNumber(9)
+  void clearSinceMs() => $_clearField(9);
 }
 
 /// An app Claktory ships with this release (Workspace.bundled_apps).
@@ -25040,6 +25339,8 @@ class KeepAwake extends $pb.GeneratedMessage {
     $core.bool? lidClosedHolding,
     $core.String? lidClosedFix,
     $core.bool? lidClosedTurnedOn,
+    $fixnum.Int64? askSinceMs,
+    $fixnum.Int64? lidClosedStuckSinceMs,
   }) {
     final result = KeepAwake._();
     if (available != null) result.available = available;
@@ -25056,6 +25357,9 @@ class KeepAwake extends $pb.GeneratedMessage {
     if (lidClosedHolding != null) result.lidClosedHolding = lidClosedHolding;
     if (lidClosedFix != null) result.lidClosedFix = lidClosedFix;
     if (lidClosedTurnedOn != null) result.lidClosedTurnedOn = lidClosedTurnedOn;
+    if (askSinceMs != null) result.askSinceMs = askSinceMs;
+    if (lidClosedStuckSinceMs != null)
+      result.lidClosedStuckSinceMs = lidClosedStuckSinceMs;
     return result;
   }
 
@@ -25086,6 +25390,8 @@ class KeepAwake extends $pb.GeneratedMessage {
     ..aOB(11, _omitFieldNames ? '' : 'lidClosedHolding')
     ..aOS(12, _omitFieldNames ? '' : 'lidClosedFix')
     ..aOB(13, _omitFieldNames ? '' : 'lidClosedTurnedOn')
+    ..aInt64(14, _omitFieldNames ? '' : 'askSinceMs')
+    ..aInt64(15, _omitFieldNames ? '' : 'lidClosedStuckSinceMs')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -25253,6 +25559,27 @@ class KeepAwake extends $pb.GeneratedMessage {
   $core.bool hasLidClosedTurnedOn() => $_has(12);
   @$pb.TagNumber(13)
   void clearLidClosedTurnedOn() => $_clearField(13);
+
+  /// ask: since when, in ms since 1970; 0 otherwise, or when it was asked
+  /// before Claktory kept the time.
+  @$pb.TagNumber(14)
+  $fixnum.Int64 get askSinceMs => $_getI64(13);
+  @$pb.TagNumber(14)
+  set askSinceMs($fixnum.Int64 value) => $_setInt64(13, value);
+  @$pb.TagNumber(14)
+  $core.bool hasAskSinceMs() => $_has(13);
+  @$pb.TagNumber(14)
+  void clearAskSinceMs() => $_clearField(14);
+
+  /// lid_closed is STUCK: since when, in ms since 1970; 0 otherwise.
+  @$pb.TagNumber(15)
+  $fixnum.Int64 get lidClosedStuckSinceMs => $_getI64(14);
+  @$pb.TagNumber(15)
+  set lidClosedStuckSinceMs($fixnum.Int64 value) => $_setInt64(14, value);
+  @$pb.TagNumber(15)
+  $core.bool hasLidClosedStuckSinceMs() => $_has(14);
+  @$pb.TagNumber(15)
+  void clearLidClosedStuckSinceMs() => $_clearField(15);
 }
 
 /// The person turns keeping agents working with the lid closed on or off,
@@ -32018,6 +32345,7 @@ class Account extends $pb.GeneratedMessage {
     AccountCredit? credit,
     $fixnum.Int64? fableExhaustedUntil,
     $core.bool? fableInUse,
+    $fixnum.Int64? signInAgainMs,
   }) {
     final result = Account._();
     if (id != null) result.id = id;
@@ -32034,6 +32362,7 @@ class Account extends $pb.GeneratedMessage {
     if (fableExhaustedUntil != null)
       result.fableExhaustedUntil = fableExhaustedUntil;
     if (fableInUse != null) result.fableInUse = fableInUse;
+    if (signInAgainMs != null) result.signInAgainMs = signInAgainMs;
     return result;
   }
 
@@ -32065,6 +32394,7 @@ class Account extends $pb.GeneratedMessage {
         subBuilder: AccountCredit.$_createMessage)
     ..aInt64(12, _omitFieldNames ? '' : 'fableExhaustedUntil')
     ..aOB(13, _omitFieldNames ? '' : 'fableInUse')
+    ..aInt64(14, _omitFieldNames ? '' : 'signInAgainMs')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -32239,6 +32569,16 @@ class Account extends $pb.GeneratedMessage {
   $core.bool hasFableInUse() => $_has(12);
   @$pb.TagNumber(13)
   void clearFableInUse() => $_clearField(13);
+
+  /// sign_in_again: since when, in ms since 1970; 0 otherwise.
+  @$pb.TagNumber(14)
+  $fixnum.Int64 get signInAgainMs => $_getI64(13);
+  @$pb.TagNumber(14)
+  set signInAgainMs($fixnum.Int64 value) => $_setInt64(13, value);
+  @$pb.TagNumber(14)
+  $core.bool hasSignInAgainMs() => $_has(13);
+  @$pb.TagNumber(14)
+  void clearSignInAgainMs() => $_clearField(14);
 }
 
 /// An API key's spending, as its provider says (Account.credit). Amounts
@@ -41370,6 +41710,8 @@ class VaultState extends $pb.GeneratedMessage {
     $core.bool? recoveryKeyChangeWaiting,
     $core.String? recoveryKeyChangeMadeOn,
     $fixnum.Int64? recoveryKeyChangeMadeMs,
+    $fixnum.Int64? agentsWaitingSinceMs,
+    $fixnum.Int64? recoveryKeyUnconfirmedSinceMs,
   }) {
     final result = VaultState._();
     if (exists != null) result.exists = exists;
@@ -41397,6 +41739,10 @@ class VaultState extends $pb.GeneratedMessage {
       result.recoveryKeyChangeMadeOn = recoveryKeyChangeMadeOn;
     if (recoveryKeyChangeMadeMs != null)
       result.recoveryKeyChangeMadeMs = recoveryKeyChangeMadeMs;
+    if (agentsWaitingSinceMs != null)
+      result.agentsWaitingSinceMs = agentsWaitingSinceMs;
+    if (recoveryKeyUnconfirmedSinceMs != null)
+      result.recoveryKeyUnconfirmedSinceMs = recoveryKeyUnconfirmedSinceMs;
     return result;
   }
 
@@ -41437,6 +41783,8 @@ class VaultState extends $pb.GeneratedMessage {
     ..aOB(17, _omitFieldNames ? '' : 'recoveryKeyChangeWaiting')
     ..aOS(18, _omitFieldNames ? '' : 'recoveryKeyChangeMadeOn')
     ..aInt64(19, _omitFieldNames ? '' : 'recoveryKeyChangeMadeMs')
+    ..aInt64(20, _omitFieldNames ? '' : 'agentsWaitingSinceMs')
+    ..aInt64(21, _omitFieldNames ? '' : 'recoveryKeyUnconfirmedSinceMs')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -41660,6 +42008,28 @@ class VaultState extends $pb.GeneratedMessage {
   $core.bool hasRecoveryKeyChangeMadeMs() => $_has(18);
   @$pb.TagNumber(19)
   void clearRecoveryKeyChangeMadeMs() => $_clearField(19);
+
+  /// agents_waiting: since when, in ms since 1970; 0 otherwise.
+  @$pb.TagNumber(20)
+  $fixnum.Int64 get agentsWaitingSinceMs => $_getI64(19);
+  @$pb.TagNumber(20)
+  set agentsWaitingSinceMs($fixnum.Int64 value) => $_setInt64(19, value);
+  @$pb.TagNumber(20)
+  $core.bool hasAgentsWaitingSinceMs() => $_has(19);
+  @$pb.TagNumber(20)
+  void clearAgentsWaitingSinceMs() => $_clearField(20);
+
+  /// recovery_key_unconfirmed: since when it was raised, in ms since 1970;
+  /// 0 otherwise, or when it was raised before Claktory kept the time.
+  @$pb.TagNumber(21)
+  $fixnum.Int64 get recoveryKeyUnconfirmedSinceMs => $_getI64(20);
+  @$pb.TagNumber(21)
+  set recoveryKeyUnconfirmedSinceMs($fixnum.Int64 value) =>
+      $_setInt64(20, value);
+  @$pb.TagNumber(21)
+  $core.bool hasRecoveryKeyUnconfirmedSinceMs() => $_has(20);
+  @$pb.TagNumber(21)
+  void clearRecoveryKeyUnconfirmedSinceMs() => $_clearField(21);
 }
 
 class SecretInfo extends $pb.GeneratedMessage {
