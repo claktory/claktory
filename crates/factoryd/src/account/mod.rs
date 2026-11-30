@@ -1598,8 +1598,23 @@ async fn ring_bell(factory: &Arc<Factory>) {
             heard_page_approvals(factory, &heard.web_waiting);
             keep_ended(factory, &before, &heard);
         }
+        // The account, or this Claktory in it, is gone: nothing waits any
+        // more, and a check-in now says so.
+        Err(Failure::Refused(status, body)) if status == 401 || body.error == "revoked" => {
+            tracing::info!(error = body.error, "the account service no longer knows this Claktory: nothing waits for approval");
+            nothing_waits(factory);
+            factory.account.lock().next_check_in = Instant::now();
+            factory.account.wake.notify_one();
+        }
         Err(failure) => tracing::debug!(%failure, "couldn't ask which computers wait for approval"),
     }
+}
+
+/// Nothing waits for the person's approval any more: the account, or this
+/// Claktory in it, is gone.
+fn nothing_waits(factory: &Factory) {
+    heard_waiting(factory, Vec::new());
+    heard_page_approvals(factory, &[]);
 }
 
 /// Keeps the requests to join that stopped, for History: as the service
@@ -2381,6 +2396,7 @@ async fn check_in(factory: &Arc<Factory>) {
         }
         Err(Failure::Refused(_, body)) if body.error == "revoked" => {
             tracing::warn!("this Claktory was removed at the account service");
+            nothing_waits(factory);
             let mut inner = account.lock();
             inner.saved.revoked = true;
             inner.next_check_in = Instant::now() + next;
@@ -2405,6 +2421,7 @@ async fn check_in(factory: &Arc<Factory>) {
         }
         Err(Failure::Refused(401, body)) => {
             tracing::warn!(error = body.error, "the account service doesn't know this Claktory's token");
+            nothing_waits(factory);
             let mut inner = account.lock();
             inner.problem = format!("{} no longer knows this Claktory. Sign in again.", service_name(&inner.saved.service));
             inner.next_check_in = Instant::now() + next;

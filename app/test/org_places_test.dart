@@ -5,6 +5,7 @@
 // organization here.
 import 'dart:async';
 
+import 'package:factory_app/backend.dart' show RequestFailure;
 import 'package:factory_app/connection.dart';
 import 'package:factory_app/connections.dart';
 import 'package:factory_app/device_account.dart';
@@ -317,12 +318,62 @@ void main() {
     await server.close(force: true);
   });
 
+  test("a request an organization's Claktory refuses (the owner's name, "
+      'say) is only that request\'s error: the device stays connected, '
+      'never turned away, and keeps its key and pass', () async {
+    final (server, _) = await answering((message) {
+      if (message.hasHello()) {
+        return ServerMessage(welcome: Welcome(deviceId: 'd9'));
+      }
+      if (message.hasUpdateSettings()) {
+        return ServerMessage(
+          error: Error(
+            code: ErrorCode.ERROR_CODE_NO_GRANT,
+            message: "You don't have access to do this on this Claktory.",
+          ),
+        );
+      }
+      return null;
+    });
+    final connections = Connections(
+      MemoryConnectionStorage(),
+      null,
+      null,
+      null,
+      null,
+      await _orgs(),
+    );
+    final backend = backendWith(_Tunnels(FakeTunnel(server.port)))
+      ..deviceKey = connections.deviceKey
+      ..orgPass = connections.orgPass;
+    backend.connectTo(connections.orgPlaces.first);
+    unawaited(backend.run());
+    await until(() => backend.connected.value);
+
+    await expectLater(
+      backend.updateSettings(UpdateSettings(userName: 'Matt')),
+      throwsA(isA<RequestFailure>()),
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(backend.refused.value, isNull);
+    expect(backend.connected.value, isTrue);
+    final kept = connections.orgs.of(_org)!;
+    expect((kept.deviceKey, kept.pass), (_acmeKey, 'the pass'));
+    expect(connections.orgPlaces, hasLength(2));
+    await backend.close();
+    await server.close(force: true);
+  });
+
   group('in the app', () {
     late Connections connections;
     late Map<String, RecordingBackend> backends;
     late List<OrgIdentity> asked;
 
-    Future<void> show(WidgetTester tester, {OrgIdentities? orgs}) async {
+    Future<void> show(
+      WidgetTester tester, {
+      OrgIdentities? orgs,
+      String userName = 'Matt',
+    }) async {
       tester.view.physicalSize = const Size(1200, 900);
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
@@ -344,7 +395,10 @@ void main() {
             final backend = RecordingBackend()..connectTo(target);
             backend.workspace.apply(
               Workspace(
-                settings: Settings(userName: 'Matt', name: target?.name ?? ''),
+                settings: Settings(
+                  userName: target?.ofOrg ?? false ? userName : 'Matt',
+                  name: target?.name ?? '',
+                ),
               ),
             );
             return backends[target?.code ?? ''] = backend;
@@ -419,6 +473,20 @@ void main() {
       connections.orgs.open(connections.orgs.all.single);
       await pumpFrames(tester);
       expect(connections.current?.name, 'Sales');
+    });
+
+    testWidgets("an organization's Claktory never asks the person's name: "
+        "it's its owner's, which a grant shows blank and never lets the "
+        'device set', (tester) async {
+      await show(tester, userName: '');
+      await tester.tap(_labeled('Sales · $_acmeAt'));
+      await pumpFrames(tester);
+      expect(connections.current?.name, 'Sales');
+      expect(find.text("What's your name?"), findsNothing);
+      expect(
+        backendOf('Sales').sent.where((m) => m.hasUpdateSettings()),
+        isEmpty,
+      );
     });
 
     testWidgets('one that keeps this device waiting has a tile saying so', (

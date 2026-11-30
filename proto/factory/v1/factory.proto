@@ -647,6 +647,12 @@ message ClientMessage {
     SetComputerHeavySlots set_computer_heavy_slots = 311;
     // Ack, or Error when the task isn't waiting for a build slot.
     PrioritizeTask prioritize_task = 312;
+    // Ack, or Error (INVALID_REQUEST) when the monitor has ended or the
+    // prompt is empty or too long.
+    EditMonitor edit_monitor = 316;
+    // Whether this device shows checklists as a list or as a board
+    // (Presentation.checklist_board); answered with Ack.
+    SetChecklistLayout set_checklist_layout = 405;
   }
 }
 
@@ -2689,6 +2695,19 @@ message ChangeMonitor {
   MonitorAction action = 3;
 }
 
+// Changes what one of an agent's monitors says when it fires, as the
+// person. It stays the same monitor: its id, schedule, state, next fire,
+// fires and history are kept, and its history gets an EDITED event. Allowed
+// while it's active, paused or failed (ERROR), refused (INVALID_REQUEST)
+// once it's done or cancelled; the prompt is trimmed and must be 1 to 2000
+// characters. The same prompt again changes nothing.
+message EditMonitor {
+  string agent_id = 1;
+  // Its number: 3 for m3.
+  uint32 monitor_id = 2;
+  string prompt = 3;
+}
+
 // Clears one build cache now (a `DiskUsage` of kind "build_cache", by its
 // `path`): moved aside at once, deleted in the background; the agents
 // working there hear of it at their next run. Answered with Ack, or an error
@@ -4211,6 +4230,13 @@ message OrgHere {
   // own Claktory (the one that publishes its documents, whose vault only
   // its recovery key opens if its disk is lost), "member" on any other.
   string role = 8;
+  // Whether the connected person may deploy here: add the organization's
+  // computers as hosts, and see and remove them in Workspace.computers,
+  // which then holds the hosts (workers only with the Claktory's custody).
+  // From a device of the organization's person, only a grant that names
+  // org.deploy.write, on this Claktory or on the organization, counts; a
+  // bundle that holds it counts only for the Claktory's owner.
+  bool may_deploy = 9;
 }
 
 // A place macOS protects (Workspace.protected_places). macOS has no way to
@@ -5364,6 +5390,13 @@ message SetChecklistScope {
   bool team = 2;
 }
 
+// Whether this device shows checklists as a board (a column for each
+// state) or as a list, every checklist alike; answered with Ack, and the
+// device's Presentation with the new choice goes to its connections.
+message SetChecklistLayout {
+  bool board = 1;
+}
+
 // What a blocked checklist item waits on (#279).
 enum BlockedKind {
   BLOCKED_KIND_UNSPECIFIED = 0;
@@ -5614,7 +5647,7 @@ message MonitorEvent {
   // In words: CREATED what it waits for ("every 6h"); FIRED what fired it
   // ("check matched \"ERROR\"", "fired by hand"); PAUSED, CANCELLED, DONE
   // and ERROR why ("by Matt", "its until passed", "its command kept
-  // failing"). May be empty.
+  // failing"); EDITED the prompt it had before. May be empty.
   string detail = 5;
 }
 
@@ -5627,6 +5660,8 @@ enum MonitorEventKind {
   MONITOR_EVENT_KIND_CANCELLED = 5;
   MONITOR_EVENT_KIND_DONE = 6;
   MONITOR_EVENT_KIND_ERROR = 7;
+  // Its prompt changed; detail is the prompt it had before.
+  MONITOR_EVENT_KIND_EDITED = 8;
 }
 
 // Some agent's monitors changed: see ServerMessage.monitors_changed.
@@ -13424,6 +13459,9 @@ message Presentation {
   // The agents whose checklist this device shows as their team's
   // (SetChecklistScope), by id.
   repeated string checklist_team = 3;
+  // Whether this device shows checklists as a board rather than a list
+  // (SetChecklistLayout); false, a list, until it chooses.
+  bool checklist_board = 4;
 }
 
 message AgentPresentation {

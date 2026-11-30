@@ -193,6 +193,15 @@ pub(crate) fn strip_workspace_for(workspace: &mut v1::Workspace, authority: Auth
     if authority != Authority::TestPerson {
         workspace.held_answers.clear();
     }
+    // Which secrets hold the same value is the person's to see: an agent
+    // could save a guess (`save_as`) and read whether one of theirs holds it.
+    if authority != Authority::Person
+        && let Some(vault) = &mut workspace.vault
+    {
+        for secret in &mut vault.secrets {
+            secret.same_value_as.clear();
+        }
+    }
 }
 
 // ---- what each message needs (windows-constraints.md §14) ----
@@ -310,6 +319,7 @@ pub fn class(body: &Body) -> Class {
         | Body::PrioritizeTask(_)
         | Body::SetComputerHeavySlots(_)
         | Body::ChangeMonitor(_)
+        | Body::EditMonitor(_)
         | Body::FetchApp(_)
         | Body::ListFolders(_)
         | Body::ClearBuildCache(_)
@@ -410,6 +420,7 @@ pub fn class(body: &Body) -> Class {
         | Body::DeleteInkLayer(_)
         | Body::SetPresentation(_)
         | Body::SetChecklistScope(_)
+        | Body::SetChecklistLayout(_)
         | Body::CreateSketch(_)
         | Body::CheckForUpdates(_)
         | Body::SetDiagnostics(_)
@@ -942,16 +953,42 @@ fn qa_person_here(home: &Path, port: u16, real: Option<&Path>, dev: Option<&Path
 }
 
 /// Whether `home`'s tunnel key (`remote/iroh.key`) is known to differ from
-/// the real Claktory's at `real`: true when the real one has none; false
-/// when `home`'s can't be read, since a copy of the real Claktory's folder
-/// is the real Claktory wherever it is.
+/// the real Claktory's at `real`: true when the real one has none, or when
+/// this process may not read it (a Claktory started from a contained
+/// command) and `home`'s is a file of its own, neither a link nor a second
+/// name of another (no contained command can copy the real one, nor give it
+/// a name it may read); false when `home`'s can't be read, since a copy of
+/// the real Claktory's folder is the real Claktory wherever it is.
 #[cfg(any(test, feature = "qa-person"))]
 fn another_key(home: &Path, real: &Path) -> bool {
     let key = |root: &Path| std::fs::read_to_string(root.join("remote/iroh.key")).map(|key| key.trim().to_owned());
     match (key(home), key(real)) {
         (_, Err(error)) if error.kind() == std::io::ErrorKind::NotFound => true,
+        (Ok(ours), Err(error)) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            !ours.is_empty() && only_name(&home.join("remote/iroh.key"))
+        }
         (Ok(ours), Ok(real)) => !ours.is_empty() && !same(&ours, &real),
         _ => false,
+    }
+}
+
+/// Whether `path` is a file with no other name: not a link, nor one of
+/// several hard links to the same file.
+#[cfg(any(test, feature = "qa-person"))]
+fn only_name(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .and_then(|file| file.metadata())
+            .is_ok_and(|meta| meta.is_file() && meta.nlink() == 1)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
     }
 }
 
@@ -1589,6 +1626,27 @@ mod tests {
         assert_eq!(here(&dev, 7420), Err("this is the real Claktory's port"));
         key(&sandbox, "aa");
         assert_eq!(here(&sandbox, 7512), Err("this Claktory may have the real Claktory's key"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            key(&sandbox, "cc");
+            let kept = |mode: u32| std::fs::set_permissions(real.join("remote/iroh.key"), std::fs::Permissions::from_mode(mode)).expect("mode");
+            kept(0o000);
+            if std::fs::read(real.join("remote/iroh.key")).is_err() {
+                assert_eq!(here(&sandbox, 7512), Ok(QaPerson::Sandbox), "the real key kept from this process, as from a contained command");
+                let other = root.join("elsewhere/remote/iroh.key");
+                std::fs::remove_file(sandbox.join("remote/iroh.key")).expect("removed");
+                std::fs::hard_link(&other, sandbox.join("remote/iroh.key")).expect("a second name");
+                assert_eq!(here(&sandbox, 7512), Err("this Claktory may have the real Claktory's key"), "a hard link to a key elsewhere");
+                std::fs::remove_file(sandbox.join("remote/iroh.key")).expect("removed");
+                std::os::unix::fs::symlink(&other, sandbox.join("remote/iroh.key")).expect("a link");
+                assert_eq!(here(&sandbox, 7512), Err("this Claktory may have the real Claktory's key"), "a link to a key elsewhere");
+                std::fs::remove_file(sandbox.join("remote/iroh.key")).expect("removed");
+                assert_eq!(here(&sandbox, 7512), Err("this Claktory may have the real Claktory's key"), "its own key unread");
+            }
+            kept(0o600);
+            key(&sandbox, "aa");
+        }
         std::fs::remove_file(dev.join("remote/iroh.key")).expect("removed");
         assert_eq!(here(&dev, 7421), Err("this Claktory may have the real Claktory's key"), "its own key unread");
         std::fs::remove_file(real.join("remote/iroh.key")).expect("removed");

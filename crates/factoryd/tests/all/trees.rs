@@ -138,7 +138,8 @@ async fn a_checkout_with_work_not_landed_is_kept_when_the_extension_goes_off() {
     // checkout with its uncommitted work stays.
     apply_request(&mut client, &mut view, switch(false)).await;
     let back = call(&mut client, &mut view, "builder", "bash", r#"{"command":"pwd"}"#).await;
-    assert!(back.starts_with('/') && back.lines().next().is_some_and(|line| line.ends_with("/site")) && !back.contains("trees"), "{back}");
+    let pwd = back.lines().next().unwrap_or_default();
+    assert_eq!(std::fs::canonicalize(pwd).ok(), std::fs::canonicalize(&repo).ok(), "{back}");
     let told = describe(&view.entries).into_iter().rev().find(|line| line.contains("Your settings changed")).expect("told");
     assert!(told.contains("the Own checkout extension is now off") && told.contains("now start in"), "{told}");
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;

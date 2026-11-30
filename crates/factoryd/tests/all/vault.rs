@@ -146,6 +146,49 @@ async fn a_new_secret_with_another_ones_value_says_which() {
     assert!(state.secrets.iter().all(|secret| secret.same_value_as.is_empty()), "{:?}", state.secrets);
 }
 
+/// Rivet's list says which secrets hold the same value, as Settings does,
+/// naming the others and nothing of the value.
+#[tokio::test]
+async fn rivet_hears_which_secrets_share_a_value_never_the_value() {
+    let dir = temp_dir();
+    let (addr, _factory) = start_with(&dir, Scripted::signed_in()).await;
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    let rivet = v1::UpdateAgent {
+        agent_id: "rivet".into(),
+        model: Some(crate::common::MODEL.into()),
+        effort: Some("off".into()),
+        ..Default::default()
+    };
+    apply_request(&mut client, &mut view, Request::UpdateAgent(rivet)).await;
+    add(&mut client, "GitHub", "GITHUB_TOKEN", TOKEN).await;
+    add(&mut client, "Deploy", "DEPLOY_TOKEN", TOKEN).await;
+    add(&mut client, "Pin", "PIN", "1234").await;
+
+    let listed = call(&mut client, &mut view, "rivet", "secrets_list", "{}").await;
+    for line in [
+        "GitHub (sets GITHUB_TOKEN) — given to no one; same value as Deploy",
+        "Deploy (sets DEPLOY_TOKEN) — given to no one; same value as GitHub",
+        "Pin (sets PIN) — given to no one",
+    ] {
+        assert!(listed.lines().any(|listed| listed == line), "{line} isn't in {listed}");
+    }
+    let details = view.entries.iter().rev().find_map(|entry| match &entry.kind {
+        Some(Kind::ToolCall(call)) if call.name == "secrets_list" => Some(call.details.clone()),
+        _ => None,
+    });
+    let details: serde_json::Value = serde_json::from_str(&details.expect("the call")).expect("details");
+    let same = |name: &str| {
+        details["secrets"].as_array().expect("secrets").iter().find(|secret| secret["name"] == name).expect(name)["same_value_as"].clone()
+    };
+    assert_eq!((same("GitHub"), same("Pin")), (serde_json::json!(["Deploy"]), serde_json::json!([])));
+    let shown = format!("{listed}{details}");
+    for piece in TOKEN.as_bytes().windows(6) {
+        let piece = std::str::from_utf8(piece).expect("ascii");
+        assert!(!shown.contains(piece), "{piece} of the value shows: {shown}");
+    }
+}
+
 #[tokio::test]
 async fn the_person_grants_reveals_and_deletes_with_no_passphrase() {
     let dir = temp_dir();

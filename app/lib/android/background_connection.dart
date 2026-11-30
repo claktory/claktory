@@ -3,6 +3,7 @@ import 'package:flutter/widgets.dart';
 
 import '../backend.dart';
 import 'background_policy.dart';
+import 'send_keepalive.dart';
 import 'share_browser_lifecycle.dart';
 
 /// Binds Android's short background grace to the shared transport. The
@@ -37,7 +38,7 @@ class AndroidBackgroundConnection {
     this._work,
     this._backend,
     this._browser,
-  ) {
+  ) : _sends = _backend == null ? null : SendReporter(_backend) {
     _unwatch = _browser?.watch(_browserChanged);
     _browserChanged();
     final state = WidgetsBinding.instance.lifecycleState;
@@ -54,12 +55,14 @@ class AndroidBackgroundConnection {
   }) : _policy = AndroidBackgroundPolicy(busy: busy, suspend: suspend),
        _work = null,
        _backend = null,
-       _browser = null;
+       _browser = null,
+       _sends = null;
 
   final AndroidBackgroundPolicy _policy;
   final _BackgroundWork? _work;
   final Backend? _backend;
   final AndroidShareBrowserLifecycle? _browser;
+  final SendReporter? _sends;
   VoidCallback? _unwatch;
   var _disposed = false;
 
@@ -87,6 +90,7 @@ class AndroidBackgroundConnection {
     }
     _policy.dispose();
     _work?.dispose();
+    _sends?.dispose();
   }
 }
 

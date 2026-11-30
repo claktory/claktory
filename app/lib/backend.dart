@@ -123,6 +123,66 @@ class HeldHere {
   final ClientMessage request;
 }
 
+/// A card in [agentId]'s conversation (a question, a command, a secret's
+/// use), as [Backend.answering] names it: its entry's seq.
+String entryCard(String agentId, int seq) => 'agent:$agentId/$seq';
+
+/// A proposal, as [Backend.answering] names it: by its id, in [chatId]'s
+/// conversation, or else [agentId]'s.
+String proposalCard({
+  String agentId = '',
+  String chatId = '',
+  required String id,
+}) => chatId.isEmpty ? 'proposal:$agentId/$id' : 'proposal:chat:$chatId/$id';
+
+/// A request for a secret, as [Backend.answering] names it.
+String secretRequestCard(String agentId, String requestId) =>
+    'secret:$agentId/$requestId';
+
+/// The card [message] decides and, on a procedure, the step: null for a
+/// reply, which decides nothing and can be sent again, and for anything
+/// that isn't a card's answer.
+({String card, int? step})? decidedCard(ClientMessage message) =>
+    switch (message.whichBody()) {
+      ClientMessage_Body.answerAsk when !message.answerAsk.reply => (
+        card: entryCard(
+          message.answerAsk.agentId,
+          message.answerAsk.seq.toInt(),
+        ),
+        step: message.answerAsk.hasStep() ? message.answerAsk.step : null,
+      ),
+      ClientMessage_Body.decideProposal when !message.decideProposal.reply => (
+        card: proposalCard(
+          agentId: message.decideProposal.agentId,
+          chatId: message.decideProposal.chatId,
+          id: message.decideProposal.proposalId,
+        ),
+        step: null,
+      ),
+      ClientMessage_Body.decideSecretRequest
+          when !message.decideSecretRequest.reply =>
+        (
+          card: secretRequestCard(
+            message.decideSecretRequest.agentId,
+            message.decideSecretRequest.requestId,
+          ),
+          step: null,
+        ),
+      ClientMessage_Body.decideSecretApproval
+          when !message.decideSecretApproval.reply =>
+        (
+          card: entryCard(
+            message.decideSecretApproval.agentId,
+            message.decideSecretApproval.seq.toInt(),
+          ),
+          step: null,
+        ),
+      _ => null,
+    };
+
+/// Another answer to a card whose answer from here is held or just went.
+const answerOnItsWay = 'You answered this already. That answer is on its way.';
+
 /// Undo came too late: the answer had already gone to its agent.
 class AlreadySent extends RequestFailure {
   const AlreadySent(super.message)
@@ -223,6 +283,7 @@ class Backend implements AppViewTransport {
     BackgroundGrace.watch();
     tunnel.addListener(_keepFailure);
     reconnecting.addListener(_keepFailure);
+    workspace.addListener(_settled);
   }
 
   /// The failure it last said it can't connect for, kept through the tries
@@ -959,6 +1020,88 @@ class Backend implements AppViewTransport {
 
   final _heldTimers = <String, Timer>{};
 
+  /// The cards ([decidedCard]) this device answered whose answer hasn't
+  /// settled: on its way, held for Undo ([heldHere]), or gone here before
+  /// its Claktory says so. Their buttons take nothing meanwhile, and
+  /// answering one again sends nothing.
+  final answering = ValueNotifier<Set<String>>(const {});
+
+  /// Whether [card] ([entryCard], [proposalCard], [secretRequestCard]) is
+  /// among [answering]: an answer to it on its way, or one held for it,
+  /// on a procedure for its [step].
+  bool isAnswering(String card, {int? step}) =>
+      answering.value.contains(card) ||
+      step != null && answering.value.contains('$card#$step');
+
+  /// [decided] as [answering] lists it while held: a step's for that step
+  /// only, as the next one can be answered meanwhile.
+  static String? _heldAs(({String card, int? step})? decided) => decided == null
+      ? null
+      : decided.step == null
+      ? decided.card
+      : '${decided.card}#${decided.step}';
+
+  /// The answers on their way, by card and step: a second one joins the
+  /// first.
+  final _deciding = <(String, int?), Future<void>>{};
+
+  /// Answers whose hold ran out here while their Claktory still lists
+  /// them as held, by hold id: the hold's id, and the answer.
+  final _settling = <String, (String, ClientMessage)>{};
+
+  /// Its Claktory no longer lists the hold of a card in [_settling]: the
+  /// answer went there too.
+  void _settled() {
+    if (_settling.isEmpty) return;
+    final listed = {
+      for (final held in workspace.workspace.heldAnswers) held.id,
+    };
+    _settling.removeWhere((_, settling) => !listed.contains(settling.$1));
+    _answeringChanged();
+  }
+
+  void _answeringChanged() {
+    final now = {
+      for (final (card, _) in _deciding.keys) card,
+      for (final held in heldHere.value) ?_heldAs(decidedCard(held.request)),
+      for (final (_, went) in _settling.values) ?_heldAs(decidedCard(went)),
+    };
+    if (!setEquals(now, answering.value)) answering.value = now;
+  }
+
+  /// Sends [message], a card's answer, once: pressed again while it's on
+  /// its way it's the same answer, and while the card's answer is held or
+  /// settling nothing more goes.
+  @protected
+  Future<void> decide(ClientMessage message) {
+    final decided = decidedCard(message);
+    if (decided == null) return sendDecision(message);
+    final key = (decided.card, decided.step);
+    if (_deciding[key] case final first?) return first;
+    final made = [
+      for (final held in heldHere.value)
+        if (decidedCard(held.request) == decided) held.request,
+      for (final (_, went) in _settling.values)
+        if (decidedCard(went) == decided) went,
+    ];
+    if (made.isNotEmpty) {
+      return made.contains(message)
+          ? Future.value()
+          : Future.error(const RequestFailure(answerOnItsWay));
+    }
+    final sent = sendDecision(message).whenComplete(() {
+      _deciding.remove(key);
+      _answeringChanged();
+    });
+    _deciding[key] = sent;
+    _answeringChanged();
+    return sent;
+  }
+
+  /// Sends a card's answer ([decide]).
+  @protected
+  Future<void> sendDecision(ClientMessage message) => _request(message);
+
   /// [request] was answered with [held]: listed in [heldHere] until it
   /// goes. Its Claktory's clock may differ from this device's, so it's
   /// counted from now, never longer than the hold asked for.
@@ -975,16 +1118,29 @@ class Backend implements AppViewTransport {
     );
     _dropHeld(held.id);
     heldHere.value = [...heldHere.value, here];
-    _heldTimers[held.id] = Timer(left, () => _dropHeld(held.id));
+    _answeringChanged();
+    _heldTimers[held.id] = Timer(
+      left,
+      () => _dropHeld(held.id, delivered: true),
+    );
   }
 
-  void _dropHeld(String id) {
+  /// [id] is no longer held here: undone, or [delivered], when its card
+  /// stays answered here until its Claktory no longer lists the hold.
+  void _dropHeld(String id, {bool delivered = false}) {
     _heldTimers.remove(id)?.cancel();
+    final gone = heldHere.value.where((held) => held.id == id).firstOrNull;
     final kept = [
       for (final held in heldHere.value)
         if (held.id != id) held,
     ];
     if (kept.length != heldHere.value.length) heldHere.value = kept;
+    if (delivered &&
+        gone != null &&
+        workspace.workspace.heldAnswers.any((held) => held.id == id)) {
+      _settling[id] = (id, gone.request);
+    }
+    _answeringChanged();
   }
 
   /// Takes back a held answer of this device's ([heldHere]) before it goes:
@@ -995,7 +1151,7 @@ class Backend implements AppViewTransport {
       await sendUndoAnswer(id);
     } on RequestFailure catch (failure) {
       if (failure.code != ErrorCode.ERROR_CODE_ALREADY_SENT) rethrow;
-      _dropHeld(id);
+      _dropHeld(id, delivered: true);
       throw AlreadySent(failure.message);
     }
     _dropHeld(id);
@@ -3482,7 +3638,7 @@ class Backend implements AppViewTransport {
     int? talkSeen,
     bool confirmed = false,
     String choice = '',
-  }) => _request(
+  }) => decide(
     ClientMessage(
       answerAsk: AnswerAsk(
         agentId: agentId,
@@ -3591,7 +3747,7 @@ class Backend implements AppViewTransport {
     String chatId = '',
     bool reply = false,
     int? revision,
-  }) => _request(
+  }) => decide(
     ClientMessage(
       decideProposal: DecideProposal(
         agentId: chatId.isEmpty ? agentId : '',
@@ -3635,6 +3791,20 @@ class Backend implements AppViewTransport {
       ),
     ),
   );
+
+  /// Changes what [agentId]'s monitor [monitorId] tells it when it fires,
+  /// as the person; everything else about it stays. Refused, with a
+  /// sentence to show, when it can't be changed.
+  Future<void> editMonitor(String agentId, int monitorId, String prompt) =>
+      _request(
+        ClientMessage(
+          editMonitor: EditMonitor(
+            agentId: agentId,
+            monitorId: monitorId,
+            prompt: prompt,
+          ),
+        ),
+      );
 
   /// [agentId]'s checklist (`GetChecklist`), as its panel shows it, without
   /// opening the panel; null when it has Checklist off.
@@ -4003,7 +4173,7 @@ class Backend implements AppViewTransport {
     bool reply = false,
     bool askWhatFailed = false,
     int? revision,
-  }) => _request(
+  }) => decide(
     ClientMessage(
       decideSecretRequest: DecideSecretRequest(
         agentId: agentId,
@@ -4753,6 +4923,12 @@ class Backend implements AppViewTransport {
           setChecklistScope: SetChecklistScope(agentId: agentId, team: team),
         ),
       );
+
+  /// Whether this device shows an expanded checklist as a board
+  /// (Presentation.checklist_board), every checklist alike.
+  Future<void> setChecklistLayout({required bool board}) => _request(
+    ClientMessage(setChecklistLayout: SetChecklistLayout(board: board)),
+  );
 
   /// The checklist of [agentId]'s whole team (GetTeamChecklist): each
   /// band's first page, or [band] from [offset] ([group]'s items within
@@ -5572,7 +5748,7 @@ class Backend implements AppViewTransport {
     bool allow, {
     String comment = '',
     bool reply = false,
-  }) => _request(
+  }) => decide(
     ClientMessage(
       decideSecretApproval: DecideSecretApproval(
         agentId: agentId,
@@ -5999,13 +6175,22 @@ class Backend implements AppViewTransport {
       );
 
   /// Unpairs a device: it can't connect any more.
-  /// Adds a computer for agents to work on: what to run there to join it.
-  /// With [ssh] (as typed after ssh), Claktory asks the person to run it
-  /// there itself.
-  Future<ComputerJoin> addComputer(String name, {String ssh = ''}) async {
+  /// Adds a computer for agents to work on, or as a [host], which runs
+  /// whole Claktories as containers: what to run there to join it. With
+  /// [ssh] (as typed after ssh), Claktory asks the person to run it there
+  /// itself.
+  Future<ComputerJoin> addComputer(
+    String name, {
+    String ssh = '',
+    bool host = false,
+  }) async {
     final reply = await _call(
       ClientMessage(
-        addComputer: AddComputer(name: name, ssh: ssh.isEmpty ? null : ssh),
+        addComputer: AddComputer(
+          name: name,
+          ssh: ssh.isEmpty ? null : ssh,
+          role: host ? ComputerRole.COMPUTER_ROLE_HOST : null,
+        ),
       ),
     );
     return reply.computerJoin;

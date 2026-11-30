@@ -1,10 +1,13 @@
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/widgets.dart';
 
 import 'backend.dart';
 import 'controls.dart';
+import 'forms.dart' show FormFrame;
 import 'extensions.dart' show logTime;
 import 'find.dart' show RenderedFindScope;
 import 'identity.dart';
+import 'mobile/input.dart' show InputKind;
 import 'mobile/lines.dart';
 import 'mobile/presentation.dart';
 import 'mobile/metrics.dart';
@@ -182,6 +185,13 @@ String nextDueLabel(Monitor monitor, DateTime now) {
   return 'next in ${formatDuration(Duration(seconds: seconds), whole: true)}';
 }
 
+/// How often [monitor] has fired: "1 fire", "3 fires", "2 of 5 fires".
+String firesLabel(Monitor monitor) => monitor.maxFires > 0
+    ? '${monitor.fires} of ${monitor.maxFires} fires'
+    : monitor.fires == 1
+    ? '1 fire'
+    : '${monitor.fires} fires';
+
 /// One monitor: its dot and name, what it waits for, and under it its
 /// number, state, next and last fire and how many; Pause or Resume and
 /// Cancel while it hasn't ended.
@@ -219,6 +229,9 @@ class _MonitorRowState extends State<MonitorRow> {
   late var _open = widget.opened;
   var _busy = false;
 
+  /// The monitor as it is now, for its prompt's editor while it's open.
+  late final _now = ValueNotifier(widget.monitor);
+
   /// Why the last change was refused, until the monitor changes.
   String? _error;
 
@@ -229,8 +242,23 @@ class _MonitorRowState extends State<MonitorRow> {
     if (old.monitor != widget.monitor) {
       _error = null;
       _busy = false;
+      _now.value = widget.monitor;
     }
   }
+
+  @override
+  void dispose() {
+    _now.dispose();
+    super.dispose();
+  }
+
+  /// Changes what it tells the agent, in a form; everything else about it
+  /// stays.
+  Future<void> _edit() => showModal(
+    context,
+    (context, close) =>
+        _PromptForm(agentId: widget.agentId, monitor: _now, close: close),
+  );
 
   Future<void> _change(MonitorAction action) async {
     setState(() {
@@ -287,11 +315,7 @@ class _MonitorRowState extends State<MonitorRow> {
     final setter = monitor.createdBy.isEmpty
         ? null
         : widget.store.agent(monitor.createdBy);
-    final fires = monitor.maxFires > 0
-        ? '${monitor.fires} of ${monitor.maxFires} fires'
-        : monitor.fires == 1
-        ? '1 fire'
-        : '${monitor.fires} fires';
+    final fires = firesLabel(monitor);
     DateTime time(int ms) => DateTime.fromMillisecondsSinceEpoch(ms);
     final actions = ended
         ? const <Widget>[]
@@ -308,6 +332,9 @@ class _MonitorRowState extends State<MonitorRow> {
             ),
             Button(label: 'Cancel', onPressed: _busy ? null : _cancel),
           ];
+    final edit = ended
+        ? null
+        : Button(label: 'Edit…', onPressed: _busy ? null : _edit);
     return Semantics(
       container: true,
       expanded: _open,
@@ -422,7 +449,7 @@ class _MonitorRowState extends State<MonitorRow> {
                     if (_open) ...[
                       const SizedBox(height: Space.s),
                       Text(
-                        'Tells it',
+                        'Tells it · ${firesLabel(monitor)}',
                         style: TypeScale.of(context).caption
                             .copyWith(color: palette.textFaint),
                       ),
@@ -454,13 +481,17 @@ class _MonitorRowState extends State<MonitorRow> {
                         ),
                         style: caption,
                       ),
+                      if (!phone && edit != null) ...[
+                        const SizedBox(height: Space.s),
+                        Align(alignment: Alignment.centerLeft, child: edit),
+                      ],
                     ],
                     if (_open && widget.more != null) widget.more!(context),
                     // On a phone its actions are under it once it's open:
                     // beside it they'd leave its name no room.
                     if (phone && _open && actions.isNotEmpty) ...[
                       const SizedBox(height: Space.s),
-                      ControlsLine(children: actions),
+                      ControlsLine(children: [?edit, ...actions]),
                     ],
                   ],
                 ),
@@ -485,4 +516,90 @@ class _MonitorRowState extends State<MonitorRow> {
       ),
     );
   }
+}
+
+/// Changing what a monitor tells its agent when it fires: its prompt,
+/// nothing else. Its name, schedule, fires and history stay; how often it
+/// has fired shows as it goes on firing.
+class _PromptForm extends StatefulWidget {
+  const _PromptForm({
+    required this.agentId,
+    required this.monitor,
+    required this.close,
+  });
+
+  final String agentId;
+  final ValueListenable<Monitor> monitor;
+  final VoidCallback close;
+
+  @override
+  State<_PromptForm> createState() => _PromptFormState();
+}
+
+class _PromptFormState extends State<_PromptForm> {
+  late final _text = TextEditingController(text: widget.monitor.value.prompt);
+  var _saving = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _text.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save() async {
+    final prompt = _text.text.trim();
+    final monitor = widget.monitor.value;
+    if (_saving || prompt.isEmpty) return;
+    if (prompt == monitor.prompt) {
+      widget.close();
+      return;
+    }
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await AppScope.of(context)
+          .editMonitor(widget.agentId, monitor.id, prompt);
+      widget.close();
+    } on RequestFailure catch (failure) {
+      if (mounted) {
+        setState(() {
+          _saving = false;
+          _error = failure.message;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: Listenable.merge([widget.monitor, _text]),
+    builder: (context, _) => _form(widget.monitor.value),
+  );
+
+  Widget _form(Monitor monitor) => FormFrame(
+    title: 'Edit ${monitor.name}',
+    error: _error,
+    submitLabel: 'Save',
+    onSubmit: _saving || _text.text.trim().isEmpty ? null : _save,
+    onCancel: widget.close,
+    fields: [
+      Field(
+        label: 'Tells it',
+        note:
+            'What the agent is told each time it fires. It keeps its '
+            'schedule and history; ${firesLabel(monitor)} so far.',
+        child: TextField(
+          controller: _text,
+          autofocus: true,
+          minLines: 3,
+          maxLines: 12,
+          semanticsLabel: 'Tells it',
+          kind: InputKind.multiline,
+        ),
+      ),
+    ],
+  );
 }

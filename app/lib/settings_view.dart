@@ -330,7 +330,10 @@ class _SettingsFrameState extends State<_SettingsFrame> {
                     if (!widget.inPane)
                       WindowDrag(
                         child: Container(
-                          height: titleBarHeight,
+                          // Taller only when its words are: the largest text.
+                          constraints: const BoxConstraints(
+                            minHeight: titleBarHeight,
+                          ),
                           padding: const EdgeInsets.only(
                             left: Space.xl,
                             right: Space.m,

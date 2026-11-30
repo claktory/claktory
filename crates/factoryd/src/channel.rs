@@ -563,6 +563,18 @@ pub(crate) fn record_verified_for_test(home: &Home, version: &str, release: &Pat
     record_verified(home, version, release).expect("recorded");
 }
 
+/// Tests: the release `version` in `home` recorded as a channel's download
+/// records it, for a test that puts a release there itself (Linux; nothing
+/// elsewhere, where no record is asked for).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn record_download_for_tests(home: &Home, version: &str) {
+    #[cfg(target_os = "linux")]
+    record_verified(home, version, &home.releases().join(version)).expect("recorded");
+    #[cfg(not(target_os = "linux"))]
+    let _ = (home, version);
+}
+
 /// Records the files of `release`, downloaded and checked as `version`.
 #[cfg(any(test, target_os = "linux"))]
 fn record_verified(home: &Home, version: &str, release: &Path) -> std::io::Result<()> {

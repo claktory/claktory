@@ -105,9 +105,14 @@ async fn as_ana(org: &Org, what: &str) -> String {
 }
 
 /// `who`, a person, asks the org app `what` in its view, on their phone.
-async fn as_person(org: &Org, who: &str, what: &str) -> String {
+pub(crate) async fn as_person(org: &Org, who: &str, what: &str) -> String {
+    let viewer = org.claktory.factory.app_viewer_of_for_test(&format!("{who}-phone"), org.person(who));
+    asked_in_view(org, &viewer, what).await
+}
+
+/// The org app's answer to `what`, asked in its view on `ana`.
+pub(crate) async fn asked_in_view(org: &Org, ana: &factoryd::apps::ViewerForTest, what: &str) -> String {
     let factory = &org.claktory.factory;
-    let ana = factory.app_viewer_of_for_test(&format!("{who}-phone"), org.person(who));
     let surface = surface_of(ana.open(factory, &open_people())).surface_id;
     org.stand.wait_for(|line| line.starts_with(&format!("open {surface}"))).await;
     let before = org.stand.log().len();
@@ -167,6 +172,10 @@ async fn a_deploy_goes_to_its_host_alone_and_a_refused_chat_claktory_holds_no_pl
     assert_eq!(org.ask("rivet", "deploy Ana light rack-one member").await, "NotGranted org.deploy.write");
     assert_eq!(org.ask("ivo", "deploy Ana light rack-one member").await, agents);
     assert_eq!(as_person(&org, "bo", "deploy Ana light rack-one member").await, "NotGranted org.deploy.write", "a visitor's device");
+    let windows = factory.app_viewer_local_for_test("local", org.person("ana"));
+    assert_eq!(asked_in_view(&org, &windows, "deploy Ana light rack-one member").await, agents, "a token the same user's programs hold");
+    let elsewhere = factory.call_org_app_for_test("org_ask", json!({"ask": "deploy Ana light rack-one member"}), org.person("ana")).await;
+    assert_eq!(elsewhere.unwrap_or_else(|why| why), agents, "Claktory carrying out what Ana asked elsewhere, with no device");
     assert_eq!(as_ana(&org, "deploy Ana huge rack-one member").await, r#"Invalid "huge" isn't a size: light, standard or large."#);
     assert_eq!(as_ana(&org, "deploy Ana light nowhere member").await, "Invalid There's no such computer.");
     assert_eq!(as_ana(&org, "deploy Ana light rack-one 7").await, "Invalid That isn't a kind of Claktory: member or chat.");

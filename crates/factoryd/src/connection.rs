@@ -527,6 +527,7 @@ async fn serve_via<S: Stream>(stream: S, factory: Arc<Factory>, via: Via) -> Res
             &factory,
             &device.device.id,
             asker_of(authority, member.as_ref().map(|(member, _)| member.person.clone())),
+            persons_connection(authority),
         ),
         browser: crate::browser::Port::new(&factory, &device.device.id),
         agent_browser: crate::browser_host::Port::new(&factory, &from, activity.clone()),
@@ -709,7 +710,7 @@ impl Connection {
     /// longer `use` this Claktory, nothing it opened goes on.
     fn end_watching(&mut self, factory: &Arc<Factory>) {
         self.files = crate::explorer::Watches::watch(factory);
-        self.views = crate::apps::Viewer::new(factory, &self.binding, self.asker.clone());
+        self.views = crate::apps::Viewer::new(factory, &self.binding, self.asker.clone(), persons_connection(self.authority));
         self.browser = crate::browser::Port::new(factory, &self.binding);
         self.agent_browser = crate::browser_host::Port::new(factory, &self.sent_from.device, self.activity.clone());
         self.presentation = crate::presentation::Port::new(factory, &self.binding);
@@ -720,6 +721,16 @@ impl Connection {
         self.watch = crate::watch::Port::new(factory);
         self.activity_watch = crate::activity::Watch::new(factory);
         self.viewing = crate::panels::Viewing::new(factory);
+    }
+}
+
+/// Whether a connection of `authority` is a person's own: one no program
+/// of the same user can open.
+fn persons_connection(authority: crate::authority::Authority) -> bool {
+    use crate::authority::Authority;
+    match authority {
+        Authority::Person | Authority::Member => true,
+        Authority::Tool | Authority::LocalUncontained | Authority::TestPerson => false,
     }
 }
 
@@ -1397,6 +1408,7 @@ fn handle<'a>(
         Some(Request::StopTask(request)) => factory.stop_task(&request.agent_id, &request.task_id),
         Some(Request::PrioritizeTask(request)) => factory.prioritize_task(&request.agent_id, &request.task_id),
         Some(Request::ChangeMonitor(request)) => factory.change_monitor(&request.agent_id, request.monitor_id, request.action()),
+        Some(Request::EditMonitor(request)) => factory.edit_monitor(&request.agent_id, request.monitor_id, &request.prompt),
         Some(Request::SetFolderCollapsed(request)) => {
             factory.set_folder_collapsed(&request.project_id, &request.folder_id, request.collapsed)
         }
@@ -1802,6 +1814,7 @@ fn handle<'a>(
         Some(Request::DeleteInkLayer(request)) => factory.delete_ink_layer(&request),
         Some(Request::SetPresentation(request)) => crate::presentation::set(factory, &connection.binding, &request),
         Some(Request::SetChecklistScope(request)) => crate::presentation::set_checklist_scope(factory, &connection.binding, &request),
+        Some(Request::SetChecklistLayout(request)) => crate::presentation::set_checklist_layout(factory, &connection.binding, &request),
         Some(Request::CreateSketch(request)) => {
             return boxed(move || async move { answer(crate::sketch::create(factory, request).await, Body::SketchCreated) });
         }

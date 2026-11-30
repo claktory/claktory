@@ -88,7 +88,7 @@ CREATE TABLE show_all (project TEXT PRIMARY KEY);
 /// Changes to the schema since `SCHEMA`, in order: database version n+1 has
 /// the first n+1 of them. Older backends (after a rollback) ignore tables they
 /// don't know.
-const MIGRATIONS: [&str; 205] = [
+const MIGRATIONS: [&str; 207] = [
     "
 -- Agents with a run that finished or failed since the person last opened them.
 CREATE TABLE unseen (agent TEXT PRIMARY KEY);
@@ -379,6 +379,8 @@ ALTER TABLE tasks ADD COLUMN deadline INTEGER;
     crate::extensions::resources::series::SCHEMA,
     crate::heavy::TASKS_HEAVY,
     crate::heavy::COMPUTERS_HEAVY,
+    crate::presentation::CHECKLIST_LAYOUT,
+    crate::computers::SAID,
 ];
 
 /// The database held (`Store::db`).

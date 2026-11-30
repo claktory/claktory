@@ -508,9 +508,9 @@ struct CommandMenuTests {
     #expect(rebuilds() == 1)
 
     let keys = menu.keyCommands(action: #selector(AppDelegate.runWorkbenchCommand(_:)))
-    #expect(keys.map(\.title) == ["Hide Sidebar", "Next Pane", "Previous Pane", "Panes…", "Find", "Settings", "Search…", "Next Tab", "Previous Tab"])
-    #expect(keys.map { $0.propertyList as? String } == ["sidebar", "next-pane", "previous-pane", "panes", "find", "settings", "search", "next-tab", "previous-tab"])
-    #expect(keys.map(\.input) == ["s", "\t", "\t", "p", "f", ",", "k", "]", "["])
+    #expect(keys.map(\.title) == ["Hide Sidebar", "Next Pane", "Previous Pane", "Panes…", "Find", "Settings", "Search…", "Next Tab", "Previous Tab", "Show Checklist as Board"])
+    #expect(keys.map { $0.propertyList as? String } == ["sidebar", "next-pane", "previous-pane", "panes", "find", "settings", "search", "next-tab", "previous-tab", "checklist-layout"])
+    #expect(keys.map(\.input) == ["s", "\t", "\t", "p", "f", ",", "k", "]", "[", "b"])
     #expect(keys[0].modifierFlags == [.command, .control])
     #expect(keys[1].modifierFlags == [.control])
     #expect(keys[2].modifierFlags == [.control, .shift])
@@ -520,8 +520,10 @@ struct CommandMenuTests {
     #expect(keys[6].modifierFlags == [.command])
     #expect(keys[7].modifierFlags == [.command, .shift])
     #expect(keys[8].modifierFlags == [.command, .shift])
+    #expect(keys[9].modifierFlags == [.command])
     #expect(keys.filter { !$0.wantsPriorityOverSystemBehavior }.isEmpty)
     #expect(menu.isEnabled("sidebar"))
+    #expect(!menu.isEnabled("checklist-layout"))
     #expect(!menu.isEnabled("nonsense"))
     #expect(!menu.isEnabled(nil))
   }
@@ -606,7 +608,7 @@ struct CommandMenuTests {
       #expect(answer as? Bool == false)
     }
     // What it showed stays.
-    #expect(menu.commands.count == 9)
+    #expect(menu.commands.count == 10)
     #expect(rebuilds() == 1)
     // None at all is fine: the menu goes.
     let none = await messenger.call(

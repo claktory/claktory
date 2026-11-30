@@ -223,6 +223,7 @@ fn described(factory: Option<&Factory>, body: &Body) -> Described {
         | Body::ListInkLayers(_)
         | Body::SetPresentation(_)
         | Body::SetChecklistScope(_)
+        | Body::SetChecklistLayout(_)
         | Body::CheckForUpdates(_)
         | Body::DmLeafOffer(_)
         | Body::DmEnrollLeaf(_)
@@ -367,6 +368,9 @@ fn described(factory: Option<&Factory>, body: &Body) -> Described {
                 _ => "Changed",
             };
             about_agent(names, &format!("monitor:{action}"), &request.agent_id, |name| format!("{action} a monitor of {name}'s"))
+        }
+        Body::EditMonitor(request) => {
+            about_agent(names, "monitor:Edited", &request.agent_id, |name| format!("Edited the prompt of a monitor of {name}'s"))
         }
         Body::DecideProposal(request) => {
             let decided = if request.approve { "Approved" } else { "Dismissed" };
@@ -1307,6 +1311,7 @@ mod tests {
         "SetAgentBrowserLocale",
         "SetAgentCollapsed",
         "SetAnswerHold",
+        "SetChecklistLayout",
         "SetChecklistScope",
         "SetFocusLayout",
         "SetFocusMode",

@@ -1126,6 +1126,10 @@ class MonitorEventKind extends $pb.ProtobufEnum {
   static const MonitorEventKind MONITOR_EVENT_KIND_ERROR =
       MonitorEventKind._(7, _omitEnumNames ? '' : 'MONITOR_EVENT_KIND_ERROR');
 
+  /// Its prompt changed; detail is the prompt it had before.
+  static const MonitorEventKind MONITOR_EVENT_KIND_EDITED =
+      MonitorEventKind._(8, _omitEnumNames ? '' : 'MONITOR_EVENT_KIND_EDITED');
+
   static const $core.List<MonitorEventKind> values = <MonitorEventKind>[
     MONITOR_EVENT_KIND_UNSPECIFIED,
     MONITOR_EVENT_KIND_CREATED,
@@ -1135,10 +1139,11 @@ class MonitorEventKind extends $pb.ProtobufEnum {
     MONITOR_EVENT_KIND_CANCELLED,
     MONITOR_EVENT_KIND_DONE,
     MONITOR_EVENT_KIND_ERROR,
+    MONITOR_EVENT_KIND_EDITED,
   ];
 
   static final $core.List<MonitorEventKind?> _byValue =
-      $pb.ProtobufEnum.$_initByValueList(values, 7);
+      $pb.ProtobufEnum.$_initByValueList(values, 8);
   static MonitorEventKind? valueOf($core.int value) =>
       value < 0 || value >= _byValue.length ? null : _byValue[value];
 

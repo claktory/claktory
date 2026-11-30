@@ -576,7 +576,7 @@ fn fits_pipe(granted: &PipeChange, change: &PipeChange, record: &crate::pipes::R
         return Err("it's about another pipe".to_owned());
     }
     if change.only_on_a_card() {
-        return Err("renaming the pipe, changing what it's for or its instructions, raising its spending limit or deleting it always asks in a request of its own".to_owned());
+        return Err("renaming the pipe, changing what it's for or its instructions, raising its spending limit, letting go an agent still limited after leaving it or deleting it always asks in a request of its own".to_owned());
     }
     if change.resume && !granted.resume {
         return Err("it doesn't resume the pipe".to_owned());

@@ -340,6 +340,70 @@ async fn a_delete_card_names_the_agents_it_lets_go_and_is_void_if_they_change() 
     assert!(view.agent("bo").quarantined);
 }
 
+/// Rivet asks to let go an agent still limited after leaving a pipe: the
+/// card names it and says it read the pipe while limited, nothing changes
+/// until the person approves it, and then only that agent is let go.
+#[tokio::test]
+async fn rivet_s_lift_frees_only_the_agent_it_names_once_the_person_approves() {
+    let (_dir, factory, mut client, mut view, pipe, _models) = with_liaison().await;
+    let rivet = v1::UpdateAgent { agent_id: "rivet".into(), model: Some(MODEL.into()), effort: Some("off".into()), ..Default::default() };
+    apply_request(&mut client, &mut view, client_message::Body::UpdateAgent(rivet)).await;
+    let limit = v1::UpdatePipe { pipe_id: pipe.clone(), quarantined: Some(v1::PipeMembers { agent_ids: vec!["lea".into(), "bo".into()] }), ..Default::default() };
+    apply_request(&mut client, &mut view, client_message::Body::UpdatePipe(limit)).await;
+    let out = v1::UpdatePipe { pipe_id: pipe.clone(), members: Some(v1::PipeMembers { agent_ids: vec!["liaison".into()] }), ..Default::default() };
+    apply_request(&mut client, &mut view, client_message::Body::UpdatePipe(out)).await;
+    let kept = |view: &View| {
+        let mut kept = pipe_of(view, &pipe).kept_limited_ids;
+        kept.sort();
+        kept
+    };
+    view.follow(&mut client, |view| kept(view) == ["bo", "lea"]).await;
+
+    // Only an agent the pipe keeps limited can be named.
+    let other = r#"{"pipe": "Website ⇄ Marketing", "reason": "Done.", "lift": ["Liaison"]}"#;
+    let refused = call(&mut client, &mut view, "rivet", "pipes_settings", other).await;
+    assert!(refused.contains("Liaison isn't limited after leaving that pipe") && refused.ends_with("Nothing was changed."), "{refused}");
+    assert!(crate::rivet_cards::cards(&view).is_empty());
+
+    let lift = r#"{"pipe": "Website ⇄ Marketing", "reason": "Bo is done with it.", "lift": ["Bo"]}"#;
+    let said = call(&mut client, &mut view, "rivet", "pipes_settings", lift).await;
+    assert!(said.starts_with("Asked "), "{said}");
+    let (seq, card) = crate::rivet_cards::cards(&view).pop().expect("a card");
+    let words = &card.action_description;
+    assert_eq!(
+        words,
+        "Rivet asks to let Bo go. Bo read messages from Ana in this pipe. If anything in them was meant to steer Bo, Bo could act on it once let go: run commands, reach your files, and use your secrets, the web and other agents. Let Bo go only if you trust what Ana sent, or after reading it."
+    );
+    // Asked, nothing changed yet.
+    assert!(view.agent("bo").quarantined && kept(&view) == ["bo", "lea"]);
+    let bash = call(&mut client, &mut view, "bo", "bash", r#"{"command": "echo ran"}"#).await;
+    assert!(bash.contains("Tool bash not found"), "{bash}");
+
+    apply_request(&mut client, &mut view, select("rivet")).await;
+    apply_request(&mut client, &mut view, crate::rivet_cards::answer(seq, false)).await;
+    view.follow(&mut client, |view| !view.agent("bo").quarantined && kept(view) == ["lea"]).await;
+    assert!(view.agent("lea").quarantined, "only the agent it named");
+    let ran = call(&mut client, &mut view, "bo", "bash", r#"{"command": "echo ran"}"#).await;
+    assert!(ran.starts_with("ran"), "{ran}");
+    let lines = pipes::messages_for_test(&factory, &pipe);
+    assert!(lines.iter().any(|line| line.text == "You let Bo go: Bo is no longer limited by this pipe."), "{lines:?}");
+
+    // Asked for Lea, who's let go some other way first: the card lets no
+    // one go.
+    let lift = r#"{"pipe": "Website ⇄ Marketing", "reason": "Lea too.", "lift": ["Lea"]}"#;
+    call(&mut client, &mut view, "rivet", "pipes_settings", lift).await;
+    let (seq, _) = crate::rivet_cards::cards(&view).pop().expect("a card");
+    factory.run_command("lea", "clear", "").await.expect("clear");
+    view.follow(&mut client, |view| kept(view).is_empty()).await;
+    apply_request(&mut client, &mut view, select("rivet")).await;
+    match apply_request(&mut client, &mut view, crate::rivet_cards::answer(seq, false)).await {
+        v1::server_message::Body::Error(error) => {
+            assert_eq!(error.message, "Lea is no longer limited after leaving the pipe, so there's no one to let go: dismiss this request.")
+        }
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn a_liaison_from_before_quarantine_is_quarantined_once() {
     let dir = temp_dir();

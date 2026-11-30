@@ -39,6 +39,8 @@ use serde::{Deserialize, Serialize};
 
 pub use host::{AppsLink, Launcher};
 pub(crate) use surfaces::Viewer;
+#[doc(hidden)]
+pub use surfaces::ViewerForTest;
 #[cfg(feature = "test-hooks")]
 pub use bundle::trust_key_for_tests;
 
@@ -587,7 +589,7 @@ pub(crate) async fn call_org_app(
             _ => return Err("The organization's app isn't running now.".to_owned()),
         }
     };
-    let driver = org::Driver { app: app.clone(), who, reads_only: false, surface: None, device: None };
+    let driver = org::Driver { app: app.clone(), who, reads_only: false, surface: None, device: None, persons_connection: false };
     let driven = org::drive(factory, driver);
     let asked = wire::Call {
         app_id: app,
@@ -617,6 +619,19 @@ impl Factory {
     #[doc(hidden)]
     pub fn set_apps_unavailable_for_test(&self) {
         self.apps.available.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Tests: Claktory calls the org app's `tool` for `who`, as when it
+    /// carries out what a person asked for elsewhere.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn call_org_app_for_test(
+        self: &Arc<Self>,
+        tool: &str,
+        args: serde_json::Value,
+        who: claktory_link::Principal,
+    ) -> Result<String, String> {
+        call_org_app(self, tool, &args, who).await
     }
 
     /// Tests: `agent` calls the app's tool `tool` with `args`, as its

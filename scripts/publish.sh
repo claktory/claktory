@@ -43,6 +43,10 @@
 #   --no-x86_64 with the aarch64 Linux build only, made on this Mac: x86_64
 #               Linux backends keep the release they have, and a new
 #               x86_64 Linux install is refused until a release has one
+#   --no-aarch64 with the x86_64 Linux build only (and with --image its image
+#               only): aarch64 Linux backends keep the release they have,
+#               and a new aarch64 Linux install is refused until a release
+#               has one
 #   --image     with Claktory's container images too (scripts/image.sh), one
 #               made from each Linux build and named in the signed manifest
 #               under "image", for organizations' hosts
@@ -165,7 +169,7 @@ sign_manifest() {
 REPO="" LOCAL="" DEV=() NOTES="" LINUX=(x86_64 aarch64) BUILT=false ADHOC=false REPOINT="" IMAGE=false WINDOWS=""
 DEFAULT_REPO="claktory/claktory"
 usage() {
-  echo "usage: scripts/publish.sh [--repo OWNER/NAME] [--notes TEXT] [--no-linux | --no-x86_64] [--built] [--adhoc] [--windows DIR] | --local DIR [--dev] [--no-linux | --no-x86_64] [--built] [--windows DIR]" >&2
+  echo "usage: scripts/publish.sh [--repo OWNER/NAME] [--notes TEXT] [--no-linux | --no-x86_64 | --no-aarch64] [--built] [--adhoc] [--windows DIR] | --local DIR [--dev] [--no-linux | --no-x86_64 | --no-aarch64] [--built] [--windows DIR]" >&2
   echo "       scripts/publish.sh [--repo OWNER/NAME | --local DIR] --repoint VERSION" >&2
   exit 2
 }
@@ -177,6 +181,7 @@ while (($#)); do
     --dev) DEV=(--dev); shift ;;
     --no-linux) LINUX=(); shift ;;
     --no-x86_64) LINUX=(aarch64); shift ;;
+    --no-aarch64) LINUX=(x86_64); shift ;;
     --image) IMAGE=true; shift ;;
     --built) BUILT=true; shift ;;
     --adhoc) ADHOC=true; shift ;;

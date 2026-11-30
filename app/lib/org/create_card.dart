@@ -738,6 +738,25 @@ class _OrgCreateCardState extends State<OrgCreateCard> with PublishesAnswer {
       padding: const EdgeInsets.only(top: Space.s),
       child: Text(text, style: loud ? danger : body),
     );
+    // What failed can be tried again (CHECK_AGAIN): [label] says what.
+    List<Widget> again(String label) => [
+      const SizedBox(height: Space.s),
+      Align(
+        alignment: AlignmentDirectional.centerEnd,
+        child: Button(
+          label: label,
+          primary: true,
+          onPressed: _deciding != null
+              ? null
+              : () => unawaited(
+                  _decide(
+                    DecideOrgCreateAction.DECIDE_ORG_CREATE_ACTION_CHECK_AGAIN,
+                  ),
+                ),
+        ),
+      ),
+      if (_error case final error?) said(error, loud: true),
+    ];
     return switch (request.failure) {
       OrgCreateFailure.ORG_CREATE_FAILURE_SSH => [
         said(
@@ -765,23 +784,7 @@ class _OrgCreateCardState extends State<OrgCreateCard> with PublishesAnswer {
               CommandBlock(server.installCommand, label: 'Copy command'),
             ],
           ],
-        const SizedBox(height: Space.s),
-        Align(
-          alignment: AlignmentDirectional.centerEnd,
-          child: Button(
-            label: 'Check again',
-            primary: true,
-            onPressed: _deciding != null
-                ? null
-                : () => unawaited(
-                    _decide(
-                      DecideOrgCreateAction
-                          .DECIDE_ORG_CREATE_ACTION_CHECK_AGAIN,
-                    ),
-                  ),
-          ),
-        ),
-        if (_error case final error?) said(error, loud: true),
+        ...again('Check again'),
       ],
       OrgCreateFailure.ORG_CREATE_FAILURE_CLAIMED => [
         Padding(
@@ -820,7 +823,10 @@ class _OrgCreateCardState extends State<OrgCreateCard> with PublishesAnswer {
           'was done.',
         ),
       ],
-      _ => [if (request.error.isNotEmpty) said(request.error, loud: true)],
+      _ => [
+        if (request.error.isNotEmpty) said(request.error, loud: true),
+        if (handOverFailed(request)) ...again('Try the hand-over again'),
+      ],
     };
   }
 
@@ -977,4 +983,16 @@ class _StepLine extends StatelessWidget {
       ),
     );
   }
+}
+
+/// [request] failed only at handing its servers over, once its
+/// organization's Claktory answered: that last step can be tried again.
+bool handOverFailed(OrgCreateRequest request) {
+  OrgCreateStepState? state(OrgCreateStepKind kind) =>
+      request.steps.where((step) => step.kind == kind).firstOrNull?.state;
+  return request.failure == OrgCreateFailure.ORG_CREATE_FAILURE_OTHER &&
+      state(OrgCreateStepKind.ORG_CREATE_STEP_KIND_CONNECT) ==
+          OrgCreateStepState.ORG_CREATE_STEP_STATE_DONE &&
+      state(OrgCreateStepKind.ORG_CREATE_STEP_KIND_HAND_OVER) ==
+          OrgCreateStepState.ORG_CREATE_STEP_STATE_FAILED;
 }

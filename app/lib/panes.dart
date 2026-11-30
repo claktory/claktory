@@ -1251,14 +1251,18 @@ class _ExpandedPaneState extends State<ExpandedPane> {
                   leading: (color) => Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
+                      // Grown with its words, as far as twice their size.
                       ExtensionGlyph(
                         icon: 'arrow-left',
                         name: 'Back',
                         color: color,
-                        size: 14,
+                        size: 14 * glyphGrowth(context),
                       ),
                       const SizedBox(width: Space.xs + 2),
-                      AgentCharacter(agent: widget.agent, size: 20),
+                      AgentCharacter(
+                        agent: widget.agent,
+                        size: 20 * glyphGrowth(context),
+                      ),
                     ],
                   ),
                 ),
@@ -2105,8 +2109,12 @@ class PaneHeader extends StatelessWidget {
     final touch = touchFirst(context);
     final height = paneHeaderHeightOf(context);
     final titleStyle = TextStyles.label.copyWith(color: palette.text);
+    // Its glyphs grow with the title, as far as twice their size.
+    final grow = glyphGrowth(context);
+    final glyphWidth = 14 * grow;
     // Expand's or ×'s width with its gap: a finger's target on touch.
-    final double button = (touch ? Metrics.of(context).target : 28) + 2;
+    final double button =
+        math.max(touch ? Metrics.of(context).target : 0, 28 * grow) + 2;
     // The title's room, which the viewer's controls never take: as wide as
     // it is, up to the start of a name, so a narrow pane keeps saying what
     // it shows (Abbacchio's rows 521 and 545).
@@ -2123,7 +2131,15 @@ class PaneHeader extends StatelessWidget {
     }();
     Widget named({required bool withDetails}) => Row(
       children: [
-        SizedBox(width: 14, child: Center(child: glyph(palette.textMuted))),
+        SizedBox(
+          width: glyphWidth,
+          child: Center(
+            child: Transform.scale(
+              scale: grow,
+              child: glyph(palette.textMuted),
+            ),
+          ),
+        ),
         const SizedBox(width: Space.s),
         // The title first: the details beside it give way before it does.
         Expanded(
@@ -2184,41 +2200,44 @@ class PaneHeader extends StatelessWidget {
     final bar = MouseRegion(
       cursor: SystemMouseCursors.grab,
       child: Container(
-        height: touch ? null : height,
-        constraints: touch ? BoxConstraints(minHeight: height) : null,
+        // Taller when large text needs it, never cut.
+        constraints: BoxConstraints(minHeight: height),
         padding: const EdgeInsets.only(left: Space.m, right: Space.xs),
         decoration: BoxDecoration(
           color: touch && focused ? palette.selected : palette.sidebar,
           border: Border(bottom: BorderSide(color: palette.hairline)),
         ),
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            // Squeezed narrower than the glyph, a little of the title and
-            // both buttons (a pane beside the conversation as the window
-            // narrowed, Sale's row 26): Expand goes first, then the name,
-            // and × stays whole.
-            const least = 14 + Space.s + 24;
-            final double close = onClose == null ? 0 : button;
-            final pins = pinned.length * button;
-            final withExpand =
-                onExpand != null &&
-                constraints.maxWidth >= least + close + button + pins;
-            final expand = withExpand ? button : 0;
-            final withPinned =
-                pinned.isNotEmpty &&
-                constraints.maxWidth >= least + close + expand + pins;
-            final withName =
-                constraints.maxWidth >=
-                least + close + expand + (withPinned ? pins : 0);
-            return _headerRow(
-              constraints,
-              named: withName ? named(withDetails: true) : null,
-              withExpand: withExpand,
-              withPinned: withPinned,
-              button: button,
-              titleRoom: titleRoom,
-            );
-          },
+        child: GrowingGlyphs(
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              // Squeezed narrower than the glyph, a little of the title and
+              // both buttons (a pane beside the conversation as the window
+              // narrowed): Expand goes first, then the name,
+              // and × stays whole.
+              final least = glyphWidth + Space.s + 24;
+              final double close = onClose == null ? 0 : button;
+              final pins = pinned.length * button;
+              final withExpand =
+                  onExpand != null &&
+                  constraints.maxWidth >= least + close + button + pins;
+              final expand = withExpand ? button : 0;
+              final withPinned =
+                  pinned.isNotEmpty &&
+                  constraints.maxWidth >= least + close + expand + pins;
+              final withName =
+                  constraints.maxWidth >=
+                  least + close + expand + (withPinned ? pins : 0);
+              return _headerRow(
+                constraints,
+                named: withName ? named(withDetails: true) : null,
+                withExpand: withExpand,
+                withPinned: withPinned,
+                button: button,
+                titleRoom: titleRoom,
+                glyphWidth: glyphWidth,
+              );
+            },
+          ),
         ),
       ),
     );
@@ -2244,6 +2263,7 @@ class PaneHeader extends StatelessWidget {
     required bool withPinned,
     required double button,
     required double titleRoom,
+    required double glyphWidth,
   }) => Row(
     children: [
       Expanded(child: named ?? const SizedBox.shrink()),
@@ -2260,7 +2280,7 @@ class PaneHeader extends StatelessWidget {
                   (withExpand ? button : 0) -
                   (withPinned ? pinned.length * button : 0) -
                   (onClose == null ? 0 : button) -
-                  14 -
+                  glyphWidth -
                   2 * Space.s -
                   titleRoom,
             ),

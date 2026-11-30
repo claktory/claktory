@@ -31,6 +31,7 @@ pub mod cli;
 mod commands;
 pub mod computers;
 pub mod config;
+mod config_note;
 mod connection;
 mod credit;
 #[doc(hidden)]

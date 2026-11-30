@@ -1113,6 +1113,9 @@ class _BackAndForwardState extends State<_BackAndForward> {
           scope.history.goBack();
         case ShortcutAction.forward:
           scope.history.goForward();
+        // An expanded checklist's own, while it has the keys.
+        case ShortcutAction.checklistLayout:
+          continue;
       }
       return true;
     }

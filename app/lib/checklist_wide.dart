@@ -83,7 +83,8 @@ String _waitShort(String words) {
 
 /// [item]'s chips on a one-line row, in the order they give way as the
 /// row narrows from its end: what it waits on (or its note, or when it
-/// resumes), then its goal.
+/// resumes), then its goal. Under a heading that says what it waits on
+/// ([waitSaid]), a blocked item's wait isn't said again: its note is.
 List<ChecklistChip> checklistChips(
   ChecklistItem item, {
   required ChecklistGroup group,
@@ -91,6 +92,7 @@ List<ChecklistChip> checklistChips(
   required String agentId,
   required Workspace workspace,
   required DateTime now,
+  bool waitSaid = false,
 }) {
   String nameOf(String id) =>
       workspace.agents.where((agent) => agent.id == id).firstOrNull?.name ?? id;
@@ -106,6 +108,8 @@ List<ChecklistChip> checklistChips(
           : "${nameOf(owner)} hasn't asked you yet",
       signal: true,
     ),
+    ChecklistGroup.blocked when waitSaid =>
+      item.note.isEmpty ? null : ChecklistChip(item.note),
     ChecklistGroup.blocked =>
       item.blockedOn.isEmpty &&
               item.blockedKind == BlockedKind.BLOCKED_KIND_UNSPECIFIED
@@ -145,7 +149,7 @@ List<ChecklistChip> checklistChips(
   return [
     if (landed != null)
       ChecklistChip('Landed ${shortHash(landed.hash)}', landed: landed),
-    ?first,
+    if (first != null && first.text.trim().isNotEmpty) first,
     if (step.isNotEmpty) ChecklistChip(step),
     if (goal != null)
       ChecklistChip(shortened(goal.text, 20), dot: goalColor(goal.id)),
@@ -155,7 +159,8 @@ List<ChecklistChip> checklistChips(
 /// A team's rows' column for whose list each is on: "Pericolo's #287".
 const _referenceWidth = 112.0;
 
-/// The most a chip takes, its words cut with … past it.
+/// The most a chip takes, its words cut with … past it; one that stays
+/// (Asked 2 h ago) takes up to its share of the row instead.
 const _chipMost = 220.0;
 
 /// A chip's words as they show: a landed commit's hash in the code face.
@@ -195,7 +200,9 @@ class _Chip extends StatelessWidget {
     final palette = Palette.of(context);
     final color = chip.signal ? palette.signal : palette.textMuted;
     return Container(
-      constraints: const BoxConstraints(maxWidth: _chipMost),
+      constraints: BoxConstraints(
+        maxWidth: chip.signal ? double.infinity : _chipMost,
+      ),
       padding: const EdgeInsets.symmetric(horizontal: Space.s, vertical: 2),
       decoration: BoxDecoration(
         border: Border.all(
@@ -353,7 +360,7 @@ class _WordsAndChips extends StatelessWidget {
           words.textSpan ?? TextSpan(text: words.data, style: words.style),
         );
         double chipWidth(ChecklistChip chip) => math.min(
-          _chipMost,
+          chip.signal ? double.infinity : _chipMost,
           widthOf(_chipSpan(chip, caption)) +
               2 * Space.s +
               2 +
@@ -410,6 +417,7 @@ class _WideRow extends StatelessWidget {
     required this.highlighted,
     required this.onOpen,
     this.reference,
+    this.waitSaid = false,
   });
 
   final ChecklistItem item;
@@ -426,6 +434,9 @@ class _WideRow extends StatelessWidget {
   /// On a team's checklist, whose list it's on in place of its number
   /// ("Pericolo's #287"), and its owner's face whoever that is.
   final String? reference;
+
+  /// Under a heading that says what it waits on: its wait isn't said again.
+  final bool waitSaid;
 
   @override
   Widget build(BuildContext context) {
@@ -518,6 +529,7 @@ class _WideRow extends StatelessWidget {
                     agentId: agentId,
                     workspace: store.workspace,
                     now: now,
+                    waitSaid: waitSaid,
                   ),
                 ),
               ),
@@ -1519,6 +1531,18 @@ class _LayoutSwitch extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
+    // Its keys as set here, the first that's a key rather than a button.
+    final keysHint =
+        bindingsIn(
+              AppScope.of(context).workspace.workspace,
+              ShortcutAction.checklistLayout,
+            )
+            .where(
+              (binding) =>
+                  appliesHere(binding) && !binding.keys.startsWith('Mouse'),
+            )
+            .firstOrNull
+            ?.keys;
     return Wrap(
       spacing: Space.xs,
       crossAxisAlignment: WrapCrossAlignment.center,
@@ -1537,12 +1561,13 @@ class _LayoutSwitch extends StatelessWidget {
         // only while one is attached.
         ValueListenableBuilder(
           valueListenable: hardwareKeyboard,
-          builder: (context, keyboard, _) => touchFirst(context) && !keyboard
+          builder: (context, keyboard, _) =>
+              (touchFirst(context) && !keyboard) || keysHint == null
               ? const SizedBox.shrink()
               : Padding(
                   padding: const EdgeInsets.only(left: Space.xs),
                   child: Text(
-                    keysLabel('Primary+B'),
+                    keysLabel(keysHint),
                     style: TypeScale.of(context).caption
                         .copyWith(color: palette.textFaint),
                   ),

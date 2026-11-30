@@ -45,6 +45,9 @@ pub(crate) struct Driver {
     pub(crate) surface: Option<String>,
     /// The device a person drives it from, for its Device activity.
     pub(crate) device: Option<(String, String)>,
+    /// Driven over a person's own connection (`Viewer::persons`), not one a
+    /// program of the same user can open.
+    pub(crate) persons_connection: bool,
 }
 
 /// The drivers of the calls running now, by token.
@@ -113,6 +116,7 @@ pub(crate) fn agent(factory: &Factory, app: &str, agent: &str) -> Option<Driver>
         reads_only: false,
         surface: None,
         device: None,
+        persons_connection: false,
     })
 }
 
@@ -143,7 +147,14 @@ pub(crate) fn documents_changed(factory: &Arc<Factory>, documents: &[claktory_li
         let Some(host) = super::surfaces::host_of(factory, &app) else { continue };
         for (topic, scope, version) in &changed {
             let driver =
-                Driver { app: app.clone(), who: who.clone(), reads_only: true, surface: Some(surface.clone()), device: None };
+                Driver {
+                app: app.clone(),
+                who: who.clone(),
+                reads_only: true,
+                surface: Some(surface.clone()),
+                device: None,
+                persons_connection: false,
+            };
             if read(factory, &spec, &at, &driver, topic, scope).is_err() {
                 continue;
             }
@@ -341,10 +352,9 @@ async fn answered(factory: &Arc<Factory>, asked: wire::OrgAsk) -> Result<Answer,
             needs(factory, &spec, &at, &driver, OrgPiece::Deploy, Access::Write)?;
             // A deploy lets a new Claktory into the organization (and the
             // chat Claktory's visitors are the admins): a person's
-            // decision alone, made in a view on their device, never an
-            // agent's or a tool's.
-            let person = feed::membership(factory).is_some_and(|membership| feed::is_a_person(&driver.who, &membership.org));
-            if !person || driver.device.is_none() {
+            // decision alone, made in a view on their own connection, never
+            // an agent's, a tool's or a token's a program could hold.
+            if !persons_own(factory, &driver) {
                 return Err(Refusal::NotGranted("only a person deploys the organization's Claktories, from their device".to_owned()));
             }
             let role = match wire::OrgDeployRole::try_from(asked.role) {
@@ -635,6 +645,17 @@ fn publish(factory: &Arc<Factory>, spec: &OrgSpec, at: &Places, driver: &Driver,
         needs(factory, spec, at, driver, piece, Access::Write)?;
         used.push(Permission::Org(piece, Access::Write));
     }
+    if asked.topic == "grants" {
+        let before = feed::documents(factory).into_iter().find(|document| document.topic == "grants" && document.scope == scope);
+        let before = before.map(|document| records(&document.body)).unwrap_or_default();
+        let after = records(&body);
+        // What a person may do piece by piece is given only by a person,
+        // in a view on their own connection: never an agent, even one with
+        // the grant, nor a token a program of the same user could hold.
+        if persons_pieces(&before) != persons_pieces(&after) && !persons_own(factory, driver) {
+            return Err(Refusal::NotGranted("only a person changes what a person may do piece by piece, from their device".to_owned()));
+        }
+    }
     let subject = format!("{} {}", asked.topic, scope);
     let version = feed::publish_by(factory, &publisher(driver), &asked.topic, scope, body, Some(asked.after))?;
     history(factory, at, driver, "publish", &format!("{subject} v{version}"), &used);
@@ -672,6 +693,32 @@ fn changed_fields(before: &serde_json::Value, after: &serde_json::Value) -> Vec<
     fields.sort();
     fields.dedup();
     fields
+}
+
+/// A person of the organization driving from a view on their own
+/// connection (`Driver::persons_connection`).
+fn persons_own(factory: &Factory, driver: &Driver) -> bool {
+    let person = feed::membership(factory).is_some_and(|membership| feed::is_a_person(&driver.who, &membership.org));
+    person && driver.device.is_some() && driver.persons_connection
+}
+
+fn records(body: &serde_json::Value) -> Vec<feed::GrantRecord> {
+    serde_json::from_value::<feed::Grants>(body.clone()).map(|grants| grants.grants).unwrap_or_default()
+}
+
+/// The single permissions given to people of the organization, whoever
+/// gave them and when.
+fn persons_pieces(records: &[feed::GrantRecord]) -> std::collections::BTreeSet<(String, String, String)> {
+    records
+        .iter()
+        .filter(|record| record.who.parse::<Principal>().is_ok_and(|who| of_the_organization(&who)))
+        .filter_map(|record| Some((record.who.clone(), record.permission.clone()?, record.place.clone())))
+        .collect()
+}
+
+/// A person of an organization: not a Claktory's own owner.
+fn of_the_organization(who: &Principal) -> bool {
+    matches!(who, Principal::Person { issuer: claktory_link::Issuer::Org(_), .. })
 }
 
 fn publisher(driver: &Driver) -> Publisher {

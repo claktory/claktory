@@ -996,3 +996,82 @@ async fn an_admin_or_the_person_cancels_an_archived_agents_monitors_and_nothing_
     assert!(fires(&view).is_empty());
     assert!(idle(&view, "lead"));
 }
+
+/// Editing a monitor's prompt keeps the monitor: its id, schedule, state,
+/// next fire, fires and history, the old prompt recorded there; it fires
+/// with the new one. An ended monitor, an empty prompt or a prompt without
+/// edit is refused.
+#[tokio::test]
+async fn an_edited_monitor_keeps_its_place_and_fires_with_its_new_prompt() {
+    let (_dir, factory, mut client, mut view) = setup().await;
+    let add = r#"{"monitors":[{"name":"hourly","prompt":"Check the queue.","when":{"every":"1h"},"max_fires":5}]}"#;
+    call(&mut client, &mut view, "lead", "monitors_add", add).await;
+    factory.advance_monitor_clock(Duration::from_secs(3600));
+    view.follow(&mut client, |view| fires(view).len() == 1 && idle(view, "lead")).await;
+
+    async fn shown(client: &mut Client, view: &mut View) -> v1::Monitor {
+        let request = v1::ListMonitors { agent_id: "lead".into(), ..Default::default() };
+        let Body::MonitorList(list) = apply_request(client, view, client_message::Body::ListMonitors(request)).await else { panic!("a list") };
+        list.monitors[0].monitor.clone().expect("its monitor")
+    }
+    let edit = |prompt: &str| {
+        client_message::Body::EditMonitor(v1::EditMonitor { agent_id: "lead".into(), monitor_id: 1, prompt: prompt.into() })
+    };
+    let before = shown(&mut client, &mut view).await;
+    assert!(matches!(apply_request(&mut client, &mut view, edit("  Check the queue and the logs.\n")).await, Body::Ack(_)));
+    let after = shown(&mut client, &mut view).await;
+    assert_eq!(after.prompt, "Check the queue and the logs.");
+    assert_eq!(after, v1::Monitor { prompt: after.prompt.clone(), ..before });
+    // Its agent is told the person changed it, in the person's words.
+    let told = |view: &View| -> Vec<String> {
+        view.entries
+            .iter()
+            .filter_map(|entry| match &entry.kind {
+                Some(Kind::Event(event)) if event.summary.ends_with("changed m1's prompt") => Some(event.text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    view.follow(&mut client, |view| told(view).len() == 1 && idle(view, "lead")).await;
+    let said = told(&view).remove(0);
+    assert!(said.ends_with(" changed m1's prompt (\"hourly\"); it now says:\nCheck the queue and the logs."), "{said}");
+
+    factory.advance_monitor_clock(Duration::from_secs(3600));
+    view.follow(&mut client, |view| fires(view).len() == 2 && idle(view, "lead")).await;
+    assert!(fires(&view)[1].text.ends_with("(every 1h; fire 2).\n\nYour prompt: Check the queue and the logs."), "{:?}", fires(&view)[1]);
+
+    let request = v1::ListMonitorHistory { agent_id: "lead".into(), monitor_id: 1, before_seq: 0, limit: 0 };
+    let Body::MonitorHistory(history) = apply_request(&mut client, &mut view, client_message::Body::ListMonitorHistory(request)).await
+    else {
+        panic!("a history")
+    };
+    let kinds: Vec<v1::MonitorEventKind> = history.events.iter().map(|event| event.kind()).collect();
+    use v1::MonitorEventKind::{Created, Edited, Fired};
+    assert_eq!(kinds, [Fired, Edited, Fired, Created]);
+    assert_eq!((history.events[1].actor.as_str(), history.events[1].detail.as_str()), ("", "Check the queue."));
+
+    // The agent edits its own with monitors_change, paused too; the same prompt again changes nothing.
+    let pause = r#"{"changes":[{"id":"m1","action":"pause"}]}"#;
+    assert_eq!(call(&mut client, &mut view, "lead", "monitors_change", pause).await, "m1 paused.");
+    let edited = r#"{"changes":[{"id":"m1","action":"edit","prompt":"Check the logs."}]}"#;
+    assert_eq!(call(&mut client, &mut view, "lead", "monitors_change", edited).await, "m1 edited.");
+    assert_eq!(call(&mut client, &mut view, "lead", "monitors_change", edited).await, "m1 unchanged.");
+    let edited = shown(&mut client, &mut view).await;
+    assert_eq!((edited.prompt.as_str(), edited.state(), edited.fires), ("Check the logs.", v1::MonitorState::Paused, 2));
+    assert_eq!(told(&view).len(), 1, "an agent isn't told of its own edit");
+    let bare = call(&mut client, &mut view, "lead", "monitors_change", r#"{"changes":[{"id":"m1","action":"edit"}]}"#).await;
+    assert!(bare.contains("m1: edit needs prompt") && bare.ends_with("Nothing changed."), "{bare}");
+    let stray = r#"{"changes":[{"id":"m1","action":"resume","prompt":"x"}]}"#;
+    assert!(call(&mut client, &mut view, "lead", "monitors_change", stray).await.contains("m1: prompt goes only with edit."));
+
+    let refused = |body: Body| match body {
+        Body::Error(error) => error.message,
+        other => panic!("expected an error, got {other:?}"),
+    };
+    let empty = refused(apply_request(&mut client, &mut view, edit("  ")).await);
+    assert_eq!(empty, "m1: prompt must be 1 to 2000 characters; got 0. Nothing changed.");
+    let cancel = v1::ChangeMonitor { agent_id: "lead".into(), monitor_id: 1, action: v1::MonitorAction::Cancel.into() };
+    apply_request(&mut client, &mut view, client_message::Body::ChangeMonitor(cancel)).await;
+    let ended = refused(apply_request(&mut client, &mut view, edit("Too late.")).await);
+    assert_eq!(ended, "m1 is cancelled, so it can't be edited. Nothing changed.");
+}

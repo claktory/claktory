@@ -404,8 +404,10 @@ pub(crate) fn list(factory: &Factory, project: Option<&str>) -> Result<String, S
                 .collect();
             let websites =
                 if websites.is_empty() { String::new() } else { format!("; {person}'s websites shared with it: {}", websites.join(", ")) };
+            let kept: Vec<String> = record.kept_limited.iter().map(|id| factory.agent_name(id)).collect();
+            let kept = if kept.is_empty() { String::new() } else { format!("; still limited after leaving it: {}", kept.join(", ")) };
             lines.push(format!(
-                "- {} (id {}), in {project_name}{group}: {}{}{websites}",
+                "- {} (id {}), in {project_name}{group}: {}{}{websites}{kept}",
                 shown_name(&record),
                 record.id,
                 standing(&record, &person),

@@ -323,6 +323,7 @@ enum ClientMessage_Body {
   setComputerHeavySlots,
   prioritizeTask,
   decideUpdateRequest,
+  editMonitor,
   setAppUpdates,
   appsShown,
   decideProviderRequest,
@@ -334,6 +335,7 @@ enum ClientMessage_Body {
   linkFollow,
   linkUnfollow,
   decideOrgCreate,
+  setChecklistLayout,
   notSet
 }
 
@@ -641,6 +643,7 @@ class ClientMessage extends $pb.GeneratedMessage {
     SetComputerHeavySlots? setComputerHeavySlots,
     PrioritizeTask? prioritizeTask,
     DecideUpdateRequest? decideUpdateRequest,
+    EditMonitor? editMonitor,
     SetAppUpdates? setAppUpdates,
     AppsShown? appsShown,
     DecideProviderRequest? decideProviderRequest,
@@ -652,6 +655,7 @@ class ClientMessage extends $pb.GeneratedMessage {
     LinkFollow? linkFollow,
     LinkUnfollow? linkUnfollow,
     DecideOrgCreate? decideOrgCreate,
+    SetChecklistLayout? setChecklistLayout,
   }) {
     final result = ClientMessage._();
     if (id != null) result.id = id;
@@ -1009,6 +1013,7 @@ class ClientMessage extends $pb.GeneratedMessage {
     if (prioritizeTask != null) result.prioritizeTask = prioritizeTask;
     if (decideUpdateRequest != null)
       result.decideUpdateRequest = decideUpdateRequest;
+    if (editMonitor != null) result.editMonitor = editMonitor;
     if (setAppUpdates != null) result.setAppUpdates = setAppUpdates;
     if (appsShown != null) result.appsShown = appsShown;
     if (decideProviderRequest != null)
@@ -1021,6 +1026,8 @@ class ClientMessage extends $pb.GeneratedMessage {
     if (linkFollow != null) result.linkFollow = linkFollow;
     if (linkUnfollow != null) result.linkUnfollow = linkUnfollow;
     if (decideOrgCreate != null) result.decideOrgCreate = decideOrgCreate;
+    if (setChecklistLayout != null)
+      result.setChecklistLayout = setChecklistLayout;
     return result;
   }
 
@@ -1336,6 +1343,7 @@ class ClientMessage extends $pb.GeneratedMessage {
     311: ClientMessage_Body.setComputerHeavySlots,
     312: ClientMessage_Body.prioritizeTask,
     315: ClientMessage_Body.decideUpdateRequest,
+    316: ClientMessage_Body.editMonitor,
     317: ClientMessage_Body.setAppUpdates,
     318: ClientMessage_Body.appsShown,
     320: ClientMessage_Body.decideProviderRequest,
@@ -1347,6 +1355,7 @@ class ClientMessage extends $pb.GeneratedMessage {
     402: ClientMessage_Body.linkFollow,
     403: ClientMessage_Body.linkUnfollow,
     404: ClientMessage_Body.decideOrgCreate,
+    405: ClientMessage_Body.setChecklistLayout,
     0: ClientMessage_Body.notSet
   };
   static final $pb.BuilderInfo _i = $pb.BuilderInfo(
@@ -1655,6 +1664,7 @@ class ClientMessage extends $pb.GeneratedMessage {
       311,
       312,
       315,
+      316,
       317,
       318,
       320,
@@ -1665,7 +1675,8 @@ class ClientMessage extends $pb.GeneratedMessage {
       401,
       402,
       403,
-      404
+      404,
+      405
     ])
     ..a<$fixnum.Int64>(1, _omitFieldNames ? '' : 'id', $pb.PbFieldType.OU6,
         defaultOrMaker: $fixnum.Int64.ZERO)
@@ -2304,6 +2315,8 @@ class ClientMessage extends $pb.GeneratedMessage {
     ..aOM<DecideUpdateRequest>(
         315, _omitFieldNames ? '' : 'decideUpdateRequest',
         subBuilder: DecideUpdateRequest.$_createMessage)
+    ..aOM<EditMonitor>(316, _omitFieldNames ? '' : 'editMonitor',
+        subBuilder: EditMonitor.$_createMessage)
     ..aOM<SetAppUpdates>(317, _omitFieldNames ? '' : 'setAppUpdates',
         subBuilder: SetAppUpdates.$_createMessage)
     ..aOM<AppsShown>(318, _omitFieldNames ? '' : 'appsShown',
@@ -2327,6 +2340,8 @@ class ClientMessage extends $pb.GeneratedMessage {
         subBuilder: LinkUnfollow.$_createMessage)
     ..aOM<DecideOrgCreate>(404, _omitFieldNames ? '' : 'decideOrgCreate',
         subBuilder: DecideOrgCreate.$_createMessage)
+    ..aOM<SetChecklistLayout>(405, _omitFieldNames ? '' : 'setChecklistLayout',
+        subBuilder: SetChecklistLayout.$_createMessage)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -2652,6 +2667,7 @@ class ClientMessage extends $pb.GeneratedMessage {
   @$pb.TagNumber(311)
   @$pb.TagNumber(312)
   @$pb.TagNumber(315)
+  @$pb.TagNumber(316)
   @$pb.TagNumber(317)
   @$pb.TagNumber(318)
   @$pb.TagNumber(320)
@@ -2663,6 +2679,7 @@ class ClientMessage extends $pb.GeneratedMessage {
   @$pb.TagNumber(402)
   @$pb.TagNumber(403)
   @$pb.TagNumber(404)
+  @$pb.TagNumber(405)
   ClientMessage_Body whichBody() => _ClientMessage_BodyByTag[$_whichOneof(0)]!;
   @$pb.TagNumber(2)
   @$pb.TagNumber(3)
@@ -2965,6 +2982,7 @@ class ClientMessage extends $pb.GeneratedMessage {
   @$pb.TagNumber(311)
   @$pb.TagNumber(312)
   @$pb.TagNumber(315)
+  @$pb.TagNumber(316)
   @$pb.TagNumber(317)
   @$pb.TagNumber(318)
   @$pb.TagNumber(320)
@@ -2976,6 +2994,7 @@ class ClientMessage extends $pb.GeneratedMessage {
   @$pb.TagNumber(402)
   @$pb.TagNumber(403)
   @$pb.TagNumber(404)
+  @$pb.TagNumber(405)
   void clearBody() => $_clearField($_whichOneof(0));
 
   @$pb.TagNumber(1)
@@ -6605,108 +6624,121 @@ class ClientMessage extends $pb.GeneratedMessage {
   @$pb.TagNumber(315)
   DecideUpdateRequest ensureDecideUpdateRequest() => $_ensure(301);
 
+  /// Ack, or Error (INVALID_REQUEST) when the monitor has ended or the
+  /// prompt is empty or too long.
+  @$pb.TagNumber(316)
+  EditMonitor get editMonitor => $_getN(302);
+  @$pb.TagNumber(316)
+  set editMonitor(EditMonitor value) => $_setField(316, value);
+  @$pb.TagNumber(316)
+  $core.bool hasEditMonitor() => $_has(302);
+  @$pb.TagNumber(316)
+  void clearEditMonitor() => $_clearField(316);
+  @$pb.TagNumber(316)
+  EditMonitor ensureEditMonitor() => $_ensure(302);
+
   @$pb.TagNumber(317)
-  SetAppUpdates get setAppUpdates => $_getN(302);
+  SetAppUpdates get setAppUpdates => $_getN(303);
   @$pb.TagNumber(317)
   set setAppUpdates(SetAppUpdates value) => $_setField(317, value);
   @$pb.TagNumber(317)
-  $core.bool hasSetAppUpdates() => $_has(302);
+  $core.bool hasSetAppUpdates() => $_has(303);
   @$pb.TagNumber(317)
   void clearSetAppUpdates() => $_clearField(317);
   @$pb.TagNumber(317)
-  SetAppUpdates ensureSetAppUpdates() => $_ensure(302);
+  SetAppUpdates ensureSetAppUpdates() => $_ensure(303);
 
   /// The person opened Marketplace → Apps (#151).
   @$pb.TagNumber(318)
-  AppsShown get appsShown => $_getN(303);
+  AppsShown get appsShown => $_getN(304);
   @$pb.TagNumber(318)
   set appsShown(AppsShown value) => $_setField(318, value);
   @$pb.TagNumber(318)
-  $core.bool hasAppsShown() => $_has(303);
+  $core.bool hasAppsShown() => $_has(304);
   @$pb.TagNumber(318)
   void clearAppsShown() => $_clearField(318);
   @$pb.TagNumber(318)
-  AppsShown ensureAppsShown() => $_ensure(303);
+  AppsShown ensureAppsShown() => $_ensure(304);
 
   /// The person's decision on an admin agent's ProviderRequest: approving
   /// it does what the card shows, as the request it stands for would.
   @$pb.TagNumber(320)
-  DecideProviderRequest get decideProviderRequest => $_getN(304);
+  DecideProviderRequest get decideProviderRequest => $_getN(305);
   @$pb.TagNumber(320)
   set decideProviderRequest(DecideProviderRequest value) =>
       $_setField(320, value);
   @$pb.TagNumber(320)
-  $core.bool hasDecideProviderRequest() => $_has(304);
+  $core.bool hasDecideProviderRequest() => $_has(305);
   @$pb.TagNumber(320)
   void clearDecideProviderRequest() => $_clearField(320);
   @$pb.TagNumber(320)
-  DecideProviderRequest ensureDecideProviderRequest() => $_ensure(304);
+  DecideProviderRequest ensureDecideProviderRequest() => $_ensure(305);
 
   /// A phone's panel page: the extension panel this device shows as a page,
   /// not in the layout. Answered with Ack.
   @$pb.TagNumber(321)
-  ViewPanel get viewPanel => $_getN(305);
+  ViewPanel get viewPanel => $_getN(306);
   @$pb.TagNumber(321)
   set viewPanel(ViewPanel value) => $_setField(321, value);
   @$pb.TagNumber(321)
-  $core.bool hasViewPanel() => $_has(305);
+  $core.bool hasViewPanel() => $_has(306);
   @$pb.TagNumber(321)
   void clearViewPanel() => $_clearField(321);
   @$pb.TagNumber(321)
-  ViewPanel ensureViewPanel() => $_ensure(305);
+  ViewPanel ensureViewPanel() => $_ensure(306);
 
   /// Team status (card 666): a lead's team's checklist, and whether this
   /// device shows it.
   @$pb.TagNumber(322)
-  GetTeamChecklist get getTeamChecklist => $_getN(306);
+  GetTeamChecklist get getTeamChecklist => $_getN(307);
   @$pb.TagNumber(322)
   set getTeamChecklist(GetTeamChecklist value) => $_setField(322, value);
   @$pb.TagNumber(322)
-  $core.bool hasGetTeamChecklist() => $_has(306);
+  $core.bool hasGetTeamChecklist() => $_has(307);
   @$pb.TagNumber(322)
   void clearGetTeamChecklist() => $_clearField(322);
   @$pb.TagNumber(322)
-  GetTeamChecklist ensureGetTeamChecklist() => $_ensure(306);
+  GetTeamChecklist ensureGetTeamChecklist() => $_ensure(307);
 
   @$pb.TagNumber(323)
-  SetChecklistScope get setChecklistScope => $_getN(307);
+  SetChecklistScope get setChecklistScope => $_getN(308);
   @$pb.TagNumber(323)
   set setChecklistScope(SetChecklistScope value) => $_setField(323, value);
   @$pb.TagNumber(323)
-  $core.bool hasSetChecklistScope() => $_has(307);
+  $core.bool hasSetChecklistScope() => $_has(308);
   @$pb.TagNumber(323)
   void clearSetChecklistScope() => $_clearField(323);
   @$pb.TagNumber(323)
-  SetChecklistScope ensureSetChecklistScope() => $_ensure(307);
+  SetChecklistScope ensureSetChecklistScope() => $_ensure(308);
 
   /// A request to another Claktory of the organization, signed by this
   /// device, for its own Claktory to carry. Answered to the asker only with
   /// LinkResponse, or Error when it can't be carried.
   @$pb.TagNumber(400)
-  LinkRequest get linkRequest => $_getN(308);
+  LinkRequest get linkRequest => $_getN(309);
   @$pb.TagNumber(400)
   set linkRequest(LinkRequest value) => $_setField(400, value);
   @$pb.TagNumber(400)
-  $core.bool hasLinkRequest() => $_has(308);
+  $core.bool hasLinkRequest() => $_has(309);
   @$pb.TagNumber(400)
   void clearLinkRequest() => $_clearField(400);
   @$pb.TagNumber(400)
-  LinkRequest ensureLinkRequest() => $_ensure(308);
+  LinkRequest ensureLinkRequest() => $_ensure(309);
 
   /// On the org Claktory: the person answers one of Workspace.org_requests
   /// (DecideOrgRequest). Answered with Ack, or Error: NO_GRANT when they
   /// may no longer act on it, INVALID_REQUEST when it's no longer waiting
   /// or the answer doesn't fit its kind.
   @$pb.TagNumber(401)
-  DecideOrgRequest get decideOrgRequest => $_getN(309);
+  DecideOrgRequest get decideOrgRequest => $_getN(310);
   @$pb.TagNumber(401)
   set decideOrgRequest(DecideOrgRequest value) => $_setField(401, value);
   @$pb.TagNumber(401)
-  $core.bool hasDecideOrgRequest() => $_has(309);
+  $core.bool hasDecideOrgRequest() => $_has(310);
   @$pb.TagNumber(401)
   void clearDecideOrgRequest() => $_clearField(401);
   @$pb.TagNumber(401)
-  DecideOrgRequest ensureDecideOrgRequest() => $_ensure(309);
+  DecideOrgRequest ensureDecideOrgRequest() => $_ensure(310);
 
   /// A follow of another Claktory of the organization (room.follow),
   /// signed by this device, for its own Claktory to carry: acked once
@@ -6714,41 +6746,54 @@ class ClientMessage extends $pb.GeneratedMessage {
   /// LinkClosed when it ends. Refused with Error as LinkRequest is, and
   /// RATE_LIMITED past 4 follows open on one device.
   @$pb.TagNumber(402)
-  LinkFollow get linkFollow => $_getN(310);
+  LinkFollow get linkFollow => $_getN(311);
   @$pb.TagNumber(402)
   set linkFollow(LinkFollow value) => $_setField(402, value);
   @$pb.TagNumber(402)
-  $core.bool hasLinkFollow() => $_has(310);
+  $core.bool hasLinkFollow() => $_has(311);
   @$pb.TagNumber(402)
   void clearLinkFollow() => $_clearField(402);
   @$pb.TagNumber(402)
-  LinkFollow ensureLinkFollow() => $_ensure(310);
+  LinkFollow ensureLinkFollow() => $_ensure(311);
 
   /// Ends a follow this connection opened (LinkFollow.follow). Acked, also
   /// when it had already ended.
   @$pb.TagNumber(403)
-  LinkUnfollow get linkUnfollow => $_getN(311);
+  LinkUnfollow get linkUnfollow => $_getN(312);
   @$pb.TagNumber(403)
   set linkUnfollow(LinkUnfollow value) => $_setField(403, value);
   @$pb.TagNumber(403)
-  $core.bool hasLinkUnfollow() => $_has(311);
+  $core.bool hasLinkUnfollow() => $_has(312);
   @$pb.TagNumber(403)
   void clearLinkUnfollow() => $_clearField(403);
   @$pb.TagNumber(403)
-  LinkUnfollow ensureLinkUnfollow() => $_ensure(311);
+  LinkUnfollow ensureLinkUnfollow() => $_ensure(312);
 
   /// The person's decision on an agent's OrgCreateRequest, or a starter
   /// file they chose on a device for it. Person only.
   @$pb.TagNumber(404)
-  DecideOrgCreate get decideOrgCreate => $_getN(312);
+  DecideOrgCreate get decideOrgCreate => $_getN(313);
   @$pb.TagNumber(404)
   set decideOrgCreate(DecideOrgCreate value) => $_setField(404, value);
   @$pb.TagNumber(404)
-  $core.bool hasDecideOrgCreate() => $_has(312);
+  $core.bool hasDecideOrgCreate() => $_has(313);
   @$pb.TagNumber(404)
   void clearDecideOrgCreate() => $_clearField(404);
   @$pb.TagNumber(404)
-  DecideOrgCreate ensureDecideOrgCreate() => $_ensure(312);
+  DecideOrgCreate ensureDecideOrgCreate() => $_ensure(313);
+
+  /// Whether this device shows checklists as a list or as a board
+  /// (Presentation.checklist_board); answered with Ack.
+  @$pb.TagNumber(405)
+  SetChecklistLayout get setChecklistLayout => $_getN(314);
+  @$pb.TagNumber(405)
+  set setChecklistLayout(SetChecklistLayout value) => $_setField(405, value);
+  @$pb.TagNumber(405)
+  $core.bool hasSetChecklistLayout() => $_has(314);
+  @$pb.TagNumber(405)
+  void clearSetChecklistLayout() => $_clearField(405);
+  @$pb.TagNumber(405)
+  SetChecklistLayout ensureSetChecklistLayout() => $_ensure(314);
 }
 
 /// SetAnswerHold: in ms, 0 for 6000, at most 30000. Only answers to a
@@ -20369,6 +20414,94 @@ class ChangeMonitor extends $pb.GeneratedMessage {
   void clearAction() => $_clearField(3);
 }
 
+/// Changes what one of an agent's monitors says when it fires, as the
+/// person. It stays the same monitor: its id, schedule, state, next fire,
+/// fires and history are kept, and its history gets an EDITED event. Allowed
+/// while it's active, paused or failed (ERROR), refused (INVALID_REQUEST)
+/// once it's done or cancelled; the prompt is trimmed and must be 1 to 2000
+/// characters. The same prompt again changes nothing.
+class EditMonitor extends $pb.GeneratedMessage {
+  factory EditMonitor({
+    $core.String? agentId,
+    $core.int? monitorId,
+    $core.String? prompt,
+  }) {
+    final result = EditMonitor._();
+    if (agentId != null) result.agentId = agentId;
+    if (monitorId != null) result.monitorId = monitorId;
+    if (prompt != null) result.prompt = prompt;
+    return result;
+  }
+
+  EditMonitor._();
+
+  factory EditMonitor.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      EditMonitor()..mergeFromBuffer(data, registry);
+  factory EditMonitor.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      EditMonitor()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'EditMonitor',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'factory.v1'),
+      createEmptyInstance: EditMonitor.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'agentId')
+    ..aI(2, _omitFieldNames ? '' : 'monitorId', fieldType: $pb.PbFieldType.OU3)
+    ..aOS(3, _omitFieldNames ? '' : 'prompt')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  EditMonitor clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  EditMonitor copyWith(void Function(EditMonitor) updates) =>
+      super.copyWith((message) => updates(message as EditMonitor))
+          as EditMonitor;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use EditMonitor() / EditMonitor.new instead')
+  static EditMonitor create() => EditMonitor._();
+  static $pb.GeneratedMessage $_createMessage() => EditMonitor._();
+  @$core.override
+  EditMonitor createEmptyInstance() => EditMonitor._();
+  @$core.pragma('dart2js:noInline')
+  static EditMonitor getDefault() =>
+      _defaultInstance ??= $pb.GeneratedMessage.$_defaultFor<EditMonitor>(
+          EditMonitor.$_createMessage);
+  static EditMonitor? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.String get agentId => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set agentId($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasAgentId() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearAgentId() => $_clearField(1);
+
+  /// Its number: 3 for m3.
+  @$pb.TagNumber(2)
+  $core.int get monitorId => $_getIZ(1);
+  @$pb.TagNumber(2)
+  set monitorId($core.int value) => $_setUnsignedInt32(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasMonitorId() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearMonitorId() => $_clearField(2);
+
+  @$pb.TagNumber(3)
+  $core.String get prompt => $_getSZ(2);
+  @$pb.TagNumber(3)
+  set prompt($core.String value) => $_setString(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasPrompt() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearPrompt() => $_clearField(3);
+}
+
 /// Clears one build cache now (a `DiskUsage` of kind "build_cache", by its
 /// `path`): moved aside at once, deleted in the background; the agents
 /// working there hear of it at their next run. Answered with Ack, or an error
@@ -28145,6 +28278,7 @@ class OrgHere extends $pb.GeneratedMessage {
     $core.String? out,
     $core.Iterable<$core.String>? providerKinds,
     $core.String? role,
+    $core.bool? mayDeploy,
   }) {
     final result = OrgHere._();
     if (orgName != null) result.orgName = orgName;
@@ -28155,6 +28289,7 @@ class OrgHere extends $pb.GeneratedMessage {
     if (out != null) result.out = out;
     if (providerKinds != null) result.providerKinds.addAll(providerKinds);
     if (role != null) result.role = role;
+    if (mayDeploy != null) result.mayDeploy = mayDeploy;
     return result;
   }
 
@@ -28179,6 +28314,7 @@ class OrgHere extends $pb.GeneratedMessage {
     ..aOS(6, _omitFieldNames ? '' : 'out')
     ..pPS(7, _omitFieldNames ? '' : 'providerKinds')
     ..aOS(8, _omitFieldNames ? '' : 'role')
+    ..aOB(9, _omitFieldNames ? '' : 'mayDeploy')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -28283,6 +28419,21 @@ class OrgHere extends $pb.GeneratedMessage {
   $core.bool hasRole() => $_has(7);
   @$pb.TagNumber(8)
   void clearRole() => $_clearField(8);
+
+  /// Whether the connected person may deploy here: add the organization's
+  /// computers as hosts, and see and remove them in Workspace.computers,
+  /// which then holds the hosts (workers only with the Claktory's custody).
+  /// From a device of the organization's person, only a grant that names
+  /// org.deploy.write, on this Claktory or on the organization, counts; a
+  /// bundle that holds it counts only for the Claktory's owner.
+  @$pb.TagNumber(9)
+  $core.bool get mayDeploy => $_getBF(8);
+  @$pb.TagNumber(9)
+  set mayDeploy($core.bool value) => $_setBool(8, value);
+  @$pb.TagNumber(9)
+  $core.bool hasMayDeploy() => $_has(8);
+  @$pb.TagNumber(9)
+  void clearMayDeploy() => $_clearField(9);
 }
 
 /// A place macOS protects (Workspace.protected_places). macOS has no way to
@@ -35221,6 +35372,66 @@ class SetChecklistScope extends $pb.GeneratedMessage {
   void clearTeam() => $_clearField(2);
 }
 
+/// Whether this device shows checklists as a board (a column for each
+/// state) or as a list, every checklist alike; answered with Ack, and the
+/// device's Presentation with the new choice goes to its connections.
+class SetChecklistLayout extends $pb.GeneratedMessage {
+  factory SetChecklistLayout({
+    $core.bool? board,
+  }) {
+    final result = SetChecklistLayout._();
+    if (board != null) result.board = board;
+    return result;
+  }
+
+  SetChecklistLayout._();
+
+  factory SetChecklistLayout.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SetChecklistLayout()..mergeFromBuffer(data, registry);
+  factory SetChecklistLayout.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      SetChecklistLayout()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'SetChecklistLayout',
+      package: const $pb.PackageName(_omitMessageNames ? '' : 'factory.v1'),
+      createEmptyInstance: SetChecklistLayout.$_createMessage)
+    ..aOB(1, _omitFieldNames ? '' : 'board')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SetChecklistLayout clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  SetChecklistLayout copyWith(void Function(SetChecklistLayout) updates) =>
+      super.copyWith((message) => updates(message as SetChecklistLayout))
+          as SetChecklistLayout;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use SetChecklistLayout() / SetChecklistLayout.new instead')
+  static SetChecklistLayout create() => SetChecklistLayout._();
+  static $pb.GeneratedMessage $_createMessage() => SetChecklistLayout._();
+  @$core.override
+  SetChecklistLayout createEmptyInstance() => SetChecklistLayout._();
+  @$core.pragma('dart2js:noInline')
+  static SetChecklistLayout getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<SetChecklistLayout>(
+          SetChecklistLayout.$_createMessage);
+  static SetChecklistLayout? _defaultInstance;
+
+  @$pb.TagNumber(1)
+  $core.bool get board => $_getBF(0);
+  @$pb.TagNumber(1)
+  set board($core.bool value) => $_setBool(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasBoard() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearBoard() => $_clearField(1);
+}
+
 class ChecklistUpdate extends $pb.GeneratedMessage {
   factory ChecklistUpdate({
     $fixnum.Int64? time,
@@ -36782,7 +36993,7 @@ class MonitorEvent extends $pb.GeneratedMessage {
   /// In words: CREATED what it waits for ("every 6h"); FIRED what fired it
   /// ("check matched \"ERROR\"", "fired by hand"); PAUSED, CANCELLED, DONE
   /// and ERROR why ("by Matt", "its until passed", "its command kept
-  /// failing"). May be empty.
+  /// failing"); EDITED the prompt it had before. May be empty.
   @$pb.TagNumber(5)
   $core.String get detail => $_getSZ(4);
   @$pb.TagNumber(5)
@@ -77612,11 +77823,13 @@ class Presentation extends $pb.GeneratedMessage {
     $core.Iterable<AgentPresentation>? agents,
     $core.bool? sidebarHidden,
     $core.Iterable<$core.String>? checklistTeam,
+    $core.bool? checklistBoard,
   }) {
     final result = Presentation._();
     if (agents != null) result.agents.addAll(agents);
     if (sidebarHidden != null) result.sidebarHidden = sidebarHidden;
     if (checklistTeam != null) result.checklistTeam.addAll(checklistTeam);
+    if (checklistBoard != null) result.checklistBoard = checklistBoard;
     return result;
   }
 
@@ -77637,6 +77850,7 @@ class Presentation extends $pb.GeneratedMessage {
         subBuilder: AgentPresentation.$_createMessage)
     ..aOB(2, _omitFieldNames ? '' : 'sidebarHidden')
     ..pPS(3, _omitFieldNames ? '' : 'checklistTeam')
+    ..aOB(4, _omitFieldNames ? '' : 'checklistBoard')
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -77677,6 +77891,17 @@ class Presentation extends $pb.GeneratedMessage {
   /// (SetChecklistScope), by id.
   @$pb.TagNumber(3)
   $pb.PbList<$core.String> get checklistTeam => $_getList(2);
+
+  /// Whether this device shows checklists as a board rather than a list
+  /// (SetChecklistLayout); false, a list, until it chooses.
+  @$pb.TagNumber(4)
+  $core.bool get checklistBoard => $_getBF(3);
+  @$pb.TagNumber(4)
+  set checklistBoard($core.bool value) => $_setBool(3, value);
+  @$pb.TagNumber(4)
+  $core.bool hasChecklistBoard() => $_has(3);
+  @$pb.TagNumber(4)
+  void clearChecklistBoard() => $_clearField(4);
 }
 
 class AgentPresentation extends $pb.GeneratedMessage {

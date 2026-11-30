@@ -56,6 +56,11 @@ void main() {
       showPanes: () {},
       openSettings: () {},
       search: () {},
+      checklistLayout: (
+        keys: const SingleActivator(LogicalKeyboardKey.keyB, meta: true),
+        board: false,
+        run: null,
+      ),
     );
     final fixture = _fixture('set_commands.json');
     expect(fixture['method'], 'setCommands');

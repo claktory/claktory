@@ -61,6 +61,8 @@ pub struct View {
     pub page: Option<String>,
     /// The agent whose pieces are being edited.
     pub editing: Option<String>,
+    /// The person, by email, whose pieces are being edited.
+    pub editing_person: Option<String>,
     /// What went wrong with the last change, and where.
     pub note: Option<(String, String)>,
     /// The vault was locked at the last change.
@@ -527,6 +529,7 @@ fn people_tab(scene: &mut Scene, open: &View, read: &Read) -> String {
         if access.writes(Piece::Grants) && read.org_grants.is_some() {
             options.push(json!({"label": bound("make_admin"), "action": action("admin", json!({"email": bound("email"), "admin": true}))}));
             options.push(json!({"label": bound("unmake_admin"), "action": action("admin", json!({"email": bound("email"), "admin": false}))}));
+            options.push(json!({"label": "Edit access…", "action": action("edit_person", json!({"email": bound("email")}))}));
         }
         if access.writes(Piece::People) {
             options.push(json!({"label": format!("Remove from {org}…"), "danger": true,
@@ -547,6 +550,11 @@ fn people_tab(scene: &mut Scene, open: &View, read: &Read) -> String {
         scene.add(row("p_row", cells));
         scene.add(template("p_list", "p_row", "/org/people"));
         group.push("p_list".into());
+        if let (Some(grants), Some(editing)) = (&read.org_grants, open.editing_person.as_ref().and_then(|email| people.iter().find(|person| &person.email == email)))
+            && access.writes(Piece::Grants)
+        {
+            person_pieces(scene, read, grants, editing, &mut group);
+        }
         not_reached_list(scene, "people_behind", read.people_behind.clone(), &mut group);
         scene.note(open, "people", &mut group);
         card(scene, "people", group, &mut children);
@@ -577,6 +585,59 @@ fn people_tab(scene: &mut Scene, open: &View, read: &Read) -> String {
 
     scene.add(column("people_tab", children));
     "people_tab".into()
+}
+
+/// What one person holds of each piece by name, a picker each, apart from
+/// what their bundles give.
+fn person_pieces(scene: &mut Scene, read: &Read, grants: &Value, person: &doc::Person, group: &mut Vec<String>) {
+    let place = edit::org_place(&read.membership);
+    let Ok(who) = doc::person(&person.email, &read.membership.org) else { return };
+    let name = if person.name.is_empty() { person.email.as_str() } else { person.name.as_str() };
+    let mut children = vec!["pp_h".to_owned(), "pp_bundles".to_owned()];
+    scene.add(text("pp_h", format!("{name}'s access"), "heading"));
+    let bundles: Vec<&str> = doc::grants(grants)
+        .into_iter()
+        .filter(|grant| grant.who == who && grant.place == place)
+        .filter_map(|grant| match grant.gives {
+            Gives::Bundle(bundle) if bundle == "admin" => Some("Admin: can see and change everything"),
+            Gives::Bundle(_) => Some("Other access through a bundle"),
+            Gives::Permission(_) => None,
+        })
+        .collect();
+    let bundles = if bundles.is_empty() { "No bundle".to_owned() } else { bundles.join(" · ") };
+    scene.add(text("pp_bundles", bundles, "caption"));
+    scene.add(text("pp_about", format!("Given to {name} by name, piece by piece. Being an admin gives all of these, except adding or removing servers: that needs Claktories set to Can change here."), "caption"));
+    children.push("pp_about".into());
+    let mut held = serde_json::Map::new();
+    for piece in PIECES {
+        let hold = doc::holds(grants, &who, piece, &place);
+        held.insert(piece.name().to_owned(), json!([hold.name()]));
+        let title = piece_title(piece);
+        let ask = |to: Hold, verb: &str| {
+            wider(hold, to).then(|| {
+                confirm(format!("Let {name} {verb} {title}?"), format!("{name} can then do it from any of their devices. Your change shows in Settings → Device activity."), "Allow")
+            })
+        };
+        let id = format!("pp_{}", piece.name());
+        let path = format!("/org/person_holds/{}", piece.name());
+        scene.add(picker_asking(
+            &id,
+            title,
+            vec![
+                ("off".into(), "No access".into(), None),
+                ("read".into(), "Can see".into(), ask(Hold::Read, "see")),
+                ("change".into(), "Can change".into(), ask(Hold::Change, "change")),
+            ],
+            &path,
+            action("person_hold", json!({"email": person.email, "piece": piece.name(), "value": bound(&path)})),
+        ));
+        children.push(id);
+    }
+    scene.org.insert("person_holds".into(), Value::Object(held));
+    scene.extend(button("pp_done", "Done", "borderless", action("edit_person", json!({"email": ""}))));
+    children.push("pp_done".into());
+    scene.add(column("person_pieces", children));
+    group.push("person_pieces".into());
 }
 
 /// The names of the Claktories each person owns or visits, "(visitor)"
@@ -1396,6 +1457,22 @@ pub fn act(host: &mut impl Host, open: &mut View, name: &str, context: &Value) {
             open.tab = Tab::Claktories;
             ("deploy", host.deploy(&text("name"), &size, &text("host"), role).map(drop).map_err(Failure::Org))
         }
+        "edit_person" => {
+            let email = text("email");
+            open.editing_person = (!email.is_empty()).then_some(email);
+            open.tab = Tab::People;
+            return;
+        }
+        "person_hold" => {
+            let email = text("email");
+            let piece = PIECES.into_iter().find(|piece| piece.name() == text("piece"));
+            let hold = picked(context, "value").as_deref().and_then(Hold::parse);
+            let result = match (piece, hold) {
+                (Some(piece), Some(hold)) => set_person_hold(host, &membership, &email, piece, hold, &signed),
+                _ => Err(Failure::Edit("That isn't one of the organization's pieces.".into())),
+            };
+            ("people", result)
+        }
         "edit_agent" => {
             let id = text("agent");
             open.editing = (!id.is_empty()).then_some(id);
@@ -1552,6 +1629,17 @@ pub fn act(host: &mut impl Host, open: &mut View, name: &str, context: &Value) {
 /// Whether going from `held` to `hold` gives more.
 fn wider(held: Hold, hold: Hold) -> bool {
     matches!((held, hold), (Hold::Off, Hold::Read | Hold::Change) | (Hold::Read, Hold::Change))
+}
+
+/// Sets what the person with `email` holds of `piece` by name.
+fn set_person_hold(host: &mut impl Host, membership: &Membership, email: &str, piece: Piece, hold: Hold, signed: &Signed) -> Result<(), Failure> {
+    let people = edit::read(host, Topic::People, "*").map_err(Failure::Org)?;
+    if !doc::people(&people.body).iter().any(|person| person.email == email) {
+        return Err(Failure::Edit(format!("No one in the organization has the email {email}.")));
+    }
+    let who = doc::person(email, &membership.org).map_err(Failure::Edit)?;
+    let place = edit::org_place(membership);
+    edit::change(host, Topic::Grants, &place, |body| Ok(doc::set_hold(body, &who, piece, hold, &place, signed))).map(drop)
 }
 
 /// Sets every piece of an agents' group to `hold`, in one publish.

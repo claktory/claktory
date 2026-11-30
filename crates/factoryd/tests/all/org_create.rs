@@ -30,7 +30,8 @@ fn starter(name: &str) -> String {
 }
 
 /// The fakes on the agents' PATH: `ssh -G` resolves to `host`, and
-/// `ssh-keyscan` shows KEY_A for it; any other ssh succeeds.
+/// `ssh-keyscan` shows KEY_A for it; any other ssh succeeds, noted in
+/// ssh.log.
 fn fakes(tools: &Path, capture: &Path, host: &str) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(tools).expect("tools");
@@ -43,7 +44,7 @@ fn fakes(tools: &Path, capture: &Path, host: &str) {
     std::fs::write(capture.join("g"), g).expect("resolves");
     std::fs::write(capture.join("keys"), format!("{host} ssh-ed25519 {KEY_A}\n")).expect("shows");
     let cap = capture.display();
-    let ssh = format!("#!/bin/sh\nif [ \"$1\" = -G ]; then cat '{cap}/g'; exit 0; fi\ncat > /dev/null\nexit 0\n");
+    let ssh = format!("#!/bin/sh\nif [ \"$1\" = -G ]; then cat '{cap}/g'; exit 0; fi\necho \"$@\" >> '{cap}/ssh.log'\ncat > /dev/null\nexit 0\n");
     let keyscan = format!("#!/bin/sh\ncat '{cap}/keys'\n");
     for (name, script) in [("ssh", ssh), ("ssh-keyscan", keyscan)] {
         std::fs::write(tools.join(name), script).expect("the fake");
@@ -208,4 +209,63 @@ async fn only_an_admin_agent_has_org_create() {
     let refused = call(&mut client, &mut view, "mo", "extension_call", args).await;
     assert!(!refused.starts_with("Asked"), "{refused}");
     assert!(card(&view).is_none() && real.exists());
+}
+
+/// Check again takes a run up again only where it stopped: at the hand-over
+/// once its Claktory started and took its door, with the hand-over alone
+/// (no server joined again over ssh, no second Claktory started); never a
+/// run that stopped before its door was claimed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_that_stopped_at_the_hand_over_is_taken_up_again_with_the_hand_over_alone() {
+    let dir = temp_dir();
+    let capture = temp_dir();
+    let (addr, factory) = start(&dir).await;
+    fakes(&factoryd::update::tools_dir(factory.home()), &capture, "box.local");
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    let rivet = v1::UpdateAgent { agent_id: "rivet".into(), model: Some(MODEL.into()), effort: Some("off".into()), ..Default::default() };
+    apply_request(&mut client, &mut view, Request::UpdateAgent(rivet)).await;
+    let real = capture.join("acme-claktory-starter.json");
+    std::fs::write(&real, starter("Acme")).expect("starter");
+    call(&mut client, &mut view, "rivet", "org_create", json!({"servers": ["box"], "starter": real.display().to_string(), "reason": "set up Acme"})).await;
+    let (seq, shown) = card(&view).expect("the card");
+    // ssh to the server fails, so the run stops at once, at the check.
+    let tools = factoryd::update::tools_dir(factory.home());
+    let ssh = std::fs::read_to_string(tools.join("ssh")).expect("the fake");
+    std::fs::write(tools.join("ssh"), ssh.replace("cat > /dev/null\nexit 0\n", "cat > /dev/null\nexit 255\n")).expect("failing");
+    let reply = apply_request(&mut client, &mut view, Request::DecideOrgCreate(decide(seq, Action::Approve, &shown.digest))).await;
+    assert!(matches!(reply, Body::Ack(_)), "{reply:?}");
+    view.follow(&mut client, |view| card(view).is_some_and(|(_, now)| now.state() == State::Failed)).await;
+    let (_, stopped) = card(&view).expect("the card");
+    assert_ne!(stopped.failure(), v1::OrgCreateFailure::NoRuntime);
+    let again = || Request::DecideOrgCreate(decide(seq, Action::CheckAgain, ""));
+    let refused = error(&apply_request(&mut client, &mut view, again()).await);
+    assert_eq!(refused, "Only a request that stopped for a server without Podman or Docker, or at the hand-over, is tried again.");
+
+    // Stopped at Connect, before its door was claimed: not taken up again.
+    factoryd::computers::org_run::stopped_after_start_for_test(&factory, &stopped.id, "org-member", "gone", false);
+    assert_eq!(error(&apply_request(&mut client, &mut view, again()).await), refused);
+
+    // Stopped at the hand-over: taken up again there. Its server is gone,
+    // so the hand-over fails again; nothing before it ran again.
+    factoryd::computers::org_run::stopped_after_start_for_test(&factory, &stopped.id, "org-member", "gone", true);
+    let ssh_before = std::fs::read_to_string(capture.join("ssh.log")).unwrap_or_default();
+    let computers_before = view.workspace.computers.len();
+    let reply = apply_request(&mut client, &mut view, again()).await;
+    assert!(matches!(reply, Body::Ack(_)), "{reply:?}");
+    view.follow(&mut client, |view| card(view).is_some_and(|(_, now)| now.state() == State::Approved)).await;
+    view.follow(&mut client, |view| card(view).is_some_and(|(_, now)| now.state() == State::Failed)).await;
+    let (_, ended) = card(&view).expect("the card");
+    let states: Vec<_> = ended.steps.iter().map(|step| (step.kind(), step.state())).collect();
+    use v1::{OrgCreateStepKind as StepKind, OrgCreateStepState as Step};
+    assert_eq!(
+        states,
+        [(StepKind::Check, Step::Done), (StepKind::Start, Step::Done), (StepKind::Connect, Step::Done), (StepKind::HandOver, Step::Failed)],
+        "only the hand-over ran"
+    );
+    assert_eq!(ended.failure(), v1::OrgCreateFailure::Other);
+    assert_eq!(std::fs::read_to_string(capture.join("ssh.log")).unwrap_or_default(), ssh_before, "no server joined again");
+    assert_eq!(view.workspace.computers.len(), computers_before, "no server added");
+    let vault = view.workspace.vault.clone().expect("the vault");
+    assert!(vault.secrets.iter().any(|secret| secret.name.starts_with("Organization starter")), "the starter file is kept to try again");
 }

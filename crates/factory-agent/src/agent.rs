@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +18,7 @@ use crate::stream::{BoxFuture, CacheTtl, LlmContext, StreamFn, StreamOptions, Th
 use crate::tools::Tool;
 use crate::types::{
     AgentEvent, AssistantMessage, AssistantPart, Event, EventSource, Message, Model, StopReason, StreamEvent, ToolResult,
-    ToolResultMessage, Usage, UserContent, UserMessage,
+    ToolResultMessage, ToolResultPart, Usage, UserContent, UserMessage,
 };
 
 /// Refused turns retried on the fallback model in one run, at most: past
@@ -33,6 +34,10 @@ pub struct Block {
 }
 
 pub type BeforeToolCall = Arc<dyn Fn(String, Value) -> BoxFuture<Option<Block>> + Send + Sync>;
+/// What a change to a watched file (`watch_file_with`) says to the agent:
+/// given the file's text before a tool call and after it (None while it
+/// can't be read), a note added to that call's result, or None.
+pub type FileCheck = Arc<dyn Fn(Option<&str>, Option<&str>) -> Option<String> + Send + Sync>;
 pub type Listener = Arc<dyn Fn(AgentEvent) -> BoxFuture<Result<(), Error>> + Send + Sync>;
 pub type TransformContext = Arc<dyn Fn(Vec<Message>) -> Result<Vec<Message>, String> + Send + Sync>;
 pub type ShouldStop = Arc<dyn Fn(&AssistantMessage) -> bool + Send + Sync>;
@@ -337,6 +342,7 @@ pub struct Agent {
     wait_out: Option<WaitOut>,
     wait_network: Option<WaitNetwork>,
     wait_provider: Option<WaitProvider>,
+    watched: Vec<(PathBuf, FileCheck)>,
     listeners: Vec<Listener>,
     active: AbortHandle,
     detaching: DetachHandle,
@@ -393,6 +399,7 @@ impl Agent {
             wait_out: None,
             wait_network: None,
             wait_provider: None,
+            watched: Vec::new(),
             listeners: Vec::new(),
             active: AbortHandle::default(),
             detaching: DetachHandle::default(),
@@ -422,6 +429,12 @@ impl Agent {
     /// failing after the quick retries.
     pub fn wait_provider_with(&mut self, wait: WaitProvider) {
         self.wait_provider = Some(wait);
+    }
+
+    /// Reads `path` around every tool call the agent makes: when a call
+    /// changed it, by any tool, `check` may add a note to its result.
+    pub fn watch_file_with(&mut self, path: PathBuf, check: FileCheck) {
+        self.watched.push((path, check));
     }
 
     pub fn abort_handle(&self) -> AbortHandle {
@@ -1058,7 +1071,12 @@ impl Agent {
             } else {
                 match self.prepare(name, arguments, token).await {
                     Prepared::Immediate(result) => (result, true),
-                    Prepared::Ready(index, validated) => self.execute(index, call, &validated, token, &detach).await?,
+                    Prepared::Ready(index, validated) => {
+                        let before = self.watched_now().await;
+                        let (mut result, is_error) = self.execute(index, call, &validated, token, &detach).await?;
+                        self.note_watched(before, &mut result).await;
+                        (result, is_error)
+                    }
                 }
             };
             self.detaching.0.lock().take();
@@ -1146,6 +1164,25 @@ impl Agent {
             // macOS refusing a protected folder says so.
             Err(error) => (crate::tools::protected::refused(&error).unwrap_or_else(|| ToolResult::error(error.to_string())), true),
         })
+    }
+
+    async fn watched_now(&self) -> Vec<Option<String>> {
+        let mut texts = Vec::with_capacity(self.watched.len());
+        for (path, _) in &self.watched {
+            texts.push(tokio::fs::read_to_string(path).await.ok());
+        }
+        texts
+    }
+
+    async fn note_watched(&self, before: Vec<Option<String>>, result: &mut ToolResult) {
+        let after = self.watched_now().await;
+        for (((_, check), before), after) in self.watched.iter().zip(before).zip(after) {
+            if before != after
+                && let Some(note) = check(before.as_deref(), after.as_deref())
+            {
+                result.content.push(ToolResultPart::Text { text: note });
+            }
+        }
     }
 
     /// `text` with secret values hidden.

@@ -361,10 +361,12 @@ class _Header extends StatelessWidget {
           ),
           child: CaptionGap(
             child: LayoutBuilder(
-              builder: (context, constraints) {
-                final way = giveWay(context, constraints.maxWidth);
-                return _row(context, way);
-              },
+              // Again when Back comes or goes, which takes room.
+              builder: (context, constraints) => ListenableBuilder(
+                listenable: AppScope.scope(context).history,
+                builder: (context, _) =>
+                    _row(context, giveWay(context, constraints.maxWidth)),
+              ),
             ),
           ),
         ),
@@ -400,7 +402,8 @@ class _Header extends StatelessWidget {
   /// under the name goes. Past that the name is cut. The model control and
   /// ⋯ never go. Past all that, the name is cut, then the space kept to
   /// drag by shrinks from [dragRoom], and only then is the model control
-  /// cut, to [GiveWay.model].
+  /// cut, to [GiveWay.model]; when even that can't fit (a narrow window at
+  /// the largest text), it goes under the name ([GiveWay.stack]).
   GiveWay giveWay(BuildContext context, double width) {
     final workspace = AppScope.of(context).workspace.workspace;
     final type = TypeScale.of(context);
@@ -423,9 +426,15 @@ class _Header extends StatelessWidget {
     final roleWidth = measure(agent.role, roleStyle(const Color(0xFF000000)));
     final nameWidth = measure(agent.name, labelStyle);
     final panels = _panels(workspace);
-    final target = touch ? Metrics.of(context).target : 28.0;
+    final grow = glyphGrowth(context);
+    final target = math.max(touch ? Metrics.of(context).target : 0, 28 * grow);
+    // Back, while there's an agent to go back to: its arrow and face, which
+    // it keeps however narrow.
+    final back = _BackChip.target(AppScope.scope(context), agent.id) == null
+        ? 0.0
+        : _BackChip.least(grow);
     double need(int level) {
-      var total = Space.xl - _nameInset + Space.m + dragRoom;
+      var total = Space.xl - _nameInset + Space.m + dragRoom + back;
       // Character and name, in their button.
       total += 2 * _nameInset + 34 + Space.s + 2;
       total += level >= 5 ? nameWidth : math.max(nameWidth, roleWidth);
@@ -451,6 +460,7 @@ class _Header extends StatelessWidget {
               _PanelButton.number(id, agent, compact: compact),
               compact: compact,
               touch: touch,
+              grow: grow,
             );
       }
       if (level < 3) {
@@ -462,29 +472,32 @@ class _Header extends StatelessWidget {
 
     for (var level = 0; level < 5; level++) {
       if (need(level) <= width) {
-        return (level: level, drag: dragRoom, model: null);
+        return (level: level, drag: dragRoom, model: null, stack: false);
       }
     }
+    final modelWidth = _ModelControl.width(
+      measure,
+      type.body,
+      agent,
+      workspace,
+      effort: false,
+      touch: touch,
+    );
+    final least = _ModelControl.least(measure, workspace, agent, touch: touch);
     var short = need(5) - width;
     // The name, to a few letters (its Flexible cuts it).
     short -= math.min(math.max(short, 0), math.max(0, nameWidth - 48));
+    // Even cut to its least, the model control leaves no room: it goes on
+    // a line of its own under the name, the space to drag by as it was.
+    if (modelWidth - short < least) {
+      final rest = short - modelWidth - Space.s;
+      final drag = dragRoom - math.min(math.max(rest, 0), dragRoom - Space.m);
+      return (level: 5, drag: drag, model: null, stack: true);
+    }
     final drag = dragRoom - math.min(math.max(short, 0), dragRoom - Space.m);
     short -= dragRoom - drag;
-    final model = short <= 0
-        ? null
-        : math.max(
-            48.0,
-            _ModelControl.width(
-                  measure,
-                  type.body,
-                  agent,
-                  workspace,
-                  effort: false,
-                  touch: touch,
-                ) -
-                short,
-          );
-    return (level: 5, drag: drag, model: model);
+    final model = short <= 0 ? null : math.max(least, modelWidth - short);
+    return (level: 5, drag: drag, model: model, stack: false);
   }
 
   String get _meterLabel => agent.compactAtTokens.isZero
@@ -512,13 +525,13 @@ class _Header extends StatelessWidget {
   ];
 
   Widget _row(BuildContext context, GiveWay way) {
-    final (:level, :drag, model: modelMax) = way;
+    final (:level, :drag, model: modelMax, :stack) = way;
     final palette = Palette.of(context);
     final backend = AppScope.of(context);
     final workspace = backend.workspace.workspace;
     final panels = _panels(workspace);
     final name = _NameButton(agent: agent, role: level < 5);
-    final model = agent.modelAvailable
+    Widget modelIn({double? room}) => agent.modelAvailable
         ? _ModelControl(
             key: const ValueKey('model-control'),
             agent: agent,
@@ -527,30 +540,8 @@ class _Header extends StatelessWidget {
         // It can't run: said plainly, and in the control's place what to
         // do: connect a model when there's none at all, as the first
         // launch offers, else sign in again.
-        : Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Flexible(
-                child: Text(
-                  'No model available',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TypeScale.of(context).body
-                      .copyWith(color: palette.textMuted),
-                ),
-              ),
-              const SizedBox(width: Space.s),
-              workspace.models.isEmpty
-                  ? Button(
-                      label: 'Connect…',
-                      onPressed: () => showConnectModel(context),
-                    )
-                  : Button(
-                      label: 'Sign in…',
-                      onPressed: () => AppScope.openProviders(context),
-                    ),
-            ],
-          );
+        : _NoModel(workspace: workspace, room: room);
+    final model = modelIn();
     final marks = [
       // Limited to a pipe: plainly, beside what it runs.
       if (agent.quarantined) PipeLimitMark(agent: agent),
@@ -560,16 +551,18 @@ class _Header extends StatelessWidget {
     final left = Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        _BackChip(current: agent.id),
+        Flexible(child: _BackChip(current: agent.id)),
         // The name is cut first, the model only past that.
         Flexible(flex: 3, child: name),
-        const SizedBox(width: Space.s),
-        modelMax == null
-            ? model
-            : ConstrainedBox(
-                constraints: BoxConstraints(maxWidth: modelMax),
-                child: model,
-              ),
+        if (!stack) ...[
+          const SizedBox(width: Space.s),
+          modelMax == null
+              ? model
+              : ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: modelMax),
+                  child: model,
+                ),
+        ],
         if (marks.isNotEmpty)
           Flexible(
             child: Row(
@@ -641,32 +634,143 @@ class _Header extends StatelessWidget {
             final id = key.substring(prefix.length + agent.id.length + 1);
             return !buttons.contains(id);
           },
-          child: Builder(
-            builder: (context) => GlyphButton(
-              key: const ValueKey('agent-menu-button'),
-              label: 'More options for ${agent.name}',
-              active: false,
-              onTap: () =>
-                  unawaited(showAgentMenu(context, agent, onFind: onFind)),
-              glyph: (color) =>
-                  ExtensionGlyph(icon: 'ellipsis', name: 'More', color: color),
+          child: GrowingGlyphs(
+            child: Builder(
+              builder: (context) => GlyphButton(
+                key: const ValueKey('agent-menu-button'),
+                label: 'More options for ${agent.name}',
+                active: false,
+                onTap: () =>
+                    unawaited(showAgentMenu(context, agent, onFind: onFind)),
+                glyph: (color) => ExtensionGlyph(
+                  icon: 'ellipsis',
+                  name: 'More',
+                  color: color,
+                ),
+              ),
             ),
           ),
         ),
       ],
     );
+    final top = Row(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [
+        Flexible(child: left),
+        Padding(
+          padding: EdgeInsetsDirectional.only(start: drag),
+          child: right,
+        ),
+      ],
+    );
     return DefaultTextStyle.merge(
       style: TextStyle(color: palette.text),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          Flexible(child: left),
-          Padding(
-            padding: EdgeInsetsDirectional.only(start: drag),
-            child: right,
-          ),
-        ],
-      ),
+      child: stack
+          // The model control on a line of its own, under the name, made
+          // smaller only if even alone it can't fit.
+          ? Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                top,
+                const SizedBox(height: Space.xs),
+                Padding(
+                  padding: const EdgeInsetsDirectional.only(start: _nameInset),
+                  child: LayoutBuilder(
+                    builder: (context, constraints) => FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: AlignmentDirectional.centerStart,
+                      child: modelIn(room: constraints.maxWidth),
+                    ),
+                  ),
+                ),
+              ],
+            )
+          : top,
+    );
+  }
+}
+
+/// In the model control's place when the agent can't run: said plainly,
+/// and what to do: connect a model when there's none at all, as the first
+/// launch offers, else sign in again. Where both don't fit (a narrow window
+/// at the largest text), the button alone: the conversation says why under
+/// it.
+class _NoModel extends StatelessWidget {
+  const _NoModel({required this.workspace, this.room});
+
+  final Workspace workspace;
+
+  /// The room it has, where its own constraints don't say (made smaller
+  /// to fit); its constraints' width when null.
+  final double? room;
+
+  static const words = 'No model available';
+
+  static String _action(Workspace workspace) =>
+      workspace.models.isEmpty ? 'Connect…' : 'Sign in…';
+
+  /// Its button's width.
+  static double buttonWidth(
+    double Function(String, TextStyle) measure,
+    Workspace workspace, {
+    required bool touch,
+  }) =>
+      // Its padding, its 1px border and its words.
+      2 * (touch ? Touch.gutter : Space.m) +
+      2 +
+      measure(_action(workspace), touch ? PhoneType.label : TextStyles.label);
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final style = TypeScale.of(context).body.copyWith(color: palette.textMuted);
+    final button = workspace.models.isEmpty
+        ? Button(
+            label: _action(workspace),
+            onPressed: () => showConnectModel(context),
+          )
+        : Button(
+            label: _action(workspace),
+            onPressed: () => AppScope.openProviders(context),
+          );
+    final scaler = MediaQuery.textScalerOf(context);
+    final direction = Directionality.of(context);
+    double measure(String text, TextStyle style) {
+      final painter = TextPainter(
+        text: TextSpan(text: text, style: style),
+        textScaler: scaler,
+        textDirection: direction,
+        maxLines: 1,
+      )..layout();
+      final width = painter.width.ceilToDouble();
+      painter.dispose();
+      return width;
+    }
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final withWords =
+            (room ?? constraints.maxWidth) - Space.s - measure(words, style) >=
+            buttonWidth(measure, workspace, touch: touchFirst(context));
+        return Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (withWords) ...[
+              Flexible(
+                child: Text(
+                  words,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: style,
+                ),
+              ),
+              const SizedBox(width: Space.s),
+            ],
+            button,
+          ],
+        );
+      },
     );
   }
 }
@@ -674,7 +778,7 @@ class _Header extends StatelessWidget {
 /// How much of the header has given way ([_Header.giveWay]): its [level],
 /// the room kept to drag the window by, and the model control's width at
 /// most, when even it must be cut.
-typedef GiveWay = ({int level, double drag, double? model});
+typedef GiveWay = ({int level, double drag, double? model, bool stack});
 
 /// The agent's character and name over its role (without the role when
 /// the header is narrow): a button to its settings, with its own hover
@@ -758,6 +862,17 @@ class _ModelControl extends StatefulWidget {
     ].join(' · ');
   }
 
+  /// The least it can be cut to: a few letters of the model, or with none,
+  /// Connect… or Sign in… alone ([_NoModel]).
+  static double least(
+    double Function(String, TextStyle) measure,
+    Workspace workspace,
+    Agent agent, {
+    required bool touch,
+  }) => agent.modelAvailable
+      ? 48
+      : _NoModel.buttonWidth(measure, workspace, touch: touch);
+
   /// Its width at rest, for the header's give-way.
   static double width(
     double Function(String, TextStyle) measure,
@@ -773,13 +888,9 @@ class _ModelControl extends StatefulWidget {
             10 +
             2
       // "No model available" and Connect… or Sign in….
-      : measure('No model available', style) +
+      : measure(_NoModel.words, style) +
             Space.s +
-            2 * (touch ? Touch.gutter : Space.m) +
-            measure(
-              workspace.models.isEmpty ? 'Connect…' : 'Sign in…',
-              touch ? PhoneType.label : TextStyles.label,
-            );
+            _NoModel.buttonWidth(measure, workspace, touch: touch);
 
   @override
   State<_ModelControl> createState() => _ModelControlState();
@@ -974,13 +1085,14 @@ class _PanelButton extends StatelessWidget {
     String number, {
     required bool compact,
     required bool touch,
+    required double grow,
   }) {
     final shown = [
       if (!compact) measure(words, style),
       if (number.isNotEmpty) measure(number, style),
     ];
     final content =
-        16 +
+        16 * grow +
         shown.fold(0.0, (sum, width) => sum + width) +
         shown.length * (Space.xs + 2);
     return math.max(content + 2 * Space.s, touch ? 44 : 28);
@@ -1037,6 +1149,7 @@ class _PanelButton extends StatelessWidget {
                   icon: extension.icon,
                   name: extension.name,
                   color: color,
+                  size: 16 * glyphGrowth(context),
                 ),
                 if (!compact) ...[
                   const SizedBox(width: Space.xs + 2),
@@ -1073,6 +1186,19 @@ class _BackChip extends StatelessWidget {
 
   final String current;
 
+  /// The agent Back goes to from [current], if any.
+  static Agent? target(AppScope scope, String current) {
+    final id = scope.history.back;
+    return id == null || id == current
+        ? null
+        : scope.backend.workspace.agent(id);
+  }
+
+  /// Its width with no room for the name: its arrow, face and gaps, its
+  /// glyphs grown by [grow].
+  static double least(double grow) =>
+      Space.m + 2 * Space.s + (14 + 20) * grow + 2 * (Space.xs + 2);
+
   @override
   Widget build(BuildContext context) {
     final scope = AppScope.scope(context);
@@ -1081,12 +1207,11 @@ class _BackChip extends StatelessWidget {
       // The Workspace too, for the name of the agent it goes back to.
       listenable: Listenable.merge([history, scope.backend.workspace]),
       builder: (context, _) {
-        final id = history.back;
-        final target = id == null || id == current
-            ? null
-            : scope.backend.workspace.agent(id);
+        final target = _BackChip.target(scope, current);
         if (target == null) return const SizedBox.shrink();
         final palette = Palette.of(context);
+        // Its glyphs grow with its name, as far as twice their size.
+        final grow = glyphGrowth(context);
         return Padding(
           padding: const EdgeInsets.only(right: Space.m),
           child: Semantics(
@@ -1100,7 +1225,10 @@ class _BackChip extends StatelessWidget {
               builder: (context, hovered) => AnimatedContainer(
                 duration: Motion.fast,
                 // 28 tall, taller when large text needs it.
-                constraints: const BoxConstraints(minHeight: 28, maxWidth: 180),
+                constraints: BoxConstraints(
+                  minHeight: 28,
+                  maxWidth: 180 + (14 + 20) * (grow - 1),
+                ),
                 padding: const EdgeInsets.only(
                   left: Space.s - 2,
                   right: Space.s + 2,
@@ -1119,10 +1247,10 @@ class _BackChip extends StatelessWidget {
                       icon: 'arrow-left',
                       name: 'Back',
                       color: hovered ? palette.text : palette.textMuted,
-                      size: 14,
+                      size: 14 * grow,
                     ),
                     const SizedBox(width: Space.xs + 2),
-                    AgentCharacter(agent: target, size: 20),
+                    AgentCharacter(agent: target, size: 20 * grow),
                     const SizedBox(width: Space.xs + 2),
                     Flexible(
                       child: Text(

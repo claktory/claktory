@@ -777,7 +777,7 @@ impl Factory {
             ),
             (true, Err(checkouts::Failed::Said(error))) => {
                 tracing::warn!(agent = id, %error, "could not bring main up to date on another computer");
-                if checkouts::tell_sync(id, Some(&error)) {
+                if checkouts::tell_sync(id, true) {
                     let text = format!(
                         "Claktory couldn't bring the main branch on {computer} up to date with Claktory's computer, so your checkout there may be behind it: {error}"
                     );
@@ -785,7 +785,7 @@ impl Factory {
                 }
             }
             (true, Ok(())) => {
-                checkouts::tell_sync(id, None);
+                checkouts::tell_sync(id, false);
             }
             (true, Err(checkouts::Failed::Offline)) => {}
         }
@@ -1183,6 +1183,7 @@ impl Factory {
         agent.wait_out_with(crate::waits::wait_out(Arc::downgrade(self), id.to_owned(), job.epoch));
         agent.wait_network_with(crate::waits::wait_network(Arc::downgrade(self), id.to_owned(), job.epoch));
         agent.wait_provider_with(crate::waits::wait_provider(Arc::downgrade(self), id.to_owned(), job.epoch));
+        crate::config_note::watch(&mut agent, &self.home);
         let factory = self.clone();
         let agent_id = id.to_owned();
         let epoch = job.epoch;

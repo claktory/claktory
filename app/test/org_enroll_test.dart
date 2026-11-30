@@ -253,6 +253,72 @@ void main() {
     expect(signIns, hasLength(1));
   });
 
+  group('joining again while a key is let in', () {
+    Future<void> admitKey1() async {
+      link.answer = (method, body) => jsonEncode({
+        'state': 'admitted',
+        'pass': 'pass-for-key1',
+        'sealed_places': _sealed('key1', const []),
+      });
+      await enrollment().join(_acme());
+      signIns.clear();
+      link.asked.clear();
+    }
+
+    test('keeps that key while the organization still lets it in: no new '
+        'key, no Google sign-in', () async {
+      await admitKey1();
+      final joined = await enrollment().join(_acme());
+      expect(joined, isA<Admitted>());
+      expect(signIns, isEmpty);
+      expect(link.asked.first.method, 'org.status');
+      expect(link.asked.first.key, 'key1');
+      expect(
+        link.asked.map((asked) => asked.method),
+        isNot(contains('org.enroll')),
+      );
+      expect(identities.of('b3JnLWFjbWU')!.deviceKey, 'key1');
+    });
+
+    test('makes no new key while the organization can\'t say', () async {
+      await admitKey1();
+      link.fails = const LinkFailure(code: 'unreachable', unreachable: true);
+      final joined = await enrollment().join(_acme());
+      expect(
+        joined,
+        isA<Refused>().having((r) => r.code, 'code', 'unreachable'),
+      );
+      expect(signIns, isEmpty);
+      expect(identities.of('b3JnLWFjbWU')!.deviceKey, 'key1');
+      expect(identities.of('b3JnLWFjbWU')!.pass, 'pass-for-key1');
+    });
+
+    test('makes a new key once the organization says the kept one is gone, '
+        'and keeps it waiting in its place', () async {
+      await admitKey1();
+      link.answer = (method, body) => method == 'org.status'
+          ? jsonEncode({'state': 'refused', 'error': 'revoked'})
+          : jsonEncode({'state': 'waiting'});
+      final joined = await enrollment().join(_acme());
+      expect(joined, isA<Waiting>());
+      expect(signIns, hasLength(1));
+      final kept = identities.of('b3JnLWFjbWU')!;
+      expect(kept.deviceKey, 'key2');
+      expect(kept.state, OrgState.waiting);
+    });
+
+    test('a key still waiting never takes the place of one let in', () async {
+      await admitKey1();
+      final kept = await identities.keep(
+        OrgIdentity(answer: _acme(), deviceKey: 'key2'),
+      );
+      expect(kept, isFalse);
+      expect(identities.of('b3JnLWFjbWU')!.deviceKey, 'key1');
+      expect(identities.of('b3JnLWFjbWU')!.pass, 'pass-for-key1');
+      expect(store.kept.values.single, contains('key1'));
+    });
+  });
+
   test('a refusal says its code, and nothing is kept', () async {
     link.fails = const LinkFailure(code: 'not_admitted', message: 'no');
     final joined = await enrollment().join(_acme());

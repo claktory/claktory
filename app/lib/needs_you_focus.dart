@@ -24,8 +24,10 @@ import 'package:flutter/scheduler.dart' show SchedulerBinding;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
+import 'account_page_approval.dart' show PageRequestWatch, pageRequestEnded;
 import 'annotations.dart' show CommentsTo;
-import 'ask_card.dart' show AskThread, ReviewShownRevision, askOutcome;
+import 'ask_card.dart'
+    show AskThread, ReviewShownRevision, askOutcome, currentStep;
 import 'backend.dart';
 import 'characters/character.dart';
 import 'chats.dart' show ChatMessageTarget, ChatScope, chatColor;
@@ -227,8 +229,11 @@ class FocusSession extends ChangeNotifier {
     _lifecycle;
     backend.needsYouCard.addListener(_sync);
     backend.workspace.addListener(_sync);
+    // How an account page request ended comes from the account itself.
+    PageRequestWatch.of(backend).addListener(notifyListeners);
     this.entries.addListener(_sync);
     backend.heldHere.addListener(_heldChanged);
+    backend.answering.addListener(notifyListeners);
     _sync();
   }
 
@@ -640,14 +645,31 @@ class FocusSession extends ChangeNotifier {
   late final _lifecycle = AppLifecycleListener(onResume: rearm);
 
   /// Its buttons would take a click or tap now: a card that waits,
-  /// unchanged for a moment.
+  /// unchanged for a moment, with no answer of this device's to it on its
+  /// way or held.
   bool get answerable {
     final key = _current;
     return key != null &&
         _record == null &&
         _waiting.contains(key) &&
         !guarded &&
-        addingWords == null;
+        addingWords == null &&
+        _outcomes[key]?.state != FocusOutcomeState.sending &&
+        !_answeringHere(key);
+  }
+
+  bool _answeringHere(String key) {
+    final item = _items[key];
+    if (item == null) return false;
+    final entry = entries.entryOf(item);
+    final card = answeringCard(item, entry);
+    return card != null &&
+        backend.isAnswering(
+          card,
+          step: entry != null && entry.hasAskPerson()
+              ? currentStep(entry.askPerson)
+              : null,
+        );
   }
 
   /// ⌘↩, ⌘⌫ and the rest of its keys (and the iPad's menu) would take
@@ -1013,6 +1035,17 @@ class FocusSession extends ChangeNotifier {
         item == null ||
         outcome.state != FocusOutcomeState.ended) {
       return outcome;
+    }
+    // A request from the account page: how it ended as the account says,
+    // read now (this device fetches it once it stops waiting), never
+    // assumed answered elsewhere.
+    if (item.kind == NeedsYouKind.accountPage) {
+      return FocusOutcome(
+        FocusOutcomeState.ended,
+        pageRequestEnded(backend, item.sessionId),
+        here: outcome.here,
+        replied: outcome.replied,
+      );
     }
     // Which device answered it, once the card says (§9.2): its words
     // follow, read now rather than when it stopped waiting.
@@ -1579,6 +1612,7 @@ class FocusSession extends ChangeNotifier {
     HardwareKeyboard.instance.removeHandler(_keyEvent);
     _lifecycle.dispose();
     backend.needsYouCard.removeListener(_sync);
+    PageRequestWatch.of(backend).removeListener(notifyListeners);
     _pressAgainTimer?.cancel();
     answer.dispose();
     findWords.dispose();
@@ -1589,6 +1623,7 @@ class FocusSession extends ChangeNotifier {
     backend.workspace.removeListener(_sync);
     entries.removeListener(_sync);
     backend.heldHere.removeListener(_heldChanged);
+    backend.answering.removeListener(notifyListeners);
     for (final key in _order) {
       // The sitting over: a run shown in it leaves Needs you, as Done would.
       CommandRunsShown.of(backend).done(key);
@@ -1664,22 +1699,54 @@ String focusWho(Workspace workspace, NeedsYouItem item) {
 /// [who] whose card it was. [saidNo]: its no went from here, while the
 /// card held may still read as it was before the answer.
 /// [entry] as it reads once [request], held for Undo, has gone: its
-/// question answered, dismissed or answered with a choice. As it is for
-/// any other answer.
+/// question answered, dismissed or answered with a choice (a command's
+/// not run yet), a proposal approved or dismissed, a secret's request
+/// dismissed or its need approved, a secret's use allowed or not. As it
+/// is for any other answer.
 Entry? heldCopy(Entry? entry, ClientMessage request) {
-  if (entry == null || !entry.hasAskPerson() || !request.hasAnswerAsk()) {
+  if (entry == null) return null;
+  if (entry.hasAskPerson() && request.hasAnswerAsk()) {
+    final answer = request.answerAsk;
+    if (answer.reply || answer.resolve || answer.hasStep()) return entry;
+    return entry.deepCopy()
+      ..askPerson.state = answer.dismiss
+          ? AskPersonState.ASK_PERSON_STATE_DISMISSED
+          : AskPersonState.ASK_PERSON_STATE_ANSWERED
+      ..askPerson.choice = answer.choice
+      ..askPerson.answer = answer.text;
+  }
+  if (entry.hasProposal() && request.hasDecideProposal()) {
+    final decision = request.decideProposal;
+    if (decision.reply) return entry;
+    return entry.deepCopy()
+      ..proposal.state = decision.approve
+          ? ProposalState.PROPOSAL_STATE_APPROVED
+          : ProposalState.PROPOSAL_STATE_DISMISSED;
+  }
+  if (entry.hasSecretRequest() && request.hasDecideSecretRequest()) {
+    final decision = request.decideSecretRequest;
+    if (decision.reply || decision.askWhatFailed) return entry;
+    if (decision.approveOnly) {
+      return entry.deepCopy()
+        ..secretRequest.state =
+            SecretRequestState.SECRET_REQUEST_STATE_APPROVED;
+    }
+    if (!decision.approve) {
+      return entry.deepCopy()
+        ..secretRequest.state =
+            SecretRequestState.SECRET_REQUEST_STATE_DISMISSED;
+    }
     return entry;
   }
-  final answer = request.answerAsk;
-  if (answer.reply || answer.resolve || answer.hasStep()) return entry;
-  final copy = entry.deepCopy();
-  copy.askPerson
-    ..state = answer.dismiss
-        ? AskPersonState.ASK_PERSON_STATE_DISMISSED
-        : AskPersonState.ASK_PERSON_STATE_ANSWERED
-    ..choice = answer.choice
-    ..answer = answer.text;
-  return copy;
+  if (entry.hasSecretApproval() && request.hasDecideSecretApproval()) {
+    final decision = request.decideSecretApproval;
+    if (decision.reply) return entry;
+    return entry.deepCopy()
+      ..secretApproval.state = decision.allow
+          ? SecretApprovalState.SECRET_APPROVAL_STATE_ALLOWED
+          : SecretApprovalState.SECRET_APPROVAL_STATE_DENIED;
+  }
+  return entry;
 }
 
 String focusEnded(
@@ -1710,7 +1777,12 @@ String focusEnded(
   if (ask != null) return askOutcome(ask, agent: agent, short: true);
   if (focusRepliedTo(entry)) return 'Replied';
   if (entry?.hasSecretRequest() == true) {
-    return secretOutcome(entry!.secretRequest, agent: agent);
+    // Its need approved, the admin agent to find or collect it.
+    if (entry!.secretRequest.state ==
+        SecretRequestState.SECRET_REQUEST_STATE_APPROVED) {
+      return 'Approved';
+    }
+    return secretOutcome(entry.secretRequest, agent: agent);
   }
   if (entry?.hasSecretApproval() == true) {
     return switch (entry!.secretApproval.state) {
@@ -1747,7 +1819,11 @@ bool _stillOpen(Entry? entry) {
   final ask = entry.askPerson;
   return !ask.withdrawn &&
       (ask.state == AskPersonState.ASK_PERSON_STATE_PENDING ||
-          ask.state == AskPersonState.ASK_PERSON_STATE_UNSPECIFIED);
+          ask.state == AskPersonState.ASK_PERSON_STATE_UNSPECIFIED ||
+          // Its command not started yet: "Will run" until it has.
+          ask.state == AskPersonState.ASK_PERSON_STATE_ANSWERED &&
+              ask.hasCommand() &&
+              !ask.command.hasRun());
 }
 
 /// [entry] as its card reads once declined, unless its agent took it back
@@ -6155,12 +6231,24 @@ bool get focusFieldHasKeys {
 /// spoken into): the arrows and ⇧⌘C are its, not focus mode's.
 bool get focusFieldHasWords {
   if (activeVoice.value != null) return true;
+  final field = _focusedField();
+  return field != null && field.controller.text.trim().isNotEmpty;
+}
+
+/// A field other than [answer]'s own has the keys (a comment being
+/// written, the queue's or the file's find): ⌘⌫ is that field's, empty or
+/// not, never the card's no.
+bool focusOtherFieldHasKeys(CardAnswer? answer) {
+  final field = _focusedField();
+  return field != null && !identical(field.controller, answer?.field);
+}
+
+EditableText? _focusedField() {
   final focused = FocusManager.instance.primaryFocus?.context;
-  if (focused == null) return false;
-  final field = focused.widget is EditableText
+  if (focused == null) return null;
+  return focused.widget is EditableText
       ? focused.widget as EditableText
       : focused.findAncestorWidgetOfExactType<EditableText>();
-  return field != null && field.controller.text.trim().isNotEmpty;
 }
 
 /// One of focus mode's commands, for a native menu (the iPad's
@@ -6443,8 +6531,12 @@ class _FocusKeysState extends State<FocusKeys> {
       return KeyEventResult.ignored;
     }
     // In a field with words, ⌘⌫ deletes to the line's start, as everywhere
-    // on a Mac; in an empty one it has nothing to delete, so it's the no.
-    if (no && focusFieldHasWords) return KeyEventResult.ignored;
+    // on a Mac; in the answer's own field, empty, it has nothing to delete,
+    // so it's the no. Any other field keeps it, empty too.
+    if (no &&
+        (focusFieldHasWords || focusOtherFieldHasKeys(_session.answer.value))) {
+      return KeyEventResult.ignored;
+    }
     if (!_session.keysAnswerable && !(yes && _session.keptYes)) {
       return KeyEventResult.handled;
     }

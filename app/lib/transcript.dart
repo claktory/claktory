@@ -19,7 +19,7 @@ import 'update_request_card.dart' show UpdateRequestCard;
 import 'app_grant_card.dart';
 import 'approve_elsewhere.dart';
 import 'attachments.dart';
-import 'backend.dart' show Backend, RequestFailure;
+import 'backend.dart' show Backend, RequestFailure, proposalCard;
 import 'device_kind.dart' show thisDeviceKindForHello, thisDeviceNameForHello;
 import 'characters/character.dart';
 import 'checklist_reply.dart' show ChecklistRef;
@@ -3621,6 +3621,28 @@ class _ProposalCardState extends State<ProposalCard> {
   final _comment = TextEditingController();
   var _deciding = false;
 
+  /// The card [ProposalCard] shows, as [Backend.answering] names it.
+  String _card(BuildContext context) {
+    final chatId = widget.chatId ?? ChatScope.chatIdOf(context) ?? '';
+    return proposalCard(
+      agentId: chatId.isEmpty
+          ? (widget.agentId ??
+                AppScope.of(context).workspace.workspace.selectedAgentId)
+          : '',
+      chatId: chatId,
+      id: widget.proposal.id,
+    );
+  }
+
+  /// A decision is on its way from here, or this device's answer to it is
+  /// on its way or held for Undo from anywhere it shows: its buttons take
+  /// nothing.
+  bool get _busy =>
+      _deciding ||
+      (_backend?.isAnswering(_card(context)) ?? false) &&
+          widget.proposal.state != ProposalState.PROPOSAL_STATE_APPROVED &&
+          widget.proposal.state != ProposalState.PROPOSAL_STATE_DISMISSED;
+
   /// Why the last decision was refused.
   String? _error;
 
@@ -3669,18 +3691,21 @@ class _ProposalCardState extends State<ProposalCard> {
     bool again = false,
     int? revision,
   }) async {
-    if (_deciding) return;
-    if (!again && (!await cardWordsIn(this, _comment) || !mounted)) return;
-    if (reply && !commentTyped(_comment)) return;
+    if (_deciding || !again && _busy) return;
+    // Taken at the press, before anything is awaited: a second press
+    // while this one is made ready sends nothing.
+    setState(() => _deciding = true);
+    if (!again && (!await cardWordsIn(this, _comment) || !mounted) ||
+        reply && !commentTyped(_comment)) {
+      if (mounted) setState(() => _deciding = false);
+      return;
+    }
     final scope = AppScope.of(context);
     final seen = revision ?? widget.proposal.revision;
     void retry() => unawaited(
       _decide(approve: approve, reply: reply, again: true, revision: seen),
     );
-    setState(() {
-      _deciding = true;
-      _error = null;
-    });
+    setState(() => _error = null);
     _whenBack = null;
     var now = false;
     try {
@@ -3725,12 +3750,12 @@ class _ProposalCardState extends State<ProposalCard> {
   Widget build(BuildContext context) {
     final store = AppScope.of(context).workspace;
     return ListenableBuilder(
-      listenable: store,
-      builder: (context, _) => _card(context, rivetIn(store.workspace)),
+      listenable: Listenable.merge([store, AppScope.of(context).answering]),
+      builder: (context, _) => _cardBody(context, rivetIn(store.workspace)),
     );
   }
 
-  Widget _card(BuildContext context, Agent? rivet) {
+  Widget _cardBody(BuildContext context, Agent? rivet) {
     final palette = Palette.of(context);
     final proposal = widget.proposal;
     final color = agentColor(rivet?.color ?? 'blue');
@@ -3823,7 +3848,7 @@ class _ProposalCardState extends State<ProposalCard> {
                 const SizedBox(width: Space.s),
                 Button(
                   label: 'Dismiss',
-                  onPressed: _deciding ? null : () => _decide(approve: false),
+                  onPressed: _busy ? null : () => _decide(approve: false),
                 ),
               ],
             )
@@ -3832,7 +3857,7 @@ class _ProposalCardState extends State<ProposalCard> {
             DecisionComment(
               controller: _comment,
               agent: name,
-              enabled: !_deciding,
+              enabled: !_busy,
               onSubmit: _reply,
             ),
             const SizedBox(height: Space.s),
@@ -3864,21 +3889,17 @@ class _ProposalCardState extends State<ProposalCard> {
                   ),
                   const SizedBox(width: Space.s),
                   if (typed)
-                    SubmitButton(onPressed: _deciding ? null : _reply)
+                    SubmitButton(onPressed: _busy ? null : _reply)
                   else ...[
                     Button(
                       label: 'Dismiss',
-                      onPressed: _deciding
-                          ? null
-                          : () => _decide(approve: false),
+                      onPressed: _busy ? null : () => _decide(approve: false),
                     ),
                     const SizedBox(width: Space.s),
                     Button(
                       label: 'Approve',
                       primary: true,
-                      onPressed: _deciding
-                          ? null
-                          : () => _decide(approve: true),
+                      onPressed: _busy ? null : () => _decide(approve: true),
                     ),
                   ],
                 ],

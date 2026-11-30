@@ -558,6 +558,7 @@ String monitorEventLabel(MonitorEventKind kind) => switch (kind) {
   MonitorEventKind.MONITOR_EVENT_KIND_CANCELLED => 'Cancelled',
   MonitorEventKind.MONITOR_EVENT_KIND_DONE => 'Done',
   MonitorEventKind.MONITOR_EVENT_KIND_ERROR => 'Failed',
+  MonitorEventKind.MONITOR_EVENT_KIND_EDITED => 'Prompt edited',
   _ => 'Changed',
 };
 
@@ -650,10 +651,14 @@ class _MonitorHistoryViewState extends State<MonitorHistoryView> {
       // The detail is what agents read, naming an agent by its id ("fired
       // by kai"): an agent's doing says its name instead, and only what it
       // waits for stays, from when it was set.
-      final detail =
-          event.detail.isEmpty ||
-              (event.actor.isNotEmpty &&
-                  event.kind != MonitorEventKind.MONITOR_EVENT_KIND_CREATED)
+      final detail = event.kind == MonitorEventKind.MONITOR_EVENT_KIND_EDITED
+          // What it said before, whoever changed it.
+          ? event.detail.isEmpty
+                ? ''
+                : ': it said “${_clipped(event.detail)}”'
+          : event.detail.isEmpty ||
+                (event.actor.isNotEmpty &&
+                    event.kind != MonitorEventKind.MONITOR_EVENT_KIND_CREATED)
           ? ''
           // The person's doing comes as its detail, read as an agent's is:
           // "Paused by Matt", as "Paused by Rivet".
@@ -710,4 +715,11 @@ class _MonitorHistoryViewState extends State<MonitorHistoryView> {
       ),
     );
   }
+}
+
+/// [prompt]'s first line, cut at 80 characters, for a line of history.
+String _clipped(String prompt) {
+  final line = prompt.trim().split('\n').first;
+  final cut = line.length > 80 ? '${line.substring(0, 80).trimRight()}…' : line;
+  return line == prompt.trim() ? cut : (cut.endsWith('…') ? cut : '$cut…');
 }

@@ -323,6 +323,66 @@ void main() {
     expect(tester.getRect(find.text('Open').first), isNot(cards));
   }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
+  testWidgets('the board is this device\'s choice: kept by its Claktory, '
+      'shown as it says, and switched with its keys as set', (tester) async {
+    final harness = Harness(workspace())
+      ..backend.presentation.value = Presentation(checklistBoard: true);
+    harness.backend.workspace.apply(
+      harness.backend.workspace.workspace.deepCopy()
+        ..shortcuts.add(
+          Shortcut(
+            action: 'checklist_layout',
+            bindings: [ShortcutBinding(keys: 'Primary+Shift+l')],
+          ),
+        ),
+    );
+    await harness.show(
+      tester,
+      size: const Size(1300, 700),
+      home: ExpandedPane(
+        agent: harness.backend.workspace.agent('a1')!,
+        opened: const [],
+        onBack: () {},
+        child: ChecklistView(checklist: _checklist(), agentId: 'a1', now: now),
+      ),
+    );
+    await pumpFrames(tester);
+    expect(checklistLayoutHere.value, isTrue);
+    // A board, as the device chose: a column per group.
+    final waiting = tester.getRect(find.text('Waiting for you'));
+    expect(
+      tester.getRect(find.text('Open').first).left,
+      greaterThan(waiting.right),
+    );
+    // Its keys as set, named in the hint; ⌘B no longer does it.
+    expect(find.text('⇧⌘L'), findsOneWidget);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyB);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await pumpFrames(tester);
+    expect(
+      harness.backend.sent.where((m) => m.hasSetChecklistLayout()),
+      isEmpty,
+    );
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyL);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await pumpFrames(tester);
+    final sent = harness.backend.sent.lastWhere(
+      (m) => m.hasSetChecklistLayout(),
+    );
+    expect(sent.setChecklistLayout.board, isFalse);
+    expect(
+      tester.getRect(find.text('Open').first).left,
+      lessThan(waiting.right),
+    );
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+    expect(checklistLayoutHere.value, isFalse);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
   testWidgets('beside the conversation, no board', (tester) async {
     await _show(tester, width: 1300);
     expect(find.text('Board'), findsNothing);

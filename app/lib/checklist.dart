@@ -3,7 +3,8 @@
 import 'dart:async' show Timer, scheduleMicrotask;
 import 'dart:math' as math;
 
-import 'package:flutter/foundation.dart' show defaultTargetPlatform;
+import 'package:flutter/foundation.dart'
+    show ValueListenable, defaultTargetPlatform;
 import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/rendering.dart' show CustomSemanticsAction;
 import 'package:flutter/services.dart'
@@ -36,7 +37,8 @@ import 'state.dart';
 import 'selection.dart';
 import 'extensions.dart';
 import 'panes.dart' show ExpandedPane;
-import 'shortcuts.dart' show keysLabel;
+import 'shortcuts.dart'
+    show ShortcutAction, appliesHere, bindingsIn, keysLabel, matchesKey;
 import 'usage.dart' show formatAge;
 
 part 'checklist_team.dart';
@@ -132,6 +134,23 @@ int _byAdded(ChecklistItem a, ChecklistItem b) {
   return added != 0 ? added : a.id.compareTo(b.id);
 }
 
+/// Whether an expanded checklist shows its list or board here, so List
+/// and Board ([toggleChecklistLayout]) apply: for a menu's item.
+ValueListenable<bool> get checklistLayoutHere => _layoutHere;
+final _layoutHere = ValueNotifier(false);
+var _layoutsHere = 0;
+
+/// Switches this device's expanded checklists between list and board, as
+/// List and Board and their keys (⌘B unless changed) do.
+void toggleChecklistLayout(BuildContext context) {
+  final backend = AppScope.of(context);
+  fireAndLog(
+    backend.setChecklistLayout(
+      board: !backend.presentation.value.checklistBoard,
+    ),
+  );
+}
+
 /// An agent's checklist, read-only: its goals, then its items in groups
 /// ([ChecklistGroup]), each oldest first, Parked and Done folded. It opens
 /// at the top; a goal's click shows only its items.
@@ -191,8 +210,18 @@ class _ChecklistViewState extends State<ChecklistView> {
   /// Whether, expanded, it has taken the keys yet: once each time.
   var _tookKeys = false;
 
-  /// Expanded, the board in place of the list.
-  var _board = false;
+  /// Whether it counts in [checklistLayoutHere]: expanded, with its list.
+  var _counted = false;
+
+  void _count(bool here) {
+    if (here == _counted) return;
+    _counted = here;
+    _layoutsHere += here ? 1 : -1;
+    // Not while building: the menus that listen rebuild after.
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => _layoutHere.value = _layoutsHere > 0,
+    );
+  }
 
   /// The items as listed, folded groups left out: where the keys move.
   var _visible = const <ChecklistItem>[];
@@ -259,18 +288,20 @@ class _ChecklistViewState extends State<ChecklistView> {
       return KeyEventResult.ignored;
     }
     final keys = HardwareKeyboard.instance;
+    if (expanded &&
+        bindingsIn(
+          AppScope.of(context).workspace.workspace,
+          ShortcutAction.checklistLayout,
+        ).any((binding) => matchesKey(binding, event, keys))) {
+      toggleChecklistLayout(context);
+      return KeyEventResult.handled;
+    }
     final primary =
         defaultTargetPlatform == TargetPlatform.macOS ||
             defaultTargetPlatform == TargetPlatform.iOS
         ? keys.isMetaPressed
         : keys.isControlPressed;
-    if (primary) {
-      if (key == LogicalKeyboardKey.keyB && expanded) {
-        setState(() => _board = !_board);
-        return KeyEventResult.handled;
-      }
-      return KeyEventResult.ignored;
-    }
+    if (primary) return KeyEventResult.ignored;
     if (!_focus.hasPrimaryFocus) return KeyEventResult.ignored;
     if (keys.isAltPressed || keys.isShiftPressed) {
       return KeyEventResult.ignored;
@@ -362,6 +393,7 @@ class _ChecklistViewState extends State<ChecklistView> {
 
   @override
   void dispose() {
+    _count(false);
     _pointedAt?.removeListener(_pointed);
     _presentation?.removeListener(_pointed);
     _find.dispose();
@@ -483,6 +515,8 @@ class _ChecklistViewState extends State<ChecklistView> {
     final team = leads && showsTeam(backend, widget.agentId);
     final scope = leads ? _ScopeSwitch(lead: widget.agentId, team: team) : null;
     if (team) {
+      // The team's has no board.
+      _count(false);
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -624,6 +658,9 @@ class _ChecklistViewState extends State<ChecklistView> {
     final expanded =
         context.findAncestorWidgetOfExactType<ExpandedPane>() != null;
     // Expanded, its keys work at once (⌘B, J and K), with nothing clicked.
+    // This device's choice, every checklist alike.
+    final boardChosen = backend.presentation.value.checklistBoard;
+    _count(expanded);
     if (expanded && !_tookKeys) {
       _tookKeys = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1025,7 +1062,7 @@ class _ChecklistViewState extends State<ChecklistView> {
           child: LayoutBuilder(
             builder: (context, constraints) {
               final width = constraints.maxWidth;
-              final board = expanded && _board;
+              final board = expanded && boardChosen;
               Widget list = board
                   // Cards are things to open, not words to select: a drag
                   // across them selects nothing.
@@ -1054,9 +1091,10 @@ class _ChecklistViewState extends State<ChecklistView> {
                       scope: scope,
                       layout: expanded
                           ? _LayoutSwitch(
-                              board: _board,
-                              onChanged: (value) =>
-                                  setState(() => _board = value),
+                              board: boardChosen,
+                              onChanged: (value) => fireAndLog(
+                                backend.setChecklistLayout(board: value),
+                              ),
                             )
                           : null,
                     ),
@@ -2044,6 +2082,7 @@ class _Item extends StatelessWidget {
     this.agentId = '',
     this.highlighted = false,
     this.reference,
+    this.waitSaid = false,
   });
 
   final ChecklistItem item;
@@ -2052,6 +2091,9 @@ class _Item extends StatelessWidget {
   /// on the line under its words in place of its number; its owner's
   /// face shows whoever that is.
   final String? reference;
+
+  /// Under a heading that says what it waits on: its wait isn't said again.
+  final bool waitSaid;
 
   /// The group it's listed in.
   final ChecklistGroup group;
@@ -2099,6 +2141,7 @@ class _Item extends StatelessWidget {
         workspace: workspace,
         now: now,
       ),
+      ChecklistGroup.blocked when waitSaid => item.note,
       ChecklistGroup.blocked =>
         item.blockedOn.isEmpty &&
                 item.blockedKind == BlockedKind.BLOCKED_KIND_UNSPECIFIED

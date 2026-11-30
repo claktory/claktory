@@ -1203,3 +1203,85 @@ fn each_deploy_shows_where_it_is() {
     assert_eq!(surface.components["deploys_failed_state"]["tone"], "danger");
     assert!(surface.has("deploys_list") && surface.has("deploys_failed_list"));
 }
+
+// ---- A person's pieces ----
+
+fn org_grants(stand: &Stand) -> Value {
+    stand.doc("grants", &here()).clone()
+}
+
+#[test]
+fn a_person_is_given_a_piece_by_name_and_their_bundles_stay() {
+    let mut stand = Stand::new();
+    stand.put("grants", &here(), json!({"grants": [
+        {"who": person("matt@acme.com"), "bundle": "admin", "place": here(), "by": "x", "at": 1},
+        {"who": person("ana@acme.com"), "bundle": "visitor", "place": here(), "by": "x", "at": 1}]}));
+    stand.published.clear();
+    stand.as_person("matt@acme.com");
+    let (mut app, s) = open(&mut stand, json!({}));
+    let options = stand.surfaces[&s].components["p_menu"]["menu"]["options"].to_string();
+    assert!(options.contains("Edit access…"), "{options}");
+    act(&mut app, &mut stand, &s, "edit_person", json!({"email": "ana@acme.com"}));
+    let surface = &stand.surfaces[&s];
+    assert_eq!(surface.components["pp_h"]["text"], "Ana's access");
+    assert_eq!(surface.components["pp_bundles"]["text"], "Other access through a bundle", "bundles apart from pieces given by name");
+    let pickers: Vec<String> = tools::PIECES.iter().map(|piece| format!("pp_{}", piece.name())).collect();
+    assert!(pickers.iter().all(|id| surface.has(id)), "one picker a piece, none grouped: {:?}", surface.reachable());
+    assert_eq!(surface.read("/org/person_holds/deploy"), &json!(["off"]));
+    let change = &surface.components["pp_deploy"]["options"][2];
+    assert_eq!(change["confirm"]["title"], "Let Ana change Claktories?", "giving more asks first");
+
+    act(&mut app, &mut stand, &s, "person_hold", json!({"email": "ana@acme.com", "piece": "deploy", "value": ["change"]}));
+    let grants = org_grants(&stand);
+    assert_eq!(doc::holds(&grants, &person("ana@acme.com"), topics::Piece::Deploy, &here()), doc::Hold::Change);
+    assert_eq!(doc::holds(&grants, &person("ana@acme.com"), topics::Piece::Grants, &here()), doc::Hold::Off, "only the piece named");
+    let given: Vec<&Value> = grants["grants"].as_array().unwrap().iter().filter(|grant| grant["permission"].as_str().is_some()).collect();
+    assert_eq!(given.len(), 2, "org.deploy.read and org.deploy.write: {given:?}");
+    assert!(given.iter().all(|grant| grant["by"] == person("matt@acme.com")), "who gave it: {given:?}");
+    assert_eq!(stand.surfaces[&s].read("/org/person_holds/deploy"), &json!(["change"]));
+
+    act(&mut app, &mut stand, &s, "person_hold", json!({"email": "ana@acme.com", "piece": "deploy", "value": ["off"]}));
+    let grants = org_grants(&stand);
+    assert_eq!(doc::holds(&grants, &person("ana@acme.com"), topics::Piece::Deploy, &here()), doc::Hold::Off);
+    assert_eq!(doc::holders(&grants, "visitor", &here()), [person("ana@acme.com")], "Off takes only what was given by name");
+    assert_eq!(doc::holders(&grants, "admin", &here()), [person("matt@acme.com")]);
+}
+
+#[test]
+fn an_admin_reads_as_one_on_their_pieces() {
+    let mut stand = Stand::new();
+    stand.as_person("matt@acme.com");
+    let (mut app, s) = open(&mut stand, json!({}));
+    act(&mut app, &mut stand, &s, "edit_person", json!({"email": "matt@acme.com"}));
+    assert_eq!(stand.surfaces[&s].components["pp_bundles"]["text"], "Admin: can see and change everything");
+    act(&mut app, &mut stand, &s, "edit_person", json!({"email": ""}));
+    assert!(!stand.surfaces[&s].has("person_pieces"));
+}
+
+#[test]
+fn only_the_organizations_pieces_are_given_to_someone_in_it() {
+    let mut stand = Stand::new();
+    stand.as_person("matt@acme.com");
+    let (mut app, s) = open(&mut stand, json!({}));
+    act(&mut app, &mut stand, &s, "edit_person", json!({"email": "ana@acme.com"}));
+    for (email, piece) in [("ana@acme.com", "admin"), ("ana@acme.com", "owner"), ("ana@acme.com", "chat"), ("ana@acme.com", ""), ("cy@acme.com", "deploy")] {
+        act(&mut app, &mut stand, &s, "person_hold", json!({"email": email, "piece": piece, "value": ["change"]}));
+        let said = stand.surfaces[&s].components.get("people_note").map(|note| note["text"].to_string()).unwrap_or_default();
+        assert!(said.contains("isn't one of the organization's pieces") || said.contains("No one in the organization"), "{email} {piece}: {said}");
+    }
+    assert!(stand.published.is_empty(), "{:?}", stand.published);
+}
+
+#[test]
+fn whoever_cant_change_access_sees_no_editor_and_changes_nothing() {
+    let mut stand = Stand::new();
+    stand.give(&person("ana@acme.com"), &["org.people.read", "org.grants.read"]);
+    stand.as_person("ana@acme.com");
+    let (mut app, s) = open(&mut stand, json!({}));
+    let options = stand.surfaces[&s].components.get("p_menu").map(|menu| menu.to_string()).unwrap_or_default();
+    assert!(!options.contains("Edit access…"), "{options}");
+    act(&mut app, &mut stand, &s, "edit_person", json!({"email": "bo@gmail.com"}));
+    assert!(!stand.surfaces[&s].has("person_pieces"));
+    act(&mut app, &mut stand, &s, "person_hold", json!({"email": "bo@gmail.com", "piece": "deploy", "value": ["change"]}));
+    assert!(stand.published.is_empty(), "refused where it's checked, not only hidden: {:?}", stand.published);
+}

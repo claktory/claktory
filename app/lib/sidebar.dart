@@ -371,20 +371,14 @@ class Sidebar extends StatelessWidget {
                   ],
                 );
               }
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  const TitleSpace(),
-                  Expanded(
-                    child: ListView(padding: inset, children: groups),
-                  ),
-                  _Footer(
-                    workspace: workspace,
-                    connected: backend.connected.value,
-                    canAddProvider: _canAddProvider(backend, workspace),
-                    page: page,
-                  ),
-                ],
+              return _ListOverFooter(
+                list: ListView(padding: inset, children: groups),
+                footer: _Footer(
+                  workspace: workspace,
+                  connected: backend.connected.value,
+                  canAddProvider: _canAddProvider(backend, workspace),
+                  page: page,
+                ),
               );
             }
             if (phone) {
@@ -425,38 +419,29 @@ class Sidebar extends StatelessWidget {
                 ],
               );
             }
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                // The traffic lights' row.
-                const TitleSpace(),
-                Expanded(
-                  child: FocusTraversalGroup(
-                    child: LayoutBuilder(
-                      builder: (context, box) {
-                        return _Sections(
-                          height: box.maxHeight,
-                          top: top,
-                          projectsHeading: projectsHeading,
-                          projects: workspace.projectsCollapsed
-                              ? null
-                              : projects,
-                          chatsHeading: chatsHeading,
-                          chats: workspace.chatsCollapsed ? null : [chatRows],
-                          groupsHeading: groupsHeading,
-                          groups: groupRows,
-                        );
-                      },
-                    ),
-                  ),
+            return _ListOverFooter(
+              list: FocusTraversalGroup(
+                child: LayoutBuilder(
+                  builder: (context, box) {
+                    return _Sections(
+                      height: box.maxHeight,
+                      top: top,
+                      projectsHeading: projectsHeading,
+                      projects: workspace.projectsCollapsed ? null : projects,
+                      chatsHeading: chatsHeading,
+                      chats: workspace.chatsCollapsed ? null : [chatRows],
+                      groupsHeading: groupsHeading,
+                      groups: groupRows,
+                    );
+                  },
                 ),
-                _Footer(
-                  workspace: workspace,
-                  connected: backend.connected.value,
-                  canAddProvider: _canAddProvider(backend, workspace),
-                  page: page,
-                ),
-              ],
+              ),
+              footer: _Footer(
+                workspace: workspace,
+                connected: backend.connected.value,
+                canAddProvider: _canAddProvider(backend, workspace),
+                page: page,
+              ),
             );
           },
         ),
@@ -2201,8 +2186,11 @@ class _RowState extends State<_Row> {
       // VoiceOver on a Mac moving the keyboard's focus to its cursor
       // (VO-Command-F4, or keyboard focus following it) tells the app only
       // that the row gained VoiceOver's focus: the row takes the
-      // keyboard's then, so Shift-F10 opens its menu.
+      // keyboard's then, so Shift-F10 opens its menu. A screen reader hears
+      // a button, and the row that's open as selected.
       child: Semantics(
+        button: true,
+        selected: widget.selected ? true : null,
         onDidGainAccessibilityFocus:
             defaultTargetPlatform == TargetPlatform.macOS
             ? _focus.requestFocus
@@ -7246,6 +7234,32 @@ List<Widget> _footerStatus(BuildContext context, Workspace workspace) {
     );
   }
   return status;
+}
+
+/// Under the title bar's room, [list] over [footer]. The footer takes at
+/// most half the height: taller (the largest text sizes, an update card),
+/// it scrolls, so the list always keeps room and is never covered.
+class _ListOverFooter extends StatelessWidget {
+  const _ListOverFooter({required this.list, required this.footer});
+
+  final Widget list;
+  final Widget footer;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, box) => Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // The traffic lights' row.
+        const TitleSpace(),
+        Expanded(child: list),
+        ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: box.maxHeight / 2),
+          child: SingleChildScrollView(primary: false, child: footer),
+        ),
+      ],
+    ),
+  );
 }
 
 /// Settings and the Marketplace, the version, and sign-in, connection and

@@ -159,6 +159,9 @@ struct State {
     /// The computers updating themselves now: the version, and since when.
     /// Kept through the moment they're offline starting again on it.
     updating: HashMap<String, (String, i64)>,
+    /// The computers connected when Claktory last stopped, on this version
+    /// or not updating themselves: since when they're awaited again.
+    returning: HashMap<String, i64>,
     /// Tasks' ends workers reported before home heard the tasks start
     /// (`hold_early`).
     early: Vec<Early>,
@@ -189,6 +192,23 @@ struct Said {
 /// come back by then is just offline.
 const UPDATING_SHOWN_MS: i64 = 10 * 60 * 1000;
 
+/// What each computer's worker said of itself when it last connected, kept
+/// so a computer connected when Claktory stopped shows what it's doing as
+/// Claktory starts again (`after_start`).
+pub(crate) const SAID: &str = "
+-- Whether its worker updates itself, and its version, as it last said.
+ALTER TABLE computers ADD COLUMN updates INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE computers ADD COLUMN version TEXT NOT NULL DEFAULT '';
+";
+
+/// A computer seen this recently when Claktory starts was connected when
+/// it stopped: a connected one is seen at each status, every
+/// `STATUS_EVERY`.
+const CONNECTED_AT_STOP_MS: i64 = 3 * 60 * 1000;
+/// How long a computer connected when Claktory stopped shows Connected
+/// while its worker connects again, before it's offline.
+const RETURNING_MS: i64 = 60 * 1000;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Row {
     id: String,
@@ -202,6 +222,10 @@ struct Row {
     added: i64,
     last_seen: i64,
     heavy_slots: u32,
+    /// Whether its worker updates itself, as it last said.
+    updates: bool,
+    /// Its worker's version, as it last said.
+    version: String,
 }
 
 struct Waiting {
@@ -369,6 +393,7 @@ impl Computers {
                         (true, Some(_), _) => (v1::ComputerState::Joining, v1::ComputerProblem::None),
                         (true, None, _) => (v1::ComputerState::Joining, v1::ComputerProblem::JoinExpired),
                         (false, _, Some(live)) => (v1::ComputerState::Connected, live.problem(contain && !row.is_host())),
+                        (false, _, None) if returning(state, &row.id, now) => (v1::ComputerState::Connected, v1::ComputerProblem::None),
                         (false, _, None) => (v1::ComputerState::Offline, v1::ComputerProblem::Unreachable),
                     };
                     v1::Computer {
@@ -376,7 +401,7 @@ impl Computers {
                         name: row.name.clone(),
                         os: row.os.clone(),
                         state: computer_state.into(),
-                        last_seen_ms: if live.is_some() { now } else { row.last_seen },
+                        last_seen_ms: if live.is_some() || returning(state, &row.id, now) { now } else { row.last_seen },
                         disk_free_bytes: live.map_or(0, |live| live.disk_free),
                         join_expires_ms: waiting.map_or(0, |join| join.expires),
                         problem: problem.into(),
@@ -718,7 +743,7 @@ fn load(factory: &Factory) -> rusqlite::Result<(Vec<Row>, HashMap<String, String
     let placements =
         statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<HashMap<String, String>>>()?;
     let mut statement =
-        db.prepare("SELECT id, name, key, role, ssh, os, host_name, root, added, last_seen, heavy_slots FROM computers ORDER BY added, id")?;
+        db.prepare("SELECT id, name, key, role, ssh, os, host_name, root, added, last_seen, heavy_slots, updates, version FROM computers ORDER BY added, id")?;
     let rows = statement
         .query_map([], |row| {
             Ok(Row {
@@ -733,6 +758,8 @@ fn load(factory: &Factory) -> rusqlite::Result<(Vec<Row>, HashMap<String, String
                 added: row.get(8)?,
                 last_seen: row.get(9)?,
                 heavy_slots: row.get(10)?,
+                updates: row.get(11)?,
+                version: row.get(12)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<Row>>>()?;
@@ -980,6 +1007,7 @@ fn remove_closing(factory: &Arc<Factory>, id: &str, code: u32, reason: &[u8]) ->
         state.told.remove(id);
         state.said.remove(id);
         state.updating.remove(id);
+        state.returning.remove(id);
         state.update_failed.remove(id);
         Ok((row, state.live.remove(id), placed))
     })?;
@@ -1097,11 +1125,19 @@ pub(crate) async fn serve(connection: Connection, factory: Weak<Factory>) {
         }
         match report {
             wire::Report::Status { disk_free, containing } => {
-                strong.computers.with(&strong, |state, _| {
+                let now = now_ms();
+                strong.computers.with(&strong, |state, rows| {
                     if let Some(live) = state.live.get_mut(&computer) {
                         live.disk_free = disk_free;
                     }
+                    if let Some(row) = rows.iter_mut().find(|row| row.id == computer) {
+                        row.last_seen = now;
+                    }
                 });
+                // Seen now, so a restart of Claktory knows it was connected.
+                if let Err(error) = strong.store.db().execute("UPDATE computers SET last_seen = ?2 WHERE id = ?1", params![computer, now]) {
+                    tracing::warn!(%error, "could not keep when a computer was last seen");
+                }
                 strong.computers.containing(&strong, &computer, &connection, containing);
             }
             wire::Report::TaskFinished { agent, finished } => calls::task_finished(&strong, &computer, &agent, finished),
@@ -1130,6 +1166,55 @@ pub(crate) async fn serve(connection: Connection, factory: Weak<Factory>) {
         tracing::info!(%computer, "a computer's worker went offline");
         strong.broadcast_workspace(&strong.lock());
     }
+}
+
+/// Whether `computer` was connected when Claktory last stopped and is
+/// still awaited again (`after_start`).
+fn returning(state: &State, computer: &str, now: i64) -> bool {
+    state.returning.get(computer).is_some_and(|since| now - since < RETURNING_MS)
+}
+
+/// As Claktory starts: each computer whose worker was connected when it
+/// stopped shows it's updating, when it updates itself and is on an older
+/// version than this one, as it will once it's back; else it shows
+/// Connected for a moment while it connects again. Past either, it's
+/// offline, and every device is told.
+pub(crate) fn after_start(factory: &Arc<Factory>) {
+    let now = now_ms();
+    let version = crate::update::VERSION;
+    let (updating, returning) = factory.computers.with(factory, |state, rows| {
+        let (mut updating, mut returning) = (false, false);
+        for row in rows.iter().filter(|row| !row.key.is_empty() && now - row.last_seen < CONNECTED_AT_STOP_MS) {
+            if state.live.contains_key(&row.id) {
+                continue;
+            }
+            if row.updates && crate::update::plain(&row.version) && crate::update::newer(version, &row.version) {
+                state.updating.insert(row.id.clone(), (version.to_owned(), now));
+                updating = true;
+            } else {
+                state.returning.insert(row.id.clone(), now);
+                returning = true;
+            }
+        }
+        (updating, returning)
+    });
+    let mut ends = Vec::new();
+    if returning {
+        ends.push(RETURNING_MS);
+    }
+    if updating {
+        ends.push(UPDATING_SHOWN_MS);
+    }
+    let factory = Arc::downgrade(factory);
+    tokio::spawn(async move {
+        let mut waited = 0;
+        for end in ends {
+            tokio::time::sleep(Duration::from_millis(u64::try_from(end - waited).unwrap_or(0) + 100)).await;
+            waited = end;
+            let Some(factory) = factory.upgrade() else { return };
+            factory.broadcast_workspace(&factory.lock());
+        }
+    });
 }
 
 /// `computer`'s worker said it's updating to `version`, or why that
@@ -1259,15 +1344,17 @@ fn welcome(factory: &Arc<Factory>, key: &str, hello: &wire::Hello, connection: &
             state.update_failed.remove(&row.id);
         }
         state.updating.remove(&row.id);
-        let version = if crate::update::plain(&hello.version) { hello.version.chars().take(64).collect() } else { String::new() };
+        state.returning.remove(&row.id);
+        let version: String = if crate::update::plain(&hello.version) { hello.version.chars().take(64).collect() } else { String::new() };
+        (row.updates, row.version) = (hello.updates, version.clone());
         state.said.insert(row.id.clone(), Said { version, updates: hello.updates, files: hello.files, git: hello.git });
         Ok((row.clone(), usable(problem)))
     });
     match joined {
         Ok((row, live_now)) => {
             let kept = factory.store.db().execute(
-                "UPDATE computers SET key = ?2, role = ?3, os = ?4, host_name = ?5, root = ?6, last_seen = ?7 WHERE id = ?1",
-                params![row.id, row.key, row.role, row.os, row.host_name, row.root, row.last_seen],
+                "UPDATE computers SET key = ?2, role = ?3, os = ?4, host_name = ?5, root = ?6, last_seen = ?7, updates = ?8, version = ?9 WHERE id = ?1",
+                params![row.id, row.key, row.role, row.os, row.host_name, row.root, row.last_seen, row.updates, row.version],
             );
             if let Err(error) = kept {
                 tracing::error!(%error, computer = %row.id, "could not keep a computer's worker");

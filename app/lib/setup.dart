@@ -1183,11 +1183,14 @@ class _SetupChoiceState extends State<SetupChoice> {
     final title = widget.title;
     final detail = widget.detail;
     final onTap = widget.onTap;
+    // One element to a screen reader: a button named by its title, its
+    // subline as its description, which says when it has the keys (its
+    // focus node's flags go into this node, under it).
     return Semantics(
+      container: true,
       button: true,
       label: title,
       hint: detail,
-      excludeSemantics: true,
       onTap: onTap,
       child: FocusableActionDetector(
         onShowFocusHighlight: (value) => setState(() => _focused = value),
@@ -1199,59 +1202,61 @@ class _SetupChoiceState extends State<SetupChoice> {
             },
           ),
         },
-        child: Pressable(
-          onTap: onTap,
-          builder: (context, hovered) => AnimatedContainer(
-            duration: Motion.fast,
-            curve: Curves.easeOut,
-            padding: const EdgeInsets.all(Space.m),
-            decoration: BoxDecoration(
-              color: hovered ? palette.hover : null,
-              borderRadius: BorderRadius.circular(Radii.panel),
-              border: Border.all(
-                color: _focused ? palette.signal : palette.hairline,
+        child: ExcludeSemantics(
+          child: Pressable(
+            onTap: onTap,
+            builder: (context, hovered) => AnimatedContainer(
+              duration: Motion.fast,
+              curve: Curves.easeOut,
+              padding: const EdgeInsets.all(Space.m),
+              decoration: BoxDecoration(
+                color: hovered ? palette.hover : null,
+                borderRadius: BorderRadius.circular(Radii.panel),
+                border: Border.all(
+                  color: _focused ? palette.signal : palette.hairline,
+                ),
               ),
-            ),
-            child: Row(
-              children: [
-                Container(
-                  width: 32,
-                  height: 32,
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    color: palette.sidebar,
-                    borderRadius: BorderRadius.circular(Radii.control),
+              child: Row(
+                children: [
+                  Container(
+                    width: 32,
+                    height: 32,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: palette.sidebar,
+                      borderRadius: BorderRadius.circular(Radii.control),
+                    ),
+                    child: ExtensionGlyph(
+                      icon: icon,
+                      name: title,
+                      color: palette.textMuted,
+                    ),
                   ),
-                  child: ExtensionGlyph(
-                    icon: icon,
-                    name: title,
-                    color: palette.textMuted,
-                  ),
-                ),
-                const SizedBox(width: Space.m),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        title,
-                        style: TextStyles.body.copyWith(
-                          color: palette.text,
-                          fontWeight: FontWeight.w600,
+                  const SizedBox(width: Space.m),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          title,
+                          style: TextStyles.body.copyWith(
+                            color: palette.text,
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
-                      ),
-                      Text(
-                        detail,
-                        style: TextStyles.caption.copyWith(
-                          color: palette.textMuted,
+                        Text(
+                          detail,
+                          style: TextStyles.caption.copyWith(
+                            color: palette.textMuted,
+                          ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
-                ),
-                const SizedBox(width: Space.s),
-                Chevron(color: palette.textFaint, down: false),
-              ],
+                  const SizedBox(width: Space.s),
+                  Chevron(color: palette.textFaint, down: false),
+                ],
+              ),
             ),
           ),
         ),

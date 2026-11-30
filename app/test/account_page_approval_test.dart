@@ -13,6 +13,7 @@ import 'package:factory_app/device_account.dart'
     show AccountServiceError, DeviceAccount;
 import 'package:factory_app/device_approval.dart';
 import 'package:factory_app/inbox.dart' show NeedsYouKind, needsYouItems;
+import 'package:factory_app/needs_you_focus.dart' show FocusSession;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -354,6 +355,71 @@ void main() {
       ),
       findsNothing,
     );
+  });
+
+  testWidgets('expired: the card, its row and focus mode all say so, never '
+      'that another device answered, and keep what it asked', (tester) async {
+    final pages = _FakePages([
+      _json(action: 'delete_account', name: '', expiresIn: 0),
+    ]);
+    final ringing = _workspace(
+      waiting: [AccountPageApproval(id: 'web-1', action: 'delete_account')],
+    );
+    final harness = Harness(ringing)..backend.allowedWord = 'word.sig';
+    approver.harness = harness;
+    final session = FocusSession(harness.backend);
+    addTearDown(session.dispose);
+    await harness.show(
+      tester,
+      home: SingleChildScrollView(
+        child: SizedBox(
+          width: 600,
+          child: AccountPageCard(
+            id: 'web-1',
+            approvals: pages,
+            interval: const Duration(seconds: 1),
+          ),
+        ),
+      ),
+    );
+    await settle(tester);
+    expect(find.text(pageExpiredWords), findsOneWidget);
+    // The bell stops ringing for it.
+    await harness.apply(tester, _workspace(waiting: []));
+    await settle(tester);
+    expect(find.text(pageExpiredWords), findsOneWidget);
+    expect(pageRequestLine(harness.backend, 'web-1'), pageExpiredWords);
+    expect(
+      session.outcomeOf('accountPage:web-1')?.words,
+      pageExpiredWords,
+      reason: "focus mode's foot and row",
+    );
+    expect(
+      pageRequestHead(harness.backend, 'web-1'),
+      'Delete your Claktory account?',
+    );
+    expect(find.textContaining('another device'), findsNothing);
+  });
+
+  testWidgets('allowed to delete the account, which signs this device out '
+      'with it: the card still says what it did, never to sign in', (
+    tester,
+  ) async {
+    final pages = _FakePages([_json(action: 'delete_account', name: '')]);
+    await show(
+      tester,
+      pages,
+      workspace: _workspace(
+        waiting: [AccountPageApproval(id: 'web-1', action: 'delete_account')],
+      ),
+    );
+    await tester.tap(_button('Delete account'));
+    await settle(tester);
+    pages.signedIn = false;
+    pages.changes.value++;
+    await settle(tester);
+    expect(find.text('Your account is being deleted.'), findsOneWidget);
+    expect(find.textContaining('sign in'), findsNothing);
   });
 
   testWidgets('a web request is never a join, nor a join a web request', (

@@ -347,3 +347,55 @@ async fn guessing_at_a_secret_with_save_as_costs_a_try_each_and_a_right_guess_te
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].title.starts_with("Builder printed your secret Stripe."), "{:?}", told[0]);
 }
+
+/// Which secrets hold the same value is the person's alone to see: a value
+/// an agent saved, then a secret the person adds with it, show so in the
+/// person's Workspace, and never in one an agent's command reads with the
+/// tool token, which would tell it its guess was right.
+#[tokio::test]
+async fn a_tool_connection_never_hears_which_secrets_share_a_value() {
+    let (_dir, factory, mut client, mut view) = setup().await;
+    let saved = call(&mut client, &mut view, "builder", "bash", &save(MAKE, &["Google Cloud"], "Guess", json!({}))).await;
+    assert!(saved.starts_with("Saved the command's output"), "{saved}");
+    let person = add(&mut client, &mut view, "Personal", "PERSON_TOKEN", MADE, &[]).await;
+    let guess = |view: &View| secrets(view).into_iter().find(|secret| secret.name == "Guess").map(|secret| secret.same_value_as);
+    view.follow(&mut client, |view| guess(view) == Some(vec![person.clone()])).await;
+
+    let addr = crate::common::addr_of(&factory);
+    let mut tool = Client::open(addr).await;
+    let hello = v1::Hello {
+        protocol_version: factory_protocol::PROTOCOL_VERSION,
+        client_version: "factoryd-cli test".into(),
+        token: crate::common::tool_token(addr),
+        ..Default::default()
+    };
+    tool.send(v1::ClientMessage { id: 1, body: Some(Request::Hello(hello)) }).await;
+    let (workspace, _) = tool.welcomed().await;
+    let read = workspace.vault.expect("the vault").secrets;
+    assert!(read.iter().any(|secret| secret.name == "Guess"), "{read:?}");
+    assert!(read.iter().all(|secret| secret.same_value_as.is_empty()), "{read:?}");
+}
+
+/// Rivet's list says which secrets hold the same value only between ones
+/// the person added: a value an agent saved never pairs with one of the
+/// person's, which would tell an agent its guess was right.
+#[tokio::test]
+async fn rivet_never_hears_that_a_saved_value_is_one_of_the_persons() {
+    let (_dir, _factory, mut client, mut view) = setup().await;
+    let rivet = v1::UpdateAgent {
+        agent_id: "rivet".into(),
+        model: Some(crate::common::MODEL.into()),
+        effort: Some("off".into()),
+        ..Default::default()
+    };
+    apply_request(&mut client, &mut view, Request::UpdateAgent(rivet)).await;
+    let saved = call(&mut client, &mut view, "builder", "bash", &save(MAKE, &["Google Cloud"], "Guess", json!({}))).await;
+    assert!(saved.starts_with("Saved the command's output"), "{saved}");
+    add(&mut client, &mut view, "Personal", "PERSON_TOKEN", MADE, &[]).await;
+    add(&mut client, &mut view, "Twin", "TWIN_TOKEN", MADE, &[]).await;
+
+    let listed = call(&mut client, &mut view, "rivet", "secrets_list", "{}").await;
+    let line = |name: &str| listed.lines().find(|line| line.starts_with(&format!("{name} ("))).unwrap_or_default().to_owned();
+    assert!(line("Personal").ends_with("; same value as Twin") && line("Twin").ends_with("; same value as Personal"), "{listed}");
+    assert!(!line("Guess").contains("same value") && !listed.contains("same value as Guess"), "{listed}");
+}

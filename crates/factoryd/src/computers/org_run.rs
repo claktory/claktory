@@ -26,7 +26,8 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use factory_protocol::v1::{self, OrgCreateFailure as Failure, OrgCreateStepKind as StepKind, OrgCreateStepState as StepState};
-use serde::{Deserialize, Serialize};
+use claktory_link::door;
+use serde::Serialize;
 
 use super::deploy::{self, Done, Door, Op};
 use super::org_create::{self, Starter};
@@ -38,8 +39,6 @@ const JOIN_WITHIN: Duration = Duration::from_secs(15 * 60);
 const DOOR_WITHIN: Duration = Duration::from_secs(30 * 60);
 /// How often a server is looked at while the run waits on it.
 const LOOK: Duration = Duration::from_secs(3);
-/// The most of the link's answer read.
-const LINK_MOST: usize = 64 * 1024;
 /// What the organization's Claktory starts as.
 const ORG_SIZE: &str = "standard";
 
@@ -83,10 +82,13 @@ pub(super) fn start(factory: &Arc<Factory>, id: &str) {
 }
 
 /// CHECK_AGAIN: a run that stopped for servers without a runtime goes on
-/// from the check.
-pub(super) fn check_again(factory: &Arc<Factory>, id: &str, failure: Failure) -> Result<(), RequestError> {
-    if failure != Failure::NoRuntime || !org_create::reopen(factory, id) {
-        return Err(RequestError::Proposal("Only a request that stopped for a server without Podman or Docker is checked again.".to_owned()));
+/// from the check, and one that stopped at the hand-over goes on with the
+/// hand-over alone (`org_create::reopen`).
+pub(super) fn check_again(factory: &Arc<Factory>, id: &str) -> Result<(), RequestError> {
+    if !org_create::reopen(factory, id) {
+        return Err(RequestError::Proposal(
+            "Only a request that stopped for a server without Podman or Docker, or at the hand-over, is tried again.".to_owned(),
+        ));
     }
     start(factory, id);
     Ok(())
@@ -343,14 +345,6 @@ async fn connect(factory: &Weak<Factory>, host: &str, member: &str) -> Result<()
     }
 }
 
-/// The link's answer (interface 06 §B), as much of it as the hand-over
-/// reads.
-#[derive(Deserialize)]
-struct LinkAnswer {
-    #[serde(default)]
-    enroll: Vec<String>,
-}
-
 /// The organization's Claktory, as its link names it: exactly one
 /// endpoint, 64 lower-case hex.
 async fn org_claktory(link: &str) -> Result<String, String> {
@@ -375,13 +369,13 @@ async fn org_claktory(link: &str) -> Result<String, String> {
     let mut body = Vec::new();
     while let Some(chunk) = answer.chunk().await.map_err(|error| error.to_string())? {
         body.extend_from_slice(&chunk);
-        if body.len() > LINK_MOST {
+        if body.len() > door::MOST_ANSWER {
             return Err("The organization's link answered too much.".to_owned());
         }
     }
-    let answer: LinkAnswer = serde_json::from_slice(&body).map_err(|_| "The organization's link didn't answer as a door.".to_owned())?;
-    match answer.enroll.as_slice() {
-        [endpoint] if endpoint.len() == 64 && endpoint.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) => Ok(endpoint.clone()),
+    let answer = door::LinkAnswer::parse(&body).ok_or_else(|| "The organization's link didn't answer as a door.".to_owned())?;
+    match answer.enroll {
+        Some(endpoint) if endpoint.len() == 64 && endpoint.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) => Ok(endpoint),
         _ => Err("The organization's link doesn't name exactly one Claktory to join.".to_owned()),
     }
 }
@@ -464,6 +458,32 @@ async fn unanswered(factory: &Factory, host: &str, why: String, org: &str) -> St
 #[doc(hidden)]
 pub async fn hand_over_for_test(factory: &Arc<Factory>, link: &str, hosts: &[String], member: &str) -> Result<bool, String> {
     hand_over(factory, "", link, &[], hosts, member).await.map_err(|(_, why)| why)
+}
+
+/// Tests: the stopped card `id` as a run leaves it that started `member`
+/// on `computer` and then failed at the hand-over (`claimed`) or before its
+/// door was claimed, at Connect.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn stopped_after_start_for_test(factory: &Arc<Factory>, id: &str, member: &str, computer: &str, claimed: bool) {
+    org_create::set_member(factory, id, member).expect("kept");
+    let failed_at = if claimed { StepKind::HandOver } else { StepKind::Connect };
+    org_create::update(factory, id, |card| {
+        card.failure = Failure::Other.into();
+        for server in &mut card.servers {
+            server.computer_id = computer.to_owned();
+        }
+        for step in &mut card.steps {
+            let kind = step.kind();
+            let state = match (kind as i32).cmp(&(failed_at as i32)) {
+                std::cmp::Ordering::Less => StepState::Done,
+                std::cmp::Ordering::Equal => StepState::Failed,
+                std::cmp::Ordering::Greater => StepState::Waiting,
+            };
+            step.state = state.into();
+        }
+    })
+    .expect("the card");
 }
 
 #[cfg(test)]

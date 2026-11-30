@@ -1,5 +1,6 @@
 //! The app's shortcuts (Settings → Shortcuts): which keys and mouse buttons
-//! go Back and Forward through what the window showed. The settings file's
+//! go Back and Forward through what the window showed, and which switch
+//! the checklist between a list and a board. The settings file's
 //! "shortcuts" keeps only what the person changed, by action, so every
 //! device and Rivet see the same; the app listens for them.
 
@@ -59,14 +60,45 @@ impl Binding {
 pub type Shortcuts = BTreeMap<String, Vec<Binding>>;
 
 /// Every action, as Settings lists them, with the name the person reads.
-const ACTIONS: [(&str, &str); 2] = [("back", "Back"), ("forward", "Forward")];
+const ACTIONS: [(&str, &str); 3] =
+    [("back", "Back"), ("forward", "Forward"), ("checklist_layout", "Show the checklist as a list or a board")];
+
+/// Actions added after people could set their own keys: a default of one
+/// of these yields to a key the person already gave another action, so
+/// their settings still read.
+const YIELDING: [&str; 1] = ["checklist_layout"];
 
 fn defaults(action: &str) -> Vec<Binding> {
     let (mouse, key, arrow) = match action {
         "back" => ("MouseBack", "Primary+[", "Alt+ArrowLeft"),
-        _ => ("MouseForward", "Primary+]", "Alt+ArrowRight"),
+        "forward" => ("MouseForward", "Primary+]", "Alt+ArrowRight"),
+        _ => return vec![Binding::Keys("Primary+b".to_owned())],
     };
     vec![Binding::Keys(mouse.to_owned()), Binding::Keys(key.to_owned()), Binding::on(arrow, &["windows", "linux"])]
+}
+
+/// `action`'s defaults beside the person's `shortcuts`: a yielding action's
+/// without the keys the person gave another action on the same platforms.
+fn defaults_beside(action: &str, shortcuts: &Shortcuts) -> Vec<Binding> {
+    let mut defaults = defaults(action);
+    if YIELDING.contains(&action) {
+        defaults.retain(|default| {
+            !shortcuts.iter().filter(|(other, _)| other.as_str() != action).flat_map(|(_, bindings)| bindings).any(|binding| {
+                canonical(binding.keys()).is_ok_and(|keys| keys == default.keys()) && overlap(binding.platforms(), default.platforms())
+            })
+        });
+    }
+    defaults
+}
+
+/// The actions' ids as a sentence lists them.
+fn listed() -> String {
+    let names: Vec<&str> = ACTIONS.iter().map(|(id, _)| *id).collect();
+    match names.split_last() {
+        Some((last, [])) => (*last).to_owned(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        None => String::new(),
+    }
 }
 
 const PLATFORMS: [&str; 4] = ["macos", "windows", "linux", "ipados"];
@@ -166,7 +198,7 @@ pub(crate) fn validate(shortcuts: &Shortcuts) -> Result<(), Invalid> {
     let mut seen: Vec<(String, &[String], &str)> = Vec::new();
     for (action, bindings) in shortcuts {
         if !names.contains(&action.as_str()) {
-            return bad(format!("There's no shortcut \"{action}\": the shortcuts are {}.", names.join(" and ")));
+            return bad(format!("There's no shortcut \"{action}\": the shortcuts are {}.", listed()));
         }
         if bindings.len() > MOST {
             return bad(format!("{} has {} keys; at most {MOST}.", name(action), bindings.len()));
@@ -187,7 +219,7 @@ pub(crate) fn validate(shortcuts: &Shortcuts) -> Result<(), Invalid> {
     }
     // An action left to its defaults keeps them: they mustn't meet another's.
     for (action, _) in ACTIONS.iter().filter(|(action, _)| !shortcuts.contains_key(*action)) {
-        for binding in defaults(action) {
+        for binding in defaults_beside(action, shortcuts) {
             if let Some((keys, _, other)) =
                 seen.iter().find(|(keys, platforms, _)| *keys == binding.keys() && overlap(platforms, binding.platforms()))
             {
@@ -203,7 +235,7 @@ pub(crate) fn workspace(shortcuts: &Shortcuts) -> Vec<v1::Shortcut> {
     ACTIONS
         .iter()
         .map(|(action, _)| {
-            let defaults = defaults(action);
+            let defaults = defaults_beside(action, shortcuts);
             let kept = shortcuts.get(*action);
             v1::Shortcut {
                 action: (*action).to_owned(),
@@ -222,8 +254,7 @@ impl Factory {
     pub async fn set_shortcut(&self, request: v1::SetShortcut) -> Result<(), RequestError> {
         let action = request.action.clone();
         if !ACTIONS.iter().any(|(id, _)| *id == action) {
-            let names: Vec<&str> = ACTIONS.iter().map(|(id, _)| *id).collect();
-            let why = format!("There's no shortcut \"{action}\": the shortcuts are {}.", names.join(" and "));
+            let why = format!("There's no shortcut \"{action}\": the shortcuts are {}.", listed());
             return Err(RequestError::Invalid(Invalid::BadShortcuts(why)));
         }
         let bindings = match request.reset {

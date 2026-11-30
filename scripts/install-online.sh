@@ -913,7 +913,9 @@ fetch_worker_release() {
   [[ "$(file_sha256 "$work/download")" == "$(tr 'A-F' 'a-f' <<<"$sha256")" ]] || fail "the download doesn't match the manifest's SHA-256."
   mkdir -p "$work/release"
   if [[ "$os" == Linux ]]; then
-    tar -xzf "$work/download" -C "$work/release" factoryd tools 2>/dev/null || tar -xzf "$work/download" -C "$work/release"
+    # A host's seccomp and AppArmor profiles come too: its Claktories run
+    # only with them, read beside its factoryd.
+    tar -xzf "$work/download" -C "$work/release" factoryd tools seccomp.json apparmor 2>/dev/null || tar -xzf "$work/download" -C "$work/release"
   else
     # The whole tarball: factoryd and tools are stored as hard links to the
     # app's copies inside it, which a selective extract can't resolve.

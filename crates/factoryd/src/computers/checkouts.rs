@@ -153,29 +153,42 @@ fn set_failure(agent: &str, why: Option<String>) {
     };
 }
 
-/// Why main there couldn't be brought up to date, as each agent was last
-/// told it.
-static SYNC_TOLD: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+/// The agents told main there couldn't be brought up to date, until it is.
+static SYNC_TOLD: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
 
-/// Whether `agent` should hear why main there couldn't be brought up to
-/// date: once for each reason in a row; None, it was, so a reason after
+/// Whether `agent` should hear that main there couldn't be brought up to
+/// date (`failed`): once until it is, whatever each try says, since the
+/// event wakes it and each run tries again; once it is, a failure after
 /// that is told again.
-pub(crate) fn tell_sync(agent: &str, why: Option<&str>) -> bool {
+pub(crate) fn tell_sync(agent: &str, failed: bool) -> bool {
     let mut told = SYNC_TOLD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let told = told.get_or_insert_with(HashMap::new);
-    match why {
-        Some(why) => told.insert(agent.to_owned(), why.to_owned()).is_none_or(|before| before != why),
-        None => {
-            told.remove(agent);
-            false
-        }
+    let told = told.get_or_insert_with(Default::default);
+    if failed {
+        told.insert(agent.to_owned())
+    } else {
+        told.remove(agent);
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A failure to bring main there up to date wakes its agent once, however
+    /// each try words it (a new bundle's name each time), until one works.
+    #[test]
+    fn a_failing_sync_is_told_once_until_one_works() {
+        let agent = "a-failing-sync-agent";
+        assert!(super::tell_sync(agent, true));
+        assert!(!super::tell_sync(agent, true), "the next try fails too");
+        assert!(!super::tell_sync(agent, false));
+        assert!(super::tell_sync(agent, true), "failing again after it worked");
     }
 }
 
 /// Forgets `agent`'s checkouts there: it was deleted, or came home.
 pub(crate) fn forget(factory: &Factory, agent: &str) {
     set_failure(agent, None);
-    tell_sync(agent, None);
+    tell_sync(agent, false);
     let db = factory.store.db();
     let forgotten = db
         .execute("DELETE FROM remote_checkouts WHERE agent = ?1", [agent])

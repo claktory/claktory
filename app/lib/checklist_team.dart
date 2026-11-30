@@ -656,6 +656,7 @@ class _TeamChecklistViewState extends State<_TeamChecklistView> {
               highlighted: highlighted,
               onOpen: () => _open(item),
               reference: reference,
+              waitSaid: inGroup,
             )
           : Padding(
               padding: const EdgeInsets.symmetric(horizontal: Space.s),
@@ -668,6 +669,7 @@ class _TeamChecklistViewState extends State<_TeamChecklistView> {
                 highlighted: highlighted,
                 onOpen: () => _open(item),
                 reference: reference,
+                waitSaid: inGroup,
               ),
             );
       return ScrolledSelection(
@@ -848,6 +850,7 @@ class _TeamChecklistViewState extends State<_TeamChecklistView> {
                     lead: widget.lead,
                     store: store,
                     now: now,
+                    wide: wide,
                     open: _groupOpen(blocker.key, wide: wide),
                     onToggle: () => setState(
                       () => _toggled.contains(blocker.key)
@@ -1007,13 +1010,15 @@ class _TeamChecklistViewState extends State<_TeamChecklistView> {
 
 /// A group in a team's Blocked: what its items wait on, then whose item
 /// that is, how many it holds up and an outside wait's next check. A
-/// click folds or unfolds its items.
+/// click folds or unfolds its items. On one line when [wide], else its
+/// details on a line of their own under its words, both wrapping.
 class _BlockerHeading extends StatelessWidget {
   const _BlockerHeading({
     required this.group,
     required this.lead,
     required this.store,
     required this.now,
+    required this.wide,
     required this.open,
     required this.onToggle,
   });
@@ -1022,6 +1027,7 @@ class _BlockerHeading extends StatelessWidget {
   final String lead;
   final WorkspaceStore store;
   final DateTime now;
+  final bool wide;
   final bool open;
   final VoidCallback onToggle;
 
@@ -1029,6 +1035,8 @@ class _BlockerHeading extends StatelessWidget {
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
     final type = TypeScale.of(context);
+    final words = type.body.copyWith(color: palette.text);
+    final faint = type.caption.copyWith(color: palette.textFaint);
     final faceOf = switch (group.kind) {
       BlockedKind.BLOCKED_KIND_ITEM when group.owner.isNotEmpty => group.owner,
       BlockedKind.BLOCKED_KIND_AGENT => group.key,
@@ -1064,22 +1072,27 @@ class _BlockerHeading extends StatelessWidget {
                 const SizedBox(width: Space.s),
               ],
               Expanded(
-                child: Text.rich(
-                  TextSpan(
-                    children: [
-                      TextSpan(
-                        text: group.text,
-                        style: type.body.copyWith(color: palette.text),
+                child: wide
+                    ? Text.rich(
+                        TextSpan(
+                          children: [
+                            TextSpan(text: group.text, style: words),
+                            TextSpan(text: ' · $details', style: faint),
+                          ],
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      )
+                    : Padding(
+                        padding: const EdgeInsets.symmetric(vertical: Space.s),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(group.text, style: words),
+                            Text(details, style: faint),
+                          ],
+                        ),
                       ),
-                      TextSpan(
-                        text: ' · $details',
-                        style: type.caption.copyWith(color: palette.textFaint),
-                      ),
-                    ],
-                  ),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
               ),
             ],
           ),

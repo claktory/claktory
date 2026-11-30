@@ -418,6 +418,57 @@ void main() {
     );
   });
 
+  OrgCreateStep step(OrgCreateStepKind kind, OrgCreateStepState state) =>
+      OrgCreateStep(kind: kind, state: state);
+  const done = OrgCreateStepState.ORG_CREATE_STEP_STATE_DONE;
+  const failed = OrgCreateStepState.ORG_CREATE_STEP_STATE_FAILED;
+  const waiting = OrgCreateStepState.ORG_CREATE_STEP_STATE_WAITING;
+
+  testWidgets('failed at the hand-over once its Claktory answered: Try the '
+      'hand-over again tries it again', (tester) async {
+    final harness = await _card(
+      tester,
+      _request(
+        state: OrgCreateState.ORG_CREATE_STATE_FAILED,
+        failure: OrgCreateFailure.ORG_CREATE_FAILURE_OTHER,
+        error: "box-1 couldn't be handed over.",
+        steps: [
+          step(OrgCreateStepKind.ORG_CREATE_STEP_KIND_CHECK, done),
+          step(OrgCreateStepKind.ORG_CREATE_STEP_KIND_START, done),
+          step(OrgCreateStepKind.ORG_CREATE_STEP_KIND_CONNECT, done),
+          step(OrgCreateStepKind.ORG_CREATE_STEP_KIND_HAND_OVER, failed),
+        ],
+      ),
+    );
+    expect(find.text("box-1 couldn't be handed over."), findsOneWidget);
+    await _tap(tester, 'Try the hand-over again');
+    expect(
+      harness.last.decideOrgCreate.action,
+      DecideOrgCreateAction.DECIDE_ORG_CREATE_ACTION_CHECK_AGAIN,
+    );
+  });
+
+  testWidgets('failed before its Claktory answered: no hand-over to try '
+      'again', (tester) async {
+    await _card(
+      tester,
+      _request(
+        state: OrgCreateState.ORG_CREATE_STATE_FAILED,
+        failure: OrgCreateFailure.ORG_CREATE_FAILURE_OTHER,
+        error: "Acme's Claktory didn't start.",
+        steps: [
+          step(OrgCreateStepKind.ORG_CREATE_STEP_KIND_CHECK, done),
+          step(OrgCreateStepKind.ORG_CREATE_STEP_KIND_START, failed),
+          step(OrgCreateStepKind.ORG_CREATE_STEP_KIND_CONNECT, waiting),
+          step(OrgCreateStepKind.ORG_CREATE_STEP_KIND_HAND_OVER, waiting),
+        ],
+      ),
+    );
+    expect(find.text("Acme's Claktory didn't start."), findsOneWidget);
+    expect(find.text('Try the hand-over again'), findsNothing);
+    expect(find.text('Check again'), findsNothing);
+  });
+
   testWidgets("ssh's failure leads with nothing installed, in ssh's words", (
     tester,
   ) async {

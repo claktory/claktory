@@ -92,8 +92,20 @@ Future<Harness> _show(
     await settle(tester);
   }
   expect(find.text('Dana'), findsWidgets);
+  // At the largest text the last pin starts out behind the sidebar's foot
+  // (Settings, More): scrolled into reach, as a finger would.
+  for (var i = 0; i < 10 && !_clear(tester, 'Dana'); i++) {
+    await tester.drag(find.text('Rivet').first, const Offset(0, -120));
+    await settle(tester);
+  }
+  expect(_clear(tester, 'Dana'), isTrue, reason: 'Dana scrolls into reach');
   return harness;
 }
+
+/// Whether [name] takes a touch at its middle, where the tests touch it,
+/// nothing lying over it.
+bool _clear(WidgetTester tester, String name) =>
+    find.text(name).first.hitTestable().evaluate().isNotEmpty;
 
 /// A pin's row: the sidebar's first [name], the pins being on top.
 Rect _row(WidgetTester tester, String name) => tester.getRect(

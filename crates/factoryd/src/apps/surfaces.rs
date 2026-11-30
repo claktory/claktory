@@ -206,14 +206,21 @@ impl Factory {
     /// Tests: views opened as a connection from `device` would.
     #[doc(hidden)]
     pub fn app_viewer_for_test(self: &Arc<Self>, device: &str) -> ViewerForTest {
-        ViewerForTest(Viewer::new(self, device, Some(Asker::Owner)))
+        ViewerForTest(Viewer::new(self, device, Some(Asker::Owner), true))
     }
 
     /// Tests: as `app_viewer_for_test`, a device of `person`'s in the
     /// organization.
     #[doc(hidden)]
     pub fn app_viewer_of_for_test(self: &Arc<Self>, device: &str, person: Principal) -> ViewerForTest {
-        ViewerForTest(Viewer::new(self, device, Some(Asker::Person(person))))
+        ViewerForTest(Viewer::new(self, device, Some(Asker::Person(person)), true))
+    }
+
+    /// Tests: as `app_viewer_of_for_test`, over a connection a program of
+    /// the same user could open (the Windows app's token, the test person).
+    #[doc(hidden)]
+    pub fn app_viewer_local_for_test(self: &Arc<Self>, device: &str, person: Principal) -> ViewerForTest {
+        ViewerForTest(Viewer::new(self, device, Some(Asker::Person(person)), false))
     }
 
     /// How long a view nobody shows waits before the app hears it's
@@ -231,20 +238,24 @@ pub(crate) struct Viewer {
     device: String,
     /// Who asks on it; None for an agent's command, which drives nothing.
     asker: Option<Asker>,
+    /// A person's own connection: a paired device, the Mac app or an
+    /// organization member's device. Not the Windows app's token or the
+    /// test person's, which the same user's programs can hold.
+    persons: bool,
     factory: Weak<Factory>,
     receiver: tokio::sync::Mutex<mpsc::Receiver<Body>>,
 }
 
 impl Viewer {
     /// For a connection from `device` (empty: this computer's, "local"),
-    /// asking as `asker`.
-    pub(crate) fn new(factory: &Arc<Factory>, device: &str, asker: Option<Asker>) -> Viewer {
+    /// asking as `asker`; `persons` if it's a person's own connection.
+    pub(crate) fn new(factory: &Arc<Factory>, device: &str, asker: Option<Asker>, persons: bool) -> Viewer {
         let surfaces = &factory.apps.surfaces;
         let id = surfaces.next_viewer.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = mpsc::channel(VIEWER_QUEUE);
         surfaces.lock().viewers.insert(id, Slot { sender, stale: BTreeSet::new() });
         let device = if device.is_empty() { crate::remote::LOCAL_DEVICE.to_owned() } else { device.to_owned() };
-        Viewer { id, device, asker, factory: Arc::downgrade(factory), receiver: tokio::sync::Mutex::new(receiver) }
+        Viewer { id, device, asker, persons, factory: Arc::downgrade(factory), receiver: tokio::sync::Mutex::new(receiver) }
     }
 
     /// The next message for this connection: a change, or a fresh snapshot
@@ -363,6 +374,7 @@ fn open_in_app(factory: &Arc<Factory>, host: Arc<Host>, surface: &Surface) {
                 reads_only: true,
                 surface: Some(surface.id.clone()),
                 device: None,
+                persons_connection: false,
             },
         )
     });
@@ -661,7 +673,14 @@ impl Factory {
                     return gone();
                 }
                 let device = Some((viewer.device.clone(), String::new()));
-                let driver = Driver { app: app.clone(), who: owner.who, reads_only: false, surface: None, device };
+                let driver = Driver {
+                    app: app.clone(),
+                    who: owner.who,
+                    reads_only: false,
+                    surface: None,
+                    device,
+                    persons_connection: viewer.persons,
+                };
                 Some(org::drive(self, driver))
             }
         };

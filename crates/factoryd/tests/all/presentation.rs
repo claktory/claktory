@@ -66,7 +66,7 @@ async fn each_device_keeps_where_it_was_reading_for_itself() {
     assert!(matches!(ipad.request(set("writer", "paper", places, Some(true))).await.body, Body::Ack(_)));
     let shown = heard(&mut window, |shown| !shown.agents.is_empty()).await;
     let writer = v1::AgentPresentation { agent_id: "writer".into(), focused_leaf_id: "paper".into(), places: vec![place("paper", 3)] };
-    assert_eq!(shown, v1::Presentation { agents: vec![writer.clone()], sidebar_hidden: true, checklist_team: vec![] });
+    assert_eq!(shown, v1::Presentation { agents: vec![writer.clone()], sidebar_hidden: true, checklist_team: vec![], checklist_board: false });
     // A pane it doesn't have isn't focused; the sidebar alone can change.
     assert!(matches!(ipad.request(set("editor", "paper", vec![], None)).await.body, Body::Ack(_)));
     assert!(matches!(ipad.request(set("", "", vec![], Some(false))).await.body, Body::Ack(_)));
@@ -89,7 +89,7 @@ async fn each_device_keeps_where_it_was_reading_for_itself() {
     // A new connection of this device hears it after its Welcome.
     let (mut again, _, _) = Client::connect(addr).await;
     let shown = heard(&mut again, |_| true).await;
-    assert_eq!(shown, v1::Presentation { agents: vec![writer.clone()], sidebar_hidden: false, checklist_team: vec![] });
+    assert_eq!(shown, v1::Presentation { agents: vec![writer.clone()], sidebar_hidden: false, checklist_team: vec![], checklist_board: false });
 
     // Another device's record stays its own, and goes when it's unpaired.
     let (_, laptop) = factoryd::remote::pair(&home(&dir), "Laptop").expect("paired");
@@ -130,5 +130,38 @@ async fn each_device_keeps_where_it_was_reading_for_itself() {
     let shown = heard(&mut window, |shown| shown.agents.is_empty()).await;
     assert_eq!(shown, v1::Presentation::default());
     let left: i64 = records.query_row("SELECT COUNT(*) FROM presentations", [], |row| row.get(0)).expect("count");
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn each_device_shows_checklists_as_a_list_or_a_board_for_itself() {
+    let dir = temp_dir();
+    let (addr, _factory) = start(&dir).await;
+    let (mut mac, _, _) = Client::connect(addr).await;
+    let (mut window, _, _) = Client::connect(addr).await;
+    let layout = |board: bool| Request::SetChecklistLayout(v1::SetChecklistLayout { board });
+
+    // A list until it chooses; then its connections, and new ones, hear it.
+    assert!(matches!(mac.request(layout(true)).await.body, Body::Ack(_)));
+    heard(&mut window, |shown| shown.checklist_board).await;
+    let (mut again, _, _) = Client::connect(addr).await;
+    assert!(heard(&mut again, |_| true).await.checklist_board);
+    assert!(matches!(mac.request(layout(false)).await.body, Body::Ack(_)));
+    heard(&mut window, |shown| !shown.checklist_board).await;
+    assert!(matches!(mac.request(layout(true)).await.body, Body::Ack(_)));
+    heard(&mut window, |shown| shown.checklist_board).await;
+
+    // Another device's choice stays its own, and goes when it's unpaired.
+    let (_, laptop) = factoryd::remote::pair(&home(&dir), "Laptop").expect("paired");
+    let records = rusqlite::Connection::open(home(&dir).db_path()).expect("factory.db");
+    records
+        .execute("INSERT INTO presentation_checklist_layouts (device, board, updated) VALUES (?1, 0, 1)", [&laptop.id])
+        .expect("the laptop's");
+    let (mut another, _, _) = Client::connect(addr).await;
+    assert!(heard(&mut another, |_| true).await.checklist_board, "this device's board, not the laptop's list");
+    assert!(matches!(mac.request(Request::UnpairDevice(v1::UnpairDevice { device_id: laptop.id.clone() })).await.body, Body::Ack(_)));
+    let left: i64 = records
+        .query_row("SELECT COUNT(*) FROM presentation_checklist_layouts WHERE device = ?1", [&laptop.id], |row| row.get(0))
+        .expect("count");
     assert_eq!(left, 0);
 }

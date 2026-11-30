@@ -17,7 +17,11 @@ typedef KeyBinding = ({String keys, List<String> platforms});
 /// The actions there are, as the backend names them.
 enum ShortcutAction {
   back('back', 'Back'),
-  forward('forward', 'Forward');
+  forward('forward', 'Forward'),
+  checklistLayout(
+    'checklist_layout',
+    'Show the checklist as a list or a board',
+  );
 
   const ShortcutAction(this.id, this.label);
 
@@ -38,6 +42,7 @@ const defaultBindings = <ShortcutAction, List<KeyBinding>>{
     (keys: 'Primary+]', platforms: []),
     (keys: 'Alt+ArrowRight', platforms: ['windows', 'linux']),
   ],
+  ShortcutAction.checklistLayout: [(keys: 'Primary+b', platforms: [])],
 };
 
 /// This system as bindings name it: "macos", "windows", "linux" or

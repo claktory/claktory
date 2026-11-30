@@ -13,7 +13,7 @@
 use claktory_link::{Key, Place, Principal};
 use factory_protocol::v1::{self, server_message::Body};
 
-use super::{Asker, Bundle, Decision, GrantSet, Permission, What};
+use super::{Access, Asker, Bundle, Decision, GrantSet, OrgPiece, Permission, What};
 
 /// What a connection may be sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +40,9 @@ pub(crate) struct Held {
     /// The apps that hold a role in the organization, which are seen by
     /// who may open them (`super::for_role_app`), not by `use`.
     roles: Vec<(String, crate::apps::bundle::OrgRole)>,
+    /// A device of the organization's person (`Asker::Person`): what only
+    /// the person may do needs a grant that names it (`super::refused`).
+    member: bool,
 }
 
 impl Held {
@@ -48,6 +51,16 @@ impl Held {
             return false;
         }
         self.asker.as_ref().is_some_and(|(who, here)| self.grants.may(who, permission, &Place::Claktory(*here)) == Decision::Allowed)
+    }
+
+    /// Whether it may send what only the person may (`authority::Class::
+    /// Person`) that needs `permission`: from a member's device, only by a
+    /// grant that names it, as the request itself is checked.
+    fn may_as_the_person(&self, permission: Permission) -> bool {
+        if !self.member {
+            return self.may(permission);
+        }
+        self.asker.as_ref().is_some_and(|(who, here)| self.grants.names(who, permission, &Place::Claktory(*here)) == Decision::Allowed)
     }
 
     /// Whether it sees the app `app`: whether it may open it, `use` on
@@ -123,7 +136,8 @@ fn sees_by(
         return Sees::Everything;
     }
     let roles = crate::apps::org::roles(factory);
-    Sees::Held(Held { asker: Some((who, here)), grants, organization: pinned, device: device.to_owned(), roles })
+    let member = matches!(asker, Asker::Person(_));
+    Sees::Held(Held { asker: Some((who, here)), grants, organization: pinned, device: device.to_owned(), roles, member })
 }
 
 /// What a connection sees, read again whenever the grants in force change
@@ -176,7 +190,7 @@ fn read(factory: &crate::Factory, asker: Option<&Asker>, device: &str) -> Sees {
 impl Sees {
     /// Nothing at all: for a connection whose asker can't be told.
     pub(crate) fn nothing(device: &str) -> Sees {
-        Sees::Held(Held { asker: None, grants: GrantSet::default(), organization: false, device: device.to_owned(), roles: Vec::new() })
+        Sees::Held(Held { asker: None, grants: GrantSet::default(), organization: false, device: device.to_owned(), roles: Vec::new(), member: false })
     }
 
     /// Whether its asker holds `permission` here.
@@ -292,6 +306,11 @@ fn cut(workspace: &mut v1::Workspace, held: &Held) {
     keep(os, enter);
     keep(changelog, enter);
     keep(org, enter);
+    // Whether adding a host, or removing one, would go: the same check.
+    let deploying = held.may_as_the_person(Permission::Org(OrgPiece::Deploy, Access::Write));
+    if let Some(org) = org.as_mut() {
+        org.may_deploy = deploying;
+    }
     // Only what its person may act on: letting devices in, or the people.
     org_requests.retain(|request| held.may(crate::org::requests::needs(request.kind())));
     if let (Some(org), Some((who, here))) = (org.as_mut(), held.asker.as_ref()) {
@@ -362,7 +381,11 @@ fn cut(workspace: &mut v1::Workspace, held: &Held) {
 
     keep(account, custody);
     keep(r#move, custody);
-    keep(computers, custody);
+    // Hosts are the organization's, added and removed by who deploys;
+    // workers are the Claktory's own.
+    if !custody {
+        computers.retain(|computer| deploying && computer.role() == v1::ComputerRole::Host);
+    }
     keep(mac_browser, custody);
     keep(keep_awake, custody);
     keep(backend_service, custody);
@@ -597,7 +620,7 @@ mod tests {
 
     fn held(grants: Vec<What>) -> Sees {
         let grants = grants.into_iter().map(|what| Grant { who: ana(), what, place: Place::Claktory(HERE) }).collect();
-        Sees::Held(Held { asker: Some((ana(), HERE)), grants: GrantSet::new(grants), organization: false, device: "phone".into(), roles: Vec::new() })
+        Sees::Held(Held { asker: Some((ana(), HERE)), grants: GrantSet::new(grants), organization: false, device: "phone".into(), roles: Vec::new(), member: false })
     }
 
     fn bundle(bundle: Bundle) -> Sees {
@@ -714,7 +737,7 @@ mod tests {
             Grant { who: ana(), what: What::Permission(Permission::Enter), place: Place::Claktory(HERE) },
             Grant { who: ana(), what: What::Permission(Permission::Use), place: charts },
         ];
-        let sees = Sees::Held(Held { asker: Some((ana(), HERE)), grants: GrantSet::new(grants), organization: false, device: "phone".into(), roles: Vec::new() });
+        let sees = Sees::Held(Held { asker: Some((ana(), HERE)), grants: GrantSet::new(grants), organization: false, device: "phone".into(), roles: Vec::new(), member: false });
         let mut workspace = workspace();
         workspace.apps.push(v1::AppInfo { id: "telegram".into(), ..Default::default() });
         sees.cut(&mut workspace);
@@ -768,7 +791,7 @@ mod tests {
             Grant { who: ana(), what: What::Bundle(Bundle::Owner), place: Place::Claktory(Key([2; 32])) },
             Grant { who: ana(), what: What::Bundle(Bundle::Visitor), place: Place::App { claktory: HERE, app: "charts".into(), piece: None } },
         ];
-        let sees = Sees::Held(Held { asker: Some((ana(), HERE)), grants: GrantSet::new(grants), organization: true, device: "phone".into(), roles: Vec::new() });
+        let sees = Sees::Held(Held { asker: Some((ana(), HERE)), grants: GrantSet::new(grants), organization: true, device: "phone".into(), roles: Vec::new(), member: false });
         assert_eq!(bundles(&sees), seen(&["visitor"]));
 
         // The owner's name is for everyone but the owner.
@@ -785,6 +808,41 @@ mod tests {
         let mut personal = v1::Workspace::default();
         Sees::Everything.cut(&mut personal);
         assert_eq!(personal.org, None);
+    }
+
+    #[test]
+    fn who_may_add_a_host_here_sees_that_they_may_and_the_hosts_but_workers_only_with_custody() {
+        use super::super::{Access, OrgPiece};
+        use v1::ComputerRole::{Host, Worker};
+        let seen_by = |member: bool, grants: Vec<Grant>| {
+            let sees =
+                Sees::Held(Held { asker: Some((ana(), HERE)), grants: GrantSet::new(grants), organization: true, device: "phone".into(), roles: Vec::new(), member });
+            let computer = |id: &str, role: v1::ComputerRole| v1::Computer { id: id.into(), role: role.into(), ..Default::default() };
+            let mut workspace =
+                v1::Workspace { org: Some(v1::OrgHere::default()), computers: vec![computer("host", Host), computer("worker", Worker)], ..Default::default() };
+            sees.cut(&mut workspace);
+            (workspace.org.map(|org| org.may_deploy), workspace.computers.into_iter().map(|computer| computer.id).collect::<Vec<_>>())
+        };
+        let seen = |grants: Vec<Grant>| seen_by(true, grants);
+        let here = |what: What| Grant { who: ana(), what, place: Place::Claktory(HERE) };
+        let on_org = |what: What| Grant { who: ana(), what, place: Place::Org };
+        let enter = here(What::Permission(Permission::Enter));
+        let deploy = What::Permission(Permission::Org(OrgPiece::Deploy, Access::Write));
+        let hosts = (Some(true), vec!["host".to_owned()]);
+        let neither = (Some(false), Vec::new());
+        assert_eq!(seen(vec![enter.clone(), on_org(deploy)]), hosts, "deploying, named, on the organization");
+        assert_eq!(seen(vec![enter.clone(), here(deploy)]), hosts, "deploying, named, here");
+        // From a member's device, adding a host needs a grant that names
+        // it, so the Admin bundle alone shows neither the choice nor hosts
+        // it couldn't remove; the Claktory's own owner's counts.
+        let admin = vec![enter.clone(), on_org(What::Bundle(Bundle::Admin))];
+        assert_eq!(seen(admin.clone()), neither, "an admin's bundle, from a member's device");
+        assert_eq!(seen_by(false, admin), hosts, "an admin's bundle, as the owner");
+        assert_eq!(seen(vec![enter.clone(), here(What::Bundle(Bundle::Visitor))]), neither, "a member");
+        let reading = What::Permission(Permission::Org(OrgPiece::Deploy, Access::Read));
+        assert_eq!(seen(vec![enter.clone(), on_org(reading)]), neither, "reading isn't deploying");
+        let custody = seen(vec![enter, here(What::Permission(Permission::Custody))]);
+        assert_eq!(custody, (Some(false), vec!["host".to_owned(), "worker".to_owned()]), "custody, as before");
     }
 
     #[test]

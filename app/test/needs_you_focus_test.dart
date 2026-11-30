@@ -4005,6 +4005,133 @@ void main() {
       expect(image, findsOneWidget);
     });
 
+    testWidgets("⌘⌫ in an empty comment or an empty find is that field's: "
+        'it never dismisses the review; with no field, it does', (
+      tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final harness = Harness(_waiting(june: [1], mista: [7]));
+      tester.view.physicalSize = const Size(1440, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      addTearDown(forgetReviewChoices);
+      const path = '/w/plan.png';
+      final data = await png(tester, 400, 200);
+      harness.backend
+        ..files[path] = FileContent(
+          path: path,
+          mime: 'image/png',
+          size: Int64(data.length),
+          data: data,
+          sha256: 'v1',
+        )
+        ..entriesById['june/1'] = _ask(1, 30)
+        ..entriesById['mista/7'] = (_ask(7, 5)..askPerson.reviewPath = path);
+      await harness.show(tester);
+      await settle(tester);
+      await focusKey(tester);
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 300)),
+      );
+      await settle(tester);
+      final session = focusSessionOf(harness.backend)!;
+      expect(session.current?.key, 'agent:mista/7');
+      Iterable<AnswerAsk> answers() => harness.backend.sent
+          .where((m) => m.hasAnswerAsk())
+          .map((m) => m.answerAsk);
+
+      final image = find.descendant(
+        of: find.byType(FocusStage),
+        matching: find.byType(RawImage),
+      );
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      addTearDown(mouse.removePointer);
+      await mouse.addPointer(location: tester.getRect(image).center);
+      await tester.pump();
+      await tester.tap(
+        find.descendant(
+          of: find.byType(CommentPick),
+          matching: find.text('Comment'),
+        ),
+      );
+      await settle(tester);
+      await tester.tapAt(tester.getRect(image).center);
+      await settle(tester);
+      final composer = find.descendant(
+        of: find.byType(Commented),
+        matching: find.byType(EditableText),
+      );
+      await tester.tap(composer);
+      await settle(tester);
+      expect(tester.widget<EditableText>(composer).focusNode.hasFocus, isTrue);
+      await cmd(tester, LogicalKeyboardKey.backspace);
+      await settle(tester);
+      expect(answers(), isEmpty);
+      expect(composer, findsOneWidget);
+      expect(session.current?.key, 'agent:mista/7');
+      // The composer goes with Esc; the queue's find, empty.
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await settle(tester);
+      await cmd(tester, LogicalKeyboardKey.keyF);
+      await settle(tester);
+      final findField = find.descendant(
+        of: find.byKey(const ValueKey('focus-find')),
+        matching: find.byType(EditableText),
+      );
+      expect(tester.widget<EditableText>(findField).focusNode.hasFocus, isTrue);
+      await cmd(tester, LogicalKeyboardKey.backspace);
+      await settle(tester);
+      expect(answers(), isEmpty);
+      expect(session.current?.key, 'agent:mista/7');
+      // Out of the find, no field has the keys: ⌘⌫ is the no.
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await settle(tester);
+      await cmd(tester, LogicalKeyboardKey.backspace);
+      await settle(tester);
+      expect(answers().map((answer) => (answer.seq.toInt(), answer.dismiss)), [
+        (7, true),
+      ]);
+    });
+
+    testWidgets('⌘↩ again while the answer is on its way sends nothing, '
+        'and nothing while its Claktory holds it', (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final harness = await show(tester);
+      await focusKey(tester);
+      final backend = harness.backend;
+      final reply = Completer<void>();
+      backend
+        ..answerAfter = reply.future
+        ..heldAs = (message) => message.hasAnswerAsk()
+            ? AnswerHeld(
+                id: 'h1',
+                deliverAtMs: Int64(
+                  DateTime.now()
+                      .add(const Duration(seconds: 6))
+                      .millisecondsSinceEpoch,
+                ),
+              )
+            : null;
+      final session = focusSessionOf(backend)!;
+      final asked = session.current!.key;
+      await cmd(tester, LogicalKeyboardKey.enter);
+      await cmd(tester, LogicalKeyboardKey.enter);
+      expect(backend.sent.where((m) => m.hasAnswerAsk()), hasLength(1));
+      expect(session.answerable, isFalse);
+      reply.complete();
+      await settle(tester);
+      backend.answerAfter = null;
+      // Its Claktory hasn't said yet that the card stopped waiting.
+      expect(session.current?.key, asked);
+      await cmd(tester, LogicalKeyboardKey.enter);
+      await settle(tester);
+      expect(backend.sent.where((m) => m.hasAnswerAsk()), hasLength(1));
+      // The hold runs out.
+      await tester.pump(const Duration(seconds: 7));
+    });
+
     testWidgets('a picture it asks to have reviewed fills the stage, across '
         'it', (tester) async {
       final harness = Harness(

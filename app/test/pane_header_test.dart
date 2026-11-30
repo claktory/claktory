@@ -119,4 +119,78 @@ void main() {
       );
     }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
   }
+
+  // Its glyphs grow with its title, as far as twice their size; the header
+  // grows taller to hold them.
+  for (final platform in [TargetPlatform.windows, TargetPlatform.iOS]) {
+    testWidgets('at the largest text its glyphs grow (${platform.name})', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1180, 820);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      tester.platformDispatcher.textScaleFactorTestValue = 3.1;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await tester.pumpWidget(
+        MediaQuery(
+          data: MediaQueryData.fromView(tester.view),
+          child: Directionality(
+            textDirection: TextDirection.ltr,
+            child: Overlay(
+              initialEntries: [
+                OverlayEntry(
+                  builder: (context) => Align(
+                    alignment: Alignment.topLeft,
+                    child: SizedBox(
+                      width: 600,
+                      child: PaneHeader(
+                        drag: const PaneDrag('a1', 'p1'),
+                        glyph: (color) => ExtensionGlyph(
+                          icon: 'list-checks',
+                          name: 'Checklist',
+                          color: color,
+                          size: 14,
+                        ),
+                        title: 'Checklist',
+                        pinned: [
+                          GlyphButton(
+                            label: 'Help',
+                            active: false,
+                            onTap: () {},
+                            glyph: (color) => ExtensionGlyph(
+                              icon: 'circle-help',
+                              name: 'Help',
+                              color: color,
+                            ),
+                          ),
+                        ],
+                        onExpand: () {},
+                        onClose: () {},
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      for (final label in ['Help', 'Expand Checklist', 'Close']) {
+        final button = find.bySemanticsLabel(label);
+        expect(tester.getSize(button).width, greaterThanOrEqualTo(56));
+        expect(tester.getRect(button).right, lessThanOrEqualTo(600));
+        // The glyph drawn at twice its size.
+        final glyph = find.descendant(
+          of: button,
+          matching: find.byType(Transform),
+        );
+        expect(
+          tester.widget<Transform>(glyph.first).transform.getMaxScaleOnAxis(),
+          2,
+        );
+      }
+    }, variant: TargetPlatformVariant.only(platform));
+  }
 }

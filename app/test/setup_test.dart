@@ -3,7 +3,7 @@ import 'dart:async';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart'
     show BackendService, BackendServiceState;
 import 'package:factory_app/claktory_problem.dart' show showAddClaktory;
-import 'package:factory_app/controls.dart' show Button;
+import 'package:factory_app/controls.dart' show Button, showModal;
 import 'package:factory_app/devices.dart' show FactoryChooser;
 import 'package:factory_app/links.dart' show appLinks;
 import 'package:factory_app/name_step.dart' show StepCard;
@@ -805,6 +805,33 @@ void main() {
       expect(setup.stage, SetupStage.done);
     });
 
+    testWidgets("a dialog over the step: a screen reader reaches only the "
+        "dialog, never the step's rows behind its scrim", (tester) async {
+      final channel = FakeSetupChannel(
+        results: {
+          'install --check': const InstallResult(result: 'not_installed'),
+        },
+      );
+      await show(tester, channel, elsewhere: () {});
+      final semantics = tester.ensureSemantics();
+      expect(find.semantics.byLabel('Set up on this Mac'), findsOne);
+      unawaited(
+        showModal(
+          tester.element(find.byType(StepCard)),
+          (context, close) => Button(label: 'Close', onPressed: close),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.semantics.byLabel('Close'), findsOne);
+      expect(find.semantics.byLabel('Set up on this Mac'), findsNothing);
+      expect(find.semantics.byLabel('Join an organization'), findsNothing);
+      await tester.tap(find.text('Close'));
+      await tester.pump();
+      expect(find.semantics.byLabel('Set up on this Mac'), findsOne);
+      semantics.dispose();
+    });
+
     testWidgets('the three ways in are reached with Tab in order, none '
         'focused at first, and Enter or Space opens one', (tester) async {
       final channel = FakeSetupChannel(
@@ -820,10 +847,26 @@ void main() {
         return focus.findAncestorWidgetOfExactType<SetupChoice>()?.title;
       }
 
+      final semantics = tester.ensureSemantics();
       expect(focusedRow(), isNull);
       await tester.sendKeyEvent(LogicalKeyboardKey.tab);
       await tester.pump();
       expect(focusedRow(), 'Set up on this Mac');
+      // A screen reader follows it: one button, named by its title, that
+      // says it has the keys.
+      expect(
+        tester.getSemantics(find.bySemanticsLabel('Set up on this Mac')),
+        isSemantics(
+          isButton: true,
+          isFocusable: true,
+          isFocused: true,
+          hasTapAction: true,
+        ),
+      );
+      expect(
+        tester.getSemantics(find.bySemanticsLabel('Join an organization')),
+        isSemantics(isFocusable: true, isFocused: false),
+      );
       await tester.sendKeyEvent(LogicalKeyboardKey.tab);
       await tester.pump();
       expect(focusedRow(), 'Join an organization');
@@ -852,6 +895,7 @@ void main() {
       await tester.pump();
       await tester.pump();
       expect(setup.stage, isNot(SetupStage.choosing));
+      semantics.dispose();
     });
 
     testWidgets("an organization's join link opened meanwhile opens Join in "

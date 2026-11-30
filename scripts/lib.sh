@@ -571,6 +571,14 @@ release_inputs() {
   fi
   flutter="$(command -v flutter)" || { echo "no flutter on PATH" >&2; return 1; }
   flutter="$(cd "$(dirname "$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$flutter")")/.." && pwd -P)"
+  # Agents' own copies can be written by agents' commands, and git doesn't
+  # see their bin/cache (the engine and Dart that go into the app).
+  local home
+  home="$(cd "$HOME" && pwd -P)"
+  case "$flutter/" in
+    "$home/.factory/"* | "$home/.factory-dev/"*)
+      echo "Flutter in $flutter is agents' own copy: not building a release with it" >&2; return 1 ;;
+  esac
   [[ "$(git -C "$flutter" rev-parse HEAD 2>/dev/null)" == "$FLUTTER_REVISION" ]] || {
     echo "Flutter in $flutter isn't $FLUTTER_VERSION ($FLUTTER_REVISION): not building" >&2; return 1; }
   [[ -z "$(git -C "$flutter" status --porcelain --ignored=no 2>/dev/null)" ]] || {

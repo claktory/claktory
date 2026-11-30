@@ -78,6 +78,11 @@ class Waiting extends Joined {
 /// only a later version takes.
 const updateNeeded = 'update_needed';
 
+/// What an organization's Claktory answers `org.status` with once it lets
+/// a device's key in no longer: removed or revoked there, or never let in.
+/// Only then is signing in again, with a new key, the way back.
+const orgSignInGone = {'revoked', 'removed', 'not_admitted'};
+
 /// Refused, with the code the app acts on ([code], 03's list and the
 /// door's, or `unreachable`), and the organization's words for a log.
 class Refused extends Joined {
@@ -313,6 +318,11 @@ class Enrollment {
   /// it goes on only while [wanted] says so (the person may have
   /// cancelled meanwhile), else throws [SignInCancelled] with nothing
   /// sent.
+  ///
+  /// A key the organization let in is never given up for a new one while
+  /// it still does: one kept here is asked where it stands first
+  /// ([status]), and only once the organization says it's gone
+  /// ([orgSignInGone]) is a new key made, with no Google sign-in before.
   Future<Joined> join(
     LinkAnswer answer, {
     String? loginHint,
@@ -321,6 +331,13 @@ class Enrollment {
     final kind = googleClientKind;
     final clientId = answer.google[kind] ?? '';
     if (clientId.isEmpty) return const Refused('no_google_client');
+    var replacingGone = false;
+    if (identities.of(answer.org) case final kept?
+        when kept.state == OrgState.admitted) {
+      final now = await status(kept);
+      if (now is! Refused || !orgSignInGone.contains(now.code)) return now;
+      replacingGone = true;
+    }
     final key = link.newDeviceKey();
     final salt = newNonceSalt();
     final nonce = enrollNonce(
@@ -372,6 +389,7 @@ class Enrollment {
     return _answered(
       said,
       OrgIdentity(answer: answer, deviceKey: key, email: shownEmail(idToken)),
+      replacingGone: replacingGone,
     );
   }
 
@@ -396,7 +414,11 @@ class Enrollment {
   /// [said], the organization's answer for [identity]: kept only when it
   /// admits or keeps it waiting, and an admission only with a pass that
   /// checks out.
-  Future<Joined> _answered(String said, OrgIdentity identity) async {
+  Future<Joined> _answered(
+    String said,
+    OrgIdentity identity, {
+    bool replacingGone = false,
+  }) async {
     final Object? json;
     try {
       json = jsonDecode(said);
@@ -425,7 +447,9 @@ class Enrollment {
         return Admitted(admitted);
       case 'waiting':
         final waiting = identity.copyWith(email: email, pass: '');
-        await identities.keep(waiting);
+        if (!await identities.keep(waiting, replacingGone: replacingGone)) {
+          return Admitted(identities.of(identity.org)!);
+        }
         return Waiting(waiting);
       case 'refused':
         final error = json['error'];

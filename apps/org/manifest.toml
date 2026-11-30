@@ -1,6 +1,6 @@
 id = "org"
 name = "Organization"
-version = "0.1.0"
+version = "0.1.1"
 world = "claktory:app@1.2"
 publisher = "claktory"
 description = "Your organization's people, devices, Claktories and rules, on its org Claktory."

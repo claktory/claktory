@@ -217,8 +217,11 @@ class OrgIdentities extends ChangeNotifier {
   }
 
   /// Keeps [identity], in place of any for the same organization: joining
-  /// it again replaces the old key and pass, so it never holds two.
-  Future<void> keep(OrgIdentity identity) async {
+  /// it again replaces the old key and pass, so it never holds two. A key
+  /// the organization let in is never replaced by another still waiting
+  /// to be, unless [replacingGone]: the organization said it lets the
+  /// one kept in no longer. Whether it was kept.
+  Future<bool> keep(OrgIdentity identity, {bool replacingGone = false}) async {
     if (_readFailure != null) {
       throw const OrgStoreFailure(
         "This device's organizations couldn't be read, so nothing is "
@@ -226,6 +229,13 @@ class OrgIdentities extends ChangeNotifier {
       );
     }
     final before = of(identity.org);
+    if (before != null &&
+        before.state == OrgState.admitted &&
+        identity.state == OrgState.waiting &&
+        before.deviceKey != identity.deviceKey &&
+        !replacingGone) {
+      return false;
+    }
     // Made from what was kept before the start's resolve (a new pass for
     // it): where the link points now stays.
     if (before != null &&
@@ -253,6 +263,7 @@ class OrgIdentities extends ChangeNotifier {
     if (before?.pass != identity.pass) {
       await askPlaces(identity, why: OrgAsk.pass);
     }
+    return true;
   }
 
   /// Forgets the organization [org] on this device: its key and pass, and

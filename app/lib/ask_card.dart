@@ -140,7 +140,26 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
   /// The written answer's focus, or a step's what's in the way: never
   /// both on the card at once.
   final _focus = FocusNode(debugLabel: 'Ask answer');
-  var _busy = false;
+
+  /// An answer's request is on its way from this card.
+  var _sending = false;
+
+  /// An answer was pressed and is being made ready (what's said going
+  /// in, its files): a second press takes nothing.
+  var _pressing = false;
+
+  /// This device's answer to the card is on its way or held for Undo,
+  /// from here or anywhere else it shows.
+  bool get _answeringHere =>
+      _pendingAsk(widget.ask) &&
+      (_backend?.isAnswering(
+            entryCard(widget.agentId, widget.seq),
+            step: currentStep(widget.ask),
+          ) ??
+          false);
+
+  /// Its buttons take nothing.
+  bool get _busy => _sending || _pressing || _answeringHere;
   String? _error;
 
   /// A step's Can't do this was pressed with nothing typed (Lucy's Needs
@@ -300,6 +319,7 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
     _runFetch?.cancel();
     _backend?.connected.removeListener(_connectedChanged);
     _backend?.attachments.removeListener(_filesChanged);
+    _backend?.answering.removeListener(_runsShownChanged);
     if (_backend case final backend?) {
       CommandRunsShown.of(backend).removeListener(_runsShownChanged);
       ReviewFileCheck.of(backend).removeListener(_runsShownChanged);
@@ -334,7 +354,7 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
     if (_busy) return;
     if (!again) {
       setState(() {
-        _busy = true;
+        _sending = true;
         _error = null;
         _waiting = false;
       });
@@ -345,7 +365,7 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
         if (_dock) rethrow;
         return;
       } finally {
-        if (mounted) setState(() => _busy = false);
+        if (mounted) setState(() => _sending = false);
       }
     }
     var opened = false;
@@ -448,6 +468,43 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
     String? reason,
     String choice = '',
   }) async {
+    // Taken at the press, before anything is awaited: a second press
+    // while this one is made ready, sent or held sends nothing.
+    if (!again && _busy) {
+      if (_dock) throw const AnswerNotSent();
+      return;
+    }
+    setState(() => _pressing = true);
+    try {
+      await _answerPressed(
+        dismiss: dismiss,
+        step: step,
+        again: again,
+        revision: revision,
+        talkSeen: talkSeen,
+        confirmed: confirmed,
+        reason: reason,
+        choice: choice,
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _pressing = false);
+      } else {
+        _pressing = false;
+      }
+    }
+  }
+
+  Future<void> _answerPressed({
+    required bool dismiss,
+    int? step,
+    required bool again,
+    int? revision,
+    int? talkSeen,
+    required bool confirmed,
+    String? reason,
+    required String choice,
+  }) async {
     if (!await _wordsIn()) return;
     // A no's reason from focus mode's dock goes with what's typed. Execute
     // never takes words: it runs exactly what it shows (Fugo, #533 D2).
@@ -464,7 +521,7 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
         : confirmed || done
         ? ''
         : _text.text.trim();
-    if (_busy ||
+    if (_sending ||
         (step == null &&
             !dismiss &&
             !done &&
@@ -666,13 +723,15 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
     if (identical(backend, _backend)) return;
     _backend?.connected.removeListener(_connectedChanged);
     _backend?.attachments.removeListener(_filesChanged);
+    _backend?.answering.removeListener(_runsShownChanged);
     if (_backend case final old?) {
       CommandRunsShown.of(old).removeListener(_runsShownChanged);
       ReviewFileCheck.of(old).removeListener(_runsShownChanged);
     }
     _backend = backend
       ..connected.addListener(_connectedChanged)
-      ..attachments.addListener(_filesChanged);
+      ..attachments.addListener(_filesChanged)
+      ..answering.addListener(_runsShownChanged);
     CommandRunsShown.of(backend).addListener(_runsShownChanged);
     ReviewFileCheck.of(backend).addListener(_runsShownChanged);
     _checkedFor = null;
@@ -791,7 +850,7 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
   }) async {
     final backend = AppScope.of(context);
     setState(() {
-      _busy = true;
+      _sending = true;
       _error = null;
       _waiting = false;
     });
@@ -843,7 +902,7 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
       setState(() => _error = failure.message);
       if (_dock) rethrow;
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) setState(() => _sending = false);
       if (now && mounted) retry();
     }
   }
@@ -3638,7 +3697,8 @@ String askOutcome(AskPerson ask, {required String agent, bool short = false}) {
   }
   if (ask.actionError.isNotEmpty) return approvedNotDone;
   if (ask.wantsText) return 'Answered';
-  if (ask.hasCommand()) return 'Ran';
+  // Executed, its run not started yet (held for Undo, say).
+  if (ask.hasCommand()) return ask.command.hasRun() ? 'Ran' : 'Will run';
   return 'Approved';
 }
 

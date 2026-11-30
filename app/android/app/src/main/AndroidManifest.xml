@@ -25,7 +25,9 @@
          with its screen lock. -->
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <!-- A sound file plays on with the screen locked or in another app,
-         shown in the media controls (SoundSession.kt). Granted at install. -->
+         shown in the media controls (SoundSession.kt), and messages still
+         sending finish after the person leaves (SendKeepAlive.kt; a short
+         service needs no type permission). Granted at install. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
 
@@ -75,6 +77,14 @@
             android:name=".PlaybackService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
+        <!-- In the foreground while messages the person sent are still
+             sending, so leaving the app doesn't stall them (Android 14+,
+             at most about 3 minutes; SendKeepAlive.kt). Only the app
+             starts it. -->
+        <service
+            android:name=".SendService"
+            android:exported="false"
+            android:foregroundServiceType="shortService" />
         <!-- Firebase asks for no token until the person allows
              notifications (PushChannel.kt), and collects nothing of its own.
              It never shows a notification by itself: Play services doesn't

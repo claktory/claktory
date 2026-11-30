@@ -119,6 +119,8 @@ class Adapters private constructor(private val all: List<AutoCloseable>) : AutoC
                     // factory/notifications and factory/push: notifications, and this phone's registration for pushes.
                     NotificationsChannel(messenger, activity),
                     PushChannel(messenger, activity),
+                    // factory/sending: the app kept in the foreground while sends are in flight.
+                    SendingChannel(messenger, context),
                     // factory/audio: voice messages played back.
                     AudioChannel(messenger, context),
                     // claktory/video: the video viewer's players, on the engine's textures.

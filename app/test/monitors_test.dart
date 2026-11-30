@@ -1,4 +1,5 @@
 import 'package:factory_app/controls.dart';
+import 'package:factory_app/forms.dart' show FormFrame;
 import 'package:factory_app/monitors.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:fixnum/fixnum.dart';
@@ -172,10 +173,10 @@ void main() {
     expect(buttonIn('Deploy', 'Resume'), findsNothing);
 
     // A click shows what it tells the agent, and who set it.
-    expect(inPanel(find.text('Tells it')), findsNothing);
+    expect(inPanel(find.textContaining('Tells it')), findsNothing);
     await tester.tap(inPanel(find.text('Inbox')));
     await tester.pump();
-    expect(inPanel(find.text('Tells it')), findsOneWidget);
+    expect(inPanel(find.text('Tells it · 0 fires')), findsOneWidget);
     expect(
       inPanel(find.textContaining('Writer', findRichText: true)),
       findsOneWidget,
@@ -230,6 +231,114 @@ void main() {
     await tester.pump();
     expect(inPanel(find.text('m1 is already cancelled')), findsOneWidget);
     expect(buttonIn('Nightly build', 'Pause'), findsOneWidget);
+  });
+
+  Future<void> openEdit(WidgetTester tester, String row) async {
+    await tester.tap(inPanel(find.text(row)));
+    await tester.pump();
+    await tester.ensureVisible(buttonIn(row, 'Edit…'));
+    await tester.pump();
+    await tester.tap(buttonIn(row, 'Edit…'));
+    await pumpFrames(tester);
+  }
+
+  final field = find.descendant(
+    of: find.byType(FormFrame),
+    matching: find.byType(EditableText),
+  );
+
+  testWidgets("Edit… changes what a monitor tells its agent: the prompt "
+      'as it is, trimmed when saved; nothing else is asked', (tester) async {
+    final harness = await show(tester, [
+      monitor(1, 'Nightly build', nextIn: const Duration(hours: 1), fires: 3),
+    ]);
+    await openEdit(tester, 'Nightly build');
+    expect(find.text('Edit Nightly build'), findsOneWidget);
+    expect(find.textContaining('3 fires so far'), findsOneWidget);
+    expect(
+      tester.widget<EditableText>(field).controller.text,
+      'Check the build and tell me what broke.',
+    );
+    await tester.enterText(field, '  Check the build and the tests.  ');
+    await tester.tap(find.text('Save'));
+    await pumpFrames(tester);
+    expect(
+      harness.last.editMonitor,
+      EditMonitor(
+        agentId: 'a1',
+        monitorId: 1,
+        prompt: 'Check the build and the tests.',
+      ),
+    );
+    expect(harness.backend.sent, hasLength(1));
+    expect(find.text('Edit Nightly build'), findsNothing);
+  });
+
+  testWidgets('the same prompt saved again closes the form without asking; '
+      'a refusal says why in it', (tester) async {
+    final harness = await show(tester, [
+      monitor(1, 'Nightly build', nextIn: const Duration(hours: 1)),
+    ]);
+    await openEdit(tester, 'Nightly build');
+    await tester.tap(find.text('Save'));
+    await pumpFrames(tester);
+    expect(find.text('Edit Nightly build'), findsNothing);
+    expect(harness.backend.sent.where((m) => m.hasEditMonitor()), isEmpty);
+
+    await tester.ensureVisible(buttonIn('Nightly build', 'Edit…'));
+    await tester.pump();
+    await tester.tap(buttonIn('Nightly build', 'Edit…'));
+    await pumpFrames(tester);
+    harness.backend.refuse = 'm1 is cancelled, so it can\'t be edited.';
+    await tester.enterText(field, 'Something else.');
+    await tester.tap(find.text('Save'));
+    await pumpFrames(tester);
+    expect(find.text('Edit Nightly build'), findsOneWidget);
+    expect(
+      find.textContaining('m1 is cancelled, so it can\'t be edited.'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('a prompt cleared, or only spaces, leaves Save off', (
+    tester,
+  ) async {
+    final harness = await show(tester, [
+      monitor(1, 'Nightly build', nextIn: const Duration(hours: 1)),
+    ]);
+    await openEdit(tester, 'Nightly build');
+    Button save() => tester.widget<Button>(
+      find.descendant(
+        of: find.byType(FormFrame),
+        matching: find.widgetWithText(Button, 'Save'),
+      ),
+    );
+    for (final words in ['', '   \n  ']) {
+      await tester.enterText(field, words);
+      await tester.pump();
+      expect(save().onPressed, isNull, reason: '"$words"');
+    }
+    await tester.enterText(field, 'Check the tests.');
+    await tester.pump();
+    expect(save().onPressed, isNotNull);
+    expect(harness.backend.sent.where((m) => m.hasEditMonitor()), isEmpty);
+  });
+
+  testWidgets('a paused monitor has Edit…; an ended one has none', (
+    tester,
+  ) async {
+    await show(tester, [
+      monitor(3, 'Inbox', state: MonitorState.MONITOR_STATE_PAUSED),
+      monitor(4, 'Old job', state: MonitorState.MONITOR_STATE_DONE),
+    ]);
+    tester.view.physicalSize = const Size(1200, 1800);
+    await tester.pump();
+    await tester.tap(inPanel(find.text('Inbox')));
+    await tester.pump();
+    expect(buttonIn('Inbox', 'Edit…'), findsOneWidget);
+    await tester.tap(inPanel(find.text('Old job')));
+    await tester.pump();
+    expect(buttonIn('Old job', 'Edit…'), findsNothing);
   });
 
   testWidgets('says when there are none', (tester) async {

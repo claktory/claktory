@@ -42,6 +42,27 @@ bool heldAnswers(HeldAnswer held, NeedsYouItem item) => switch (item.kind) {
   _ => false,
 };
 
+/// The card [item] shows ([entry], its entry), as [Backend.answering]
+/// names it; null for anything that isn't one of the cards answered so.
+String? answeringCard(NeedsYouItem item, Entry? entry) {
+  if (item.kind != NeedsYouKind.entry && item.kind != NeedsYouKind.chat) {
+    return null;
+  }
+  if (entry != null && entry.hasProposal()) {
+    return proposalCard(
+      agentId: item.chatId.isEmpty ? item.agentId : '',
+      chatId: item.chatId,
+      id: entry.proposal.id,
+    );
+  }
+  if (entry != null && entry.hasSecretRequest()) {
+    return secretRequestCard(item.agentId, entry.secretRequest.id);
+  }
+  return item.kind == NeedsYouKind.entry
+      ? entryCard(item.agentId, item.seq)
+      : null;
+}
+
 /// How long a Claktory holds this device's answers for Undo: long enough
 /// to see the receipt and change one's mind, and longer while a screen
 /// reader reads it out.

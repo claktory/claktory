@@ -28,7 +28,11 @@ import 'card_answer.dart' show CardAnswer, PublishesAnswer;
 import 'controls.dart';
 import 'decision.dart' show CardRow;
 import 'device_account.dart'
-    show AccountServiceError, AccountServiceUnreachable, DeviceAccount;
+    show
+        AccountServiceError,
+        AccountServiceUnreachable,
+        DeviceAccount,
+        defaultAccountService;
 import 'device_approval.dart';
 import 'devices.dart' show thisDeviceKind;
 import 'identity.dart';
@@ -40,6 +44,7 @@ import 'protocol/factory/v1/factory.pb.dart';
 import 'scope.dart';
 import 'settings_view.dart' show thisDeviceTitle;
 import 'visible_codes.dart' show nameInText, visibleCodes;
+import 'your_claktories.dart' show accountServiceName, claktoryAccountService;
 
 /// How long a request waits for the person, from its start (API.md: "for
 /// 10 minutes").
@@ -190,15 +195,14 @@ class PageRequest {
   };
 
   /// Where it was asked: "Asked on claktory.com/account from Rome, Italy ·
-  /// Fastweb", leaving out what the service doesn't know.
-  String get where {
+  /// Fastweb", leaving out what the service doesn't know; [page] the
+  /// account page of a service other than claktory.com.
+  String where({String page = 'claktory.com/account'}) {
     final from = [
       if (place.trim().isNotEmpty) _shown(place),
       if (network.trim().isNotEmpty) _shown(network),
     ].join(' · ');
-    return from.isEmpty
-        ? 'Asked on claktory.com/account'
-        : 'Asked on claktory.com/account from $from';
+    return from.isEmpty ? 'Asked on $page' : 'Asked on $page from $from';
   }
 
   /// What allowing it does, in one line.
@@ -459,13 +463,48 @@ class PageRequestWatch extends ChangeNotifier {
   }
 }
 
+/// Whether the bell still rings for request [id] at [backend].
+bool _ringing(Backend backend, String id) =>
+    pageRequestsWaiting(backend.workspace.workspace).any((r) => r.id == id);
+
+/// What request [id] asks, as its row and its card's head say it: the
+/// action the bell carried, or once it stopped ringing, the one fetched.
+String pageRequestHead(Backend backend, String id) {
+  final rung = backend.workspace.workspace.account.pageApprovalsWaiting
+      .where((request) => request.id == id)
+      .firstOrNull;
+  return pageRequestTitle(
+    rung?.action ?? PageRequestWatch.of(backend).request(id)?.action ?? '',
+  );
+}
+
+/// How request [id] ended, once it no longer waits here: as answered here,
+/// as the account says it was answered elsewhere, expired; "No longer
+/// waiting" until this device has fetched which.
+String pageRequestEnded(Backend backend, String id) {
+  final watch = PageRequestWatch.of(backend);
+  final request = watch.request(id);
+  if (watch.outcome(id) case final outcome?) return outcome;
+  if (request?.answered case final answered?) return answered;
+  if (request != null && request.left(DateTime.now()) <= 0) {
+    return pageExpiredWords;
+  }
+  return pageNoLongerWaiting;
+}
+
+/// What a request that stopped waiting reads before this device knows how
+/// it ended.
+const pageNoLongerWaiting = 'No longer waiting';
+
 /// The row's line for request [id]: its time left, or how it ended.
 String pageRequestLine(Backend backend, String id) {
   final watch = PageRequestWatch.of(backend);
   final request = watch.request(id);
-  return switch (watch.outcome(id)) {
-    final outcome? => outcome,
-    _ when request == null => 'Waiting for your answer',
+  if (watch.outcome(id) != null || !_ringing(backend, id)) {
+    return pageRequestEnded(backend, id);
+  }
+  return switch (request) {
+    null => 'Waiting for your answer',
     _ when request.answered != null => request.answered!,
     _ => switch (pageTimeLeft(request, DateTime.now())) {
       '' => pageExpiredWords,
@@ -540,6 +579,14 @@ class _AccountPageCardState extends State<AccountPageCard>
     if (mounted) setState(() {});
   }
 
+  /// The account page it was asked on: claktory.com's, or the one of the
+  /// service this Claktory's account is at.
+  String get _page => switch (claktoryAccountService(_backend)) {
+    final service? when service != defaultAccountService =>
+      '${accountServiceName(service)}/account',
+    _ => 'claktory.com/account',
+  };
+
   /// Whether the bell still rings for it and it wasn't answered here.
   bool get _waiting =>
       pageRequestsWaiting(_backend.workspace.workspace)
@@ -581,13 +628,8 @@ class _AccountPageCardState extends State<AccountPageCard>
 
   /// How it ended, once it did; null while it waits.
   String? get _ended {
-    if (_watch.outcome(widget.id) case final outcome?) return outcome;
-    final request = _request;
-    if (request?.answered case final answered?) return answered;
-    if (request != null && request.left(DateTime.now()) <= 0) {
-      return pageExpiredWords;
-    }
-    if (!_waiting) return 'Answered on another device';
+    final ended = pageRequestEnded(_backend, widget.id);
+    if (ended != pageNoLongerWaiting || !_waiting) return ended;
     return null;
   }
 
@@ -741,24 +783,9 @@ class _AccountPageCardState extends State<AccountPageCard>
     final type = TypeScale.of(context);
     final muted = type.caption.copyWith(color: palette.textMuted);
     final account = _backend.workspace.workspace.account;
-    if (!_approvals.signedIn) {
-      return Text(
-        'To answer it, sign in on this device, in Settings → '
-        '$thisDeviceTitle.',
-        style: muted,
-      );
-    }
-    if (account.email.isNotEmpty &&
-        _approvals.email.toLowerCase() != account.email.toLowerCase()) {
-      return Text(
-        'This device is signed in to ${nameInText(_approvals.email)}, not '
-        '${nameInText(account.email)}. Answer it on a device signed in to '
-        '${nameInText(account.email)}.',
-        style: muted,
-      );
-    }
-    final request = _request;
     final ended = _ended;
+    // How it ended comes first: allowing Delete account signs this device
+    // out with the account, and the card still says what it did.
     if (ended != null) {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -777,6 +804,23 @@ class _AccountPageCardState extends State<AccountPageCard>
         ],
       );
     }
+    if (!_approvals.signedIn) {
+      return Text(
+        'To answer it, sign in on this device, in Settings → '
+        '$thisDeviceTitle.',
+        style: muted,
+      );
+    }
+    if (account.email.isNotEmpty &&
+        _approvals.email.toLowerCase() != account.email.toLowerCase()) {
+      return Text(
+        'This device is signed in to ${nameInText(_approvals.email)}, not '
+        '${nameInText(account.email)}. Answer it on a device signed in to '
+        '${nameInText(account.email)}.',
+        style: muted,
+      );
+    }
+    final request = _request;
     if (request == null) {
       return Text(
         _error ?? 'Getting the request from your account…',
@@ -816,7 +860,7 @@ class _AccountPageCardState extends State<AccountPageCard>
           ),
         ),
         const SizedBox(height: Space.xs),
-        Text(request.where, style: muted),
+        Text(request.where(page: _page), style: muted),
         const SizedBox(height: Space.s),
         if (request.ip.isNotEmpty) fact('Address', _shown(request.ip)),
         fact(

@@ -8,6 +8,7 @@ import 'package:flutter/widgets.dart';
 
 import '../app_views/app_view.dart' show ChromeNamesApp;
 import '../app_views/tab_strip.dart' show AppTabsKeys;
+import '../checklist.dart' show checklistLayoutHere, toggleChecklistLayout;
 import '../controls.dart' show ExtensionGlyph, Pressable;
 import '../highlights.dart' show HighlightGlow, HighlightStore;
 import '../identity.dart';
@@ -24,6 +25,7 @@ import '../protocol/factory/v1/factory.pb.dart';
 import '../scope.dart' show AppPage, AppScope;
 import '../search_box.dart' show PlaceSearch, openSearch;
 import '../selection.dart' show Unselectable;
+import '../shortcuts.dart' show ShortcutAction, bindingsIn;
 import '../sidebar.dart' show sidebarMove, undoSidebarMove;
 import '../viewers/audio.dart' show AudioFileController;
 import 'columns.dart';
@@ -432,6 +434,7 @@ class _WorkbenchState extends State<Workbench> {
     sidebarMove.addListener(_moveUndoChanged);
     FocusManager.instance.addListener(_moveUndoChanged);
     AppTabsKeys.available.addListener(_appTabsChanged);
+    checklistLayoutHere.addListener(_appTabsChanged);
     PlaceSearch.open.addListener(_searchOpened);
     PointerHighlights.hold();
   }
@@ -446,8 +449,8 @@ class _WorkbenchState extends State<Workbench> {
     focus?.closeOverlay();
   }
 
-  /// Tabs come and go as their views build and go, while this can't
-  /// rebuild: after the frame.
+  /// Tabs come and go as their views build and go (and an expanded
+  /// checklist with them), while this can't rebuild: after the frame.
   void _appTabsChanged() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) setState(() {});
@@ -514,6 +517,8 @@ class _WorkbenchState extends State<Workbench> {
     sidebarMove.removeListener(_moveUndoChanged);
     FocusManager.instance.removeListener(_moveUndoChanged);
     AppTabsKeys.available.removeListener(_appTabsChanged);
+    checklistLayoutHere.removeListener(_appTabsChanged);
+    _presentation?.removeListener(_appTabsChanged);
     PlaceSearch.open.removeListener(_searchOpened);
     _moveEnds?.cancel();
     PointerHighlights.release();
@@ -537,9 +542,17 @@ class _WorkbenchState extends State<Workbench> {
   /// the workbench's commands are the menu's again.
   ValueListenable<bool>? _focusMode;
 
+  /// This device's record: the menu's List or Board names the other one.
+  ValueListenable<Presentation>? _presentation;
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final presentation = AppScope.of(context).presentation;
+    if (!identical(presentation, _presentation)) {
+      _presentation?.removeListener(_appTabsChanged);
+      _presentation = presentation..addListener(_appTabsChanged);
+    }
     final focusMode = focusModeOf(AppScope.of(context));
     if (!identical(focusMode, _focusMode)) {
       _focusMode?.removeListener(_focusModeChanged);
@@ -656,6 +669,18 @@ class _WorkbenchState extends State<Workbench> {
         undoMove: () => undoSidebarMove(context),
         appTabs: AppTabsKeys.available.value,
         search: () => openSearch(context),
+        checklistLayout: (
+          keys: menuKeysOf(
+            bindingsIn(
+              AppScope.of(context).workspace.workspace,
+              ShortcutAction.checklistLayout,
+            ),
+          ),
+          board: AppScope.of(context).presentation.value.checklistBoard,
+          run: checklistLayoutHere.value
+              ? () => toggleChecklistLayout(context)
+              : null,
+        ),
       );
       final textFactor = textFactorOf(MediaQuery.textScalerOf(context).scale);
       // The agent's panes show what fits this window, focused as the person

@@ -81,6 +81,70 @@ void main() {
     expect(find.byType(LiveDot), findsNothing);
   });
 
+  for (final (platform, scale) in [
+    (TargetPlatform.macOS, 1.0),
+    (TargetPlatform.macOS, 2.0),
+    (TargetPlatform.iOS, 1.0),
+    (TargetPlatform.iOS, 3.0),
+  ]) {
+    testWidgets('what follows it never moves as agents start and stop '
+        '(${platform.name}, ${scale}x)', (tester) async {
+      debugDefaultTargetPlatformOverride = platform;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      tester.platformDispatcher.textScaleFactorTestValue = scale;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      Workspace team(int working) => _team([
+        for (var i = 0; i < 12; i++) _agent('$i', working: i < working),
+      ]);
+      final shown = ValueNotifier(team(1));
+      await Harness(shown.value).show(
+        tester,
+        home: Align(
+          alignment: Alignment.topLeft,
+          child: ValueListenableBuilder(
+            valueListenable: shown,
+            builder: (context, team, _) => Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TeamActivity(workspace: team),
+                const Text('next'),
+              ],
+            ),
+          ),
+        ),
+      );
+      final seen = <double>[];
+      for (final working in [1, 9, 10, 0]) {
+        shown.value = team(working);
+        await tester.pump();
+        expect(find.text('$working/12'), findsOneWidget);
+        seen.add(tester.getTopLeft(find.text('next')).dx);
+      }
+      expect(seen.toSet(), hasLength(1), reason: '$seen');
+    });
+  }
+
+  testWidgets('where the footer is too narrow for its widest count, it '
+      'shrinks to fit rather than overflowing', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    tester.platformDispatcher.textScaleFactorTestValue = 53 / 17;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    final team = _team([
+      for (var i = 0; i < 100; i++) _agent('$i', working: i < 3),
+    ]);
+    await Harness(team).show(
+      tester,
+      home: Align(
+        alignment: Alignment.topLeft,
+        child: SizedBox(width: 158, child: TeamActivity(workspace: team)),
+      ),
+    );
+    expect(tester.takeException(), isNull);
+    expect(find.text('3/100'), findsOneWidget);
+    expect(tester.getRect(find.text('3/100')).right, lessThanOrEqualTo(158));
+  });
+
   testWidgets('hovering it names who works, the first eight', (tester) async {
     await _show(
       tester,

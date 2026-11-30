@@ -35,7 +35,7 @@ pub mod usage;
 #[cfg(windows)]
 pub mod windows;
 
-pub use agent::{AbortHandle, AfterCompaction, Agent, AgentOptions, Arrived, DetachHandle, Inbox, Listener, NewContext, Settings, WaitNetwork, WaitOut, WaitProvider};
+pub use agent::{AbortHandle, AfterCompaction, Agent, AgentOptions, Arrived, DetachHandle, FileCheck, Inbox, Listener, NewContext, Settings, WaitNetwork, WaitOut, WaitProvider};
 pub use errors::Error;
 pub use login::login_terminal;
 pub use providers::models::{ModelInfo, Registry};

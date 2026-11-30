@@ -5002,7 +5002,10 @@ const UNGATED_PRODUCERS: &[(&str, usize)] = &[
     ("user_apps/dms/sends.rs", 2),
     ("user_apps/dms/watch.rs", 1),
     ("user_apps/mod.rs", 2),
-    ("vault/requests.rs", 9),
+    // How a secret request was decided, to its asker: Claktory's own
+    // words, with the person's comment as theirs and the asker's own
+    // reason.
+    ("vault/requests.rs", 10),
 ];
 
 /// The calls that put words in an agent's queue without the gate.

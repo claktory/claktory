@@ -8,6 +8,7 @@ import 'package:flutter/widgets.dart';
 
 import 'identity.dart';
 import 'mobile/back.dart';
+import 'mobile/drawer.dart' show largeText;
 import 'mobile/input.dart';
 import 'mobile/metrics.dart';
 import 'mobile/presentation.dart';
@@ -434,6 +435,7 @@ class _ButtonState extends State<Button> {
     final palette = Palette.of(context);
     final enabled = widget.onPressed != null;
     final phone = touchFirst(context);
+    final large = !phone && largeText(context);
     final hovered = _hovered || _pressed;
     final Color background;
     Color foreground;
@@ -498,14 +500,22 @@ class _ButtonState extends State<Button> {
           onTapUp: enabled ? (_) => setState(() => _pressed = false) : null,
           onTapCancel: enabled ? () => setState(() => _pressed = false) : null,
           child: Container(
-            // At least a finger's height on a phone, taller with larger text.
-            height: phone ? null : 28,
+            // At least a finger's height on a phone, taller with larger text;
+            // elsewhere 28, growing with the largest text sizes so its words
+            // are never cut.
+            height: phone || large ? null : 28,
             constraints: phone
                 ? BoxConstraints(minHeight: Metrics.of(context).target)
+                : large
+                ? const BoxConstraints(minHeight: 28)
                 : null,
             padding: EdgeInsets.symmetric(
               horizontal: phone ? Touch.gutter : Space.m,
-              vertical: phone ? Space.s : 0,
+              vertical: phone
+                  ? Space.s
+                  : large
+                  ? Space.xs
+                  : 0,
             ),
             decoration: BoxDecoration(
               color: background,
@@ -519,6 +529,7 @@ class _ButtonState extends State<Button> {
             // fits a 320pt screen whole rather than breaking mid-word.
             child: Center(
               widthFactor: 1,
+              heightFactor: large ? 1 : null,
               child: MediaQuery.withClampedTextScaling(
                 maxScaleFactor: phone ? 2 : double.infinity,
                 child: _labelled(
@@ -1532,51 +1543,55 @@ class _ModalState extends State<_Modal> {
       duration: Motion.fast,
       curve: Curves.easeOut,
       builder: (context, t, child) => Opacity(opacity: t, child: child),
-      child: Stack(
-        children: [
-          Positioned.fill(
-            child: GestureDetector(
-              onTap: close,
-              child: const ColoredBox(color: Color(0x66000000)),
+      // What the scrim covers is out of a screen reader's reach too, as
+      // out of the pointer's: only the dialog is read.
+      child: BlockSemantics(
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: GestureDetector(
+                onTap: close,
+                child: const ColoredBox(color: Color(0x66000000)),
+              ),
             ),
-          ),
-          // Centred in what the on-screen keyboard leaves (an iPad with
-          // none attached), so a field and its buttons stay in sight; a
-          // form's fields scroll when even that is too short (Sorbet).
-          Padding(
-            padding: EdgeInsets.only(
-              bottom: MediaQuery.viewInsetsOf(context).bottom,
-            ),
-            child: Center(
-              // Esc above the scope: the scope itself has the keys when
-              // nothing in it took them.
-              child: CallbackShortcuts(
-                bindings: {
-                  const SingleActivator(LogicalKeyboardKey.escape): close,
-                },
-                child: FocusScope(
-                  node: _scope,
-                  autofocus: true,
-                  child: Container(
-                    width: switch (child) {
-                      final ModalWidth sized => sized.modalWidth,
-                      _ => 480,
-                    },
-                    margin: EdgeInsets.all(narrow ? Space.l : Space.xl),
-                    padding: EdgeInsets.all(narrow ? 20 : Space.xl),
-                    decoration: BoxDecoration(
-                      color: palette.canvas,
-                      borderRadius: BorderRadius.circular(Radii.floating),
-                      border: Border.all(color: palette.hairline),
-                      boxShadow: floatingShadow,
+            // Centred in what the on-screen keyboard leaves (an iPad with
+            // none attached), so a field and its buttons stay in sight; a
+            // form's fields scroll when even that is too short (Sorbet).
+            Padding(
+              padding: EdgeInsets.only(
+                bottom: MediaQuery.viewInsetsOf(context).bottom,
+              ),
+              child: Center(
+                // Esc above the scope: the scope itself has the keys when
+                // nothing in it took them.
+                child: CallbackShortcuts(
+                  bindings: {
+                    const SingleActivator(LogicalKeyboardKey.escape): close,
+                  },
+                  child: FocusScope(
+                    node: _scope,
+                    autofocus: true,
+                    child: Container(
+                      width: switch (child) {
+                        final ModalWidth sized => sized.modalWidth,
+                        _ => 480,
+                      },
+                      margin: EdgeInsets.all(narrow ? Space.l : Space.xl),
+                      padding: EdgeInsets.all(narrow ? 20 : Space.xl),
+                      decoration: BoxDecoration(
+                        color: palette.canvas,
+                        borderRadius: BorderRadius.circular(Radii.floating),
+                        border: Border.all(color: palette.hairline),
+                        boxShadow: floatingShadow,
+                      ),
+                      child: SelectableArea(child: child),
                     ),
-                    child: SelectableArea(child: child),
                   ),
                 ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -2521,9 +2536,24 @@ class _WavePainter extends CustomPainter {
       old.color != color || old.peak != peak;
 }
 
+/// The [GlyphButton]s under it grow with the text ([glyphGrowth]), as the
+/// title beside them does: a pane's header and the agent's.
+class GrowingGlyphs extends InheritedWidget {
+  const GrowingGlyphs({super.key, required super.child});
+
+  /// How much the glyph buttons at [context] grow: 1 outside one.
+  static double of(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<GrowingGlyphs>() == null
+      ? 1
+      : glyphGrowth(context);
+
+  @override
+  bool updateShouldNotify(GrowingGlyphs oldWidget) => false;
+}
+
 /// A 28px square button holding a 16px glyph, tinted on hover and while
 /// what it opens is showing; with [showLabel], at least 28px tall with its label
-/// after the glyph.
+/// after the glyph. Under [GrowingGlyphs], both grow with the text.
 class GlyphButton extends StatelessWidget {
   const GlyphButton({
     super.key,
@@ -2551,6 +2581,7 @@ class GlyphButton extends StatelessWidget {
 
   Widget _control(BuildContext context) {
     final palette = Palette.of(context);
+    final grow = showLabel ? 1.0 : GrowingGlyphs.of(context);
     return Semantics(
       // Its own element to a screen reader: a row or field beside it isn't
       // read as part of it, nor it as part of them.
@@ -2559,73 +2590,90 @@ class GlyphButton extends StatelessWidget {
       label: label,
       child: Pressable(
         onTap: onTap,
-        builder: (context, hovered) => (showLabel ? _tallTarget : _phoneTarget)(
-          context,
-          AnimatedContainer(
-            duration: Motion.fast,
-            width: showLabel ? null : 28,
-            // With its label, taller as the text grows rather than cutting
-            // it through.
-            height: showLabel ? null : 28,
-            constraints: showLabel ? const BoxConstraints(minHeight: 28) : null,
-            alignment: showLabel ? null : Alignment.center,
-            padding: showLabel
-                ? const EdgeInsets.symmetric(horizontal: Space.s)
-                : null,
-            decoration: BoxDecoration(
-              color: active
-                  ? palette.selected
-                  : hovered
-                  ? palette.hover
-                  : const Color(0x00000000),
-              borderRadius: BorderRadius.circular(Radii.control),
-            ),
-            child: showLabel
-                ? Align(
-                    widthFactor: 1,
-                    heightFactor: 1,
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        glyph(
-                          active || hovered ? palette.text : palette.textMuted,
-                        ),
-                        const SizedBox(width: Space.xs + 2),
-                        Flexible(
-                          child: ExcludeSemantics(
-                            child: FittedBox(
-                              fit: BoxFit.scaleDown,
-                              alignment: AlignmentDirectional.centerStart,
-                              child: Text(
-                                label,
-                                maxLines: 1,
-                                softWrap: false,
-                                style: TypeScale.of(context).body.copyWith(
-                                  color: active || hovered
-                                      ? palette.text
-                                      : palette.textMuted,
-                                ),
-                              ),
-                            ),
+        builder: (context, hovered) => (showLabel
+            ? _tallTarget(context, _visual(context, hovered, palette, grow))
+            : _phoneTarget(
+                context,
+                _visual(context, hovered, palette, grow),
+                least: 28 * grow,
+              )),
+      ),
+    );
+  }
+
+  Widget _visual(
+    BuildContext context,
+    bool hovered,
+    Palette palette,
+    double grow,
+  ) {
+    final side = 28 * grow;
+    return AnimatedContainer(
+      duration: Motion.fast,
+      width: showLabel ? null : side,
+      // With its label, taller as the text grows rather than cutting
+      // it through.
+      height: showLabel ? null : side,
+      constraints: showLabel ? const BoxConstraints(minHeight: 28) : null,
+      alignment: showLabel ? null : Alignment.center,
+      padding: showLabel
+          ? const EdgeInsets.symmetric(horizontal: Space.s)
+          : null,
+      decoration: BoxDecoration(
+        color: active
+            ? palette.selected
+            : hovered
+            ? palette.hover
+            : const Color(0x00000000),
+        borderRadius: BorderRadius.circular(Radii.control),
+      ),
+      child: showLabel
+          ? Align(
+              widthFactor: 1,
+              heightFactor: 1,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  glyph(active || hovered ? palette.text : palette.textMuted),
+                  const SizedBox(width: Space.xs + 2),
+                  Flexible(
+                    child: ExcludeSemantics(
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: AlignmentDirectional.centerStart,
+                        child: Text(
+                          label,
+                          maxLines: 1,
+                          softWrap: false,
+                          style: TypeScale.of(context).body.copyWith(
+                            color: active || hovered
+                                ? palette.text
+                                : palette.textMuted,
                           ),
                         ),
-                      ],
+                      ),
                     ),
-                  )
-                : glyph(active || hovered ? palette.text : palette.textMuted),
-          ),
-        ),
-      ),
+                  ),
+                ],
+              ),
+            )
+          : Transform.scale(
+              scale: grow,
+              child: glyph(
+                active || hovered ? palette.text : palette.textMuted,
+              ),
+            ),
     );
   }
 }
 
 /// On touch, [visual] in the middle of a finger's target (44pt on an
-/// iPhone or iPad, 48dp on Android; less where its parent has less room);
-/// with a pointer, [visual] itself.
-Widget _phoneTarget(BuildContext context, Widget visual) => touchFirst(context)
+/// iPhone or iPad, 48dp on Android; less where its parent has less room),
+/// or of [least] when that's more; with a pointer, [visual] itself.
+Widget _phoneTarget(BuildContext context, Widget visual, {double least = 0}) =>
+    touchFirst(context)
     ? SizedBox.square(
-        dimension: Metrics.of(context).target,
+        dimension: math.max(Metrics.of(context).target, least),
         child: Center(child: visual),
       )
     : visual;

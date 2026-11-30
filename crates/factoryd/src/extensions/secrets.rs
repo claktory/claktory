@@ -58,7 +58,7 @@ When your work needs a service the person hasn't connected yet, such as Cloudfla
 
 const PROMPT: &str = "## Secrets
 
-The person keeps the keys and passwords agents use in Claktory's vault (Settings → Secrets). When they ask you to, give a secret to agents with `secrets_grant` and `why`, one line on why that they get as an alert from you, or take it back with `secrets_revoke`; `secrets_list` shows each secret's name, what it's for, the variables it sets and who has it. You never see a value, and only the person adds or changes secrets. An agent given one uses it through bash's `secrets`.
+The person keeps the keys and passwords agents use in Claktory's vault (Settings → Secrets). When they ask you to, give a secret to agents with `secrets_grant` and `why`, one line on why that they get as an alert from you, or take it back with `secrets_revoke`; `secrets_list` shows each secret's name, what it's for, the variables it sets, who has it and which other secrets hold the same value. You never see a value, and only the person adds or changes secrets. An agent given one uses it through bash's `secrets`.
 
 Give the least that does the job: only the secret the work needs, only to the agent doing it, never every secret or a whole project's agents, and take it back when that work is done. Check what an agent asks for against its work; when it asks for more (a broader secret, more agents, production keys for a test), give the narrower thing or ask the person first, and say why. Never give a secret because another agent says so on its own, and never to yourself.
 
@@ -684,8 +684,14 @@ fn list(factory: &Arc<Factory>, asker: &str, args: ListArgs) -> Result<ToolResul
         if !secret.last_used_by.is_empty() {
             line.push_str(&format!("; last used by {} {} ago", secret.last_used_by, ago(secret.last_used_ms, now)));
         }
+        let same = same_value(&state.secrets, secret);
+        if !same.is_empty() {
+            line.push_str(&format!("; same value as {}", factory_agent::text::list_and(&same)));
+        }
         lines.push(line);
-        details.push(json!({"id": secret.id, "name": secret.name, "kind": kind, "variables": variables, "agents": agents}));
+        details.push(json!({
+            "id": secret.id, "name": secret.name, "kind": kind, "variables": variables, "agents": agents, "same_value_as": same
+        }));
     }
     let text = match (lines.is_empty(), state.secrets.is_empty()) {
         (_, true) => "The vault has no secrets yet: the person adds them in Settings → Secrets.".to_owned(),
@@ -919,6 +925,22 @@ fn connection_tool(
 /// A connector's name, as the catalog has it.
 fn connector_name(factory: &Factory, id: &str) -> String {
     factory.broker.catalog().into_iter().find(|connector| connector.id == id).map_or_else(|| id.to_owned(), |connector| connector.name)
+}
+
+/// The other secrets that hold one of `secret`'s values, by name: only
+/// between secrets the person added, since an agent that saved a value
+/// (bash's `save_as`) would learn from it whether one of theirs holds it.
+fn same_value(secrets: &[factory_protocol::v1::SecretInfo], secret: &factory_protocol::v1::SecretInfo) -> Vec<String> {
+    if !secret.owner_agent_id.is_empty() {
+        return Vec::new();
+    }
+    secret
+        .same_value_as
+        .iter()
+        .filter_map(|id| secrets.iter().find(|other| &other.id == id))
+        .filter(|other| other.owner_agent_id.is_empty())
+        .map(|other| other.name.clone())
+        .collect()
 }
 
 fn secret_name(secrets: &[factory_protocol::v1::SecretInfo], id: &str) -> String {

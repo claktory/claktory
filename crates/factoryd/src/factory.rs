@@ -1251,6 +1251,8 @@ impl Factory {
         tokio::spawn(crate::credit::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::keep_awake::monitor(Arc::downgrade(&factory)));
         crate::service::check(&factory);
+        // The computers connected when Claktory stopped: updating, or back in a moment.
+        crate::computers::after_start(&factory);
         tokio::spawn(crate::extensions::nudge::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::extensions::swarm::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::extensions::tasks::monitor(Arc::downgrade(&factory)));

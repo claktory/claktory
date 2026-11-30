@@ -17,10 +17,13 @@ import 'windows_caption.dart' show drawsCaptionButtons;
 /// Whether to ask the person's name: the backend is connected and has said
 /// what it knows, and it doesn't know their name (`Settings.user_name`). A
 /// phone not yet paired (an empty workspace, never connected) isn't asked.
+/// Nor is an organization's device on one of its Claktories: the name
+/// there is its owner's, which a grant never shows nor lets it set.
 bool asksName(BuildContext context) {
   final backend = AppScope.of(context);
   final store = backend.workspace;
-  return backend.connected.value &&
+  return !(backend.target?.ofOrg ?? false) &&
+      backend.connected.value &&
       store.received &&
       store.workspace.settings.userName.trim().isEmpty;
 }

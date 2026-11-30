@@ -1,6 +1,6 @@
 [package]
 name = "claktory-org"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Claktory's org app: an organization's people, devices, Claktories and rules, on its org Claktory."
 publish = false

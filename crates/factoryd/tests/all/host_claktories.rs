@@ -429,9 +429,11 @@ async fn a_host_starts_a_claktory_only_inside_its_rules_and_archives_without_del
     let org_endpoint = org_endpoint.to_string();
     std::fs::write(&wrote, &org_endpoint).expect("written");
     let link = crate::org_door::stand_in(vec![
-        (200, json!({"enroll": ["cd".repeat(32)]})),
-        (200, json!({"enroll": [org_endpoint]})),
-        (200, json!({"enroll": [org_endpoint]})),
+        (200, link_answer(json!("cd".repeat(32)))),
+        (200, link_answer(json!([org_endpoint]))),
+        (200, link_answer(json!(org_endpoint.to_uppercase()))),
+        (200, link_answer(json!(org_endpoint))),
+        (200, link_answer(json!(org_endpoint))),
     ])
     .await;
     let hosts = ["rack-one".to_owned()];
@@ -454,6 +456,12 @@ async fn a_host_starts_a_claktory_only_inside_its_rules_and_archives_without_del
     unchanged();
     let listed = ask(&factory, json!({"op": "list"})).await.expect("still this Claktory's");
     assert_eq!(listed["kind"], "listed", "{listed}");
+    // Nor when it names it otherwise than as one endpoint in lower-case hex.
+    let list = hand_over().await.expect_err("a list");
+    assert_eq!(list, "The organization's link didn't answer as a door.");
+    let upper = hand_over().await.expect_err("upper-case");
+    assert_eq!(upper, "The organization's link doesn't name exactly one Claktory to join.");
+    unchanged();
 
     // Stopped once welcomed, before its new home is kept, as a worker
     // killed there would be: the home it had is kept whole, nothing half
@@ -521,6 +529,25 @@ async fn a_host_starts_a_claktory_only_inside_its_rules_and_archives_without_del
 
     worker.abort();
     let _ = worker.await;
+}
+
+/// What an organization's link answers, as claktory-link serves it, naming
+/// `enroll` as the Claktory to join.
+fn link_answer(enroll: Value) -> Value {
+    let answer = claktory_link::door::LinkAnswer {
+        v: 1,
+        relays: vec!["https://relay.acme.example/".to_owned()],
+        lookup: Some("https://door.acme.example/o/1/pkarr".to_owned()),
+        door: Some("https://door.acme.example/o/1/door/".to_owned()),
+        org: Some("b3JnLWtleS1mb3ItdGhlLWxpbmstYW5zd2VyLXRlc3Q".to_owned()),
+        enroll: Some(String::new()),
+        name: Some("Acme".to_owned()),
+        domain: Some("acme.example".to_owned()),
+        google: [("apple".to_owned(), "1.apps.googleusercontent.com".to_owned())].into(),
+    };
+    let mut answer = serde_json::to_value(answer).expect("json");
+    answer["enroll"] = enroll;
+    answer
 }
 
 /// A Claktory with organizations on, started from an org bootstrap file

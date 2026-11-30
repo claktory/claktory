@@ -69,6 +69,13 @@
         "input": "[",
         "modifiers": ["command", "shift"],
         "enabled": false
+      },
+      {
+        "id": "checklist-layout",
+        "title": "Show Checklist as Board",
+        "input": "b",
+        "modifiers": ["command"],
+        "enabled": false
       }
     ]
   },

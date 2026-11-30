@@ -18,6 +18,9 @@
     <!-- A sound file playing, in the media controls and on the lock screen
          (SoundSession.kt), and its category in Android's Settings. -->
     <string name="channel_sound">Sound files</string>
+    <string name="channel_sending">Sending</string>
+    <string name="sending">Sending…</string>
+    <string name="sending_to">Sending to %1$s…</string>
     <string name="sound_play">Play</string>
     <string name="sound_pause">Pause</string>
     <string name="sound_back">Back 15 seconds</string>

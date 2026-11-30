@@ -1214,6 +1214,7 @@ on a phone, still owed for every item.
 | `factory/device` `saveText` | `TextSave.kt`: the system's save dialog (`ACTION_CREATE_DOCUMENT`), the text written as UTF-8 into the document made, only another app's provider | the iPhone's own save sheet |
 | `factory/device` `takePhoto` | `PhotoCapture.kt`: the phone's camera app through `ACTION_IMAGE_CAPTURE` into `CameraFiles` (write grant, one address), GPS tags removed, moved into the Attachments folder | `Attach` |
 | `factory/recorder` (+`/events`) | `VoiceRecorder.kt`: `MediaRecorder`, AAC in .m4a, 16 kHz mono, 32 kbps, ten minutes; audio focus; a call or leaving the screen interrupts, keeping the file | `Recorder.swift` |
+| `factory/sending` | `SendKeepAlive.kt`: `pending {count, to}` from the send queue. On Android 14+ the first send in flight, while the app shows, starts `SendService` in the foreground (`shortService`, a quiet "Sending…" notification Android shows only past a few seconds), so a cached app's freeze and network cut (seconds after Home on Android 16) don't stall it; none in flight, the engine going, or Android's end after about 3 minutes stops it, and after Android's end none starts again until the sends in flight are done. A send that starts after the person left isn't kept (Android refuses the start); it finishes on return, as before 14. Below 14 nothing changes. Proof: `SendKeepPolicyTest` (JVM), `SendKeepAliveTest` | — |
 | `factory/audio` (+`/events`) | `AudioPlayback.kt`: `MediaPlayer`; `play` with `kind` (`voice`, or `file` for a viewer's sound file), `prepare` (a length, without playing), `rate` (0.5–2, 1 for each new file), the old file's `stopped` before a new one plays. A voice message takes transient focus and pauses for a call, unplugged headphones or leaving the screen. A sound file takes full focus, plays on with the screen locked or in another app, and after a call; `SoundSession.kt` shows it in the media controls (a `MediaSession` and its notification, `PlaybackService` in the foreground while it plays, `mediaPlayback`), whose play, pause, ±15 s and seek come back as ordinary events | `AudioPlayer.swift` |
 | `claktory/video` | `VideoPlayback.kt`: `MediaPlayer` into a `SurfaceProducer` texture; the file's turn reported as `quarterTurns` unless the texture turns frames itself | `VideoPlayers.swift` |
 | `factory/device` `cameraAccess`, `cameraRefusedOnce`, `requestCamera`, `openCameraSettings`, `qrCode`; `claktory/scanner` view | `QrScanner.kt`: Camera2 into a `TextureView`, frames read with ZXing core 3.5.3 (Apache-2.0, Fugo's review; pinned, Maven Central only); the camera open only while the view shows and the app is on screen; frames in memory only, nothing read logged, codes over 4 KB ignored | `Scanner.swift`, `AppDelegate.qrCode` |
@@ -1432,7 +1433,9 @@ at launch; Firebase's library adds `WAKE_LOCK` and
 `com.google.android.c2dm.permission.RECEIVE` (receiving pushes through
 Google Play services; §10, Notifications). `FOREGROUND_SERVICE` and
 `FOREGROUND_SERVICE_MEDIA_PLAYBACK`, granted at install: a sound file the
-person plays plays on with the screen locked (§10, `factory/audio`). No storage, contacts, location, phone or account
+person plays plays on with the screen locked (§10, `factory/audio`), and
+messages the person sent finish sending after they leave (Android 14+, a
+short service, which needs no type permission; §10, `factory/sending`). No storage, contacts, location, phone or account
 permissions.
 
 **Components:** `MainActivity`, `LinkActivity` (links, the sign-in
@@ -1445,7 +1448,9 @@ only to holders of Google's `c2dm.permission.SEND`, which is Play
 services), its own messaging service, component discovery service and init
 provider, and the data transport's scheduler service and receiver (not
 exported); `PlaybackService` (not exported), in the foreground only while
-a sound file the person started plays.
+a sound file the person started plays; `SendService` (not exported,
+`shortService`), in the foreground only while sends the person started
+are in flight, at most about 3 minutes (Android ends it then).
 No other background work.
 
 **Libraries with code on the phone:** Flutter's engine and the app's Dart,

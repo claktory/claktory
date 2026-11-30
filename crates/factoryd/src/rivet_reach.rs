@@ -142,6 +142,7 @@ pub(crate) fn reach(body: &Body) -> Vec<Reach> {
         | Body::PaneOpened(_)
         | Body::SetPresentation(_)
         | Body::SetChecklistScope(_)
+        | Body::SetChecklistLayout(_)
         | Body::WatchFiles(_)
         | Body::FetchApp(_)
         | Body::ListFolders(_)
@@ -194,7 +195,7 @@ pub(crate) fn reach(body: &Body) -> Vec<Reach> {
         | Body::DmEnrollLeaf(_) => vec![View],
         // Rivet's tools.
         Body::RunCommand(_) => vec![Tool(&["agents_clear", "agents_compact"])],
-        Body::ChangeMonitor(_) => vec![Tool(&["monitors_change"])],
+        Body::ChangeMonitor(_) | Body::EditMonitor(_) => vec![Tool(&["monitors_change"])],
         Body::StopTask(_) => vec![Tool(&["tasks_stop"])],
         Body::PrioritizeTask(_) => vec![Tool(&["tasks_prioritize"])],
         // Resources' `clear_cache`.
@@ -527,11 +528,9 @@ fn update_pipe(request: &v1::UpdatePipe) -> Vec<Reach> {
         send_only: _,
         lift_ids: _,
     } = request;
-    // Its name, what it's for and its instructions on a card (#471 G2).
-    vec![
-        Tool(&["pipes_sender", "pipes_settings"]),
-        Person("letting go an agent still limited after it left a pipe is the person's: it read the pipe while limited to it"),
-    ]
+    // Its name, what it's for and its instructions on a card, and letting
+    // go an agent still limited after leaving it on one of its own.
+    vec![Tool(&["pipes_sender", "pipes_settings"])]
 }
 
 #[cfg(test)]

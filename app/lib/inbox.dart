@@ -29,8 +29,8 @@ import 'account_page_approval.dart'
     show
         AccountPageCard,
         PageRequestWatch,
+        pageRequestHead,
         pageRequestLine,
-        pageRequestTitle,
         pageRequestsWaiting,
         watchPageRequests;
 import 'app_access_card.dart' show AppAccessCard, appAccessSummary;
@@ -1303,6 +1303,7 @@ class _NeedsYouListState extends State<NeedsYouList> {
       _store.addListener(_rebuild);
       _runs.addListener(_runsChanged);
       _backend.heldHere.addListener(_rebuild);
+      _backend.answering.addListener(_rebuild);
       _store.revealAlert.addListener(_reveal);
       // A computer asking to join: fetched for its row, counting down.
       _joins = watchJoins(context, _backend)..addListener(_rebuild);
@@ -1325,6 +1326,7 @@ class _NeedsYouListState extends State<NeedsYouList> {
     _store.removeListener(_rebuild);
     _runs.removeListener(_runsChanged);
     _backend.heldHere.removeListener(_rebuild);
+    _backend.answering.removeListener(_rebuild);
     // After the frame: the cards still showing them hear it once the tree
     // can be built again.
     final runs = _runs;
@@ -2364,8 +2366,15 @@ class _Bubble extends StatelessWidget with _ItemParts {
       ),
       child: button,
     );
+    // Its Dismiss on its way, or held for Undo: pressed again, nothing.
+    final dismissing =
+        dismissable && backend.isAnswering(answeringCard(item, entry) ?? '');
     final dismissButton = touchPill(
-      Button(label: 'Dismiss', filled: true, onPressed: dismiss),
+      Button(
+        label: 'Dismiss',
+        filled: true,
+        onPressed: dismissing ? null : dismiss,
+      ),
     );
     // Signs in, unlocks or saves the key at a click, with nothing to read
     // first: the row says what the click does, where a chevron would say
@@ -3088,13 +3097,7 @@ mixin _ItemParts {
         : item.kind == NeedsYouKind.join
         ? joinWords(backend, item.sessionId).who
         : item.kind == NeedsYouKind.accountPage
-        ? pageRequestTitle(
-            workspace.account.pageApprovalsWaiting
-                    .where((request) => request.id == item.sessionId)
-                    .firstOrNull
-                    ?.action ??
-                '',
-          )
+        ? pageRequestHead(backend, item.sessionId)
         : item.isAlert
         ? switch (alertsOf(workspace.alerts, item)) {
             [final latest, ...] when item.kind == NeedsYouKind.alertGroup =>

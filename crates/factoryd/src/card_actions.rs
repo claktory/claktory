@@ -679,6 +679,10 @@ pub(crate) struct PipeChange {
     /// With `delete`: the agents it limits that no other pipe does, which
     /// deleting it lets go, as they were when it was asked.
     pub lets_go: Vec<String>,
+    /// Agents still limited after leaving it (`Record::kept_limited`) that
+    /// it lets go: they read it while limited to it. Only ever on a card of
+    /// its own, never a proposal's grant.
+    pub lift: Vec<String>,
     /// The person's websites it stops sharing with the pipe, by share id:
     /// their names when it was asked (#471 G4). Always a narrowing.
     pub stop_sharing: std::collections::BTreeMap<String, String>,
@@ -760,8 +764,9 @@ impl PipeChange {
         if self.delete {
             wider.push("delete it".to_owned());
         }
-        if !self.lets_go.is_empty() {
-            wider.push(format!("let {} go: no longer limited by it", names(&self.lets_go, name)));
+        let freed = self.freed();
+        if !freed.is_empty() {
+            wider.push(format!("let {} go: no longer limited by it", names(&freed, name)));
         }
         if self.review_outgoing == Some(false) && record.review {
             wider.push("turn Review outgoing off".to_owned());
@@ -880,6 +885,11 @@ impl PipeChange {
         if self.delete {
             said.push(format!("{} {}", verb("delete", "deleted"), it()));
         }
+        if !self.lift.is_empty() {
+            // What it read and could do once let go, the card says apart.
+            let who = self.names(&self.lift, name);
+            said.push(if done { format!("let {who} go, no longer limited by it") } else { format!("let {who} go") });
+        }
         if !self.lets_go.is_empty() {
             let who = self.names(&self.lets_go, name);
             said.push(if done {
@@ -894,10 +904,16 @@ impl PipeChange {
         said
     }
 
+    /// The agents it lets go: those deleting it frees, or those it lifts.
+    fn freed(&self) -> Vec<String> {
+        self.lets_go.iter().chain(&self.lift).cloned().collect()
+    }
+
     /// Whether it does what no proposal's grant covers (#471): new words,
-    /// a higher spending limit, or deleting the pipe.
+    /// a higher spending limit, letting an agent go, or deleting the pipe.
     pub(crate) fn only_on_a_card(&self) -> bool {
-        self.name.is_some()
+        !self.lift.is_empty()
+            || self.name.is_some()
             || self.purpose.is_some()
             || self.instructions.is_some()
             || self.spend_cap_usd.is_some_and(|usd| usd > self.spend_cap_was)
@@ -934,6 +950,12 @@ impl PipeChange {
         {
             return Err("The pipe's name, what it's for or its instructions changed since this request was asked: dismiss it, and ask again."
                 .to_owned());
+        }
+        if let Some(id) = self.lift.iter().find(|id| !record.kept_limited.contains(id)) {
+            return Err(format!(
+                "{} is no longer limited after leaving the pipe, so there's no one to let go: dismiss this request.",
+                self.names(std::slice::from_ref(id), &|id| factory.agent_name(id))
+            ));
         }
         if self.spend_cap_usd.is_some() {
             let now = crate::pipes::spend::caps(&factory.store.db(), &self.spend_agent).map(|(usd, _)| usd).unwrap_or_default();
@@ -1399,7 +1421,9 @@ pub(crate) async fn apply_pipe(factory: &Arc<Factory>, change: &PipeChange, by: 
     request.name = change.name.clone();
     request.purpose = change.purpose.clone();
     request.prompt = change.instructions.clone();
+    request.lift_ids = change.lift.clone();
     let settings = request.members.is_some()
+        || !request.lift_ids.is_empty()
         || request.name.is_some()
         || request.purpose.is_some()
         || request.prompt.is_some()

@@ -426,10 +426,16 @@ async fn a_member_updates_only_as_its_organization_says_and_still_goes_back_from
     assert_eq!(std::fs::read(&installed).expect("read"), original);
 
     // The one chosen is; it doesn't start, and the one before comes back.
+    // Recorded as a channel's download records it: on Linux, while agents'
+    // commands are contained, only such a release goes in.
     publish(&home, chosen, broken);
+    factoryd::channel::record_download_for_tests(&factoryd::home::Home::new(home.clone()), chosen);
     drop((client, view));
     let (mut client, mut view) = reconnect(addr, |workspace| workspace.latest_release == chosen).await;
-    assert!(matches!(apply_request(&mut client, &mut view, install()).await, v1::server_message::Body::Ack(_)));
+    match apply_request(&mut client, &mut view, install()).await {
+        v1::server_message::Body::Ack(_) => {}
+        other => panic!("installing the chosen version, got {other:?}"),
+    }
     let (_client, view) = reconnect(addr, |workspace| !workspace.update_error.is_empty()).await;
     assert_eq!(view.workspace.version, "dev");
     assert!(view.workspace.update_error.starts_with(&format!("{chosen} didn't start, so ")), "{}", view.workspace.update_error);

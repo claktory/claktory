@@ -357,6 +357,170 @@ void main() {
     expect(find.textContaining('--worker', findRichText: true), findsNothing);
   });
 
+  group('a computer that runs Claktories, not agents', () {
+    Future<void> add(
+      WidgetTester tester,
+      String name, {
+      bool host = true,
+    }) async {
+      await tester.tap(find.text('Add a computer…'));
+      await settle(tester);
+      if (host) {
+        await tester.tap(find.text('Runs Claktories, not agents'));
+        await settle(tester);
+      }
+      await tester.enterText(
+        find
+            .descendant(
+              of: find.byType(AddComputerForm),
+              matching: find.byType(EditableText),
+            )
+            .first,
+        name,
+      );
+      await tester.pump();
+      await tester.tap(find.text('Add'));
+      await settle(tester);
+    }
+
+    testWidgets("on one's own Claktory: it says what a host is, adds one "
+        'as a host, and says what to run there and when it joined', (
+      tester,
+    ) async {
+      final harness = await _settings(tester, _workspace(computers: []));
+      harness.backend
+        ..computerJoin = ComputerJoin(
+          computerId: 'h1',
+          command: 'install --join <<<HOST',
+          expiresMs: Int64(_now + 600000),
+        )
+        ..onSend = (message) {
+          if (!message.hasAddComputer()) return;
+          harness.backend.workspace.apply(
+            harness.backend.workspace.workspace.deepCopy()
+              ..computers.add(
+                Computer(
+                  id: 'h1',
+                  name: message.addComputer.name,
+                  state: ComputerState.COMPUTER_STATE_JOINING,
+                  role: message.addComputer.role,
+                ),
+              ),
+          );
+        };
+      await tester.tap(find.text('Add a computer…'));
+      await settle(tester);
+      expect(
+        find.textContaining('runs whole Claktories in containers'),
+        findsOneWidget,
+      );
+      await tester.tap(find.byType(Toggle).first);
+      await settle(tester);
+      expect(find.textContaining('with Podman or Docker'), findsOneWidget);
+      await tester.tap(find.text('Cancel'));
+      await settle(tester);
+      await add(tester, 'rack-one');
+      expect(
+        (_adds(harness).single.name, _adds(harness).single.role),
+        ('rack-one', ComputerRole.COMPUTER_ROLE_HOST),
+      );
+      expect(find.text('Join rack-one'), findsOneWidget);
+      expect(
+        find.textContaining('the user its Claktories should run as'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('<<<HOST', findRichText: true), findsWidgets);
+      harness.backend.workspace.apply(
+        harness.backend.workspace.workspace.deepCopy()
+          ..computers.first.state = ComputerState.COMPUTER_STATE_CONNECTED,
+      );
+      await settle(tester);
+      expect(find.text('rack-one joined'), findsOneWidget);
+      expect(find.text('rack-one can run Claktories now.'), findsOneWidget);
+    });
+
+    testWidgets('left off, it adds a worker as before', (tester) async {
+      final harness = await _settings(tester, _workspace(computers: []));
+      await add(tester, 'build-box', host: false);
+      expect(_adds(harness).single.hasRole(), isFalse);
+    });
+
+    for (final org in [
+      OrgHere(orgName: 'Serac', bundles: ['owner'], role: 'member'),
+      OrgHere(orgName: 'Serac', bundles: ['admin'], role: 'org'),
+    ]) {
+      testWidgets("in an organization, not for ${org.bundles.single} "
+          "without deploying (an admin's bundle alone isn't enough)", (
+        tester,
+      ) async {
+        await _settings(tester, _workspace(computers: [])..org = org);
+        await tester.tap(find.text('Add a computer…'));
+        await settle(tester);
+        expect(find.text('Add a computer'), findsOneWidget);
+        expect(find.text('Runs Claktories, not agents'), findsNothing);
+      });
+    }
+
+    testWidgets("in an organization, for whoever may deploy; to one who "
+        "can't see the host yet, what to run there all the same", (
+      tester,
+    ) async {
+      final deployer = _workspace(computers: [])
+        ..org = OrgHere(
+          orgName: 'Serac',
+          bundles: ['admin'],
+          role: 'org',
+          mayDeploy: true,
+        );
+      final harness = await _settings(tester, deployer);
+      harness.backend.computerJoin = ComputerJoin(
+        computerId: 'h2',
+        command: 'install --join <<<HOST',
+        expiresMs: Int64(_now + 600000),
+      );
+      await add(tester, 'rack-two');
+      expect(_adds(harness).single.role, ComputerRole.COMPUTER_ROLE_HOST);
+      expect(find.text('This computer was removed.'), findsNothing);
+      expect(find.text('Join rack-two'), findsOneWidget);
+      expect(find.textContaining('<<<HOST', findRichText: true), findsWidgets);
+    });
+  });
+
+  for (final (who, org, manages) in [
+    (
+      'custody without deploying',
+      OrgHere(orgName: 'Serac', role: 'org'),
+      false,
+    ),
+    (
+      'one who may deploy',
+      OrgHere(orgName: 'Serac', role: 'org', mayDeploy: true),
+      true,
+    ),
+    ("one's own Claktory", null, true),
+  ]) {
+    testWidgets("a host's row to $who: Remove and its command only for "
+        'whoever may deploy', (tester) async {
+      final workspace = _workspace(
+        computers: [
+          Computer(
+            id: 'h1',
+            name: 'rack-one',
+            role: ComputerRole.COMPUTER_ROLE_HOST,
+            state: ComputerState.COMPUTER_STATE_JOINING,
+            joinExpiresMs: Int64(_now + 600000),
+          ),
+        ],
+      );
+      if (org != null) workspace.org = org;
+      await _settings(tester, workspace);
+      // The section shows this one row: its buttons are the only ones.
+      final shown = manages ? findsOneWidget : findsNothing;
+      expect(find.text('Remove…'), shown);
+      expect(find.text('Show the command…'), shown);
+    });
+  }
+
   testWidgets('Add a computer over ssh: Add starts joining it over ssh, '
       'and the dialog says how it goes', (tester) async {
     final harness = await _settings(tester, _workspace(computers: []));
@@ -381,7 +545,11 @@ void main() {
     await tester.tap(find.text('Add a computer…'));
     await settle(tester);
     // The switch first, before any name; its words turn it over too.
-    await tester.tap(find.byType(Toggle));
+    await tester.tap(
+      find.byWidgetPredicate(
+        (w) => w is Toggle && w.label == 'Run it over ssh for me',
+      ),
+    );
     await settle(tester);
     expect(find.text('ssh to'), findsOneWidget);
     await tester.tap(find.text('Run it over ssh for me'));

@@ -86,14 +86,28 @@ class RecordingBackend extends Backend {
   /// When set, UndoAnswer is refused with this code and words.
   (ErrorCode, String)? undoRefused;
 
+  /// When set, requests are answered once it completes, as over a slow
+  /// connection.
+  Future<void>? answerAfter;
+
   Future<void> _record(ClientMessage message) {
     sent.add(message);
     onSend?.call(message);
+    if (answerAfter case final after?) {
+      return after.then((_) => _answer(message));
+    }
+    return _answer(message);
+  }
+
+  Future<void> _answer(ClientMessage message) {
     final reason = refuse;
     if (reason != null) return Future.error(RequestFailure(reason));
     if (heldAs?.call(message) case final held?) noteHeld(message, held);
     return Future.value();
   }
+
+  @override
+  Future<void> sendDecision(ClientMessage message) => _record(message);
 
   @override
   Future<void> sendAnswerHold(Duration hold) => _record(
@@ -161,6 +175,15 @@ class RecordingBackend extends Backend {
     record.checklistTeam.remove(agentId);
     if (team) record.checklistTeam.add(agentId);
     presentation.value = record;
+  }
+
+  /// Recorded, and this device's record changed as the backend would.
+  @override
+  Future<void> setChecklistLayout({required bool board}) async {
+    await _record(
+      ClientMessage(setChecklistLayout: SetChecklistLayout(board: board)),
+    );
+    presentation.value = presentation.value.deepCopy()..checklistBoard = board;
   }
 
   /// What [listErrandLog] answers: the browser log.
@@ -371,29 +394,6 @@ class RecordingBackend extends Backend {
   );
 
   @override
-  Future<void> decideProposal(
-    String agentId,
-    String proposalId, {
-    required bool approve,
-    String comment = '',
-    String chatId = '',
-    bool reply = false,
-    int? revision,
-  }) => _record(
-    ClientMessage(
-      decideProposal: DecideProposal(
-        agentId: agentId,
-        chatId: chatId,
-        proposalId: proposalId,
-        approve: approve && !reply,
-        comment: comment,
-        reply: reply,
-        revision: revision == null || revision <= 0 ? null : revision,
-      ),
-    ),
-  );
-
-  @override
   Future<void> stopTask(String agentId, String taskId) => _record(
     ClientMessage(
       stopTask: StopTask(agentId: agentId, taskId: taskId),
@@ -414,6 +414,18 @@ class RecordingBackend extends Backend {
       ),
     ),
   );
+
+  @override
+  Future<void> editMonitor(String agentId, int monitorId, String prompt) =>
+      _record(
+        ClientMessage(
+          editMonitor: EditMonitor(
+            agentId: agentId,
+            monitorId: monitorId,
+            prompt: prompt,
+          ),
+        ),
+      );
 
   @override
   Future<void> forkConversation(String agentId, Int64 seq, Int64 timestampMs) =>
@@ -945,10 +957,18 @@ class RecordingBackend extends Backend {
   var computerJoin = ComputerJoin(computerId: 'c1');
 
   @override
-  Future<ComputerJoin> addComputer(String name, {String ssh = ''}) async {
+  Future<ComputerJoin> addComputer(
+    String name, {
+    String ssh = '',
+    bool host = false,
+  }) async {
     await _record(
       ClientMessage(
-        addComputer: AddComputer(name: name, ssh: ssh.isEmpty ? null : ssh),
+        addComputer: AddComputer(
+          name: name,
+          ssh: ssh.isEmpty ? null : ssh,
+          role: host ? ComputerRole.COMPUTER_ROLE_HOST : null,
+        ),
       ),
     );
     return computerJoin;
@@ -1666,51 +1686,6 @@ class RecordingBackend extends Backend {
       secretRequestDone: SecretRequestDone(
         agentId: agentId,
         requestId: requestId,
-      ),
-    ),
-  );
-
-  @override
-  Future<void> decideSecretRequest(
-    String agentId,
-    String requestId, {
-    required bool approve,
-    List<SecretEntry> entries = const [],
-    String comment = '',
-    String secretId = '',
-    String name = '',
-    String description = '',
-    Map<String, String> aliases = const {},
-    bool asIs = false,
-    bool approveOnly = false,
-    bool? askEachTime,
-    int passwordLength = 0,
-    bool deleteOriginals = false,
-    bool grantToAsker = false,
-    bool reply = false,
-    bool askWhatFailed = false,
-    int? revision,
-  }) => _record(
-    ClientMessage(
-      decideSecretRequest: DecideSecretRequest(
-        agentId: agentId,
-        requestId: requestId,
-        approve: approve,
-        entries: entries,
-        comment: comment,
-        secretId: secretId,
-        name: name,
-        description: description,
-        aliases: aliases.entries,
-        asIs: asIs,
-        approveOnly: approveOnly,
-        askEachTime: askEachTime,
-        passwordLength: passwordLength,
-        deleteOriginals: deleteOriginals,
-        grantToAsker: grantToAsker,
-        reply: reply,
-        askWhatFailed: askWhatFailed ? true : null,
-        revision: revision,
       ),
     ),
   );
@@ -2920,61 +2895,6 @@ class RecordingBackend extends Backend {
   @override
   Future<void> readAlerts(List<String> ids) =>
       _record(ClientMessage(readAlerts: ReadAlerts(ids: ids)));
-
-  @override
-  Future<void> answerAsk(
-    String agentId,
-    int seq, {
-    String text = '',
-    bool dismiss = false,
-    bool reply = false,
-    bool resolve = false,
-    AskAnsweredFrom from = AskAnsweredFrom.ASK_ANSWERED_FROM_UNSPECIFIED,
-    List<Attachment> attachments = const [],
-    int? step,
-    int? revision,
-    int? talkSeen,
-    bool confirmed = false,
-    String choice = '',
-  }) => _record(
-    ClientMessage(
-      answerAsk: AnswerAsk(
-        agentId: agentId,
-        seq: Int64(seq),
-        text: text,
-        dismiss: dismiss || reply,
-        reply: reply,
-        resolve: resolve,
-        from: from,
-        attachments: attachments,
-        step: step,
-        revision: revision == null || revision <= 0 ? null : revision,
-        talkSeen: talkSeen,
-        confirmed: confirmed ? true : null,
-        choice: choice.isEmpty ? null : choice,
-      ),
-    ),
-  );
-
-  @override
-  Future<void> decideSecretApproval(
-    String agentId,
-    int seq,
-    bool allow, {
-    String comment = '',
-    bool reply = false,
-  }) => _record(
-    ClientMessage(
-      decideSecretApproval: DecideSecretApproval(
-        agentId: agentId,
-        seq: Int64(seq),
-        // A reply (#370) is never a yes, to an older Claktory too.
-        allow: allow && !reply,
-        comment: comment,
-        reply: reply,
-      ),
-    ),
-  );
 
   @override
   Future<void> sendBrowser(ClientMessage message) => _record(message);

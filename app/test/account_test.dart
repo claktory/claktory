@@ -295,6 +295,39 @@ void main() {
     expect(harness.backend.sent.where((m) => m.hasSelectAgent()), isEmpty);
   });
 
+  testWidgets('the link to how the email is used is reached with Tab after '
+      'the email, says when it has the keys, and Enter opens it', (
+    tester,
+  ) async {
+    final opened = <Uri>[];
+    openAccountPage = (url) async {
+      opened.add(url);
+      return true;
+    };
+    addTearDown(() => openAccountPage = (url) async => true);
+    final semantics = tester.ensureSemantics();
+    await showAccount(tester, signedOut);
+    // The email field has the keys at first; Send code takes nothing until
+    // there's an email, so the link comes next.
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pump();
+    expect(
+      FocusManager.instance.primaryFocus?.context
+          ?.findAncestorWidgetOfExactType<PrivacyLink>(),
+      isNotNull,
+    );
+    expect(
+      tester.getSemantics(
+        find.bySemanticsLabel('How Claktory uses your email'),
+      ),
+      isSemantics(isLink: true, isFocusable: true, isFocused: true),
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(opened, [privacyPage]);
+    semantics.dispose();
+  });
+
   testWidgets('on a phone, the app behind the sign-in is inert', (
     tester,
   ) async {

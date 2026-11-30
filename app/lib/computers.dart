@@ -447,6 +447,11 @@ class _ComputerRowState extends State<_ComputerRow> with SettingRequests {
           : '${agents.length} agents',
     ].join(' · ');
     final removing = computer.state == ComputerState.COMPUTER_STATE_REMOVING;
+    // A host is removed and joined only by whoever may deploy, which seeing
+    // its row (with the Claktory's custody) doesn't mean.
+    final manages =
+        computer.role != ComputerRole.COMPUTER_ROLE_HOST ||
+        mayAddHosts(widget.workspace);
     final remove = Button(
       label: 'Remove…',
       danger: true,
@@ -499,7 +504,7 @@ class _ComputerRowState extends State<_ComputerRow> with SettingRequests {
                   ],
                 ),
               ),
-              if (!largeText(context)) ...[
+              if (manages && !largeText(context)) ...[
                 const SizedBox(width: Space.m),
                 remove,
               ],
@@ -527,7 +532,7 @@ class _ComputerRowState extends State<_ComputerRow> with SettingRequests {
                 ],
               ),
             ),
-          if (joining)
+          if (joining && manages)
             Padding(
               padding: const EdgeInsets.only(left: Space.l, top: Space.s),
               child: Wrap(
@@ -591,7 +596,7 @@ class _ComputerRowState extends State<_ComputerRow> with SettingRequests {
               padding: const EdgeInsets.only(left: Space.l, top: Space.s),
               child: UpdateCommand(computer: computer),
             ),
-          if (largeText(context))
+          if (manages && largeText(context))
             Padding(
               padding: const EdgeInsets.only(left: Space.l, top: Space.s),
               child: Align(alignment: Alignment.centerLeft, child: remove),
@@ -648,8 +653,11 @@ class JoinCommand extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Text(
-          'Run this in a terminal on ${computerName(computer)}, as the '
-          'user agents should work as (not root):',
+          computer.role == ComputerRole.COMPUTER_ROLE_HOST
+              ? 'Run this in a terminal on ${computerName(computer)}, as the '
+                    'user its Claktories should run as (not root):'
+              : 'Run this in a terminal on ${computerName(computer)}, as the '
+                    'user agents should work as (not root):',
           style: type.caption.copyWith(color: palette.textMuted),
         ),
         const SizedBox(height: Space.xs),
@@ -753,8 +761,15 @@ void confirmRemoveComputer(
   );
 }
 
-/// Add a computer: its name, and optionally where to reach it over ssh;
-/// then what to run there, until it joins.
+/// Whether the person here may add a host (the organization's deploy
+/// permission, as this connection's request would be judged): a personal
+/// Claktory's owner holds everything.
+bool mayAddHosts(Workspace workspace) =>
+    !workspace.hasOrg() || workspace.org.mayDeploy;
+
+/// Add a computer: its name, as a worker or (where the person may deploy)
+/// a host, and optionally where to reach it over ssh; then what to run
+/// there, until it joins.
 class AddComputerForm extends StatefulWidget {
   const AddComputerForm({super.key, required this.close});
 
@@ -768,6 +783,7 @@ class _AddComputerFormState extends State<AddComputerForm> {
   final _name = TextEditingController();
   final _ssh = TextEditingController();
   var _overSsh = false;
+  var _host = false;
   var _adding = false;
   String? _error;
 
@@ -794,7 +810,8 @@ class _AddComputerFormState extends State<AddComputerForm> {
       _error = null;
     });
     try {
-      final join = await AppScope.of(context).addComputer(name, ssh: ssh);
+      final join = await AppScope.of(context)
+          .addComputer(name, ssh: ssh, host: _host);
       if (!mounted) return;
       setState(() {
         _added = join;
@@ -819,14 +836,19 @@ class _AddComputerFormState extends State<AddComputerForm> {
             join: added,
             overSsh: _sshAsked,
             close: widget.close,
+            added: (name: _name.text.trim(), host: _host),
           );
         }
         final name = _name.text.trim();
+        final hosts = mayAddHosts(store.workspace);
+        final host = hosts && _host;
         return FormFrame(
           title: 'Add a computer',
-          body:
-              'A Mac or Linux computer you can reach. Claktory gives you a '
-              'command to run there, once.',
+          body: host
+              ? 'A Linux server you can reach, with Podman or Docker. '
+                    'Claktory gives you a command to run there once.'
+              : 'A Mac or Linux computer you can reach. Claktory gives you a '
+                    'command to run there, once.',
           error: _error,
           submitLabel: 'Add',
           onSubmit:
@@ -840,11 +862,20 @@ class _AddComputerFormState extends State<AddComputerForm> {
               child: TextField(
                 controller: _name,
                 autofocus: true,
-                placeholder: 'Such as build-box',
+                placeholder: host ? 'Such as rack-one' : 'Such as build-box',
                 kind: InputKind.text,
                 onSubmitted: (_) => _add(),
               ),
             ),
+            if (hosts)
+              _Switch(
+                label: 'Runs Claktories, not agents',
+                note:
+                    'It runs whole Claktories in containers, such as your '
+                    "organization's, and never runs agents.",
+                value: _host,
+                onChanged: (on) => setState(() => _host = on),
+              ),
             // Spaced as a field is; its words turn it over too.
             Padding(
               padding: const EdgeInsets.only(bottom: Space.l),
@@ -887,6 +918,54 @@ class _AddComputerFormState extends State<AddComputerForm> {
           ],
         );
       },
+    );
+  }
+}
+
+/// A choice in Add a computer: its words, which turn it over too, a
+/// [Toggle] at the end, and a [note] under them; spaced as a field is.
+class _Switch extends StatelessWidget {
+  const _Switch({
+    required this.label,
+    required this.note,
+    required this.value,
+    required this.onChanged,
+  });
+
+  final String label;
+  final String note;
+  final bool value;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final type = TypeScale.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: Space.l),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          ToggleTap(
+            value: value,
+            onChanged: onChanged,
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    label,
+                    style: type.body.copyWith(color: palette.text),
+                  ),
+                ),
+                const SizedBox(width: Space.m),
+                Toggle(value: value, label: label, onChanged: onChanged),
+              ],
+            ),
+          ),
+          const SizedBox(height: Space.xs),
+          Text(note, style: type.caption.copyWith(color: palette.textMuted)),
+        ],
+      ),
     );
   }
 }
@@ -995,11 +1074,17 @@ class _JoinView extends StatefulWidget {
     required this.join,
     required this.overSsh,
     required this.close,
+    this.added,
   });
 
-  /// Null once it's removed.
+  /// Null once it's removed, or while this Claktory hasn't shown it.
   final Computer? computer;
   final ComputerJoin join;
+
+  /// What Add a computer added, its name and whether as a host: what the
+  /// command is for while the computer itself isn't in the Workspace (a
+  /// host, to someone who may deploy but holds no custody).
+  final ({String name, bool host})? added;
 
   /// Added with Run it over ssh for me on: Claktory runs the command over
   /// ssh at once, the person's Add having asked for it.
@@ -1011,6 +1096,15 @@ class _JoinView extends StatefulWidget {
 }
 
 class _JoinViewState extends State<_JoinView> with SettingRequests {
+  /// The computer has been in the Workspace: gone now, it was removed.
+  late var _seen = widget.computer != null;
+
+  @override
+  void didUpdateWidget(_JoinView old) {
+    super.didUpdateWidget(old);
+    if (widget.computer != null) _seen = true;
+  }
+
   @override
   void initState() {
     super.initState();
@@ -1029,7 +1123,19 @@ class _JoinViewState extends State<_JoinView> with SettingRequests {
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
     final type = TypeScale.of(context);
-    final computer = widget.computer;
+    final added = widget.added;
+    // Not shown here yet: what was added, waiting to join.
+    final computer =
+        widget.computer ??
+        (_seen || added == null
+            ? null
+            : Computer(
+                id: widget.join.computerId,
+                name: added.name,
+                state: ComputerState.COMPUTER_STATE_JOINING,
+                role: added.host ? ComputerRole.COMPUTER_ROLE_HOST : null,
+              ));
+    final host = computer?.role == ComputerRole.COMPUTER_ROLE_HOST;
     final joined =
         computer != null &&
         (computer.state == ComputerState.COMPUTER_STATE_CONNECTED ||
@@ -1048,8 +1154,10 @@ class _JoinViewState extends State<_JoinView> with SettingRequests {
       body: computer == null
           ? 'This computer was removed.'
           : joined
-          ? "You can put agents on it now, in New agent or an agent's "
-                'settings.'
+          ? host
+                ? '${computerName(computer)} can run Claktories now.'
+                : "You can put agents on it now, in New agent or an agent's "
+                      'settings.'
           : null,
       error: null,
       submitLabel: 'Done',

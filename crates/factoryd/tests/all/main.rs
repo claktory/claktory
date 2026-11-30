@@ -70,6 +70,7 @@ mod computer_ssh;
 mod computer_unreached;
 mod computers;
 mod comments;
+mod config_note;
 mod connectors;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod containment_card;
@@ -165,6 +166,7 @@ mod org_contained;
 mod org_create;
 #[cfg(unix)]
 mod org_deploy;
+mod org_person_pieces;
 mod org_door;
 mod org_requests;
 mod org_revocation;

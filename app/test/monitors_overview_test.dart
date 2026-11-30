@@ -317,6 +317,40 @@ void main() {
     expect(find.textContaining('Fired: on schedule'), findsOneWidget);
   });
 
+  testWidgets('an edited prompt is a line saying what it said before, '
+      'by the person or an agent', (tester) async {
+    final harness = _harness();
+    final base = DateTime(2026, 11, 23, 9).millisecondsSinceEpoch;
+    MonitorEvent event(int seq, MonitorEventKind kind, String detail) =>
+        MonitorEvent(
+          seq: Int64(seq),
+          timeMs: Int64(base + seq * 60000),
+          kind: kind,
+          detail: detail,
+        );
+    harness.backend.monitorHistories['a1/1'] = [
+      event(3, MonitorEventKind.MONITOR_EVENT_KIND_EDITED, 'Check the logs.')
+        ..actor = 'a2',
+      event(
+        2,
+        MonitorEventKind.MONITOR_EVENT_KIND_EDITED,
+        'Check the build.\nThen tell me.',
+      ),
+      event(1, MonitorEventKind.MONITOR_EVENT_KIND_CREATED, 'every 1h'),
+    ];
+    await _open(tester, harness);
+    await tester.tap(find.text('Nightly build'));
+    await pumpFrames(tester);
+    expect(
+      find.textContaining('Prompt edited by Writer: it said “Check the logs.”'),
+      findsOneWidget,
+    );
+    expect(
+      find.textContaining('Prompt edited: it said “Check the build.…”'),
+      findsOneWidget,
+    );
+  });
+
   testWidgets('none yet, and a refusal says why', (tester) async {
     final harness = Harness(_workspace());
     await _open(tester, harness);

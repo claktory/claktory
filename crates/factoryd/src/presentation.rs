@@ -51,6 +51,16 @@ CREATE TABLE presentation_checklist_team (
 );
 ";
 
+/// The migration that kept, per device, whether it shows checklists as a
+/// board (SetChecklistLayout).
+pub(crate) const CHECKLIST_LAYOUT: &str = "
+CREATE TABLE presentation_checklist_layouts (
+    device TEXT PRIMARY KEY,
+    board INTEGER NOT NULL,
+    updated INTEGER NOT NULL
+);
+";
+
 /// The most places a record keeps, and the longest pane id.
 const PLACES_MOST: usize = 64;
 const LEAF_ID_MOST: usize = 128;
@@ -143,7 +153,11 @@ pub(crate) fn of(db: &Connection, device: &str) -> rusqlite::Result<v1::Presenta
         crate::store::query(db, "SELECT agent FROM presentation_checklist_team WHERE device = ?1 ORDER BY agent", [device], |row| {
             row.get(0)
         })?;
-    Ok(v1::Presentation { agents, sidebar_hidden, checklist_team })
+    let checklist_board = db
+        .query_row("SELECT board FROM presentation_checklist_layouts WHERE device = ?1", [device], |row| row.get(0))
+        .optional()?
+        .unwrap_or(false);
+    Ok(v1::Presentation { agents, sidebar_hidden, checklist_team, checklist_board })
 }
 
 /// Sends `devices`' records to their connections.
@@ -243,6 +257,19 @@ pub(crate) fn set_checklist_scope(factory: &Factory, device: &str, request: &v1:
     Ok(())
 }
 
+/// SetChecklistLayout, from `device`'s connection: whether it shows
+/// checklists as a board or a list.
+pub(crate) fn set_checklist_layout(factory: &Factory, device: &str, request: &v1::SetChecklistLayout) -> Result<(), RequestError> {
+    let db = factory.store.db();
+    db.execute(
+        "INSERT INTO presentation_checklist_layouts (device, board, updated) VALUES (?1, ?2, ?3)
+         ON CONFLICT (device) DO UPDATE SET board = excluded.board, updated = excluded.updated",
+        params![device, request.board, now_ms()],
+    )?;
+    tell(factory, &db, [device.to_owned()]);
+    Ok(())
+}
+
 /// The agent's layout changed: panes it no longer has leave every device's
 /// record, and those devices hear of it.
 pub(crate) fn layout_changed(factory: &Factory, agent: &str) {
@@ -292,6 +319,7 @@ pub(crate) fn forget_device(factory: &Factory, device: &str) -> rusqlite::Result
     db.execute("DELETE FROM presentations WHERE device = ?1", [device])?;
     db.execute("DELETE FROM presentation_sidebars WHERE device = ?1", [device])?;
     db.execute("DELETE FROM presentation_checklist_team WHERE device = ?1", [device])?;
+    db.execute("DELETE FROM presentation_checklist_layouts WHERE device = ?1", [device])?;
     factory.presentations.devices.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(device);
     Ok(())
 }

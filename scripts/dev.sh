@@ -66,7 +66,10 @@ stop_dev_backend() {
 backend() {
   # With the test person (factoryd's qa-person feature): agents act as the
   # person here through scripts/qa.sh person dev, never on the real Claktory.
-  cargo build --manifest-path "$ROOT/Cargo.toml" -p factoryd -p claktory-apps -p claktory-speech --features factoryd/qa-person
+  # factoryd on its own, last: built beside the others with
+  # --features factoryd/qa-person, cargo leaves the feature out of its program.
+  cargo build --manifest-path "$ROOT/Cargo.toml" -p claktory-apps -p claktory-speech
+  cargo build --manifest-path "$ROOT/Cargo.toml" -p factoryd --features qa-person
   mkdir -p "$DEV_HOME/bin"
   local pidfile="$DEV_HOME/factoryd.pid"
   stop_dev_backend "$pidfile"

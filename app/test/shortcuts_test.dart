@@ -218,7 +218,7 @@ void main() {
     harness.backend.refuse =
         'Primary+[ already goes Back by default, so it '
         "can't go Forward too.";
-    await tester.tap(find.text('Record key…').last);
+    await tester.tap(find.text('Record key…').at(1));
     await settle(tester);
     await _chord(tester, [
       LogicalKeyboardKey.metaLeft,
@@ -234,7 +234,7 @@ void main() {
     harness.backend.refuse =
         '"Primary+Control+b" can\'t have Primary and Control together: '
         'Primary is Ctrl on Windows and Linux.';
-    await tester.tap(find.text('Record key…').last);
+    await tester.tap(find.text('Record key…').at(1));
     await settle(tester);
     expect(
       find.textContaining('already goes Back'),
@@ -251,7 +251,7 @@ void main() {
       ),
       findsOneWidget,
     );
-    await tester.tap(find.text('Record key…').last);
+    await tester.tap(find.text('Record key…').at(1));
     await settle(tester);
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await settle(tester);

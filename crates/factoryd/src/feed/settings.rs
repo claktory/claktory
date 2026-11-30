@@ -151,6 +151,7 @@ impl InForce {
         let here_shown = v1::OrgHere {
             org_name: directory.name.clone(),
             bundles: Vec::new(),
+            may_deploy: false,
             managed: managed(&settings, update.is_some(), role),
             pipes: settings.pipes.map(|pipes| pipes.shown().to_owned()).unwrap_or_default(),
             owner_name: owner_name(documents, here, &people),

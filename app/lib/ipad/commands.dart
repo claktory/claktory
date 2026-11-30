@@ -10,6 +10,7 @@ import '../layout.dart';
 import '../panes.dart' show pageKinds;
 import '../scope.dart' show AppPage;
 import '../settings_view.dart' show SectionSearch;
+import '../shortcuts.dart';
 import '../protocol/factory/v1/factory.pb.dart';
 import 'columns.dart';
 import 'document_host.dart' show DocumentPanel, documentKind;
@@ -70,6 +71,7 @@ List<WorkbenchCommand> workbenchCommands({
   VoidCallback? undoMove,
   bool appTabs = false,
   VoidCallback? search,
+  ChecklistLayoutCommand? checklistLayout,
 }) {
   final pinned = tier == WorkbenchTier.full && !focus.sidebarHidden;
   final sidebarShown = pinned || focus.overlayOpen;
@@ -216,6 +218,20 @@ List<WorkbenchCommand> workbenchCommands({
       run: appTabs ? () => AppTabsKeys.step(-1) : null,
       boundHere: false,
     ),
+    // An expanded checklist's List or Board: the checklist's own keys (the
+    // Claktory's checklist_layout binding), listed here so the menu and
+    // the ⌘-hold list show them; left out only when no binding has keys
+    // here.
+    if (checklistLayout?.keys case final keys?)
+      WorkbenchCommand(
+        id: 'checklist-layout',
+        title: checklistLayout!.board
+            ? 'Show Checklist as List'
+            : 'Show Checklist as Board',
+        keys: keys,
+        run: checklistLayout.run,
+        boundHere: false,
+      ),
     // The person's pinned agents: ⌘1 to ⌘9 open the
     // first nine, named, as clicking a pin does. Only the pins there are:
     // they end the list, so nothing after them shifts.
@@ -238,6 +254,53 @@ List<WorkbenchCommand> workbenchCommands({
       ),
   ];
 }
+
+/// The checklist's List or Board for the menu: its keys here, whether
+/// checklists show as a board now, and what switches them (null while no
+/// expanded checklist shows its list or board).
+typedef ChecklistLayoutCommand = ({
+  SingleActivator? keys,
+  bool board,
+  VoidCallback? run,
+});
+
+/// The first of [bindings] that applies here, with keys a menu can show:
+/// Primary is ⌘, as on every iPad.
+SingleActivator? menuKeysOf(Iterable<KeyBinding> bindings) {
+  for (final binding in bindings) {
+    if (!appliesHere(binding)) continue;
+    final parts = binding.keys.split('+');
+    final modifiers = parts.sublist(0, parts.length - 1).toSet();
+    final last = parts.last == 'Plus' ? '+' : parts.last;
+    final name = last.length == 1 ? last.toLowerCase() : last;
+    if (name.length > 1 && !_menuNamedKeys.contains(name)) continue;
+    final key = LogicalKeyboardKey.knownLogicalKeys
+        .where((key) => keyName(key) == name)
+        .firstOrNull;
+    if (key == null) continue;
+    return SingleActivator(
+      key,
+      meta: modifiers.contains('Primary') || modifiers.contains('Meta'),
+      control: modifiers.contains('Control'),
+      alt: modifiers.contains('Alt'),
+      shift: modifiers.contains('Shift'),
+    );
+  }
+  return null;
+}
+
+/// The named keys UIKeyCommand takes as [keyCommandInput] gives them: a
+/// binding to any other (F5, Home) has no keys in the menu, which would
+/// refuse the whole list for it.
+const _menuNamedKeys = {
+  'ArrowUp',
+  'ArrowDown',
+  'ArrowLeft',
+  'ArrowRight',
+  'Enter',
+  'Tab',
+  'Backspace',
+};
 
 /// Whether the sidebar's last move can be put back from the keyboard.
 enum MoveUndo {

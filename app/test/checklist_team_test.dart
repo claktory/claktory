@@ -245,6 +245,50 @@ void main() {
     expect(find.text('Ship part 1'), findsNothing);
   });
 
+  testWidgets('a request chip shows whole when the row has room', (
+    tester,
+  ) async {
+    await _show(tester, width: 1366);
+    final chip = tester.renderObject<RenderParagraph>(
+      find.text('Asked 4 days ago · 3 of 6 steps done'),
+    );
+    expect(chip.didExceedMaxLines, isFalse);
+  });
+
+  testWidgets("items under a group don't say again what they wait on", (
+    tester,
+  ) async {
+    await _show(
+      tester,
+      width: 1366,
+      answer: (_) => _team()..blocked.first.items.first.note = 'Needs 1.4',
+    );
+    expect(find.text('Ship part 1'), findsOneWidget);
+    expect(
+      find.byWidgetPredicate(
+        (widget) => widget is Text && (widget.data?.trim().isEmpty ?? false),
+      ),
+      findsNothing,
+    );
+    expect(find.text('Needs 1.4'), findsOneWidget);
+  });
+
+  testWidgets('beside a conversation, a group says how many it holds up', (
+    tester,
+  ) async {
+    await _show(tester, width: 400);
+    final details = tester.renderObject<RenderParagraph>(
+      find.text("Tester's #88 · holds up 6"),
+    );
+    expect(details.didExceedMaxLines, isFalse);
+    expect(
+      tester.getRect(find.text("Tester's #88 · holds up 6")).top,
+      greaterThanOrEqualTo(
+        tester.getRect(find.text('Mac check for 1.4')).bottom,
+      ),
+    );
+  });
+
   testWidgets('Show N more asks for the rest of a band, and of a group', (
     tester,
   ) async {

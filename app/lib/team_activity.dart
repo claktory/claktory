@@ -92,21 +92,59 @@ class TeamActivity extends StatelessWidget {
                           : Dot(color: palette.textFaint),
                     ),
                     const SizedBox(width: Space.xs),
-                    Text(
-                      '$count/$total',
-                      style: TextStyles.caption.copyWith(
-                        fontSize: 11,
-                        height: 1,
-                        fontWeight: FontWeight.w500,
-                        color: count > 0 ? palette.text : palette.textMuted,
-                        fontFeatures: const [FontFeature.tabularFigures()],
-                      ),
+                    Flexible(
+                      child: _Count(count: count, total: total),
                     ),
                   ],
                 ),
               ),
             ),
           ),
+        ),
+      ),
+    );
+  }
+}
+
+/// "4/23", as wide as the widest it can say with [total] ("23/23"), its
+/// figures tabular: the usage circles after it in the footer never move as
+/// agents start and stop, only when the total gains a digit. Where even
+/// the footer's whole line is too narrow for that ("100/100" at the
+/// largest text), it shrinks to fit rather than overflowing.
+class _Count extends StatelessWidget {
+  const _Count({required this.count, required this.total});
+
+  final int count;
+  final int total;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final style = TextStyles.caption.copyWith(
+      fontSize: 11,
+      height: 1,
+      fontWeight: FontWeight.w500,
+      color: count > 0 ? palette.text : palette.textMuted,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+    final widest = TextPainter(
+      text: TextSpan(text: '$total/$total', style: style),
+      textScaler: MediaQuery.textScalerOf(context),
+      textDirection: Directionality.of(context),
+      maxLines: 1,
+    )..layout();
+    final width = widest.width.ceilToDouble();
+    widest.dispose();
+    return FittedBox(
+      fit: BoxFit.scaleDown,
+      alignment: AlignmentDirectional.centerStart,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(minWidth: width),
+        child: Text(
+          '$count/$total',
+          textAlign: TextAlign.end,
+          maxLines: 1,
+          style: style,
         ),
       ),
     );

@@ -94,8 +94,19 @@ final privacyPage = Uri.parse('https://claktory.com/privacy');
 /// the person gives an email (signing a Claktory or a device in), so the
 /// privacy policy is a tap away before anything is sent. A finger's height
 /// on a phone.
-class PrivacyLink extends StatelessWidget {
+class PrivacyLink extends StatefulWidget {
   const PrivacyLink({super.key});
+
+  @override
+  State<PrivacyLink> createState() => _PrivacyLinkState();
+}
+
+/// Reached with Tab, as every link is: the focus ring round it while it
+/// has the keys, and Enter or Space opens it.
+class _PrivacyLinkState extends State<PrivacyLink> {
+  var _focused = false;
+
+  void _open() => unawaited(openAccountPage(privacyPage));
 
   @override
   Widget build(BuildContext context) {
@@ -105,30 +116,52 @@ class PrivacyLink extends StatelessWidget {
       alignment: Alignment.centerLeft,
       child: Semantics(
         link: true,
-        child: Pressable(
-          onTap: () => openAccountPage(privacyPage),
-          builder: (context, hovered) {
-            final link = Text(
-              'How Claktory uses your email',
-              style: TypeScale.of(context).caption.copyWith(
-                color: hovered ? palette.textMuted : palette.textFaint,
-                decoration: TextDecoration.underline,
-                decorationColor: hovered
-                    ? palette.textMuted
-                    : palette.textFaint,
-              ),
-            );
-            return phone
-                ? ConstrainedBox(
-                    constraints: const BoxConstraints(minHeight: Touch.target),
-                    child: Align(
-                      alignment: Alignment.centerLeft,
-                      widthFactor: 1,
-                      child: link,
-                    ),
-                  )
-                : link;
+        child: FocusableActionDetector(
+          onShowFocusHighlight: (value) => setState(() => _focused = value),
+          actions: {
+            ActivateIntent: CallbackAction<ActivateIntent>(
+              onInvoke: (_) {
+                _open();
+                return null;
+              },
+            ),
           },
+          child: Pressable(
+            onTap: _open,
+            builder: (context, hovered) {
+              final link = Text(
+                'How Claktory uses your email',
+                style: TypeScale.of(context).caption.copyWith(
+                  color: hovered ? palette.textMuted : palette.textFaint,
+                  decoration: TextDecoration.underline,
+                  decorationColor: hovered
+                      ? palette.textMuted
+                      : palette.textFaint,
+                ),
+              );
+              final ringed = DecoratedBox(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(4),
+                  border: Border.all(
+                    color: _focused ? palette.signal : const Color(0x00000000),
+                  ),
+                ),
+                child: link,
+              );
+              return phone
+                  ? ConstrainedBox(
+                      constraints: const BoxConstraints(
+                        minHeight: Touch.target,
+                      ),
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        widthFactor: 1,
+                        child: ringed,
+                      ),
+                    )
+                  : ringed;
+            },
+          ),
         ),
       ),
     );

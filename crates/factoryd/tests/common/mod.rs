@@ -123,6 +123,22 @@ pub fn ps_runs() -> bool {
     std::process::Command::new("ps").args(["-o", "pid=", "-p", &std::process::id().to_string()]).output().is_ok()
 }
 
+/// Whether this test runs inside a Seatbelt sandbox already (an agent's
+/// contained command), where macOS lets no child shut itself in further,
+/// so what needs that (the sound decoder) can't be tested here.
+pub fn in_a_sandbox() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn sandbox_check(pid: libc::pid_t, operation: *const std::ffi::c_char, kind: std::ffi::c_int, ...) -> std::ffi::c_int;
+        }
+        // SAFETY: a null operation with no filter asks only whether this process is sandboxed.
+        unsafe { sandbox_check(libc::getpid(), std::ptr::null(), 0) == 1 }
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
 pub fn end_tasks_under(dir: &Path) {
     test_dir::cleanup::end_tasks(&[dir.to_owned()]);
 }

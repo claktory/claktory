@@ -105,6 +105,7 @@ fn event_kind(kind: &str) -> v1::MonitorEventKind {
         "cancelled" => v1::MonitorEventKind::Cancelled,
         "done" => v1::MonitorEventKind::Done,
         "error" => v1::MonitorEventKind::Error,
+        "edited" => v1::MonitorEventKind::Edited,
         _ => v1::MonitorEventKind::Unspecified,
     }
 }

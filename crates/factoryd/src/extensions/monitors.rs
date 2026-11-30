@@ -64,7 +64,7 @@ A monitor wakes you later with a prompt you write: at a time (at), on an interva
 
 const ADD: &str = "Add monitors, all or none. Each: name (short), prompt (what to do when it fires; self-contained), when, and optionally until (a time), max_fires, idle_only (wait until you're not working; default true for at/every/cron), agent (set it for another agent you can message). when is one of: {\"at\": \"2026-11-19 09:00\"} or {\"in\": \"45m\"}; {\"every\": \"24h\", \"start\"?: time}; {\"cron\": \"0 9 * * 1-5\"} (local time); {\"check\": \"<command>\", \"every\": \"5m\", \"fire_on\": \"success|failure|match|changed\", \"match\"?: regex, \"repeat\"?: true (each time it becomes true again) or \"always\" (at every check it holds), \"secrets\"?: [names] (your own monitors only: secrets of yours the command gets as with bash's secrets, never ones that ask each time; only a fire shows their output, values hidden)} (the command gets $FACTORY_MONITOR_LAST_FIRED: unix seconds of the last fire, or of when it was added); {\"files\": [paths], \"glob\"?: \"*.rs\"}; {\"watch\": \"<long-running command>\", \"match\"?: regex, \"gap\"?: \"30s\"}; {\"pipes\": \"*\" or a pipe's name or id, or a list, \"on\"?: [opened, closed, paused, resumed, shared, unshared, online, offline] (all if left out)} (pipes its agent may hear of: every pipe for an admin agent, else its own project's). Commands run in your folder.";
 const LIST: &str = "Your monitors, one line each, and what else can wake you. all: monitors that ended in the last 7 days too. agent: another agent's, if you can message it.";
-const CHANGE: &str = "Change monitors: changes is a list of {id (\"m3\"), action: pause, resume, cancel or fire (fire now, to try the prompt)}, and agent for another agent's.";
+const CHANGE: &str = "Change monitors: changes is a list of {id (\"m3\"), action: pause, resume, cancel, fire (fire now, to try the prompt) or edit (with prompt, its new prompt: the same monitor, schedule and history, saying this from its next fire)}, and agent for another agent's.";
 
 /// The migration that added `monitors.taint`: the pipes a monitor's
 /// creator had read when it set it, as JSON ({"<pipe id>": [route]}),
@@ -510,7 +510,7 @@ impl Extension for Monitors {
                 "changes": {"type": "array", "items": {
                     "type": "object",
                     "required": ["id", "action"],
-                    "properties": {"id": {"type": "string"}, "action": {"type": "string"}},
+                    "properties": {"id": {"type": "string"}, "action": {"type": "string"}, "prompt": {"type": "string"}},
                 }},
                 "agent": {"type": "string"},
             },
@@ -595,7 +595,17 @@ impl Factory {
             v1::MonitorAction::Cancel => "cancel",
             v1::MonitorAction::Unspecified => return Err(RequestError::Monitor("No action given.".to_owned())),
         };
-        change(self, agent, "", &[ChangeOne { id: id.to_string(), action: action.to_owned() }]).map(drop).map_err(RequestError::Monitor)
+        change(self, agent, "", &[ChangeOne { id: id.to_string(), action: action.to_owned(), prompt: None }])
+            .map(drop)
+            .map_err(RequestError::Monitor)
+    }
+
+    /// Changes one of an agent's monitors' prompt for the person (the
+    /// Monitors panel's Edit).
+    pub fn edit_monitor(self: &Arc<Self>, agent: &str, id: u32, prompt: &str) -> Result<(), RequestError> {
+        self.known_agent(agent)?;
+        let edit = ChangeOne { id: id.to_string(), action: "edit".to_owned(), prompt: Some(prompt.to_owned()) };
+        change(self, agent, "", &[edit]).map(drop).map_err(RequestError::Monitor)
     }
 }
 
@@ -953,6 +963,8 @@ struct ChangeArgs {
 pub(crate) struct ChangeOne {
     pub id: String,
     pub action: String,
+    #[serde(default)]
+    pub prompt: Option<String>,
 }
 
 fn run_change(factory: &Arc<Factory>, asker: &str, args: Value) -> Result<ToolResult, String> {
@@ -967,9 +979,10 @@ enum Action {
     Resume,
     Cancel,
     Fire,
+    Edit,
 }
 
-/// Pauses, resumes, cancels or fires the agent's monitors, all or none;
+/// Pauses, resumes, cancels, fires or edits the agent's monitors, all or none;
 /// `actor` is who asked (an agent id, or '' for the person). Says what
 /// changed, with each monitor's {id, name, action} as details.
 pub(crate) fn change(factory: &Arc<Factory>, agent: &str, actor: &str, changes: &[ChangeOne]) -> Result<ToolResult, String> {
@@ -992,7 +1005,20 @@ pub(crate) fn change(factory: &Arc<Factory>, agent: &str, actor: &str, changes: 
             "resume" => Action::Resume,
             "cancel" => Action::Cancel,
             "fire" => Action::Fire,
-            other => return Err(format!("m{id}: action must be pause, resume, cancel or fire; got \"{other}\". Nothing changed.")),
+            "edit" => Action::Edit,
+            other => return Err(format!("m{id}: action must be pause, resume, cancel, fire or edit; got \"{other}\". Nothing changed.")),
+        };
+        let prompt = match (action, change.prompt.as_deref().map(str::trim)) {
+            (Action::Edit, None) => return Err(format!("m{id}: edit needs prompt, the monitor's new prompt. Nothing changed.")),
+            (Action::Edit, Some(prompt)) if prompt.is_empty() || prompt.chars().count() > MAX_PROMPT => {
+                return Err(format!(
+                    "m{id}: prompt must be 1 to {MAX_PROMPT} characters; got {}. Nothing changed.",
+                    prompt.chars().count()
+                ));
+            }
+            (Action::Edit, Some(prompt)) => Some(prompt.to_owned()),
+            (_, None) => None,
+            (_, Some(_)) => return Err(format!("m{id}: prompt goes only with edit. Nothing changed.")),
         };
         if archived && action == Action::Fire {
             return Err(format!("m{id} can't fire while its agent's project is archived: nothing runs there. Nothing changed."));
@@ -1005,17 +1031,17 @@ pub(crate) fn change(factory: &Arc<Factory>, agent: &str, actor: &str, changes: 
         let fine = match action {
             Action::Pause | Action::Fire => monitor.status == Status::Active,
             Action::Resume => matches!(monitor.status, Status::Paused | Status::Error),
-            Action::Cancel => !monitor.status.ended(),
+            Action::Cancel | Action::Edit => !monitor.status.ended(),
         };
         if !fine {
             return Err(format!("m{id} is {}, so it can't be {}. Nothing changed.", monitor.status.name(), past(action)));
         }
-        planned.push((monitor.id, action));
+        planned.push((monitor.id, action, prompt));
     }
     let now = factory.monitors.now();
     let mut said = Vec::new();
     let mut changed = Vec::new();
-    for (id, action) in planned {
+    for (id, action, prompt) in planned {
         // Read again, with processes held still: the scheduler may have
         // started or stopped one since.
         let processes = factory.monitors.processes();
@@ -1028,6 +1054,18 @@ pub(crate) fn change(factory: &Arc<Factory>, agent: &str, actor: &str, changes: 
                 run::fire_by_hand(factory, &mut monitor, actor, now).map_err(db_error)?;
                 said.push(format!("m{} fired", monitor.id));
                 changed.push(json!({"id": format!("m{}", monitor.id), "name": monitor.name, "action": "fired"}));
+                continue;
+            }
+            Action::Edit => {
+                drop(processes);
+                let prompt = prompt.unwrap_or_default();
+                let edited = monitor.prompt != prompt && edit(&factory.store, &monitor, &prompt, now, actor).map_err(db_error)?;
+                if edited && actor != agent {
+                    told_of_edit(factory, &monitor, &prompt, actor);
+                }
+                let kind = if edited { "edited" } else { "unchanged" };
+                said.push(format!("m{} {kind}", monitor.id));
+                changed.push(json!({"id": format!("m{}", monitor.id), "name": monitor.name, "action": kind}));
                 continue;
             }
             Action::Pause => {
@@ -1080,7 +1118,33 @@ fn past(action: Action) -> &'static str {
         Action::Resume => "resumed",
         Action::Cancel => "cancelled",
         Action::Fire => "fired",
+        Action::Edit => "edited",
     }
+}
+
+/// Tells the monitor's agent that someone else, the person (`actor` "")
+/// or another agent, gave it `prompt`: it fires with it from now on.
+fn told_of_edit(factory: &Arc<Factory>, monitor: &Monitor, prompt: &str, actor: &str) {
+    let who = if actor.is_empty() { factory.person_capitalized() } else { factory.agent_name(actor) };
+    let summary = format!("{who} changed m{}'s prompt", monitor.id);
+    let text = format!("{summary} (\"{}\"); it now says:\n{prompt}", monitor.name);
+    factory.deliver_event(&monitor.agent, text, crate::factory::host_event(summary));
+}
+
+/// Gives the monitor `prompt`, unless it ended meanwhile, and records the
+/// prompt it had before in its history. Says whether it changed.
+fn edit(store: &Store, monitor: &Monitor, prompt: &str, now: i64, actor: &str) -> rusqlite::Result<bool> {
+    let mut db = store.db();
+    let transaction = db.transaction()?;
+    let edited = transaction.execute(
+        "UPDATE monitors SET prompt = ?3, updated = ?4 WHERE agent = ?1 AND id = ?2 AND state NOT IN ('done', 'cancelled')",
+        params![monitor.agent, monitor.id, prompt, now],
+    )? > 0;
+    if edited {
+        record(&transaction, &monitor.agent, monitor.id, now, actor, "edited", &monitor.prompt)?;
+    }
+    transaction.commit()?;
+    Ok(edited)
 }
 
 #[cfg(test)]

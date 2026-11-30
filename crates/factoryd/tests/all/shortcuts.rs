@@ -44,7 +44,8 @@ async fn shortcuts_start_at_their_defaults_and_change_from_settings_or_the_setti
     let (mut client, workspace, _) = Client::connect(addr).await;
     let mut view = View { workspace, ..View::default() };
     let actions: Vec<&str> = view.workspace.shortcuts.iter().map(|shortcut| shortcut.action.as_str()).collect();
-    assert_eq!(actions, ["back", "forward"]);
+    assert_eq!(actions, ["back", "forward", "checklist_layout"]);
+    assert_eq!(keys(&shortcut(&view, "checklist_layout")), [("Primary+b".to_owned(), vec![])]);
     let back = shortcut(&view, "back");
     let defaults = vec![
         ("MouseBack".to_owned(), vec![]),
@@ -92,7 +93,7 @@ async fn a_binding_that_cant_work_is_refused_saying_why() {
         (set("back", &[binding("Primary+b", &[]), binding("b+Primary", &["linux"])]), "Primary+b is in Back twice."),
         (set("back", &[binding("Primary+b", &["ios"])]), "\"ios\" isn't a platform: macos, windows, linux, ipados."),
         (set("back", &vec![binding("MouseBack", &[]); 9]), "Back has 9 keys; at most 8."),
-        (set("up", &[binding("Primary+b", &[])]), "There's no shortcut \"up\": the shortcuts are back and forward."),
+        (set("up", &[binding("Primary+b", &[])]), "There's no shortcut \"up\": the shortcuts are back, forward and checklist_layout."),
         (reset("up"), "There's no shortcut \"up\""),
     ] {
         let said = refused(apply_request(&mut client, &mut view, request).await);
@@ -114,4 +115,29 @@ async fn a_binding_that_cant_work_is_refused_saying_why() {
     assert!(!shortcut(&view, "forward").changed);
     std::fs::write(&path, serde_json::to_vec_pretty(&kept).expect("JSON")).expect("written");
     view.follow(&mut client, |view| view.workspace.config_error.is_empty()).await;
+}
+
+/// A shortcut added after people set their own keys gives way to a key one
+/// of them already gave another action, so their settings still read.
+#[tokio::test]
+async fn a_later_shortcut_s_default_gives_way_to_a_key_the_person_already_gave_another() {
+    let dir = temp_dir();
+    let (addr, _factory) = start(&dir).await;
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    let path = home_of(addr).config_path();
+    let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).expect("config")).expect("JSON");
+    config["shortcuts"] = json!({"back": ["MouseBack", "Primary+b"]});
+    std::fs::write(&path, serde_json::to_vec_pretty(&config).expect("JSON")).expect("written");
+    view.follow(&mut client, |view| shortcut(view, "back").changed).await;
+    assert!(view.workspace.config_error.is_empty(), "{}", view.workspace.config_error);
+    let layout = shortcut(&view, "checklist_layout");
+    assert!(layout.bindings.is_empty() && !layout.changed, "{layout:?}");
+
+    // Given back, the default is its own again.
+    ack(apply_request(&mut client, &mut view, reset("back")).await);
+    assert_eq!(keys(&shortcut(&view, "checklist_layout")), [("Primary+b".to_owned(), vec![])]);
+    // The older shortcuts' defaults still don't give way.
+    let said = refused(apply_request(&mut client, &mut view, set("checklist_layout", &[binding("Primary+[", &[])])).await);
+    assert!(said.contains("Primary+[ already goes Back by default"), "{said}");
 }

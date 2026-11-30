@@ -834,11 +834,23 @@ pub(super) fn set_member(factory: &Factory, id: &str, member: &str) -> rusqlite:
     Ok(())
 }
 
-/// A run that stopped for servers with no runtime goes on, from the check:
-/// false unless that's how it stopped.
+/// A run that stopped for servers with no runtime goes on, from the check;
+/// one that stopped at the hand-over, after the organization's Claktory
+/// started and took its door, goes on with the hand-over alone: the
+/// servers it joined, the Claktory it started and the starter file it kept
+/// are what the run uses. False unless it stopped one of those ways.
 pub(super) fn reopen(factory: &Factory, id: &str) -> bool {
     let Some(mut found) = row(&factory.store, id).filter(|row| row.state() == State::Failed) else { return false };
-    if found.card.failure() != Failure::NoRuntime {
+    let member: String =
+        factory.store.db().query_row("SELECT member FROM org_create_requests WHERE id = ?1", [id], |row| row.get(0)).unwrap_or_default();
+    let at = |kind: StepKind| found.card.steps.iter().find(|step| step.kind() == kind).map(|step| step.state());
+    let stopped_at_hand_over = found.card.failure() == Failure::Other
+        && !member.is_empty()
+        && !found.secret.is_empty()
+        && at(StepKind::Check) == Some(StepState::Done)
+        && at(StepKind::Connect) == Some(StepState::Done)
+        && at(StepKind::HandOver) == Some(StepState::Failed);
+    if found.card.failure() != Failure::NoRuntime && !stopped_at_hand_over {
         return false;
     }
     found.card.failure = Failure::None.into();
@@ -982,7 +994,7 @@ pub(crate) async fn decide(factory: &Arc<Factory>, request: &v1::DecideOrgCreate
         return Err(RequestError::Proposal("There's no such request.".to_owned()));
     };
     if action == Action::CheckAgain {
-        return super::org_run::check_again(factory, &found.id, found.card.failure());
+        return super::org_run::check_again(factory, &found.id);
     }
     if found.state() != State::Pending {
         // Decided meanwhile: the card catches up.

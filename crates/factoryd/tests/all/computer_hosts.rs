@@ -154,3 +154,79 @@ async fn adding_or_removing_a_host_needs_the_organization_s_deploy_permission_an
     assert!(refused_for_no_grant(&client.request(remove("build-box")).await.body), "removing a worker is custody's");
     assert!(matches!(client.request(remove("rack-one")).await.body, Body::Ack(_)), "removing a host is deploying");
 }
+
+/// A device of the organization's person on its own Claktory: its
+/// connection, the socket to ask on, and what it's first shown.
+async fn member_device(
+    claktory: &crate::members::Claktory,
+    device: &iroh::Endpoint,
+    email: &str,
+) -> (iroh::endpoint::Connection, crate::remote::Socket, v1::Workspace) {
+    let pass = factoryd::org::pass_for_tests(&claktory.factory, crate::members::key_of(device), email, &format!("g-{email}"), None);
+    let connection = crate::remote::dial(device, &claktory.local, &claktory.local.addresses).await.expect("listed");
+    let mut socket = crate::remote::open(&connection).await;
+    assert!(matches!(crate::members::hello(&mut socket, &pass).await, Some(Body::Welcome(_))));
+    match crate::remote::next(&mut socket).await {
+        Some(Body::Workspace(workspace)) => (connection, socket, *workspace),
+        other => panic!("expected its Workspace, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_s_device_named_to_deploy_sees_and_adds_hosts_and_an_admin_s_bundle_alone_neither() {
+    use crate::members::{key_of, people, person};
+    let mut claktory = crate::members::claktory().await;
+    worker::set_network_for_test(vec!["http://127.0.0.1:9/".into()], |builder| builder);
+    let org = factoryd::feed::found_for_tests(&claktory.factory).expect("founded");
+    let (giulio, bea) = (crate::remote::new_device().await, crate::remote::new_device().await);
+    let listed = people(
+        json!([
+            {"email": "giulio@urcompany.com", "sub": "g-giulio@urcompany.com", "devices": [{"key": key_of(&giulio).hex()}]},
+            {"email": "bea@urcompany.com", "sub": "g-bea@urcompany.com", "devices": [{"key": key_of(&bea).hex()}]}
+        ]),
+        &[],
+    );
+    factoryd::feed::publish(&claktory.factory, "people", Scope::Everyone, listed).expect("people");
+    let place = format!("claktory:{}", claktory.here.hex());
+    let grants = json!({"grants": [
+        {"who": person("bea@urcompany.com", org), "bundle": "admin", "place": place},
+        {"who": person("giulio@urcompany.com", org), "permission": "enter", "place": place},
+        {"who": person("giulio@urcompany.com", org), "permission": "org.deploy.write", "place": place},
+        {"who": Principal::owner_of(claktory.here).to_string(), "permission": "custody", "place": place}
+    ]});
+    factoryd::feed::publish(&claktory.factory, "grants", Scope::Place(Place::Claktory(claktory.here)), grants).expect("grants");
+    let added = |name: &str, role: v1::ComputerRole| Request::AddComputer(v1::AddComputer { name: name.into(), role: role.into(), ..Default::default() });
+    let reply = claktory.client.request(added("Build box", v1::ComputerRole::Worker)).await;
+    assert!(matches!(reply.body, Body::ComputerJoin(_)), "a worker, the Claktory's custody: {:?}", reply.body);
+    let reply = claktory.client.request(added("Rack one", v1::ComputerRole::Host)).await;
+    assert!(refused_for_no_grant(&reply.body), "custody doesn't deploy: {:?}", reply.body);
+
+    // Giulio, named to deploy: told so, shown no worker, and adds a host,
+    // then sees it and removes it.
+    let ids = |workspace: &v1::Workspace| workspace.computers.iter().map(|computer| computer.id.clone()).collect::<Vec<_>>();
+    let may_deploy = |workspace: &v1::Workspace| workspace.org.as_ref().map(|org| org.may_deploy);
+    let (_connection, mut socket, workspace) = member_device(&claktory, &giulio, "giulio@urcompany.com").await;
+    assert_eq!((may_deploy(&workspace), ids(&workspace)), (Some(true), Vec::<String>::new()));
+    let reply = crate::members::ask(&mut socket, 10, added("Rack one", v1::ComputerRole::Host)).await;
+    assert!(matches!(reply, Some(Body::ComputerJoin(_))), "{reply:?}");
+    drop(socket);
+    let (_connection, mut socket, workspace) = member_device(&claktory, &giulio, "giulio@urcompany.com").await;
+    assert_eq!(ids(&workspace), ["rack-one"], "the host it added, never the worker");
+    let remove = |id: &str| Request::RemoveComputer(v1::RemoveComputer { computer_id: id.into() });
+    let reply = crate::members::ask(&mut socket, 11, remove("build-box")).await;
+    assert!(matches!(&reply, Some(body) if refused_for_no_grant(body)), "a worker is custody's: {reply:?}");
+    let reply = crate::members::ask(&mut socket, 12, added("Rack two", v1::ComputerRole::Host)).await;
+    assert!(matches!(reply, Some(Body::ComputerJoin(_))), "{reply:?}");
+
+    // Bea, an admin by her bundle alone: from her device that names
+    // nothing, so she isn't told she may, sees no host, and is refused.
+    let (_connection, mut socket, workspace) = member_device(&claktory, &bea, "bea@urcompany.com").await;
+    assert_eq!((may_deploy(&workspace), ids(&workspace)), (Some(false), Vec::<String>::new()));
+    let reply = crate::members::ask(&mut socket, 13, added("Rack three", v1::ComputerRole::Host)).await;
+    assert!(matches!(&reply, Some(body) if refused_for_no_grant(body)), "{reply:?}");
+    let reply = crate::members::ask(&mut socket, 14, remove("rack-one")).await;
+    assert!(matches!(&reply, Some(body) if refused_for_no_grant(body)), "{reply:?}");
+    let (_again, mut giulios, _) = member_device(&claktory, &giulio, "giulio@urcompany.com").await;
+    let reply = crate::members::ask(&mut giulios, 15, remove("rack-one")).await;
+    assert!(matches!(reply, Some(Body::Ack(_))), "{reply:?}");
+}

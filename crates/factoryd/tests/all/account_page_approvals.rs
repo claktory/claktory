@@ -86,3 +86,26 @@ async fn the_account_pages_requests_ring_the_bell_and_notify_once_in_claktorys_w
     factoryd::ring_account_bell_for_tests(&factory);
     follow(&mut client, &mut view, &mut notes, |view| waiting(view).is_empty()).await;
 }
+
+/// The account is deleted while its page waits: the bell hears that this
+/// Claktory is gone, nothing waits any more, and the account says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_waits_once_the_account_is_gone() {
+    let dir = temp_dir();
+    let instance = Instance::start(&dir).await;
+    let (addr, factory) = open(&dir, &instance.url).await;
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    view.workspace = sign_in(&mut client, &instance, "matt@example.com").await;
+    let mut notes = Vec::new();
+    ask(&instance, &dir, "web-1", "delete_account");
+    factoryd::ring_account_bell_for_tests(&factory);
+    follow(&mut client, &mut view, &mut notes, |view| waiting(view).len() == 1).await;
+
+    instance.sql("DELETE FROM claktories");
+    factoryd::ring_account_bell_for_tests(&factory);
+    follow(&mut client, &mut view, &mut notes, |view| {
+        waiting(view).is_empty() && view.workspace.account.as_ref().is_some_and(|account| !account.problem.is_empty())
+    })
+    .await;
+}

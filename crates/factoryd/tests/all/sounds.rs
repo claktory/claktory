@@ -89,6 +89,10 @@ fn length(bytes: &[u8], extension: &str) -> u64 {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn the_decoder_is_shut_in_and_still_decodes() {
+    if crate::common::in_a_sandbox() {
+        eprintln!("inside a sandbox the decoder can't shut itself in: skipped");
+        return;
+    }
     let dir = temp_dir();
     let secret = dir.join("secret.txt");
     std::fs::write(&secret, "the person's own file").expect("write");
@@ -112,6 +116,10 @@ fn the_decoder_is_shut_in_and_still_decodes() {
 /// length and waveform when asked; and with them when it's unchanged.
 #[tokio::test]
 async fn a_sound_file_is_shown_and_read_with_its_length_and_waveform() {
+    if crate::common::in_a_sandbox() {
+        eprintln!("inside a sandbox the decoder can't shut itself in: skipped");
+        return;
+    }
     let dir = temp_dir();
     let (addr, _factory) = start(&dir).await;
     let (mut client, workspace, _) = Client::connect(addr).await;
@@ -158,6 +166,10 @@ async fn a_sound_file_is_shown_and_read_with_its_length_and_waveform() {
 /// the original's version and size.
 #[tokio::test]
 async fn an_ogg_opus_voice_note_comes_as_a_copy_every_app_plays() {
+    if crate::common::in_a_sandbox() {
+        eprintln!("inside a sandbox the decoder can't shut itself in: skipped");
+        return;
+    }
     let dir = temp_dir();
     let (addr, factory) = start(&dir).await;
     let (mut client, _, _) = Client::connect(addr).await;

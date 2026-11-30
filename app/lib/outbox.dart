@@ -182,6 +182,12 @@ class Outbox extends ChangeNotifier {
   /// disconnected messages wait for a retry; they are not an active send.
   bool get sending => _messages.any((message) => !message.failed);
 
+  /// What [sending] counts, oldest first.
+  List<Outgoing> get inFlight => [
+    for (final message in _messages)
+      if (!message.failed) message,
+  ];
+
   /// [agentId]'s, oldest first.
   List<Outgoing> of(String agentId) => [
     for (final message in _messages)

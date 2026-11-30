@@ -1265,6 +1265,7 @@ mod tests {
         };
         let (home_shown, site_shown) = (home.display(), site.display());
         assert!(!run(&format!("cat '{home_shown}/remote/iroh.key'")), "read a key");
+        assert!(!run(&format!("ln '{home_shown}/remote/iroh.key' '{site_shown}/key'")), "gave a key a name it may read");
         assert!(!run(&format!("cat '{}/volumes/sessions'", browser.display())), "read the browser's sessions");
         assert!(run(&format!("cat '{home_shown}/config.json'")), "couldn't read config.json");
         assert!(!run(&format!("printf x >> '{home_shown}/config.json'")), "wrote config.json");
@@ -1299,6 +1300,7 @@ mod tests {
         // The person's own Claktory: its keys unread, nothing in it written.
         let theirs_shown = theirs.display();
         assert!(!run(&format!("cat '{theirs_shown}/remote/iroh.key'")), "read the other Claktory's key");
+        assert!(!run(&format!("ln '{theirs_shown}/remote/iroh.key' '{site_shown}/theirs'")), "gave the other Claktory's key a name it may read");
         assert!(!run(&format!("printf x >> '{theirs_shown}/config.json'")), "wrote the other Claktory's config.json");
         assert!(!run(&format!("printf x > '{theirs_shown}/agents/planted'")), "wrote in the other Claktory");
         assert!(!run(&format!("mv '{theirs_shown}' '{theirs_shown}.x'")), "renamed the other Claktory's home");
