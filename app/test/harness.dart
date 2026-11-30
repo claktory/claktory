@@ -1,5 +1,8 @@
 import 'dart:async' show Completer, unawaited;
 
+import 'package:factory_app/mobile/drawer.dart'
+    show PhoneDrawerHost, PhoneDrawerHostState;
+import 'package:factory_app/mobile/panel_page.dart' show panelRoute;
 import 'package:factory_app/mobile/platform_policy.dart'
     show PhonePlatformPolicy;
 import 'package:factory_app/app_update.dart';
@@ -14,7 +17,10 @@ import 'package:factory_app/diagnostics_record.dart'
     show ViewerKey, ViewerKind, recordDetail;
 import 'package:factory_app/drafts.dart';
 import 'package:factory_app/history.dart';
-import 'package:factory_app/layout.dart' show leaves;
+import 'package:factory_app/layout.dart'
+    show chatOnly, isChatOnly, layoutOf, leaves;
+import 'package:factory_app/panes.dart'
+    show extensionPane, panelsArePanes, withExtension;
 import 'package:factory_app/login.dart';
 import 'package:factory_app/loopback_forward.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
@@ -26,6 +32,7 @@ import 'package:factory_app/shell.dart';
 import 'package:factory_app/state.dart';
 import 'package:factory_app/update.dart';
 import 'package:factory_app/voice_session.dart' show VoiceBarHost;
+import 'package:factory_app/windows_caption.dart' show CaptionButtons;
 import 'package:factory_app/zoom.dart';
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter/foundation.dart' show ValueListenable;
@@ -686,6 +693,14 @@ class RecordingBackend extends Backend {
       } else {
         agent.layout = root;
       }
+      // Older apps read the first panel pane as its open panel.
+      agent.openPanel =
+          leaves(root ?? chatOnly())
+              .where((leaf) => leaf.leaf.kind == 'extension')
+              .firstOrNull
+              ?.leaf
+              .path ??
+          '';
       final expanded = focus ?? agent.layoutFocus;
       agent.layoutFocus =
           root != null && leaves(root).any((leaf) => leaf.id == expanded)
@@ -892,8 +907,11 @@ class RecordingBackend extends Backend {
       _record(ClientMessage(cancelPairing: CancelPairing(deviceId: deviceId)));
 
   @override
-  Future<void> listThreads(String path) =>
-      _record(ClientMessage(listThreads: ListThreads(path: path)));
+  Future<void> listThreads(String path, {String computerId = ''}) => _record(
+    ClientMessage(
+      listThreads: ListThreads(path: path, computerId: computerId),
+    ),
+  );
 
   /// The thread [createThread] answers: as asked, with ids t1, t2…
   var _threads = 0;
@@ -905,6 +923,7 @@ class RecordingBackend extends Backend {
       id: 't${++_threads}',
       agentId: thread.agentId,
       path: thread.path,
+      computerId: thread.computerId,
       kind: thread.kind,
       versionSha256: thread.versionSha256,
       selectors: thread.selectors,
@@ -963,9 +982,17 @@ class RecordingBackend extends Backend {
       _record(ClientMessage(reattachThread: reattach));
 
   @override
-  Future<void> sendComments(String agentId, String path) => _record(
+  Future<void> sendComments(
+    String agentId,
+    String path, {
+    String computerId = '',
+  }) => _record(
     ClientMessage(
-      sendComments: SendComments(agentId: agentId, path: path),
+      sendComments: SendComments(
+        agentId: agentId,
+        path: path,
+        computerId: computerId,
+      ),
     ),
   );
 
@@ -994,6 +1021,10 @@ class RecordingBackend extends Backend {
           setRemoteAccess: SetRemoteAccess(on: on, port: port, listen: listen),
         ),
       );
+
+  @override
+  Future<void> setLookup(Lookup lookup) =>
+      _record(ClientMessage(setRemoteAccess: SetRemoteAccess(lookup: lookup)));
 
   @override
   Future<void> updateSettings(UpdateSettings update) =>
@@ -1118,6 +1149,57 @@ class RecordingBackend extends Backend {
   @override
   Future<void> installUpdate(String appPath) =>
       _record(ClientMessage(installUpdate: InstallUpdate(appPath: appPath)));
+
+  /// What an approved [decideProviderRequest] answers: a sign-in for this
+  /// device to run, or null.
+  ProviderSignInStart? providerSignInStart;
+
+  @override
+  Future<ProviderSignInStart?> decideProviderRequest(
+    String agentId,
+    int seq, {
+    required bool approve,
+    String digest = '',
+    String comment = '',
+    bool reply = false,
+  }) async {
+    await _record(
+      ClientMessage(
+        decideProviderRequest: DecideProviderRequest(
+          agentId: agentId,
+          seq: Int64(seq),
+          approve: approve,
+          digest: approve ? digest : '',
+          comment: comment,
+          reply: reply,
+        ),
+      ),
+    );
+    return approve ? providerSignInStart : null;
+  }
+
+  @override
+  Future<void> decideUpdateRequest(
+    String agentId,
+    int seq, {
+    required bool approve,
+    String digest = '',
+    String comment = '',
+    bool reply = false,
+    String appPath = '',
+  }) => _record(
+    ClientMessage(
+      decideUpdateRequest: DecideUpdateRequest(
+        agentId: agentId,
+        seq: Int64(seq),
+        approve: approve,
+        digest: approve ? digest : '',
+        comment: comment,
+        reply: reply,
+        appPath: appPath,
+      ),
+    ),
+  );
 
   @override
   Future<void> focusProject(String projectId) =>
@@ -1283,6 +1365,13 @@ class RecordingBackend extends Backend {
   );
 
   @override
+  Future<void> viewPanel(String agentId, String extensionId) => _record(
+    ClientMessage(
+      viewPanel: ViewPanel(agentId: agentId, extensionId: extensionId),
+    ),
+  );
+
+  @override
   Future<void> watchFiles(String projectId) =>
       _record(ClientMessage(watchFiles: WatchFiles(projectId: projectId)));
 
@@ -1390,6 +1479,11 @@ class RecordingBackend extends Backend {
         entries: entries,
       ),
     ),
+  );
+
+  @override
+  Future<void> seeThreadComments(List<String> commentIds) => _record(
+    ClientMessage(seeThreadComments: SeeThreadComments(commentIds: commentIds)),
   );
 
   @override
@@ -2124,6 +2218,7 @@ class RecordingBackend extends Backend {
     bool approve = false,
     String sha256 = '',
     String bundled = '',
+    String link = '',
   }) async {
     await _record(
       ClientMessage(
@@ -2132,6 +2227,7 @@ class RecordingBackend extends Backend {
           approve: approve,
           sha256: sha256,
           bundled: bundled,
+          link: link.isEmpty ? null : link,
         ),
       ),
     );
@@ -2144,6 +2240,16 @@ class RecordingBackend extends Backend {
       setAppRunning: SetAppRunning(id: id, running: running),
     ),
   );
+
+  @override
+  Future<void> setAppUpdates(String id, AppUpdates updates) => _record(
+    ClientMessage(
+      setAppUpdates: SetAppUpdates(appId: id, updates: updates),
+    ),
+  );
+
+  @override
+  Future<void> appsShown() => _record(ClientMessage(appsShown: AppsShown()));
 
   @override
   Future<void> uninstallApp(String id, {bool keepData = false}) => _record(
@@ -2965,6 +3071,42 @@ class Harness {
         }
       });
     }
+    // As a Claktory that lays panels out as panes sends it: an agent's
+    // open panel (Agent.open_panel) is a pane of its layout too.
+    backend.workspace.addListener(() {
+      final now = backend.workspace.workspace;
+      if (!panelsArePanes(now)) return;
+      // Only while the agent has that extension on.
+      bool unlaid(Agent agent) =>
+          agent.extensions.any(
+            (extension) => extension.id == agent.openPanel && extension.enabled,
+          ) &&
+          extensionPane(layoutOf(agent), agent.openPanel) == null;
+      if (!now.agents.any(unlaid)) return;
+      final laid = now.isFrozen ? now.deepCopy() : now;
+      for (final agent in laid.agents.where(unlaid)) {
+        final root = layoutOf(agent);
+        // Ids that stay the same as a test applies its snapshot again, as
+        // the backend's do.
+        agent.layout = isChatOnly(root)
+            ? ViewNode(
+                id: 'split-panel',
+                split: ViewSplit(
+                  axis: ViewAxis.VIEW_AXIS_ROW,
+                  children: [
+                    root,
+                    ViewNode(
+                      id: 'panel-${agent.openPanel}',
+                      leaf: ViewLeaf(kind: 'extension', path: agent.openPanel),
+                    ),
+                  ],
+                  weights: [2, 1],
+                ),
+              )
+            : withExtension(root, agent.openPanel).root;
+      }
+      if (now.isFrozen) backend.workspace.apply(laid);
+    });
     backend.workspace.apply(snapshot);
     this.drafts.watch(backend.workspace);
     // As the app's Claktories do (rail.dart), the window shows the
@@ -3051,15 +3193,26 @@ class Harness {
           connections: connections,
           camera: camera,
           child: AppZoom(
-            // As the app has it (main.dart): a recording away from its box
-            // or field, over everything (#409).
-            child: VoiceBarHost(
-              child: home == null
-                  ? const Shell()
-                  // The window's own overlay, as the shell has one.
-                  : Overlay(
-                      initialEntries: [OverlayEntry(builder: (_) => home)],
-                    ),
+            child: Stack(
+              children: [
+                Positioned.fill(
+                  // As the app has it (main.dart): a recording away from its
+                  // box or field, over everything.
+                  child: VoiceBarHost(
+                    child: home == null
+                        ? const Shell()
+                        // The window's own overlay, as the shell has one.
+                        : Overlay(
+                            initialEntries: [
+                              OverlayEntry(builder: (_) => home),
+                            ],
+                          ),
+                  ),
+                ),
+                // Windows' caption buttons, where the window draws its
+                // title bar in, as main.dart has them.
+                const Positioned(top: 0, right: 0, child: CaptionButtons()),
+              ],
             ),
           ),
         ),
@@ -3102,6 +3255,19 @@ Future<void> openAgentSettings(WidgetTester tester) async {
 
 Future<void> settle(WidgetTester tester) =>
     tester.pump(const Duration(milliseconds: 500));
+
+/// Opens [agentId]'s panel for [extensionId] as a phone's page, as its
+/// row in the ⋯ list does.
+Future<void> openPhonePanel(
+  WidgetTester tester,
+  String agentId,
+  String extensionId,
+) async {
+  tester
+      .state<PhoneDrawerHostState>(find.byType(PhoneDrawerHost))
+      .push(panelRoute(agentId, extensionId));
+  await pumpFrames(tester);
+}
 
 /// Runs [total] of frames one by one, for animations that need every frame
 /// (scrolls, menus); pumpAndSettle never settles while characters live.
@@ -3274,18 +3440,18 @@ Future<void> revealInSettings(
     if (body.evaluate().isEmpty) continue;
     final scroll = settingsSectionScroll(id);
     final inSection = find.descendant(of: body, matching: target);
-    try {
-      await tester.scrollUntilVisible(
-        inSection.first,
-        200,
-        scrollable: scroll,
-        maxScrolls: 40,
-      );
+    // A section's rows are built as they near the screen: dragged down
+    // until it's built, as far as the section goes.
+    for (var drags = 0; drags < 40 && inSection.evaluate().isEmpty; drags++) {
+      final position = tester.state<ScrollableState>(scroll).position;
+      if (position.pixels >= position.maxScrollExtent) break;
+      await tester.drag(scroll, const Offset(0, -200));
       await pumpFrames(tester);
-      return;
-    } on Object {
-      // Not in this one.
     }
+    if (inSection.evaluate().isEmpty) continue;
+    await tester.ensureVisible(inSection.first);
+    await pumpFrames(tester);
+    return;
   }
   throw TestFailure('Not in any section of Settings: $target');
 }
@@ -3308,4 +3474,20 @@ Finder inSettingsSection(String id, Finder finder) => find.descendant(
 Future<void> openNeedsYouPage(WidgetTester tester) async {
   AppScope.openPage(tester.element(find.byType(Shell)), AppPage.inbox);
   await settle(tester);
+}
+
+/// The panel the app opened last among [sent]: the pane a layout sent
+/// added (the last panel in it), or an older Claktory's OpenPanel.
+OpenPanel panelOpened(Iterable<ClientMessage> sent) {
+  bool panel(ViewNode leaf) => leaf.leaf.kind == 'extension';
+  final last = sent.lastWhere(
+    (message) =>
+        message.hasOpenPanel() ||
+        (message.hasSetLayout() && leaves(message.setLayout.root).any(panel)),
+  );
+  if (last.hasOpenPanel()) return last.openPanel;
+  return OpenPanel(
+    agentId: last.setLayout.agentId,
+    extensionId: leaves(last.setLayout.root).lastWhere(panel).leaf.path,
+  );
 }

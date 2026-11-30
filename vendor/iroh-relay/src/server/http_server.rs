@@ -6,7 +6,10 @@
 //!
 //! For a complete relay server implementation, see the parent [`server`](super) module.
 
-use std::{collections::HashMap, convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap, convert::Infallible, net::SocketAddr, panic::AssertUnwindSafe, pin::Pin,
+    sync::Arc, time::Duration,
+};
 
 use bytes::Bytes;
 use derive_more::Debug;
@@ -25,7 +28,7 @@ use n0_error::{e, ensure, stack_error};
 use n0_future::MaybeFuture;
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{Notify, watch},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, watch},
     time::Instant,
 };
 use tokio_rustls_acme::AcmeAcceptor;
@@ -33,7 +36,7 @@ use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use tracing::{Instrument, debug, error, info, info_span, trace, warn};
 
 use super::{
-    AllowAll, ClientRequest, DynAccessControl, SpawnError, clients::Clients,
+    AllowAll, ClientRequest, DynAccessControl, Fallback, SpawnError, clients::Clients,
     streams::InvalidBucketConfig,
 };
 use crate::{
@@ -75,6 +78,43 @@ const SEC_WEBSOCKET_ACCEPT_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 /// The connection is aborted if the connection does not complete the TLS handshake
 /// and establishes relay protocol WebSocket stream within this timeout.
 const ESTABLISH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Claktory: how long a listener waits after an accept fails for a reason
+/// of the listener's own (out of file descriptors, say), instead of trying
+/// again at once and spinning.
+pub(super) const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Claktory: how long to wait before accepting again after `error`. A
+/// connection that went before it was accepted is no reason to wait; any
+/// other failure (out of file descriptors or memory) won't clear at once.
+pub(super) fn after_accept_error(error: &std::io::Error) -> Duration {
+    use std::io::ErrorKind::{ConnectionAborted, ConnectionRefused, ConnectionReset, Interrupted};
+    match error.kind() {
+        ConnectionAborted | ConnectionRefused | ConnectionReset | Interrupted => Duration::ZERO,
+        _ => ACCEPT_BACKOFF,
+    }
+}
+
+/// Claktory: the next connection on `listener`, once one of `slots` is free
+/// when connections are capped (see [`super::RelayConfig::max_connections`]):
+/// until then it waits in the listener's backlog. Cancel-safe.
+pub(super) async fn accept(
+    listener: &TcpListener,
+    slots: Option<&Arc<Semaphore>>,
+) -> std::io::Result<(TcpStream, SocketAddr, Option<OwnedSemaphorePermit>)> {
+    let slot = match slots {
+        Some(slots) => Some(
+            slots
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("the slots are never closed"),
+        ),
+        None => None,
+    };
+    let (stream, peer) = listener.accept().await?;
+    Ok((stream, peer, slot))
+}
 
 /// Derives the accept key for WebSocket handshake according to RFC 6455.
 /// Takes the client's Sec-WebSocket-Key value and returns the calculated accept key.
@@ -355,6 +395,11 @@ pub(super) struct ServerBuilder {
     access: Arc<dyn DynAccessControl>,
     metrics: Option<Arc<Metrics>>,
     establish_timeout: Duration,
+    /// Claktory: what serves the requests the relay has no route for.
+    fallback: Option<Arc<dyn Fallback>>,
+    /// Claktory: the connections that may be open and not yet relay
+    /// connections at once; None for no limit.
+    slots: Option<Arc<Semaphore>>,
 }
 
 impl ServerBuilder {
@@ -370,7 +415,23 @@ impl ServerBuilder {
             access: Arc::new(AllowAll),
             metrics: None,
             establish_timeout: ESTABLISH_TIMEOUT,
+            fallback: None,
+            slots: None,
         }
+    }
+
+    /// Claktory: caps the connections open at once that aren't relay
+    /// connections yet (see [`super::RelayConfig::max_connections`]).
+    pub(super) fn slots(mut self, slots: Arc<Semaphore>) -> Self {
+        self.slots = Some(slots);
+        self
+    }
+
+    /// Claktory: serves the requests the relay has no route for, instead of
+    /// its 404 (see [`Fallback`]).
+    pub(super) fn fallback(mut self, fallback: Arc<dyn Fallback>) -> Self {
+        self.fallback = Some(fallback);
+        self
     }
 
     /// Sets the metrics collector.
@@ -443,13 +504,14 @@ impl ServerBuilder {
     pub(super) async fn spawn(self) -> Result<Server, SpawnError> {
         let cancel_token = CancellationToken::new();
 
-        let service = RelayService::new(
+        let service = RelayService::with_fallback(
             self.handlers,
             self.headers,
             self.client_rx_ratelimit,
             KeyCache::new(self.key_cache_capacity),
             self.access,
             self.metrics.unwrap_or_default(),
+            self.fallback,
         );
 
         let addr = self.addr;
@@ -469,6 +531,7 @@ impl ServerBuilder {
 
         let cancel = cancel_token.clone();
         let loop_service = service.clone();
+        let slots = self.slots;
         let task = tokio::task::spawn(
             async move {
                 let service = loop_service;
@@ -487,20 +550,23 @@ impl ServerBuilder {
                                 panic!("task panicked: {err:#?}");
                             }
                         }
-                        res = listener.accept() => match res {
-                            Ok((stream, peer_addr)) => {
+                        // Claktory: in a free slot, when capped.
+                        res = accept(&listener, slots.as_ref()) => match res {
+                            Ok((stream, peer_addr, slot)) => {
                                 debug!("connection opened from {peer_addr}");
                                 let tls_config = tls_config.clone();
                                 let service = service.clone();
                                 // spawn a task to handle the connection
                                 set.spawn(async move {
                                     service
-                                        .handle_connection(stream, tls_config, self.establish_timeout)
+                                        .handle_connection_in(stream, tls_config, self.establish_timeout, slot)
                                         .await
                                 }.instrument(info_span!("conn", peer = %peer_addr)));
                             }
                             Err(err) => {
                                 error!("failed to accept connection: {err}");
+                                // Claktory: not at once again, which would spin.
+                                tokio::time::sleep(after_accept_error(&err)).await;
                             }
                         }
                     }
@@ -537,6 +603,8 @@ struct Inner {
     key_cache: KeyCache,
     access: Arc<dyn DynAccessControl>,
     metrics: Arc<Metrics>,
+    /// Claktory: what serves the requests the relay has no route for.
+    fallback: Option<Arc<dyn Fallback>>,
 }
 
 #[stack_error(derive, add_meta)]
@@ -648,6 +716,11 @@ impl RelayServiceWithNotify {
                             // thus we trigger the on_establish notification so that timeouts
                             // on the upper layer will be cleared.
                             this.on_establish.notify_waiters();
+                            // Claktory: a relay connection holds no slot.
+                            this.slot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .take();
                             debug!("upgraded connection completed");
                         };
                     }
@@ -738,6 +811,16 @@ pub struct RelayServiceWithNotify {
     service: RelayService,
     on_establish: Arc<Notify>,
     establish_timeout: Duration,
+    /// Claktory: the connection's TCP peer, which the fallback is given; it
+    /// isn't called without one.
+    peer: Option<SocketAddr>,
+    /// Claktory: cancelled to drop the connection, when the fallback's body
+    /// panicked.
+    drop_connection: CancellationToken,
+    /// Claktory: the connection's slot, when connections are capped: freed
+    /// once it becomes a relay connection, or with the last of its clones
+    /// when it closes.
+    slot: Arc<std::sync::Mutex<Option<OwnedSemaphorePermit>>>,
 }
 
 impl RelayServiceWithNotify {
@@ -768,6 +851,9 @@ impl RelayServiceWithNotify {
             service,
             on_establish,
             establish_timeout: timeout,
+            peer: None,
+            drop_connection: CancellationToken::new(),
+            slot: Arc::default(),
         }
     }
 }
@@ -775,7 +861,8 @@ impl RelayServiceWithNotify {
 impl Service<Request<Incoming>> for RelayServiceWithNotify {
     type Response = Response<BytesBody>;
     type Error = HyperError;
-    type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+    // Claktory: boxed for the fallback's; the relay's own are ready at once.
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
     fn call(&self, req: Request<Incoming>) -> Self::Future {
         // Create a client if the request hits the relay endpoint.
@@ -796,7 +883,7 @@ impl Service<Request<Incoming>> for RelayServiceWithNotify {
                     .body(body_full(e.to_string())),
             }
             .map_err(Into::into);
-            return std::future::ready(response);
+            return Box::pin(std::future::ready(response));
         }
         // Otherwise handle the relay connection as normal.
 
@@ -809,7 +896,20 @@ impl Service<Request<Incoming>> for RelayServiceWithNotify {
             .get(&(req.method().clone(), uri.path()))
         {
             let response = handler(req, self.service.0.default_response());
-            return std::future::ready(response);
+            return Box::pin(std::future::ready(response));
+        }
+
+        // Claktory: the fallback hook, never for the relay endpoint.
+        if let (Some(fallback), Some(peer)) = (&self.service.0.fallback, self.peer)
+            && req.uri().path().strip_prefix('/') != Some(RELAY_RELATIVE_PATH)
+        {
+            return Box::pin(fallback_response(
+                fallback.clone(),
+                self.service.clone(),
+                self.drop_connection.clone(),
+                req,
+                peer,
+            ));
         }
 
         // Otherwise return 404
@@ -817,7 +917,106 @@ impl Service<Request<Incoming>> for RelayServiceWithNotify {
             .service
             .0
             .not_found_fn(req, self.service.0.default_response());
-        std::future::ready(response)
+        Box::pin(std::future::ready(response))
+    }
+}
+
+/// Claktory: the fallback's response to `req`, with the relay's default
+/// headers for the names it didn't set. A panic while it's made, or a
+/// response that would take the connection over, is a 500; a panic while
+/// its body is read drops the connection.
+async fn fallback_response(
+    fallback: Arc<dyn Fallback>,
+    service: RelayService,
+    drop_connection: CancellationToken,
+    req: Request<Incoming>,
+    peer: SocketAddr,
+) -> HyperResult<Response<BytesBody>> {
+    use n0_future::FutureExt;
+
+    let connect = req.method() == Method::CONNECT;
+    let made = match std::panic::catch_unwind(AssertUnwindSafe(|| fallback.call(req, peer))) {
+        Ok(response) => AssertUnwindSafe(response).catch_unwind().await,
+        Err(panic) => Err(panic),
+    };
+    let response = match made {
+        Ok(response)
+            if response.status().is_informational()
+                || (connect && response.status().is_success()) =>
+        {
+            warn!(status = %response.status(), "fallback: a response that would take the connection over");
+            None
+        }
+        Ok(response) => Some(response),
+        Err(_) => {
+            warn!("fallback: panicked");
+            None
+        }
+    };
+    let (mut parts, body) = match response {
+        Some(response) => {
+            let (parts, body) = response.into_parts();
+            let body: BytesBody = Box::new(Guarded {
+                body: Some(body),
+                drop_connection,
+            });
+            (parts, body)
+        }
+        None => Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .body(body_full("Internal Server Error"))
+            .expect("valid response")
+            .into_parts(),
+    };
+    for name in service.0.headers.keys() {
+        if !parts.headers.contains_key(name) {
+            for value in service.0.headers.get_all(name) {
+                parts.headers.append(name.clone(), value.clone());
+            }
+        }
+    }
+    Ok(Response::from_parts(parts, body))
+}
+
+/// Claktory: a fallback's body. A panic while it's read ends it and drops
+/// its connection, rather than the task that serves it (whose panic would
+/// take the whole relay down).
+struct Guarded {
+    body: Option<BytesBody>,
+    drop_connection: CancellationToken,
+}
+
+impl hyper::body::Body for Guarded {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Infallible>>> {
+        let Some(body) = self.body.as_mut() else {
+            // The connection is being dropped.
+            return std::task::Poll::Pending;
+        };
+        match std::panic::catch_unwind(AssertUnwindSafe(|| Pin::new(body).poll_frame(cx))) {
+            Ok(frame) => frame,
+            Err(_) => {
+                warn!("fallback: its body panicked; dropping the connection");
+                self.body = None;
+                self.drop_connection.cancel();
+                std::task::Poll::Pending
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.as_ref().is_some_and(|body| body.is_end_stream())
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body
+            .as_ref()
+            .map_or_else(hyper::body::SizeHint::default, |body| body.size_hint())
     }
 }
 
@@ -953,6 +1152,22 @@ impl RelayService {
         access: Arc<dyn DynAccessControl>,
         metrics: Arc<Metrics>,
     ) -> Self {
+        Self::with_fallback(
+            handlers, headers, rate_limit, key_cache, access, metrics, None,
+        )
+    }
+
+    /// Claktory: as [`RelayService::new`], with what serves the requests the
+    /// relay has no route for on connections it handles (see [`Fallback`]).
+    pub fn with_fallback(
+        handlers: Handlers,
+        headers: HeaderMap,
+        rate_limit: Option<ClientRateLimit>,
+        key_cache: KeyCache,
+        access: Arc<dyn DynAccessControl>,
+        metrics: Arc<Metrics>,
+        fallback: Option<Arc<dyn Fallback>>,
+    ) -> Self {
         Self(Arc::new(Inner {
             handlers,
             headers,
@@ -963,6 +1178,7 @@ impl RelayService {
             key_cache,
             access,
             metrics,
+            fallback,
         }))
     }
 
@@ -1052,26 +1268,53 @@ impl RelayService {
         tls_config: Option<TlsConfig>,
         establish_timeout: Duration,
     ) {
+        self.handle_connection_in(stream, tls_config, establish_timeout, None)
+            .await
+    }
+
+    /// Claktory: [`Self::handle_connection`], holding `slot` until the
+    /// connection becomes a relay connection or closes.
+    pub(super) async fn handle_connection_in(
+        self,
+        stream: TcpStream,
+        tls_config: Option<TlsConfig>,
+        establish_timeout: Duration,
+        slot: Option<OwnedSemaphorePermit>,
+    ) {
         let metrics = self.0.metrics.clone();
         metrics.http_connections.inc();
         // We create a notification token to be triggered once the connection is fully established
         // and passed to the relay server.
         let on_establish = Arc::new(Notify::new());
-        let service =
+        let mut service =
             RelayServiceWithNotify::with_timeout(self, on_establish.clone(), establish_timeout);
+        // Claktory: the peer the fallback is given, from the socket itself.
+        service.peer = stream.peer_addr().ok();
+        *service
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = slot;
+        let drop_connection = service.drop_connection.clone();
 
         // This is the main connection future, driving the connection to completion.
         let serve_fut = async move {
-            match tls_config {
-                Some(tls_config) => {
-                    debug!("HTTPS: serve connection");
-                    service.tls_serve_connection(stream, tls_config).await
+            let serve = async move {
+                match tls_config {
+                    Some(tls_config) => {
+                        debug!("HTTPS: serve connection");
+                        service.tls_serve_connection(stream, tls_config).await
+                    }
+                    None => {
+                        debug!("HTTP: serve connection");
+                        let stream = MaybeTlsStream::Plain(stream);
+                        service.serve_connection(stream).await
+                    }
                 }
-                None => {
-                    debug!("HTTP: serve connection");
-                    let stream = MaybeTlsStream::Plain(stream);
-                    service.serve_connection(stream).await
-                }
+            };
+            // Claktory: dropped when the fallback's body panicked.
+            tokio::select! {
+                res = serve => res,
+                _ = drop_connection.cancelled() => Ok(()),
             }
         };
 

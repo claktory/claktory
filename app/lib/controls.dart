@@ -12,12 +12,15 @@ import 'mobile/input.dart';
 import 'mobile/metrics.dart';
 import 'mobile/presentation.dart';
 import 'selection.dart';
+import 'windows_caption.dart' show showSystemMenu;
 
 /// Moves the window: dragging anywhere in [child] drags the window, and
 /// double-clicking a spot where nothing in [child] takes the click does what
 /// double-clicking a title bar does (zoom, by default). Header bars at the
 /// top of the window are wrapped in it, since there's no native title bar
-/// above them. Clicks on controls inside still reach them.
+/// above them. Clicks on controls inside still reach them. Where Windows'
+/// window draws its own caption buttons, a right-click there opens Windows'
+/// window menu, as on a title bar.
 class WindowDrag extends StatefulWidget {
   const WindowDrag({super.key, required this.child});
 
@@ -59,6 +62,8 @@ class _WindowDragState extends State<WindowDrag> {
     // Controls inside join the gesture arena first, so they win their own
     // clicks and this only sees clicks on empty spots.
     onTapUp: _clicked,
+    onSecondaryTapUp: (details) =>
+        showSystemMenu(context, details.globalPosition),
     onPanStart: (_) => WindowDrag._call('drag'),
     child: widget.child,
   );
@@ -656,8 +661,8 @@ class TextField extends StatefulWidget {
   final ExtraEditItems<EditableTextState>? editItems;
 
   /// What the field is, to a screen reader (TalkBack, VoiceOver), typed in
-  /// or not: "Message to June". Without it the placeholder speaks for it
-  /// while it's empty, and nothing once it isn't.
+  /// or not: "Message to June". Without it a one-line placeholder names it;
+  /// examples that take turns speak only while it's empty.
   final String? semanticsLabel;
 
   /// Over the field's own text style, for its text and its placeholder: a
@@ -804,7 +809,8 @@ class _TextFieldState extends State<TextField>
     // Several lines of placeholder take turns, one at a time.
     final hints = placeholderLines(widget.placeholder);
     final hintStyle = style.copyWith(color: palette.textFaint);
-    final label = widget.semanticsLabel;
+    final label =
+        widget.semanticsLabel ?? (hints.length == 1 ? hints.single : null);
     final placeholder = ListenableBuilder(
       listenable: widget.controller,
       builder: (context, _) => widget.controller.text.isNotEmpty
@@ -2979,6 +2985,7 @@ final _lucide = <String, void Function(Canvas, Paint)>{
   'monitor': _drawMonitor,
   'keyboard': _drawKeyboard,
   'server': _drawServer,
+  'building-2': _drawBuilding2,
   'laptop-minimal': _drawLaptopMinimal,
   'smartphone': _drawSmartphone,
   'tablet': _drawTablet,
@@ -2996,6 +3003,7 @@ final _lucide = <String, void Function(Canvas, Paint)>{
   'inbox': _drawInbox,
   'bell': _drawBell,
   'message-circle-question': _drawMessageCircleQuestion,
+  'circle-help': _drawCircleHelp,
   'shield-alert': _drawShieldAlert,
   'maximize-2': _drawMaximize2,
   'minimize-2': _drawMinimize2,
@@ -3151,6 +3159,12 @@ final _drawMessageCircleQuestion = _paths(const [
   'M12 17h.01',
 ]);
 
+final _drawCircleHelp = _paths(const [
+  'M22 12a10 10 0 1 1-20 0a10 10 0 1 1 20 0',
+  'M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3',
+  'M12 17h.01',
+]);
+
 final _drawInbox = _paths(const [
   'M22 12h-6l-2 3h-4l-2-3H2',
   'M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89'
@@ -3225,6 +3239,18 @@ final _drawServer = _paths(const [
   'M4 14h16a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2z',
   'M6 6h.01',
   'M6 18h.01',
+]);
+
+// Lucide's building-2: an organization (first launch's Join an
+// organization).
+final _drawBuilding2 = _paths(const [
+  'M6 22V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v18Z',
+  'M6 12H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2',
+  'M18 9h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2',
+  'M10 6h4',
+  'M10 10h4',
+  'M10 14h4',
+  'M10 18h4',
 ]);
 
 final _drawMessageSquare = _paths(const [

@@ -34,6 +34,14 @@
 // a hostile video or PDF parsed here can't reach Claktory's data. One it
 // can't shut in, it refuses to run.
 //
+//   claktory-video-preview still IN OUT SHORT LONG
+//
+// The video IN's picture 0.1 s in (its first frame, in a clip shorter than
+// that), upright, as a JPEG at OUT, scaled down to fit SHORT x LONG either
+// way round (never up): what a Markdown file embedding the video shows.
+// On success it prints {"width": …, "height": …} and exits 0; otherwise it
+// says why on stderr and exits 1.
+//
 //   claktory-video-preview probe IN OUT SECRET PORT
 //
 // Shuts itself in as for IN and OUT, then tries what a hostile file would:
@@ -199,8 +207,73 @@ func renderPage(_ arguments: [String]) -> Never {
     exit(0)
 }
 
+/// `still IN OUT SHORT LONG`: the video's picture 0.1 s in as a JPEG.
+func still(_ arguments: [String]) -> Never {
+    guard arguments.count == 6, let short = Double(arguments[4]), let long = Double(arguments[5]), short > 0, long >= short,
+        long <= 8192
+    else {
+        fail("usage: claktory-video-preview still IN OUT SHORT LONG")
+    }
+    let output = URL(fileURLWithPath: arguments[3])
+    try? FileManager.default.removeItem(at: output)
+    let input = URL(fileURLWithPath: shutIn(input: arguments[2], output: arguments[3]))
+    let generator = AVAssetImageGenerator(asset: AVURLAsset(url: input))
+    generator.appliesPreferredTrackTransform = true
+    generator.requestedTimeToleranceBefore = .zero
+    generator.requestedTimeToleranceAfter = CMTime(value: 1, timescale: 10)
+    // 0.1 s in, past a fade from black; the first frame when the clip is
+    // shorter. Asked together, answered in order.
+    let times = [CMTime(value: 1, timescale: 10), .zero]
+    final class Box: @unchecked Sendable {
+        var images: [CGImage?] = [nil, nil]
+        var why = "it has no picture"
+        let lock = NSLock()
+    }
+    let box = Box()
+    let done = DispatchGroup()
+    times.forEach { _ in done.enter() }
+    generator.generateCGImagesAsynchronously(forTimes: times.map { NSValue(time: $0) }) { requested, image, _, result, error in
+        box.lock.lock()
+        if result == .succeeded, let image, let at = times.firstIndex(of: requested) {
+            box.images[at] = image
+        } else if let error {
+            box.why = error.localizedDescription
+        }
+        box.lock.unlock()
+        done.leave()
+    }
+    done.wait()
+    guard let frame = box.images.compactMap({ $0 }).first else { fail("can't read it: \(box.why)") }
+    let (frameWidth, frameHeight) = (CGFloat(frame.width), CGFloat(frame.height))
+    guard frameWidth >= 1, frameHeight >= 1 else { fail("its picture has no size") }
+    let (across, down) = frameWidth <= frameHeight ? (CGFloat(short), CGFloat(long)) : (CGFloat(long), CGFloat(short))
+    let scale = min(across / frameWidth, down / frameHeight, 1)
+    let width = min(max(1, Int((frameWidth * scale).rounded())), frame.width)
+    let height = min(max(1, Int((frameHeight * scale).rounded())), frame.height)
+    guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+        let context = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+    else { fail("can't make a picture \(width) x \(height)") }
+    context.interpolationQuality = .high
+    context.draw(frame, in: CGRect(x: 0, y: 0, width: width, height: height))
+    guard let image = context.makeImage(),
+        let destination = CGImageDestinationCreateWithURL(output as CFURL, "public.jpeg" as CFString, 1, nil)
+    else { fail("can't write it") }
+    CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary)
+    guard CGImageDestinationFinalize(destination) else {
+        try? FileManager.default.removeItem(at: output)
+        fail("couldn't write it")
+    }
+    print("{\"width\": \(width), \"height\": \(height)}")
+    exit(0)
+}
+
 if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "pdf" {
     renderPage(CommandLine.arguments)
+}
+if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "still" {
+    still(CommandLine.arguments)
 }
 if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "probe" {
     probe(CommandLine.arguments)

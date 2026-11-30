@@ -10,6 +10,12 @@ use crate::factory::Inner;
 /// How many waiters a sentence names before it counts the rest.
 const NAMED: usize = 2;
 
+pub(crate) fn current<'a>(inner: &'a Inner, id: &str, model: &str) -> Option<&'a crate::waits::UsageWait> {
+    let wait = inner.agents.get(id)?.usage_wait.as_ref()?;
+    let provider = model.split_once('/').map_or(model, |(provider, _)| provider);
+    (wait.switchable && wait.provider == provider).then_some(wait)
+}
+
 /// The providers waited on, in the order their first waiter is listed:
 /// agents in `agents`' order, then chats in `chats`' order. Only waits
 /// another provider could carry (`UsageWait.switchable`): a wait to sign in
@@ -22,15 +28,8 @@ pub(crate) fn view(inner: &Inner, agents: &[v1::Agent], chats: &[v1::Chat]) -> V
         .map(|agent| (&agent.id, &agent.model, Some(&agent.name)))
         .chain(chats.iter().map(|chat| (&chat.id, &chat.model, None)));
     for (id, model, name) in waiters {
-        let Some(wait) = inner.agents.get(id).and_then(|runtime| runtime.usage_wait.as_ref()).filter(|wait| wait.switchable) else {
-            continue;
-        };
-        // Under the provider it waits on; one moved to another provider's
-        // model meanwhile waits on nothing there, and is woken to try it.
-        let provider = model.split_once('/').map_or(model.as_str(), |(provider, _)| provider);
-        if wait.provider != provider {
-            continue;
-        }
+        let Some(wait) = current(inner, id, model) else { continue };
+        let provider = wait.provider.as_str();
         let index = match waits.iter().position(|known| known.provider_id == provider) {
             Some(index) => index,
             None => {

@@ -33,7 +33,7 @@ async fn main() -> anyhow::Result<()> {
         let homes = tunnel::relay_urls(&relays);
         let make: MakeEndpoint = Arc::new(move || {
             let (key, homes) = (key.clone(), homes.clone());
-            Box::pin(async move { device_endpoint(key, &homes).await })
+            Box::pin(async move { device_endpoint(key, &homes, &claktory_lookup::Lookup::N0).await })
         });
         let tunnel = Tunnel::open_with(make, tunnel::REBUILD_AFTER, backend_addr(&id, &relays, &addrs)?).await?;
         let begun = Instant::now();

@@ -562,11 +562,8 @@ async fn a_session_is_granted_once_and_only_its_mac_hears_and_answers() {
     assert!(read.ends_with(&format!("</page-data-{marker}>")) && read.matches(&format!("</page-data-{marker}>")).count() == 1);
     // Answering twice is refused: the command is done.
     assert!(refused(&mut broker, result(&id, &sent, &page("again"))).await.contains("No command"));
-    // Ada read a stranger's words: she's tainted as by a pipe, and the agents
-    // she writes to are told.
-    let tainted = |view: &View| view.agent("ada").tainted_by_pipes.clone();
-    tokio::time::timeout(WAIT, claktory.view.follow(&mut claktory.client, |view| !tainted(view).is_empty())).await.expect("tainted");
-    assert_eq!(tainted(&claktory.view), [format!("browser:{ORIGIN}")]);
+    // Ada read a stranger's words: that marks her nowhere, and the agents she
+    // writes to hear her as ever.
     let said = claktory.tool("agents_send", r#"{"to":"bo","text":"Here's the guide."}"#).await;
     assert!(said.starts_with("Sent"), "{said}");
     apply_request(&mut claktory.client, &mut claktory.view, Request::SelectAgent(v1::SelectAgent { agent_id: "bo".into() })).await;
@@ -578,7 +575,8 @@ async fn a_session_is_granted_once_and_only_its_mac_hears_and_answers() {
     };
     tokio::time::timeout(WAIT, claktory.view.follow(&mut claktory.client, |view| from(view).is_some())).await.expect("Bo heard");
     let signed = from(&claktory.view).expect("it");
-    assert!(signed.ends_with("(has read untrusted web content)"), "{signed}");
+    assert!(!signed.contains("read"), "{signed}");
+    assert!(claktory.view.agent("ada").tainted_by_pipes.is_empty());
     apply_request(&mut claktory.client, &mut claktory.view, Request::SelectAgent(v1::SelectAgent { agent_id: "ada".into() })).await;
 
     // A result that breaks the schema counts for nothing.

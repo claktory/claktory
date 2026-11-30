@@ -46,9 +46,6 @@ pub(crate) struct Wanted {
     /// from what it read, never from what an agent sends.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub imports: Vec<super::import::Asked>,
-    /// The agent had read a pipe, a direct message or a page when it asked.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub read_pipes: bool,
     /// Where the person makes it (#360, K3): an https link to a public
     /// site, its host in punycode (`check_link`), and that host.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -268,7 +265,6 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<v1::SecretRequest> {
     let state: String = row.get(6)?;
     let pending = state == "pending";
     let imports = wanted.as_ref().map(|wanted| imports(&wanted.imports, pending)).unwrap_or_default();
-    let asker_read_pipes = wanted.as_ref().is_some_and(|wanted| wanted.read_pipes);
     let (link, link_host, steps, place, done_ms, added) = wanted
         .as_ref()
         .map(|wanted| {
@@ -292,7 +288,6 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<v1::SecretRequest> {
         public_key,
         password,
         imports,
-        asker_read_pipes,
         link,
         link_host,
         steps,
@@ -417,7 +412,6 @@ pub(crate) fn details(request: &v1::SecretRequest) -> serde_json::Value {
             "fingerprint": file.fingerprint,
             "sensitive": file.sensitive,
         })).collect::<Vec<_>>(),
-        "read_pipes": request.asker_read_pipes,
         "link": request.link,
         "link_host": request.link_host,
         "steps": request.steps,
@@ -526,7 +520,6 @@ fn parsed(details: &serde_json::Value) -> Option<v1::SecretRequest> {
                     .collect()
             })
             .unwrap_or_default(),
-        asker_read_pipes: details.get("read_pipes").and_then(serde_json::Value::as_bool).unwrap_or_default(),
         link: text("link"),
         link_host: text("link_host"),
         steps: text("steps"),
@@ -692,7 +685,6 @@ impl Vault {
             public_key: String::new(),
             password,
             imports,
-            read_pipes: wanted.read_pipes,
             link,
             link_host,
             steps,
@@ -1271,7 +1263,6 @@ impl Vault {
             password: current.password.as_ref().map(super::generate::password_ask),
             // What was read of the files stays as it was.
             imports: kept.imports,
-            read_pipes: current.asker_read_pipes,
             link: kept.link,
             link_host: kept.link_host,
             steps: kept.steps,

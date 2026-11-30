@@ -27,6 +27,8 @@ struct Stand {
     /// Granted: Claktory's records, Rivet's database.
     records: bool,
     rivet: bool,
+    /// Projects' checklists the app is given, which answer no rows.
+    checklists: Vec<DataSource>,
     db: rusqlite::Connection,
     /// Every query, bound: (source, sql, params).
     queries: Vec<(String, String, Value)>,
@@ -93,6 +95,9 @@ impl Host for Stand {
             DataSource { id: ACTIVITY.into(), label: "Activity".into(), granted: self.records },
             DataSource { id: AGENT_DB.into(), label: "Rivet's database".into(), granted: self.rivet },
         ]
+        .into_iter()
+        .chain(self.checklists.iter().cloned())
+        .collect()
     }
 
     fn data_query(&mut self, source: &str, sql: &str, params: &Value) -> Result<Value, DataError> {
@@ -100,7 +105,11 @@ impl Host for Stand {
         let granted = match source {
             ACTIVITY => self.records,
             AGENT_DB => self.rivet,
-            _ => return Err(DataError::UnknownSource),
+            _ => match self.checklists.iter().find(|checklist| checklist.id == source) {
+                Some(checklist) if checklist.granted => return Ok(json!({"columns": [], "rows": [], "more": false})),
+                Some(_) => false,
+                None => return Err(DataError::UnknownSource),
+            },
         };
         if !granted {
             return Err(DataError::NotGranted);
@@ -210,6 +219,7 @@ fn stand(records_granted: bool) -> Stand {
         timers: BTreeMap::new(),
         records: records_granted,
         rivet: false,
+        checklists: Vec::new(),
         db: records(),
         queries: Vec::new(),
         pushed: Vec::new(),
@@ -538,6 +548,8 @@ fn the_default_dashboard_shows_what_the_records_say() {
     assert_eq!(host.options("s1", "name"), ["Claktory"], "a menu even of one");
     assert!(host.tree("s1").iter().all(|component| component["id"] != "range_l"), "no clock: the room is the range's");
     assert_eq!(host.options("s1", "more"), ["Edit", "Star", "Make home dashboard"]);
+    // An ellipsis alone, so it says what it is to VoiceOver and TalkBack.
+    assert_eq!(host.component("s1", "more")["@accessibility"], json!({"label": "Dashboard actions"}));
     let data = &host.surface("s1").data;
     // In the last 7 days: 4 runs and messages (one was 9 days ago), one item
     // done, 5 × 120 tokens (a chat's among them).
@@ -892,6 +904,69 @@ fn the_person_makes_renames_switches_and_deletes_dashboards() {
     host.press(&mut app, "s1", "Create");
     assert_eq!(model::ids(&mut host), vec!["fresh"]);
     host.tree("s1");
+}
+
+/// New dashboard offers a work board over each project's checklists the
+/// app is given, never one it isn't, and makes it ready to read, not to
+/// edit; Empty, the default, is still a dashboard to add panels to.
+#[test]
+fn the_person_starts_a_work_board_from_new_dashboard() {
+    let mut host = stand(true);
+    host.checklists = vec![
+        DataSource { id: "checklist:launch".into(), label: "Launch's checklists".into(), granted: true },
+        DataSource { id: "checklist:secret".into(), label: "Secret's checklists".into(), granted: false },
+    ];
+    let mut app = App::default();
+    app.start(&mut host);
+    app.view_open(&mut host, "main", "s1").unwrap();
+    host.press(&mut app, "s1", "Edit");
+    host.press(&mut app, "s1", "New dashboard");
+    let options = host.component("s1", "form_start")["options"].clone();
+    assert_eq!(
+        options,
+        json!([{"label": "Empty", "value": ""}, {"label": "Work board: Launch's checklists", "value": "checklist:launch"}])
+    );
+    // As the renderer keeps a picker's value: a list, Empty chosen.
+    assert_eq!(host.surface("s1").data["form"]["start"], json!([""]));
+
+    host.enter("s1", "/form/start", json!(["checklist:launch"]));
+    host.enter("s1", "/form/name", json!("Launch"));
+    host.press(&mut app, "s1", "Create");
+    let made = host.dashboard("launch");
+    assert_eq!(
+        made,
+        model::Dashboard {
+            rev: made.rev,
+            by: made.by.clone(),
+            format: made.format,
+            ..model::work_board("launch", "Launch", "checklist:launch")
+        }
+    );
+    assert!(host.shows("s1", "Launch"));
+    let tree = host.tree("s1");
+    assert!(
+        !tree.iter().any(|c| c["component"] == "Button" && host.button_words("s1", c) == "Add panel"),
+        "ready to read, not in edit mode"
+    );
+    assert!(tree.iter().any(|c| c["component"] == "Groups"), "its board drawn");
+
+    // Empty: as before.
+    host.press(&mut app, "s1", "Edit");
+    host.press(&mut app, "s1", "New dashboard");
+    host.enter("s1", "/form/name", json!("Mine"));
+    host.press(&mut app, "s1", "Create");
+    assert!(host.dashboard("mine").panels.is_empty());
+    assert!(host.shows("s1", "Choose Add panel to chart something."));
+
+    // Renaming offers nothing to start from, and none is offered when no
+    // project's checklists are given.
+    let offered = |host: &Stand| host.tree("s1").iter().any(|c| c["id"] == "form_start");
+    host.press(&mut app, "s1", "Rename");
+    assert!(!offered(&host));
+    host.press(&mut app, "s1", "Cancel");
+    host.checklists.clear();
+    host.press(&mut app, "s1", "New dashboard");
+    assert!(!offered(&host));
 }
 
 impl Stand {
@@ -1921,4 +1996,123 @@ fn an_agents_map_and_heatmap_are_checked_and_drawn() {
         (&map["component"], &map["location"], &map["value"], &map["color"], &map["sizeMin"], map.get("sizeMax")),
         (&json!("Map"), &json!("country"), &json!("users"), &json!("purple"), &json!(8), None)
     );
+}
+
+// ---- Boards ----
+
+/// The work board over a granted project's checklists is a dashboard that
+/// can be kept: its board draws as a Groups panel in the five sections,
+/// nesting only waits on an item or an agent, and its other panel shows
+/// what changed since it was marked seen.
+#[test]
+fn a_work_board_is_a_groups_panel_over_a_projects_checklists() {
+    let source = "checklist:launch";
+    let board = model::work_board("launch-board", "Launch board", source);
+    let granted = vec![DataSource { id: source.into(), label: "Launch's checklists".into(), granted: true }];
+    assert_eq!(board.problems(&granted), Vec::<String>::new());
+    assert!(!board.problems(&sources()).is_empty(), "only where its project's checklists are a source");
+
+    let panel = board.panel("board").expect("the board");
+    let body =
+        view::panel_body("p", "/panels/0", &panel.title, &panel.viz, panel.grid, &view::Outcome::Table(json!({"columns": [], "rows": []})));
+    let groups = &body[0];
+    assert_eq!(groups["component"], "Groups");
+    assert_eq!(groups["groupBy"], "board");
+    let values: Vec<&str> = groups["groups"].as_array().unwrap().iter().map(|g| g["value"].as_str().unwrap()).collect();
+    assert_eq!(values, ["ready", "in_progress", "blocked", "parked", "done"]);
+    for (key, column) in [("title", "title"), ("link", "link"), ("nestBy", "nest"), ("nestTitle", "nest_title"), ("nestLink", "nest_link")]
+    {
+        assert_eq!(groups[key], column, "{key}");
+        assert!(
+            panel.query.sql.contains(&format!(" AS {column}")) || panel.query.sql.contains(&format!(" {column},")),
+            "{column} is in its query"
+        );
+    }
+    assert!(panel.query.sql.contains("blocked_kind IN ('item', 'agent')"), "person, external, other and hidden waits never nest");
+    let since = board.panel("since").expect("what changed");
+    assert!(since.query.sql.contains("$seen"));
+}
+
+/// What changed since the board was marked seen reads in the words an
+/// item's history uses, never the checklist's own field names and values.
+#[test]
+fn a_work_boards_changes_read_as_words() {
+    let board = model::work_board("b", "B", "checklist:p");
+    let since = board.panel("since").unwrap();
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE items (agent TEXT, agent_name TEXT, item INTEGER, text TEXT);
+         CREATE TABLE goals (agent TEXT, goal INTEGER, text TEXT);
+         CREATE TABLE transitions (seq INTEGER, agent TEXT, item INTEGER, time INTEGER, actor TEXT, actor_name TEXT, kind TEXT, value TEXT);
+         INSERT INTO items VALUES ('lea', 'Lea', 1, 'Ship it'), ('cy', 'Cy', 4, 'Review');
+         INSERT INTO goals VALUES ('lea', 2, 'Launch');",
+    )
+    .unwrap();
+    let changes = [
+        ("created", "Ship it", "Added"),
+        ("status", "in_progress", "In progress"),
+        ("status", "blocked", "Blocked"),
+        ("waits_on", "agent cy", "Waits on Cy"),
+        ("waits_on", "agent gone", "Waits on gone"),
+        ("waits_on", "item cy#4", "Waits on Cy #4"),
+        ("waits_on", "person decision", "Waits on your decision"),
+        ("waits_on", "person action", "Waits on you"),
+        ("waits_on", "external", "Waits on something outside"),
+        ("blocked_on", "the deploy", "Blocked on: the deploy"),
+        ("owner", "cy", "Owner: Cy"),
+        ("owner", "", "Unassigned"),
+        ("goal", "G2", "Serves Launch"),
+        ("goal", "", "No goal"),
+        ("edited", "Ship it now", "Edited: Ship it now"),
+        ("note", "shipped", "shipped"),
+    ];
+    for (seq, (kind, value, _)) in changes.iter().enumerate() {
+        db.execute(
+            "INSERT INTO transitions VALUES (?1, 'lea', 1, ?1, 'lea', 'Lea', ?2, ?3)",
+            rusqlite::params![i64::try_from(seq).unwrap() + 1, kind, value],
+        )
+        .unwrap();
+    }
+    let sql = since.query.sql.replace("$seen", "0");
+    let mut statement = db.prepare(&sql).unwrap();
+    let columns: Vec<String> = statement.column_names().map(str::to_owned).collect();
+    assert_eq!(columns, ["time", "who", "item", "change"]);
+    let read: Vec<String> = statement.query_map([], |row| row.get::<_, String>(3)).unwrap().map(Result::unwrap).collect();
+    let expected: Vec<&str> = changes.iter().rev().map(|(_, _, words)| *words).collect();
+    assert_eq!(read, expected);
+    let shown: Vec<&str> = since.viz.columns.iter().map(|column| column.name.as_str()).collect();
+    assert_eq!(shown, ["time", "who", "item", "change"]);
+}
+
+/// A groups panel made in the editor keeps what the editor doesn't show
+/// (the badge's tone, nesting) when it's saved again, and its sections
+/// read back as written.
+#[test]
+fn the_editor_keeps_a_groups_panels_settings() {
+    let board = model::work_board("b", "B", "checklist:p");
+    let panel = board.panel("board").unwrap().clone();
+    let draft = view::Draft::of(&panel);
+    assert_eq!(draft.groups, "ready: Ready\nin_progress: In progress\nblocked: Blocked\nparked: Parked\ndone: Done");
+    assert_eq!(draft.viz(Some(&panel.viz)), panel.viz);
+    // A value with a colon in it, a title with a comma or ": " in it.
+    let written = vec![
+        model::Group { value: "agent:ana".into(), title: Some("Ana".into()) },
+        model::Group { value: "person:me".into(), title: None },
+        model::Group { value: "blocked".into(), title: Some("Blocked, waiting: on you".into()) },
+    ];
+    assert_eq!(view::groups_text(&written), "agent:ana: Ana\nperson:me\nblocked: Blocked, waiting: on you");
+    assert_eq!(view::read_groups(&view::groups_text(&written)), written);
+    assert_eq!(view::read_groups("  high  \n\n3: "), vec![
+        model::Group { value: "high".into(), title: None },
+        model::Group { value: "3".into(), title: None },
+    ]);
+    // Kept as the panel matches it: without the spaces around it.
+    let put: model::Group = serde_json::from_value(json!({"value": " ready ", "title": "Ready"})).unwrap();
+    assert_eq!(put.value, "ready");
+    let mut wrong = panel.viz.clone();
+    wrong.group_by = None;
+    assert!(wrong.style_problems().iter().any(|(field, _)| *field == "group_by"));
+    wrong.group_by = Some("board".into());
+    wrong.groups.push(model::Group { value: "ready".into(), title: None });
+    assert!(wrong.style_problems().iter().any(|(field, why)| *field == "groups" && why.contains("twice")));
 }

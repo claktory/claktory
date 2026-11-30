@@ -19,4 +19,7 @@ constexpr UINT kPresenceChangedMessage = WM_APP + 3;
 // A run of factoryd.exe ended; wparam names it (setup_channel.h).
 constexpr UINT kSetupDoneMessage = WM_APP + 4;
 
+// A sign-in with Google ended; wparam names it (google_channel.h).
+constexpr UINT kGoogleSignInDoneMessage = WM_APP + 5;
+
 #endif  // RUNNER_APP_MESSAGES_H_

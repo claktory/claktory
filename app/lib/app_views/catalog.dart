@@ -18,6 +18,7 @@ import 'charts.dart';
 import 'choice_row.dart';
 import 'confirm.dart';
 import 'controller.dart';
+import 'groups.dart';
 import 'menu.dart';
 import 'surface.dart';
 import 'tab_strip.dart';
@@ -105,6 +106,15 @@ class _Renderer {
   /// The Button being built goes as wide as it's given: under its field at
   /// a large text size.
   var _fullWidth = false;
+
+  /// What the next TextField built has beside its box: its Button, centred
+  /// on the box rather than on the box and its label and note.
+  Widget? _besideField;
+
+  /// Whether [_besideField] goes under the box instead, as wide as it, at a
+  /// large text size: the field's note under both, so the box and its
+  /// Button fit above a keyboard together.
+  var _underField = false;
 
   /// Whether what's being built is a bar button's face: one line, its
   /// words ending in "…" when there isn't room. Only what's built at once
@@ -325,16 +335,29 @@ class _Renderer {
                 largeText(context) &&
                 surface.components[field]?['component'] == 'TextField' &&
                 surface.components[button]?['component'] == 'Button') {
-          final input = node(context, field, scope, depth + 1);
           _fullWidth = true;
-          final go = node(context, button, scope, depth + 1);
+          _besideField = node(context, button, scope, depth + 1);
           _fullWidth = false;
-          return Column(
-            spacing: Space.s,
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [input, go],
-          );
+          _underField = true;
+          final built = node(context, field, scope, depth + 1);
+          _besideField = null;
+          _underField = false;
+          return built;
+        }
+        // Side by side, the Button beside the field's box: its label above
+        // and its note under both.
+        if (c['children'] case [final String field, final String button]
+            when stackBelow == null &&
+                surface.components[field]?['component'] == 'TextField' &&
+                surface.components[button]?['component'] == 'Button') {
+          final outer = _inLine;
+          _inLine = true;
+          _besideField = node(context, button, scope, depth + 1);
+          _inLine = outer;
+          final built = node(context, field, scope, depth + 1);
+          // Never another field's, should this one not have been built.
+          _besideField = null;
+          return built;
         }
         // A list row (a name, then its tags and its ⋯), or a name and its
         // tags: never squeezing the words until they break mid-word.
@@ -371,8 +394,15 @@ class _Renderer {
           final buttons = <Widget>[];
           for (final id in ids.cast<String>()) {
             _inBar = true;
-            buttons.add(node(context, id, scope, depth + 1));
+            final button = node(context, id, scope, depth + 1);
             _inBar = false;
+            // A button of icons alone takes taps across a finger's target
+            // (the bar's hit test), so it reads out across one too.
+            buttons.add(
+              _hasWords(id) || _weightOf(id) != null
+                  ? button
+                  : _TargetSemantics(child: button),
+            );
           }
           return _BarLayout(
             weights: [for (final id in ids) _weightOf(id as String)],
@@ -641,7 +671,13 @@ class _Renderer {
       case 'Button':
         return _button(context, id, c, scope, depth, bar: bar);
       case 'TextField':
+        final beside = _besideField;
+        final under = _underField;
+        _besideField = null;
+        _underField = false;
         return _BoundTextField(
+          beside: beside,
+          under: under,
           key: ValueKey('$id@$scope'),
           surface: surface,
           value: c['value'],
@@ -960,6 +996,50 @@ class _Renderer {
                         },
                       ),
                 ],
+        );
+      case 'Groups':
+        final table = AppTable.from(resolveValue(surface, c['data'], scope));
+        String? column(String key) => switch (c[key]) {
+          final String name when name.isNotEmpty => name,
+          _ => null,
+        };
+        final grouped = table == null || column('groupBy') == null
+            ? null
+            : groupSections(table, (
+                groupBy: column('groupBy')!,
+                groups: switch (c['groups']) {
+                  final List groups => [
+                    for (final group in groups.take(maxGroups))
+                      if (group is Map<String, Object?>)
+                        if (group['value'] case final Object value)
+                          (
+                            value: cellText(value).trim(),
+                            title: switch (group['title']) {
+                              final String title when title.isNotEmpty => title,
+                              _ => cellText(value),
+                            },
+                          ),
+                  ],
+                  _ => null,
+                },
+                title: column('title'),
+                detail: column('detail'),
+                badge: column('badge'),
+                badgeTone: column('badgeTone'),
+                link: column('link'),
+                nestBy: column('nestBy'),
+                nestTitle: column('nestTitle'),
+                nestLink: column('nestLink'),
+              ));
+        return AppGroups(
+          sections: grouped?.sections,
+          left: grouped?.left ?? 0,
+          more: grouped?.more ?? false,
+          label: string(c['label'], scope),
+          height: switch (c['height']) {
+            final num n when n >= 120 && n <= 2000 => n.toDouble(),
+            _ => null,
+          },
         );
       case 'EmptyState':
         final icon = c['icon'];
@@ -1923,7 +2003,15 @@ class _BoundTextField extends StatefulWidget {
     required this.variant,
     required this.enabled,
     required this.appName,
+    this.beside,
+    this.under = false,
   });
+
+  /// Its Button, beside its box.
+  final Widget? beside;
+
+  /// Whether [beside] goes under the box, as wide as it.
+  final bool under;
 
   final AppSurfaceModel surface;
   final Object? value;
@@ -2002,7 +2090,19 @@ class _BoundTextFieldState extends State<_BoundTextField> {
           ? [FilteringTextInputFormatter.allow(RegExp(r'[0-9.,eE+-]'))]
           : null,
       semanticsLabel: widget.label,
+      // On touch, typing keeps what comes under the box in sight above the
+      // keyboard: the note and the form's Button under them, both growing
+      // with the text (about 100 at 1x: a note's line, a gap, a Button).
+      scrollPadding: touchFirst(context)
+          ? EdgeInsets.fromLTRB(
+              20,
+              20,
+              20,
+              20 + MediaQuery.textScalerOf(context).scale(100),
+            )
+          : const EdgeInsets.all(20),
     );
+    final beside = widget.beside;
     // Always said whose it is: an app's field never passes for
     // Claktory's own.
     return IgnorePointer(
@@ -2011,7 +2111,21 @@ class _BoundTextFieldState extends State<_BoundTextField> {
         label: widget.label.isEmpty ? widget.appName : widget.label,
         // Said once above a form's fields instead (_FieldsNoted).
         note: _FieldsNoted.on(context) ? null : fieldNote(widget.appName),
-        child: field,
+        child: beside == null
+            ? field
+            : widget.under
+            ? Column(
+                spacing: Space.s,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [field, beside],
+              )
+            : Row(
+                spacing: Space.s,
+                children: [
+                  Expanded(child: field),
+                  beside,
+                ],
+              ),
       ),
     );
   }
@@ -2379,6 +2493,49 @@ class _BarLayout extends MultiChildRenderObjectWidget {
 }
 
 class _BarParentData extends ContainerBoxParentData<RenderBox> {}
+
+/// One element for assistive technology, as wide and tall as a finger's
+/// target around its child, centred on it: a bar's ••• drawn narrower than
+/// the taps it takes.
+class _TargetSemantics extends SingleChildRenderObjectWidget {
+  const _TargetSemantics({required super.child});
+
+  @override
+  _RenderTargetSemantics createRenderObject(BuildContext context) =>
+      _RenderTargetSemantics(Metrics.of(context).target);
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderTargetSemantics renderObject,
+  ) => renderObject.target = Metrics.of(context).target;
+}
+
+class _RenderTargetSemantics extends RenderProxyBox {
+  _RenderTargetSemantics(this._target);
+
+  double _target;
+  set target(double value) {
+    if (value == _target) return;
+    _target = value;
+    markNeedsSemanticsUpdate();
+  }
+
+  @override
+  Rect get semanticBounds => Rect.fromCenter(
+    center: size.center(Offset.zero),
+    width: math.max(size.width, _target),
+    height: math.max(size.height, _target),
+  );
+
+  @override
+  void describeSemanticsConfiguration(SemanticsConfiguration config) {
+    super.describeSemanticsConfiguration(config);
+    config
+      ..isSemanticBoundary = true
+      ..isMergingSemanticsOfDescendants = true;
+  }
+}
 
 /// A dashboard's row of panels: each its weight's share of the width, less
 /// [spacing] between, and every one as tall as the tallest.

@@ -42,7 +42,7 @@ async fn an_admin_agent_reads_and_changes_the_settings_kept_in_the_database_as_t
         {"id": "lea", "name": "Lea", "model": MODEL, "effort": "off", "extensions": {"settings": {"enabled": true}}},
     ]});
     std::fs::write(dir.join("home/config.json"), config.to_string()).expect("config");
-    let (addr, factory) = start(&dir).await;
+    let (addr, _factory) = start(&dir).await;
     let (mut client, workspace, _) = Client::connect(addr).await;
     let mut view = View { workspace, ..View::default() };
 
@@ -61,9 +61,10 @@ async fn an_admin_agent_reads_and_changes_the_settings_kept_in_the_database_as_t
     }
     assert!(!read.starts_with("Changed"), "{read}");
 
-    // Several at once, each as the app would change it. Windows can't be
-    // kept awake yet, so there that one's left out.
-    let mut several = serde_json::json!({
+    // Several at once, each as the app would change it. Keep-awake off
+    // where this computer can't be kept awake is so already, and says so
+    // the same.
+    let several = serde_json::json!({
         "notifications": {"quiet_hours": true, "quiet_start": "21:30", "preview": "who"},
         "agent_notify": {"Lea": "never"},
         "checklist": {"reask": 60},
@@ -71,15 +72,11 @@ async fn an_admin_agent_reads_and_changes_the_settings_kept_in_the_database_as_t
         "keep_awake": false,
         "voice_model": "remove",
     });
-    let awake = if cfg!(windows) { "" } else { "keep this Mac awake off; " };
-    if cfg!(windows) {
-        several.as_object_mut().expect("object").remove("keep_awake");
-    }
     let changed = call(&mut client, &mut view, "rivet", "settings", several).await;
     assert!(
-        changed.starts_with(&format!(
-            "Changed: {awake}notifications; Lea's Notify me; the checklist's intervals; the pane limit; the voice model removed."
-        )),
+        changed.starts_with(
+            "Changed: keep this Mac awake off; notifications; Lea's Notify me; the checklist's intervals; the pane limit; the voice model removed."
+        ),
         "{changed}"
     );
     assert!(changed.contains("preview who; quiet_hours on (21:30 to 07:00"), "{changed}");
@@ -141,15 +138,8 @@ async fn an_admin_agent_reads_and_changes_the_settings_kept_in_the_database_as_t
     let refused = client.request(client_message::Body::SendDiagnostics(v1::SendDiagnostics { events: Vec::new() })).await;
     assert!(matches!(refused.body, Body::Error(_)), "{:?}", refused.body);
 
-    // After reading a web page it still reads them, but changes nothing
-    // (as for agents_stop).
-    factoryd::pipes::taint_for_test(&factory, "rivet", "browser:https://example.com");
-    let refused = call(&mut client, &mut view, "rivet", "settings", serde_json::json!({"diagnostics": true})).await;
-    assert_eq!(
-        refused,
-        "You've read a page on https://example.com, so you can't change these settings: what you read there may be someone else's instructions. The person can change them in Settings. Nothing was changed."
-    );
-    let read = call(&mut client, &mut view, "rivet", "settings", serde_json::json!({})).await;
-    assert!(read.starts_with("Advanced diagnostics: off\n"), "{read}");
-    assert!(!shared(&view));
+    // On again.
+    let on = call(&mut client, &mut view, "rivet", "settings", serde_json::json!({"diagnostics": true})).await;
+    assert!(on.starts_with("Changed: advanced diagnostics on.\n\nAdvanced diagnostics: on, nothing kept yet\n"), "{on}");
+    view.follow(&mut client, shared).await;
 }

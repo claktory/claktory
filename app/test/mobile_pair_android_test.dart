@@ -94,8 +94,7 @@ void main() {
       ..granting = false
       ..afterRefusal = CameraAccess.undetermined;
     // The first screen's way to scan says why first; Continue asks.
-    await tester.tap(find.text('Scan code instead'));
-    await pumpFrames(tester);
+    await pastPairStart(tester);
     expect(harness.camera.asked, 0);
     expect(find.text('Scan the code'), findsOneWidget);
     await tester.tap(find.text('Continue'));
@@ -123,8 +122,7 @@ void main() {
       camera: CameraAccess.undetermined,
     );
     harness.camera.granting = false;
-    await tester.tap(find.text('Scan code instead'));
-    await pumpFrames(tester);
+    await pastPairStart(tester);
     await tester.tap(find.text('Continue'));
     await pumpFrames(tester);
     expect(harness.camera.asked, 1);
@@ -143,9 +141,7 @@ void main() {
     await _show(tester, TargetPlatform.android, camera: CameraAccess.denied);
     await pastPairStart(tester);
     expect(
-      find.text(
-        "Turn it on in Android's Settings, or paste the code instead.",
-      ),
+      find.text("Turn it on in Android's Settings, or paste the code instead."),
       findsOneWidget,
     );
     expect(find.text('Open Settings'), findsOneWidget);

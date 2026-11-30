@@ -826,6 +826,7 @@ void main() {
 
   testWidgets("closed while held, the bar moves on to the next card saying "
       "so, its field empty (Zucchero's row 513)", (tester) async {
+    final semantics = tester.ensureSemantics();
     asIPad();
     DocumentNative();
     final harness = await showDocument(tester, ask: (ask) => ask.revision = 1);
@@ -865,7 +866,14 @@ void main() {
       find.text('That request was closed. This is another one from Builder.'),
       findsOneWidget,
     );
+    expect(
+      tester.getSemantics(
+        find.text('That request was closed. This is another one from Builder.'),
+      ),
+      isSemantics(isLiveRegion: true),
+    );
     expect(tester.widget<EditableText>(_field).controller.text, isEmpty);
+    semantics.dispose();
   });
 
   group('files with the answer (#511)', () {

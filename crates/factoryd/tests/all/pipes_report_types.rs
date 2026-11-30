@@ -197,7 +197,6 @@ async fn each_pipe_forwards_its_own_types_and_a_reader_answers_only_what_a_type_
     let facts = call(&mut client, &mut view, "ingrid", "handoff_read", r#"{"text": false, "since": 0}"#).await;
     assert!(facts.contains("\"Task request\" (type task_request, version 1)") && facts.contains("due: 2026-12-01") && facts.contains("priority: high"), "{facts}");
     assert!(facts.contains("Its answers: accepted, done, declined, known, needs_info.") && !facts.contains("Translate"), "{facts}");
-    assert_eq!(pipes::taint_of_for_test(&factory, "ingrid"), "{}");
     let id = kept.id;
     let wrong = call(&mut client, &mut view, "ingrid", "handoff_mark", &format!(r#"{{"report": {id}, "status": "fixed", "fixed_in": "v0.1.16"}}"#)).await;
     assert!(wrong.contains("can be marked accepted, done, declined, known, needs_info"), "{wrong}");
@@ -287,8 +286,8 @@ async fn the_person_defines_a_type_and_its_old_reports_keep_their_version() {
 }
 
 #[tokio::test]
-async fn rivet_defines_types_only_while_it_has_read_nothing_from_outside() {
-    let (factory, mut client, mut view, first, _second) = setup().await;
+async fn rivet_defines_types_checked_against_the_rules_whatever_it_read() {
+    let (_factory, mut client, mut view, first, _second) = setup().await;
     let define = r#"{"action": "define", "name": "Recipe", "fields": [{"label": "Dish", "kind": "text", "required": true}, {"label": "Serves", "kind": "number", "min": 1, "max": 12}], "outcomes": ["accepted", "done"]}"#;
     let dev = call(&mut client, &mut view, "dev", "pipes_report_type", define).await;
     assert!(dev.starts_with("Only an admin agent"), "{dev}");
@@ -303,15 +302,12 @@ async fn rivet_defines_types_only_while_it_has_read_nothing_from_outside() {
     let said = call(&mut client, &mut view, "rivet", "pipes_forward", &format!(r#"{{"pipe": "{first}", "to": "Ingrid", "make_reader": true, "types": ["recipe", "question"]}}"#)).await;
     assert!(said.contains("of the types \"Recipe\" and \"Question\""), "{said}");
 
-    // Tainted, it can still look, but change nothing.
-    pipes::taint_for_test(&factory, "rivet", "browser:https://example.com");
-    let edit = r#"{"action": "edit", "id": "recipe", "name": "Recipe", "fields": [{"id": "dish", "label": "Dish", "kind": "text"}, {"label": "Send to", "kind": "text"}], "outcomes": ["accepted"]}"#;
-    for args in [define, edit, r#"{"action": "delete", "id": "recipe"}"#] {
-        let said = call(&mut client, &mut view, "rivet", "pipes_report_type", args).await;
-        assert!(said.starts_with("Not while you've read a page on https://example.com"), "{said}");
-    }
+    // It looks and changes types, each checked against the rules in code.
     let shown_types = call(&mut client, &mut view, "rivet", "pipes_report_type", r#"{"action": "show"}"#).await;
     assert!(shown_types.contains("\"Bug report\" (bug_report, version 1, built in)") && shown_types.contains("\"Recipe\" (recipe, version 1)"), "{shown_types}");
+    let addressed = r#"{"action": "edit", "id": "recipe", "name": "Recipe", "fields": [{"id": "dish", "label": "Dish", "kind": "text"}, {"label": "Send to", "kind": "text"}], "outcomes": ["accepted"]}"#;
+    let said = call(&mut client, &mut view, "rivet", "pipes_report_type", addressed).await;
+    assert!(!said.starts_with("Kept"), "a field that addresses someone is refused all the same: {said}");
     assert_eq!(view.workspace.report_schemas.iter().find(|schema| schema.id == "recipe").map(|schema| schema.version), Some(1));
 
     let records = history(&mut client, &mut view).await;

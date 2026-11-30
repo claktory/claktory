@@ -39,6 +39,7 @@ import 'scope.dart';
 import 'settings_view.dart';
 import 'transcript.dart';
 import 'usage_wait.dart';
+import 'windows_caption.dart' show CaptionGap;
 
 /// The wash behind [agent]'s conversation, in its color.
 Color conversationTint(Agent agent) =>
@@ -358,11 +359,13 @@ class _Header extends StatelessWidget {
             top: Space.xs,
             bottom: Space.xs,
           ),
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              final way = giveWay(context, constraints.maxWidth);
-              return _row(context, way);
-            },
+          child: CaptionGap(
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final way = giveWay(context, constraints.maxWidth);
+                return _row(context, way);
+              },
+            ),
           ),
         ),
       ),
@@ -514,7 +517,6 @@ class _Header extends StatelessWidget {
     final backend = AppScope.of(context);
     final workspace = backend.workspace.workspace;
     final panels = _panels(workspace);
-    final open = agent.openPanel;
     final name = _NameButton(agent: agent, role: level < 5);
     final model = agent.modelAvailable
         ? _ModelControl(
@@ -596,7 +598,7 @@ class _Header extends StatelessWidget {
             matches: (key) =>
                 key == 'extension:${agent.id}/$id' ||
                 (id == 'checklist' &&
-                    open != 'checklist' &&
+                    !panelOpen(workspace, agent, 'checklist') &&
                     key.startsWith('checklist_item:${agent.id}#')),
             child: _PanelButton(
               key: ValueKey('panel-button:$id'),
@@ -990,7 +992,7 @@ class _PanelButton extends StatelessWidget {
     final type = TypeScale.of(context);
     final backend = AppScope.of(context);
     final id = extension.id;
-    final active = agent.openPanel == id;
+    final active = panelOpen(backend.workspace.workspace, agent, id);
     final words = _PanelButton.words(id, agent);
     final number = _PanelButton.number(id, agent, compact: compact);
     final touch = touchFirst(context);
@@ -1006,10 +1008,10 @@ class _PanelButton extends StatelessWidget {
       toggled: active,
       label: said,
       container: true,
-      onTap: () => fireAndLog(backend.openPanel(agent.id, active ? '' : id)),
+      onTap: () => togglePanel(backend, agent, id),
       excludeSemantics: true,
       child: Pressable(
-        onTap: () => fireAndLog(backend.openPanel(agent.id, active ? '' : id)),
+        onTap: () => togglePanel(backend, agent, id),
         builder: (context, hovered) {
           final color = active || hovered ? palette.text : palette.textMuted;
           return AnimatedContainer(

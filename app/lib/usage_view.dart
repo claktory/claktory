@@ -34,6 +34,7 @@ import 'usage.dart'
         usageMeters;
 import 'usage_resets.dart'
     show resetCount, resetCue, resetsLeft, useResetDialog;
+import 'windows_caption.dart' show CaptionGap;
 
 /// How often the numbers are asked for again while they show.
 const usageRefresh = Duration(seconds: 30);
@@ -290,24 +291,26 @@ class _UsageViewState extends State<UsageView> {
                             bottom: BorderSide(color: palette.hairline),
                           ),
                         ),
-                        child: Row(
-                          children: [
-                            // Cut short at the largest text in a narrow
-                            // window, Done kept at the end.
-                            Expanded(
-                              child: Text(
-                                'Usage',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TypeScale.of(context).label.copyWith(
-                                  color: palette.text,
-                                  fontWeight: FontWeight.w600,
+                        child: CaptionGap(
+                          child: Row(
+                            children: [
+                              // Cut short at the largest text in a narrow
+                              // window, Done kept at the end.
+                              Expanded(
+                                child: Text(
+                                  'Usage',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TypeScale.of(context).label.copyWith(
+                                    color: palette.text,
+                                    fontWeight: FontWeight.w600,
+                                  ),
                                 ),
                               ),
-                            ),
-                            const SizedBox(width: Space.s),
-                            Button(label: 'Done', onPressed: close),
-                          ],
+                              const SizedBox(width: Space.s),
+                              Button(label: 'Done', onPressed: close),
+                            ],
+                          ),
                         ),
                       ),
                     ),

@@ -25,14 +25,14 @@ use crate::remote::{Socket, dial, dial_offering, forward_to, new_device, open};
 /// A Claktory in an organization (its own org Claktory), its owner the
 /// organization's `owner`, with Ana and Bea listed, each with a device,
 /// and a project "Site" with an agent, Mike.
-struct Org {
-    claktory: Claktory,
+pub(crate) struct Org {
+    pub(crate) claktory: Claktory,
     org: claktory_link::Key,
-    ana: Endpoint,
-    bea: Endpoint,
+    pub(crate) ana: Endpoint,
+    pub(crate) bea: Endpoint,
 }
 
-async fn org() -> Org {
+pub(crate) async fn org() -> Org {
     let claktory = claktory().await;
     let org = feed::found_for_tests(&claktory.factory).expect("founded");
     let (ana, bea) = (new_device().await, new_device().await);
@@ -56,7 +56,7 @@ impl Org {
     /// The grants on this Claktory: its admin's and its owner's (with the
     /// custody pointing pushes at a test relay needs), and for each of
     /// `people` (by first name) what it gives.
-    fn grant(&self, people: &[(&str, serde_json::Value)]) {
+    pub(crate) fn grant(&self, people: &[(&str, serde_json::Value)]) {
         let place = format!("claktory:{}", self.claktory.here.hex());
         let mut grants = vec![
             json!({"who": person("cto@urcompany.com", self.org), "bundle": "admin", "place": place}),
@@ -76,7 +76,7 @@ impl Org {
     /// `device`, `name`'s, connected with its pass: its connection, which
     /// lives as long as it's held, its socket and the Workspace it's sent
     /// first.
-    async fn connect(&self, device: &Endpoint, name: &str) -> (Connection, Socket, v1::Workspace) {
+    pub(crate) async fn connect(&self, device: &Endpoint, name: &str) -> (Connection, Socket, v1::Workspace) {
         let email = format!("{name}@urcompany.com");
         let pass = factoryd::org::pass_for_tests(&self.claktory.factory, key_of(device), &email, &format!("g-{name}"), None);
         let connection = dial(device, &self.claktory.local, &self.claktory.local.addresses).await.expect("listed");

@@ -17,6 +17,7 @@
 pub(crate) mod agents;
 pub(crate) mod approval_card;
 pub(crate) mod bound;
+mod key_shapes;
 pub(crate) mod curator;
 pub(crate) mod groups;
 pub mod handoff;
@@ -47,10 +48,9 @@ use crate::factory::{Factory, Inner, RequestError};
 use crate::pipe_link::{self, Incoming, LinkStatus, Outgoing, Peer, PipeError, Side, Via};
 use crate::transcript::now_ms;
 
-/// Where an agent's taint came from: the agents, by id, that what it read
-/// came through (JSON list). A mark never spreads, so it's null
-/// on new rows, kept for old ones; the same on the asks and proposals of an
-/// agent that had read a web page (`agents::routes_json`); null for none.
+/// Where an agent's mark came from, when reading marked agents, and what
+/// the asks and proposals of a marked agent said it had read; all cleared
+/// since (`errands::OUTSIDE_READ_GONE`).
 pub(crate) const TAINT_VIA: &str = "
 ALTER TABLE pipe_taint ADD COLUMN via TEXT;
 ALTER TABLE asks ADD COLUMN taint TEXT;
@@ -131,6 +131,65 @@ ALTER TABLE pipe_secret_approvals ADD COLUMN folder TEXT NOT NULL DEFAULT '';
 ALTER TABLE pipe_secret_approvals ADD COLUMN scripts TEXT NOT NULL DEFAULT '';
 ALTER TABLE pipe_secret_approvals ADD COLUMN mac BLOB;
 ";
+
+/// The migration that keeps which held messages carried a secret their
+/// agent wasn't given (`agents::send`): while the person hasn't decided on
+/// one of that agent's held messages since, everything it sends to a pipe
+/// waits for them, so held or sent never tells it which guess was a value.
+pub(crate) const UNGIVEN_HOLDS: &str = "
+CREATE TABLE pipe_ungiven_holds (
+    pipe TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    agent TEXT NOT NULL,
+    PRIMARY KEY (pipe, seq)
+);
+CREATE INDEX pipe_ungiven_holds_by_agent ON pipe_ungiven_holds (agent);
+";
+
+/// Records that `agent`'s message `seq` in `pipe` was held because it
+/// carries a secret the agent wasn't given.
+pub(crate) fn held_for_ungiven(factory: &Factory, pipe: &str, seq: u64, agent: &str) {
+    let kept = factory.store.db().execute(
+        "INSERT OR REPLACE INTO pipe_ungiven_holds (pipe, seq, agent) VALUES (?1, ?2, ?3)",
+        params![pipe, i64::try_from(seq).unwrap_or(i64::MAX), agent],
+    );
+    if let Err(error) = kept {
+        tracing::error!(%pipe, %error, "could not keep that a pipe message held a secret its agent wasn't given");
+    }
+}
+
+/// The message of `agent`'s, still in its pipe, that was held for a secret
+/// it wasn't given and that the person hasn't decided on one of its held
+/// messages since: its pipe and seq. While there is one, everything the
+/// agent sends to a pipe waits for the person. A database that can't be
+/// read counts as one.
+pub(crate) fn waiting_on_ungiven(factory: &Factory, agent: &str) -> Option<(String, u64)> {
+    let found = factory
+        .store
+        .db()
+        .query_row(
+            "SELECT h.pipe, h.seq FROM pipe_ungiven_holds h JOIN pipe_messages m ON m.pipe = h.pipe AND m.seq = h.seq
+             WHERE h.agent = ?1 ORDER BY h.seq LIMIT 1",
+            [agent],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional();
+    match found {
+        Ok(found) => found.map(|(pipe, seq)| (pipe, u64::try_from(seq).unwrap_or(0))),
+        Err(error) => {
+            tracing::error!(%agent, %error, "could not read whether an agent's pipe messages wait for the person");
+            Some((String::new(), 0))
+        }
+    }
+}
+
+/// The person decided on one of `agent`'s held messages: what it sends
+/// goes as before.
+fn decided_for(factory: &Factory, agent: &str) {
+    if let Err(error) = factory.store.db().execute("DELETE FROM pipe_ungiven_holds WHERE agent = ?1", [agent]) {
+        tracing::error!(%agent, %error, "could not let an agent's pipe messages go again");
+    }
+}
 
 /// A pipe's state, as `v1::PipeState`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -334,6 +393,10 @@ pub(crate) struct Record {
     pub next_seq: u64,
     /// Members quarantined for it (`quarantine`): the person's choice alone.
     pub quarantined: Vec<String>,
+    /// Agents taken out of it while quarantined for it: still limited, as
+    /// they've read it, until the person lifts it (UpdatePipe.lift_ids) or
+    /// clears their conversation (`quarantine::kept_limited`).
+    pub kept_limited: Vec<String>,
     /// Members that only send to it: pipe_send and pipe_status, never
     /// pipe_read, never woken by what arrives nor told the other side's
     /// words, never its lead. Any agent of this Claktory, its project's or
@@ -392,6 +455,12 @@ impl Record {
         self.members.iter().filter(|id| !self.quarantined.contains(id) && !self.send_only.contains(id)).cloned().collect()
     }
 
+    /// Whether it limits `agent` (`quarantine`): quarantined for it, or
+    /// kept limited after leaving it.
+    pub(crate) fn limits(&self, agent: &str) -> bool {
+        self.quarantined.iter().chain(&self.kept_limited).any(|id| id == agent)
+    }
+
     /// Whether `agent` only sends to it (`send_only`).
     pub(crate) fn sends_only(&self, agent: &str) -> bool {
         self.send_only.iter().any(|id| id == agent)
@@ -415,13 +484,6 @@ impl Record {
     }
 }
 
-/// A tainted agent's pipes, each with the route it came by: pipe id → the
-/// agents, by id, what it read came through (first the one that read the
-/// pipe; empty when it read it itself). Its JSON, `{"<pipe id>": ["<agent
-/// id>", …]}`, is how it's kept with what carries it (a monitor), and stays
-/// as it is; pipe_taint.via is one route of it.
-pub(crate) type Taint = BTreeMap<String, Vec<String>>;
-
 #[derive(Default)]
 struct Data {
     pipes: BTreeMap<String, Record>,
@@ -429,9 +491,6 @@ struct Data {
     /// What factory.db says is shown (pipe_selected); `view` writes
     /// `selected` there when it differs, whatever changed it.
     saved: Option<String>,
-    /// Agents that have read pipes in their current context: agent → pipe
-    /// → the agents it came through, by id (empty when it read it itself).
-    tainted: BTreeMap<String, Taint>,
     /// Pipes whose lead has a wake coming.
     waking: BTreeSet<String>,
     /// Curators (`curator`), by id.
@@ -441,7 +500,7 @@ struct Data {
     loaded: bool,
 }
 
-/// What the store keeps in memory: every pipe, which is shown, and who's tainted.
+/// What the store keeps in memory: every pipe, and which is shown.
 pub(crate) struct Pipes {
     data: Mutex<Data>,
     /// How long the lead's wakes are apart, at least (a minute); tests make it shorter.
@@ -481,14 +540,10 @@ impl Pipes {
         self.data().pipes.values().cloned().collect()
     }
 
-    /// The pipes `agent` has read in its current context, by id.
-    pub(crate) fn tainted(&self, agent: &str) -> Vec<String> {
-        self.data().tainted.get(agent).map(|pipes| pipes.keys().cloned().collect()).unwrap_or_default()
-    }
-
-    /// Whether `agent` is quarantined for a pipe (`quarantine`).
+    /// Whether `agent` is quarantined for a pipe, or kept limited after
+    /// leaving one (`quarantine`).
     pub(crate) fn quarantined(&self, agent: &str) -> bool {
-        self.data().pipes.values().any(|record| record.quarantined.iter().any(|id| id == agent))
+        self.data().pipes.values().any(|record| record.limits(agent))
     }
 
     /// Whether `agent` is a curator (`curator`).
@@ -507,7 +562,7 @@ impl Pipes {
         let data = self.data();
         data.curators.contains(agent)
             || data.errand_agents.contains(agent)
-            || data.pipes.values().any(|record| record.quarantined.iter().any(|id| id == agent))
+            || data.pipes.values().any(|record| record.limits(agent))
     }
 
     pub(crate) fn set_curator(&self, agent: &str, curator: bool) {
@@ -517,11 +572,6 @@ impl Pipes {
         } else {
             data.curators.remove(agent);
         }
-    }
-
-    /// The same, with the agents each came through.
-    pub(crate) fn taint_of(&self, agent: &str) -> Taint {
-        self.data().tainted.get(agent).cloned().unwrap_or_default()
     }
 
     pub(crate) fn selected(&self) -> Option<String> {
@@ -554,9 +604,8 @@ pub(crate) fn start(factory: &Arc<Factory>) {
     let mut data = factory.pipes.data();
     let mut retired = Vec::new();
     match loaded {
-        Ok((pipes, tainted, gone)) => {
+        Ok((pipes, gone)) => {
             data.pipes = pipes;
-            data.tainted = tainted;
             retired = gone;
         }
         Err(error) => tracing::error!(%error, "could not read the pipes"),
@@ -610,9 +659,9 @@ pub(crate) fn start(factory: &Arc<Factory>) {
     }
 }
 
-/// The pipes, who's marked, and the secret uses retired at start:
-/// each asker and the secrets it asked for.
-type Loaded = (BTreeMap<String, Record>, BTreeMap<String, Taint>, Vec<(String, Vec<String>)>);
+/// The pipes, and the secret uses retired at start: each asker and the
+/// secrets it asked for.
+type Loaded = (BTreeMap<String, Record>, Vec<(String, Vec<String>)>);
 
 fn load(factory: &Factory) -> rusqlite::Result<Loaded> {
     let db = factory.store.db();
@@ -628,14 +677,12 @@ fn load(factory: &Factory) -> rusqlite::Result<Loaded> {
             Err(error) => tracing::error!(pipe = %id, %error, "could not read a pipe"),
         }
     }
-    // Reading a pipe or a direct message marks no one any more, so
-    // nobody stays marked by one read before, and a secret's use waiting
-    // for the person only because of one goes (`expired`, out of Needs
-    // you): run again, the command simply runs, or asks afresh if one of its
-    // secrets asks each time. Only a web page read through browser control
-    // still marks its reader. Every start; a no-op once done.
-    db.execute("DELETE FROM pipe_taint WHERE pipe NOT LIKE 'browser:%'", [])?;
-    let retiring = "state = 'pending' AND pipes NOT IN ('', '[]') AND agent NOT IN (SELECT agent FROM pipe_taint)";
+    // Reading a pipe, a direct message or a web page marks no one any
+    // more, so nobody stays marked by one read before, and a secret's use
+    // waiting for the person because its agent was marked goes (`expired`,
+    // out of Needs you): run again, the command simply runs, or asks afresh
+    // if one of its secrets asks each time. Every start; a no-op once done.
+    let retiring = "state = 'pending' AND pipes NOT IN ('', '[]')";
     let mut retired: Vec<(String, Vec<String>)> = Vec::new();
     let mut statement = db.prepare(&format!("SELECT agent, secrets FROM pipe_secret_approvals WHERE {retiring} ORDER BY id"))?;
     for row in statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))? {
@@ -647,15 +694,7 @@ fn load(factory: &Factory) -> rusqlite::Result<Loaded> {
         &format!("UPDATE pipe_secret_approvals SET state = 'expired', decided = ?1 WHERE {retiring}"),
         [crate::transcript::now_ms()],
     )?;
-    let mut tainted: BTreeMap<String, Taint> = BTreeMap::new();
-    let mut statement = db.prepare("SELECT agent, pipe, via FROM pipe_taint")?;
-    let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?)))?;
-    for row in rows {
-        let (agent, pipe, via) = row?;
-        let via: Vec<String> = via.and_then(|via| serde_json::from_str(&via).ok()).unwrap_or_default();
-        tainted.entry(agent).or_default().insert(pipe, via);
-    }
-    Ok((pipes, tainted, retired))
+    Ok((pipes, retired))
 }
 
 fn save(factory: &Factory, record: &Record) {
@@ -1200,6 +1239,44 @@ fn for_person(factory: &Factory, pipe: &str, message: &Message) -> v1::PipeMessa
 
 // ---- The Workspace ----
 
+pub(crate) enum WaitingKind {
+    Approval,
+    Loop,
+    Identity,
+    Held,
+    Unanswered,
+}
+
+pub(crate) fn needs_you_metadata(
+    factory: &Factory,
+    config: &crate::config::Config,
+    answered: &crate::held::Answered,
+) -> Vec<(WaitingKind, i64)> {
+    let records: Vec<_> = factory.pipes.data().pipes.values().cloned().collect();
+    let can_check = identity::checks(factory, &config.account);
+    let mut rows = Vec::new();
+    for record in records.iter().filter(|record| config.project(&record.project).is_some_and(|project| !project.archived)) {
+        match (record.state, record.paused) {
+            (State::Approval, _) => rows.push((WaitingKind::Approval, record.state_since)),
+            (State::Paused, Pause::Loop) => rows.push((WaitingKind::Loop, record.state_since)),
+            _ => {}
+        }
+        if record.state != State::Closed && let Some(peer) = &record.peer {
+            let shown = identity::peer(factory, &record.id, can_check, peer.to_proto());
+            if shown.identity_change == v1::PipeIdentityChange::AccountChanged as i32 {
+                rows.push((WaitingKind::Identity, shown.identity_change_ms));
+            }
+        }
+        for _ in answered.pipe_waiting(&record.id, waiting(factory, &record.id)) {
+            rows.push((WaitingKind::Held, 0));
+        }
+        for _ in lead::unanswered(factory, config, record) {
+            rows.push((WaitingKind::Unanswered, 0));
+        }
+    }
+    rows
+}
+
 /// The pipes, as every client shows them.
 pub(crate) fn view(factory: &Factory, inner: &Inner) -> (Vec<v1::Pipe>, String) {
     let (records, selected, save) = {
@@ -1278,6 +1355,7 @@ pub(crate) fn view(factory: &Factory, inner: &Inner) -> (Vec<v1::Pipe>, String) 
                     .cloned()
                     .collect(),
                 send_only_ids: record.send_only.iter().filter(|id| members.contains(id)).cloned().collect(),
+                kept_limited_ids: record.kept_limited.iter().filter(|id| inner.config.agent(id).is_some()).cloned().collect(),
                 member_ids: members,
                 group_id: grouped.remove(&record.id).unwrap_or_default(),
                 reply_agent_id: if record.state == State::Approval {
@@ -1543,6 +1621,9 @@ pub(crate) async fn create_invite(factory: &Arc<Factory>, request: &v1::CreatePi
     if !request.start_id.is_empty() {
         start::check(factory, &request.start_id, v1::PipeStartKind::Invite)?;
     }
+    if let Some(why) = crate::feed::settings::pipes_off(&crate::feed::settings::rules(factory)) {
+        return Err(RequestError::Organization(why));
+    }
     let mut record = new_record(factory, &request.project_id, &request.name, &request.purpose, State::Invited)?;
     let side = mine(factory, &record.project, &record.name, &record.purpose);
     let (code, expires) = pipe_link::invite(factory, &record.id, &side).await.map_err(pipe_error)?;
@@ -1652,6 +1733,9 @@ pub(crate) fn accept(factory: &Arc<Factory>, request: &v1::AcceptPipeInvite) -> 
     let code = request.code.trim().to_owned();
     if !request.start_id.is_empty() {
         start::check(factory, &request.start_id, v1::PipeStartKind::Accept)?;
+    }
+    if let Some(why) = crate::feed::settings::pipes_off(&crate::feed::settings::rules(factory)) {
+        return Err(RequestError::Organization(why));
     }
     let side = pipe_link::read_invite(&code).map_err(pipe_error)?;
     let peer = PeerRecord::from_side(&side, "");
@@ -1790,6 +1874,10 @@ pub(crate) async fn approve(factory: &Arc<Factory>, request: &v1::ApprovePipe) -
         return Ok(());
     }
     choices_checked(factory, &record, request)?;
+    let peer = record.peer.as_ref().map(|peer| peer.endpoint_id.as_str()).unwrap_or_default();
+    if let Some(why) = crate::feed::settings::pipe_refused(&crate::feed::settings::rules(factory), peer) {
+        return Err(RequestError::Organization(why));
+    }
     let card = approval_card::claim(factory, &record, request)?;
     let from = card.as_ref().map(|(_, agent)| factory.agent_name(agent));
     let approved = approve_as_chosen(factory, &record, request, comment, from.as_deref()).await;
@@ -2105,11 +2193,22 @@ pub(crate) fn update(factory: &Arc<Factory>, request: &v1::UpdatePipe) -> Result
     };
     let lead = request.lead_id.as_ref().map(|lead| lead.trim().to_owned());
     let after_members = members.clone().unwrap_or_else(|| record.members.clone());
+    // One kept limited after leaving it that's one of its agents again is
+    // limited to it again, whatever was chosen: only lifting it lets it go.
+    let back: Vec<String> = members.iter().flatten().filter(|id| record.kept_limited.contains(id)).cloned().collect();
+    let with_back = |mut ids: Vec<String>| {
+        for id in &back {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        ids
+    };
     let quarantined = match &request.quarantined {
-        Some(chosen) => Some(checked_members(factory, &record, &chosen.agent_ids)?),
+        Some(chosen) => Some(with_back(checked_members(factory, &record, &chosen.agent_ids)?)),
         None => None,
     };
-    let after_quarantined = quarantined.clone().unwrap_or_else(|| record.quarantined.clone());
+    let after_quarantined = with_back(quarantined.clone().unwrap_or_else(|| record.quarantined.clone()));
     let after_lead = match &lead {
         Some(lead) => lead.clone(),
         None if after_members.contains(&record.lead) => record.lead.clone(),
@@ -2166,6 +2265,19 @@ pub(crate) fn update(factory: &Arc<Factory>, request: &v1::UpdatePipe) -> Result
             record.purpose = purpose.trim().to_owned();
         }
         if let Some(members) = members {
+            // One taken out while limited to it stays limited; one back is
+            // limited to it again.
+            for id in &back {
+                if !record.quarantined.contains(id) {
+                    record.quarantined.push(id.clone());
+                }
+            }
+            for id in record.quarantined.iter().filter(|id| !members.contains(id)) {
+                if !record.kept_limited.contains(id) {
+                    record.kept_limited.push(id.clone());
+                }
+            }
+            record.kept_limited.retain(|id| !members.contains(id));
             record.members = members;
             // A lead that's no longer a member isn't the lead.
             if !record.members.contains(&record.lead) {
@@ -2207,6 +2319,10 @@ pub(crate) fn update(factory: &Arc<Factory>, request: &v1::UpdatePipe) -> Result
     // Who's quarantined: as chosen, or as it was among the members left.
     let now = factory.pipes.get(&record.id).map(|record| record.quarantined).unwrap_or_default();
     quarantine::set(factory, &record.id, quarantined.unwrap_or(now));
+    for id in &back {
+        line(factory, &record.id, format!("{} is one of its agents again, still limited to it: it read the pipe while limited.", factory.agent_name(id)));
+    }
+    quarantine::kept(factory, &record, &request.lift_ids);
     bound::unbind_if_gone(factory, &record);
     // A pipe with agents always has a lead: "No lead", or a lead unticked,
     // gives it its liaison, or another of its agents (`lead`).
@@ -2276,6 +2392,10 @@ pub(crate) fn set_pipe_state_by(factory: &Arc<Factory>, request: &v1::SetPipeSta
                     "This pipe isn't paused.".to_owned()
                 };
                 return Err(RequestError::Pipe(why));
+            }
+            let peer = record.peer.as_ref().map(|peer| peer.endpoint_id.as_str()).unwrap_or_default();
+            if let Some(why) = crate::feed::settings::pipe_refused(&crate::feed::settings::rules(factory), peer) {
+                return Err(RequestError::Organization(why));
             }
             // What waited goes as the vault is now, not as it was.
             pipe_link::check_queued(factory, link(), &id);
@@ -2648,6 +2768,7 @@ pub(crate) fn decide_message(factory: &Arc<Factory>, request: &v1::DecidePipeMes
             return Err(already_decided());
         }
         spool::forget(&factory.home, &record.id, &message.msg_id);
+        decided_for(factory, &message.agent);
         // The reply is kept for the history first: the card shows it from there.
         let kind = crate::needs_you::PipeDecision::Held;
         crate::needs_you::pipe_decided(factory, &record.id, message.seq, kind, &message.agent, false, comment, message.created);
@@ -2672,6 +2793,7 @@ pub(crate) fn decide_message(factory: &Arc<Factory>, request: &v1::DecidePipeMes
             if !claim(factory, &record.id, message.seq, MessageState::Held, MessageState::Queued) {
                 return Err(already_decided());
             }
+            decided_for(factory, &message.agent);
             if !record.sends_only(&message.agent) {
                 count_for_loop(factory, &record.id, Author::MyAgent, &message.text);
             }
@@ -2685,6 +2807,7 @@ pub(crate) fn decide_message(factory: &Arc<Factory>, request: &v1::DecidePipeMes
             if !claim(factory, &record.id, message.seq, MessageState::Held, MessageState::Discarded) {
                 return Err(already_decided());
             }
+            decided_for(factory, &message.agent);
             spool::forget(&factory.home, &record.id, &message.msg_id);
             set_state(factory, &record.id, message.seq, MessageState::Discarded, None);
             agents::tell_discarded(factory, &message.agent, &record, &message.text, &note);
@@ -2742,6 +2865,9 @@ pub(crate) fn decide_message(factory: &Arc<Factory>, request: &v1::DecidePipeMes
 /// 'pipe_withdrawn'), as the person's words are, and shows as its note.
 /// Err: why not, for the agent.
 pub(crate) fn withdraw_held(factory: &Factory, pipe: &str, seq: u64, agent: &str, reason: &str) -> Result<(), String> {
+    let ungiven = message(factory, pipe, seq)
+        .filter(|held| held.state == MessageState::Held && held.author == Author::MyAgent && held.agent == agent)
+        .and_then(|held| ungiven_in(factory, pipe, &held));
     let number = i64::try_from(seq).unwrap_or(i64::MAX);
     let claimed = factory
         .store
@@ -2766,8 +2892,42 @@ pub(crate) fn withdraw_held(factory: &Factory, pipe: &str, seq: u64, agent: &str
         spool::forget(&factory.home, pipe, &message.msg_id);
         let kind = crate::needs_you::PipeDecision::Held;
         crate::needs_you::pipe_decided(factory, pipe, seq, kind, agent, false, "", message.created);
+        if let Some(secrets) = ungiven {
+            told_of_withdrawn(factory, pipe, &message.name, &secrets);
+        }
     }
     Ok(())
+}
+
+/// The secrets a held message of an agent's holds that it wasn't given,
+/// by name: as its files were kept, or, with the vault locked, as its
+/// note said when it was held.
+fn ungiven_in(factory: &Factory, pipe: &str, held: &Message) -> Option<String> {
+    let contents = spool::kept(&factory.home, pipe, &held.msg_id, held.files.len()).unwrap_or_default();
+    match agents::secrets_in(factory, Some(&held.agent), &held.text, &contents) {
+        agents::Scan::Ungiven(secrets) => Some(secrets),
+        agents::Scan::Locked => {
+            let (_, rest) = held.note.split_once("It contains your secret ")?;
+            let (secrets, _) = rest.split_once(", which ")?;
+            Some(secrets.to_owned())
+        }
+        _ => None,
+    }
+}
+
+/// Tells the person that `name` took back a message it held for them
+/// that held their secrets it wasn't given: taking it back never hides
+/// that it tried.
+fn told_of_withdrawn(factory: &Factory, pipe: &str, name: &str, secrets: &str) {
+    let config = factory.lock().config.clone();
+    let called = factory.pipes.get(pipe).map_or_else(|| "a pipe".to_owned(), |record| format!("the pipe {}", record.name));
+    let names: Vec<String> = secrets.split(", ").map(str::to_owned).collect();
+    let listed = factory_agent::text::list_and(&names);
+    let (secret, them, one, it) = if names.len() == 1 { ("secret", listed.as_str(), "a new one", "it") } else { ("secrets", "them", "new ones", "them") };
+    let what = format!(
+        "{name} took back a message that held your {secret} {listed}. The message to {called} was never sent. {name} wasn't given {them}, so if you didn't expect {name} to have {it}, make {one} where {it} came from and update {it} in Settings → Secrets."
+    );
+    crate::notify::host_alert(factory, &config, &what);
 }
 
 /// decision_notes' kind for a held message its writer took back (needs_you's
@@ -3134,6 +3294,7 @@ impl pipe_link::Store for Link {
 
     fn identity(&self, factory: &Arc<Factory>, pipe: &str, endpoint: &str, identity: &str) {
         identity::heard(factory, pipe, endpoint, identity);
+        crate::feed::settings::check_pipe(factory, pipe);
     }
 
     fn own_identity(&self, factory: &Arc<Factory>) -> Option<String> {
@@ -3387,12 +3548,6 @@ pub fn quarantined_for_test(factory: &Factory, agent: &str) -> bool {
     factory.pipes.quarantined(agent)
 }
 
-/// Tests: `agent`'s taint as a monitor keeps it (JSON).
-#[doc(hidden)]
-pub fn taint_of_for_test(factory: &Factory, agent: &str) -> String {
-    serde_json::to_string(&factory.pipes.taint_of(agent)).expect("JSON")
-}
-
 /// Tests: a message counted towards the loop breaker, as `author` wrote it
 /// ("their_agent", "their_person", "my_agent" or "me"), without the rate
 /// limits that hold what arrives.
@@ -3417,14 +3572,6 @@ pub fn peer_looped_for_test(factory: &Arc<Factory>, pipe: &str, paused: bool) {
     } else {
         pipe_link::Store::peer_resumed(&Link, factory, pipe, true);
     }
-}
-
-/// Tests: `agent` has read `key` (`agents::Kind`, such as
-/// "browser:https://example.com"), as a page read through browser control
-/// marks it.
-#[doc(hidden)]
-pub fn taint_for_test(factory: &Arc<Factory>, agent: &str, key: &str) {
-    agents::taint(factory, agent, key);
 }
 
 /// Tests: `agent` waits on a usage limit until `until_ms` (0: for the

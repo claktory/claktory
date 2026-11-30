@@ -588,3 +588,36 @@ async fn build_relay_config(cfg: Config, access: Arc<access::ClaktoryAccess>) ->
     server_config.metrics_addr = None;
     Ok(server_config)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// relay.claktory.com never serves anything but the relay on its
+    /// listener: the config it builds has no fallback, whatever its file
+    /// says, and nothing sets one.
+    #[tokio::test]
+    async fn the_relay_config_has_no_fallback() {
+        let access = Arc::new(access::ClaktoryAccess::new(Arc::new(access::Metrics::default())));
+        let plain = build_relay_config(Config::default(), access.clone()).await.unwrap();
+        assert!(plain.relay.expect("relay").fallback.is_none());
+        let production = Config::from_str(
+            r#"
+            enable_quic_addr_discovery = true
+            [tls]
+            cert_mode = "LetsEncrypt"
+            hostname = "relay.claktory.com"
+            contact = "ops@claktory.com"
+            [claktory]
+            mode = "enforce"
+            keys = "/etc/claktory-relay/keys.json"
+            denylist = "/etc/claktory-relay/denylist.json"
+            "#,
+        )
+        .unwrap();
+        let built = build_relay_config(production, access).await.unwrap();
+        let relay = built.relay.expect("relay");
+        assert!(relay.tls.is_some() && built.quic.is_some());
+        assert!(relay.fallback.is_none());
+    }
+}

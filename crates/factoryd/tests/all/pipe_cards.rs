@@ -100,13 +100,11 @@ async fn rivet_changes_a_pipes_words_only_on_a_card_that_shows_them_old_beside_n
     let again = call(&mut client, &mut view, "rivet", "pipes_settings", review).await;
     assert_eq!(again, "Say what to change. Nothing was changed.");
 
-    // Having read from outside: refused, and no card.
-    pipes::taint_for_test(&factory, "rivet", "browser:https://example.com");
+    // A widening goes on a card the person approves.
     let before = cards(&view).len();
-    let tainted = call(&mut client, &mut view, "rivet", "pipes_settings", r#"{"pipe": "Site talk", "reason": "x", "name": "Other"}"#).await;
-    assert!(tainted.starts_with("Not while you've read a page on https://example.com"), "{tainted}");
-    assert!(tainted.contains("Narrowing a pipe still works"), "{tainted}");
-    assert_eq!(cards(&view).len(), before);
+    let asked = call(&mut client, &mut view, "rivet", "pipes_settings", r#"{"pipe": "Site talk", "reason": "x", "name": "Other"}"#).await;
+    assert!(asked.starts_with("Asked Matt"), "{asked}");
+    assert_eq!(cards(&view).len(), before + 1);
 }
 
 #[tokio::test]
@@ -169,9 +167,8 @@ async fn rivet_lowers_a_liaisons_spending_limit_at_once_and_raises_it_only_on_a_
         "{said:?}"
     );
 
-    // Having read from outside, Rivet still narrows, labelled so; never
-    // widens.
-    pipes::taint_for_test(&factory, "rivet", "browser:https://example.com");
+    // A narrowing is made at once, named as Rivet's, and a widening goes
+    // on a card.
     let said =
         call(&mut client, &mut view, "rivet", "pipes_settings", r#"{"pipe": "Website", "reason": "Cheaper.", "spend_cap_usd": 4}"#).await;
     assert!(said.starts_with("Set the daily spending limit"), "{said}");
@@ -179,21 +176,16 @@ async fn rivet_lowers_a_liaisons_spending_limit_at_once_and_raises_it_only_on_a_
     let said = lines(&factory, &pipe);
     assert!(
         said.contains(
-            &"Rivet, after it read from outside, set the daily spending limit of the agent answering this pipe from $20.50 to $4."
-                .to_owned()
+            &"Rivet set the daily spending limit of the agent answering this pipe from $20.50 to $4.".to_owned()
         ),
         "{said:?}"
     );
     let before = cards(&view).len();
-    let tainted = call(&mut client, &mut view, "rivet", "pipes_settings", raise).await;
-    assert!(tainted.starts_with("Not while you've read"), "{tainted}");
-    assert_eq!((cards(&view).len(), cap(&view)), (before, 4.0));
+    let asked = call(&mut client, &mut view, "rivet", "pipes_settings", raise).await;
+    assert!(asked.starts_with("Asked Matt"), "{asked}");
+    assert_eq!((cards(&view).len(), cap(&view)), (before + 1, 4.0));
 
-    // Its conversation cleared, it widens again: letting its liaison run
-    // commands, the card says what that means.
-    let clear = v1::RunCommand { agent_id: "rivet".into(), name: "clear".into(), args: String::new() };
-    apply_request(&mut client, &mut view, Request::RunCommand(clear)).await;
-    view.follow(&mut client, |view| view.agent("rivet").tainted_by_pipes.is_empty()).await;
+    // Letting its liaison run commands: the card says what that means.
     let release = r#"{"pipe": "Website", "reason": "It needs to build.", "commands": ["Liaison"]}"#;
     call(&mut client, &mut view, "rivet", "pipes_settings", release).await;
     let (seq, card) = cards(&view).pop().expect("a card");
@@ -331,15 +323,14 @@ async fn rivet_stops_sharing_a_website_with_a_pipe_at_once() {
     let refused = call(&mut client, &mut view, "rivet", "pipes_settings", &args.to_string()).await;
     assert_eq!(refused, "No website \"Dashboard\" is shared with that pipe: it gets \"Docs\". Nothing was changed.");
 
-    // After reading from outside: still at once, labelled so, no card.
-    pipes::taint_for_test(&factory, "rivet", "browser:https://example.com");
+    // A narrowing: at once, and no card.
     let args = json!({"pipe": "Website", "reason": "Matt asked.", "stop_sharing": ["dashboard", "Docs"]});
     let said = call(&mut client, &mut view, "rivet", "pipes_settings", &args.to_string()).await;
     assert!(said.starts_with("Stopped sharing ") && said.contains("\"Dashboard\"") && said.contains("\"Docs\""), "{said}");
     assert!(cards(&view).is_empty(), "a narrowing made a request");
     let said = lines(&factory, &pipe);
     for name in ["Dashboard", "Docs"] {
-        let line = format!("Rivet, after it read from outside, stopped sharing {name} with this pipe.");
+        let line = format!("Rivet stopped sharing {name} with this pipe.");
         assert!(said.contains(&line), "{said:?}");
     }
     // Dashboard reached only this pipe: it's over. Docs stays with Partners.

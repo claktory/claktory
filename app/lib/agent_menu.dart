@@ -8,7 +8,6 @@ import 'dart:math' as math;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
-import 'backend.dart';
 import 'controls.dart';
 import 'conversation_versions.dart' show showVersions;
 import 'errands/browser_agent.dart' show browserOpen;
@@ -22,6 +21,7 @@ import 'identity.dart';
 import 'mobile/device.dart' as device;
 import 'mobile/metrics.dart';
 import 'mobile/popover.dart' show popoverHere, presentPopover;
+import 'panes.dart' show panelOpen, togglePanel;
 import 'pinned_agents.dart' show movePin, pinLabel, togglePinLater;
 import 'protocol/factory/v1/factory.pb.dart';
 import 'scope.dart';
@@ -172,7 +172,7 @@ List<AgentMenuItem> agentMenuItems(
       AgentMenuItem(
         id: 'panel:${extension.id}',
         label: extension.name,
-        checked: agent.openPanel == extension.id,
+        checked: panelOpen(workspace, agent, extension.id),
         count: panelCount(agent, extension.id),
         separatorBefore: index == 0,
         highlightKey: 'extension:${agent.id}/${extension.id}',
@@ -181,12 +181,7 @@ List<AgentMenuItem> agentMenuItems(
           name: extension.name,
           color: color,
         ),
-        onSelect: () => fireAndLog(
-          backend.openPanel(
-            agent.id,
-            agent.openPanel == extension.id ? '' : extension.id,
-          ),
-        ),
+        onSelect: () => togglePanel(backend, agent, extension.id),
       ),
     if (pin != null)
       AgentMenuItem(

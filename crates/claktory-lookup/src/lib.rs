@@ -9,7 +9,7 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base64::Engine as _;
+pub use claktory_link::signed::{signature_header, signature_of_header};
 use iroh::address_lookup::{
     AddrFilter, AddressLookup, AddressLookupBuilder, DEFAULT_PKARR_TTL, DEFAULT_REPUBLISH_INTERVAL, DnsAddressLookup, EndpointData,
     EndpointInfo, Error as LookupError, Item, PkarrPublisher, PkarrResolver,
@@ -182,19 +182,6 @@ pub fn apply(endpoint: &Endpoint, lookup: &Lookup, role: Role) -> Result<(), Err
 /// would take the signature headers to another host.
 fn client(tls: rustls::ClientConfig) -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder().tls_backend_preconfigured(tls).timeout(REQUEST_TIMEOUT).redirect(reqwest::redirect::Policy::none()).build()
-}
-
-/// A `Claktory-Signature` header's value, the lookup's and the door's
-/// alike: the signature's 64 bytes in base64url without padding, as every
-/// b64 in Claktory's interfaces.
-pub fn signature_header(signature: &[u8; 64]) -> String {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(signature)
-}
-
-/// The 64 bytes a `Claktory-Signature` header holds; None for anything
-/// else, base64 of another kind included.
-pub fn signature_of_header(value: &str) -> Option<[u8; 64]> {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(value).ok()?.try_into().ok()
 }
 
 /// The message a request's signature covers.

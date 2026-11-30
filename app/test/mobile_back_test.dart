@@ -6,6 +6,7 @@
 import 'dart:async';
 
 import 'package:factory_app/agent_view.dart';
+import 'package:factory_app/extensions.dart' show ExtensionPanel;
 import 'package:factory_app/mobile/back.dart';
 import 'package:factory_app/mobile/drawer.dart';
 import 'package:factory_app/mobile/navigation.dart';
@@ -211,23 +212,26 @@ void main() {
     expect(back.target, isNull);
   });
 
-  testWidgets('the extension panel sheet is a target while it is up', (
-    tester,
-  ) async {
-    final harness = Harness(
-      workspace(openPanel: 'checklist')..selectedAgentId = 'mike',
-    );
+  testWidgets("an extension panel's page is Back's target; Back ends "
+      'viewing it', (tester) async {
+    final harness = Harness(workspace()..selectedAgentId = 'mike');
     await harness.show(tester, size: phone);
     await pumpFrames(tester);
     final back = tester
         .state<PhoneDrawerHostState>(find.byType(PhoneDrawerHost))
         .back;
-    expect(find.byType(PhoneSheet), findsOneWidget);
-    expect(back.target, isA<TokenTarget>());
+    expect(back.target, isNull);
+    await tester.tap(find.bySemanticsLabel(RegExp('^More options for ')));
+    await pumpFrames(tester);
+    await tester.tap(find.text('Checklist'));
+    await pumpFrames(tester);
+    expect(find.byType(ExtensionPanel), findsOneWidget);
+    expect(back.target, isNotNull);
     expect(back.commit(back.target!), isTrue);
     await pumpFrames(tester);
-    expect(harness.last.openPanel.agentId, 'mike');
-    expect(harness.last.openPanel.extensionId, isEmpty);
+    expect(find.byType(ExtensionPanel), findsNothing);
+    expect(harness.last.viewPanel.agentId, 'mike');
+    expect(harness.last.viewPanel.extensionId, isEmpty);
   });
 
   group('the platform policy', () {

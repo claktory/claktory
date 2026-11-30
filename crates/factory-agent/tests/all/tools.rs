@@ -141,7 +141,10 @@ async fn ranged_reads_and_new_files_preserve_untouched_crlf_and_unicode_source()
     assert_eq!(created.details, json!({"path": "src/code.ts", "absolute": absolute, "existed": false}));
     let read = run(&tools, "read_file", json!({"path": "src/code.ts", "offset": 2, "limit": 1})).await.unwrap();
     assert_eq!(text(&read), "2: const a = 1;\n[Lines 2-2 of 4]");
-    assert_eq!(read.details, json!({"path": "src/code.ts", "absolute": absolute, "offset": 2, "end": 2, "totalLines": 4}));
+    assert_eq!(
+        read.details,
+        json!({"path": "src/code.ts", "absolute": absolute, "offset": 2, "end": 2, "totalLines": 4, "sourceBytes": 37})
+    );
     let edited =
         run(&tools, "edit_file", json!({"path": "./src/../src/code.ts", "edits": [{"oldText": "const b", "newText": "const b"}]})).await.unwrap();
     assert_eq!(edited.details["absolute"], json!(absolute));
@@ -167,19 +170,20 @@ async fn writes_over_directories_and_escapes_are_refused_without_side_effects() 
     let tools = TestTools::new();
     std::fs::create_dir_all(tools.path("src/full")).unwrap();
     std::fs::write(tools.path("src/full/keep"), "kept").unwrap();
-    let error = run(&tools, "write_file", json!({"path": "src/full", "content": "over a directory"})).await.unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        format!("EISDIR: illegal operation on a directory, rename '{0}/src/full.tmp' -> '{0}/src/full'", tools.root().display())
-    );
+    let error = run(&tools, "write_file", json!({"path": "src/full", "content": "over a directory"})).await.unwrap_err().to_string();
+    // The new file beside it has a random name: .full.<uuid>.tmp.
+    let root = tools.root().display();
+    assert!(error.starts_with(&format!("EISDIR: illegal operation on a directory, rename '{root}/src/.full.")), "{error}");
+    assert!(error.ends_with(&format!(".tmp' -> '{root}/src/full'")), "{error}");
     assert_eq!(tools.read("src/full/keep"), "kept");
-    assert!(!tools.path("src/full.tmp").exists());
+    let left: Vec<_> = std::fs::read_dir(tools.path("src")).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(left, ["full"], "the new file is gone");
+    // A file at the old temporary name, read-only, is neither used nor in the way.
     std::fs::write(tools.path("locked.tmp"), "stale").unwrap();
     std::fs::set_permissions(tools.path("locked.tmp"), std::os::unix::fs::PermissionsExt::from_mode(0o444)).unwrap();
-    let error = run(&tools, "write_file", json!({"path": "locked", "content": "x"})).await.unwrap_err();
-    assert_eq!(error.to_string(), format!("EACCES: permission denied, open '{}/locked.tmp'", tools.root().display()));
-    assert!(!tools.path("locked.tmp").exists());
-    assert!(!tools.path("locked").exists());
+    run(&tools, "write_file", json!({"path": "locked", "content": "x"})).await.unwrap();
+    assert_eq!(tools.read("locked"), "x");
+    assert_eq!(tools.read("locked.tmp"), "stale");
     std::os::unix::fs::symlink(std::env::temp_dir(), tools.path("escape")).unwrap();
     for (name, args) in [("read_file", json!({"path": "escape/secret"})), ("write_file", json!({"path": "escape/secret", "content": "no"}))]
     {

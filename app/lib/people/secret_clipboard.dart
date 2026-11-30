@@ -7,11 +7,14 @@
 // - `copy` {text: String, seconds: int} → int token: writes [text] as
 //   plain text, marked sensitive. On iOS, expiring after [seconds]
 //   (`.expirationDate`); on macOS, with the org.nspasteboard Concealed and
-//   Transient types; on Android, with ClipDescription.EXTRA_IS_SENSITIVE.
+//   Transient types; on Android, with ClipDescription.EXTRA_IS_SENSITIVE;
+//   on Windows, kept out of the clipboard's history and the cloud
+//   clipboard, with its expiry for `sweep`.
 //   Never local-only: Universal Clipboard may carry it between the
-//   person's own devices, which is where it's meant to go. The token
-//   names this write (Apple's changeCount; on Android, the clip's
-//   timestamp).
+//   person's own devices, which is where it's meant to go; Windows'
+//   cloud clipboard, which goes through Microsoft's servers, doesn't.
+//   The token names this write (Apple's changeCount; on Android, the
+//   clip's timestamp; on Windows, a random number kept with the copy).
 // - `clear` {token: int} → null: clears the clipboard only if it still
 //   holds what that `copy` wrote; otherwise nothing. Dart sends token -1,
 //   which no copy gives, to learn whether the half is there.

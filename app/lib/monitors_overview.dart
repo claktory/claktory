@@ -21,6 +21,7 @@ import 'scope.dart';
 import 'selection.dart';
 import 'state.dart' show WorkspaceStore;
 import 'tell_rivet.dart' show ErrorLine;
+import 'windows_caption.dart' show CaptionGap;
 
 /// Which monitors the page shows, by state.
 enum MonitorsShown {
@@ -201,22 +202,24 @@ class _MonitorsOverviewState extends State<MonitorsOverview> {
                             bottom: BorderSide(color: palette.hairline),
                           ),
                         ),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                'Monitors',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TypeScale.of(context).label.copyWith(
-                                  color: palette.text,
-                                  fontWeight: FontWeight.w600,
+                        child: CaptionGap(
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  'Monitors',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TypeScale.of(context).label.copyWith(
+                                    color: palette.text,
+                                    fontWeight: FontWeight.w600,
+                                  ),
                                 ),
                               ),
-                            ),
-                            const SizedBox(width: Space.s),
-                            Button(label: 'Done', onPressed: close),
-                          ],
+                              const SizedBox(width: Space.s),
+                              Button(label: 'Done', onPressed: close),
+                            ],
+                          ),
                         ),
                       ),
                     ),
@@ -476,37 +479,46 @@ class _AgentGroup extends StatelessWidget {
                       AgentCharacter(agent: agent, size: 18),
                       const SizedBox(width: Space.s),
                     ],
-                    Flexible(
-                      child: Text(
-                        agent?.name ?? agentId,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TypeScale.of(context).label.copyWith(
-                          color: palette.text,
-                          fontWeight: FontWeight.w600,
-                        ),
+                    // The name and project give way in what's left, so
+                    // Open conversation ends the row however wide it is.
+                    Expanded(
+                      child: Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              agent?.name ?? agentId,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TypeScale.of(context).label.copyWith(
+                                color: palette.text,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                          if (project != null) ...[
+                            const SizedBox(width: Space.s),
+                            Flexible(
+                              child: Text(
+                                project.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TypeScale.of(context).caption
+                                    .copyWith(color: palette.textFaint),
+                              ),
+                            ),
+                          ],
+                        ],
                       ),
                     ),
-                    if (project != null) ...[
+                    if (agent != null) ...[
                       const SizedBox(width: Space.s),
-                      Flexible(
-                        child: Text(
-                          project.name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TypeScale.of(context).caption
-                              .copyWith(color: palette.textFaint),
-                        ),
-                      ),
-                    ],
-                    const Spacer(),
-                    if (agent != null)
                       Text(
                         'Open conversation',
                         style: TypeScale.of(context).caption.copyWith(
                           color: hovered ? palette.text : palette.textMuted,
                         ),
                       ),
+                    ],
                   ],
                 ),
               ),

@@ -9,7 +9,7 @@
 mod brave_api;
 mod convert;
 mod engines;
-mod fence;
+pub(crate) mod fence;
 mod fetch;
 mod search;
 
@@ -93,18 +93,10 @@ impl Extension for Web {
         });
         vec![
             tool(factory, agent, "web_search", "Search the web", SEARCH, search, |factory, agent, args| {
-                Box::pin(async move {
-                    // What it reads is the web's: no errand_open for it
-                    // until its conversation starts afresh.
-                    crate::errands::read_outside(&factory, &agent, "web search results");
-                    run_search(factory, agent, args).await
-                })
+                Box::pin(run_search(factory, agent, args))
             }),
             tool(factory, agent, "web_fetch", "Fetch page", FETCH, fetch, |factory, agent, args| {
-                Box::pin(async move {
-                    crate::errands::read_outside(&factory, &agent, "a web page");
-                    run_fetch(factory, agent, args).await
-                })
+                Box::pin(run_fetch(factory, agent, args))
             }),
         ]
     }

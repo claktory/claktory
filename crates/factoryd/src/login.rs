@@ -33,6 +33,9 @@ struct Interaction {
     generation: u64,
     answers: tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>,
     cancel: CancellationToken,
+    /// A key from the vault that answers the sign-in's question for one,
+    /// once, without showing it (`Factory::start_login_with_key`).
+    key: std::sync::Mutex<Option<zeroize::Zeroizing<String>>>,
 }
 
 impl Factory {
@@ -40,6 +43,29 @@ impl Factory {
     /// account of the provider with `add_account`, else in place of its
     /// first (unless it's one already signed in).
     pub async fn start_login(self: &Arc<Self>, provider_id: &str, method_id: &str, add_account: bool) -> Result<(), RequestError> {
+        self.begin_login(provider_id, method_id, add_account, None)
+    }
+
+    /// Starts signing in as `start_login` does, with a key the person
+    /// approved from the vault answering its question for one
+    /// (`crate::provider_requests`).
+    pub(crate) async fn start_login_with_key(
+        self: &Arc<Self>,
+        provider_id: &str,
+        method_id: &str,
+        add_account: bool,
+        key: zeroize::Zeroizing<String>,
+    ) -> Result<(), RequestError> {
+        self.begin_login(provider_id, method_id, add_account, Some(key))
+    }
+
+    fn begin_login(
+        self: &Arc<Self>,
+        provider_id: &str,
+        method_id: &str,
+        add_account: bool,
+        key: Option<zeroize::Zeroizing<String>>,
+    ) -> Result<(), RequestError> {
         let providers = self.lock().providers.clone();
         let Some(provider) = providers.iter().find(|provider| provider.id == provider_id) else {
             return Err(RequestError::UnknownProvider(provider_id.to_owned()));
@@ -47,6 +73,10 @@ impl Factory {
         if !provider.methods.iter().any(|method| method.id == method_id) {
             return Err(RequestError::UnknownLoginMethod { provider: provider.name.clone(), method: method_id.to_owned() });
         }
+        if let Some(why) = crate::feed::settings::sign_in_refused(&crate::feed::settings::rules(self), provider, method_id) {
+            return Err(RequestError::Organization(why));
+        }
+        let before: Vec<(String, String)> = provider.accounts.iter().map(|account| (account.id.clone(), account.label.clone())).collect();
         let (answers, receiver) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
         let generation = {
@@ -61,12 +91,17 @@ impl Factory {
             self.broadcast_workspace(&inner);
             generation
         };
-        let interaction = Interaction { factory: self.clone(), generation, answers: tokio::sync::Mutex::new(receiver), cancel };
+        let key = std::sync::Mutex::new(key);
+        let interaction = Interaction { factory: self.clone(), generation, answers: tokio::sync::Mutex::new(receiver), cancel, key };
         let factory = self.clone();
         let (provider_id, method_id) = (provider_id.to_owned(), method_id.to_owned());
+        let started = crate::transcript::now_ms();
         tokio::spawn(async move {
             let outcome = factory.models.login(&provider_id, &method_id, &interaction, add_account).await;
-            factory.finish_login(generation, &provider_id, outcome).await;
+            let how = crate::provider_requests::SignedIn::of(&outcome);
+            factory.finish_login(generation, &provider_id, &before, outcome).await;
+            // An agent's request it was for ends with it.
+            crate::provider_requests::sign_in_ended(&factory, &provider_id, started, &how);
         });
         Ok(())
     }
@@ -152,11 +187,18 @@ impl Factory {
         self.capacity_changed();
     }
 
-    async fn finish_login(&self, generation: u64, provider_id: &str, outcome: Result<(), Error>) {
+    async fn finish_login(&self, generation: u64, provider_id: &str, before: &[(String, String)], outcome: Result<(), Error>) {
         match outcome {
             Ok(()) => {
                 // The new credential changes which providers and models are available.
                 self.refresh_models().await;
+                if let Some(why) = crate::feed::settings::undo_refused(self, provider_id, before).await {
+                    self.update_flow(generation, |view| {
+                        view.prompt = None;
+                        view.error = why;
+                    });
+                    return;
+                }
                 // What a new key has to spend, before the sign-in shows as
                 // done, so the step can say when it has none; a provider slow
                 // to say keeps the person waiting no longer than `CREDIT_WAIT`,
@@ -203,6 +245,12 @@ impl Factory {
 impl AuthInteraction for Interaction {
     fn prompt<'a>(&'a self, prompt: AuthPrompt) -> AuthFuture<'a, Result<String, Error>> {
         Box::pin(async move {
+            if matches!(prompt, AuthPrompt::Secret { .. }) {
+                let key = self.key.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                if let Some(key) = key {
+                    return Ok(key.as_str().to_owned());
+                }
+            }
             let question = question(prompt);
             self.factory.update_flow(self.generation, |view| view.prompt = Some(question));
             let mut answers = self.answers.lock().await;

@@ -293,7 +293,7 @@ void main() {
         snapshot(selected: 'back', openPanel: 'checklist'),
       );
       harness.backend.extensionView.apply(
-        view('back', ChecklistStatus.CHECKLIST_STATUS_DONE),
+        view('back', ChecklistStatus.CHECKLIST_STATUS_OPEN),
       );
       await midway(tester);
       expect(strength(tester, 'Ship back'), 0);
@@ -341,16 +341,13 @@ void main() {
     harness.page.value = AppPage.settings;
     await settle(tester);
     // Settings builds its sections as they scroll into view.
-    await revealInSettings(tester, find.text('Display'));
-    await settle(tester);
-    await tester.tap(
-      find
-          .byWidgetPredicate(
-            (widget) =>
-                widget is Semantics && widget.properties.label == 'Highlights',
-          )
-          .first,
+    final toggle = find.byWidgetPredicate(
+      (widget) =>
+          widget is Semantics && widget.properties.label == 'Highlights',
     );
+    await revealInSettings(tester, toggle);
+    await settle(tester);
+    await tester.tap(toggle.first);
     await settle(tester);
     expect(harness.last.setHighlights.on, isFalse);
   });

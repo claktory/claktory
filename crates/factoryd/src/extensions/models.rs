@@ -6,12 +6,6 @@
 //! requests now. `models_set` changes an agent's model and effort as the
 //! app's agent settings do (`Factory::update_agent`), only to a model and an
 //! effort that list has.
-//!
-//! An agent that has read a stranger's words can't change models: what it
-//! read may be someone else's instructions, and a model is where an agent's
-//! work goes and what it costs. That's only a web page it read
-//! through browser control (`Pipes::tainted`); pipes and direct messages
-//! are friends' words and mark no one.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -125,8 +119,9 @@ impl Extension for Models {
                 auto_continue,
             )
         });
+        let providers = provider_tools(factory, agent);
         if !can_set(factory, agent) {
-            return [list, refresh].into_iter().chain(auto).collect();
+            return [list, refresh].into_iter().chain(auto).chain(providers).collect();
         }
         let try_parameters = super::agent_parameters();
         let order_parameters = json!({
@@ -148,12 +143,89 @@ impl Extension for Models {
         ]
         .into_iter()
         .chain(auto)
+        .chain(providers)
         .collect()
+    }
+
+    fn owns_tool(&self, name: &str) -> bool {
+        use crate::provider_requests::{REMOVE_TOOL, RESET_TOOL, SIGN_IN_TOOL, reads};
+        name.starts_with("models_") || [reads::USAGE_TOOL, reads::PROVIDERS_TOOL, RESET_TOOL, SIGN_IN_TOOL, REMOVE_TOOL].contains(&name)
     }
 
     fn admin_default(&self) -> bool {
         true
     }
+}
+
+/// An admin agent's reads of the providers and its requests to the person
+/// about them (`crate::provider_requests`); none for any other agent.
+fn provider_tools(factory: &Arc<Factory>, agent: &str) -> Vec<Tool> {
+    use crate::provider_requests::{self as requests, reads};
+    if !requests::offered(factory, agent) {
+        return Vec::new();
+    }
+    let usage_parameters = json!({
+        "type": "object",
+        "properties": {
+            "since": {"type": "string"},
+            "by": {"type": "string"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+        },
+        "additionalProperties": false,
+    });
+    let providers_parameters = json!({
+        "type": "object",
+        "properties": {"provider": {"type": "string"}},
+        "additionalProperties": false,
+    });
+    let reason = json!({"type": "string", "maxLength": MOST_REASON});
+    let reset_parameters = json!({
+        "type": "object",
+        "required": ["provider", "account", "reason"],
+        "properties": {
+            "provider": {"type": "string", "minLength": 1},
+            "account": {"type": "string", "minLength": 1},
+            "reset": {"type": "string"},
+            "reason": reason,
+        },
+        "additionalProperties": false,
+    });
+    let sign_in_parameters = json!({
+        "type": "object",
+        "required": ["provider", "reason"],
+        "properties": {
+            "provider": {"type": "string", "minLength": 1},
+            "method": {"type": "string"},
+            "account": {"type": "string"},
+            "secret": {"type": "string"},
+            "variable": {"type": "string"},
+            "reason": reason,
+        },
+        "additionalProperties": false,
+    });
+    let remove_parameters = json!({
+        "type": "object",
+        "required": ["provider", "account", "reason"],
+        "properties": {
+            "provider": {"type": "string", "minLength": 1},
+            "account": {"type": "string", "minLength": 1},
+            "reason": reason,
+        },
+        "additionalProperties": false,
+    });
+    vec![
+        super::tool(reads::USAGE_TOOL, "Read usage", reads::USAGE, usage_parameters, super::typed_handler(factory, agent, reads::usage)),
+        super::tool(
+            reads::PROVIDERS_TOOL,
+            "List providers",
+            reads::PROVIDERS,
+            providers_parameters,
+            super::typed_handler(factory, agent, reads::providers),
+        ),
+        async_tool(factory, agent, requests::RESET_TOOL, "Use a usage reset", requests::RESET, reset_parameters, requests::use_reset),
+        async_tool(factory, agent, requests::SIGN_IN_TOOL, "Sign in to a provider", requests::SIGN_IN, sign_in_parameters, requests::sign_in),
+        async_tool(factory, agent, requests::REMOVE_TOOL, "Remove an account", requests::REMOVE, remove_parameters, requests::remove),
+    ]
 }
 
 #[derive(Deserialize)]
@@ -165,9 +237,6 @@ struct ListArgs {
 }
 
 fn list(factory: &Arc<Factory>, agent: &str, args: ListArgs) -> Result<ToolResult, String> {
-    // An agent that has read a web page doesn't see whose accounts these
-    // are or their usage: a stranger's page could ask for them.
-    let hidden = (!factory.pipes.tainted(agent).is_empty()).then(|| crate::pipes::agents::what_was_read(factory, agent));
     let inner = factory.lock();
     super::caller(&inner.config, agent)?;
     let person = inner.config.person();
@@ -177,7 +246,7 @@ fn list(factory: &Arc<Factory>, agent: &str, args: ListArgs) -> Result<ToolResul
     let mut text = String::new();
     let mut shown = 0;
     for provider in providers {
-        let _ = writeln!(text, "{} ({}): {}", provider.name, provider.id, state(provider, person, now, hidden.is_some()));
+        let _ = writeln!(text, "{} ({}): {}", provider.name, provider.id, state(provider, person, now));
         if !signed_in(provider) {
             continue;
         }
@@ -186,18 +255,13 @@ fn list(factory: &Arc<Factory>, agent: &str, args: ListArgs) -> Result<ToolResul
             let key = (provider.id.clone(), account.id.clone());
             let usage = inner.usage.get(&key).or(account.usage.as_ref());
             let plan = inner.plans.get(&key).unwrap_or(&account.plan);
-            usage_lines.extend(usage.and_then(|usage| limits(account, plan, usage)));
+            usage_lines.extend(usage.and_then(|usage| limits(provider, account, plan, usage)));
         }
-        if provider.accounts.len() > 1 && hidden.is_none() {
+        if provider.accounts.len() > 1 {
             let _ = writeln!(text, "- {}", order_line(provider));
         }
-        match &hidden {
-            Some(read) if !usage_lines.is_empty() => {
-                let _ = writeln!(text, "- Usage hidden: you've read {read}.");
-            }
-            _ => usage_lines.iter().for_each(|line| {
-                let _ = writeln!(text, "- {line}");
-            }),
+        for line in &usage_lines {
+            let _ = writeln!(text, "- {line}");
         }
         let mut models: Vec<&v1::Model> =
             inner.models.iter().filter(|model| provider_of(&model.id) == provider.id && matches(&words, model)).collect();
@@ -232,12 +296,6 @@ struct SetArgs {
 }
 
 async fn set(factory: Arc<Factory>, caller: String, args: SetArgs) -> Result<ToolResult, String> {
-    super::untainted(
-        &factory,
-        &caller,
-        "change an agent's model or effort",
-        "change it in the agent's settings. Nothing was changed.",
-    )?;
     let (model, effort) = (args.model.trim(), args.effort.trim());
     if model.is_empty() && effort.is_empty() {
         return Err("Give a model, an effort or both. Nothing was changed.".to_owned());
@@ -258,7 +316,7 @@ async fn set(factory: Arc<Factory>, caller: String, args: SetArgs) -> Result<Too
             crate::catalog::ensure(&factory, model, crate::catalog::Check::WhenItCan).await.err().filter(|why| !why.starts_with("Sign in"))
         }
     };
-    let (id, name, before, model, effort, warning, why) = {
+    let (id, name, before, model, effort, warning, why, carded) = {
         let inner = factory.lock();
         super::caller(&inner.config, &caller)?;
         let agent = agent(&inner.config, &args.agent)?;
@@ -279,7 +337,7 @@ async fn set(factory: Arc<Factory>, caller: String, args: SetArgs) -> Result<Too
         };
         let provider = inner.providers.iter().find(|provider| provider.id == provider_of(&model.id));
         let now = factory_agent::clock::now_ms();
-        let warning = provider.and_then(|provider| busy(provider, now, false).map(|why| format!("{} {why}", provider.name)));
+        let warning = provider.and_then(|provider| busy(provider, now).map(|why| format!("{} {why}", provider.name)));
         let before = (agent.model.clone(), agent.effort.clone());
         // What it hears: who changed it, and why.
         let who = match inner.config.agent(&caller) {
@@ -291,8 +349,15 @@ async fn set(factory: Arc<Factory>, caller: String, args: SetArgs) -> Result<Too
             "" => format!("{who} changed it with models_set"),
             reason => format!("{who} changed it with models_set: {reason}"),
         };
-        (agent.id.clone(), agent.name.clone(), before, model.clone(), effort, warning, why)
+        // Waiting on a usage limit, onto an account that bills per use: the
+        // person approves it on a card instead.
+        let carded = crate::provider_requests::continue_needs_card(&inner, &agent.id, &model.id);
+        (agent.id.clone(), agent.name.clone(), before, model.clone(), effort, warning, why, carded)
     };
+    if carded {
+        let effort = effort.unwrap_or(before.1);
+        return crate::provider_requests::ask_continue(factory, caller, id, model.id, effort, reason.to_owned()).await;
+    }
     let change = AgentChange { model: Some(&model.id), effort: effort.as_deref(), why: Some(&why), ..Default::default() };
     factory.update_agent(&id, change).await.map_err(|error| format!("{error} Nothing was changed."))?;
     let effort = effort.unwrap_or(before.1.clone());
@@ -620,12 +685,6 @@ struct OrderArgs {
 /// Providers does (`Factory::move_account`). The order is a priority: each
 /// request goes to the first account with room.
 async fn order(factory: Arc<Factory>, caller: String, args: OrderArgs) -> Result<ToolResult, String> {
-    super::untainted(
-        &factory,
-        &caller,
-        "change the order of a provider's accounts",
-        "change it in Settings → Providers. Nothing was changed.",
-    )?;
     let (provider_id, account_id, label, position) = {
         let inner = factory.lock();
         super::caller(&inner.config, &caller)?;
@@ -678,7 +737,7 @@ fn order_account<'a>(provider: &'a v1::Provider, named: &str) -> Result<&'a v1::
     if let Some(account) = provider.accounts.iter().find(exact) {
         return Ok(account);
     }
-    let found: Vec<&v1::Account> = provider.accounts.iter().filter(|account| account.label.to_lowercase().contains(&lower)).collect();
+    let found: Vec<&v1::Account> = provider.accounts.iter().filter(|account| shown(provider, account).to_lowercase().contains(&lower)).collect();
     let all = || provider.accounts.iter().map(|account| shown(provider, account)).collect::<Vec<_>>().join(", ");
     match found.as_slice() {
         [account] => Ok(account),
@@ -782,18 +841,17 @@ fn signed_in(provider: &v1::Provider) -> bool {
 }
 
 /// A provider's state, as models_list says it.
-/// `hide`: accounts named only as "an account".
-fn state(provider: &v1::Provider, person: &str, now: u64, hide: bool) -> String {
+fn state(provider: &v1::Provider, person: &str, now: u64) -> String {
     if !signed_in(provider) {
         return format!("not signed in; only {person} can sign in, in Settings → Providers.");
     }
-    match busy(provider, now, hide) {
+    match busy(provider, now) {
         Some(why) => format!("signed in, but {why}; agents on its models wait until it can."),
         None => {
             let held: Vec<String> = provider
                 .accounts
                 .iter()
-                .filter_map(|account| held(account, now).map(|why| format!("{} {why}", label(account, hide))))
+                .filter_map(|account| held(account, now).map(|why| format!("{} {why}", label(provider, account))))
                 .collect();
             if held.is_empty() {
                 "signed in, and can take requests now.".to_owned()
@@ -806,13 +864,13 @@ fn state(provider: &v1::Provider, person: &str, now: u64, hide: bool) -> String 
 
 /// Why none of a signed-in provider's accounts can take requests now; None
 /// when one can.
-fn busy(provider: &v1::Provider, now: u64, hide: bool) -> Option<String> {
+fn busy(provider: &v1::Provider, now: u64) -> Option<String> {
     if provider.accounts.is_empty() {
         return None;
     }
     let mut why = Vec::new();
     for account in &provider.accounts {
-        why.push(format!("{} {}", label(account, hide), held(account, now)?));
+        why.push(format!("{} {}", label(provider, account), held(account, now)?));
     }
     Some(format!("can't take requests now: {}", why.join("; ")))
 }
@@ -834,8 +892,8 @@ fn held(account: &v1::Account, now: u64) -> Option<String> {
 /// A subscription account's limits, as models_list says them: "Usage of
 /// ana@example.com (Claude Max 20x): 5-hour 82% (resets Tue 18:00), Weekly
 /// 40% (resets Mon 09:00)." None for an account with none to read.
-fn limits(account: &v1::Account, plan: &str, usage: &v1::ProviderUsage) -> Option<String> {
-    let mut line = format!("Usage of {}", label(account, false));
+fn limits(provider: &v1::Provider, account: &v1::Account, plan: &str, usage: &v1::ProviderUsage) -> Option<String> {
+    let mut line = format!("Usage of {}", label(provider, account));
     if !plan.is_empty() && plan != account.label {
         let _ = write!(line, " ({plan})");
     }
@@ -875,19 +933,16 @@ fn reset_time(at: u64) -> String {
     }
 }
 
-/// How an account is named to be told apart: its label, else by its place,
-/// as the app names it ("Account 2").
+/// How an account is named to be told apart, as an agent sees it
+/// (`provider_requests::reads::agents_label`): its label, "API key" for a
+/// key the person didn't name, else by its place ("Account 2").
 fn shown(provider: &v1::Provider, account: &v1::Account) -> String {
-    if !account.label.is_empty() {
-        return account.label.clone();
-    }
-    let place = provider.accounts.iter().position(|known| known.id == account.id).unwrap_or_default();
-    format!("Account {}", place + 1)
+    crate::provider_requests::reads::agents_label(provider, account)
 }
 
-/// How an account is named; `hide`: as "an account" whatever its label.
-fn label(account: &v1::Account, hide: bool) -> &str {
-    if account.label.is_empty() || hide { "an account" } else { &account.label }
+/// How an account is named.
+fn label(provider: &v1::Provider, account: &v1::Account) -> String {
+    if account.label.is_empty() { "an account".to_owned() } else { shown(provider, account) }
 }
 
 /// "anthropic" of "anthropic/claude-opus-4-8".

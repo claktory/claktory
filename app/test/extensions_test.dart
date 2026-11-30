@@ -1,6 +1,8 @@
+import 'package:factory_app/characters/character.dart' show AgentCharacter;
 import 'package:factory_app/controls.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/extension_about.dart';
+import 'package:factory_app/extension_pane.dart' show ExtensionPane;
 import 'package:factory_app/extensions.dart';
 import 'package:factory_app/forms.dart' show AgentListField;
 import 'package:factory_app/scope.dart';
@@ -129,6 +131,11 @@ ExtensionView checklistView({String agentId = 'a1'}) {
   );
 }
 
+/// The pane showing extension [id]'s panel.
+Finder panelPane(String id) => find.byWidgetPredicate(
+  (widget) => widget is ExtensionPane && widget.leaf.path == id,
+);
+
 Finder glyphButton(String label) => find.byWidgetPredicate(
   (widget) => widget is Semantics && widget.properties.label == label,
 );
@@ -206,26 +213,29 @@ void main() {
     expect(find.text('Extensions…'), findsOneWidget);
     await tester.tap(find.text('Agents'));
     await settle(tester);
-    expect(harness.last.openPanel.extensionId, 'agents');
-    expect(harness.last.openPanel.agentId, 'a1', reason: "Builder's panel");
+    expect(panelOpened(harness.backend.sent).extensionId, 'agents');
+    expect(
+      panelOpened(harness.backend.sent).agentId,
+      'a1',
+      reason: "Builder's panel",
+    );
     expect(find.text('Agent settings…'), findsNothing, reason: 'it closed');
 
     await harness.apply(tester, workspace());
     expect(glyphButton('Checklist'), findsOneWidget);
     await tester.tap(glyphButton('Checklist'));
     await settle(tester);
-    expect(harness.last.openPanel.extensionId, 'checklist');
+    expect(panelOpened(harness.backend.sent).extensionId, 'checklist');
 
     // Open: clicking it again closes it.
     await harness.apply(tester, workspace(openPanel: 'checklist'));
     await tester.tap(glyphButton('Checklist'));
     await settle(tester);
-    expect(harness.last.openPanel.extensionId, '');
+    expect(harness.last.setLayout.hasRoot(), isFalse);
   });
 
-  testWidgets('the checklist panel groups items by day and opens logs', (
-    tester,
-  ) async {
+  testWidgets('the checklist panel lists items in groups, Done folded, and '
+      'opens logs', (tester) async {
     final harness = await showWith(tester, workspace(openPanel: 'checklist'));
     // Nothing made up before the backend sends the view.
     expect(find.text('Fix the header gap'), findsNothing);
@@ -239,89 +249,150 @@ void main() {
 
     harness.backend.extensionView.apply(checklistView());
     await settle(tester);
-    // The history: finished items under the day they were added.
-    expect(find.text('Yesterday'), findsOneWidget);
-    // Then everything outstanding, in progress first, each with its day.
-    expect(find.text('Outstanding'), findsOneWidget);
     double top(String text) => tester.getTopLeft(find.text(text)).dy;
-    expect(top('Yesterday'), lessThan(top('Fix the header gap')));
-    expect(top('Fix the header gap'), lessThan(top('Outstanding')));
-    expect(top('Outstanding'), lessThan(top('Usage circles')));
-    expect(top('Usage circles'), lessThan(top('Someday')));
-    expect(find.text('Today'), findsNWidgets(2), reason: 'when each was added');
-    // Progress: overall, and each day's.
-    expect(find.text('1 of 3 done · 1 in progress · 1 open'), findsOneWidget);
-    expect(find.text('All done'), findsOneWidget, reason: "yesterday's item");
+    // In progress, then Open, each heading with its count; Done folded.
+    expect(top('In progress'), lessThan(top('Usage circles')));
+    expect(top('Usage circles'), lessThan(top('Open')));
+    expect(top('Open'), lessThan(top('Someday')));
+    expect(top('Someday'), lessThan(top('Done')));
+    expect(find.text('1 this week'), findsOneWidget);
+    expect(find.text('Fix the header gap'), findsNothing);
+    // A quiet row: its number, and a face only for someone else's.
     expect(find.text('#2'), findsOneWidget);
-    expect(find.text('In progress'), findsOneWidget);
-    expect(find.text('Tester'), findsWidgets);
-    expect(find.text('Unassigned'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(ExtensionPanel),
+        matching: find.byType(AgentCharacter),
+      ),
+      findsOneWidget,
+      reason: "Tester's, on #2; none on Builder's own",
+    );
+    expect(find.text('Unassigned'), findsNothing);
+    expect(find.text('Today'), findsNothing);
+
+    await tester.tap(find.text('Done'));
+    await settle(tester);
+    // By the day each was finished, newest first.
+    expect(find.text('Yesterday'), findsOneWidget);
+    expect(top('Yesterday'), lessThan(top('Fix the header gap')));
 
     expect(find.textContaining('Done: shipped'), findsNothing);
     await tester.tap(find.text('Fix the header gap'));
     await settle(tester);
     expect(find.textContaining('Done: shipped'), findsOneWidget);
-    expect(find.textContaining('You'), findsOneWidget);
+    expect(find.textContaining('Added by you yesterday at'), findsOneWidget);
 
-    await tester.tap(glyphButton('Close Checklist'));
+    await tester.tap(glyphButton('Close'));
     await settle(tester);
-    expect(harness.last.openPanel.extensionId, '');
+    expect(harness.last.setLayout.hasRoot(), isFalse);
   });
 
-  testWidgets('blocked items wait after the ones in progress', (tester) async {
+  testWidgets('blocked items wait after the ones in progress, what they '
+      'wait on under them', (tester) async {
     final harness = await showWith(tester, workspace(openPanel: 'checklist'));
     final view = checklistView();
-    view.checklist.items.add(
+    view.checklist.items.addAll([
       ChecklistItem(
         id: 4,
         text: 'Publish the site',
         status: ChecklistStatus.CHECKLIST_STATUS_BLOCKED,
         created: at(now),
-        note: 'Waiting on the domain to transfer',
+        blockedKind: BlockedKind.BLOCKED_KIND_AGENT,
+        blockedRef: 'a2',
+        blockedOn: 'the domain',
+      ),
+      ChecklistItem(
+        id: 5,
+        text: 'Pick the release date',
+        status: ChecklistStatus.CHECKLIST_STATUS_BLOCKED,
+        created: at(now),
+        blockedKind: BlockedKind.BLOCKED_KIND_PERSON_DECISION,
+        blockedOn: 'person',
+      ),
+    ]);
+    view.checklist.items[1].note = 'Thursday 10:00 is free; booking it now';
+    harness.backend.extensionView.apply(view);
+    await settle(tester);
+    double top(String text) => tester.getTopLeft(find.text(text)).dy;
+    // What waits for you first, then in progress, blocked, open.
+    expect(top('Waiting for you'), lessThan(top('Pick the release date')));
+    expect(top('Pick the release date'), lessThan(top('In progress')));
+    expect(top('Usage circles'), lessThan(top('Blocked')));
+    expect(top('Blocked'), lessThan(top('Publish the site')));
+    expect(top('Publish the site'), lessThan(top('Someday')));
+    expect(
+      find.text("Builder hasn't asked you yet. Open it to reply."),
+      findsOneWidget,
+    );
+    expect(find.text('Waiting for Tester'), findsOneWidget);
+    // What's being done now, under an item in progress.
+    expect(
+      top('Thursday 10:00 is free; booking it now'),
+      greaterThan(top('Usage circles')),
+    );
+    expect(
+      top('Thursday 10:00 is free; booking it now'),
+      lessThan(top('Blocked')),
+    );
+  });
+
+  testWidgets("a lead's checklist: what holds up several items, each "
+      'opening the item it is', (tester) async {
+    final harness = await showWith(tester, workspace(openPanel: 'checklist'));
+    final view = checklistView();
+    view.checklist.holdingUp.add(
+      HoldingUp(
+        item: ItemRef(agentId: 'a3', id: 9),
+        text: 'QA check on the Android build',
+        owner: 'a3',
+        waiting: [
+          ItemRef(agentId: 'a1', id: 3),
+          ItemRef(agentId: 'a2', id: 12),
+        ],
       ),
     );
     harness.backend.extensionView.apply(view);
     await settle(tester);
     double top(String text) => tester.getTopLeft(find.text(text)).dy;
-    expect(top('Usage circles'), lessThan(top('Publish the site')));
-    expect(top('Publish the site'), lessThan(top('Someday')));
-    expect(find.text('Blocked'), findsOneWidget);
-    expect(glyphButton('Blocked'), findsOneWidget, reason: 'its own mark');
-    // What it waits on, under its text.
+    expect(top('Holding up several items'), lessThan(top('In progress')));
     expect(
-      top('Publish the site'),
-      lessThan(top('Waiting on the domain to transfer')),
-    );
-    expect(top('Waiting on the domain to transfer'), lessThan(top('Blocked')));
-    expect(
-      find.text('1 of 4 done · 1 in progress · 1 blocked · 1 open'),
+      find.text("Writer · holds up 2: #3 here, Tester's #12"),
       findsOneWidget,
     );
+    await tester.tap(find.text('QA check on the Android build'));
+    await settle(tester);
+    expect(
+      harness.backend.sent.any((m) => m.selectAgent.agentId == 'a3'),
+      isTrue,
+    );
+    expect(harness.backend.highlights.pointedAt.value?.keys, [
+      'checklist_item:a3#9',
+    ]);
   });
 
   testWidgets('each agent shows the panel it has open', (tester) async {
     final snapshot = workspace(focused: 'p1', openPanel: 'checklist');
     final harness = await showWith(tester, snapshot);
     await settle(tester);
-    expect(glyphButton('Close Checklist'), findsOneWidget);
+    expect(panelPane('checklist'), findsOneWidget);
 
     // Tester has none open.
     await harness.apply(tester, snapshot.deepCopy()..selectedAgentId = 'a2');
     await settle(tester);
-    expect(glyphButton('Close Checklist'), findsNothing);
+    expect(panelPane('checklist'), findsNothing);
     // Opening one there opens Tester's.
     await tester.tap(glyphButton('Checklist'));
     await settle(tester);
-    expect(harness.last.openPanel.agentId, 'a2');
+    expect(panelOpened(harness.backend.sent).agentId, 'a2');
 
     // Back to Builder, its panel is still open.
     await harness.apply(tester, snapshot);
     await settle(tester);
-    expect(glyphButton('Close Checklist'), findsOneWidget);
-    await tester.tap(glyphButton('Close Checklist'));
+    expect(panelPane('checklist'), findsOneWidget);
+    await tester.tap(glyphButton('Close'));
     await settle(tester);
-    expect(harness.last.openPanel.agentId, 'a1');
-    expect(harness.last.openPanel.extensionId, '');
+    expect(harness.last.setLayout.agentId, 'a1');
+    expect(harness.last.setLayout.hasRoot(), isFalse);
   });
 
   testWidgets('a panel from a newer Claktory says so', (tester) async {
@@ -361,7 +432,7 @@ void main() {
       ),
     );
     await showWith(tester, snapshot);
-    expect(glyphButton('Close Own checkout'), findsOneWidget);
+    expect(panelPane('tree'), findsOneWidget);
     expect(
       find.text('A checkout of the repository of its own.'),
       findsOneWidget,
@@ -386,20 +457,20 @@ void main() {
     tester,
   ) async {
     final harness = await showWith(tester, workspace(focused: 'p1'));
-    expect(glyphButton('Close Checklist'), findsNothing);
+    expect(panelPane('checklist'), findsNothing);
 
     await harness.apply(
       tester,
       workspace(focused: 'p1', openPanel: 'checklist'),
     );
-    expect(glyphButton('Close Checklist'), findsOneWidget);
+    expect(panelPane('checklist'), findsOneWidget);
 
     // An agent without the extension shows no panel.
     await harness.apply(
       tester,
       workspace(focused: 'p1', openPanel: 'checklist', checklist: false),
     );
-    expect(glyphButton('Close Checklist'), findsNothing);
+    expect(panelPane('checklist'), findsNothing);
   });
 
   testWidgets('the marketplace lists the extensions', (tester) async {
@@ -667,89 +738,56 @@ void main() {
     }
   });
 
-  testWidgets('a long checklist follows its bottom like a chat', (
-    tester,
-  ) async {
-    ExtensionView longView(int count) => ExtensionView(
+  testWidgets('a long checklist opens at the top, and keeps the place being '
+      'read as a group above grows', (tester) async {
+    ExtensionView longView({bool waiting = false}) => ExtensionView(
       extensionId: 'checklist',
       agentId: 'a1',
       checklist: Checklist(
         items: [
-          for (var i = 1; i <= count; i++)
+          for (var i = 1; i <= 60; i++)
+            ChecklistItem(id: i, text: 'Item $i', created: at(now)),
+          if (waiting)
             ChecklistItem(
-              id: i,
-              text: 'Item $i',
-              status: i.isEven
-                  ? ChecklistStatus.CHECKLIST_STATUS_DONE
-                  : ChecklistStatus.CHECKLIST_STATUS_DROPPED,
-              // A day apart, all the way back.
-              created: at(now.subtract(Duration(days: count - i))),
+              id: 61,
+              text: 'Pick the release date',
+              status: ChecklistStatus.CHECKLIST_STATUS_BLOCKED,
+              blockedKind: BlockedKind.BLOCKED_KIND_PERSON_DECISION,
+              created: at(now),
             ),
         ],
       ),
     );
     final harness = await showWith(tester, workspace(openPanel: 'checklist'));
-    harness.backend.extensionView.apply(longView(60));
+    harness.backend.extensionView.apply(longView());
     await settle(tester);
-    await tester.pump();
-    final jump = glyphButton('Jump to the latest');
-    double opacity() => tester
-        .widget<AnimatedOpacity>(
-          find.ancestor(of: jump, matching: find.byType(AnimatedOpacity)),
-        )
-        .opacity;
+    expect(find.text('Item 1'), findsOneWidget);
+    expect(find.text('Item 60'), findsNothing);
 
-    // Opens at the bottom: today's item shows, the first doesn't.
-    expect(find.text('Item 60'), findsOneWidget);
-    expect(find.text('Item 1'), findsNothing);
-    expect(opacity(), 0);
-
-    // New items are followed.
-    harness.backend.extensionView.apply(longView(61));
-    await settle(tester);
-    await tester.pump();
-    expect(find.text('Item 61'), findsOneWidget);
-
-    // Scrolled back, it holds still as items come, with a way back.
     final list = find.descendant(
       of: find.byType(ExtensionPanel),
       matching: find.byType(Scrollable),
     );
-    await tester.drag(list, const Offset(0, 600));
+    await tester.drag(list, const Offset(0, -600));
+    await settle(tester);
+    final held = tester.getTopLeft(find.text('Item 30'));
+    harness.backend.extensionView.apply(longView(waiting: true));
     await settle(tester);
     await tester.pump();
-    expect(opacity(), 1);
-    final held = tester.getTopLeft(find.text('Item 50'));
-    harness.backend.extensionView.apply(longView(62));
-    await settle(tester);
-    await tester.pump();
-    expect(tester.getTopLeft(find.text('Item 50')), held);
-
-    // Every day back is there, done and dropped alike.
-    await tester.fling(list, const Offset(0, 20000), 5000);
-    await settle(tester);
-    await tester.pump();
-    await pumpFrames(tester);
-    expect(find.text('Item 1'), findsOneWidget);
-    expect(find.textContaining('Dropped'), findsWidgets);
-
-    await tester.tap(jump);
-    await pumpFrames(tester);
-    expect(find.text('Item 62'), findsOneWidget);
-    expect(opacity(), 0);
+    expect(tester.getTopLeft(find.text('Item 30')), held);
   });
 
-  testWidgets('a finished item moves up into its day, easing in', (
-    tester,
-  ) async {
+  testWidgets('an item that changes group eases in at its new place; one '
+      'done leaves for folded Done', (tester) async {
     final harness = await showWith(tester, workspace(openPanel: 'checklist'));
     harness.backend.extensionView.apply(checklistView());
     await settle(tester);
     double top(String text) => tester.getTopLeft(find.text(text)).dy;
-    expect(top('Someday'), greaterThan(top('Outstanding')));
+    expect(top('Someday'), greaterThan(top('Open')));
 
-    final view = checklistView();
-    view.checklist.items[2].status = ChecklistStatus.CHECKLIST_STATUS_DONE;
+    var view = checklistView();
+    view.checklist.items[2].status =
+        ChecklistStatus.CHECKLIST_STATUS_IN_PROGRESS;
     harness.backend.extensionView.apply(view);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 60));
@@ -766,13 +804,17 @@ void main() {
     expect(opacity(), lessThan(1), reason: 'easing in');
     await settle(tester);
     expect(opacity(), 1);
-    // Now under today's heading, above the outstanding ones.
-    expect(
-      top('Someday'),
-      greaterThan(tester.getTopLeft(find.text('Today').first).dy),
-      reason: "under today's heading",
-    );
-    expect(top('Someday'), lessThan(top('Outstanding')));
-    expect(find.text('1 of 2 done'), findsOneWidget);
+    expect(top('Someday'), greaterThan(top('Usage circles')));
+    expect(top('Someday'), greaterThan(top('In progress')));
+    expect(find.text('Open'), findsNothing, reason: 'nothing left open');
+
+    view = checklistView();
+    view.checklist.items[2]
+      ..status = ChecklistStatus.CHECKLIST_STATUS_DONE
+      ..updated = at(now);
+    harness.backend.extensionView.apply(view);
+    await settle(tester);
+    expect(find.text('Someday'), findsNothing);
+    expect(find.text('1 today · 2 this week'), findsOneWidget);
   });
 }

@@ -109,6 +109,10 @@ pub struct Identity {
     pub key: String,
     /// What people know it by: its email, or else its name.
     pub label: String,
+    /// The email the provider itself says the sign-in is, from its
+    /// authenticated answer; empty when it gives none (a name alone never
+    /// counts).
+    pub email: String,
 }
 
 /// Reads who a subscription sign-in is.
@@ -597,8 +601,9 @@ pub fn anthropic_identity(base_url: String, auth: RequestAuth) -> BoxFuture<'sta
 pub fn parse_anthropic_identity(profile: &Value) -> Identity {
     let account = &profile["account"];
     let text = |key: &str| account[key].as_str().map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned);
-    let label = text("email").or_else(|| text("email_address")).or_else(|| text("display_name")).or_else(|| text("full_name"));
-    Identity { key: text("uuid").or_else(|| label.clone()).unwrap_or_default(), label: label.unwrap_or_default() }
+    let email = text("email").or_else(|| text("email_address"));
+    let label = email.clone().or_else(|| text("display_name")).or_else(|| text("full_name"));
+    Identity { key: text("uuid").or_else(|| label.clone()).unwrap_or_default(), label: label.unwrap_or_default(), email: email.unwrap_or_default() }
 }
 
 /// The plan in Anthropic's OAuth profile, as Anthropic names it: the
@@ -1003,4 +1008,15 @@ pub fn parse_grok(usage: &Value) -> Vec<UsageLimit> {
         _ => ("usage", "Usage"),
     };
     vec![limit(id, label, used, ends.unwrap_or(0))]
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_name_shaped_like_an_email_is_no_email() {
+        let named = super::parse_anthropic_identity(&serde_json::json!({"account": {"uuid": "u1", "display_name": "ana@urcompany.com"}}));
+        assert_eq!((named.label.as_str(), named.email.as_str()), ("ana@urcompany.com", ""));
+        let emailed = super::parse_anthropic_identity(&serde_json::json!({"account": {"uuid": "u1", "email_address": "Ana@URCompany.com"}}));
+        assert_eq!(emailed.email, "Ana@URCompany.com");
+    }
 }

@@ -5,10 +5,18 @@ edition.workspace = true
 license-file.workspace = true
 publish.workspace = true
 
+[features]
+org-fixture = ["factoryd/test-hooks", "dep:claktory-link", "dep:claktory-lookup", "dep:iroh", "dep:iroh-relay", "dep:tempfile", "tokio/process", "tokio/signal"]
+
 [dependencies]
 aws-lc-rs = "1.19"
 axum = "0.8"
 base64 = "0.23"
+claktory-link = { path = "../claktory-link", optional = true }
+claktory-lookup = { path = "../claktory-lookup", features = ["stand-in"], optional = true }
+iroh = { version = "=1.5.0", default-features = false, features = ["tls-ring", "fast-apple-datapath"], optional = true }
+iroh-relay = { version = "=1.5.0", default-features = false, features = ["server"], optional = true }
+tempfile = { version = "3", optional = true }
 # How providers charge an image (its size, not its bytes), for qa-model's usage.
 factory-agent = { path = "../factory-agent" }
 factory-protocol = { path = "../factory-protocol" }
@@ -27,10 +35,15 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "t
 tokio-tungstenite = "0.30.0"
 url = "2"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
 [build-dependencies]
 prost = "0.14.6"
 protox = "0.10.0"
 
 [dev-dependencies]
+ed25519-dalek = "3"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
 iroh = { version = "=1.5.0", default-features = false, features = ["tls-ring", "fast-apple-datapath"] }
 iroh-relay = { version = "=1.5.0", default-features = false, features = ["server"] }

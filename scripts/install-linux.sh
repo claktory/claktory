@@ -20,7 +20,9 @@
 # EMAIL with no code (#546): the person approves it on one of their devices,
 # which then connects. With --show-code (a person at this terminal, never an
 # agent) the first install prints a pairing code for the first device and
-# waits for it. Neither: it says how to connect one. --no-pair (the online
+# waits for it. Neither: it says how to connect one, unless the online
+# installer's --bootstrap set CLAKTORY_INSTALL_ORG=true (an organization's
+# Claktory, which people join with the organization's link). --no-pair (the online
 # installer's --yes and --json) asks nothing at this terminal. Installing
 # again restarts the backend, which interrupts every agent mid-run.
 #
@@ -328,6 +330,10 @@ elif $first && $PAIR && $SHOW_CODE; then
   "$BIN" pair --show-code || true
   echo
   echo "To connect another device later, allow it on one that's connected, in Settings → Devices."
+elif [[ "${CLAKTORY_INSTALL_ORG:-}" == true ]]; then
+  # No devices connect to it; the online installer says what it started as
+  # once it has checked.
+  :
 elif $first; then
   echo "To connect your devices, sign this Claktory in to your Claktory account: run $run account authorize --email <your email>, then approve it on one of your devices."
 fi

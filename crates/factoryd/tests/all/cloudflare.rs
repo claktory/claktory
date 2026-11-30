@@ -460,7 +460,7 @@ async fn rivet_reads_a_connection_and_gives_an_agent_only_a_narrow_secret_made_f
     );
 
     // It can't be given, only what's made from it.
-    let given = call(&mut client, &mut view, "rivet", "secrets_grant", &json!({"secret": name, "agents": ["builder"]}).to_string()).await;
+    let given = call(&mut client, &mut view, "rivet", "secrets_grant", &json!({"secret": name, "agents": ["builder"], "why": "Builder's DNS work."}).to_string()).await;
     assert!(given.contains("itself. Make a secret from it with only the access the work needs"), "{given}");
 
     let choices = call(&mut client, &mut view, "rivet", "secrets_choices", &json!({"secret": name}).to_string()).await;
@@ -488,8 +488,8 @@ async fn rivet_reads_a_connection_and_gives_an_agent_only_a_narrow_secret_made_f
 
     // Given, it shows who has it, from either side.
     let given =
-        call(&mut client, &mut view, "rivet", "secrets_grant", &json!({"secret": "Site DNS", "agents": ["builder"]}).to_string()).await;
-    assert_eq!(given, "Gave Site DNS to Builder (builder).");
+        call(&mut client, &mut view, "rivet", "secrets_grant", &json!({"secret": "Site DNS", "agents": ["builder"], "why": "Builder's DNS work."}).to_string()).await;
+    assert_eq!(given, "Gave Site DNS to Builder (builder). The person gets an alert saying so, with your why.");
     let said = call(&mut client, &mut view, "rivet", "secrets_inspect", &json!({"secret": name}).to_string()).await;
     assert!(said.contains("Secrets made from it:\n- Site DNS: DNS Write on claktory.com — given to Builder (builder)"), "{said}");
     let said = call(&mut client, &mut view, "rivet", "secrets_inspect", &json!({"secret": "Site DNS"}).to_string()).await;

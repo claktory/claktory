@@ -26,6 +26,7 @@ import 'share_files.dart' show ShareHold, showInFinder;
 import 'tell_rivet.dart';
 import 'viewers/registry.dart' show viewerBody, viewerIcon, viewerTitle;
 import 'visible_codes.dart' show shownName;
+import 'windows_caption.dart' show CaptionGap;
 
 /// A project's Files: its folder, its folders and its agents' checkouts,
 /// as its agents see them, in a pane of the selected agent's layout (a
@@ -369,68 +370,70 @@ class _FilesPageState extends State<FilesPage> {
           color: palette.canvas,
           border: Border(bottom: BorderSide(color: palette.hairline)),
         ),
-        child: LayoutBuilder(
-          builder: (context, box) => Row(
-            children: [
-              if (back) ...[
-                _BackToFiles(onTap: _closeFile),
+        child: CaptionGap(
+          child: LayoutBuilder(
+            builder: (context, box) => Row(
+              children: [
+                if (back) ...[
+                  _BackToFiles(onTap: _closeFile),
+                  const SizedBox(width: Space.s),
+                ],
+                SizedBox(
+                  width: 14,
+                  child: Center(child: glyph(palette.textMuted)),
+                ),
                 const SizedBox(width: Space.s),
-              ],
-              SizedBox(
-                width: 14,
-                child: Center(child: glyph(palette.textMuted)),
-              ),
-              const SizedBox(width: Space.s),
-              // The words take what's left, so the controls and Done stay at
-              // the end however short they are.
-              Expanded(
-                child: Row(
-                  children: [
-                    Flexible(
-                      child: Text(
-                        title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TypeScale.of(context).label.copyWith(
-                          color: palette.text,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                    if (details.isNotEmpty) ...[
-                      const SizedBox(width: Space.s),
+                // The words take what's left, so the controls and Done stay at
+                // the end however short they are.
+                Expanded(
+                  child: Row(
+                    children: [
                       Flexible(
                         child: Text(
-                          details,
+                          title,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: TextStyles.caption.copyWith(
-                            color: palette.textFaint,
+                          style: TypeScale.of(context).label.copyWith(
+                            color: palette.text,
+                            fontWeight: FontWeight.w600,
                           ),
                         ),
                       ),
+                      if (details.isNotEmpty) ...[
+                        const SizedBox(width: Space.s),
+                        Flexible(
+                          child: Text(
+                            details,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyles.caption.copyWith(
+                              color: palette.textFaint,
+                            ),
+                          ),
+                        ),
+                      ],
                     ],
-                  ],
-                ),
-              ),
-              // A narrow window cuts the viewer's controls from their end,
-              // never Done.
-              ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxWidth: (box.maxWidth / 2).clamp(0, double.infinity),
-                ),
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  physics: const NeverScrollableScrollPhysics(),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: controls,
                   ),
                 ),
-              ),
-              const SizedBox(width: Space.s),
-              Button(label: 'Done', onPressed: _close),
-            ],
+                // A narrow window cuts the viewer's controls from their end,
+                // never Done.
+                ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxWidth: (box.maxWidth / 2).clamp(0, double.infinity),
+                  ),
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    physics: const NeverScrollableScrollPhysics(),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: controls,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: Space.s),
+                Button(label: 'Done', onPressed: _close),
+              ],
+            ),
           ),
         ),
       ),

@@ -80,16 +80,29 @@ async fn a_liaison_is_bound_to_its_pipe_and_shown_with_it() {
     view.follow(&mut client, |view| view.agent(&liaison).pipe_id.is_empty()).await;
     let lines: Vec<String> = pipes::messages_for_test(&factory, &pipe).into_iter().map(|message| message.text).collect();
     assert!(lines.iter().any(|line| line.starts_with(&format!("{suggested} isn't this pipe's liaison any more"))), "{lines:?}");
-    // It's told, with what it has back, since it was limited to the pipe.
+    // It's told, once, that it stays limited, since it read the pipe while
+    // limited to it.
     apply_request(&mut client, &mut view, crate::pipes::select(&liaison)).await;
+    let told = |view: &crate::common::View| -> Vec<String> {
+        view.entries
+            .iter()
+            .filter_map(|entry| match &entry.kind {
+                Some(v1::entry::Kind::Event(event)) if event.text.contains("Website ⇄ Marketing") => Some(event.text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
     view.follow(&mut client, |view| {
-        view.entries.iter().any(|entry| {
-            matches!(&entry.kind, Some(v1::entry::Kind::Event(event))
-            if event.text.starts_with("You were taken out of the pipe \"Website ⇄ Marketing\": you're no longer its liaison")
-                && event.text.contains("Your usual tools and folders are back"))
-        })
+        let told = told(view);
+        told.iter().any(|text| text.contains("and still limited")) && told.iter().any(|text| text.starts_with("You were taken out"))
     })
     .await;
+    let told = told(&view);
+    let out: Vec<&String> = told.iter().filter(|text| text.starts_with("You were taken out of the pipe")).collect();
+    assert_eq!(out, ["You were taken out of the pipe \"Website ⇄ Marketing\": you're no longer its liaison, and its tools are gone."]);
+    assert!(told.iter().any(|text| text.contains("and still limited") && text.contains("you still can't run commands")), "{told:?}");
+    assert!(!told.iter().any(|text| text.contains("usual tools and folders are back")), "{told:?}");
+    assert!(pipe_of(&view, &pipe).kept_limited_ids.contains(&liaison));
 }
 
 // A liaison from before binding is bound once, named if it's still

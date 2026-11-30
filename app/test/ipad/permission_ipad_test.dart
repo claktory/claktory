@@ -178,7 +178,7 @@ void main() {
       await pumpFrames(tester);
       await tester.tap(paste(primary: true));
       await pumpFrames(tester);
-      expect(find.text('Paste code'), findsOneWidget);
+      expect(find.text('Paste code or link'), findsOneWidget);
     });
   }
 

@@ -269,4 +269,42 @@ void main() {
     // devices show too, stays as it is.
     expect(harness.backend.sent.where((m) => m.hasSetLayout()), isEmpty);
   });
+
+  testWidgets('opened from a link, a kind that fills the window opens '
+      "filling it; one moved doesn't", (tester) async {
+    Workspace fillingText(ViewNode? layout, {bool fills = true}) =>
+        snapshot(layout: layout)
+          ..settings = Settings(openFillingWindow: {'text': fills}.entries);
+    final harness = Harness(fillingText(null));
+    harness.backend.files['/w/main.rs'] = text('/w/main.rs', 'fn main() {}');
+    await harness.show(tester);
+    await settle(tester);
+
+    // The link's pane, as the backend lays it out.
+    await harness.apply(tester, fillingText(beside()));
+    await settle(tester);
+    final expanded = layoutsSent(harness);
+    expect(expanded, hasLength(1));
+    expect(expanded.single.setLayout.focus, 'v1');
+
+    // Moved under the conversation: the same pane, not opened again.
+    await harness.apply(
+      tester,
+      fillingText(
+        split('s1', column, [
+          leaf('chat', 'chat'),
+          leaf('v1', 'text', '/w/main.rs'),
+        ]),
+      ),
+    );
+    await settle(tester);
+    expect(layoutsSent(harness), hasLength(1));
+
+    // A kind that opens beside the conversation stays there.
+    await harness.apply(tester, fillingText(null, fills: false));
+    await settle(tester);
+    await harness.apply(tester, fillingText(beside(), fills: false));
+    await settle(tester);
+    expect(layoutsSent(harness), hasLength(1));
+  });
 }

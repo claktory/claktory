@@ -243,6 +243,7 @@ void main() {
     await tester.tap(find.text('Reply'));
     await pumpFrames(tester);
     expect(find.text('Reply'), findsWidgets);
+    expect(find.text('Replying reopens this.'), findsNothing);
     final field = find.descendant(
       of: find.byType(PhoneSheet).last,
       matching: find.byType(EditableText),
@@ -253,6 +254,26 @@ void main() {
     final reply = sent(harness, (m) => m.hasReplyThread()).single.replyThread;
     expect(reply.threadId, 't1');
     expect(reply.body, 'Agreed.');
+    semantics.dispose();
+  });
+
+  testWidgets('replying to a resolved thread says it reopens it', (
+    tester,
+  ) async {
+    final semantics = tester.ensureSemantics();
+    final resolved = _thread()..status = ThreadStatus.THREAD_STATUS_RESOLVED;
+    await essay(tester, threads: [resolved]);
+    await tester.tap(find.bySemanticsLabel('Comments').last);
+    await pumpFrames(tester);
+    await tester.tap(find.text('Show 1 resolved'));
+    await pumpFrames(tester);
+    // Folded to one line while it's resolved: a tap opens it.
+    await tester.tap(find.textContaining('Resolved').last);
+    await pumpFrames(tester);
+    await tester.tap(find.text('Reply').last);
+    await pumpFrames(tester);
+    expect(find.text('Replying reopens this.'), findsOneWidget);
+    expect(tester.takeException(), isNull);
     semantics.dispose();
   });
 
@@ -291,12 +312,106 @@ void main() {
     final harness = await essay(tester, threads: [_thread(draft: true)]);
     await tester.tap(find.bySemanticsLabel('1 comment'));
     await pumpFrames(tester);
-    expect(find.text('Comments'), findsWidgets);
+    expect(
+      find.descendant(
+        of: find.byType(PhoneSheet),
+        matching: find.text('1 comment'),
+      ),
+      findsOneWidget,
+    );
     expect(find.text('Lead with this.'), findsOneWidget);
     await tester.tap(find.text('Send 1 comment to Builder'));
     await pumpFrames(tester);
     expect(sent(harness, (m) => m.hasSendComments()), hasLength(1));
     semantics.dispose();
+  });
+
+  testWidgets('the count says what\'s new, and the sheet\'s title row how '
+      'many and Show resolved', (tester) async {
+    final semantics = tester.ensureSemantics();
+    final replied = _thread()
+      ..comments.add(
+        ThreadComment(
+          id: 'c2',
+          authorAgentId: 'a1',
+          body: 'Done, it leads now.',
+          unseen: true,
+        ),
+      );
+    final resolved = _thread()
+      ..id = 't2'
+      ..status = ThreadStatus.THREAD_STATUS_RESOLVED
+      ..comments[0].id = 'c3';
+    await essay(tester, threads: [replied, resolved]);
+    // One shown (the resolved one hidden), with one reply not seen yet.
+    expect(find.bySemanticsLabel('1 comment, 1 new'), findsOneWidget);
+    expect(find.text('1 · 1 new'), findsOneWidget);
+    await tester.tap(find.bySemanticsLabel('1 comment, 1 new'));
+    await pumpFrames(tester);
+    final sheet = find.byType(PhoneSheet);
+    Finder inSheet(String text) =>
+        find.descendant(of: sheet, matching: find.text(text));
+    expect(inSheet('1 comment'), findsOneWidget);
+    // In the title's row, a finger tall, not at the list's foot.
+    final show = inSheet('Show 1 resolved');
+    expect(show, findsOneWidget);
+    expect(
+      (tester.getCenter(show).dy - tester.getCenter(inSheet('1 comment')).dy)
+          .abs(),
+      lessThan(4),
+    );
+    expect(
+      tester
+          .getSize(
+            find
+                .ancestor(of: show, matching: find.byType(ConstrainedBox))
+                .first,
+          )
+          .height,
+      greaterThanOrEqualTo(44),
+    );
+    await tester.tap(show);
+    await pumpFrames(tester);
+    expect(inSheet('2 comments'), findsOneWidget);
+    expect(inSheet('Hide resolved'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    semantics.dispose();
+  });
+
+  testWidgets("on an iPad's wide margin, a comment's Edit and Delete are a "
+      "finger's size", (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final thread = _thread();
+    thread.comments.first.createdMs = Int64(
+      DateTime.now().millisecondsSinceEpoch,
+    );
+    final harness = Harness(snapshot(layout: beside('text', '/w/essay.md')));
+    harness.backend.files['/w/essay.md'] = _file('/w/essay.md', _essay);
+    // Wide enough for the cards beside the text, beside the conversation.
+    await harness.show(tester, size: const Size(2000, 1032));
+    await pumpFrames(tester);
+    harness.backend.threads.apply(
+      ThreadList(path: '/w/essay.md', versionSha256: 'v1', threads: [thread]),
+    );
+    await pumpFrames(tester);
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.text('Lead with this.'));
+    await pumpFrames(tester);
+    for (final label in ['Edit', 'Delete']) {
+      final size = tester.getSize(
+        find
+            .ancestor(
+              of: find.text(label),
+              matching: find.byType(ConstrainedBox),
+            )
+            .first,
+      );
+      expect(size.height, greaterThanOrEqualTo(44), reason: label);
+      expect(size.width, greaterThanOrEqualTo(44), reason: label);
+    }
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('the Mac keeps its popover and its header', (tester) async {

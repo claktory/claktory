@@ -132,6 +132,7 @@ class _FailingTunnels implements Tunnels {
     required String endpointId,
     required List<String> relays,
     List<String> addresses = const [],
+    String lookup = '',
   }) async => throw const TunnelOpenFailure('no network');
 
   @override
@@ -154,6 +155,7 @@ class FakeTunnels implements Tunnels {
     required String endpointId,
     required List<String> relays,
     List<String> addresses = const [],
+    String lookup = '',
   }) async {
     opened.add((deviceKey, endpointId, relays));
     this.addresses.add(addresses);
@@ -181,6 +183,7 @@ class _TunnelsInTurn extends FakeTunnels {
     required String endpointId,
     required List<String> relays,
     List<String> addresses = const [],
+    String lookup = '',
   }) async {
     await super.open(
       deviceKey: deviceKey,
@@ -204,6 +207,7 @@ class _SlowTunnels extends FakeTunnels {
     required String endpointId,
     required List<String> relays,
     List<String> addresses = const [],
+    String lookup = '',
   }) async {
     final tunnel = await super.open(
       deviceKey: deviceKey,

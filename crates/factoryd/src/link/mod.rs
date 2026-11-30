@@ -1,7 +1,8 @@
 //! Links between Claktories (`claktory-link/1`): requests signed by the
 //! identity asking, served by the Claktory they're sent to, which checks
 //! them itself (`claktory_link::envelope`). One request and one response
-//! per stream.
+//! per stream, or for a follow (`Streamed`), one request and a response
+//! frame for each thing that happens, until either end stops.
 //!
 //! - **Who gets in.** Only endpoints this Claktory trusts (`Trust`): the
 //!   gate turns every other key away right after the handshake, before a
@@ -34,10 +35,13 @@ use iroh::endpoint::{Connection, RecvStream, SendStream};
 use tokio::io::AsyncReadExt;
 
 use crate::factory::Factory;
-use crate::grants::{Decision, Grant, Permission};
+use crate::grants::{Decision, Grant, Permission, RoomAct};
 use crate::locking::lock;
 
 pub use claktory_link::envelope::ALPN;
+
+#[doc(hidden)]
+pub mod follows;
 
 /// How long one request may take to arrive and be answered.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -95,6 +99,20 @@ pub enum Need {
     /// `State::unproven_turn`'s limits. A Claktory that
     /// serves such a method lets every key past its gate.
     Unproven,
+    /// Anyone whose key speaks for them, granted or not: the method answers
+    /// only with what's theirs. The place is this Claktory.
+    Verified,
+}
+
+/// What else a method asks of where it's served and how it's asked.
+#[derive(Clone, Copy, Default)]
+pub struct Terms {
+    /// Served only while this says so; answered `unknown_method` otherwise.
+    pub when: Option<fn(&Factory) -> bool>,
+    /// A person's device must name a key its answer is sealed to
+    /// (`claktory_link::seal`), and be one the organization lists for
+    /// that person.
+    pub sealed_for_devices: bool,
 }
 
 /// A method as it's served: what it needs, and the method.
@@ -111,6 +129,22 @@ impl Served {
         let place: Where = Arc::new(|factory: &Factory, _: &[u8]| this_place(factory));
         Served { need: Need::Grant(permission, place), method }
     }
+}
+
+type Opening = Pin<Box<dyn Future<Output = Result<Stream, Refusal>> + Send>>;
+
+/// A method that answers with a stream of frames (a follow): given who
+/// called, the key that signed, where it acts (as checked) and the body,
+/// the stream.
+pub type Streamed = Arc<dyn Fn(Arc<Factory>, Caller, Key, Place, Vec<u8>) -> Opening + Send + Sync>;
+
+/// A stream's frames (JSON): the first, then each that comes on `frames`
+/// until it closes. `open` is held while the stream is, and dropped when
+/// either end stops it.
+pub struct Stream {
+    pub first: Vec<u8>,
+    pub frames: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    pub open: Box<dyn Send>,
 }
 
 fn this_place(factory: &Factory) -> Result<Place, Refusal> {
@@ -195,6 +229,12 @@ pub(crate) struct State {
     key: std::sync::OnceLock<SigningKey>,
     trust: Mutex<Trust>,
     methods: Mutex<HashMap<String, Served>>,
+    terms: Mutex<HashMap<String, Terms>>,
+    streams: Mutex<HashMap<String, (Need, Streamed)>>,
+    /// The rooms followed here (`crate::rooms::live`).
+    rooms: crate::rooms::live::Live,
+    /// Follows carried for this Claktory's devices, by device.
+    carried_follows: follows::Counts,
     replays: Mutex<Replays>,
     /// What each device may still have carried now.
     carried: Mutex<Buckets>,
@@ -304,6 +344,15 @@ impl State {
         lock(&self.trust).devices.contains_key(device)
     }
 
+    /// The rooms followed here.
+    pub(crate) fn rooms(&self) -> &crate::rooms::live::Live {
+        &self.rooms
+    }
+
+    pub(crate) fn carried_follows(&self) -> &follows::Counts {
+        &self.carried_follows
+    }
+
     /// Whether the organization revoked `device`.
     pub(crate) fn revoked(&self, device: &Key) -> bool {
         lock(&self.trust).revoked_devices.contains(device)
@@ -329,11 +378,30 @@ impl std::fmt::Debug for State {
 pub fn set_trust(factory: &Arc<Factory>, trust: Trust) {
     *lock(&factory.links.trust) = trust;
     factory.links_trust_changed();
+    crate::rooms::trust_changed(factory);
 }
 
 /// Serves `served` as `name` from now on.
 pub fn serve_method(factory: &Factory, name: &str, served: Served) {
     lock(&factory.links.methods).insert(name.to_owned(), served);
+}
+
+/// Serves `served` as `name` from now on, on `terms`.
+pub fn serve_method_on(factory: &Factory, name: &str, served: Served, terms: Terms) {
+    lock(&factory.links.terms).insert(name.to_owned(), terms);
+    serve_method(factory, name, served);
+}
+
+/// Serves `streamed` as `name` from now on, for a caller with `need`, on
+/// `terms`: it answers with a stream of frames.
+pub fn serve_stream_on(factory: &Factory, name: &str, need: Need, streamed: Streamed, terms: Terms) {
+    lock(&factory.links.terms).insert(name.to_owned(), terms);
+    lock(&factory.links.streams).insert(name.to_owned(), (need, streamed));
+}
+
+/// The organization this Claktory trusts, its key.
+pub(crate) fn organization(factory: &Factory) -> Option<Key> {
+    lock(&factory.links.trust).org
 }
 
 /// The organization's relays and lookup, as its directory gives them, for
@@ -368,6 +436,18 @@ pub(crate) fn listed_person(factory: &Factory, device: &Key) -> Option<Principal
     let trust = lock(&factory.links.trust);
     let listing = trust.devices.get(device)?;
     Principal::org_person(&listing.email, trust.org?).ok()
+}
+
+/// Whether the organization's people are known here: a people document
+/// in force that lists someone.
+pub(crate) fn lists_people(factory: &Factory) -> bool {
+    !lock(&factory.links.trust).people.is_empty()
+}
+
+/// The Google account (`sub`) the organization pins `email` to now; None
+/// for one it doesn't list.
+pub(crate) fn pinned_sub(factory: &Factory, email: &str) -> Option<String> {
+    lock(&factory.links.trust).people.get(email).cloned()
 }
 
 /// Whose device `device` is, by the pass it shows: its person, as
@@ -425,11 +505,18 @@ pub(crate) async fn serve(connection: Connection, factory: Weak<Factory>) {
         }
         let reading = reading.clone();
         tokio::spawn(async move {
-            let Ok(_reading) = reading.acquire_owned().await else { return };
-            if let Err(error) = tokio::time::timeout(PATIENCE, answer(strong, peer, send, receive))
+            let Ok(reading) = reading.acquire_owned().await else { return };
+            let answered = tokio::time::timeout(PATIENCE, answer(strong, peer, send, receive))
                 .await
-                .unwrap_or(Err(std::io::ErrorKind::TimedOut.into()))
-            {
+                .unwrap_or(Err(std::io::ErrorKind::TimedOut.into()));
+            // A stream holds no turn to read: its caller's own limits bound it.
+            drop(reading);
+            let answered = match answered {
+                Ok(Some(streaming)) => streaming.run().await,
+                Ok(None) => Ok(()),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = answered {
                 tracing::debug!(%error, "a link request failed");
             }
         });
@@ -461,8 +548,70 @@ async fn write_frame(send: &mut SendStream, frame: &Frame) -> std::io::Result<()
     Ok(())
 }
 
-/// One request, brought by the endpoint `peer`: checked, served, answered.
-async fn answer(factory: Arc<Factory>, peer: Key, mut send: SendStream, mut receive: RecvStream) -> std::io::Result<()> {
+/// A stream's last frame, when this end ends it.
+const END: &[u8] = br#"{"end":true}"#;
+
+enum Stop {
+    Ended,
+    Stopped,
+}
+
+/// A stream being answered: each frame signed as an answer to the request
+/// that opened it, sealed for its number when the request named a seal.
+struct Streaming {
+    send: SendStream,
+    stream: Stream,
+    key: SigningKey,
+    me: String,
+    id: String,
+    seal: String,
+}
+
+impl Streaming {
+    fn frame(&self, number: u64, body: &[u8]) -> Frame {
+        if self.seal.is_empty() {
+            return Response::sign(&self.key, &self.me, &self.id, Status::Ok, "", "", body, now());
+        }
+        match claktory_link::seal::seal(&self.seal, &self.id, number, body) {
+            Ok(sealed) => Response::sign_sealed(&self.key, &self.me, &self.id, Status::Ok, &sealed, now()),
+            Err(_) => Response::sign(&self.key, &self.me, &self.id, Status::Refused, "bad_request", "", b"{}", now()),
+        }
+    }
+
+    /// Sends the first frame and each after it until the stream closes or
+    /// the asker stops reading.
+    async fn run(mut self) -> std::io::Result<()> {
+        let first = std::mem::take(&mut self.stream.first);
+        let first = self.frame(0, &first);
+        self.send.write_all(&first.encode()).await?;
+        let mut number = 0;
+        loop {
+            let body = tokio::select! {
+                body = self.stream.frames.recv() => body.ok_or(Stop::Ended),
+                _ = self.send.stopped() => Err(Stop::Stopped),
+            };
+            // One that ends here says so in a last frame of its own, so a cut
+            // stream can't pass for an ended one.
+            let body = match body {
+                Ok(body) => body,
+                Err(Stop::Ended) => END.to_vec(),
+                Err(Stop::Stopped) => break,
+            };
+            number += 1;
+            let frame = self.frame(number, &body);
+            self.send.write_all(&frame.encode()).await?;
+            if body == END {
+                break;
+            }
+        }
+        let _ = self.send.finish();
+        Ok(())
+    }
+}
+
+/// One request, brought by the endpoint `peer`: checked, served, answered;
+/// a stream, once opened, to run on.
+async fn answer(factory: Arc<Factory>, peer: Key, mut send: SendStream, mut receive: RecvStream) -> std::io::Result<Option<Streaming>> {
     let Some(key) = own_key(&factory) else { return Err(std::io::Error::other("no endpoint key")) };
     let here = claktory_link::signed::public(&key);
     let me = own_principal(&factory, &key).to_string();
@@ -470,9 +619,17 @@ async fn answer(factory: Arc<Factory>, peer: Key, mut send: SendStream, mut rece
         Ok(body) => Response::sign(&key, &me, id, Status::Ok, "", "", &body, now()),
         Err(refusal) => Response::sign(&key, &me, id, refusal.status, &refusal.code, &refusal.message, b"{}", now()),
     };
+    // An answer to a request that names a seal key goes sealed to it.
+    let reply_sealed = |id: &str, seal: &str, outcome: Result<Vec<u8>, Refusal>| match outcome {
+        Ok(body) if !seal.is_empty() => match claktory_link::seal::seal(seal, id, 0, &body) {
+            Ok(sealed) => Response::sign_sealed(&key, &me, id, Status::Ok, &sealed, now()),
+            Err(_) => reply(id, Err(Refusal::refused("bad_request", ""))),
+        },
+        outcome => reply(id, outcome),
+    };
     let frame = match read_frame(&mut receive).await? {
         Ok(frame) => frame,
-        Err(problem) => return write_frame(&mut send, &reply("", Err(Refusal::refused(problem.code(), "")))).await,
+        Err(problem) => return write_frame(&mut send, &reply("", Err(Refusal::refused(problem.code(), "")))).await.map(|()| None),
     };
     // The id a refusal answers: what the header says, whether or not the
     // rest of it checks out.
@@ -484,11 +641,14 @@ async fn answer(factory: Arc<Factory>, peer: Key, mut send: SendStream, mut rece
     let refuse = |problem: Problem| Err(Refusal::refused(problem.code(), ""));
     let checked = match Request::check(frame, &here, now()) {
         Ok(checked) => checked,
-        Err(problem) => return write_frame(&mut send, &reply(&said_id, refuse(problem))).await,
+        Err(problem) => return write_frame(&mut send, &reply(&said_id, refuse(problem))).await.map(|()| None),
     };
     let id = checked.header().id.clone();
+    let seal = checked.header().seal.clone();
+    let signer = *checked.key();
     let header = checked.header();
     let caller = lock(&factory.links.trust).speaks_for(&header.from, checked.key(), &header.creds, now());
+    let caller = caller.and_then(|caller| sealed_as_asked(&factory, &header.method, &seal, checked.key(), caller));
     let unproven = lock(&factory.links.methods).get(&header.method).is_some_and(|served| matches!(served.need, Need::Unproven));
     let outcome = match caller {
         // Nothing of it is remembered: what it asks must be good once only
@@ -513,24 +673,76 @@ async fn answer(factory: Arc<Factory>, peer: Key, mut send: SendStream, mut rece
             let taken = lock(&factory.links.replays).take(&peer, checked, now());
             match taken {
                 Err(problem) => refuse(problem),
-                Ok(request) => dispatch(factory.clone(), caller, &request.header.method, request.body).await,
+                Ok(request) => {
+                    let streamed = lock(&factory.links.streams).get(&request.header.method).cloned();
+                    match streamed {
+                        None => dispatch(factory.clone(), caller, &request.header.method, request.body).await,
+                        Some((need, streamed)) => match admit(&factory, &caller, &request.header.method, &need, &request.body) {
+                            Err(refusal) => Err(refusal),
+                            Ok(place) => match streamed(factory.clone(), caller, signer, place, request.body).await {
+                                Err(refusal) => Err(refusal),
+                                Ok(stream) => return Ok(Some(Streaming { send, stream, key: key.clone(), me: me.clone(), id, seal })),
+                            },
+                        },
+                    }
+                }
             }
         }
     };
-    write_frame(&mut send, &reply(&id, outcome)).await
+    write_frame(&mut send, &reply_sealed(&id, &seal, outcome)).await.map(|()| None)
+}
+
+/// `caller`, if the method's terms take how it asked: a person's device
+/// that must have its answer sealed names a key (`seal`), and only a
+/// device the organization lists for that person may (M13-5).
+fn sealed_as_asked(factory: &Factory, method: &str, seal: &str, key: &Key, caller: Caller) -> Result<Caller, &'static str> {
+    let terms = lock(&factory.links.terms).get(method).copied().unwrap_or_default();
+    let served = terms.when.is_none_or(|when| when(factory));
+    if caller.device.is_none() || !served || (seal.is_empty() && !terms.sealed_for_devices) {
+        return Ok(caller);
+    }
+    if seal.is_empty() {
+        return Err("bad_request");
+    }
+    let trust = lock(&factory.links.trust);
+    let listed = trust.devices.get(key).zip(trust.org).and_then(|(listing, org)| Principal::org_person(&listing.email, org).ok());
+    if listed.as_ref() != Some(&caller.principal) {
+        return Err("bad_credentials");
+    }
+    Ok(caller)
 }
 
 /// Runs the method `name` for `caller`, once its grants allow what the
 /// method needs where it acts.
 async fn dispatch(factory: Arc<Factory>, caller: Caller, name: &str, body: Vec<u8>) -> Result<Vec<u8>, Refusal> {
     let served = lock(&factory.links.methods).get(name).cloned();
-    let Some(served) = served else { return Err(Refusal::refused("unknown_method", "This Claktory doesn't serve that.")) };
+    let Some(served) = served else { return Err(unknown_method()) };
+    let place = admit(&factory, &caller, name, &served.need, &body)?;
+    (served.method)(factory, caller, place, body).await
+}
+
+fn unknown_method() -> Refusal {
+    Refusal::refused("unknown_method", "This Claktory doesn't serve that.")
+}
+
+/// Where the method `name` acts for `caller`, once it's served now and the
+/// caller has what it needs there.
+fn admit(factory: &Factory, caller: &Caller, name: &str, need: &Need, body: &[u8]) -> Result<Place, Refusal> {
+    let when = lock(&factory.links.terms).get(name).and_then(|terms| terms.when);
+    if when.is_some_and(|when| !when(factory)) {
+        return Err(unknown_method());
+    }
     let not_granted = || Refusal::refused("not_granted", crate::grants::not_granted().1);
-    let place = match &served.need {
+    let place = match need {
         Need::Grant(permission, place) => {
-            let place = place(&factory, &body)?;
-            match crate::grants::caller_may(&factory, &caller.principal, *permission, &place) {
+            let place = place(factory, body)?;
+            match crate::grants::caller_may(factory, &caller.principal, *permission, &place) {
                 Decision::Allowed => place,
+                // A room one isn't in reads as one that isn't there.
+                Decision::NotGranted if matches!(place, Place::Room { .. }) => {
+                    let member = crate::grants::caller_may(factory, &caller.principal, Permission::Room(RoomAct::Read), &place);
+                    return Err(if member == Decision::Allowed { not_granted() } else { crate::rooms::no_room() });
+                }
                 Decision::NotGranted => return Err(not_granted()),
             }
         }
@@ -539,12 +751,12 @@ async fn dispatch(factory: Arc<Factory>, caller: Caller, name: &str, body: Vec<u
             _ => return Err(not_granted()),
         },
         Need::Organization => match &caller.principal {
-            Principal::Organization(_) => this_place(&factory)?,
+            Principal::Organization(_) => this_place(factory)?,
             _ => return Err(not_granted()),
         },
-        Need::Unproven => this_place(&factory)?,
+        Need::Unproven | Need::Verified => this_place(factory)?,
     };
-    (served.method)(factory, caller, place, body).await
+    Ok(place)
 }
 
 /// Why a call to another Claktory didn't get an answer.
@@ -632,10 +844,28 @@ pub(crate) async fn carry(
     device_endpoint: &str,
     request: v1::LinkRequest,
 ) -> Result<Vec<u8>, (v1::ErrorCode, String)> {
+    let carried = carried(factory, device_endpoint, &request.target, &request.frame)?;
+    match exchange(factory, carried.target, &carried.relays, &carried.addresses, &carried.frame).await {
+        Ok(answer) => Ok(answer.encode()),
+        Err(error) => Err((v1::ErrorCode::Unreachable, format!("That Claktory can't be reached now: {error}."))),
+    }
+}
+
+/// A device's request, checked to be carried.
+pub(crate) struct Carried {
+    pub(crate) device: Key,
+    pub(crate) target: Key,
+    pub(crate) frame: Frame,
+    pub(crate) relays: Vec<String>,
+    pub(crate) addresses: Vec<String>,
+}
+
+/// What `carry` checks of a device's request (`frame`, for `target`).
+pub(crate) fn carried(factory: &Factory, device_endpoint: &str, target: &str, frame: &[u8]) -> Result<Carried, (v1::ErrorCode, String)> {
     let invalid = |why: &str| (v1::ErrorCode::InvalidRequest, why.to_owned());
     let device = Key::from_hex(device_endpoint)
         .ok_or_else(|| invalid("Only a device connected through the tunnel sends requests to other Claktories."))?;
-    let frame = Frame::decode(&request.frame).map_err(|_| invalid("That isn't a request to another Claktory."))?;
+    let frame = Frame::decode(frame).map_err(|_| invalid("That isn't a request to another Claktory."))?;
     let header: envelope::RequestHeader =
         serde_json::from_slice(&frame.header).map_err(|_| invalid("That isn't a request to another Claktory."))?;
     if Key::from_b64(&header.key) != Some(device) {
@@ -644,9 +874,8 @@ pub(crate) async fn carry(
     if !factory.links.may_carry(device) {
         return Err((v1::ErrorCode::RateLimited, "Too many requests to other Claktories at once. Try again in a moment.".to_owned()));
     }
-    let target = Key::from_hex(&request.target)
-        .filter(|target| target.hex() == header.to)
-        .ok_or_else(|| invalid("The request is for another Claktory."))?;
+    let target =
+        Key::from_hex(target).filter(|target| target.hex() == header.to).ok_or_else(|| invalid("The request is for another Claktory."))?;
     let (relays, addresses) = {
         let trust = lock(&factory.links.trust);
         if !trust.claktories.contains(&target) {
@@ -654,9 +883,36 @@ pub(crate) async fn carry(
         }
         (trust.relays.clone(), trust.addresses.get(&target).cloned().unwrap_or_default())
     };
-    match exchange(factory, target, &relays, &addresses, &frame).await {
-        Ok(answer) => Ok(answer.encode()),
-        Err(error) => Err((v1::ErrorCode::Unreachable, format!("That Claktory can't be reached now: {error}."))),
+    Ok(Carried { device, target, frame, relays, addresses })
+}
+
+/// Opens a stream to `to` and sends `frame` on it: what it answers on.
+pub(crate) async fn open_stream(
+    factory: &Arc<Factory>,
+    to: Key,
+    relays: &[String],
+    addresses: &[String],
+    frame: &Frame,
+) -> Result<RecvStream, CallError> {
+    let connection = crate::iroh_link::dial(factory, &to.hex(), ALPN, relays, addresses, PATIENCE)
+        .await
+        .map_err(|error| CallError::Unreachable(error.to_string()))?;
+    let opened = async {
+        let (mut send, receive) = connection.open_bi().await.map_err(std::io::Error::other)?;
+        write_frame(&mut send, frame).await?;
+        Ok::<_, std::io::Error>(receive)
+    };
+    let opened = tokio::time::timeout(PATIENCE, opened).await.map_err(|_| CallError::Unreachable("it didn't answer".to_owned()))?;
+    opened.map_err(|error| CallError::Unreachable(error.to_string()))
+}
+
+/// The next frame on a stream `open_stream` opened: None once it ends.
+pub(crate) async fn next_frame(receive: &mut RecvStream) -> Result<Option<Frame>, CallError> {
+    match read_frame(receive).await {
+        Ok(Ok(frame)) => Ok(Some(frame)),
+        Ok(Err(_)) => Err(CallError::BadAnswer),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+        Err(error) => Err(CallError::Unreachable(error.to_string())),
     }
 }
 
@@ -673,6 +929,14 @@ pub async fn call_as_for_tests(
     body: &[u8],
 ) -> Result<Response, CallError> {
     call_as(factory, key, from, Destination { to, relays: &[], addresses }, method, body).await
+}
+
+/// Tests: runs the method `name` for `caller` as a request that reached
+/// this Claktory would, its terms and grants checked first.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub async fn dispatch_for_tests(factory: &Arc<Factory>, caller: Caller, name: &str, body: &[u8]) -> Result<Vec<u8>, Refusal> {
+    dispatch(factory.clone(), caller, name, body.to_vec()).await
 }
 
 /// Tests: `carry`, as a device connected with `device_endpoint`.

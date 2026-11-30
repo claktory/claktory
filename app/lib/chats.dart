@@ -1,4 +1,5 @@
 import 'back_to_needs_you.dart' show BackToNeedsYou;
+
 import 'dart:async';
 import 'dart:math' as math;
 
@@ -30,6 +31,7 @@ import 'transcript.dart';
 import 'usage_wait.dart' show UsageSwitchLine, chatAtWork, chatUsageWaitLine;
 import 'voice_keep.dart' show KeptKind;
 import 'voice_session.dart' show voiceOpener;
+import 'windows_caption.dart' show CaptionGap;
 
 /// A chat's color: its glyph, its bar's line and the person's bubbles in
 /// it. Slate, no agent's, since a chat is no one in particular; white text
@@ -509,53 +511,57 @@ class _ChatHeader extends StatelessWidget {
         child: Container(
           height: titleBarHeight,
           padding: const EdgeInsets.only(left: Space.xl, right: Space.m),
-          child: Row(
-            children: [
-              const ChatGlyph(color: chatColor, size: 22),
-              const SizedBox(width: Space.s + 2),
-              Expanded(
-                child: Pressable(
-                  onTap: () => renameChat(context, chat),
-                  builder: (context, hovered) => Align(
-                    alignment: Alignment.centerLeft,
-                    child: Text.rich(
-                      TextSpan(
-                        children: [
-                          TextSpan(
-                            text: chatTitle(chat),
-                            style: type.label.copyWith(
-                              color: palette.text,
-                              fontWeight: FontWeight.w600,
-                              decoration: hovered
-                                  ? TextDecoration.underline
-                                  : null,
-                              decorationColor: palette.textMuted,
+          child: CaptionGap(
+            child: Row(
+              children: [
+                const ChatGlyph(color: chatColor, size: 22),
+                const SizedBox(width: Space.s + 2),
+                Expanded(
+                  child: Pressable(
+                    onTap: () => renameChat(context, chat),
+                    builder: (context, hovered) => Align(
+                      alignment: Alignment.centerLeft,
+                      child: Text.rich(
+                        TextSpan(
+                          children: [
+                            TextSpan(
+                              text: chatTitle(chat),
+                              style: type.label.copyWith(
+                                color: palette.text,
+                                fontWeight: FontWeight.w600,
+                                decoration: hovered
+                                    ? TextDecoration.underline
+                                    : null,
+                                decorationColor: palette.textMuted,
+                              ),
                             ),
-                          ),
-                          TextSpan(
-                            text: '   ${_chatDetails(context, chat)}',
-                            style: type.body.copyWith(color: palette.textMuted),
-                          ),
-                        ],
+                            TextSpan(
+                              text: '   ${_chatDetails(context, chat)}',
+                              style: type.body.copyWith(
+                                color: palette.textMuted,
+                              ),
+                            ),
+                          ],
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                       ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
                     ),
                   ),
                 ),
-              ),
-              const SizedBox(width: Space.m),
-              GlyphButton(
-                label: 'More',
-                active: false,
-                onTap: () => chatActions(context, chat),
-                glyph: (color) => ExtensionGlyph(
-                  icon: 'ellipsis',
-                  name: 'More',
-                  color: color,
+                const SizedBox(width: Space.m),
+                GlyphButton(
+                  label: 'More',
+                  active: false,
+                  onTap: () => chatActions(context, chat),
+                  glyph: (color) => ExtensionGlyph(
+                    icon: 'ellipsis',
+                    name: 'More',
+                    color: color,
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),

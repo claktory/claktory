@@ -338,6 +338,7 @@ impl Models for Registry {
                         credit: None,
                         fable_exhausted_until: i64::try_from(account.fable_exhausted_until).unwrap_or(0),
                         fable_in_use: account.fable_in_use,
+                        signed_in_email: account.email,
                     });
                 }
                 providers.push(v1::Provider {

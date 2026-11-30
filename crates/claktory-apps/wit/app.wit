@@ -8,8 +8,9 @@
 /// Versions: 1.1 adds `push-view`, the `views` interface and data
 /// (`data-sources`, `data-query`), and since Claktory 0.1.28 `caller-info`
 /// and `emit-to`, which older Claktories don't have: an app that imports
-/// them doesn't start there. An app built for 1.0 (world `app`, manifest
-/// world "claktory:app@1") runs unchanged.
+/// them doesn't start there. 1.2 adds world `app-with-org`, for the apps
+/// that hold a role in an organization. An app built for 1.0 (world `app`,
+/// manifest world "claktory:app@1") or 1.1 runs unchanged.
 ///
 /// Besides `host`, the host provides WASI 0.2's `wasi:http/outgoing-handler`
 /// and `wasi:http/types` (requests to hosts the manifest doesn't name fail
@@ -17,7 +18,7 @@
 /// and `wasi:cli` as Rust's wasm32-wasip2 standard library uses them: no
 /// environment, arguments, stdin or preopened folders, and stdout and stderr
 /// go nowhere (use `log`).
-package claktory:app@1.1.0;
+package claktory:app@1.2.0;
 
 interface types {
   /// What a tool call answers: text for the agent, optional JSON data, and
@@ -49,10 +50,9 @@ interface types {
   }
 
   /// Since Claktory 0.1.28. The agent calling a tool: its id, its
-  /// project's id (none in the workspace), whether it's an admin agent
-  /// (which sees every project), and whether it has read outside content
-  /// (a web page, or a pipe from another Claktory) since its conversation
-  /// started afresh, so what it asks may be someone else's words.
+  /// project's id (none in the workspace) and whether it's an admin agent
+  /// (which sees every project). `tainted` is always false: reading
+  /// outside content no longer marks an agent.
   record caller {
     id: string,
     project: option<string>,
@@ -202,4 +202,20 @@ world app {
 world app-with-views {
   include app;
   export views;
+}
+
+/// Since 1.2. An app that holds a role in its organization (manifest
+/// world "claktory:app@1.2" and an `[org]` table): the org app or the
+/// member app, of Claktory's own tier only. It reaches the organization's
+/// documents through `claktory:org/org`, each use checked against the
+/// grants of whoever drives the call.
+world app-with-org {
+  include app-with-views;
+  import claktory:org/org@1.0.0;
+
+  /// A document in force here changed: `topic` for `scope`, now at
+  /// `version`. Called once per open surface of the app, driven by the
+  /// person the surface belongs to, for reads only; pushes during it go to
+  /// `surface` alone.
+  export on-document: func(surface: string, topic: string, scope: string, version: u64);
 }

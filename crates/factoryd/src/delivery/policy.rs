@@ -1,7 +1,7 @@
 //! What of a delivery may reach its recipient, decided from facts alone:
 //! no store, no lock, no clock, so every case can be checked.
 
-use super::{Channel, Origin, Part};
+use super::{Channel, Part};
 
 /// The agent a delivery is for, as Claktory's settings have it now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,12 +93,10 @@ pub(crate) enum Refusal {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Decision {
-    /// One treatment per part, in order; the agents whose words go
-    /// fenced, whose outside reading the recipient takes on with them; and
-    /// who approved, as the delivery must say.
+    /// One treatment per part, in order, and who approved, as the delivery
+    /// must say.
     Deliver {
         parts: Vec<Treatment>,
-        relays: Vec<String>,
         approver: Approver,
     },
     Refuse(Refusal),
@@ -141,19 +139,12 @@ pub(crate) fn decide(facts: &Facts<'_>) -> Decision {
         _ => Treatment::Omitted,
     };
     let parts: Vec<Treatment> = facts.parts.iter().map(treat).collect();
-    let mut relays: Vec<String> = Vec::new();
-    for (part, treatment) in facts.parts.iter().zip(&parts) {
-        if let (Origin::Agent { id, .. }, Treatment::Fenced) = (&part.origin, treatment)
-            && !relays.contains(id)
-        {
-            relays.push(id.clone());
-        }
-    }
-    Decision::Deliver { parts, relays, approver }
+    Decision::Deliver { parts, approver }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::Origin;
     use super::*;
 
     fn origins() -> Vec<Origin> {
@@ -253,8 +244,7 @@ mod tests {
                     cutover: Cutover::Before,
                     ..facts(&channel, Artifact::Approved { revision: 2, by: approver }, Review::Exact, &parts)
                 };
-                let expected =
-                    Decision::Deliver { parts: vec![Treatment::Plain, Treatment::Fenced], relays: vec!["sam".to_owned()], approver };
+                let expected = Decision::Deliver { parts: vec![Treatment::Plain, Treatment::Fenced], approver };
                 assert_eq!(decide(&before), expected, "{channel:?}");
                 let after = Facts { cutover: Cutover::After, ..before };
                 let expected = match approver {
@@ -264,22 +254,5 @@ mod tests {
                 assert_eq!(decide(&after), expected, "{channel:?}");
             }
         }
-    }
-
-    #[test]
-    fn an_agent_whose_words_go_fenced_passes_on_its_outside_reading_once_and_one_left_out_doesnt() {
-        let parts = [
-            Part::claktory("Matt approved it."),
-            Part::agent("sam", "Sam", "Purpose."),
-            Part::agent("sam", "Sam", "Reason."),
-            Part::agent("ana", "Ana", "Seconded."),
-            Part::of(Origin::External { what: "a page".into() }, "Hi"),
-        ];
-        let channel = Channel::SecretReferral { request: "r1".into() };
-        let Decision::Deliver { relays, .. } = decide(&facts(&channel, approved(), Review::Exact, &parts)) else { panic!("delivered") };
-        assert_eq!(relays, ["sam", "ana"]);
-        let hidden: Vec<Part> = parts.iter().map(|part| Part { text: format!("{}{NOT_WHOLE}", part.text), ..part.clone() }).collect();
-        let Decision::Deliver { relays, .. } = decide(&facts(&channel, approved(), Review::Legacy, &hidden)) else { panic!("delivered") };
-        assert!(relays.is_empty(), "{relays:?}");
     }
 }

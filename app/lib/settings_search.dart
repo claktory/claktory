@@ -17,7 +17,10 @@ SettingsPlace settingsPlaceOf(String place) {
   final at = place.indexOf('#');
   final section = (at < 0 ? place : place.substring(0, at)).toLowerCase();
   final setting = at < 0 ? '' : place.substring(at + 1);
-  return (section: settingsSectionAliases[section] ?? section, setting: setting);
+  return (
+    section: settingsSectionAliases[section] ?? section,
+    setting: setting,
+  );
 }
 
 /// Section names Settings had before, or that agents may use, for the
@@ -44,8 +47,8 @@ class SettingEntry {
 }
 
 /// What a section gives search: its id and title, the settings in it, and
-/// its own [items] (secret, device, account and report type names), which
-/// lead to its top.
+/// its own [items] (secrets, devices, providers and their accounts,
+/// computers and report types by name), each leading to its own row.
 class SearchableSection {
   const SearchableSection({
     required this.id,
@@ -58,7 +61,7 @@ class SearchableSection {
   final String id;
   final String title;
   final List<SettingEntry> entries;
-  final List<String> items;
+  final List<SettingEntry> items;
 
   /// Words that find the section itself.
   final List<String> words;
@@ -148,12 +151,13 @@ List<SettingsResult> searchSettings(
     for (final item in section.items) {
       consider(
         SettingsResult(
-          label: item,
+          label: item.label,
           section: section.id,
           sectionTitle: section.title,
+          setting: item.id,
         ),
-        item,
-        const [],
+        item.label,
+        item.words,
       );
     }
   }

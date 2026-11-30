@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-use crate::model::{self, CHART_KINDS, COLUMNS, Dashboard, Grid, Panel, Query, Threshold, Viz};
+use crate::model::{self, CHART_KINDS, COLUMNS, Dashboard, Grid, Group, Panel, Query, Threshold, Viz};
 use crate::sql;
 use crate::{DataError, DataSource, Host};
 
@@ -20,6 +20,8 @@ const STACK_BELOW: u32 = 768;
 /// A chart's most rows, downsampled past it; a table's most rows.
 pub const CHART_ROWS: usize = 2_000;
 pub const TABLE_ROWS: usize = 200;
+/// The most rows a board shows.
+pub const GROUP_ROWS: usize = 500;
 /// The most rows of all a view's panels together, so a refresh stays well
 /// under a message's megabyte.
 const VIEW_ROWS: usize = 16_000;
@@ -105,6 +107,14 @@ pub struct Draft {
     pub location: String,
     pub size_min: String,
     pub size_max: String,
+    /// A groups panel's column of sections, its sections as written
+    /// ("critical: Critical, high"), and its cards' columns.
+    pub group_by: String,
+    pub groups: String,
+    pub name: String,
+    pub detail: String,
+    pub badge: String,
+    pub link: String,
 }
 
 impl Default for Draft {
@@ -133,8 +143,42 @@ impl Default for Draft {
             location: String::new(),
             size_min: String::new(),
             size_max: String::new(),
+            group_by: String::new(),
+            groups: String::new(),
+            name: String::new(),
+            detail: String::new(),
+            badge: String::new(),
+            link: String::new(),
         }
     }
+}
+
+/// A groups panel's sections as the editor writes them: one a line, its
+/// value, then ": " and its title where it has one ("critical: Critical").
+pub fn groups_text(groups: &[Group]) -> String {
+    groups
+        .iter()
+        .map(|group| match &group.title {
+            Some(title) => format!("{}: {title}", group.value),
+            None => group.value.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Sections from how the editor writes them; empty lines left out. A value
+/// may hold a colon (agent:ana) and a title a comma or ": ": a line splits
+/// at its first ": ".
+pub fn read_groups(text: &str) -> Vec<Group> {
+    text.lines()
+        .filter_map(|line| {
+            let (value, title) = match line.split_once(": ") {
+                Some((value, title)) => (value.trim(), Some(title.trim()).filter(|title| !title.is_empty())),
+                None => (line.trim(), None),
+            };
+            (!value.is_empty()).then(|| Group { value: value.to_owned(), title: title.map(str::to_owned) })
+        })
+        .collect()
 }
 
 const COLOR_MODE: &str = "value";
@@ -215,6 +259,12 @@ impl Draft {
             location: viz.location.clone().unwrap_or_default(),
             size_min: optional(viz.size_min),
             size_max: optional(viz.size_max),
+            group_by: viz.group_by.clone().unwrap_or_default(),
+            groups: groups_text(&viz.groups),
+            name: viz.name.clone().unwrap_or_default(),
+            detail: viz.detail.clone().unwrap_or_default(),
+            badge: viz.badge.clone().unwrap_or_default(),
+            link: viz.link.clone().unwrap_or_default(),
         }
     }
 
@@ -253,6 +303,12 @@ impl Draft {
             location: text("location").trim().to_owned(),
             size_min: text("size_min").trim().to_owned(),
             size_max: text("size_max").trim().to_owned(),
+            group_by: text("group_by").trim().to_owned(),
+            groups: text("groups").trim().to_owned(),
+            name: text("name").trim().to_owned(),
+            detail: text("detail").trim().to_owned(),
+            badge: text("badge").trim().to_owned(),
+            link: text("link").trim().to_owned(),
         }
     }
 
@@ -266,6 +322,8 @@ impl Draft {
             "min": self.min, "max": self.max, "decimals": self.decimals,
             "reduce": [self.reduce], "thresholds": self.thresholds, "color_mode": [self.color_mode], "graph": self.graph,
             "location": self.location, "size_min": self.size_min, "size_max": self.size_max,
+            "group_by": self.group_by, "groups": self.groups, "name": self.name, "detail": self.detail,
+            "badge": self.badge, "link": self.link,
         })
     }
 
@@ -346,6 +404,16 @@ impl Draft {
             location: optional(&self.location),
             size_min: number(&self.size_min),
             size_max: number(&self.size_max),
+            group_by: optional(&self.group_by),
+            groups: read_groups(&self.groups),
+            name: optional(&self.name),
+            detail: optional(&self.detail),
+            badge: optional(&self.badge),
+            link: optional(&self.link),
+            badge_tone: kept.badge_tone,
+            nest_by: kept.nest_by,
+            nest_title: kept.nest_title,
+            nest_link: kept.nest_link,
         }
     }
 
@@ -367,6 +435,9 @@ impl Draft {
 pub struct Form {
     pub rename: bool,
     pub message: String,
+    /// A new dashboard's work boards to start from: each granted project's
+    /// checklists, (source, label), as they were when the form opened.
+    pub boards: Vec<(String, String)>,
 }
 
 /// What a panel's query came to.
@@ -393,6 +464,26 @@ pub struct Ran {
     pub span: Option<(i64, i64)>,
     /// When it ran.
     pub now: i64,
+    /// Each project's checklists it read: their last change shown (Mark
+    /// seen marks up to it).
+    pub latest: BTreeMap<String, i64>,
+}
+
+/// A project's checklists (`checklist:<project>`, Work Board).
+pub fn is_checklist(source: &str) -> bool {
+    source.starts_with(CHECKLIST_PREFIX)
+}
+
+pub const CHECKLIST_PREFIX: &str = "checklist:";
+
+/// What `$seen` is for each of the dashboard's checklists' sources, kept
+/// as "seen:<source>" beside the values (no `$name` can say it).
+pub fn seen_values(host: &mut impl Host, dashboard: &Dashboard, values: &mut BTreeMap<String, Value>) {
+    let sources: std::collections::BTreeSet<&str> =
+        dashboard.panels.iter().map(|panel| panel.query.source.as_str()).filter(|source| is_checklist(source)).collect();
+    for source in sources {
+        values.insert(format!("seen:{source}"), json!(model::seen(host, &dashboard.id, source).seq));
+    }
 }
 
 /// The range a view shows, as written.
@@ -426,6 +517,15 @@ pub fn query(host: &mut impl Host, query: &Query, values: &BTreeMap<String, Valu
     if !source.granted {
         return Outcome::NotGranted(source.label.clone());
     }
+    let mut own;
+    let values = match values.get(&format!("seen:{asked}")) {
+        Some(seen) => {
+            own = values.clone();
+            own.insert("seen".to_owned(), seen.clone());
+            &own
+        }
+        None => values,
+    };
     let bound = match sql::bind(&query.sql, values) {
         Ok(bound) => bound,
         Err(why) => return Outcome::Failed(why),
@@ -441,7 +541,8 @@ pub fn query(host: &mut impl Host, query: &Query, values: &BTreeMap<String, Valu
 /// Runs a dashboard's variables' and panels' queries for `view`.
 pub fn run(host: &mut impl Host, view: &View, dashboard: &Dashboard, sources: &[DataSource]) -> Ran {
     let now = host.now_ms();
-    let values = values(view, dashboard, now);
+    let mut values = values(view, dashboard, now);
+    seen_values(host, dashboard, &mut values);
     let span = values["from"].as_i64().zip(values["to"].as_i64());
     let nothing_granted = !sources.iter().any(|source| source.granted);
     if nothing_granted {
@@ -468,7 +569,18 @@ pub fn run(host: &mut impl Host, view: &View, dashboard: &Dashboard, sources: &[
         .collect();
     let panels: Vec<Outcome> = dashboard.panels.iter().map(|panel| query(host, &panel.query, &values, sources)).collect();
     let waiting = panels.iter().any(|outcome| matches!(outcome, Outcome::NotGranted(_)));
-    Ran { panels, options, nothing_granted, waiting, span, now }
+    // The last change each project's checklists had as these ran.
+    let mut latest = BTreeMap::new();
+    for panel in &dashboard.panels {
+        let source = panel.query.source.as_str();
+        if !is_checklist(source) || latest.contains_key(source) || !sources.iter().any(|known| known.id == source && known.granted) {
+            continue;
+        }
+        if let Ok(table) = host.data_query(source, "SELECT coalesce(max(seq), 0) FROM transitions", &json!([])) {
+            latest.insert(source.to_owned(), table["rows"][0][0].as_i64().unwrap_or(0));
+        }
+    }
+    Ran { panels, options, nothing_granted, waiting, span, now, latest }
 }
 
 fn cell(value: &Value) -> String {
@@ -655,6 +767,10 @@ fn more_choices(view: &View, scene: &Scene, dashboard: &Dashboard, granted: bool
     });
     if scene.prefs.home.as_deref() != Some(dashboard.id.as_str()) {
         choices.push(Choice { icon: Some(HOME_ICON), ..Choice::new("Make home dashboard", "home_board", json!({}), false) });
+    }
+    // A board of checklists: what's changed since is what comes after this.
+    if !scene.ran.latest.is_empty() {
+        choices.push(Choice::new("Mark as seen", "mark_seen", json!({}), false));
     }
     if scene.boards.len() > 1 {
         let (up, down) = model::can_move(scene.ids, scene.prefs, &dashboard.id);
@@ -849,6 +965,9 @@ pub fn components(view: &View, scene: &Scene) -> Vec<Value> {
         // An ellipsis alone, no words or chevron.
         more.retain(|component| component["id"] != "more_t" && component["id"] != "more_i");
         more.iter_mut().find(|component| component["id"] == "more_c").expect("its child")["children"] = json!(["more_l"]);
+        // Its words for VoiceOver and TalkBack, since it shows none.
+        more.iter_mut().find(|component| component["id"] == "more").expect("the button")["@accessibility"] =
+            json!({"label": "Dashboard actions"});
         more.push(json!({"id": "more_l", "component": "Icon", "name": "ellipsis"}));
         bar.extend(more);
         ids.push("more".into());
@@ -998,6 +1117,14 @@ fn dashboard_form(view: &View, out: &mut Vec<Value>, children: &mut Vec<String>)
     let mut col = vec!["form_name".to_owned()];
     out.push(json!({"id": "form", "component": "Card", "child": "form_col"}));
     out.push(json!({"id": "form_name", "component": "TextField", "label": if form.rename { "Name" } else { "New dashboard's name" }, "value": {"@path": "/form/name"}}));
+    if !form.rename && !form.boards.is_empty() {
+        let options: Vec<Value> = std::iter::once(json!({"label": "Empty", "value": ""}))
+            .chain(form.boards.iter().map(|(source, label)| json!({"label": format!("Work board: {label}"), "value": source})))
+            .collect();
+        out.push(json!({"id": "form_start", "component": "ChoicePicker", "label": "Start with", "options": options,
+            "value": {"@path": "/form/start"}, "variant": "mutuallyExclusive", "displayStyle": "chips"}));
+        col.push("form_start".into());
+    }
     if !form.message.is_empty() {
         out.push(text("form_message", form.message.as_str(), "caption"));
         col.push("form_message".into());
@@ -1006,7 +1133,7 @@ fn dashboard_form(view: &View, out: &mut Vec<Value>, children: &mut Vec<String>)
     out.push(json!({"id": "form_col", "component": "Column", "children": col}));
     out.push(json!({"id": "form_row", "component": "List", "direction": "horizontal", "children": ["form_save", "form_cancel"]}));
     let save = if form.rename { "Save" } else { "Create" };
-    button(out, "form_save", save, "save_board", json!({"name": {"@path": "/form/name"}}), "primary");
+    button(out, "form_save", save, "save_board", json!({"name": {"@path": "/form/name"}, "start": {"@path": "/form/start"}}), "primary");
     button(out, "form_cancel", "Cancel", "cancel_board", json!({}), "borderless");
     children.push("form".into());
 }
@@ -1056,7 +1183,7 @@ fn panel_card(index: usize, panel: &Panel, outcome: &Outcome, editing: bool) -> 
 
 /// Whether `kind` is one Charts draws.
 pub fn drawable(kind: &str) -> bool {
-    kind == "stat" || kind == "table" || kind == "map" || CHART_KINDS.contains(&kind)
+    kind == "stat" || kind == "table" || kind == "map" || kind == "groups" || CHART_KINDS.contains(&kind)
 }
 
 /// A panel's body as `id`, bound to its data at `at`: its Stat, Chart or
@@ -1116,6 +1243,37 @@ pub fn panel_body(id: &str, at: &str, title: &str, viz: &Viz, grid: Grid, outcom
             }
             style(&mut map, viz);
             map
+        }
+        "groups" => {
+            // Its own title as a chart's label, and its height its place's:
+            // its cards scroll inside.
+            let mut groups = json!({"id": id, "component": "Groups", "data": path("data"), "label": title, "height": height(grid)});
+            let mut set = |key: &str, value: &Option<String>| {
+                if let Some(value) = value {
+                    groups[key] = json!(value);
+                }
+            };
+            set("groupBy", &viz.group_by);
+            set("title", &viz.name);
+            set("detail", &viz.detail);
+            set("badge", &viz.badge);
+            set("badgeTone", &viz.badge_tone);
+            set("link", &viz.link);
+            set("nestBy", &viz.nest_by);
+            set("nestTitle", &viz.nest_title);
+            set("nestLink", &viz.nest_link);
+            if !viz.groups.is_empty() {
+                groups["groups"] = Value::Array(
+                    viz.groups
+                        .iter()
+                        .map(|group| match &group.title {
+                            Some(title) => json!({"value": group.value, "title": title}),
+                            None => json!({"value": group.value}),
+                        })
+                        .collect(),
+                );
+            }
+            return vec![groups];
         }
         "table" => {
             // As tall as a chart of its height beside it, as Grafana's table
@@ -1185,6 +1343,8 @@ pub fn panel_data(viz: &Viz, outcome: &Outcome, rows: usize) -> Value {
         Outcome::Table(table) if viz.kind == "table" => json!({"data": truncate(table, TABLE_ROWS.min(rows))}),
         // A sample would leave holes in a grid or a map: the first rows.
         Outcome::Table(table) if viz.kind == "heatmap" || viz.kind == "map" => json!({"data": truncate(table, rows)}),
+        // A board's cards, up to what it shows; it says it was given fewer.
+        Outcome::Table(table) if viz.kind == "groups" => json!({"data": truncate(table, GROUP_ROWS)}),
         Outcome::Table(table) => json!({"data": downsample(table, rows, viz.series_by.as_deref())}),
     }
 }
@@ -1263,7 +1423,7 @@ pub fn downsample(table: &Value, most: usize, series_by: Option<&str>) -> Value 
 
 // ---- The editor ----
 
-const KIND_LABELS: [(&str, &str); 9] = [
+const KIND_LABELS: [(&str, &str); 10] = [
     ("stat", "Number"),
     ("timeseries", "Line"),
     ("bars", "Bars"),
@@ -1273,6 +1433,7 @@ const KIND_LABELS: [(&str, &str); 9] = [
     ("heatmap", "Heatmap"),
     ("map", "World map"),
     ("table", "Table"),
+    ("groups", "Board"),
 ];
 const WIDTHS: [(u32, &str); 5] = [(3, "Quarter"), (4, "Third"), (6, "Half"), (8, "Two thirds"), (12, "Full")];
 /// In Grafana's rows: 144, 296, 372 and 480 points.
@@ -1316,6 +1477,8 @@ pub fn editor_components(editor: &Editor, sources: &[DataSource], kind_open: boo
         "legend": {"@path": "/editor/legend"}, "reduce": {"@path": "/editor/reduce"},
         "thresholds": {"@path": "/editor/thresholds"}, "color_mode": {"@path": "/editor/color_mode"}, "graph": {"@path": "/editor/graph"},
         "location": {"@path": "/editor/location"}, "size_min": {"@path": "/editor/size_min"}, "size_max": {"@path": "/editor/size_max"},
+        "group_by": {"@path": "/editor/group_by"}, "groups": {"@path": "/editor/groups"}, "name": {"@path": "/editor/name"},
+        "detail": {"@path": "/editor/detail"}, "badge": {"@path": "/editor/badge"}, "link": {"@path": "/editor/link"},
     });
     let field = |id: &str, label: &str, key: &str, placeholder: &str, variant: &str| json!({"id": id, "component": "TextField", "label": label, "value": {"@path": format!("/editor/{key}")}, "placeholder": placeholder, "variant": variant});
     let mut sources: Vec<Value> =
@@ -1356,6 +1519,13 @@ pub fn editor_components(editor: &Editor, sources: &[DataSource], kind_open: boo
         json!({"id": "ed_sizes", "component": "Row", "align": "start", "children": ["ed_size_min", "ed_size_max"]}),
         json!({"id": "ed_size_min", "component": "TextField", "label": "Smallest dot", "value": {"@path": "/editor/size_min"}, "placeholder": "2", "variant": "number", "weight": 1}),
         json!({"id": "ed_size_max", "component": "TextField", "label": "Largest dot", "value": {"@path": "/editor/size_max"}, "placeholder": "15", "variant": "number", "weight": 1}),
+        json!({"id": "ed_group_by", "component": "TextField", "label": "Sections by", "value": {"@path": "/editor/group_by"}, "placeholder": "A column's name", "weight": 1}),
+        json!({"id": "ed_groups", "component": "TextField", "label": "Sections", "value": {"@path": "/editor/groups"}, "placeholder": "In the order they come", "variant": "longText", "weight": 1}),
+        json!({"id": "ed_cards", "component": "Row", "align": "start", "children": ["ed_name", "ed_detail", "ed_badge"]}),
+        json!({"id": "ed_name", "component": "TextField", "label": "Card title", "value": {"@path": "/editor/name"}, "placeholder": "The first text column", "weight": 1}),
+        json!({"id": "ed_detail", "component": "TextField", "label": "Detail", "value": {"@path": "/editor/detail"}, "placeholder": "None", "weight": 1}),
+        json!({"id": "ed_badge", "component": "TextField", "label": "Badge", "value": {"@path": "/editor/badge"}, "placeholder": "None", "weight": 1}),
+        json!({"id": "ed_link", "component": "TextField", "label": "Opens", "value": {"@path": "/editor/link"}, "placeholder": "Nothing"}),
     ];
     // Show as: a menu, as Grafana's visualization picker; choosing one
     // draws the settings that kind has, and only those.
@@ -1377,6 +1547,7 @@ pub fn editor_components(editor: &Editor, sources: &[DataSource], kind_open: boo
         "pie" => (&[], &["ed_legend"]),
         "heatmap" => (&[], &["ed_axis", "ed_legend"]),
         "map" => (&[], &["ed_thresholds", "ed_sizes", "ed_axis", "ed_legend"]),
+        "groups" => (&[], &["ed_cards", "ed_link"]),
         _ => (&[], &[]),
     };
     // A number's, a grid's and a map's axis is its decimals alone.
@@ -1392,6 +1563,11 @@ pub fn editor_components(editor: &Editor, sources: &[DataSource], kind_open: boo
             out[at]["children"] = json!(["ed_location", "ed_unit"]);
             let at = find(&mut out, "ed_thresholds");
             out[at]["placeholder"] = json!("Green to red by value");
+        }
+        // Cards in sections: by a column, in the order written.
+        "groups" => {
+            let at = find(&mut out, "ed_columns");
+            out[at]["children"] = json!(["ed_group_by", "ed_groups"]);
         }
         // A grid's rows are its series.
         "heatmap" => {
@@ -1413,17 +1589,23 @@ pub fn editor_components(editor: &Editor, sources: &[DataSource], kind_open: boo
     let shown: Vec<&str> = before.iter().chain(after).copied().collect();
     let style = [
         "ed_reduce", "ed_thresholds", "ed_color_mode", "ed_graph", "ed_line", "ed_fill", "ed_points", "ed_axis", "ed_min", "ed_max", "ed_legend",
-        "ed_sizes", "ed_size_min", "ed_size_max",
+        "ed_sizes", "ed_size_min", "ed_size_max", "ed_cards", "ed_name", "ed_detail", "ed_badge", "ed_link",
     ];
     out.retain(|component| {
         let id = component["id"].as_str().unwrap_or_default();
         let inside = match id {
             "ed_min" | "ed_max" => shown.contains(&"ed_axis") && !decimals_only,
             "ed_size_min" | "ed_size_max" => shown.contains(&"ed_sizes"),
+            "ed_name" | "ed_detail" | "ed_badge" => shown.contains(&"ed_cards"),
             _ => false,
         };
         let map = draft.kind == "map";
-        (!style.contains(&id) || shown.contains(&id) || inside) && (id != "ed_location" || map) && !(map && (id == "ed_x" || id == "ed_series"))
+        let groups = draft.kind == "groups";
+        (!style.contains(&id) || shown.contains(&id) || inside)
+            && (id != "ed_location" || map)
+            && (!matches!(id, "ed_group_by" | "ed_groups") || groups)
+            && !((map || groups) && (id == "ed_x" || id == "ed_series"))
+            && !(groups && id == "ed_unit")
     });
     if let Some(preview) = &editor.preview {
         let viz = draft.viz(None);

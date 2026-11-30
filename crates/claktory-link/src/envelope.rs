@@ -60,6 +60,10 @@ pub struct RequestHeader {
     pub time: i64,
     /// The body's SHA-256, hex.
     pub body: String,
+    /// A key made for this request (`crate::seal`), base64url: the answer,
+    /// and each frame of a stream it opens, are sealed to it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub seal: String,
 }
 
 /// How a request was answered.
@@ -92,6 +96,10 @@ pub struct ResponseHeader {
     /// The serving Claktory's clock, so an asker whose clock is off can tell.
     pub time: i64,
     pub body: String,
+    /// The body is sealed to the request's `seal` key; `body` is the sealed
+    /// bytes' SHA-256.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sealed: bool,
 }
 
 /// A frame as it goes on the wire: its header's bytes, signature and body.
@@ -187,6 +195,23 @@ impl Request {
     /// Claktory `to`, with `id` (16 random bytes) and `time` now.
     #[allow(clippy::too_many_arguments)]
     pub fn sign(key: &SigningKey, from: &str, creds: Vec<String>, to: &Key, method: &str, body: &[u8], id: [u8; 16], time: i64) -> Frame {
+        Request::sign_sealed(key, from, creds, to, method, body, id, time, "")
+    }
+
+    /// As `sign`, naming `seal` (`crate::seal::SealKey::public_b64`), the
+    /// key its answers are sealed to; "" for none.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_sealed(
+        key: &SigningKey,
+        from: &str,
+        creds: Vec<String>,
+        to: &Key,
+        method: &str,
+        body: &[u8],
+        id: [u8; 16],
+        time: i64,
+        seal: &str,
+    ) -> Frame {
         use base64::Engine;
         let header = RequestHeader {
             v: 1,
@@ -198,6 +223,7 @@ impl Request {
             method: method.to_owned(),
             time,
             body: sha256_hex(body),
+            seal: seal.to_owned(),
         };
         let header = serde_json::to_vec(&header).unwrap_or_default();
         let signature = sign(REQUEST, &header, key);
@@ -210,6 +236,9 @@ impl Request {
     pub fn check(frame: Frame, here: &Key, now: i64) -> Result<Checked, Problem> {
         let header: RequestHeader = serde_json::from_slice(&frame.header).map_err(|_| Problem::BadRequest)?;
         if header.v != 1 || header.id.is_empty() || header.id.len() > 64 {
+            return Err(Problem::BadRequest);
+        }
+        if !header.seal.is_empty() && !crate::seal::plain_key(&header.seal) {
             return Err(Problem::BadRequest);
         }
         if header.to != here.hex() {
@@ -271,6 +300,27 @@ impl Response {
         body: &[u8],
         time: i64,
     ) -> Frame {
+        Response::sign_as(key, from, request_id, status, code, message, body, time, false)
+    }
+
+    /// As `sign`, for a body already sealed to the request's `seal` key.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_sealed(key: &SigningKey, from: &str, request_id: &str, status: Status, sealed: &[u8], time: i64) -> Frame {
+        Response::sign_as(key, from, request_id, status, "", "", sealed, time, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sign_as(
+        key: &SigningKey,
+        from: &str,
+        request_id: &str,
+        status: Status,
+        code: &str,
+        message: &str,
+        body: &[u8],
+        time: i64,
+        sealed: bool,
+    ) -> Frame {
         let header = ResponseHeader {
             v: 1,
             re: request_id.to_owned(),
@@ -281,6 +331,7 @@ impl Response {
             message: message.to_owned(),
             time,
             body: sha256_hex(body),
+            sealed,
         };
         let header = serde_json::to_vec(&header).unwrap_or_default();
         let signature = sign(RESPONSE, &header, key);

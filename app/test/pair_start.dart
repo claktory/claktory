@@ -14,14 +14,19 @@ Future<void> pastPairStart(
 }) async {
   if (find.text('Already set up?').evaluate().isEmpty) return;
   final way = find.text(
-    email
-        ? 'Sign in with your email'
-        : paste
-        ? 'Paste code instead'
-        : 'Scan code instead',
+    email ? 'Sign in with your email' : 'Scan or paste a code',
   );
   await tester.ensureVisible(way);
   await pumpFrames(tester);
   await tester.tap(way);
   await pumpFrames(tester);
+  // A phone with a camera opens on it, or on why it's asked for: Paste
+  // code instead from there.
+  final pasteInstead = find.text('Paste code instead');
+  if (paste && pasteInstead.evaluate().isNotEmpty) {
+    await tester.ensureVisible(pasteInstead);
+    await pumpFrames(tester);
+    await tester.tap(pasteInstead);
+    await pumpFrames(tester);
+  }
 }

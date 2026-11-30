@@ -51,6 +51,10 @@ message Frame {
     ViewOpen view_open = 16;
     ViewAction view_action = 17;
     ViewClosed view_closed = 18;
+    // WIT 1.2, an app holding a role in its organization (Load.org_role): a
+    // document in force here changed, for one of its open surfaces. Answered
+    // with Done.
+    OnDocument on_document = 19;
     // ---- host → factoryd ----
     // The answer to Hello.
     Ready ready = 30;
@@ -76,10 +80,15 @@ message Frame {
     GetDataSources get_data_sources = 38;
     // The app runs a query: answered with DataAnswer.
     DataQuery data_query = 39;
+    // An app holding a role uses claktory:org (WIT 1.2): answered with
+    // OrgAnswer. factoryd checks it against whoever drives the call it's
+    // made in (`driven`).
+    OrgAsk org_ask = 40;
     // ---- factoryd → host, answers ----
     SecretValue secret_value = 50;
     DataSourceList data_source_list = 51;
     DataAnswer data_answer = 52;
+    OrgAnswer org_answer = 53;
   }
 }
 
@@ -91,8 +100,9 @@ message Hello {
 message Ready {
   // The host's version, for the log.
   string version = 1;
-  // The WIT worlds it runs: "claktory:app@1", and "claktory:app@1.1" (views)
-  // from hosts that run apps with views.
+  // The WIT worlds it runs: "claktory:app@1", "claktory:app@1.1" (views)
+  // from hosts that run apps with views, and "claktory:app@1.2" (an
+  // organization's role) from hosts that run those.
   repeated string worlds = 2;
 }
 
@@ -112,8 +122,13 @@ message Load {
   uint32 storage_mb = 7;
   // Not empty: call upgrade(upgrade_from) before the next start(), once.
   string upgrade_from = 8;
-  // The WIT world it was built for ("claktory:app@1", "claktory:app@1.1").
+  // The WIT world it was built for ("claktory:app@1", "claktory:app@1.1",
+  // "claktory:app@1.2").
   string world = 9;
+  // The role it holds in its organization: "org" or "member", or empty for
+  // none. Only then does it get claktory:org/org; an app without one that
+  // imports it doesn't load.
+  string org_role = 10;
 }
 
 message Start {
@@ -144,6 +159,9 @@ message Call {
   // Claktory) since its conversation started afresh: what it asks may be
   // someone else's words.
   bool caller_tainted = 7;
+  // Who drives the call, as a token only factoryd can read: the host hands
+  // it back with each OrgAsk and PushView made during the call. 0 for none.
+  uint64 driven = 8;
 }
 
 message Done {
@@ -206,6 +224,8 @@ message ViewOpen {
   string params = 3;
   // Its surface's id, which the app's messages name.
   string surface = 4;
+  // As Call.driven: the person opening it, for reads only.
+  uint64 driven = 5;
 }
 
 message ViewAction {
@@ -213,6 +233,8 @@ message ViewAction {
   string surface = 2;
   // One A2UI v1.0 renderer message, JSON, checked by factoryd.
   string message = 3;
+  // As Call.driven: the person who acted.
+  uint64 driven = 4;
 }
 
 message ViewClosed {
@@ -225,6 +247,8 @@ message PushView {
   string surface = 2;
   // One A2UI v1.0 message, JSON, as the app sent it.
   string message = 3;
+  // The driven call it was pushed in (Call.driven…); 0 outside one.
+  uint64 driven = 4;
 }
 
 message GetDataSources {
@@ -269,4 +293,170 @@ enum DataError {
   DATA_ERROR_UNKNOWN_SOURCE = 2;
   DATA_ERROR_INVALID = 3;
   DATA_ERROR_FAILED = 4;
+}
+
+message OnDocument {
+  string app_id = 1;
+  // The open surface it's for: the call is driven by the one it belongs
+  // to, for reads only, and pushes go to it alone.
+  string surface = 2;
+  // The document that changed, and its version now.
+  string topic = 3;
+  string scope = 4;
+  uint64 version = 5;
+  // As Call.driven.
+  uint64 driven = 6;
+}
+
+message OrgAsk {
+  string app_id = 1;
+  // The driven call it's made in (Call.driven, ViewOpen.driven,
+  // ViewAction.driven, OnDocument.driven); 0 outside one.
+  uint64 driven = 2;
+  // One per function of claktory:org/org.
+  oneof ask {
+    OrgNothing membership = 10;
+    OrgNothing driver = 11;
+    // The permission's name ("org.people.write").
+    string may = 12;
+    OrgRead read = 13;
+    OrgPublish publish = 14;
+    OrgNothing waiting = 15;
+    OrgDecideDevice decide_device = 16;
+    OrgNothing agents = 17;
+    OrgNothing release = 18;
+    OrgNothing door = 19;
+    // A new door grant, as JSON: its claim goes into the vault and is
+    // never given back.
+    string set_door_grant = 20;
+  }
+}
+
+message OrgNothing {}
+
+message OrgRead {
+  string topic = 1;
+  string scope = 2;
+}
+
+message OrgPublish {
+  string topic = 1;
+  string scope = 2;
+  // JSON.
+  string body = 3;
+  // The version it replaces; 0 for none yet.
+  uint64 after = 4;
+}
+
+message OrgDecideDevice {
+  string id = 1;
+  bool approve = 2;
+}
+
+// The answer to OrgAsk: the error, or what the function returns. An
+// option's none is `none`.
+message OrgAnswer {
+  oneof answer {
+    OrgError error = 1;
+    OrgNothing none = 2;
+    OrgBelonging belonging = 3;
+    string driver = 4;
+    bool may = 5;
+    OrgDocument document = 6;
+    // publish: the version published.
+    uint64 published = 7;
+    OrgWaitingList waiting = 8;
+    // decide-device.
+    OrgNothing decided = 9;
+    OrgAgentList agents = 10;
+    string release = 11;
+    OrgDoor door = 12;
+    // set-door-grant.
+    OrgNothing door_set = 13;
+  }
+}
+
+// Whether the organization's door lets it in yet.
+message OrgDoor {
+  OrgDoorPhase phase = 1;
+  // OPEN: the version of the lists the door last took.
+  uint64 accepted = 2;
+  // OPEN: the door's last notices, untrusted text from outside Claktory.
+  repeated string notices = 3;
+  // OPEN: when the notices came; CLAIMED: since when. Unix seconds, 0 for
+  // never.
+  int64 at = 4;
+}
+
+enum OrgDoorPhase {
+  // No door grant: the door isn't set up.
+  ORG_DOOR_PHASE_NONE = 0;
+  // A grant, but the door hasn't taken its claim yet.
+  ORG_DOOR_PHASE_CLAIMING = 1;
+  // The door took the claim.
+  ORG_DOOR_PHASE_OPEN = 2;
+  // The claim was used with another key: nothing goes to the door until
+  // a new door grant.
+  ORG_DOOR_PHASE_CLAIMED = 3;
+}
+
+message OrgError {
+  OrgErrorKind kind = 1;
+  // Why, for NOT_GRANTED (the permission), INVALID and FAILED.
+  string text = 2;
+  // The version now in force, for STALE.
+  uint64 stale = 3;
+}
+
+enum OrgErrorKind {
+  ORG_ERROR_KIND_FAILED = 0;
+  ORG_ERROR_KIND_NOT_GRANTED = 1;
+  reserved 2;
+  ORG_ERROR_KIND_NO_DRIVER = 3;
+  ORG_ERROR_KIND_NOT_HERE = 4;
+  ORG_ERROR_KIND_LOCKED = 5;
+  ORG_ERROR_KIND_INVALID = 6;
+  ORG_ERROR_KIND_STALE = 7;
+}
+
+message OrgBelonging {
+  // The organization's key, base64.
+  string org = 1;
+  // "org" or "member".
+  string role = 2;
+  // This Claktory's endpoint, hex.
+  string here = 3;
+}
+
+message OrgDocument {
+  uint64 version = 1;
+  // JSON.
+  string body = 2;
+}
+
+message OrgWaitingList {
+  repeated OrgWaitingDevice devices = 1;
+}
+
+message OrgWaitingDevice {
+  string id = 1;
+  string email = 2;
+  string name = 3;
+  string platform = 4;
+  // When it asked, Unix seconds.
+  uint64 asked = 5;
+  // It signed in with a Google account other than the one its email's
+  // person is pinned to: it can only be turned away.
+  bool another_account = 6;
+}
+
+message OrgAgentList {
+  repeated OrgAgent agents = 1;
+}
+
+message OrgAgent {
+  string id = 1;
+  string name = 2;
+  // "agent:<id>@claktory.<hex>".
+  string principal = 3;
 }

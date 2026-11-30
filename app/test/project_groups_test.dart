@@ -6,10 +6,10 @@
 // drag onto the group's row, which opens a folded group after a moment; a
 // group drags among the groups. The Projects "+" makes projects and groups
 // and folds or opens everything. Each is a request: the rows only show what
-// the Claktory says. The sidebar's search (its magnifier, ⌥⌘F) finds
-// agents by name or role and projects by name, each saying where it lives.
+// the Claktory says. A project Search finds opens in the tree, its group
+// with it.
 import 'package:factory_app/project_groups.dart';
-import 'package:factory_app/sidebar.dart' show SidebarFind;
+import 'package:factory_app/search_box.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter/foundation.dart';
@@ -84,7 +84,7 @@ Future<Harness> _show(
 }
 
 void main() {
-  tearDown(SidebarFind.close);
+  tearDown(PlaceSearch.close);
 
   test("a group's projects are the ones in it not archived, in their order; "
       'one whose group is gone is in none', () {
@@ -365,17 +365,10 @@ void main() {
     final harness = await _show(tester, size: const Size(1366, 1024));
     expect(tester.getSize(_group('g1')).height, greaterThanOrEqualTo(44));
     expect(find.bySemanticsLabel('Shop options'), findsOneWidget);
-    // The magnifier and the "+" each keep a finger's target of their own.
-    final magnifier = tester.getRect(
-      find.bySemanticsLabel('Search Sidebar').first,
+    expect(
+      tester.getSize(find.bySemanticsLabel('Search').first).height,
+      greaterThanOrEqualTo(44),
     );
-    final plus = tester.getRect(find.bySemanticsLabel('New project or group'));
-    expect(plus.left - magnifier.right, greaterThanOrEqualTo(24));
-    await tester.tapAt(magnifier.center);
-    await settle(tester);
-    expect(SidebarFind.open.value, isTrue);
-    SidebarFind.close();
-    await settle(tester);
     await tester.longPress(_group('g1'));
     await settle(tester);
     expect(find.text('Delete group…'), findsOneWidget);
@@ -402,62 +395,24 @@ void main() {
     expect(harness.backend.sent.where((m) => m.hasSetProjectGroup()), isEmpty);
   });
 
-  testWidgets("the magnifier puts a field where the heading was: agents by "
-      'name or role and projects by name, each saying where it lives; Esc '
-      'brings the tree back', (tester) async {
-    await _show(tester, clientsFolded: true);
-    await tester.tap(find.bySemanticsLabel('Search Sidebar').first);
-    await settle(tester);
-    expect(SidebarFind.focus.hasFocus, isTrue);
-    await tester.enterText(find.byType(EditableText).first, 'a');
-    await settle(tester);
-    // Inside a folded group too, without opening it.
-    expect(find.text('Agents'), findsOneWidget);
-    // The heading's gone, its "+" with it.
-    expect(find.bySemanticsLabel('New project or group'), findsNothing);
-    expect(find.text('Frontend · Shop › Shop app'), findsOneWidget);
-    expect(find.text('Acme'), findsOneWidget);
-    await tester.enterText(find.byType(EditableText).first, 'zzz');
-    await settle(tester);
-    expect(find.text('No agents or projects match.'), findsOneWidget);
-    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
-    await settle(tester);
-    expect(SidebarFind.open.value, isFalse);
-    expect(find.bySemanticsLabel('New project or group'), findsOneWidget);
-    expect(find.text('Acme'), findsNothing);
-  });
-
-  testWidgets('⌥⌘F opens the search on a Mac; Return opens what it found '
-      'first', (tester) async {
-    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
-    addTearDown(() => debugDefaultTargetPlatformOverride = null);
-    final harness = await _show(tester);
-    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
-    await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
-    await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
-    await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
-    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
-    await settle(tester);
-    expect(SidebarFind.open.value, isTrue);
-    await tester.enterText(find.byType(EditableText).first, 'leo');
-    await tester.testTextInput.receiveAction(TextInputAction.search);
-    await settle(tester);
-    expect(harness.last.selectAgent.agentId, 'leo');
-    expect(SidebarFind.open.value, isFalse);
-  });
-
   testWidgets('a project found opens in the tree, its group with it', (
     tester,
   ) async {
     final harness = await _show(tester, clientsFolded: true);
-    await tester.tap(find.bySemanticsLabel('Search Sidebar').first);
+    await tester.tap(find.bySemanticsLabel('Search').first);
     await settle(tester);
-    await tester.enterText(find.byType(EditableText).first, 'acme');
+    final field = find.descendant(
+      of: find.byType(SearchBox),
+      matching: find.byType(EditableText),
+    );
+    await tester.enterText(field, 'acme');
     await settle(tester);
-    await tester.tap(find.byKey(const ValueKey('found-project/p3')));
+    await tester.tap(
+      find.descendant(of: find.byType(FoundRow), matching: find.text('Acme')),
+    );
     await settle(tester);
     final opened = harness.last.setProjectGroupCollapsed;
     expect((opened.groupId, opened.collapsed), ('g2', false));
-    expect(SidebarFind.open.value, isFalse);
+    expect(PlaceSearch.open.value, isFalse);
   });
 }

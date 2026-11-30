@@ -11,6 +11,8 @@ import 'dictation.dart';
 import 'identity.dart';
 import 'mobile/lines.dart';
 import 'mobile/metrics.dart' show Touch, TypeScale;
+import 'open_place.dart' show OpenItem, openTarget;
+import 'panes.dart' show showPanel;
 import 'protocol/factory/v1/factory.pb.dart';
 import 'scope.dart';
 import 'selection.dart' show Unselectable;
@@ -20,7 +22,7 @@ import 'selection.dart' show Unselectable;
 Future<void> showChecklistItem(Backend backend, String agentId, int id) async {
   final agent = backend.workspace.agent(agentId);
   await backend.selectAgent(agentId);
-  await backend.openPanel(agentId, 'checklist');
+  if (agent != null) await showPanel(backend, agent, 'checklist');
   final key = 'checklist_item:$agentId#$id';
   // Pointed at, so the checklist scrolls to it, glow or not.
   backend.highlights.pointedAt.value = (keys: [key], at: DateTime.now());
@@ -211,8 +213,7 @@ class ChecklistRef extends StatelessWidget {
       label: '$words. Show in checklist',
       excludeSemantics: true,
       child: Pressable(
-        onTap: () =>
-            fireAndLog(showChecklistItem(backend, ref.agentId, ref.id)),
+        onTap: () => openTarget(context, OpenItem(ref.agentId, ref.id)),
         builder: (context, hovered) =>
             line(hovered ? palette.textMuted : color ?? palette.textFaint),
       ),

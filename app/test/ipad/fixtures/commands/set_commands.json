@@ -50,10 +50,10 @@
         "enabled": true
       },
       {
-        "id": "search-sidebar",
-        "title": "Search Sidebar",
-        "input": "f",
-        "modifiers": ["command", "alternate"],
+        "id": "search",
+        "title": "Search…",
+        "input": "k",
+        "modifiers": ["command"],
         "enabled": true
       },
       {

@@ -14,6 +14,7 @@ import 'package:factory_app/mobile/platform_policy.dart';
 import 'package:factory_app/phone.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/settings_view.dart';
+import 'package:factory_app/mobile/drawer_search.dart' show PhoneSearchResults;
 import 'package:factory_app/sidebar.dart';
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter/semantics.dart';
@@ -212,7 +213,7 @@ void main() {
       args: 'Mike',
     );
     await pumpFrames(tester);
-    expect(find.byType(SidebarSearch), findsOneWidget);
+    expect(find.byType(PhoneSearchResults), findsOneWidget);
     expect(
       find.semantics
           .byLabel('Search')
@@ -224,7 +225,7 @@ void main() {
     );
     _action(tester, 'Clear search');
     await pumpFrames(tester);
-    expect(find.byType(SidebarSearch), findsNothing);
+    expect(find.byType(PhoneSearchResults), findsNothing);
     expect(
       find.semantics
           .byLabel('Search')

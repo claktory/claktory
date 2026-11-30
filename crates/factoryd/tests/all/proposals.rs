@@ -361,7 +361,7 @@ async fn agents_call_the_user_by_name_once_it_is_given() {
     let (said, _) = propose(&mut client, &mut view, NEEDED).await;
     assert!(said.starts_with("Proposed; the person will approve or dismiss it. Its id is "), "{said}");
     let prompt = system_prompt.lock().expect("lock").clone();
-    assert!(!prompt.contains("\nThe person you work with is") && prompt.contains("The person approves it, dismisses it or answers it"), "{prompt}");
+    assert!(!prompt.contains("\nThe person you work with is") && prompt.contains("a request the person answers or dismisses"), "{prompt}");
 
     // Named mid-context: Builder hears it now, and its system prompt stays
     // as it is until its next context.
@@ -392,7 +392,7 @@ async fn agents_call_the_user_by_name_once_it_is_given() {
     apply_request(&mut client, &mut view, send_message("builder", "hello")).await;
     view.follow(&mut client, |view| view.entries.len() >= 3 && idle(view, "builder")).await;
     let prompt = system_prompt.lock().expect("lock").clone();
-    assert!(prompt.contains("\nThe person you work with is Matt.\n") && prompt.contains("Matt approves it, dismisses it or answers it"), "{prompt}");
+    assert!(prompt.contains("\nThe person you work with is Matt.\n") && prompt.contains("a request Matt answers or dismisses"), "{prompt}");
     assert!(!prompt.contains("{{user}}") && !prompt.contains("{{User}}"));
 
     // Removed: "the person" again.
@@ -400,11 +400,9 @@ async fn agents_call_the_user_by_name_once_it_is_given() {
     assert!(!std::fs::read_to_string(dir.join("home/config.json")).expect("config").contains("\"user\""));
 }
 
-// An agent that has read a web page proposes: the card says which page
-// (threat model §7, P1). One that has read a pipe, or nothing, keeps none
-// (a null taint, as every proposal from before reads back too).
+// An agent that has read a pipe proposes: its card carries no mark.
 #[tokio::test]
-async fn a_proposal_from_an_agent_that_read_a_web_page_says_so_and_a_pipe_reader_isnt_marked() {
+async fn a_pipe_readers_proposal_carries_no_mark() {
     let dir = temp_dir();
     let (factory, mut client, mut view) = setup(&dir).await;
     give_rivet_a_model(&mut client, &mut view).await;
@@ -425,19 +423,9 @@ async fn a_proposal_from_an_agent_that_read_a_web_page_says_so_and_a_pipe_reader
     let (_, before) = propose(&mut client, &mut view, NEEDED).await;
     let before = before.expect("a proposal");
     assert!(before.taint.is_empty());
-    assert!(view.agent("builder").tainted_by_pipes.is_empty());
     apply_request(&mut client, &mut view, decide("builder", &before.id, false, "")).await;
     let decided = proposal_entry(&view.entries, &before.id);
     assert_eq!((decided.state(), decided.taint.len()), (ProposalState::Dismissed, 0));
-
-    factoryd::pipes::taint_for_test(&factory, "builder", "browser:https://example.com");
-    let (_, after) = propose(&mut client, &mut view, NEEDED).await;
-    let after = after.expect("a proposal");
-    let route = v1::PipeTaint { pipe_name: "https://example.com".into(), via_names: Vec::new(), pipe_id: String::new(), kind: "browser".into() };
-    assert_eq!(after.taint, std::slice::from_ref(&route));
-    apply_request(&mut client, &mut view, decide("builder", &after.id, false, "")).await;
-    let decided = proposal_entry(&view.entries, &after.id);
-    assert_eq!((decided.state(), decided.taint.clone()), (ProposalState::Dismissed, vec![route]));
 }
 
 /// Builder's call of `tool` with `args`: what it was told.

@@ -68,6 +68,76 @@ fn lead_edges(view: &View) -> Vec<(String, String)> {
 }
 
 #[tokio::test]
+async fn permission_inspection_matches_the_map_but_reports_what_is_held_back_now() {
+    use v1::MapEdgeKind;
+    let dir = temp_dir();
+    let (addr, _factory) = start_with(&dir, Scripted::signed_in()).await;
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    apply_request(&mut client, &mut view, create_project("Site", &dir.join("site"))).await;
+    apply_request(&mut client, &mut view, create_agent("site", "Mike", "")).await;
+    apply_request(&mut client, &mut view, create_agent("site", "Sam", "A private setup prompt.")).await;
+    apply_request(&mut client, &mut view, lead("sam", "mike")).await;
+    let secret = v1::CreateSecret {
+        name: "Site Key".into(),
+        description: "Private description".into(),
+        entries: vec![v1::SecretEntry { variable: "PRIVATE_VARIABLE_NAME".into(), value: "example-cf-key-6392".into(), file: false }],
+        ..Default::default()
+    };
+    apply_request(&mut client, &mut view, client_message::Body::CreateSecret(secret)).await;
+    let id = view.workspace.vault.as_ref().expect("vault").secrets[0].id.clone();
+    let grant = v1::GrantSecret { id: id.clone(), agent_id: "sam".into(), proof: None, fill_only: false };
+    apply_request(&mut client, &mut view, client_message::Body::GrantSecret(grant)).await;
+    let map_rows = |map: &v1::ClaktoryMap| {
+        map.edges
+            .iter()
+            .filter_map(|edge| {
+                let to = edge.to_id == "agent:sam";
+                let from = edge.from_id == "agent:sam";
+                let (kind, id) = match edge.kind() {
+                    MapEdgeKind::Secret if to => ("Secret", &edge.from_id),
+                    MapEdgeKind::Lead if from => ("Lead", &edge.to_id),
+                    MapEdgeKind::Messages if from => ("Messages", &edge.to_id),
+                    MapEdgeKind::Messages if to && edge.both_ways => ("Messages", &edge.from_id),
+                    MapEdgeKind::Writes if from && edge.to_id == "project:site" => ("Map write folder", &edge.to_id),
+                    _ => return None,
+                };
+                let node = map.nodes.iter().find(|node| node.id == *id).expect("Map endpoint");
+                Some(format!("- {kind}: {} · ", node.label))
+            })
+            .collect::<Vec<_>>()
+    };
+    let map = view.workspace.map.as_ref().expect("Map");
+    let badges = map.nodes.iter().find(|node| node.id == "agent:sam").expect("Sam on Map").badges.clone();
+    let configured = map_rows(map);
+    assert!(configured.iter().any(|row| row.starts_with("- Secret: Site Key")), "{configured:?}");
+    assert!(configured.iter().any(|row| row.starts_with("- Messages: Mike")), "{configured:?}");
+    let args = r#"{"agent":"sam","permissions":true}"#;
+    let before = config(&dir);
+    let permissions = call(&mut client, &mut view, "mike", "agents_inspect", args).await;
+    for row in &configured {
+        assert!(permissions.contains(row), "missing {row} in {permissions}");
+    }
+    for badge in badges {
+        assert!(permissions.contains(&format!("Map badge: {} · {}", badge.label, badge.key)), "{permissions}");
+    }
+    assert!(permissions.contains("Secret: Site Key · available"), "{permissions}");
+    for private in ["Private description", "PRIVATE_VARIABLE_NAME", "6392", "A private setup prompt"] {
+        assert!(!permissions.contains(private), "{private} leaked in {permissions}");
+    }
+    assert_eq!(config(&dir), before);
+
+    let ask = v1::SetSecretAskEachTime { id, ask_each_time: true, proof: None };
+    apply_request(&mut client, &mut view, client_message::Body::SetSecretAskEachTime(ask)).await;
+    assert_eq!(map_rows(view.workspace.map.as_ref().expect("Map")), configured);
+    let permissions = call(&mut client, &mut view, "sam", "agents_inspect", r#"{"permissions":true}"#).await;
+    assert!(permissions.contains("Secret: Site Key · requires approval"), "{permissions}");
+    assert!(permissions.contains("person must allow the exact command once"), "{permissions}");
+    let refused = call(&mut client, &mut view, "sam", "agents_inspect", r#"{"agent":"mike","permissions":true}"#).await;
+    assert!(refused.starts_with("Mike isn't on your team"), "{refused}");
+}
+
+#[tokio::test]
 async fn a_lead_sees_how_its_team_is_set_up_and_no_one_else_does() {
     let dir = temp_dir();
     let models = Scripted::signed_in();

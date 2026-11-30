@@ -13,7 +13,7 @@
 use claktory_link::{Key, Place, Principal};
 use factory_protocol::v1::{self, server_message::Body};
 
-use super::{Asker, Decision, GrantSet, Permission};
+use super::{Asker, Bundle, Decision, GrantSet, Permission, What};
 
 /// What a connection may be sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,6 +37,9 @@ pub(crate) struct Held {
     organization: bool,
     /// The device's id, whose own zoom it's shown.
     device: String,
+    /// The apps that hold a role in the organization, which are seen by
+    /// who may open them (`super::for_role_app`), not by `use`.
+    roles: Vec<(String, crate::apps::bundle::OrgRole)>,
 }
 
 impl Held {
@@ -47,11 +50,18 @@ impl Held {
         self.asker.as_ref().is_some_and(|(who, here)| self.grants.may(who, permission, &Place::Claktory(*here)) == Decision::Allowed)
     }
 
-    /// Whether it sees the app `app`: `use` on it.
+    /// Whether it sees the app `app`: whether it may open it, `use` on
+    /// it unless it holds a role.
     fn sees_app(&self, app: &str) -> bool {
+        use crate::apps::bundle::OrgRole;
         self.asker.as_ref().is_some_and(|(who, here)| {
-            let place = Place::App { claktory: *here, app: app.to_owned(), piece: None };
-            self.grants.may(who, Permission::Use, &place) == Decision::Allowed
+            let on_app = Place::App { claktory: *here, app: app.to_owned(), piece: None };
+            let (permission, place) = match self.roles.iter().find(|(id, _)| id == app).map(|(_, role)| *role) {
+                Some(OrgRole::Member) => (Permission::MemberAppRead, on_app),
+                Some(OrgRole::Org) => (Permission::Enter, Place::Claktory(*here)),
+                None => (Permission::Use, on_app),
+            };
+            self.grants.may(who, permission, &place) == Decision::Allowed
         })
     }
 }
@@ -112,7 +122,8 @@ fn sees_by(
     if !pinned && grants.holds_all(&who, &Place::Claktory(here)) {
         return Sees::Everything;
     }
-    Sees::Held(Held { asker: Some((who, here)), grants, organization: pinned, device: device.to_owned() })
+    let roles = crate::apps::org::roles(factory);
+    Sees::Held(Held { asker: Some((who, here)), grants, organization: pinned, device: device.to_owned(), roles })
 }
 
 /// What a connection sees, read again whenever the grants in force change
@@ -165,7 +176,7 @@ fn read(factory: &crate::Factory, asker: Option<&Asker>, device: &str) -> Sees {
 impl Sees {
     /// Nothing at all: for a connection whose asker can't be told.
     pub(crate) fn nothing(device: &str) -> Sees {
-        Sees::Held(Held { asker: None, grants: GrantSet::default(), organization: false, device: device.to_owned() })
+        Sees::Held(Held { asker: None, grants: GrantSet::default(), organization: false, device: device.to_owned(), roles: Vec::new() })
     }
 
     /// Whether its asker holds `permission` here.
@@ -268,6 +279,10 @@ fn cut(workspace: &mut v1::Workspace, held: &Held) {
         update_restart,
         last_update,
         update_source,
+        unasked_items,
+        checklists_revision,
+        rooms,
+        org,
     } = workspace;
     let [enter, using, signing_in, piping, pairing, updating, custody] =
         [Enter, Use, Providers, Pipes, Devices, Updates, Custody].map(|permission| held.may(permission));
@@ -275,6 +290,15 @@ fn cut(workspace: &mut v1::Workspace, held: &Held) {
     keep(version, enter);
     keep(os, enter);
     keep(changelog, enter);
+    keep(org, enter);
+    if let (Some(org), Some((who, here))) = (org.as_mut(), held.asker.as_ref()) {
+        org.bundles = held.grants.bundles(who, &Place::Claktory(*here));
+        // Their own name isn't news to the owner.
+        let owner = What::Bundle(Bundle::Owner);
+        if held.grants.grants.iter().any(|grant| grant.who == *who && grant.what == owner && grant.place == Place::Claktory(*here)) {
+            org.owner_name.clear();
+        }
+    }
 
     keep(projects, using);
     keep(agents, using);
@@ -312,6 +336,9 @@ fn cut(workspace: &mut v1::Workspace, held: &Held) {
     keep(shortcuts, using);
     keep(held_answers, using);
     keep(project_groups, using);
+    keep(unasked_items, using);
+    keep(checklists_revision, using);
+    keep(rooms, using || held.may(Permission::MessageApp));
 
     keep(login, signing_in);
 
@@ -451,6 +478,8 @@ pub(crate) fn pushed_needs(body: &Body) -> Permission {
         | Body::Ack(_)
         | Body::PairingPending(_)
         | Body::LinkResponse(_)
+        | Body::LinkFrame(_)
+        | Body::LinkClosed(_)
         | Body::Workspace(_)
         | Body::WorkspacePatch(_) => Permission::Enter,
         Body::PairingCode(_) | Body::DeviceVouched(_) | Body::AllowedDeviceWord(_) | Body::AddDeviceRequested(_) => Permission::Devices,
@@ -468,11 +497,14 @@ pub(crate) fn pushed_needs(body: &Body) -> Permission {
         | Body::RecoveryKeyToSign(_)
         | Body::ComputerJoin(_)
         | Body::PlacementProgress(_) => Permission::Custody,
+        // DecideProviderRequest's answer.
+        Body::ProviderSignInStart(_) => Permission::Providers,
         Body::Transcript(_)
         | Body::Entry(_)
         | Body::Delta(_)
         | Body::Explorer(_)
         | Body::ExtensionView(_)
+        | Body::TeamChecklist(_)
         | Body::QueuedMessages(_)
         | Body::Highlight(_)
         | Body::AppChunk(_)
@@ -548,7 +580,7 @@ pub(crate) fn pushed_needs(body: &Body) -> Permission {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Bundle, Grant, What};
+    use super::super::Grant;
     use super::*;
 
     const HERE: Key = Key([1; 32]);
@@ -559,7 +591,7 @@ mod tests {
 
     fn held(grants: Vec<What>) -> Sees {
         let grants = grants.into_iter().map(|what| Grant { who: ana(), what, place: Place::Claktory(HERE) }).collect();
-        Sees::Held(Held { asker: Some((ana(), HERE)), grants: GrantSet::new(grants), organization: false, device: "phone".into() })
+        Sees::Held(Held { asker: Some((ana(), HERE)), grants: GrantSet::new(grants), organization: false, device: "phone".into(), roles: Vec::new() })
     }
 
     fn bundle(bundle: Bundle) -> Sees {
@@ -676,7 +708,7 @@ mod tests {
             Grant { who: ana(), what: What::Permission(Permission::Enter), place: Place::Claktory(HERE) },
             Grant { who: ana(), what: What::Permission(Permission::Use), place: charts },
         ];
-        let sees = Sees::Held(Held { asker: Some((ana(), HERE)), grants: GrantSet::new(grants), organization: false, device: "phone".into() });
+        let sees = Sees::Held(Held { asker: Some((ana(), HERE)), grants: GrantSet::new(grants), organization: false, device: "phone".into(), roles: Vec::new() });
         let mut workspace = workspace();
         workspace.apps.push(v1::AppInfo { id: "telegram".into(), ..Default::default() });
         sees.cut(&mut workspace);
@@ -686,7 +718,7 @@ mod tests {
 
     #[test]
     fn what_goes_unasked_follows_the_permission_it_needs() {
-        let entry = Body::Entry(v1::EntryUpdate::default());
+        let entry = Body::Entry(Box::default());
         let code = Body::PairingCode(v1::PairingCode::default());
         let pipe = Body::PipeMessageUpdate(v1::PipeMessageUpdate::default());
         let whole = Body::Workspace(Box::default());
@@ -697,5 +729,55 @@ mod tests {
         assert!(message_app.sends(&whole) && !message_app.sends(&entry) && !message_app.sends(&pipe) && !message_app.hears());
         assert!(Sees::Everything.sends(&code));
         assert!(!Sees::nothing("phone").sends(&whole));
+    }
+
+    #[test]
+    fn whoever_enters_sees_the_organization_here_with_their_own_bundles_on_it() {
+        let here = || v1::Workspace {
+            org: Some(v1::OrgHere {
+                org_name: "Urcompany".into(),
+                managed: vec!["updates".into()],
+                pipes: "org".into(),
+                owner_name: "Ana".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let bundles = |sees: &Sees| {
+            let mut workspace = here();
+            sees.cut(&mut workspace);
+            workspace.org.map(|org| (org.org_name, org.bundles, org.managed))
+        };
+        let seen = |names: &[&str]| Some(("Urcompany".to_owned(), names.iter().map(|name| (*name).to_owned()).collect(), vec!["updates".to_owned()]));
+        assert_eq!(bundles(&bundle(Bundle::Owner)), seen(&["owner"]));
+        assert_eq!(bundles(&held(vec![What::Bundle(Bundle::Visitor), What::Bundle(Bundle::MessageAppOnly)])), seen(&["message_app_only", "visitor"]));
+        assert_eq!(bundles(&held(vec![What::Permission(Permission::Enter)])), seen(&[]), "single permissions name no bundle");
+        assert_eq!(bundles(&held(vec![])), None, "no grant, nothing");
+
+        // An admin on the organization is no one's bundle here; one on an
+        // app here is theirs.
+        let grants = vec![
+            Grant { who: ana(), what: What::Permission(Permission::Enter), place: Place::Claktory(HERE) },
+            Grant { who: ana(), what: What::Bundle(Bundle::Admin), place: Place::Org },
+            Grant { who: ana(), what: What::Bundle(Bundle::Owner), place: Place::Claktory(Key([2; 32])) },
+            Grant { who: ana(), what: What::Bundle(Bundle::Visitor), place: Place::App { claktory: HERE, app: "charts".into(), piece: None } },
+        ];
+        let sees = Sees::Held(Held { asker: Some((ana(), HERE)), grants: GrantSet::new(grants), organization: true, device: "phone".into(), roles: Vec::new() });
+        assert_eq!(bundles(&sees), seen(&["visitor"]));
+
+        // The owner's name is for everyone but the owner.
+        let owner_name = |sees: &Sees| {
+            let mut workspace = here();
+            sees.cut(&mut workspace);
+            workspace.org.map(|org| (org.owner_name, org.pipes))
+        };
+        assert_eq!(owner_name(&bundle(Bundle::Visitor)), Some(("Ana".to_owned(), "org".to_owned())));
+        assert_eq!(owner_name(&bundle(Bundle::Owner)), Some((String::new(), "org".to_owned())));
+        assert_eq!(owner_name(&sees), Some(("Ana".to_owned(), "org".to_owned())), "owner elsewhere isn't owner here");
+
+        // A personal Claktory's owner gets it as it is: there it's unset.
+        let mut personal = v1::Workspace::default();
+        Sees::Everything.cut(&mut personal);
+        assert_eq!(personal.org, None);
     }
 }

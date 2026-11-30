@@ -191,7 +191,7 @@ fn log(factory: &Factory, agent: &str, errand: &str, origin: &str, action: &str)
         action: action.to_owned(),
         ..Default::default()
     };
-    crate::errands::log::write(&factory.store, &entry);
+    crate::errands::log::write(factory, &entry);
 }
 
 fn closed_line(seq: u64) -> &'static str {

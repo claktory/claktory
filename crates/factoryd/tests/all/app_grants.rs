@@ -147,18 +147,14 @@ async fn rivet_proposes_app_access_and_only_the_persons_approval_gives_it() {
     assert_eq!(scopes, [("dm.draft", "Write drafts in them for you to send"), ("dm.read", "Read these conversations")]);
     assert_eq!((shown.resources[0].kind.as_str(), shown.resources[0].id.as_str()), ("conversation", "c-1"));
     assert_eq!((shown.expires_ms, shown.reason.as_str()), (0, "Matt wants Mike to keep up with the launch thread."));
-    assert!(!shown.grantee_read_pipes);
     assert!(view.agent("rivet").waiting_seqs.contains(&seq), "it waits in Needs you");
     assert!(held(&dir).is_empty());
     let first = incarnation(&dir, "mike").expect("Mike's incarnation");
     assert!(first.len() == 32 && first.bytes().all(|b| b.is_ascii_hexdigit()), "{first}");
 
-    // Declined, with a comment: Rivet hears it, and nothing is given. Mike
-    // has read a web page by then, which the card says.
-    factoryd::pipes::taint_for_test(&factory, "mike", "browser:https://example.com");
+    // Declined, with a comment: Rivet hears it, and nothing is given.
     call(&mut client, &mut view, &proposal("mike", &["dm.send"], "c-2")).await;
-    let (declined, shown) = card(&view);
-    assert!(shown.grantee_read_pipes);
+    let (declined, _) = card(&view);
     decide(&mut client, &mut view, declined, false, "Not sending for me yet.").await;
     view.follow(&mut client, |view| told(view, "Not sending for me yet.") && idle(view, "rivet")).await;
     let shown = card_at(&view, declined);
@@ -194,15 +190,7 @@ async fn rivet_proposes_app_access_and_only_the_persons_approval_gives_it() {
     ));
     assert!(held(&dir).is_empty(), "a reply gives nothing");
 
-    // Approved: the service holds the grant, for Mike's incarnation. Mike
-    // read a web page after this card was shown, so the first approval is
-    // refused and the card warns; the next is informed.
-    assert!(!card_at(&view, seq).grantee_read_pipes);
-    let refused = decide(&mut client, &mut view, seq, true, "").await;
-    let v1::server_message::Body::Error(error) = refused else { panic!("expected a refusal, got {refused:?}") };
-    assert_eq!(error.message, "Mike has read a page on https://example.com since Rivet suggested this. Look at it again.");
-    view.follow(&mut client, |view| card_at(view, seq).grantee_read_pipes).await;
-    assert_eq!((card_at(&view, seq).state(), held(&dir).len()), (State::Pending, 0));
+    // Approved: the service holds the grant, for Mike's incarnation.
     let reply = decide(&mut client, &mut view, seq, true, "").await;
     assert!(matches!(reply, v1::server_message::Body::Ack(_)), "{reply:?}");
     view.follow(&mut client, |view| card_at(view, seq).state() == State::Granted && !view.agent("rivet").waiting_seqs.contains(&seq)).await;
@@ -275,9 +263,9 @@ async fn rivet_proposes_app_access_and_only_the_persons_approval_gives_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn only_an_untainted_rivet_of_a_signed_in_claktory_proposes() {
+async fn only_rivet_of_a_signed_in_claktory_proposes() {
     let dir = temp_dir();
-    let (addr, factory) = start(&dir).await;
+    let (addr, _factory) = start(&dir).await;
     let (mut client, workspace, _) = Client::connect(addr).await;
     let mut view = View { workspace, ..View::default() };
     let rivet = v1::UpdateAgent { agent_id: "rivet".into(), model: Some(MODEL.into()), effort: Some("off".into()), ..Default::default() };
@@ -287,9 +275,6 @@ async fn only_an_untainted_rivet_of_a_signed_in_claktory_proposes() {
 
     let refused = call(&mut client, &mut view, &proposal("Mike", &["dm.read"], "c-1")).await;
     assert!(refused.starts_with("This Claktory isn't signed in to the person's account"), "{refused}");
-    factoryd::pipes::taint_for_test(&factory, "rivet", "browser:https://example.com");
-    let refused = call(&mut client, &mut view, &proposal("Mike", &["dm.read"], "c-1")).await;
-    assert!(refused.starts_with("You've read a page on https://example.com, so you can't propose access"), "{refused}");
     assert!(view.entries.iter().all(|entry| !matches!(entry.kind, Some(Kind::AppGrant(_)))), "no request");
     assert_eq!(incarnation(&dir, "mike"), None, "none made for nothing");
 }

@@ -36,7 +36,7 @@ async fn rivet_stops_an_agent_checks_for_updates_and_refreshes_models_when_asked
     let dir = temp_dir();
     let models = Scripted::signed_in();
     let tools = models.tools.clone();
-    let (addr, factory) = start_with(&dir, models).await;
+    let (addr, _factory) = start_with(&dir, models).await;
     let (mut client, workspace, _) = Client::connect(addr).await;
     let mut view = View { workspace, ..View::default() };
     apply_request(&mut client, &mut view, create_project("Site", &dir.join("site"))).await;
@@ -87,25 +87,98 @@ async fn rivet_stops_an_agent_checks_for_updates_and_refreshes_models_when_asked
     let said = call(&mut client, &mut view, "rivet", "apps_set_running", r#"{"app":"nothing","running":true}"#).await;
     assert!(said.ends_with("Nothing was changed."), "{said}");
 
-    // Never after reading a web page: Mike
-    // keeps working, and no app is touched.
-    factoryd::pipes::taint_for_test(&factory, "rivet", "browser:https://example.com");
+    // Mike stops at once.
     apply_request(&mut client, &mut view, select("mike")).await;
-    apply_request(&mut client, &mut view, send_message("mike", r#"call bash {"command":"echo started; sleep 5"}"#)).await;
+    apply_request(&mut client, &mut view, send_message("mike", r#"call bash {"command":"echo started; sleep 20"}"#)).await;
     view.follow(&mut client, |view| view.agent("mike").status() == AgentStatus::Working).await;
+    let started = std::time::Instant::now();
     let said = call(&mut client, &mut view, "rivet", "agents_stop", r#"{"agent":"mike"}"#).await;
-    assert_eq!(
-        said,
-        "You've read a page on https://example.com, so you can't stop other agents: what you read there may be someone else's instructions. The person can stop one with Stop in its conversation. Nothing was done."
-    );
-    assert_eq!(view.agent("mike").status(), AgentStatus::Working, "Mike wasn't stopped");
-    let said = call(&mut client, &mut view, "rivet", "apps_set_running", r#"{"app":"charts","running":false}"#).await;
-    assert_eq!(
-        said,
-        "You've read a page on https://example.com, so you can't start or stop apps: what you read there may be someone else's instructions. The person can start or stop one with its switch in Marketplace → Apps. Nothing was changed."
-    );
+    assert_eq!(said, "Stopped Mike: its current work ended where it was.");
     apply_request(&mut client, &mut view, select("mike")).await;
     view.follow(&mut client, |view| idle(view, "mike")).await;
-    let ran = view.entries.iter().any(|entry| matches!(&entry.kind, Some(Kind::ToolCall(call)) if call.name == "bash" && call.output.contains("started") && !call.output.contains("Stopped")));
-    assert!(ran, "Mike's command ran to its end");
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "the command didn't run its 20 seconds");
+    let said = call(&mut client, &mut view, "rivet", "apps_set_running", r#"{"app":"nothing","running":true}"#).await;
+    assert!(said.ends_with("Nothing was changed."), "{said}");
+}
+
+#[tokio::test]
+async fn rivets_needs_you_summary_leaves_out_held_answers_and_keeps_history_private() {
+    use factory_protocol::v1::server_message::Body;
+
+    let dir = temp_dir();
+    let models = Scripted::signed_in();
+    let tools = models.tools.clone();
+    let (addr, _factory) = start_with(&dir, models).await;
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    apply_request(&mut client, &mut view, create_project("Site", &dir.join("site"))).await;
+    apply_request(&mut client, &mut view, create_agent("site", "Builder", "")).await;
+    let rivet = v1::UpdateAgent { agent_id: "rivet".into(), model: Some(MODEL.into()), effort: Some("off".into()), ..Default::default() };
+    apply_request(&mut client, &mut view, client_message::Body::UpdateAgent(rivet)).await;
+    let request = "Approve the rollout?";
+    apply_request(&mut client, &mut view, select("builder")).await;
+    let (_, card) = crate::asks::ask(&mut client, &mut view, request, false).await;
+    let (seq, _) = card.expect("request");
+    assert!(!tools.lock().expect("lock").contains("agents_needs_you"));
+    call(&mut client, &mut view, "builder", "notify_person", r#"{"title":"Release is ready","text":"Private alert body"}"#).await;
+    let pending = call(&mut client, &mut view, "rivet", "agents_needs_you", "{}").await;
+    assert!(pending.contains(request) && pending.contains("Release is ready"), "{pending}");
+    assert!(!pending.contains("Private alert body") && !pending.contains("only you can say when"), "{pending}");
+    assert!(view.workspace.alerts.iter().any(|alert| alert.title == "Release is ready"));
+    assert_eq!(view.agent("builder").waiting_seqs, [seq]);
+
+    apply_request(&mut client, &mut view, client_message::Body::SetAnswerHold(v1::SetAnswerHold { hold_ms: 30_000 })).await;
+    apply_request(&mut client, &mut view, select("builder")).await;
+    let held = apply_request(&mut client, &mut view, crate::asks::answer(seq, true, "Private decision note")).await;
+    let Body::AnswerHeld(held) = held else { panic!("not held: {held:?}") };
+    let pending = call(&mut client, &mut view, "rivet", "agents_needs_you", "{}").await;
+    assert!(!pending.contains(request), "{pending}");
+    assert_eq!(view.workspace.held_answers.len(), 1);
+    apply_request(&mut client, &mut view, client_message::Body::UndoAnswer(v1::UndoAnswer { id: held.id })).await;
+    let pending = call(&mut client, &mut view, "rivet", "agents_needs_you", "{}").await;
+    assert!(pending.contains(request), "{pending}");
+
+    apply_request(&mut client, &mut view, client_message::Body::SetAnswerHold(v1::SetAnswerHold { hold_ms: 1 })).await;
+    apply_request(&mut client, &mut view, select("builder")).await;
+    apply_request(&mut client, &mut view, crate::asks::answer(seq, true, "Private decision note")).await;
+    view.follow(&mut client, |view| crate::asks::card(view, seq).state() == v1::AskPersonState::Dismissed).await;
+    let history = crate::needs_you::list(&mut client, request, 0, 0).await;
+    assert!(history.records.iter().any(|record| {
+        record.agent_id == "builder" && record.outcome() == v1::NeedsYouOutcome::Dismissed && record.reply == "Private decision note"
+    }));
+    let history = call(&mut client, &mut view, "rivet", "agents_needs_you", r#"{"history":true}"#).await;
+    assert_eq!(history, "Needs you History is private. Ask the person for access if you need it.");
+}
+
+#[tokio::test]
+async fn rivet_sees_that_the_recovery_key_needs_confirming_but_not_the_key() {
+    use factory_protocol::v1::server_message::Body;
+
+    let dir = temp_dir();
+    let (addr, _factory) = start_with(&dir, Scripted::signed_in()).await;
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    let rivet = v1::UpdateAgent { agent_id: "rivet".into(), model: Some(MODEL.into()), effort: Some("off".into()), ..Default::default() };
+    apply_request(&mut client, &mut view, client_message::Body::UpdateAgent(rivet)).await;
+    let secret = v1::CreateSecret {
+        name: "Fixture".into(),
+        entries: vec![v1::SecretEntry { variable: "FIXTURE".into(), value: "test-only-value".into(), file: false }],
+        ..Default::default()
+    };
+    apply_request(&mut client, &mut view, client_message::Body::CreateSecret(secret)).await;
+    let shown = apply_request(&mut client, &mut view, client_message::Body::ShowRecoveryKey(v1::ShowRecoveryKey {})).await;
+    let Body::RecoveryKey(key) = shown else { panic!("no recovery key for the person") };
+    assert!(view.workspace.vault.as_ref().is_some_and(|vault| vault.recovery_key_unconfirmed));
+    let pending = call(&mut client, &mut view, "rivet", "agents_needs_you", "{}").await;
+    assert!(pending.contains("recovery key confirmation · Claktory"), "{pending}");
+    assert!(!key.key.split('-').any(|group| pending.contains(group)), "the summary must not include a group of the recovery key");
+
+    let check = apply_request(&mut client, &mut view, client_message::Body::CheckRecoveryKey(v1::CheckRecoveryKey {})).await;
+    let Body::RecoveryKeyCheck(check) = check else { panic!("no recovery key check for the person") };
+    let typed = key.key.split('-').nth(check.group as usize - 1).expect("requested group").to_owned();
+    let confirm = v1::ConfirmRecoveryKey { check_id: check.check_id, typed };
+    apply_request(&mut client, &mut view, client_message::Body::ConfirmRecoveryKey(confirm)).await;
+    assert!(view.workspace.vault.as_ref().is_some_and(|vault| !vault.recovery_key_unconfirmed));
+    let pending = call(&mut client, &mut view, "rivet", "agents_needs_you", "{}").await;
+    assert!(!pending.contains("recovery key confirmation"), "{pending}");
 }

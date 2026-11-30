@@ -256,6 +256,8 @@ mod tests {
                 folders: Vec::new(),
                 archived: false,
                 brief: String::new(),
+                land_check: String::new(),
+                land_check_minutes: 0,
                 other: Default::default(),
             });
         }

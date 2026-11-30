@@ -67,6 +67,9 @@ pub struct AccountInfo {
     /// name, or else its end ("sk-…a1b2"); a key from the environment, its
     /// variable.
     pub label: String,
+    /// The email the provider reported when it was signed in to (never
+    /// renamed); empty when it reported none, and for a key.
+    pub email: String,
     /// "oauth" or "api_key".
     pub kind: &'static str,
     /// It reached a usage limit and is skipped until then, in ms since 1970;
@@ -781,6 +784,7 @@ impl Registry {
             .enumerate()
             .map(|(position, account)| AccountInfo {
                 label: shown_label(&account),
+                email: account.email.clone(),
                 kind: account.credential.kind(),
                 exhausted_until: if account.exhausted_until > now { account.exhausted_until } else { 0 },
                 out_of_credit: account.out_of_credit_since != 0,
@@ -862,6 +866,7 @@ impl Registry {
             accounts.push(Account {
                 id: ENV_ACCOUNT.into(),
                 label: variable,
+                email: String::new(),
                 identity: String::new(),
                 exhausted_until: state.exhausted_until,
                 fable_exhausted_until: state.fable_exhausted_until,
@@ -1330,6 +1335,7 @@ impl Registry {
                 let mut account = Account::new(stored);
                 account.label = identity.label;
                 account.identity = identity.key;
+                account.email = identity.email;
                 match same {
                     // Signed in again: the same account, with its new credential and its limit forgotten.
                     Some(position) => {
@@ -1384,7 +1390,7 @@ impl Registry {
                 use sha2::Digest;
                 let digest = sha2::Sha256::digest(key.trim().as_bytes());
                 let hex: String = digest.iter().take(8).map(|byte| format!("{byte:02x}")).collect();
-                crate::limits::Identity { key: format!("key:{hex}"), label: String::new() }
+                crate::limits::Identity { key: format!("key:{hex}"), ..Default::default() }
             }
             Credential::Oauth { .. } => {
                 let (Some(identify), Some(oauth)) = (provider.identity, &provider.oauth) else { return Default::default() };

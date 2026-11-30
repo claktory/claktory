@@ -11,7 +11,8 @@ import 'package:factory_app/backend.dart' show Backend;
 import 'package:factory_app/connections.dart';
 import 'package:factory_app/diagnostics_record.dart' show PushStep;
 import 'package:factory_app/drafts.dart';
-import 'package:factory_app/mobile/permission.dart' show registerPermissionHost;
+import 'package:factory_app/mobile/permission.dart'
+    show coverPermissionHost, registerPermissionHost;
 import 'package:factory_app/mobile/push.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/rail.dart';
@@ -163,8 +164,12 @@ void main() {
 
   _Backend studio() => backends[_studio]!;
 
+  /// [backend] lets this device in, then sends its workspace.
   Future<void> connect(WidgetTester tester, _Backend backend) async {
     backend.connectedSince.value = DateTime.now();
+    await tester.pump();
+    backend.workspace.apply(Workspace());
+    await tester.pump();
     await tester.pump();
     await tester.pump();
   }
@@ -286,6 +291,49 @@ void main() {
     home.connectedSince.value = null;
     await tester.pump();
     await connect(tester, home);
+    expect(device.asked, 1);
+  });
+
+  testWidgets('just paired, the ask waits while a first-launch step covers '
+      'the screen, and shows once it goes', (tester) async {
+    await start(tester);
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    late BuildContext screen;
+    await Harness(Workspace()).show(
+      tester,
+      size: const Size(390, 844),
+      home: Builder(
+        builder: (context) {
+          screen = context;
+          return const SizedBox.expand();
+        },
+      ),
+    );
+    addTearDown(registerPermissionHost(screen));
+    await connect(tester, studio());
+    connections.use(parsePairingCode(_home));
+    await tester.pump();
+    final home = backends[_home]!;
+    // Let in: its workspace not here yet, so nothing knows of its
+    // "What's your name?" yet; the ask waits for it.
+    home.connectedSince.value = DateTime.now();
+    await pumpFrames(tester, const Duration(seconds: 1));
+    expect(find.text('Know when an agent needs you'), findsNothing);
+    // It brings the name step: the frame that builds it, after which the
+    // screen says it's covered.
+    home.workspace.apply(Workspace());
+    await tester.pump();
+    coverPermissionHost(screen, covered: true);
+    await pumpFrames(tester, const Duration(seconds: 1));
+    expect(find.text('Know when an agent needs you'), findsNothing);
+    expect(device.asked, 0);
+    // Named: the step goes, and the ask shows.
+    coverPermissionHost(screen, covered: false);
+    await pumpFrames(tester, const Duration(seconds: 1));
+    expect(find.text('Know when an agent needs you'), findsOneWidget);
+    await tester.tap(find.text('Continue'));
+    await pumpFrames(tester, const Duration(seconds: 1));
     expect(device.asked, 1);
   });
 

@@ -252,3 +252,52 @@ async fn an_answer_that_goes_at_once_is_refused_while_another_is_held() {
     view.follow(&mut client, |view| view.workspace.held_answers.is_empty() && card(view, seq).state() == AskPersonState::Answered).await;
     assert!(view.workspace.held_answers.iter().all(|shown| shown.id != held.id));
 }
+
+/// A procedure's Done on a step before its last goes at once, so its next
+/// step shows straight away on every device; the answer that finishes the
+/// card (the last step's Done, or Can't do this) waits for Undo.
+#[tokio::test]
+async fn a_procedures_steps_go_at_once_and_only_its_end_is_held() {
+    async fn procedure(view: &mut View, client: &mut Client, title: &str) -> u64 {
+        let before = view.entries.len();
+        let args = serde_json::json!({"title": title, "body": "Three things.", "steps": ["One", "Two", "Three"]});
+        apply_request(client, view, crate::common::send_message("builder", &format!("call ask_person {args}"))).await;
+        view.follow(client, |view| view.entries.len() >= before + 3 && idle(view, "builder")).await;
+        view.entries[before..]
+            .iter()
+            .find_map(|entry| matches!(entry.kind, Some(v1::entry::Kind::AskPerson(_))).then_some(entry.seq))
+            .expect("a card")
+    }
+
+    let dir = temp_dir();
+    let (_factory, mut client, mut view) = setup(&dir).await;
+    apply_request(&mut client, &mut view, hold(2_000)).await;
+    let step = |seq: u64, step: u32, dismiss: bool| {
+        client_message::Body::AnswerAsk(v1::AnswerAsk { agent_id: "builder".into(), seq, dismiss, step: Some(step), ..Default::default() })
+    };
+    let state = |view: &View, seq: u64| card(view, seq).steps.iter().map(|step| step.state()).collect::<Vec<_>>();
+    use v1::AskStepState::{Cant, Done, Pending};
+
+    let seq = procedure(&mut view, &mut client, "Set up the router").await;
+    for at in 0..2 {
+        let reply = apply_request(&mut client, &mut view, step(seq, at, false)).await;
+        assert!(matches!(reply, Body::Ack(_)), "step {at}: {reply:?}");
+        assert!(view.workspace.held_answers.is_empty(), "step {at}");
+        // The next step shows at once, and the card still waits for the person.
+        assert_eq!(state(&view, seq)[at as usize], Done);
+        assert_eq!(state(&view, seq)[at as usize + 1], Pending);
+        assert!(view.agent("builder").waiting_seqs.contains(&seq), "step {at}");
+    }
+    let held = held_by(apply_request(&mut client, &mut view, step(seq, 2, false)).await);
+    assert_eq!((view.workspace.held_answers.len(), state(&view, seq)), (1, vec![Done, Done, Pending]));
+    let undone = apply_request(&mut client, &mut view, undo(&held.id)).await;
+    assert!(matches!(undone, Body::Ack(_)), "{undone:?}");
+    assert!(view.agent("builder").waiting_seqs.contains(&seq));
+
+    // Can't do this stops the procedure: held, even on its first step.
+    let other = procedure(&mut view, &mut client, "Pair the printer").await;
+    let held = held_by(apply_request(&mut client, &mut view, step(other, 0, true)).await);
+    assert_eq!(view.workspace.held_answers.iter().map(|shown| (shown.id.clone(), shown.seq)).collect::<Vec<_>>(), [(held.id.clone(), other)]);
+    assert_eq!(state(&view, other), vec![Pending, Pending, Pending]);
+    view.follow(&mut client, |view| view.workspace.held_answers.is_empty() && state(view, other)[0] == Cant).await;
+}

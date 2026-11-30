@@ -192,6 +192,8 @@ fn described(factory: Option<&Factory>, body: &Body) -> Described {
         | Body::ResolveAgentPaths(_)
         // Carried to another Claktory, which records what it does.
         | Body::LinkRequest(_)
+        | Body::LinkFollow(_)
+        | Body::LinkUnfollow(_)
         | Body::StartUpload(_)
         | Body::UploadChunk(_)
         | Body::FinishUpload(_)
@@ -219,6 +221,7 @@ fn described(factory: Option<&Factory>, body: &Body) -> Described {
         | Body::ReadInkBlob(_)
         | Body::ListInkLayers(_)
         | Body::SetPresentation(_)
+        | Body::SetChecklistScope(_)
         | Body::CheckForUpdates(_)
         | Body::DmLeafOffer(_)
         | Body::DmEnrollLeaf(_)
@@ -246,11 +249,14 @@ fn described(factory: Option<&Factory>, body: &Body) -> Described {
         | Body::ListErrandLog(_)
         | Body::ListTimeZones(_)
         | Body::ProvidersShown(_)
+        | Body::AppsShown(_)
         | Body::CheckProtectedPlaces(_)
         | Body::SetProjectCollapsed(_)
         | Body::PreviewProjectFolder(_)
         | Body::PreviewArrange(_)
         | Body::GetChecklist(_)
+        | Body::GetTeamChecklist(_)
+        | Body::ViewPanel(_)
         | Body::ListTasks(_)
         | Body::AgentTabFrameAck(_)
         | Body::AgentTabInput(_)
@@ -429,6 +435,18 @@ fn described(factory: Option<&Factory>, body: &Body) -> Described {
                 format!("{decided} {name}'s request about a computer")
             })
         }
+        Body::DecideUpdateRequest(request) => {
+            let decided = if request.approve && !request.reply { "Approved" } else { "Dismissed" };
+            about_agent(names, &format!("update-request:{decided}"), &request.agent_id, |name| {
+                format!("{decided} {name}'s request to update Claktory")
+            })
+        }
+        Body::DecideProviderRequest(request) => {
+            let decided = if request.approve && !request.reply { "Approved" } else { "Dismissed" };
+            about_agent(names, &format!("provider-request:{decided}"), &request.agent_id, |name| {
+                format!("{decided} {name}'s request about a model provider")
+            })
+        }
         Body::UndoAppAccessChange(_) => row("undo-app-access", "Undid a change to an app's access", settings("apps")),
         Body::DismissPipeStart(request) => about_agent(names, "pipe-start", &request.agent_id, |name| format!("Dismissed {name}'s pipe")),
         Body::ReportReply(request) => about_agent(names, "report-reply", &request.agent_id, |name| format!("Answered a report for {name}")),
@@ -568,6 +586,14 @@ fn described(factory: Option<&Factory>, body: &Body) -> Described {
             };
             Described::Row(
                 Entry::new(format!("project:{}", request.project_id), text).bold([name]).at(Place::new(Kind::Project, &request.project_id)),
+            )
+        }
+        Body::SetLandHold(request) => {
+            let name = names.project(&request.project_id);
+            let target = if request.target.trim().is_empty() { "the main branch" } else { request.target.trim() };
+            let text = if request.off { format!("Lifted the hold on landing in {name}") } else { format!("Held landing on {target} in {name}") };
+            Described::Row(
+                Entry::new(format!("land-hold:{}", request.project_id), text).bold([name]).at(Place::new(Kind::Project, &request.project_id)),
             )
         }
         Body::DeleteProject(request) => {
@@ -1025,6 +1051,15 @@ fn described(factory: Option<&Factory>, body: &Body) -> Described {
             let text = if request.running { format!("Started the app {name}") } else { format!("Stopped the app {name}") };
             Described::Row(Entry::new(format!("app-running:{}", request.id), text).bold([name]).at(Place::new(Kind::App, &request.id)))
         }
+        Body::SetAppUpdates(request) => {
+            let name = names.app(&request.app_id);
+            let text = if request.updates == v1::AppUpdates::NothingNew as i32 {
+                format!("Let the app {name} update itself when nothing new is asked")
+            } else {
+                format!("Set the app {name} to ask before it updates")
+            };
+            Described::Row(Entry::new(format!("app-updates:{}", request.app_id), text).bold([name]).at(Place::new(Kind::App, &request.app_id)))
+        }
         Body::UninstallApp(request) => {
             let name = names.app(&request.id);
             Described::Row(
@@ -1161,6 +1196,7 @@ mod tests {
         "AgentTabFrameAck",
         "AgentTabInput",
         "AnswerLogin",
+        "AppsShown",
         "ArrangeAgent",
         "BrowserCapability",
         "BrowserGrant",
@@ -1193,8 +1229,11 @@ mod tests {
         "GetChecklist",
         "GetHistoryEvents",
         "GetHistoryOverview",
+        "GetTeamChecklist",
         "Hello",
+        "LinkFollow",
         "LinkRequest",
+        "LinkUnfollow",
         "ListAppFiles",
         "ListBranches",
         "ListBrowserLog",
@@ -1239,6 +1278,7 @@ mod tests {
         "SetAgentBrowserLocale",
         "SetAgentCollapsed",
         "SetAnswerHold",
+        "SetChecklistScope",
         "SetFocusLayout",
         "SetFocusMode",
         "SetFolderCollapsed",
@@ -1258,6 +1298,7 @@ mod tests {
         "UndoAnswer",
         "UnpinAgent",
         "UploadChunk",
+        "ViewPanel",
         "WatchFiles",
         "WatchHistory",
         "WithdrawPairing",

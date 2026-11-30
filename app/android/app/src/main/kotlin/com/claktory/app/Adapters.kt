@@ -93,6 +93,7 @@ class Adapters private constructor(private val all: List<AutoCloseable>) : AutoC
                     DeviceChannel(messenger, context, attachments, camera, webAuth, share, photos, saves, owner),
                     // factory/dm-keys: the keys of end-to-end direct messages.
                     DmKeysChannel(messenger, context),
+                    OrgIdentitiesChannel(messenger, context),
                     // factory/secret-clipboard: Copy code's secret, cleared only if still there.
                     SecretClipboardChannel(messenger, context),
                     webAuth,
@@ -105,6 +106,8 @@ class Adapters private constructor(private val all: List<AutoCloseable>) : AutoC
                     LinksChannel(messenger, activity),
                     // factory/share-browser: a friend's shared website, in a Custom Tab kept alive.
                     ShareBrowser(messenger, activity),
+                    // factory/google: Sign in with Google for an organization, in a Custom Tab.
+                    GoogleSignIn(messenger, activity),
                     // factory/shared: what other apps share to Claktory.
                     SharedChannel(messenger, activity),
                     attachments,

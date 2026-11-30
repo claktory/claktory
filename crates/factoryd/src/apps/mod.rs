@@ -13,6 +13,7 @@
 
 pub(crate) mod a2ui;
 pub(crate) mod access;
+pub(crate) mod board;
 pub(crate) mod bundle;
 pub mod bundled;
 pub(crate) mod changes;
@@ -20,6 +21,10 @@ pub(crate) mod files;
 pub(crate) mod data;
 mod events;
 pub(crate) mod host;
+pub(crate) mod link;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use link::{look_again_for_test, set_github_for_test};
+pub(crate) mod org;
 pub(crate) mod pins;
 pub(crate) mod surfaces;
 
@@ -34,6 +39,8 @@ use serde::{Deserialize, Serialize};
 
 pub use host::{AppsLink, Launcher};
 pub(crate) use surfaces::Viewer;
+#[cfg(feature = "test-hooks")]
+pub use bundle::trust_key_for_tests;
 
 use crate::config::Config;
 use crate::factory::{Factory, RequestError, host_event};
@@ -79,6 +86,15 @@ pub struct AppConfig {
     /// upgrade() runs first).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub upgrade_from: String,
+    /// Where it came from, when it's a GitHub release; None for a
+    /// file or one of Claktory's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<link::Origin>,
+    /// What Claktory does with its newer releases: "nothing_new" installs
+    /// those that ask for nothing new by itself; anything else ('' too)
+    /// offers them.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub updates: String,
     /// Settings this version doesn't know, kept and written back as they
     /// were (`crate::config::Unknown`).
     #[serde(flatten)]
@@ -91,6 +107,14 @@ fn yes() -> bool {
 
 fn is_true(value: &bool) -> bool {
     *value
+}
+
+/// Who installs an app: the person (a file, or the Marketplace), or
+/// Claktory itself (its own apps, by itself).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Installer {
+    Person,
+    Claktory,
 }
 
 /// Who the vault gives an app's secrets to.
@@ -124,6 +148,12 @@ pub(crate) struct Apps {
     pins: pins::Pins,
     /// Claktory's own apps this release ships.
     pub(crate) bundled: bundled::Bundled,
+    /// Newer releases of the apps installed from GitHub.
+    pub(crate) links: link::Checks,
+    /// The open views of apps given projects' checklists (Work Board).
+    pub(crate) board: board::Watch,
+    /// Who drives the calls of the apps that hold a role, by token.
+    pub(crate) drivers: org::Drivers,
 }
 
 #[derive(Default)]
@@ -168,6 +198,9 @@ impl Default for Apps {
             surfaces: surfaces::Surfaces::default(),
             pins: pins::Pins::default(),
             bundled: bundled::Bundled::default(),
+            links: link::Checks::default(),
+            board: board::Watch::default(),
+            drivers: org::Drivers::default(),
         }
     }
 }
@@ -200,7 +233,7 @@ fn read_manifest(factory: &Factory, app: &AppConfig) -> Result<Manifest, String>
 }
 
 /// Whether each of the app's secrets is in the vault, given to it.
-fn setup_done(app: &AppConfig, manifest: &Manifest, vault: &v1::VaultState) -> Vec<(String, bool)> {
+pub(crate) fn setup_done(app: &AppConfig, manifest: &Manifest, vault: &v1::VaultState) -> Vec<(String, bool)> {
     let grantee = grantee(&app.id);
     manifest
         .secrets
@@ -344,6 +377,9 @@ pub(crate) fn infos(factory: &Factory, config: &Config, vault: &v1::VaultState) 
                 .collect(),
             bundled: bundled::is_bundled(factory, &app.id, &app.key),
             reads_files: manifest.data.iter().any(|data| data.kind == bundle::FILE),
+            origin: app.origin.as_ref().map(|origin| origin.info(&app.key, manifest)),
+            update_available: if app.origin.is_some() { factory.apps.links.available(&app.id) } else { String::new() },
+            updates: link::updates_of(app).into(),
         });
     }
     infos.sort_by_key(|info| info.name.to_lowercase());
@@ -457,11 +493,6 @@ fn app_tool(factory: &Arc<Factory>, agent: &str, manifest: &Manifest, spec: &bun
         let (weak, agent, app, name) = (weak.clone(), agent.clone(), app.clone(), name.clone());
         Box::pin(async move {
             let Some(factory) = weak.upgrade() else { return Err(factory_agent::Error::Other("Claktory is stopping.".into())) };
-            // An app that reaches the web hands its words on: no errand_open
-            // for the agent until its conversation starts afresh.
-            if factory.apps.manifest(&app).is_some_and(|manifest| !manifest.hosts.is_empty()) {
-                crate::errands::read_outside(&factory, &agent, "what an app read from the web");
-            }
             call(&factory, &app, &name, &args, &agent).await.map_err(factory_agent::Error::Other)
         })
     });
@@ -508,6 +539,9 @@ async fn call(factory: &Arc<Factory>, app: &str, tool: &str, args: &serde_json::
         let found = inner.config.agent(agent);
         (found.and_then(|agent| agent.project.clone()).unwrap_or_default(), found.is_some_and(crate::proposals::is_admin))
     };
+    // An app that holds a role acts for the agent calling it, held to its
+    // grants, until the call is answered.
+    let driven = manifest.org.as_ref().and_then(|_| org::agent(factory, app, agent)).map(|driver| org::drive(factory, driver));
     let asked = wire::Call {
         app_id: app.to_owned(),
         tool: tool.to_owned(),
@@ -515,9 +549,12 @@ async fn call(factory: &Arc<Factory>, app: &str, tool: &str, args: &serde_json::
         caller: agent.to_owned(),
         caller_project: project,
         caller_admin: admin,
-        caller_tainted: !factory.pipes.tainted(agent).is_empty() || crate::errands::outside_read(factory, agent).is_some(),
+        caller_tainted: false,
+        driven: driven.as_ref().map_or(0, |driven| driven.token),
     };
-    match host.ask(Body::Call(asked), CALL_DEADLINE).await? {
+    let answer = host.ask(Body::Call(asked), CALL_DEADLINE).await;
+    drop(driven);
+    match answer? {
         Body::CallResult(result) if result.is_error => Err(result.text),
         Body::CallResult(result) => {
             let data = serde_json::from_str(&result.data).unwrap_or_else(|_| serde_json::json!({}));
@@ -538,6 +575,22 @@ impl Factory {
         self.apps.available.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Tests: `agent` calls the app's tool `tool` with `args`, as its
+    /// tool would: what it answered, or why not.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn call_app_tool_for_test(self: &Arc<Self>, app: &str, tool: &str, args: serde_json::Value, agent: &str) -> Result<String, String> {
+        let result = call(self, app, tool, &args, agent).await?;
+        Ok(result
+            .content
+            .iter()
+            .filter_map(|part| match part {
+                factory_agent::ToolResultPart::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect())
+    }
+
     /// How the apps host starts, instead of its program beside factoryd's
     /// (tests use a stand-in).
     pub fn set_apps_host(&self, launcher: Launcher) {
@@ -556,6 +609,7 @@ impl Factory {
 /// and when a retry is due.
 pub(crate) async fn monitor(factory: Weak<Factory>) {
     let Some(wake) = factory.upgrade().map(|factory| factory.apps.wake.clone()) else { return };
+    tokio::spawn(surfaces::follow_grants(factory.clone()));
     loop {
         let next = {
             let Some(factory) = factory.upgrade() else { return };
@@ -563,6 +617,11 @@ pub(crate) async fn monitor(factory: Weak<Factory>) {
             // Claktory's own apps installed (or updated) by themselves,
             // once the installed ones' manifests are read.
             bundled::keep_installed(&factory).await;
+            // Newer releases of apps from GitHub, once a day.
+            tokio::spawn({
+                let factory = factory.clone();
+                async move { link::check(&factory, false).await }
+            });
             next
         };
         tokio::select! {
@@ -663,6 +722,12 @@ async fn reconcile(factory: &Arc<Factory>) -> Option<Duration> {
                 storage_mb: manifest.storage_mb,
                 upgrade_from: app.upgrade_from.clone(),
                 world: manifest.world.clone(),
+                org_role: match manifest.org.as_ref().map(|org| org.role) {
+                    Some(bundle::OrgRole::Org) => "org",
+                    Some(bundle::OrgRole::Member) => "member",
+                    None => "",
+                }
+                .to_owned(),
             };
             let _ = std::fs::create_dir_all(folder(factory, &app.id).join("data"));
             surfaces::app_not_running(factory, &app.id);
@@ -946,10 +1011,16 @@ fn handler(factory: Weak<Factory>) -> host::Handler {
                     host.answer(id, Body::DataAnswer(answer));
                 });
             }
+            Body::OrgAsk(asked) => {
+                tokio::spawn(async move {
+                    let answer = org::answer(&factory, asked).await;
+                    host.answer(id, Body::OrgAnswer(answer));
+                });
+            }
             Body::SetStatus(status) => {
                 let installed = factory.lock().config.apps.iter().any(|app| app.id == status.app_id);
                 if installed {
-                    let text: String = status.text.trim().chars().take(500).collect();
+                    let text = factory.redaction.current().quote(status.text.trim(), factory_agent::Length::Chars(500)).text;
                     factory.apps.state().apps.entry(status.app_id.clone()).or_default().status = text;
                     factory.apps_changed();
                 }
@@ -1000,9 +1071,39 @@ impl Factory {
         self: &Arc<Self>,
         request: &v1::InstallLocalApp,
     ) -> Result<Option<v1::AppPermissions>, RequestError> {
+        self.install_app(request, Installer::Person).await
+    }
+
+    /// `install_local_app`, by `installer`: an app that holds a role in
+    /// its organization is installed only by Claktory, for the role this
+    /// Claktory has (`bundled::keep_installed`), and only of Claktory's own
+    /// tier.
+    pub(crate) async fn install_app(
+        self: &Arc<Self>,
+        request: &v1::InstallLocalApp,
+        installer: Installer,
+    ) -> Result<Option<v1::AppPermissions>, RequestError> {
         let refused = |text: String| Err(RequestError::Apps(text));
         let bundled = request.bundled.trim();
-        let bytes = if !bundled.is_empty() {
+        let link = request.link.trim();
+        // A GitHub release: downloaded and kept to review; approved,
+        // the kept file, never downloaded again.
+        let mut release = None;
+        let bytes = if !link.is_empty() {
+            let parsed = link::parse(link).map_err(RequestError::Apps)?;
+            let (got, bytes) = if request.approve || !request.sha256.trim().is_empty() {
+                link::staged(self, &request.sha256).map_err(RequestError::Apps)?
+            } else {
+                let (got, bytes) = link::fetch(&parsed).await.map_err(RequestError::Apps)?;
+                link::stage(self, &got, &bytes).map_err(RequestError::Apps)?;
+                (got, bytes)
+            };
+            if !got.answers(&parsed) {
+                return refused("This app file was downloaded for another link. Look at the link again.".to_owned());
+            }
+            release = Some(got);
+            bytes
+        } else if !bundled.is_empty() {
             // One of Claktory's own, from this release: read and checked
             // again now, and held to Claktory's key, then reviewed and
             // installed like any file.
@@ -1046,17 +1147,59 @@ impl Factory {
                 bundle.manifest.name
             ));
         }
+        // A release's own apps' ids are theirs, whatever the source: another
+        // app under one could pass itself off as it.
+        if bundled.is_empty()
+            && let Some(offer) = self.apps.bundled.offers(self).into_iter().find(|offer| offer.manifest.id == bundle.manifest.id)
+            && offer.key != bundle.key
+        {
+            return refused(format!(
+                "Claktory comes with an app called {}, so no other app can use its id, {}.",
+                offer.manifest.name, offer.manifest.id
+            ));
+        }
+        if let Some(org) = &bundle.manifest.org {
+            let name = &bundle.manifest.name;
+            if installer == Installer::Person {
+                return refused(format!("{name} comes with your organization, so you can't install it yourself."));
+            }
+            if bundle.tier != Tier::Claktory {
+                return refused(format!("{name} holds a role in an organization, so only Claktory's own may be installed."));
+            }
+            if !bundled::role_here(self, org.role) {
+                return refused(format!("{name} isn't for this Claktory's place in its organization."));
+            }
+        }
+        // Never back to an older version: its fixes would be undone.
+        if let Some(installed) = &installed
+            && bundled::newer(&installed.version, &bundle.manifest.version)
+        {
+            return refused(format!(
+                "You have {} {}, which is newer than {}. Claktory doesn't install an older version over a newer one.",
+                bundle.manifest.name, installed.version, bundle.manifest.version
+            ));
+        }
+        let origin = match &release {
+            Some(release) => Some(link::checked(release, &bundle, installed.as_ref()).map_err(RequestError::Apps)?),
+            None => None,
+        };
         if !request.approve {
-            let from_path = request.content.is_empty() && bundled.is_empty();
-            return Ok(Some(self.permissions(&bundle, request.path.trim(), from_path, installed.as_ref())));
+            let from_path = request.content.is_empty() && bundled.is_empty() && link.is_empty();
+            let mut permissions = self.permissions(&bundle, request.path.trim(), from_path, installed.as_ref());
+            permissions.origin = origin.clone();
+            return Ok(Some(permissions));
         }
         if request.sha256.trim() != bundle.sha256 {
             return refused("This file isn't the one you reviewed. Review it again before installing.".to_owned());
         }
         if installed.as_ref().is_some_and(|installed| installed.sha256 == bundle.sha256) {
             // The same file again: nothing to do.
+            if let Some(release) = &release {
+                let _ = link::forget(self, &release.sha256);
+            }
             return Ok(None);
         }
+        let kept_origin = release.as_ref().map(link::Origin::of);
         let id = bundle.manifest.id.clone();
         let version = bundle.manifest.version.clone();
         let dir = folder(self, &id).join(&version);
@@ -1088,6 +1231,9 @@ impl Factory {
                     }
                     app.version = version.clone();
                     app.sha256 = sha256;
+                    // From a file or Claktory's own, it no longer follows
+                    // a repository.
+                    app.origin = kept_origin.clone();
                 }
                 None => config.apps.push(AppConfig {
                     id: id.clone(),
@@ -1101,12 +1247,18 @@ impl Factory {
                     secrets: BTreeMap::new(),
                     sources: Vec::new(),
                     upgrade_from: String::new(),
+                    origin: kept_origin.clone(),
+                    updates: String::new(),
                     other: crate::config::Unknown::new(),
                 }),
             }
             Ok(())
         })
         .await?;
+        if let Some(release) = &release {
+            let _ = link::forget(self, &release.sha256);
+        }
+        self.apps.links.installed(&id);
         {
             let mut state = self.apps.state();
             state.manifests.insert(id.clone(), Arc::new(bundle.manifest.clone()));
@@ -1137,8 +1289,18 @@ impl Factory {
         let mut added = Vec::new();
         let installed_version = installed.map(|installed| installed.version.clone()).unwrap_or_default();
         if let Some(before) = installed.and_then(|installed| self.apps.manifest(&installed.id)) {
-            for host in manifest.hosts.iter().filter(|host| !before.hosts.contains(host)) {
+            let new_hosts: Vec<String> = manifest.hosts.iter().filter(|host| !before.hosts.contains(host)).cloned().collect();
+            for host in &new_hosts {
                 added.push(format!("Reach {host}"));
+            }
+            // What it already reads that's private could go there too: said
+            // beside the data, on the card that alone lets it reach them.
+            if !new_hosts.is_empty() {
+                for id in installed.map(|installed| installed.sources.as_slice()).unwrap_or_default() {
+                    if let Some(source) = data::offer(self, &before, id).filter(|source| source.private) {
+                        added.push(format!("{} could go to {} too", source.label, changes::and(&new_hosts)));
+                    }
+                }
             }
             for scope in manifest.scopes.iter().filter(|scope| before.scope(&scope.id).is_none()) {
                 added.push(format!("Agents you give it to can: {}", lower_first(&scope.label)));
@@ -1178,6 +1340,7 @@ impl Factory {
             installed_version,
             added,
             sources,
+            origin: None,
         }
     }
 
@@ -1201,6 +1364,31 @@ impl Factory {
         }
         self.apps_changed();
         self.apps.poke();
+        Ok(())
+    }
+
+    /// Whether an app installed from a GitHub release installs its new
+    /// releases by itself when they ask for nothing new. Only the
+    /// person sets it; an app that doesn't follow a release can't.
+    pub(crate) async fn set_app_updates(&self, request: &v1::SetAppUpdates) -> Result<(), RequestError> {
+        let id = request.app_id.clone();
+        let updates = match v1::AppUpdates::try_from(request.updates) {
+            Ok(v1::AppUpdates::NothingNew) => "nothing_new",
+            Ok(v1::AppUpdates::Ask) | Ok(v1::AppUpdates::Unspecified) => "",
+            Err(_) => return Err(RequestError::Apps("That isn't a way an app can update.".to_owned())),
+        };
+        self.edit_config(|config| {
+            let app = config.apps.iter_mut().find(|app| app.id == id).ok_or_else(|| no_app(&id))?;
+            if app.origin.is_none() {
+                return Err(RequestError::Apps(format!(
+                    "\"{id}\" wasn't installed from a GitHub release, so it has no new releases to follow."
+                )));
+            }
+            app.updates = updates.to_owned();
+            Ok(())
+        })
+        .await?;
+        self.apps_changed();
         Ok(())
     }
 
@@ -1382,7 +1570,7 @@ impl Factory {
 }
 
 /// A label inside a sentence: "Bot token" → "bot token"; "API key" stays.
-pub(super) fn lower_first(label: &str) -> String {
+pub(crate) fn lower_first(label: &str) -> String {
     let mut chars = label.chars();
     match (chars.next(), chars.next()) {
         (Some(first), Some(second)) if first.is_uppercase() && !second.is_uppercase() => {

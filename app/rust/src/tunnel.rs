@@ -194,8 +194,8 @@ pub const CLAKTORY_RELAY: &str = "https://relay.claktory.com/";
 /// A device endpoint with [key], homed on its Claktory's [relays] (#450:
 /// Claktory's relay forwards only to or from a signed-in Claktory, so a
 /// device follows its Claktory to n0's relays while that isn't signed in),
-/// with iroh's address lookup, so a backend whose home relay changed is
-/// still found.
+/// looking its Claktory up in [lookup] ([pairing_lookup]), so a backend
+/// whose home relay changed is still found.
 ///
 /// Only those, not n0's whole map (#388): that makes the device probe
 /// every region before it picks one (1 to 1.4 s on a good network against
@@ -204,20 +204,32 @@ pub const CLAKTORY_RELAY: &str = "https://relay.claktory.com/";
 /// at once through the relay the backend's pairing code names (or the one
 /// the lookup finds), whatever this map holds.
 ///
-/// It looks backends up as n0's preset does (pkarr over HTTPS, and DNS),
-/// but never publishes its own address: nothing dials a device, and the
-/// backend reaches it on the connection it made (#413: ~5 KB for every
-/// endpoint made afresh, and again every 5 minutes, on a phone's data).
-pub async fn device_endpoint(key: SecretKey, relays: &[RelayUrl]) -> anyhow::Result<Endpoint> {
-    use iroh::address_lookup::{DnsAddressLookup, PkarrResolver};
-    Ok(Endpoint::builder(presets::Minimal)
-        .address_lookup(PkarrResolver::n0_dns())
-        .address_lookup(DnsAddressLookup::n0_dns())
+/// It only looks backends up, and never publishes its own address: nothing
+/// dials a device, and the backend reaches it on the connection it made
+/// (about 5 KB for every endpoint made afresh, and again every 5 minutes,
+/// on a phone's data).
+pub async fn device_endpoint(key: SecretKey, relays: &[RelayUrl], lookup: &claktory_lookup::Lookup) -> anyhow::Result<Endpoint> {
+    let endpoint = Endpoint::builder(presets::Minimal)
         .relay_mode(device_relays(relays))
         .secret_key(key)
         .transport_config(device_transport())
         .bind()
-        .await?)
+        .await?;
+    claktory_lookup::apply(&endpoint, lookup, claktory_lookup::Role::Resolve)?;
+    Ok(endpoint)
+}
+
+/// A personal Claktory's lookup as its pairing code's `l=` says
+/// ([written]): n0's when it says nothing (every code from before it),
+/// none, or a pkarr relay at a URL, each request signed with this device's
+/// key. A URL that isn't one fails, rather than falling back to n0's.
+pub fn pairing_lookup(written: Option<&str>) -> anyhow::Result<claktory_lookup::Lookup> {
+    use claktory_lookup::Lookup;
+    match written.map(str::trim) {
+        None | Some("") => Ok(Lookup::N0),
+        Some("none") => Ok(Lookup::None),
+        Some(url) => Ok(Lookup::Url { url: crate::link::lookup_url(url)?, sign: true }),
+    }
 }
 
 /// The device's relays: its Claktory's, as its pairing code names them and
@@ -265,7 +277,7 @@ pub fn relay_urls(relays: &[String]) -> Vec<RelayUrl> {
 /// bytes, and on a deep queue it fills the queue to seconds of delay, so
 /// a message waits behind an upload. BBR3 paces to the bandwidth it
 /// measures.
-fn device_transport() -> iroh::endpoint::QuicTransportConfig {
+pub(crate) fn device_transport() -> iroh::endpoint::QuicTransportConfig {
     transport_for(cfg!(target_os = "android"))
 }
 
@@ -1511,6 +1523,19 @@ fn explain_closed(error: &ConnectionError) -> (String, Failure) {
 mod tests {
     use super::*;
     use iroh::RelayMode;
+
+    #[test]
+    fn a_pairing_codes_lookup_is_n0s_unless_it_says_otherwise_and_never_n0s_when_it_does() {
+        use claktory_lookup::Lookup;
+        assert_eq!(pairing_lookup(None).unwrap(), Lookup::N0, "every code from before it");
+        assert_eq!(pairing_lookup(Some("")).unwrap(), Lookup::N0);
+        assert_eq!(pairing_lookup(Some("none")).unwrap(), Lookup::None);
+        assert_eq!(
+            pairing_lookup(Some("https://lookup.example/pkarr")).unwrap(),
+            Lookup::Url { url: "https://lookup.example/pkarr".parse().unwrap(), sign: true }
+        );
+        assert!(pairing_lookup(Some("lookup.example")).is_err(), "not n0's in its place");
+    }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn transport_close(code: TransportErrorCode, reason: &str) -> ConnectionError {
@@ -1566,7 +1591,7 @@ mod tests {
     #[ignore = "needs the network and relay.claktory.com"]
     async fn the_status_says_how_long_the_relay_took_or_why_it_cant_be_reached() {
         let backend = echo_backend().await;
-        let make: MakeEndpoint = Arc::new(|| Box::pin(device_endpoint(SecretKey::generate(), &[])));
+        let make: MakeEndpoint = Arc::new(|| Box::pin(device_endpoint(SecretKey::generate(), &[], &claktory_lookup::Lookup::N0)));
         let tunnel = Tunnel::open_with(make, REBUILD_AFTER, backend.addr()).await.unwrap();
         let begun = Instant::now();
         while !tunnel.status().relay_connected && begun.elapsed() < Duration::from_secs(15) {
@@ -2064,8 +2089,12 @@ mod tests {
                 });
             }
         });
-        let device =
-            Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled).transport_config(transport_for(false)).bind().await.unwrap();
+        let device = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .transport_config(transport_for(false))
+            .bind()
+            .await
+            .unwrap();
         let tunnel = Tunnel::open(device, backend.addr()).await.unwrap();
         round_trip(&tunnel).await;
         let connection = tokio::time::timeout(Duration::from_secs(5), connections.recv()).await.expect("in time").expect("a connection");

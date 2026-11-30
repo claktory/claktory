@@ -272,6 +272,8 @@ Future<T?> presentSheet<T>(
   required Widget Function(BuildContext context, void Function([T?]) close)
   builder,
   String? title,
+  ValueListenable<String>? liveTitle,
+  Widget? titleAction,
   bool tall = false,
   bool closeButton = true,
   bool padded = true,
@@ -340,6 +342,8 @@ Future<T?> presentSheet<T>(
         canClose: () => guard.mayClose == null,
         child: PhoneSheet(
           title: title,
+          liveTitle: liveTitle,
+          titleAction: titleAction,
           tall: tall,
           padded: padded,
           onClose: closeButton ? dismiss : null,
@@ -363,93 +367,6 @@ Future<T?> presentSheet<T>(
   );
   overlay.insert(entry);
   return done.future;
-}
-
-/// A sheet driven by state rather than presented: [child] shows in a tall
-/// [PhoneSheet] (no title or Close: it draws its own) rising over what's
-/// under this widget, for as long as it isn't null, and goes down when it
-/// turns null. Dragging it down, tapping the dimmed screen or Esc calls
-/// [onDismiss], which should make [child] null (an extension's panel,
-/// closed on the backend). Place it in a [Stack] over the screen.
-class PhoneSheetHost extends StatefulWidget {
-  const PhoneSheetHost({super.key, required this.onDismiss, this.child});
-
-  final VoidCallback onDismiss;
-  final Widget? child;
-
-  @override
-  State<PhoneSheetHost> createState() => _PhoneSheetHostState();
-}
-
-class _PhoneSheetHostState extends State<PhoneSheetHost> {
-  var _host = GlobalKey<_SheetHostState>();
-
-  /// What shows: [PhoneSheetHost.child], kept while it goes down.
-  Widget? _shown;
-
-  /// Going down: one that rises meanwhile starts afresh.
-  var _closing = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _show(widget.child);
-  }
-
-  @override
-  void didUpdateWidget(PhoneSheetHost old) {
-    super.didUpdateWidget(old);
-    final child = widget.child;
-    if (child != null) {
-      _show(child);
-    } else if (_shown != null && !_closing) {
-      _closing = true;
-      final host = _host;
-      unawaited(
-        (host.currentState?.dismiss() ?? Future<void>.value()).whenComplete(() {
-          // Unless another rose meanwhile.
-          if (mounted && _host == host && widget.child == null) {
-            setState(_hide);
-          }
-        }),
-      );
-    }
-  }
-
-  void _show(Widget? child) {
-    if (child == null) return;
-    if (_shown == null) _countSheets(1);
-    if (_closing) {
-      _closing = false;
-      _host = GlobalKey<_SheetHostState>();
-    }
-    _shown = child;
-  }
-
-  void _hide() {
-    if (_shown == null) return;
-    _shown = null;
-    _closing = false;
-    _countSheets(-1);
-  }
-
-  @override
-  void dispose() {
-    _hide();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final shown = _shown;
-    if (shown == null) return const SizedBox.shrink();
-    return _SheetHost(
-      key: _host,
-      onDismiss: widget.onDismiss,
-      back: PhoneBack.maybeOf(context),
-      child: PhoneSheet(tall: true, padded: false, child: shown),
-    );
-  }
 }
 
 /// What a sheet's content says about being dismissed (dragged down, the
@@ -738,6 +655,8 @@ class PhoneSheet extends StatelessWidget {
     super.key,
     required this.child,
     this.title,
+    this.liveTitle,
+    this.titleAction,
     this.onClose,
     this.tall = false,
     this.padded = true,
@@ -745,6 +664,12 @@ class PhoneSheet extends StatelessWidget {
 
   final Widget child;
   final String? title;
+
+  /// The title as it changes ("3 comments"), in [title]'s place.
+  final ValueListenable<String>? liveTitle;
+
+  /// A quiet action in the title's row, before Close ("Show 2 resolved").
+  final Widget? titleAction;
 
   /// Close, at the end of the title's row; none without one.
   final VoidCallback? onClose;
@@ -772,6 +697,8 @@ class PhoneSheet extends StatelessWidget {
             child: child,
           );
     final title = this.title;
+    final liveTitle = this.liveTitle;
+    final titleAction = this.titleAction;
     final onClose = this.onClose;
     final top = Column(
       mainAxisSize: MainAxisSize.min,
@@ -796,7 +723,7 @@ class PhoneSheet extends StatelessWidget {
                   ),
           ),
         ),
-        if (title != null || onClose != null)
+        if (title != null || liveTitle != null || onClose != null)
           Padding(
             padding: const EdgeInsetsDirectional.only(
               start: Touch.gutter,
@@ -809,13 +736,41 @@ class PhoneSheet extends StatelessWidget {
                   Expanded(
                     child: Semantics(
                       header: true,
-                      child: Text(
-                        title ?? '',
-                        style: PhoneType.emphasis.copyWith(color: palette.text),
-                      ),
+                      child: liveTitle == null
+                          ? Text(
+                              title ?? '',
+                              style: PhoneType.emphasis.copyWith(
+                                color: palette.text,
+                              ),
+                            )
+                          : ValueListenableBuilder<String>(
+                              valueListenable: liveTitle,
+                              builder: (context, title, _) => Text(
+                                title,
+                                style: PhoneType.emphasis.copyWith(
+                                  color: palette.text,
+                                ),
+                              ),
+                            ),
                     ),
                   ),
-                  if (onClose != null) HeaderButton.close(onTap: onClose),
+                  ?titleAction,
+                  if (onClose != null)
+                    HeaderButton(
+                      label: 'Close',
+                      onTap: onClose,
+                      // Grows with the text, as the words beside it do.
+                      glyph: (color) => glyphWithText(
+                        context,
+                        ExtensionGlyph(
+                          icon: 'x',
+                          name: 'Close',
+                          color: color,
+                          size: 20,
+                        ),
+                        size: 20,
+                      ),
+                    ),
                 ],
               ),
             ),
@@ -876,8 +831,8 @@ class PhoneSheet extends StatelessWidget {
     }
     return Semantics(
       scopesRoute: true,
-      namesRoute: title != null,
-      label: title,
+      namesRoute: title != null || liveTitle != null,
+      label: title ?? liveTitle?.value,
       explicitChildNodes: true,
       child: Container(
         constraints: BoxConstraints(maxHeight: math.max(0, room)),

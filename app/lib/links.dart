@@ -17,6 +17,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import 'approve_elsewhere.dart';
+import 'claktory_problem.dart' show showAddClaktory;
 import 'connections.dart';
 import 'controls.dart' show showModal;
 import 'devices.dart' show thisDeviceKind;
@@ -27,6 +28,7 @@ import 'mobile/device.dart' show deviceCapabilities;
 import 'mobile/drawer.dart' show PhoneDrawerHost;
 import 'mobile/local_network.dart' show connectNewClaktory;
 import 'mobile/permission.dart' show permissionHost;
+import 'org/join_link.dart';
 import 'rail.dart' show PhoneClaktories;
 import 'scope.dart';
 import 'visible_codes.dart' show nameInText;
@@ -351,6 +353,19 @@ class _LinkOpenerState extends State<LinkOpener> {
     if (!mounted) return;
     final link = _links.take();
     if (link == null) return;
+    // An organization's join link opens Add a Claktory at its Join, and
+    // nothing more without the person; another claktory.com address the
+    // app was opened with only because it claims them all goes back to
+    // the browser.
+    if (orgJoinLink(link) case final join?) {
+      PhoneDrawerHost.closeAll();
+      showAddClaktory(context, join: join);
+      return;
+    }
+    if (belongsInBrowser(link)) {
+      unawaited(openInBrowser(link));
+      return;
+    }
     final asked = parseLink(link);
     if (asked == null) return;
     // Windows takes no code, a link's included: refused, unread, with where

@@ -16,6 +16,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'app_test.dart' show builder, workspace;
 import 'harness.dart';
+import 'secret_clipboard_fake.dart';
 
 SecretInfo _aws({List<SecretGrant> grants = const []}) => SecretInfo(
   id: 's1',
@@ -118,6 +119,52 @@ void main() {
     }
   });
 
+  testWidgets("a secret whose value another one has says so, naming it, "
+      'and one whose values are its own says nothing', (tester) async {
+    SecretInfo secret(String id, String name, [List<String> same = const []]) =>
+        SecretInfo(
+          id: id,
+          name: name,
+          variables: [SecretVariable(name: 'TOKEN')],
+          sameValueAs: same,
+        );
+    final harness = Harness(
+      _workspace(
+        secrets: [
+          secret('s1', 'GitHub', ['s2']),
+          secret('s2', 'Deploy', ['s1', 's3']),
+          secret('s3', 'CI', ['s2']),
+          secret('s4', 'Stripe'),
+          secret('s5', 'Docker', ['s1', 's2', 's3']),
+        ],
+      ),
+    );
+    await _show(tester, harness, const SecretsSettings());
+    expect(
+      find.text(
+        'Same value as Deploy, so where Claktory hides it, it may show as '
+        'Deploy instead.',
+      ),
+      findsNWidgets(2),
+      reason: 'GitHub and CI',
+    );
+    expect(
+      find.text(
+        'Same value as GitHub and CI, so where Claktory hides it, it may '
+        'show as one of those instead.',
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.text(
+        'Same value as GitHub, Deploy and CI, so where Claktory hides it, it '
+        'may show as one of those instead.',
+      ),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Same value as'), findsNWidgets(4));
+  });
+
   testWidgets('Give to… gives it at once', (tester) async {
     final harness = Harness(_workspace());
     await _show(tester, harness, const SecretsSettings());
@@ -184,6 +231,55 @@ void main() {
     await tester.pump();
     expect(clipboard.last, '');
   });
+
+  testWidgets(
+    'on Windows Copy keeps the value out of the clipboard history, cleared '
+    'when its minute is up; when it can\'t, nothing is copied',
+    (tester) async {
+      final secret = FakeSecretClipboard.install();
+      final harness = Harness(_workspace());
+      harness.backend.secretValues['s1'] = [
+        SecretEntry(variable: 'AWS_ACCESS_KEY_ID', value: 'AKIA0000007XQA'),
+        SecretEntry(variable: 'AWS_SECRET_ACCESS_KEY', value: 'abcdefgh3f9a'),
+      ];
+      final plain = <String>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.setData') {
+            plain.add((call.arguments as Map)['text'] as String);
+          }
+          return null;
+        },
+      );
+      await _show(tester, harness, const SecretsSettings());
+      await tester.tap(_labeled('AWS'));
+      await pumpFrames(tester);
+      await tester.tap(find.text('Copy').last);
+      await pumpFrames(tester);
+      expect(secret.copies, [('abcdefgh3f9a', 60)]);
+      expect(plain, isEmpty);
+      expect(
+        find.text('Copied. The clipboard clears in a minute.'),
+        findsOneWidget,
+      );
+      await tester.pump(const Duration(seconds: 61));
+      expect(secret.cleared, [1]);
+
+      secret.fails = true;
+      await tester.tap(find.text('Copy').last);
+      await pumpFrames(tester);
+      expect(secret.copies, hasLength(1));
+      expect(plain, isEmpty);
+      expect(
+        find.text(
+          "Couldn't copy. Another app is using the clipboard. Try again.",
+        ),
+        findsOneWidget,
+      );
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.windows),
+  );
 
   testWidgets('taking back can stop the tasks using it', (tester) async {
     final harness = Harness(
@@ -1156,10 +1252,9 @@ void main() {
       );
     });
 
-    testWidgets("Mike can't choose: says why, and Choose from your secrets… "
-        'searches yours, the likeliest first, never a website login', (
-      tester,
-    ) async {
+    testWidgets("Mike can't choose: no line about why; Closest matches has "
+        'the likeliest chosen, and Choose from your secrets… searches all of '
+        'yours, the likeliest first, never a website login', (tester) async {
       final harness = Harness(
         _workspace(
           secrets: [
@@ -1183,29 +1278,33 @@ void main() {
         harness,
         SecretRequestCard(approval()..adminCanChoose = false),
       );
-      expect(
-        find.text(
-          "Choose this one yourself: Mike has read a web page or a pipe, so "
-          "it can't pick secrets for you right now.",
-        ),
-        findsOneWidget,
-      );
+      expect(find.textContaining('Choose this one yourself'), findsNothing);
       expect(find.text('Ask Mike'), findsNothing);
-      expect(field('Paste it here'), findsOneWidget);
+      expect(find.text('Closest matches'), findsOneWidget);
+      expect(find.text('Give Mail sender to June'), findsOneWidget);
+      expect(field('Paste it here'), findsNothing);
       await tester.tap(find.text('Choose from your secrets…'));
       await pumpFrames(tester);
       expect(field('Search your secrets'), findsOneWidget);
       expect(find.text('Shop login'), findsNothing);
+      final search = find.byWidgetPredicate(
+        (w) => w is TextField && w.placeholder == 'Search your secrets',
+      );
+      Finder listed(String name) => find.descendant(
+        of: find.ancestor(of: search, matching: find.byType(Column)).first,
+        matching: find.text(name),
+      );
       // Like the one asked for first.
       expect(
-        tester.getTopLeft(find.text('Mail sender')).dy,
-        lessThan(tester.getTopLeft(find.text('AWS')).dy),
+        tester.getTopLeft(listed('Mail sender')).dy,
+        lessThan(tester.getTopLeft(listed('AWS')).dy),
       );
       await tester.enterText(field('Search your secrets'), 'aws');
       await pumpFrames(tester);
-      expect(find.text('Mail sender'), findsNothing);
-      await tester.enterText(field('Search your secrets'), 'newsletter');
+      expect(listed('Mail sender'), findsNothing);
+      await tester.tap(listed('AWS'));
       await pumpFrames(tester);
+      expect(find.text('Give AWS to June'), findsOneWidget);
       await tester.tap(find.text('Mail sender'));
       await pumpFrames(tester);
       await tester.tap(find.text('Give Mail sender to June'));
@@ -1223,8 +1322,158 @@ void main() {
       final harness = Harness(_workspace());
       await _show(tester, harness, SecretRequestCard(resend()));
       expect(find.textContaining('Ask '), findsNothing);
-      expect(find.byKey(const ValueKey('secret-admin-barred')), findsNothing);
       expect(find.text('Choose from your secrets…'), findsOneWidget);
+    });
+
+    testWidgets('choosing among 50 secrets yourself: Closest matches lists '
+        'the three likeliest on the card, the closest chosen, and another is '
+        'a tap away', (tester) async {
+      final harness = Harness(
+        _workspace(
+          secrets: [
+            for (var i = 0; i < 47; i++)
+              SecretInfo(
+                id: 'x$i',
+                name: 'Other service $i',
+                variables: [SecretVariable(name: 'OTHER_$i')],
+              ),
+            SecretInfo(
+              id: 'r1',
+              name: 'Resend live',
+              variables: [SecretVariable(name: 'RESEND_API_KEY')],
+            ),
+            SecretInfo(
+              id: 'r2',
+              name: 'Resend test',
+              variables: [SecretVariable(name: 'RESEND_TEST_KEY')],
+            ),
+            SecretInfo(
+              id: 'm1',
+              name: 'Mail relay',
+              variables: [SecretVariable(name: 'SMTP_PASSWORD')],
+            ),
+          ],
+        ),
+      );
+      await _show(tester, harness, SecretRequestCard(resend()));
+      final closest = find.byKey(const ValueKey('secret-closest'));
+      expect(find.text('Closest matches'), findsOneWidget);
+      Finder listed(String name) =>
+          find.descendant(of: closest, matching: find.text(name));
+      expect(listed('Resend live'), findsOneWidget);
+      expect(listed('Resend test'), findsOneWidget);
+      expect(listed('Mail relay'), findsOneWidget);
+      expect(find.textContaining('Other service'), findsNothing);
+      expect(
+        tester.getTopLeft(listed('Resend live')).dy,
+        lessThan(tester.getTopLeft(listed('Resend test')).dy),
+      );
+      expect(find.text('Give Resend live to June'), findsOneWidget);
+      expect(find.text('Choose from your secrets…'), findsOneWidget);
+      await tester.tap(listed('Resend test'));
+      await pumpFrames(tester);
+      expect(find.text('Give Resend test to June'), findsOneWidget);
+      await tester.tap(find.text('Give Resend test to June'));
+      await pumpFrames(tester);
+      expect(
+        _sent(
+          harness,
+          (m) => m.hasDecideSecretRequest(),
+        ).single.decideSecretRequest.secretId,
+        'r2',
+      );
+    });
+
+    testWidgets('Closest matches: between two alike, the one of the kind '
+        'asked for (a token for a token) first and chosen', (tester) async {
+      final harness = Harness(
+        _workspace(
+          secrets: [
+            SecretInfo(
+              id: 'k',
+              name: 'GitHub deploy key',
+              variables: [SecretVariable(name: 'GITHUB_DEPLOY_KEY')],
+            ),
+            SecretInfo(
+              id: 't',
+              name: 'GitHub token',
+              variables: [SecretVariable(name: 'GITHUB_PAT')],
+            ),
+          ],
+        ),
+      );
+      await _show(
+        tester,
+        harness,
+        SecretRequestCard(
+          resend()
+            ..newSecret = NewSecret(
+              name: 'GitHub read token',
+              variables: [SecretVariable(name: 'GH_READ')],
+            ),
+        ),
+      );
+      final closest = find.byKey(const ValueKey('secret-closest'));
+      Finder listed(String name) =>
+          find.descendant(of: closest, matching: find.text(name));
+      expect(
+        tester.getTopLeft(listed('GitHub token')).dy,
+        lessThan(tester.getTopLeft(listed('GitHub deploy key')).dy),
+      );
+      expect(find.text('Give GitHub token to June'), findsOneWidget);
+    });
+
+    testWidgets('folded under Ask Mike with some of yours close: no line '
+        'saying none fits; with nothing close, the line', (tester) async {
+      final harness = Harness(
+        _workspace(
+          secrets: [
+            _aws(),
+            SecretInfo(
+              id: 'r2',
+              name: 'Resend test',
+              variables: [SecretVariable(name: 'RESEND_TEST_KEY')],
+            ),
+          ],
+        ),
+      );
+      await _show(tester, harness, SecretRequestCard(approval()));
+      expect(find.text('Ask Mike'), findsOneWidget);
+      expect(find.byKey(const ValueKey('secret-none-fits')), findsNothing);
+      expect(field('Paste it here'), findsNothing);
+      harness.backend.workspace.apply(_workspace());
+      await pumpFrames(tester);
+      expect(find.byKey(const ValueKey('secret-none-fits')), findsOneWidget);
+    });
+
+    testWidgets('Add it yourself beside Ask Mike: Closest matches with none '
+        'chosen over the form, and Choose from your secrets… for the rest', (
+      tester,
+    ) async {
+      final harness = Harness(
+        _workspace(
+          secrets: [
+            _aws(),
+            SecretInfo(
+              id: 'r2',
+              name: 'Resend test',
+              variables: [SecretVariable(name: 'RESEND_TEST_KEY')],
+            ),
+          ],
+        ),
+      );
+      await _show(tester, harness, SecretRequestCard(approval()));
+      expect(find.text('Closest matches'), findsNothing);
+      await tester.tap(find.text('Add it yourself'));
+      await pumpFrames(tester);
+      expect(find.text('Closest matches'), findsOneWidget);
+      expect(find.text('Add and give to June'), findsOneWidget);
+      expect(field('Paste it here'), findsOneWidget);
+      expect(find.text('Choose from your secrets…'), findsOneWidget);
+      await tester.tap(find.text('Resend test'));
+      await pumpFrames(tester);
+      expect(find.text('Give Resend test to June'), findsOneWidget);
+      expect(find.text('Ask Mike'), findsOneWidget);
     });
 
     testWidgets('a connected service that can make it: Ask Mike to make it, '
@@ -1451,24 +1700,6 @@ void main() {
         find.text('Mike: “It sends the newsletter, which June described.”'),
         findsOneWidget,
       );
-    });
-
-    testWidgets("Mike barred while it holds it: the wait says so", (
-      tester,
-    ) async {
-      final harness = Harness(_workspace());
-      await _show(
-        tester,
-        harness,
-        SecretRequestCard(
-          approval()
-            ..adminCanChoose = false
-            ..state = SecretRequestState.SECRET_REQUEST_STATE_APPROVED
-            ..approvedMs = Int64(1000),
-        ),
-      );
-      expect(find.byKey(const ValueKey('secret-admin-barred')), findsOneWidget);
-      expect(find.text('Add it here instead'), findsOneWidget);
     });
   });
 

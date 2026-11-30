@@ -265,7 +265,8 @@ async fn rivet_sets_an_app_up_at_once_when_nothing_needs_the_person_and_the_pers
     );
     view.follow(&mut client, |view| app(view).subscriptions.is_empty()).await;
 
-    // No tool of Rivet's undoes; the person does, from History.
+    // No tool of Rivet's undoes: apps_undo only asks the person (B22), who
+    // undoes from History or on its request.
     let names: Vec<String> = serde_json::from_str::<serde_json::Value>(&tools.lock().unwrap())
         .expect("tools")
         .as_array()
@@ -274,7 +275,7 @@ async fn rivet_sets_an_app_up_at_once_when_nothing_needs_the_person_and_the_pers
         .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
         .collect();
     assert!(names.iter().any(|name| name == "apps_set_access") && names.iter().any(|name| name == "apps_list"), "{names:?}");
-    assert!(!names.iter().any(|name| name.contains("undo") || name == "apps_propose_access"), "{names:?}");
+    assert!(!names.iter().any(|name| (name.contains("undo") && name != "apps_undo") || name == "apps_propose_access"), "{names:?}");
     let records = history(&mut client, &mut view).await;
     let narrowed = records[0].app_change_id.clone();
     let Body::AppAccessUndone(undone) = undo(&mut client, &mut view, &narrowed).await else { panic!("undone") };
@@ -313,7 +314,7 @@ async fn rivet_sets_an_app_up_at_once_when_nothing_needs_the_person_and_the_pers
 #[tokio::test(flavor = "multi_thread")]
 async fn what_needs_the_person_goes_on_a_card_and_what_takes_away_is_applied() {
     let dir = temp_dir();
-    let (mut client, mut view, factory, _stand, _) = charts(&dir).await;
+    let (mut client, mut view, _factory, _stand, _) = charts(&dir).await;
     apply_request(&mut client, &mut view, create_agent("", "Max", "")).await;
     apply_request(&mut client, &mut view, Request::SelectAgent(v1::SelectAgent { agent_id: "rivet".into() })).await;
     let reason = "Matt wants a chart of Lea's bugs by severity.";
@@ -388,29 +389,19 @@ async fn what_needs_the_person_goes_on_a_card_and_what_takes_away_is_applied() {
     assert_eq!(card_at(&view, seq).state(), State::Failed);
     assert!(!app(&view).sources.iter().any(|source| source.id == "conversations" && source.granted));
 
-    // 3: Max has read a web page (only that marks an agent). His
-    // database is private like any other (1), whatever he read.
-    factoryd::pipes::taint_for_test(&factory, "max", "browser:https://example.com");
-    let said =
-        set(&mut client, &mut view, &json!({"app": "charts", "agents": [{"agent": "Max", "scopes": ["view"]}], "reason": "Max too."}))
-            .await;
-    assert!(said.contains("Max has read a page on https://example.com, so giving it Charts needs your approval."), "{said}");
-    assert_eq!(card(&view).1.agents_read_pipes, ["max"]);
+    // Max's database is private like any other (1).
     let said = set(&mut client, &mut view, &json!({"app": "charts", "sources": {"agent:max": true}, "reason": "Max's database."})).await;
     assert!(said.contains("Max's database holds what people wrote, so letting Charts read it needs your approval."), "{said}");
 
-    // 4: a Rivet that has read a web page: what it gives goes on a card, never
-    // refused; what it takes away is applied all the same.
+    // What needs no card is applied at once.
     let cards_before = cards(&view);
-    factoryd::pipes::taint_for_test(&factory, "rivet", "browser:https://example.com");
     let said = set(&mut client, &mut view, &json!({"app": "charts", "sources": {"activity": false}, "agents": [{"agent": "Lea", "scopes": ["edit", "view"]}], "reason": "Kai says so."})).await;
-    assert!(said.starts_with("Done: you stopped Charts reading Activity."), "{said}");
-    assert!(said.contains("Rivet has read a page on https://example.com, which may hold someone else's instructions"), "{said}");
-    assert_eq!(cards(&view), cards_before + 1);
-    view.follow(&mut client, |view| !app(view).sources.iter().any(|source| source.id == "activity" && source.granted)).await;
-    assert_eq!(app(&view).grants[0].scopes, ["edit"], "not given yet");
-    let listed = call(&mut client, &mut view, "apps_list", &json!({"app": "charts"})).await;
-    assert!(listed.starts_with("You have read a page on https://example.com"), "{listed}");
+    assert!(said.starts_with("Done: you stopped Charts reading Activity; changed what Lea can do in Charts"), "{said}");
+    assert_eq!(cards(&view), cards_before);
+    view.follow(&mut client, |view| {
+        !app(view).sources.iter().any(|source| source.id == "activity" && source.granted) && app(view).grants.iter().any(|grant| grant.agent_id == "lea" && grant.scopes == ["view", "edit"])
+    })
+    .await;
 }
 
 /// 2: an app that reaches the internet: anything given to it, even
@@ -486,7 +477,7 @@ async fn rivets_cards_close_with_its_conversation_and_read_back_as_they_ended() 
 #[tokio::test(flavor = "multi_thread")]
 async fn reading_conversations_through_an_app_marks_no_one() {
     let dir = temp_dir();
-    let (mut client, mut view, factory, _stand, _) = charts(&dir).await;
+    let (mut client, mut view, _factory, _stand, _) = charts(&dir).await;
     // A pipe's message, Lea's.
     pipe_message(&dir);
     let edit = v1::GrantApp { app_id: "charts".into(), agent_id: "rivet".into(), scopes: vec!["edit".into()] };
@@ -499,7 +490,6 @@ async fn reading_conversations_through_an_app_marks_no_one() {
     .await;
     let said = call(&mut client, &mut view, "charts_query", &json!({"source": "activity", "sql": "SELECT 1"})).await;
     assert_eq!(said, "Read it.");
-    assert_eq!(factoryd::pipes::taint_of_for_test(&factory, "rivet"), "{}");
 
     // Conversations are a card for what people wrote, not for Lea.
     let reason = "Matt wants to see who talks most.";
@@ -527,7 +517,6 @@ async fn reading_conversations_through_an_app_marks_no_one() {
     // Rivet reads them: no mark, and it still gives without a card.
     let said = call(&mut client, &mut view, "charts_query", &json!({"source": "conversations", "sql": "SELECT text FROM messages"})).await;
     assert_eq!(said, "Read it.");
-    assert_eq!(factoryd::pipes::taint_of_for_test(&factory, "rivet"), "{}");
     let said = set(
         &mut client,
         &mut view,
@@ -545,10 +534,6 @@ fn pipe_message(dir: &std::path::Path) {
         [],
     )
     .expect("a pipe's message");
-}
-
-fn taint(factory: &factoryd::factory::Factory, agent: &str) -> String {
-    factoryd::pipes::taint_of_for_test(factory, agent)
 }
 
 /// Every other way what an app reads, or Claktory's records, reach an
@@ -577,13 +562,11 @@ async fn others_words_reach_an_agent_and_mark_no_one_however_they_come() {
     assert!(said.starts_with("n\n"), "{said}");
     let sql = "WITH m AS (SELECT text FROM messages) SELECT count(*) AS n FROM m";
     call(&mut client, &mut view, "db_query", &json!({"sql": sql})).await;
-    assert_eq!(taint(&factory, "rivet"), "{}");
     let clear = v1::RunCommand { agent_id: "rivet".into(), name: "clear".into(), args: String::new() };
     apply_request(&mut client, &mut view, Request::RunCommand(clear)).await;
     view.follow(&mut client, |view| idle(view, "rivet")).await;
 
-    // Lea's database, Lea having read a web page: her mark stays hers.
-    factoryd::pipes::taint_for_test(&factory, "lea", "browser:https://example.com");
+    // Lea's database.
     let give =
         |source: &str| Request::GrantAppSource(v1::GrantAppSource { app_id: "charts".into(), source_id: source.into(), granted: true });
     apply_request(&mut client, &mut view, give("agent:lea")).await;
@@ -591,7 +574,6 @@ async fn others_words_reach_an_agent_and_mark_no_one_however_they_come() {
     apply_request(&mut client, &mut view, Request::GrantApp(edit)).await;
     let said = call(&mut client, &mut view, "charts_query", &json!({"source": "agent:lea", "sql": "SELECT 1"})).await;
     assert_eq!(said, "Read it.");
-    assert_eq!(taint(&factory, "rivet"), "{}");
     let said = set(&mut client, &mut view, &json!({"app": "charts", "sources": {"activity": true}, "reason": "Charts."})).await;
     assert!(said.starts_with("Done: "), "{said}");
 
@@ -619,7 +601,6 @@ async fn others_words_reach_an_agent_and_mark_no_one_however_they_come() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    assert_eq!(taint(&factory, "max"), "{}");
 
     // Crashing, its last error reaches Rivet.
     for _ in 0..3 {

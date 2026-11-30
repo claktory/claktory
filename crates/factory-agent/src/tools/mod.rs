@@ -111,6 +111,12 @@ pub fn elsewhere(tools: &mut [Tool], elsewhere: Arc<dyn Elsewhere>) {
     }
 }
 
+pub fn elsewhere_files(tools: &mut [Tool], elsewhere: Arc<dyn Elsewhere>) {
+    for tool in tools.iter_mut().filter(|tool| matches!(tool.kind, ToolKind::ReadFile | ToolKind::WriteFile | ToolKind::EditFile)) {
+        tool.elsewhere = Some(elsewhere.clone());
+    }
+}
+
 /// The tool `placed` is, made on this computer to run a call sent here.
 pub fn there(placed: Placed, background: Option<bash::Background>) -> Option<Tool> {
     let mut tool = coding_tools(&placed.cwd, &placed.extra_dirs, background).into_iter().find(|tool| tool.kind == placed.kind)?;

@@ -21,6 +21,7 @@ import '../protocol/factory/v1/factory.pb.dart';
 import '../scope.dart';
 import '../state.dart' show WorkspaceStore;
 import '../visible_codes.dart' show runeCode, visibleCodes;
+import '../windows_caption.dart' show CaptionGap;
 import '../zoom.dart' show ZoomScope;
 import 'browser_agent.dart' show browserOf;
 import 'browser_settings.dart' show LookOnlyLine;
@@ -820,21 +821,23 @@ class _CheckViewState extends State<CheckView> {
                     color: palette.sidebar,
                     border: Border(bottom: BorderSide(color: palette.hairline)),
                   ),
-                  child: Row(
-                    children: [
-                      Flexible(
-                        child: BandChip(
-                          label: widget.back,
-                          onTap: _close,
-                          leading: (color) => ExtensionGlyph(
-                            icon: 'arrow-left',
-                            name: 'Back',
-                            color: color,
-                            size: 14,
+                  child: CaptionGap(
+                    child: Row(
+                      children: [
+                        Flexible(
+                          child: BandChip(
+                            label: widget.back,
+                            onTap: _close,
+                            leading: (color) => ExtensionGlyph(
+                              icon: 'arrow-left',
+                              name: 'Back',
+                              color: color,
+                              size: 14,
+                            ),
                           ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
               ),

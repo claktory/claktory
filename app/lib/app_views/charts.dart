@@ -3378,7 +3378,7 @@ class _AppTableViewState extends State<AppTableView> {
               children: [
                 ?heading,
                 Flexible(
-                  child: _HandOn(
+                  child: HandOn(
                     child: SingleChildScrollView(
                       // No bounce at its ends: a drag past them goes on
                       // to the page.
@@ -3712,18 +3712,18 @@ class _Hairline extends CustomPainter {
 /// its end carries on scrolling the page, and lets it glide on when let go,
 /// as a scroll in a scroll does on iOS. Flutter's scrolls don't hand on by
 /// themselves, so a phone's page would stay put under a finger on the rows.
-class _HandOn extends StatefulWidget {
-  const _HandOn({required this.child});
+class HandOn extends StatefulWidget {
+  const HandOn({super.key, required this.child});
 
   /// A vertical scroll with clamping physics, which tells of a drag past
   /// its ends.
   final Widget child;
 
   @override
-  State<_HandOn> createState() => _HandOnState();
+  State<HandOn> createState() => _HandOnState();
 }
 
-class _HandOnState extends State<_HandOn> {
+class _HandOnState extends State<HandOn> {
   /// Whether this drag has scrolled the page.
   bool _handed = false;
 

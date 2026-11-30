@@ -25,6 +25,7 @@ import 'name_step.dart';
 import 'protocol/factory/v1/factory.pb.dart';
 import 'scope.dart';
 import 'selection.dart';
+import 'settings_shell.dart' show SettingAnchor;
 import 'settings_view.dart';
 import 'usage.dart';
 import 'device_account.dart' show DeviceAccount;
@@ -863,6 +864,7 @@ class _AccountSettingsState extends State<AccountSettings>
       children: [
         SettingRow(
           label: 'Email',
+          anchor: 'account-email',
           child: signedOut
               ? _line(
                   stack: stack,
@@ -965,6 +967,7 @@ class _AccountSettingsState extends State<AccountSettings>
           ),
         SettingRow(
           label: 'Shared with $site',
+          anchor: 'account-shared',
           top: true,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -1029,89 +1032,96 @@ class _AccountSettingsState extends State<AccountSettings>
             ],
           ),
         ),
-        Wrap(
-          spacing: Space.s,
-          runSpacing: Space.s,
-          children: [
-            // Not signed in to it until a device approves: nothing of the
-            // account's to manage from here yet.
-            if (!joining)
-              Button(
-                label: 'Manage account at $site',
-                onPressed: () => openAccountPage(accountPage(account.service)),
-              ),
-            // No Claktory keeps the account's key once it covers the vault
-            // (#239): nothing to show then.
-            // Never shown on Windows (approve_elsewhere.dart).
-            if (!signedOut &&
-                !joining &&
-                !approvesElsewhere &&
-                !(vault.recoveryKeyCovered && !vault.recoveryKeyShowable))
-              Button(
-                label: 'Show recovery key…',
-                onPressed: () => showModal(
-                  context,
-                  (context, close) => _RecoveryKey(close: close),
+        SettingAnchor(
+          id: 'account-recovery-key',
+          child: Wrap(
+            spacing: Space.s,
+            runSpacing: Space.s,
+            children: [
+              // Not signed in to it until a device approves: nothing of the
+              // account's to manage from here yet.
+              if (!joining)
+                Button(
+                  label: 'Manage account at $site',
+                  onPressed: () =>
+                      openAccountPage(accountPage(account.service)),
                 ),
-              ),
-            // The account's own key, made on this device: no Claktory
-            // keeps it.
-            if (state ==
-                    ClaktoryAccountState.CLAKTORY_ACCOUNT_STATE_SIGNED_IN &&
-                !approvesElsewhere &&
-                vault.exists)
-              Button(
-                label: 'Make a new recovery key…',
-                onPressed: () => showModal(
-                  context,
-                  (context, close) => MakeRecoveryKeyForm(close: close),
+              // No Claktory keeps the account's key once it covers the vault:
+              // nothing to show then.
+              // Never shown on Windows (approve_elsewhere.dart).
+              if (!signedOut &&
+                  !joining &&
+                  !approvesElsewhere &&
+                  !(vault.recoveryKeyCovered && !vault.recoveryKeyShowable))
+                Button(
+                  label: 'Show recovery key…',
+                  onPressed: () => showModal(
+                    context,
+                    (context, close) => _RecoveryKey(close: close),
+                  ),
                 ),
-              ),
-            // Switching would take this Claktory, and the devices that
-            // come through it, to another account: never on Windows (Fugo
-            // 51974; approve_elsewhere.dart).
-            if (!signedOut && !revoked && !awaiting && !approvesElsewhere)
-              Button(
-                label: account.switchingTo.isEmpty
-                    ? 'Switch account…'
-                    : 'Enter code…',
-                onPressed: () => showModal(
-                  context,
-                  (context, close) => SwitchAccountForm(close: close),
+              // The account's own key, made on this device: no Claktory
+              // keeps it.
+              if (state ==
+                      ClaktoryAccountState.CLAKTORY_ACCOUNT_STATE_SIGNED_IN &&
+                  !approvesElsewhere &&
+                  vault.exists)
+                Button(
+                  label: 'Make a new recovery key…',
+                  onPressed: () => showModal(
+                    context,
+                    (context, close) => MakeRecoveryKeyForm(close: close),
+                  ),
                 ),
-              ),
-            // On Windows too, with an alert on every device; signing in
-            // again then takes the same account only (approve_elsewhere.dart).
-            if (!signedOut && !joining)
-              Button(
-                label: 'Sign out…',
-                onPressed: () => showModal(
-                  context,
-                  (context, close) => _SignOutForm(close: close),
+              // Switching would take this Claktory, and the devices that
+              // come through it, to another account: never on Windows (Fugo
+              // 51974; approve_elsewhere.dart).
+              if (!signedOut && !revoked && !awaiting && !approvesElsewhere)
+                Button(
+                  label: account.switchingTo.isEmpty
+                      ? 'Switch account…'
+                      : 'Enter code…',
+                  onPressed: () => showModal(
+                    context,
+                    (context, close) => SwitchAccountForm(close: close),
+                  ),
                 ),
-              ),
-          ],
+              // On Windows too, with an alert on every device; signing in
+              // again then takes the same account only (approve_elsewhere.dart).
+              if (!signedOut && !joining)
+                Button(
+                  label: 'Sign out…',
+                  onPressed: () => showModal(
+                    context,
+                    (context, close) => _SignOutForm(close: close),
+                  ),
+                ),
+            ],
+          ),
         ),
         // Last and apart: it can't be undone. The account site asks once
         // more before it deletes anything. On a phone its help goes under
         // it (settings §4.1).
         if (!joining) ...[
           const SizedBox(height: Space.xl),
-          _line(
-            stack: isPhoneLayout(context),
-            children: [
-              Button(
-                label: 'Delete account…',
-                onPressed: () => openDeleteAccountPage(account.service),
-              ),
-              Expanded(
-                child: Text(
-                  'Deletes your email and everything linked to it at '
-                  '${accountSiteName(account.service)}, after asking.',
-                  style: type.caption.copyWith(color: palette.textFaint),
+          SettingAnchor(
+            id: 'account-delete',
+            child: _line(
+              stack: isPhoneLayout(context),
+              children: [
+                Button(
+                  label: 'Delete account…',
+                  onPressed: () => openDeleteAccountPage(account.service),
                 ),
-              ),
-            ],
+                Expanded(
+                  child: Text(
+                    'Deletes your email and everything linked to it at '
+                    '${accountSiteName(account.service)}, after asking.',
+                    style: type.caption.copyWith(color: palette.textFaint),
+                  ),
+                ),
+              ],
+            ),
           ),
         ],
         failureLine(palette),

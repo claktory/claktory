@@ -43,6 +43,9 @@ pub(crate) fn place(factory: &Arc<Factory>, request: &v1::PlaceAgent) -> Result<
             let Some(there) = factory.computers.computer(factory, &to) else {
                 return refused("That computer isn't one that joined this Claktory.".to_owned());
             };
+            if factory.computers.role(factory, &to) == Some(v1::ComputerRole::Host) {
+                return refused(super::host_takes_no_agents(&there.name));
+            }
             if factory.computers.link(factory, &to).is_err() {
                 return refused(format!("{} isn't online, so {name} can't move there now.", there.name));
             }
@@ -187,6 +190,18 @@ async fn come_home(factory: &Arc<Factory>, agent: &str, from: &str, to: &str) ->
         if let Err(error) = others.await {
             tracing::warn!(agent, %error, "could not bring an agent's other branches home with it");
         }
+        if factory.computers.git_there(factory, from) >= repos::FORGETS {
+            let request = wire::Request::Forget {
+                repo: plan.key.clone(),
+                agent: agent.to_owned(),
+                name: plan.name.clone(),
+                branch: plan.checkout.branch.clone(),
+            };
+            let forgot = checkouts::ask::<wire::Answer>(&connection, &request).await.and_then(wire::Answer::into_result);
+            if let Err(error) = forgot {
+                tracing::warn!(agent, %error, "could not remove the checkout an agent left on another computer");
+            }
+        }
     }
     moved_to(factory, agent, to, v1::PlacementStage::Starting);
     let tasks = factory.home.agent_dir(agent).join("tasks");
@@ -285,7 +300,12 @@ async fn go_there(factory: &Arc<Factory>, agent: &str, to: &str) -> Result<(), S
 
 /// Sends the checkout here there: main first, then a bundle of its branch
 /// and its work not committed.
-async fn carry(factory: &Factory, connection: &iroh::endpoint::Connection, plan: &Plan, local: &trees::Checkout) -> Result<(), String> {
+async fn carry(
+    factory: &Arc<Factory>,
+    connection: &iroh::endpoint::Connection,
+    plan: &Plan,
+    local: &trees::Checkout,
+) -> Result<(), String> {
     let main = checkouts::main_branch(plan).await.map_err(said)?;
     let main_tip = checkouts::sync_main(factory, connection, plan, &main).await.map_err(said)?;
     let scratch = factory.home.root().join("computers");

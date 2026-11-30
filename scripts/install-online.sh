@@ -95,6 +95,25 @@
 #                 ~/.claktory-worker/bin/uninstall.sh, which it runs when its
 #                 Claktory removes this computer. Exit codes: 0 removed (or
 #                 nothing to remove), 3 refused, 1 failed.
+#   --bootstrap FILE
+#                 on Linux, start a new Claktory as an organization's, from
+#                 its bootstrap file (the org Claktory's, a member's or the
+#                 chat Claktory's): a regular file of this user's alone
+#                 (0600), at most 64 KiB, named here only by its path. The
+#                 release's own factoryd checks it first (`factoryd
+#                 bootstrap check`): a release that can't start from it, or
+#                 has no such check, is refused before anything changes. It's
+#                 copied to ~/.factory/bootstrap.json, where Claktory erases
+#                 the door's claim or the deploy token from it once used,
+#                 and Claktory's first start reads it (FACTORY_BOOTSTRAP,
+#                 set for that start only). Only once Claktory says that
+#                 start finished (`factoryd status --json`: "bootstrap":
+#                 "done") is the file at FILE removed; until then it stays
+#                 where it was. Refused where this user already has a
+#                 Claktory; not with --app-only, --import, --receive,
+#                 --email, --show-code or --download-only. A first start
+#                 that doesn't finish leaves Claktory installed but stopped
+#                 (exit 4), saying why.
 #   FACTORY_UPDATE_URL=<manifest url>  another channel, such as a file:// one
 #   install-online.sh --download-only DIR   only download and check the
 #                                           release, into DIR/<version>
@@ -152,9 +171,11 @@ file_size() { if [[ "$(uname -s)" == Darwin ]]; then stat -f %z "$1"; else stat 
 file_sha256() { { shasum -a 256 "$1" 2>/dev/null || sha256sum "$1"; } | cut -d' ' -f1; }
 
 # A Linux machine has no plutil: the manifest is read as scripts/publish.sh
-# writes it, a key on each line, and one line per Linux build:
+# writes it, a key on each line, and one line per Linux build inside its
+# "linux" block (the "windows" block has an "x86_64" line of the same shape):
 #     "x86_64": {"url": "…", "sha256": "…", "size": 123},
 top_field() { sed -n "s/^  \"$1\": \"\{0,1\}\([^\",]*\)\"\{0,1\},\{0,1\}\$/\1/p" "$2" | head -n 1; }
+linux_build() { sed -n '/^  "linux": {$/,/^  }/p' "$2" | grep "^    \"$1\": {" | head -n 1 || true; }
 linux_field() { sed -n "s/.*\"$1\": \"\{0,1\}\([^\",}]*\).*/\1/p" <<<"$2"; }
 
 # "15.7.3" -> 15007, to compare macOS versions.
@@ -164,8 +185,82 @@ macos_number() {
   echo $((10#${major:-0} * 1000 + 10#${minor:-0}))
 }
 
+# --bootstrap FILE's checks, before anything is downloaded: the other
+# options it can't go with, then the file as Claktory itself will read it
+# (never through a link, this user's alone, at most 64 KiB), and a home that
+# isn't a Claktory yet. Its contents are left to Claktory: nothing of them is
+# shown here.
+check_bootstrap() {
+  local file="$1" app_only="$2" import_bundle="$3" receive="$4" email="$5" show_code="$6" download_only="$7"
+  [[ "$(uname -s)" == Linux ]] || refuse "an organization's Claktory runs on Linux."
+  ! $app_only || stop usage 3 "--bootstrap starts a whole Claktory, not only the app: no --app-only."
+  [[ -z "$import_bundle" ]] && ! $receive || stop usage 3 "--bootstrap starts a new Claktory, and a move brings an old one: use one."
+  [[ -z "$email" ]] && ! $show_code ||
+    stop usage 3 "An organization's Claktory isn't connected to anyone's devices: people join it with the organization's link. No --email or --show-code."
+  [[ -z "$download_only" ]] || stop usage 3 "--bootstrap and --download-only don't mix."
+  [[ -f "$file" && ! -L "$file" ]] || refuse "there's no bootstrap file at $file (it must be the file itself, not a link to it)."
+  [[ "$(stat -c %u "$file")" == "$(id -u)" ]] || refuse "the bootstrap file must be yours: chown it to $(id -un), or copy it as $(id -un)."
+  (((8#$(stat -c %a "$file") & 8#077) == 0)) || refuse "the bootstrap file must be yours alone: chmod 600 $file"
+  (($(stat -c %s "$file") <= 65536)) || refuse "that's too big to be a bootstrap file (at most 64 KiB)."
+  command -v jq >/dev/null || command -v python3 >/dev/null ||
+    refuse "it reads Claktory's answer about its first start with jq or python3, and this machine has neither: install one (sudo apt install jq, say), then run this again."
+  if [[ -e "$HOME/.factory/factory.db" && -e "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/factoryd.service.d/bootstrap.conf" ]]; then
+    refuse "this Claktory's first start from its bootstrap file didn't finish. Fix the file it uses, ~/.factory/bootstrap.json, then run this same command again without --bootstrap."
+  fi
+  [[ ! -e "$HOME/.factory/factory.db" ]] ||
+    refuse "$(id -un) already has a Claktory on this computer, and an organization's Claktory starts in a new one: install it as another user."
+}
+
+# Copies the bootstrap file FILE to ~/.factory/bootstrap.json (0600), where
+# Claktory can rewrite it without what it held once, and names that copy for
+# the service's next start in a drop-in, whose path it prints. FILE itself
+# stays until the first start from the copy has finished.
+place_bootstrap() {
+  local file="$1" home="$HOME/.factory" dropin
+  local placed="$home/bootstrap.json"
+  mkdir -p "$home"
+  chmod 700 "$home"
+  if [[ "$file" != "$placed" ]]; then
+    (umask 077 && cat -- "$file" >"$placed.new") || fail "couldn't copy the bootstrap file into $home."
+    mv -f "$placed.new" "$placed"
+  fi
+  dropin="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/factoryd.service.d/bootstrap.conf"
+  mkdir -p "$(dirname "$dropin")"
+  printf '[Service]\nEnvironment="FACTORY_BOOTSTRAP=%s"\n' "$placed" >"$dropin"
+  echo "$dropin"
+}
+
+# The role this Claktory says it started from its bootstrap file in: its
+# status (which must answer) parsed as JSON, top-level "bootstrap" exactly
+# "done" and "org"."role" a role. Prints the role, or fails saying why.
+bootstrap_proof() {
+  local answer
+  answer="$("$HOME/.factory/bin/factoryd" status --json 2>/dev/null)" || { echo "it didn't answer factoryd status"; return 1; }
+  if command -v jq >/dev/null; then
+    jq -er 'if (type == "object") and (.bootstrap == "done") and ((.org | type) == "object") and ((.org.role | type) == "string")
+      then .org.role else error("no") end' <<<"$answer" 2>/dev/null || { echo "its status doesn't say its first start from the file finished"; return 1; }
+  else
+    python3 -c '
+import json, sys
+d = json.loads(sys.stdin.read())
+o = d.get("org") if isinstance(d, dict) else None
+if not (isinstance(d, dict) and d.get("bootstrap") == "done" and isinstance(o, dict) and isinstance(o.get("role"), str)):
+    sys.exit(1)
+print(o["role"])' <<<"$answer" 2>/dev/null || { echo "its status doesn't say its first start from the file finished"; return 1; }
+  fi
+}
+
+# --bootstrap's failure after it started the service: stopped and not
+# enabled, so it never starts by itself later (at the next boot, say)
+# without this installer there to check what it starts as. Running this
+# installer again enables it.
+bootstrap_failed() {
+  systemctl --user disable --now factoryd.service >/dev/null 2>&1 || systemctl --user stop factoryd.service 2>/dev/null || true
+  stop not_running 4 "$1"
+}
+
 main() {
-  local url="${FACTORY_UPDATE_URL:-$MANIFEST_URL}" download_only="" app_only=false import_bundle="" receive=false email="" show_code=false
+  local url="${FACTORY_UPDATE_URL:-$MANIFEST_URL}" download_only="" app_only=false import_bundle="" receive=false email="" show_code=false bootstrap=""
   local import_maps=()
   if [[ "${1:-}" == --worker ]]; then
     (($# == 2)) || stop usage 3 "--worker takes only the version of the Claktory to join: run the line that Claktory showed you, as it is."
@@ -209,9 +304,14 @@ main() {
         shift
         ;;
       --show-code) show_code=true ;;
+      --bootstrap)
+        bootstrap="${2:-}"
+        [[ -n "$bootstrap" ]] || stop usage 3 "--bootstrap needs the bootstrap file's path."
+        shift
+        ;;
       --worker | --worker-update) stop usage 3 "$1 goes alone, with its version: run the line that Claktory showed you, as it is." ;;
       --worker-remove) stop usage 3 "--worker-remove goes alone." ;;
-      *) stop usage 3 "install.sh doesn't know $1. It takes --yes, --json, --app-only, --email EMAIL, --show-code, --import BUNDLE [--map OLD=NEW], --receive, --worker VERSION, --worker-update VERSION, --worker-remove and --download-only DIR." ;;
+      *) stop usage 3 "install.sh doesn't know $1. It takes --yes, --json, --app-only, --email EMAIL, --show-code, --import BUNDLE [--map OLD=NEW], --receive, --bootstrap FILE, --worker VERSION, --worker-update VERSION, --worker-remove and --download-only DIR." ;;
     esac
     shift
   done
@@ -245,6 +345,11 @@ main() {
     fi
     YES=true
   fi
+  if [[ -n "$bootstrap" ]]; then
+    check_bootstrap "$bootstrap" "$app_only" "$import_bundle" "$receive" "$email" "$show_code" "$download_only"
+    bootstrap="$(cd "$(dirname "$bootstrap")" && pwd)/$(basename "$bootstrap")"
+    YES=true
+  fi
   [[ -n "$url" ]] || fail "this installer doesn't know where releases are published (set FACTORY_UPDATE_URL)."
   local os
   os="$(uname -s)"
@@ -267,7 +372,7 @@ main() {
     version="$(top_field version "$work/latest.json")"
     backend="$(top_field backend "$work/latest.json")"
     local build
-    build="$(grep "^    \"$arch\": {" "$work/latest.json" || true)"
+    build="$(linux_build "$arch" "$work/latest.json")"
     [[ -n "$build" || -z "$version" ]] || refuse "Claktory $version has no build for Linux $arch."
     tarball="$(linux_field url "$build")"
     sha256="$(linux_field sha256 "$build")"
@@ -431,6 +536,29 @@ main() {
     # It came signed in, with its devices: no first-device setup after it.
     email=""
   fi
+  local dropin="" role=""
+  if [[ -n "$bootstrap" ]]; then
+    # The release's own factoryd reads the file as its first start will, and
+    # starts nothing. One without the check (from before organizations'
+    # bootstrap) fails it, so it never starts as a plain Claktory in an
+    # organization's place.
+    # It prints the file's role and nothing else when it takes the file, and
+    # exits 3 with why (never what's in it) when it doesn't. Anything else
+    # is a factoryd without the check, whatever it prints or exits with.
+    local check_status=0
+    chmod 755 "$releases/$version/factoryd"
+    "$releases/$version/factoryd" bootstrap check "$bootstrap" >"$work/check.out" 2>"$work/check.err" </dev/null || check_status=$?
+    if ((check_status == 0)) && [[ "$(cat "$work/check.out")" =~ ^(org|member)$ ]]; then
+      role="${BASH_REMATCH[1]}"
+    elif ((check_status == 3)) && [[ ! -s "$work/check.out" ]] && grep -q . "$work/check.err"; then
+      refuse "Claktory $version can't start from that bootstrap file: $(grep -v '^$' "$work/check.err" | tail -n 1) Your bootstrap file is still at $bootstrap."
+    else
+      refuse "Claktory $version can't start an organization's Claktory: it needs a newer release. Your bootstrap file is still at $bootstrap."
+    fi
+    grep -q CLAKTORY_INSTALL_ORG "$releases/$version/install-linux.sh" 2>/dev/null ||
+      refuse "Claktory $version can't start an organization's Claktory: it needs a newer release. Your bootstrap file is still at $bootstrap."
+    dropin="$(place_bootstrap "$bootstrap")"
+  fi
   if [[ "$os" == Linux ]]; then
     local pair=() status=0
     $YES && pair+=(--no-pair)
@@ -444,15 +572,56 @@ main() {
     mkfifo "$work/out/stderr"
     tee "$work/out/errors" <"$work/out/stderr" >&2 &
     local tee_pid=$!
+    local org=false named="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/factoryd.service.d/bootstrap.conf"
+    [[ -z "$dropin" ]] || org=true
     if $JSON; then
-      CLAKTORY_INSTALL_OUT="$work/out" bash "$releases/$version/install-linux.sh" "$releases/$version" "${pair[@]}" </dev/null \
+      CLAKTORY_INSTALL_OUT="$work/out" CLAKTORY_INSTALL_ORG="$org" bash "$releases/$version/install-linux.sh" "$releases/$version" "${pair[@]}" </dev/null \
         >&2 2>"$work/out/stderr" || status=$?
     else
-      CLAKTORY_INSTALL_OUT="$work/out" bash "$releases/$version/install-linux.sh" "$releases/$version" "${pair[@]}" </dev/null \
+      CLAKTORY_INSTALL_OUT="$work/out" CLAKTORY_INSTALL_ORG="$org" bash "$releases/$version/install-linux.sh" "$releases/$version" "${pair[@]}" </dev/null \
         2>"$work/out/stderr" || status=$?
     fi
     wait "$tee_pid" || true
+    local kept=""
+    [[ -z "$bootstrap" ]] || kept=" Your bootstrap file is still at $bootstrap."
+    if [[ -n "$dropin" && ! -e "$named" ]]; then
+      bootstrap_failed "Claktory's first start lost the drop-in that names its bootstrap file, so it's stopped.$kept"
+    fi
+    if [[ -e "$named" ]] && ((status == 0)); then
+      local proved why
+      if ! proved="$(bootstrap_proof)"; then
+        why="$proved"
+        bootstrap_failed "Claktory started, but not from its bootstrap file ($why), so it's stopped.$kept Its log: ~/.factory/factoryd.log"
+      fi
+      # In the role the check read in the file (a rerun without --bootstrap
+      # takes whichever role it started in).
+      [[ -z "$role" || "$proved" == "$role" ]] ||
+        bootstrap_failed "Claktory started in the organization as its $proved Claktory, but the bootstrap file is for its $role Claktory, so it's stopped.$kept Its log: ~/.factory/factoryd.log"
+      # Its first start from the file finished, and the home keeps where the
+      # copy is: later starts don't need it named, and a home started over
+      # must never find it named.
+      rm -f "$named"
+      rmdir "$(dirname "$named")" 2>/dev/null || true
+      systemctl --user daemon-reload 2>/dev/null || true
+      local original=""
+      if [[ -z "$bootstrap" ]]; then
+        original=" If you still have the bootstrap file elsewhere, delete it: it's no use now."
+      elif [[ "$bootstrap" == "$HOME/.factory/bootstrap.json" ]]; then
+        original=" You gave it that file itself, so it's kept there."
+      elif rm -f -- "$bootstrap" 2>/dev/null && [[ ! -e "$bootstrap" ]]; then
+        original=" Your file at $bootstrap is removed."
+      else
+        original=" Your file at $bootstrap couldn't be removed: delete it yourself, it's no use now."
+      fi
+      say "It started in the organization as its $proved Claktory, from its bootstrap file, now ~/.factory/bootstrap.json.$original What that file held for one use only (the door's claim, a deploy token) is erased from it once used. People join it with the organization's link, never by connecting a device here."
+    fi
     if ((status != 0)); then
+      if [[ -e "$named" ]]; then
+        # Never left to start by itself later (its port freed, the next
+        # boot) without this installer there to check what it started as.
+        systemctl --user disable --now factoryd.service >/dev/null 2>&1 || systemctl --user stop factoryd.service 2>/dev/null || true
+        say "Its first start from the bootstrap file didn't finish, so it's stopped.$kept Fix the copy it starts from, ~/.factory/bootstrap.json, if the file is the reason, then run this same command again without --bootstrap."
+      fi
       local why
       why="$({ grep -v '^$' "$work/out/errors" 2>/dev/null || true; } | tail -n 1)"
       [[ -n "$why" ]] || why="Claktory can't be installed: its installer stopped ($status)."
@@ -725,7 +894,7 @@ fetch_worker_release() {
   if [[ "$os" == Linux ]]; then
     got="$(top_field version "$work/latest.json")"
     local build
-    build="$(grep "^    \"$arch\": {" "$work/latest.json" || true)"
+    build="$(linux_build "$arch" "$work/latest.json")"
     tarball="$(linux_field url "$build")" sha256="$(linux_field sha256 "$build")" size="$(linux_field size "$build")"
   else
     field() { plutil -extract "$1" raw -o - "$work/latest.json" 2>/dev/null || true; }
@@ -1027,6 +1196,11 @@ install_worker() {
   rm -rf -- "$dir/releases/$version.new" "$dir/releases/$version"
   mkdir -p "$dir/releases/$version.new"
   mv "$work/release/factoryd" "$work/release/tools" "$dir/releases/$version.new/"
+  # A host's seccomp and AppArmor profiles for its Claktories, read beside
+  # its factoryd.
+  for file in seccomp.json apparmor; do
+    [[ ! -e "$work/release/$file" ]] || mv "$work/release/$file" "$dir/releases/$version.new/"
+  done
   mv "$dir/releases/$version.new" "$dir/releases/$version"
   ln -sfn "../releases/$version/factoryd" "$dir/bin/factoryd"
   ln -sfn "../releases/$version/tools" "$dir/bin/tools"
@@ -1139,6 +1313,11 @@ update_worker() {
   rm -rf -- "$dir/releases/$version.new" "$dir/releases/$version"
   mkdir -p "$dir/releases/$version.new"
   mv "$work/release/factoryd" "$work/release/tools" "$dir/releases/$version.new/"
+  # A host's seccomp and AppArmor profiles for its Claktories, read beside
+  # its factoryd.
+  for file in seccomp.json apparmor; do
+    [[ ! -e "$work/release/$file" ]] || mv "$work/release/$file" "$dir/releases/$version.new/"
+  done
   mv "$dir/releases/$version.new" "$dir/releases/$version"
   link_worker_release "$version"
   write_worker_uninstaller

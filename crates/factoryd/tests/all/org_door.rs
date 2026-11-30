@@ -7,10 +7,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use claktory_link::Key;
+use claktory_link::credentials::DevicePass;
 use claktory_link::document::Scope;
+use claktory_link::door::Places;
 use factoryd::config::Config;
 use factoryd::org::door::DoorState;
-use sha2::Digest as _;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 use crate::common::{start, temp_dir};
@@ -20,22 +21,23 @@ const QUIET: Duration = Duration::from_secs(2);
 
 /// A request the stand-in door got.
 #[derive(Clone, Debug)]
-struct Got {
-    path: String,
+pub(crate) struct Got {
+    pub(crate) path: String,
     headers: std::collections::HashMap<String, String>,
-    body: serde_json::Value,
+    pub(crate) body: serde_json::Value,
     raw: Vec<u8>,
 }
 
 /// A door on 127.0.0.1 that only records what it gets and answers from
 /// `answers` in turn (status and body), then 200 with the version it got.
-/// It checks nothing: the door itself is the hosted service's.
-struct StandIn {
-    url: String,
-    got: Arc<Mutex<Vec<Got>>>,
+/// It admits no one: the door itself is the hosted service's. Tests check
+/// what it got with the door's own `verify_request`.
+pub(crate) struct StandIn {
+    pub(crate) url: String,
+    pub(crate) got: Arc<Mutex<Vec<Got>>>,
 }
 
-async fn stand_in(answers: Vec<(u16, serde_json::Value)>) -> StandIn {
+pub(crate) async fn stand_in(answers: Vec<(u16, serde_json::Value)>) -> StandIn {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a port");
     let url = format!("http://{}/door/", listener.local_addr().expect("its address"));
     let got = Arc::new(Mutex::new(Vec::new()));
@@ -88,7 +90,7 @@ async fn stand_in(answers: Vec<(u16, serde_json::Value)>) -> StandIn {
 
 impl StandIn {
     /// Waits for its `count`th request; all it got by then.
-    async fn got(&self, count: usize) -> Vec<Got> {
+    pub(crate) async fn got(&self, count: usize) -> Vec<Got> {
         let until = tokio::time::Instant::now() + WAIT;
         loop {
             let got = self.got.lock().unwrap().clone();
@@ -111,21 +113,23 @@ async fn organizations_claktory() -> (Arc<factoryd::Factory>, std::path::PathBuf
     (factory, dir)
 }
 
-fn grant(door: &str) -> serde_json::Value {
+pub(crate) fn grant(door: &str) -> serde_json::Value {
     serde_json::json!({"v": 1, "link": "https://urcompany.example", "relays": [], "lookup": "https://lookup.example/pkarr",
         "door": door, "claim": "Y2xhaW0tb25jZQ"})
 }
 
-/// Whether `got`'s signature is the organization's over exactly what it
-/// sent, as 06 §C says.
-fn signed_by(got: &Got, org: Key) -> bool {
-    let time = &got.headers["claktory-time"];
-    let digest: String = sha2::Sha256::digest(&got.raw).iter().map(|byte| format!("{byte:02x}")).collect();
-    let message = format!("claktory door request v1\nPOST\n{}\n{time}\n{digest}", got.path);
-    let Some(bytes) = claktory_lookup::signature_of_header(&got.headers["claktory-signature"]) else { return false };
-    let signature = ed25519_dalek::Signature::from_bytes(&bytes);
-    let key = ed25519_dalek::VerifyingKey::from_bytes(&org.0).expect("the organization's key");
-    got.headers["claktory-org"] == org.b64() && key.verify_strict(message.as_bytes(), &signature).is_ok()
+/// Whether `got` is signed by the organization's key over exactly what it
+/// sent, as the door checks it: from its headers, its body's digest among
+/// them, before the body, then the body against that digest.
+pub(crate) fn signed_by(got: &Got, org: Key) -> bool {
+    let signed = claktory_link::door::SignedBy {
+        org: &got.headers["claktory-org"],
+        time: &got.headers["claktory-time"],
+        signature: &got.headers["claktory-signature"],
+    };
+    let Some(digest) = got.headers.get("claktory-content-sha256") else { return false };
+    claktory_link::door::verify_request_digest(signed, "POST", &got.path, digest).is_some_and(|verified| verified.org == org)
+        && claktory_link::door::content_digest(&got.raw) == *digest
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -150,7 +154,7 @@ async fn the_org_claktory_pushes_its_lists_signed_whole_and_claims_the_door_once
         serde_json::json!({"v": 1, "org": org.b64(), "version": 1, "claim": "Y2xhaW0tb25jZQ",
             "endpoints": [here.hex()], "enroll": [here.hex()],
             "admission": {"emails": ["ana@urcompany.com"], "domains": ["urcompany.com"]},
-            "outsiders": {"emails": [], "domains": [], "targets": []}}),
+            "outsiders": [], "outsider_targets": {}, "places": {}, "waiting": []}),
         "a whole snapshot"
     );
     let open = || factoryd::org::door::state_for_tests(&factory);
@@ -165,9 +169,10 @@ async fn the_org_claktory_pushes_its_lists_signed_whole_and_claims_the_door_once
 
     // A device listed under a person: the lists go again, without the
     // claim. The door holds a newer version, so they go once more past it.
-    let device = Key([7; 32]);
+    let device_secret = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let device = claktory_link::signed::public(&device_secret);
     let people = serde_json::json!({"people": [{"email": "ana@urcompany.com", "sub": "1077", "devices": [{"key": device.hex()}]}]});
-    factoryd::feed::publish(&factory, "people", Scope::Everyone, people).expect("people");
+    let people_version = factoryd::feed::publish(&factory, "people", Scope::Everyone, people).expect("people");
     let got = door.got(3).await;
     let versions: Vec<_> = got.iter().map(|got| got.body["version"].clone()).collect();
     assert_eq!(versions, [1, 2, 41]);
@@ -177,6 +182,22 @@ async fn the_org_claktory_pushes_its_lists_signed_whole_and_claims_the_door_once
         let mut endpoints = vec![here.hex(), device.hex()];
         endpoints.sort();
         assert_eq!(later.body["endpoints"], serde_json::json!(endpoints));
+        let places = later.body["places"].as_object().expect("places by device");
+        assert_eq!(places.keys().collect::<Vec<_>>(), [&device.hex()], "the admitted device's alone");
+        let sealed = places[&device.hex()].as_str().expect("sealed places");
+        let pass = DevicePass {
+            v: 1,
+            org: org.b64(),
+            device: device.hex(),
+            person: "ana@urcompany.com".to_owned(),
+            sub: "1077".to_owned(),
+            iat: 0,
+            exp: None,
+            serial: 0,
+        };
+        let opened = Places::open(sealed, &org, &device_secret, &pass).expect("signed by the organization, sealed to the device");
+        assert_eq!(opened.places, Vec::new(), "no grants");
+        assert_eq!(opened.serial, people_version, "as of the people pushed");
     }
     for _ in 0..100 {
         if matches!(open(), DoorState::Open { accepted: 41, .. }) {
@@ -291,4 +312,17 @@ async fn the_doors_answer_is_read_within_bounds() {
     assert_eq!(notices.len(), 20);
     assert!(notices.iter().all(|notice| notice.chars().count() == 1_000));
     assert!(!factoryd::org::door::claim_held_for_tests(&factory), "taken with the second push");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_goes_while_the_organizations_key_is_locked_away() {
+    let door = stand_in(Vec::new()).await;
+    let (factory, _dir) = organizations_claktory().await;
+    factoryd::feed::found_for_tests(&factory).expect("founded");
+    factoryd::org::door::set_grant_for_tests(&factory, grant(&door.url)).expect("the grant");
+    door.got(1).await;
+    factory.lock_vault_for_test();
+    factoryd::org::door::wake_for_tests(&factory);
+    tokio::time::sleep(QUIET + Duration::from_secs(3)).await;
+    assert_eq!(door.got.lock().unwrap().len(), 1, "the door keeps the lists it has");
 }

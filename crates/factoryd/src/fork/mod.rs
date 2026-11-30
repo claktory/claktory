@@ -207,7 +207,7 @@ pub(crate) async fn start_over(factory: &Arc<Factory>, id: &str, reason: &str) -
         // What the run before still reports belongs to the conversation set aside.
         runtime.epoch += 1;
         if inner.state.selected_agent.as_deref() == Some(id)
-            && let Some(transcript) = transcript_of(&inner, id)
+            && let Some(transcript) = transcript_of(factory, &inner, id)
         {
             factory.send_transcript(&inner, transcript);
         }
@@ -460,7 +460,7 @@ async fn settle(
         }
     }
     if inner.state.selected_agent.as_deref() == Some(id)
-        && let Some(transcript) = transcript_of(&inner, id)
+        && let Some(transcript) = transcript_of(factory, &inner, id)
     {
         factory.send_transcript(&inner, transcript);
     }
@@ -495,6 +495,12 @@ fn close_cards(factory: &Factory, id: &str, since: i64, why: &str) -> usize {
     }
     if let Err(error) = crate::computers::requests::cleared_since(&factory.store, id, since) {
         tracing::warn!(agent = %id, %error, "could not decline its computer requests");
+    }
+    if let Err(error) = crate::update::requests::cleared_since(&factory.store, id, since) {
+        tracing::warn!(agent = %id, %error, "could not decline its update requests");
+    }
+    if let Err(error) = crate::provider_requests::cleared_since(&factory.store, id, since) {
+        tracing::warn!(agent = %id, %error, "could not decline its provider requests");
     }
     let waiting = factory.vault.waiting_requests().unwrap_or_default();
     let mut withdrew = false;

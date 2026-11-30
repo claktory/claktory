@@ -203,6 +203,12 @@ pub enum Control {
         /// (["en-GB", "en"]); en-US and en when left out.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         languages: Vec<String>,
+        /// The person's main display, which a headless Chrome on a Mac
+        /// shows pages as its screen; Chrome's own 800×600 when left out
+        /// (no display could be read, or a Linux screen, which is the
+        /// window's own).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        screen: Option<Screen>,
     },
     /// Quit Chrome as a person would (so its cookies are written) and start
     /// it again in `mode`, on the same profile and screen.
@@ -474,6 +480,44 @@ pub fn guid_bytes(guid: &str) -> Option<[u8; 16]> {
 /// The most languages a session takes.
 pub const MAX_LANGUAGES: usize = 8;
 
+/// A display as macOS gives it and Chrome shows it to pages: its size and
+/// the work area's insets (the menu bar's, the Dock's) in points, its
+/// scale, colour depth (30 on an HDR display, else 24), whether it shows
+/// the P3 gamut, and whether it's the Mac's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Screen {
+    pub width: u16,
+    pub height: u16,
+    pub scale: u8,
+    pub work_top: u16,
+    pub work_left: u16,
+    pub work_bottom: u16,
+    pub work_right: u16,
+    pub color_depth: u8,
+    pub p3: bool,
+    pub internal: bool,
+}
+
+impl Screen {
+    /// Whether it's a display a Mac could have: at most 8K wide or high in
+    /// pixels, a scale of 1 to 3, a work area at least 320 points each way
+    /// and a depth Chrome gives.
+    pub fn ok(&self) -> bool {
+        let fits = |points: u16, scale: u8| (320..=8192).contains(&points) && u32::from(points) * u32::from(scale) <= 8192;
+        (1..=3).contains(&self.scale)
+            && fits(self.width, self.scale)
+            && fits(self.height, self.scale)
+            && u32::from(self.work_left) + u32::from(self.work_right) + 320 <= u32::from(self.width)
+            && u32::from(self.work_top) + u32::from(self.work_bottom) + 320 <= u32::from(self.height)
+            && matches!(self.color_depth, 24 | 30)
+    }
+
+    /// Its work area's size in points.
+    pub fn work_area(&self) -> (u16, u16) {
+        (self.width - self.work_left - self.work_right, self.height - self.work_top - self.work_bottom)
+    }
+}
+
 /// Whether `zone` is a time zone's name as IANA writes them (Fugo 37383):
 /// 1 to 64 of `[A-Za-z0-9_+-/]` in segments, none empty, `.` or `..`, so
 /// never a path (glibc reads a `TZ` starting with `/` or `:` as a file).
@@ -562,7 +606,8 @@ mod tests {
                 width: 1280,
                 height: 800,
                 time_zone: None,
-                languages: Vec::new()
+                languages: Vec::new(),
+                screen: None
             }
         );
         assert_eq!(
@@ -574,7 +619,8 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 time_zone: Some("Europe/London".into()),
-                languages: vec!["en-GB".into(), "en".into()]
+                languages: vec!["en-GB".into(), "en".into()],
+                screen: None
             })
         );
         for zone in ["UTC", "Europe/London", "America/Argentina/Buenos_Aires", "Etc/GMT+5", "America/Port-au-Prince"] {

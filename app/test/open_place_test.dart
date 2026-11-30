@@ -3,6 +3,7 @@
 // its Tasks; and why one that has gone can't be opened.
 
 import 'package:factory_app/agent_view.dart';
+import 'package:factory_app/extensions.dart' show ExtensionPanel;
 import 'package:factory_app/layout.dart' show chatKind, chatOnly, leaves;
 import 'package:factory_app/mobile/navigation.dart';
 import 'package:factory_app/open_place.dart';
@@ -126,7 +127,7 @@ void main() {
     openTarget(context, const OpenItem('a1', 4));
     await settle(tester);
     expect(
-      sent().where((m) => m.hasOpenPanel()).last.openPanel,
+      panelOpened(sent()),
       OpenPanel(agentId: 'a1', extensionId: 'checklist'),
     );
     expect(harness.backend.highlights.pointedAt.value?.keys, [
@@ -135,10 +136,7 @@ void main() {
 
     openTarget(context, const OpenTask('a2', 'task-3'));
     await settle(tester);
-    expect(
-      sent().where((m) => m.hasOpenPanel()).last.openPanel,
-      OpenPanel(agentId: 'a2', extensionId: 'tasks'),
-    );
+    expect(panelOpened(sent()), OpenPanel(agentId: 'a2', extensionId: 'tasks'));
 
     openTarget(context, const OpenMonitor('a2', 3));
     await settle(tester);
@@ -174,7 +172,7 @@ void main() {
     await pumpFrames(tester);
     expect(focus.overlayOpen, isFalse);
     expect(
-      harness.backend.sent.where((m) => m.hasOpenPanel()).last.openPanel,
+      panelOpened(harness.backend.sent),
       OpenPanel(agentId: 'mike', extensionId: 'tasks'),
     );
   });
@@ -216,17 +214,35 @@ void main() {
   });
 
   testWidgets('on a phone, each place opens over the page it was opened '
-      'from, and Back returns to that page', (tester) async {
-    final harness = await phone.showPhone(tester, phone.workspace());
+      'from, and Back returns to that page: a checklist item or a task by '
+      "way of its agent's conversation, its panel a page over it", (
+    tester,
+  ) async {
+    Workspace shown() {
+      final workspace = phone.workspace()..selectedAgentId = 'mike';
+      workspace.extensions.add(
+        Extension(id: 'tasks', name: 'Tasks', icon: 'terminal'),
+      );
+      workspace.agents
+          .firstWhere((agent) => agent.id == 'mike')
+          .extensions
+          .add(AgentExtension(id: 'tasks', enabled: true));
+      return workspace;
+    }
+
+    final harness = await phone.showPhone(
+      tester,
+      shown()..selectedAgentId = 'rivet',
+    );
     const calendar = 'Calendar page';
     final routes = PhoneRoutes.of(
       tester.element(find.byType(AgentView, skipOffstage: false).first),
     )!;
-    for (final target in const <OpenTarget>[
-      OpenAgent('mike'),
-      OpenItem('mike', 4),
-      OpenTask('mike', 'task-3'),
-      OpenMonitor('mike', 2),
+    for (final (target, panel) in const <(OpenTarget, String?)>[
+      (OpenAgent('mike'), null),
+      (OpenItem('mike', 4), 'Checklist'),
+      (OpenTask('mike', 'task-3'), 'Tasks'),
+      (OpenMonitor('mike', 2), null),
     ]) {
       routes.push<void>(
         PhoneRoute(
@@ -236,10 +252,18 @@ void main() {
       );
       await pumpFrames(tester);
       openTarget(tester.element(find.text(calendar)), target);
-      await harness.apply(tester, phone.workspace()..selectedAgentId = 'mike');
+      await harness.apply(tester, shown());
       await pumpFrames(tester, const Duration(seconds: 1));
       expect(find.text(calendar), findsNothing, reason: '$target');
       expect(routes.canPop, isTrue, reason: '$target');
+      if (panel != null) {
+        expect(find.byType(ExtensionPanel), findsOneWidget, reason: '$target');
+        expect(harness.last.viewPanel.extensionId, panel.toLowerCase());
+        routes.pop<void>();
+        await pumpFrames(tester, const Duration(seconds: 1));
+        expect(find.byType(ExtensionPanel), findsNothing, reason: '$target');
+        expect(find.text(calendar), findsNothing, reason: '$target');
+      }
       routes.pop<void>();
       await pumpFrames(tester, const Duration(seconds: 1));
       expect(find.text(calendar), findsOneWidget, reason: '$target');
@@ -248,9 +272,10 @@ void main() {
     }
     final panels = [
       for (final m in harness.backend.sent)
-        if (m.hasOpenPanel()) m.openPanel.extensionId,
+        if (m.hasViewPanel()) m.viewPanel.extensionId,
     ];
-    expect(panels, containsAllInOrder(['checklist', 'tasks']));
+    expect(panels, ['checklist', '', 'tasks', '']);
+    expect(harness.backend.sent.where((m) => m.hasOpenPanel()), isEmpty);
     expect(harness.backend.highlights.pointedAt.value?.keys, [
       'monitor:mike#2',
     ]);

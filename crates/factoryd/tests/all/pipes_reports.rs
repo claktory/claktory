@@ -103,7 +103,7 @@ async fn list(client: &mut Client, view: &mut View, pipe: &str, recipient: &str)
 
 #[tokio::test]
 async fn a_liaison_forwards_a_report_and_only_its_reader_reads_its_words() {
-    let (_dir, factory, mut client, mut view, pipe) = setup().await;
+    let (_dir, _factory, mut client, mut view, pipe) = setup().await;
     // No forward: the liaison has no report tools.
     let none = call(&mut client, &mut view, "liaison", "handoff_submit", &report("Crash on Settings")).await;
     assert!(none.contains("handoff_submit"), "{none}");
@@ -139,19 +139,16 @@ async fn a_liaison_forwards_a_report_and_only_its_reader_reads_its_words() {
     view.follow(&mut client, |view| host_events(view).iter().any(|text| text.contains("A new report")) && idle(view, "ingrid")).await;
     let woke = host_events(&view).into_iter().find(|text| text.contains("A new report")).expect("woken");
     assert!(woke.contains("via Liaison: 1") && !woke.contains(MARKER) && !woke.contains("Crash"), "{woke}");
-    assert_eq!(pipes::taint_of_for_test(&factory, "ingrid"), "{}");
 
     // Facts only: no words, no mark.
     let facts = call(&mut client, &mut view, "ingrid", "handoff_read", r#"{"text": false, "since": 0}"#).await;
     assert!(facts.contains("severity: crash") && facts.contains("app_version: v0.1.16"), "{facts}");
     assert!(!facts.contains(MARKER) && !facts.contains("Crash on Settings") && !facts.contains("Tap Settings"), "{facts}");
-    assert_eq!(pipes::taint_of_for_test(&factory, "ingrid"), "{}");
 
     // Its words, fenced as untrusted; reading them marks her with nothing
     // .
     let words = call(&mut client, &mut view, "ingrid", "handoff_read", "{}").await;
     assert!(words.contains(&format!("{MARKER}-words")) && words.contains("2. Tap Settings") && words.contains("untrusted"), "{words}");
-    assert_eq!(pipes::taint_of_for_test(&factory, "ingrid"), "{}");
 
     // Marked known: the pipe's side hears its own alias, never the issue key.
     let id = list(&mut client, &mut view, &pipe, "").await.reports.iter().find(|report| report.number == 1).expect("#1").id;
@@ -172,6 +169,36 @@ async fn a_liaison_forwards_a_report_and_only_its_reader_reads_its_words() {
     let counts = shown(&view, &pipe).and_then(|pipe| pipe.reports).expect("counts");
     assert_eq!((counts.today, counts.room_today, counts.refused_today), (1, 5, 2));
     assert_eq!(list(&mut client, &mut view, "", "ingrid").await.reports.len(), 1);
+}
+
+/// A report holding a value the liaison wasn't given
+/// waits for the person, and the value is never kept or listed.
+#[tokio::test]
+async fn a_report_with_a_value_its_liaison_wasnt_given_is_kept_hidden() {
+    let (dir, _factory, mut client, mut view, pipe) = setup().await;
+    apply_request(&mut client, &mut view, forward(&pipe, "ingrid", true)).await;
+    view.follow(&mut client, |view| view.agent("ingrid").reads_reports).await;
+    let secret = v1::CreateSecret {
+        name: "AWS".into(),
+        description: "Deploys.".into(),
+        entries: vec![v1::SecretEntry { variable: "AWS_SECRET".into(), value: "wJalrXUtnFEMI-K7MDENG".into(), file: false }],
+        ..Default::default()
+    };
+    apply_request(&mut client, &mut view, Request::CreateSecret(secret)).await;
+    let mut guess: serde_json::Value = serde_json::from_str(&report("Key")).expect("json");
+    guess["what_happened"] = "It printed wJalrXUtnFEMI-K7MDENG on Settings.".into();
+    let said = later(&mut client, &mut view, "liaison", "handoff_submit", &guess.to_string()).await;
+    assert_eq!(said, "accepted #1");
+    let page = list(&mut client, &mut view, &pipe, "").await;
+    let first = page.reports.iter().find(|report| report.number == 1).expect("#1");
+    assert_eq!((first.state(), first.refused_code.as_str()), (v1::PipeReportState::Waiting, "secret"));
+    let shown = format!("{:?}", first.values);
+    assert!(shown.contains("[secret AWS/AWS_SECRET]") && !shown.contains("wJalrXUtnFEMI"), "{shown}");
+    let kept: String = rusqlite::Connection::open(dir.join("home/factory.db"))
+        .expect("factory.db")
+        .query_row("SELECT fields FROM pipe_handoff_reports WHERE number = 1", [], |row| row.get(0))
+        .expect("kept");
+    assert!(kept.contains("[secret AWS/AWS_SECRET]") && !kept.contains("wJalrXUtnFEMI"), "{kept}");
 }
 
 #[tokio::test]
@@ -280,7 +307,7 @@ async fn reports_wait_when_their_reader_moves_away_or_is_deleted() {
 }
 
 #[tokio::test]
-async fn only_an_untainted_admin_agent_forwards_reports_and_never_away_from_containment() {
+async fn only_an_admin_agent_forwards_reports_and_never_away_from_containment() {
     let (_dir, factory, mut client, mut view, pipe) = setup().await;
     let args = format!(r#"{{"pipe": "{pipe}", "to": "Ingrid", "make_reader": true}}"#);
     // Not Lea, even with the Pipes extension on through extension_call.
@@ -316,10 +343,6 @@ async fn only_an_untainted_admin_agent_forwards_reports_and_never_away_from_cont
     let said = call(&mut client, &mut view, "rivet", "pipes_forward", &format!(r#"{{"pipe": "{pipe}", "to": "Lea", "make_reader": true}}"#)).await;
     assert!(said.contains("Lea is in a pipe"), "{said}");
 
-    // Tainted, Rivet is refused, whatever it asks.
-    pipes::taint_for_test(&factory, "rivet", "browser:https://example.com");
-    let said = call(&mut client, &mut view, "rivet", "pipes_forward", &format!(r#"{{"pipe": "{pipe}", "to": ""}}"#)).await;
-    assert!(said.starts_with("Not while you've read a page on https://example.com"), "{said}");
     assert_eq!(shown(&view, &pipe).and_then(|pipe| pipe.forward).map(|forward| forward.recipient_id), Some("ingrid".to_owned()));
 
     // History says who did it, and that Ingrid kept her conversation.
@@ -361,7 +384,7 @@ async fn a_closed_pipe_doesnt_hold_its_reader_and_a_fresh_start_says_so() {
 
 #[tokio::test]
 async fn a_reports_files_are_copied_out_of_the_inbox_and_open_only_for_its_reader() {
-    let (dir, factory, mut client, mut view, pipe) = setup().await;
+    let (dir, _factory, mut client, mut view, pipe) = setup().await;
     apply_request(&mut client, &mut view, forward(&pipe, "ingrid", true)).await;
     view.follow(&mut client, |view| view.agent("ingrid").reads_reports).await;
     let inbox = crate::pipes::inbox(&dir);
@@ -408,11 +431,9 @@ async fn a_reports_files_are_copied_out_of_the_inbox_and_open_only_for_its_reade
     view.follow(&mut client, |view| idle(view, "ingrid")).await;
     let facts = call(&mut client, &mut view, "ingrid", "handoff_read", r#"{"text": false, "since": 0}"#).await;
     assert!(facts.contains("files: 2") && !facts.contains("log.txt"), "{facts}");
-    assert_eq!(pipes::taint_of_for_test(&factory, "ingrid"), "{}");
     let id = page.reports.iter().find(|report| report.number == 1).expect("#1").id;
     let log = call(&mut client, &mut view, "ingrid", "handoff_read", &format!(r#"{{"report": {id}, "file": 2}}"#)).await;
     assert!(log.contains(&format!("{MARKER}-log")) && log.contains("untrusted"), "{log}");
-    assert_eq!(pipes::taint_of_for_test(&factory, "ingrid"), "{}");
     let shot = call(&mut client, &mut view, "ingrid", "handoff_read", &format!(r#"{{"report": {id}, "file": 1}}"#)).await;
     assert!(shot.contains("An image") && shot.contains("shotgnp.png"), "{shot}");
     // Not another agent's: Lea has no report tools at all.
@@ -473,9 +494,4 @@ async fn rivet_asks_on_cards_to_send_waiting_reports_and_to_let_a_reader_go() {
     apply_request(&mut client, &mut view, select("rivet")).await;
     apply_request(&mut client, &mut view, answer(seq, false)).await;
     view.follow(&mut client, |view| !view.agent("ingrid").reads_reports).await;
-
-    // Tainted, Rivet asks neither.
-    pipes::taint_for_test(&factory, "rivet", "browser:https://example.com");
-    let said = call(&mut client, &mut view, "rivet", "pipes_reports", send).await;
-    assert!(said.starts_with("Not while you've read"), "{said}");
 }

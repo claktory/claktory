@@ -12,15 +12,24 @@
 //!   asking, and their responses, signed by the Claktory that served them.
 //! - [`document`]: what a publisher (an organization) tells the
 //!   Claktories that follow it, each document signed by its key.
+//! - [`deploy`]: the token a member Claktory's first pull shows, signed
+//!   by the organization's key.
+//! - [`door`]: what a link answers, a door's tickets, and the lists an
+//!   organization pushes to its door, signed by its key.
+//! - [`seal`]: answers sealed to a key the device named in its request,
+//!   so the Claktory that carries them can't read them.
 
 pub mod credentials;
+pub mod deploy;
 pub mod document;
+pub mod door;
 pub mod envelope;
 mod place;
 mod principal;
+pub mod seal;
 pub mod signed;
 
-pub use place::Place;
+pub use place::{Place, room_id};
 pub use principal::{Issuer, Principal};
 
 /// The longest principal or place, as a string.

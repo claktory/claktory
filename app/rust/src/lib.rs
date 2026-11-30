@@ -6,6 +6,7 @@ pub mod api;
 pub mod dm;
 pub mod forward;
 mod frb_generated;
+pub mod link;
 pub mod tunnel;
 // Tests of iroh's UDP socket, Claktory's copy of netwatch.
 #[cfg(test)]

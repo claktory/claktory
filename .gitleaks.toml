@@ -129,6 +129,20 @@ regexTarget = "secret"
 regexes = ['''^[0-9a-f]{16,}$''']
 
 [[rules.allowlists]]
+description = "Android's Sign in with Google device test (app/android/app/src/androidTest/kotlin/com/claktory/app/GoogleSignInTest.kt, since a94a60e3): its stand-in issuer answers the token exchange with a made-up access token, ya29.fixture, shaped like Google's but not one; no credential"
+condition = "AND"
+paths = ['''^app/android/app/src/androidTest/kotlin/com/claktory/app/GoogleSignInTest\.kt$''']
+regexTarget = "secret"
+regexes = ['''^ya29\.fixture$''']
+
+[[rules.allowlists]]
+description = "The Windows smoke test (app/windows/test/windows_smoke.cpp, since a86af2b3): a made-up organization identity, device_key smoke-private-half-1234567890, written to the DPAPI store and read back to check it round-trips; no key material"
+condition = "AND"
+paths = ['''^app/windows/test/windows_smoke\.cpp$''']
+regexTarget = "secret"
+regexes = ['''^smoke-private-half-1234567890$''']
+
+[[rules.allowlists]]
 description = "Cargo.lock (the workspace's and the app's Rust, app/rust) lists libcrux's crates (libcrux-secrets, then libcrux-sha3), which the generic rule reads as a key named secrets: crate names in the lock file only"
 condition = "AND"
 paths = ['''^(?:app/rust/)?Cargo\.lock$''']
@@ -194,9 +208,14 @@ regexTarget = "secret"
 regexes = ['''^eyJhbGciOiJub25lIn0\.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdF8xMjMifX0\.sig$''']
 
 [[allowlists]]
-description = "The secrets tests' made-up values (vault, bash's secrets and the pipes test's outbox file): fake Stripe-shaped keys (one the hex digits in order, in the admin secret-request tests), a fake Resend key and AWS's documented sample secret key, cut short, with a dash variant for a file's content; they only check that values are hidden in output, sealed on disk and refused through a pipe"
+description = "The secrets tests' made-up values (vault, bash's secrets and the pipes test's outbox file): fake Stripe-shaped keys (one the hex digits in order, in the admin secret-request tests), a fake Resend key and AWS's documented sample secret key, cut short, with a dash variant for a file's content; they only check that values are hidden in output, sealed on disk and refused through a pipe; and two more the same way: the pipes test's near miss wJalrXUtnFEMI-K7MDENX (one letter off the sample, which must not be hidden, since 6e0713096) and the retired-values test's second-AKIAIOSFODNN7 (AWS's documented sample access key id, cut short, since c4ac04eda)"
 regexTarget = "secret"
-regexes = ['''^(?:sk_live_4f9a8b7c6d5e4f3a2b1c|sk_live_0123456789abcdef|re_123456789abcdef|wJalrXUtnFEMI[/-]K7MDENG)$''']
+regexes = ['''^(?:sk_live_4f9a8b7c6d5e4f3a2b1c|sk_live_0123456789abcdef|re_123456789abcdef|wJalrXUtnFEMI[/-]K7MDEN[GX]|second-AKIAIOSFODNN7)$''']
+
+[[allowlists]]
+description = "The apps tests' made-up publisher key (app/test/apps_test.dart, since 816f6cc67): base64 of the plain words MCowKeyBase64, a stand-in for an app's public key the card shows a fingerprint of; no key behind it"
+regexTarget = "secret"
+regexes = ['''^TUNvd0tleUJhc2U2NA==$''']
 
 [[allowlists]]
 description = "Made-up tokens in tests: the hex digits in order, alone (the pairing tests' example both the backend and the app work the four-digit approval number out from, #132) or after a short prefix (the vault tests' fake keys, asc- and hz-)"
@@ -259,16 +278,15 @@ description = "The redactor test's armor alone (crates/factory-agent/src/secrets
 regexTarget = "secret"
 regexes = ['''^-----BEGIN OPENSSH PRIVATE KEY----- to id_ed25519";\n''']
 
-# Stripe's public documentation example key (sk_test_4eC39HqLyjWDarjtT1zdp7dc)
-# with its prefix made sk_live_: a made-up value a test puts in the vault as a
-# secret the agent wasn't given. It opens no account.
+# Stripe's public documentation example key with its prefix made sk_live_: a
+# made-up value a test put in the vault as a secret the agent wasn't given. It
+# opens no account. Not quoted here: GitHub's push protection refuses the
+# public source with it in this file.
 [[rules]]
 id = "stripe-access-token"
 
 [[rules.allowlists]]
-description = "save_as's guessing test as 4941172e9 added it (crates/factoryd/tests/all/save_as.rs): Stripe's public documentation example key, made sk_live_, as a sample vault value: that exact value, in that file, in that commit only; the test has used a value matching no provider since"
+description = "save_as's guessing test as 4941172e9 added it (crates/factoryd/tests/all/save_as.rs): Stripe's public documentation example key, made sk_live_, as a sample vault value: in that file, in that commit only; the test has used a value matching no provider since"
 condition = "AND"
 commits = ["4941172e9804d8ce0818045a26424bf4b23bcfc0"]
 paths = ['''^crates/factoryd/tests/all/save_as\.rs$''']
-regexTarget = "secret"
-regexes = ['''^sk_live_4eC39HqLyjWDarjtT1zdp7dc$''']

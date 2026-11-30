@@ -15,6 +15,9 @@ pub enum Place {
     /// `claktory:<endpoint>/app/<app id>`, or a piece of it,
     /// `…/app/<app id>/<piece>`.
     App { claktory: Key, app: String, piece: Option<String> },
+    /// `claktory:<endpoint>/room/<room id>`: a room that Claktory hosts,
+    /// its id 16 bytes in base64url.
+    Room { claktory: Key, room: String },
 }
 
 impl Place {
@@ -22,14 +25,22 @@ impl Place {
     pub fn covers(&self, place: &Place) -> bool {
         match (self, place) {
             (Place::Org, _) => true,
-            (Place::Claktory(mine), Place::Claktory(theirs) | Place::App { claktory: theirs, .. }) => mine == theirs,
+            (
+                Place::Claktory(mine),
+                Place::Claktory(theirs) | Place::App { claktory: theirs, .. } | Place::Room { claktory: theirs, .. },
+            ) => mine == theirs,
             (Place::App { claktory: mine, app, piece: None }, Place::App { claktory: theirs, app: their_app, .. }) => {
                 mine == theirs && app == their_app
             }
-            (Place::App { piece: Some(_), .. }, _) => self == place,
+            (Place::App { piece: Some(_), .. } | Place::Room { .. }, _) => self == place,
             _ => false,
         }
     }
+}
+
+/// A room's id: 16 bytes, base64url without padding.
+pub fn room_id(id: &str) -> bool {
+    id.len() == 22 && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
 /// An app's id or a piece's name: lower-case letters, digits, `-`, `_` and
@@ -48,6 +59,7 @@ impl fmt::Display for Place {
             Place::Claktory(key) => write!(f, "claktory:{}", key.hex()),
             Place::App { claktory, app, piece: None } => write!(f, "claktory:{}/app/{app}", claktory.hex()),
             Place::App { claktory, app, piece: Some(piece) } => write!(f, "claktory:{}/app/{app}/{piece}", claktory.hex()),
+            Place::Room { claktory, room } => write!(f, "claktory:{}/room/{room}", claktory.hex()),
         }
     }
 }
@@ -74,7 +86,8 @@ impl FromStr for Place {
                 }
                 Ok(Place::App { claktory, app: app.to_owned(), piece: piece.map(str::to_owned) })
             }
-            _ => Err(Malformed("under a Claktory, a place is app/<id> or app/<id>/<piece>")),
+            (Some("room"), Some(room), None, None) if room_id(room) => Ok(Place::Room { claktory, room: room.to_owned() }),
+            _ => Err(Malformed("under a Claktory, a place is app/<id>, app/<id>/<piece> or room/<id>")),
         }
     }
 }
@@ -90,7 +103,8 @@ mod tests {
     #[test]
     fn places_read_back_to_themselves() {
         let here = Key([3; 32]);
-        for place in [Place::Org, Place::Claktory(here), app(here, "org", None), app(here, "org", Some("people"))] {
+        let room = Place::Room { claktory: here, room: "AAAAAAAAAAAAAAAAAAAAAA".into() };
+        for place in [Place::Org, Place::Claktory(here), app(here, "org", None), app(here, "org", Some("people")), room] {
             assert_eq!(place.to_string().parse(), Ok(place.clone()), "{place}");
         }
         for text in ["claktory:", "claktory:xyz", "org/x", "claktory:0303/app", "something"] {
@@ -102,6 +116,8 @@ mod tests {
             format!("claktory:{endpoint}/app/Org"),
             format!("claktory:{endpoint}/app/org/a/b"),
             format!("claktory:{endpoint}/files/x"),
+            format!("claktory:{endpoint}/room/short"),
+            format!("claktory:{endpoint}/room/AAAAAAAAAAAAAAAAAAAAAA/x"),
         ] {
             assert!(text.parse::<Place>().is_err(), "{text}");
         }
@@ -118,5 +134,10 @@ mod tests {
         assert!(whole.covers(&people) && !people.covers(&whole) && people.covers(&people));
         assert!(!people.covers(&app(here, "org", Some("grants"))));
         assert!(!whole.covers(&app(here, "member", None)) && !whole.covers(&app(there, "org", None)));
+        let room = |claktory, id: &str| Place::Room { claktory, room: id.into() };
+        let (one, two) = (room(here, "AAAAAAAAAAAAAAAAAAAAAA"), room(here, "BBBBBBBBBBBBBBBBBBBBBB"));
+        assert!(Place::Claktory(here).covers(&one) && Place::Org.covers(&one) && one.covers(&one));
+        assert!(!one.covers(&two) && !one.covers(&Place::Claktory(here)), "a room covers only itself");
+        assert!(!Place::Claktory(there).covers(&one) && !whole.covers(&one));
     }
 }

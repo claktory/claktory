@@ -19,11 +19,14 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::encoding::hex;
+use crate::grants::OrgPiece;
 
 /// The WIT world apps are built for, which every apps host runs.
 pub(crate) const WORLD: &str = "claktory:app@1";
 /// The world of apps with views (WIT 1.1).
 pub(crate) const WORLD_VIEWS: &str = "claktory:app@1.1";
+/// The world of apps that hold a role in their organization (WIT 1.2).
+pub(crate) const WORLD_ORG: &str = "claktory:app@1.2";
 /// The most a bundle may weigh.
 pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
 /// What the signature is made over, before the files' lines.
@@ -83,6 +86,75 @@ pub(crate) struct Manifest {
     /// for world 1.1.
     #[serde(default)]
     pub data: Vec<DataSpec>,
+    /// `[org]`, as written.
+    #[serde(default, rename = "org")]
+    org_table: Option<OrgTable>,
+    /// The role it holds in its organization, from `[org]`: only an app of
+    /// Claktory's own tier, installed by the organization, holds one.
+    #[serde(skip)]
+    pub org: Option<OrgSpec>,
+}
+
+/// `[org]`: `role` ("org" or "member") and, for the org app, the pieces of
+/// the organization it may read, publish or decide.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrgTable {
+    role: String,
+    #[serde(default)]
+    pieces: Vec<String>,
+}
+
+/// The role an app holds in its organization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OrgRole {
+    /// The org app, on the org Claktory.
+    Org,
+    /// The member app, on each member.
+    Member,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OrgSpec {
+    pub role: OrgRole,
+    pub pieces: Vec<OrgPiece>,
+}
+
+/// The pieces an app may ask for: `feed` isn't, since no import reaches it.
+const ORG_PIECES: [(&str, OrgPiece); 10] = [
+    ("people", OrgPiece::People),
+    ("grants", OrgPiece::Grants),
+    ("admission", OrgPiece::Admission),
+    ("devices", OrgPiece::Devices),
+    ("deploy", OrgPiece::Deploy),
+    ("providers", OrgPiece::Providers),
+    ("pipes", OrgPiece::Pipes),
+    ("usage", OrgPiece::Usage),
+    ("updates", OrgPiece::Updates),
+    ("door", OrgPiece::Door),
+];
+
+impl OrgTable {
+    fn spec(&self) -> Result<OrgSpec, String> {
+        let role = match self.role.as_str() {
+            "org" => OrgRole::Org,
+            "member" => OrgRole::Member,
+            other => return Err(format!("[org] role \"{other}\" isn't org or member")),
+        };
+        let mut pieces = Vec::new();
+        for name in &self.pieces {
+            let Some((_, piece)) = ORG_PIECES.iter().find(|(known, _)| known == name) else {
+                return Err(format!("[org] piece \"{name}\" isn't one an app may ask for"));
+            };
+            if role == OrgRole::Member {
+                return Err("the member app asks for no pieces".to_owned());
+            }
+            if !pieces.contains(piece) {
+                pieces.push(*piece);
+            }
+        }
+        Ok(OrgSpec { role, pieces })
+    }
 }
 
 fn default_memory() -> u32 {
@@ -179,6 +251,9 @@ pub(crate) const AGENT_DATABASE: &str = "agent-database";
 /// Files the person (or Rivet, on a card) chooses: a CSV or TSV each
 /// (`super::files`).
 pub(crate) const FILE: &str = "file";
+/// A project's checklists, each project the person chooses
+/// (`super::board`).
+pub(crate) const CHECKLIST: &str = "checklist";
 
 fn no_parameters() -> serde_json::Value {
     serde_json::json!({"type": "object", "properties": {}})
@@ -187,7 +262,12 @@ fn no_parameters() -> serde_json::Value {
 impl Manifest {
     /// Reads and checks manifest.toml; why not, a sentence for the person.
     pub(crate) fn parse(text: &str) -> Result<Manifest, String> {
-        let manifest: Manifest = toml::from_str(text).map_err(|error| format!("This app's manifest can't be read: {}", error.message()))?;
+        let mut manifest: Manifest =
+            toml::from_str(text).map_err(|error| format!("This app's manifest can't be read: {}", error.message()))?;
+        manifest.org = match &manifest.org_table {
+            Some(table) => Some(table.spec().map_err(|why| format!("This app's manifest isn't valid: {why}."))?),
+            None => None,
+        };
         manifest.check()?;
         Ok(manifest)
     }
@@ -214,23 +294,40 @@ impl Manifest {
         {
             return bad(format!("the version \"{}\" can't be used", self.version));
         }
-        if self.world != WORLD && self.world != WORLD_VIEWS {
-            return Err(format!("This app needs a different version of Claktory ({}; this one runs {WORLD_VIEWS}).", self.world));
+        if ![WORLD, WORLD_VIEWS, WORLD_ORG].contains(&self.world.as_str()) {
+            return Err(format!("This app needs a different version of Claktory ({}; this one runs {WORLD_ORG}).", self.world));
         }
-        if !self.views.is_empty() && self.world != WORLD_VIEWS {
+        if !self.views.is_empty() && self.world == WORLD {
             return bad(format!("views need world = \"{WORLD_VIEWS}\""));
         }
-        if !self.data.is_empty() && self.world != WORLD_VIEWS {
+        if !self.data.is_empty() && self.world == WORLD {
             return bad(format!("[[data]] needs world = \"{WORLD_VIEWS}\""));
+        }
+        // The organization's two apps are the only ones with a role, and
+        // their ids are theirs alone.
+        match (&self.org, self.id.as_str()) {
+            (Some(_), _) if self.world != WORLD_ORG => return bad(format!("[org] needs world = \"{WORLD_ORG}\"")),
+            (None, _) if self.world == WORLD_ORG => return bad(format!("world = \"{WORLD_ORG}\" needs [org]")),
+            (Some(OrgSpec { role: OrgRole::Org, .. }), "org") | (Some(OrgSpec { role: OrgRole::Member, .. }), "member") => {}
+            (Some(OrgSpec { role: OrgRole::Org, .. }), _) => return bad("the org app's id is \"org\"".to_owned()),
+            (Some(OrgSpec { role: OrgRole::Member, .. }), _) => return bad("the member app's id is \"member\"".to_owned()),
+            (None, "org" | "member") => return bad(format!("the id \"{}\" is the organization's own app's", self.id)),
+            (None, _) => {}
         }
         let mut sources = BTreeSet::new();
         for data in &self.data {
             match data.kind.as_str() {
-                FACTORY_RECORDS | ACTIVITY | CONVERSATIONS | SCHEDULE | FILE if data.agent.is_empty() => {}
-                FACTORY_RECORDS | ACTIVITY | CONVERSATIONS | SCHEDULE | FILE => return bad(format!("{} names no agent", data.kind)),
+                FACTORY_RECORDS | ACTIVITY | CONVERSATIONS | SCHEDULE | FILE | CHECKLIST if data.agent.is_empty() => {}
+                FACTORY_RECORDS | ACTIVITY | CONVERSATIONS | SCHEDULE | FILE | CHECKLIST => {
+                    return bad(format!("{} names no agent", data.kind));
+                }
                 AGENT_DATABASE if data.agent == "*" || (!data.agent.is_empty() && data.agent.len() <= 64) => {}
                 AGENT_DATABASE => return bad("agent-database needs agent = \"*\" or an agent's id".to_owned()),
-                other => return bad(format!("the data kind \"{other}\" isn't activity, conversations, schedule, agent-database or file")),
+                other => {
+                    return bad(format!(
+                        "the data kind \"{other}\" isn't activity, conversations, schedule, checklist, agent-database or file"
+                    ));
+                }
             }
             if !sources.insert((data.kind.as_str(), data.agent.as_str())) {
                 return bad(format!("the data \"{}\" is there twice", data.kind));
@@ -398,7 +495,30 @@ impl Bundle {
 
 /// How far a publisher's key (base64) is trusted.
 pub(crate) fn tier_of(key: &str) -> Tier {
-    if CLAKTORY_KEYS.contains(&key) { Tier::Claktory } else { Tier::Local }
+    if CLAKTORY_KEYS.contains(&key) || trusted_for_tests(key) { Tier::Claktory } else { Tier::Local }
+}
+
+/// Keys tests count as Claktory's own, for apps built and signed with a
+/// developer's key (the organization's two apps before they're signed).
+#[cfg(feature = "test-hooks")]
+static TRUSTED_FOR_TESTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(feature = "test-hooks")]
+fn trusted_for_tests(key: &str) -> bool {
+    TRUSTED_FOR_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|trusted| trusted == key)
+}
+
+#[cfg(not(feature = "test-hooks"))]
+fn trusted_for_tests(_: &str) -> bool {
+    false
+}
+
+/// Tests: apps signed with `key` (base64) count as Claktory's own, in
+/// this process.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn trust_key_for_tests(key: &str) {
+    TRUSTED_FOR_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(key.to_owned());
 }
 
 /// How a key shows: "ed25519:" and its first 16 base64 characters.
@@ -567,7 +687,7 @@ parameters = { type = "object", required = ["text"], properties = { text = { typ
             ("kind = \"agent-database\"\n", "needs agent = \"*\" or an agent's id"),
             ("kind = \"factory-records\"\nagent = \"lea\"\n", "factory-records"),
             ("kind = \"factory-records\"\n", "is there twice"),
-            ("kind = \"files\"\n", "isn't activity, conversations, schedule, agent-database or file"),
+            ("kind = \"files\"\n", "isn't activity, conversations, schedule, checklist, agent-database or file"),
             ("kind = \"file\"\nagent = \"lea\"\n", "file names no agent"),
             ("kind = \"activity\"\nagent = \"lea\"\n", "activity names no agent"),
         ] {

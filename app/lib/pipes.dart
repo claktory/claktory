@@ -73,6 +73,7 @@ import 'transcript.dart' show Bubble, SentFiles, userAvatarSize;
 import 'usage.dart' show formatUntil;
 import 'visible_codes.dart' show nameInText, proseCodes;
 import 'waiting.dart' show EntryReveal;
+import 'windows_caption.dart' show CaptionGap;
 
 /// A pipe's color: its portal glyph, its header's bar and its line on the
 /// Map. Deep cyan, apart from the agents' colors, white text 4.5:1 on it.
@@ -149,11 +150,50 @@ String pipePeerClaktory(Pipe pipe) => pipe.peer.claktoryName.isNotEmpty
     ? nameInText(pipe.peer.claktoryName)
     : pipePeerName(pipe);
 
-/// The pipes [agentId] is limited to (Pipe.quarantined_ids).
+/// The pipes [agentId] is limited to: as a member (Pipe.quarantined_ids),
+/// or after leaving one it read while limited (Pipe.kept_limited_ids).
 List<Pipe> pipesLimiting(Workspace workspace, String agentId) => [
   for (final pipe in workspace.pipes)
-    if (pipe.quarantinedIds.contains(agentId)) pipe,
+    if (pipe.quarantinedIds.contains(agentId) ||
+        pipe.keptLimitedIds.contains(agentId))
+      pipe,
 ];
+
+/// The agents deleting [pipe] lets go: those it limits, members or kept
+/// after leaving, but for any another pipe still limits and its liaison,
+/// which goes with it.
+List<Agent> deletingLetsGo(Workspace workspace, Pipe pipe) {
+  final liaison = pipeLiaison(workspace, pipe)?.id;
+  final limits = {...pipe.quarantinedIds, ...pipe.keptLimitedIds};
+  return [
+    for (final agent in workspace.agents)
+      if (limits.contains(agent.id) &&
+          agent.id != liaison &&
+          !workspace.pipes.any(
+            (other) =>
+                other.id != pipe.id &&
+                (other.quarantinedIds.contains(agent.id) ||
+                    other.keptLimitedIds.contains(agent.id)),
+          ))
+        agent,
+  ];
+}
+
+/// What deleting [pipe] says of the agents it lets go, or null for none.
+String? deletingLetsGoText(Workspace workspace, Pipe pipe) {
+  final names = [
+    for (final agent in deletingLetsGo(workspace, pipe)) agent.name,
+  ];
+  if (names.isEmpty) return null;
+  final listed = names.length < 2
+      ? names.join()
+      : '${names.sublist(0, names.length - 1).join(', ')} and ${names.last}';
+  return names.length < 2
+      ? "Deleting it also lifts $listed's limit, and $listed gets their "
+            'tools back.'
+      : 'Deleting it also lifts the limit on $listed, so they get their '
+            'tools back.';
+}
 
 /// "Limited to the pipe with Ana's Claktory", or to several: "…the pipes
 /// with Ana's Claktory and Lea's Claktory".
@@ -695,62 +735,64 @@ class _PipeFileViewerState extends State<_PipeFileViewer> {
           color: palette.canvas,
           border: Border(bottom: BorderSide(color: palette.hairline)),
         ),
-        child: LayoutBuilder(
-          builder: (context, box) => Row(
-            children: [
-              ConstrainedBox(
-                constraints: BoxConstraints(maxWidth: box.maxWidth / 3),
-                child: _BackToPipe(pipe: pipe, onTap: widget.onBack),
-              ),
-              const SizedBox(width: Space.s),
-              SizedBox(
-                width: 14,
-                child: Center(child: viewerIcon(leaf, palette.textMuted)),
-              ),
-              const SizedBox(width: Space.s),
-              Expanded(
-                child: Row(
-                  children: [
-                    Flexible(
-                      child: Text(
-                        viewerTitle(leaf),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TypeScale.of(context).label.copyWith(
-                          color: palette.text,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                    if (details.isNotEmpty) ...[
-                      const SizedBox(width: Space.s),
+        child: CaptionGap(
+          child: LayoutBuilder(
+            builder: (context, box) => Row(
+              children: [
+                ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: box.maxWidth / 3),
+                  child: _BackToPipe(pipe: pipe, onTap: widget.onBack),
+                ),
+                const SizedBox(width: Space.s),
+                SizedBox(
+                  width: 14,
+                  child: Center(child: viewerIcon(leaf, palette.textMuted)),
+                ),
+                const SizedBox(width: Space.s),
+                Expanded(
+                  child: Row(
+                    children: [
                       Flexible(
                         child: Text(
-                          details,
+                          viewerTitle(leaf),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: TextStyles.caption.copyWith(
-                            color: palette.textFaint,
+                          style: TypeScale.of(context).label.copyWith(
+                            color: palette.text,
+                            fontWeight: FontWeight.w600,
                           ),
                         ),
                       ),
+                      if (details.isNotEmpty) ...[
+                        const SizedBox(width: Space.s),
+                        Flexible(
+                          child: Text(
+                            details,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyles.caption.copyWith(
+                              color: palette.textFaint,
+                            ),
+                          ),
+                        ),
+                      ],
                     ],
-                  ],
-                ),
-              ),
-              // A narrow window cuts the viewer's controls from their end.
-              ConstrainedBox(
-                constraints: BoxConstraints(maxWidth: box.maxWidth / 3),
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  physics: const NeverScrollableScrollPhysics(),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: controls,
                   ),
                 ),
-              ),
-            ],
+                // A narrow window cuts the viewer's controls from their end.
+                ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: box.maxWidth / 3),
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    physics: const NeverScrollableScrollPhysics(),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: controls,
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -866,74 +908,82 @@ class _PipeHeader extends StatelessWidget {
               right: Space.xl,
             ),
             color: hovered ? palette.hover : null,
-            child: Row(
-              children: [
-                if (onMenu case final onMenu?) HeaderButton.menu(onTap: onMenu),
-                const PortalGlyph(size: 22),
-                const SizedBox(width: Space.s + 2),
-                Expanded(
-                  child: NameOverRole(
-                    name: pipe.name,
-                    role: ends,
-                    style: TextStyles.label.copyWith(
-                      color: palette.text,
-                      fontWeight: FontWeight.w600,
+            child: CaptionGap(
+              gap: Space.xl,
+              child: Row(
+                children: [
+                  if (onMenu case final onMenu?)
+                    HeaderButton.menu(onTap: onMenu),
+                  const PortalGlyph(size: 22),
+                  const SizedBox(width: Space.s + 2),
+                  Expanded(
+                    child: NameOverRole(
+                      name: pipe.name,
+                      role: ends,
+                      style: TextStyles.label.copyWith(
+                        color: palette.text,
+                        fontWeight: FontWeight.w600,
+                      ),
+                      roleColor: palette.textMuted,
                     ),
-                    roleColor: palette.textMuted,
                   ),
-                ),
-                if (pipe.state != PipeState.PIPE_STATE_INVITED) ...[
-                  PipeVerifiedMark(pipe: pipe),
-                  const SizedBox(width: Space.s),
-                ],
-                if (pipe.canRunCommandsIds.isNotEmpty) ...[
-                  _Mark(
-                    text: canRunCommandsText(pipe.canRunCommandsIds.length),
-                    color: palette.textMuted,
-                  ),
-                  const SizedBox(width: Space.s),
-                ],
-                if (pipe.state == PipeState.PIPE_STATE_OPEN) ...[
-                  Dot(
-                    color: pipe.online ? pipeColor : palette.textFaint,
-                    size: 7,
-                  ),
-                  const SizedBox(width: Space.xs + 2),
-                ],
-                Flexible(
-                  child: Text(
-                    pipeStatus(
-                      pipe,
-                      lead: pipeLead(
-                        AppScope.of(context).workspace.workspace,
+                  if (pipe.state != PipeState.PIPE_STATE_INVITED) ...[
+                    PipeVerifiedMark(pipe: pipe),
+                    const SizedBox(width: Space.s),
+                  ],
+                  if (pipe.canRunCommandsIds.isNotEmpty) ...[
+                    _Mark(
+                      text: canRunCommandsText(pipe.canRunCommandsIds.length),
+                      color: palette.textMuted,
+                    ),
+                    const SizedBox(width: Space.s),
+                  ],
+                  if (pipe.state == PipeState.PIPE_STATE_OPEN) ...[
+                    Dot(
+                      color: pipe.online ? pipeColor : palette.textFaint,
+                      size: 7,
+                    ),
+                    const SizedBox(width: Space.xs + 2),
+                  ],
+                  Flexible(
+                    child: Text(
+                      pipeStatus(
                         pipe,
+                        lead: pipeLead(
+                          AppScope.of(context).workspace.workspace,
+                          pipe,
+                        ),
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyles.body.copyWith(color: palette.textMuted),
+                    ),
+                  ),
+                  if (liaison != null) ...[
+                    const SizedBox(width: Space.m),
+                    Semantics(
+                      label: liaison.name,
+                      child: AgentCharacter(
+                        agent: liaison,
+                        size: 24,
+                        live: true,
                       ),
                     ),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyles.body.copyWith(color: palette.textMuted),
-                  ),
-                ),
-                if (liaison != null) ...[
-                  const SizedBox(width: Space.m),
-                  Semantics(
-                    label: liaison.name,
-                    child: AgentCharacter(agent: liaison, size: 24, live: true),
+                  ],
+                  // Always: Move to group…, and the liaison's own.
+                  SizedBox(width: liaison == null ? Space.m : Space.xs),
+                  GlyphButton(
+                    label: 'More',
+                    active: false,
+                    onTap: () => _pipeActions(context, pipe, liaison),
+                    glyph: (color) => ExtensionGlyph(
+                      icon: 'ellipsis',
+                      name: 'More',
+                      color: color,
+                    ),
                   ),
                 ],
-                // Always: Move to group…, and the liaison's own.
-                SizedBox(width: liaison == null ? Space.m : Space.xs),
-                GlyphButton(
-                  label: 'More',
-                  active: false,
-                  onTap: () => _pipeActions(context, pipe, liaison),
-                  glyph: (color) => ExtensionGlyph(
-                    icon: 'ellipsis',
-                    name: 'More',
-                    color: color,
-                  ),
-                ),
-              ],
+              ),
             ),
           ),
         ),
@@ -2795,7 +2845,9 @@ class _PipeApprovalCardState extends State<PipeApprovalCard>
   static bool _canRunByDefault(Agent agent) =>
       agent.role.trim().toLowerCase() != 'liaison';
 
-  bool _canRunOf(Agent agent) => _canRun[agent.id] ?? _canRunByDefault(agent);
+  bool _canRunOf(Agent agent) =>
+      !widget.pipe.keptLimitedIds.contains(agent.id) &&
+      (_canRun[agent.id] ?? _canRunByDefault(agent));
 
   /// The settings as a form: who may use it (and of them, who can run
   /// commands), the lead, a new liaison's name and the reviews, each
@@ -2859,7 +2911,9 @@ class _PipeApprovalCardState extends State<PipeApprovalCard>
                       agent: agent,
                       pipe: pipe,
                       value: _canRunOf(agent),
-                      onChanged: (on) => change(() => _canRun[agent.id] = on),
+                      onChanged: pipe.keptLimitedIds.contains(agent.id)
+                          ? null
+                          : (on) => change(() => _canRun[agent.id] = on),
                     ),
                   ),
             ],
@@ -4706,16 +4760,21 @@ class _DeletePipeState extends State<_DeletePipe> {
   @override
   Widget build(BuildContext context) {
     final pipe = widget.pipe;
-    final liaison = pipeLiaison(AppScope.of(context).workspace.workspace, pipe);
+    final workspace = AppScope.of(context).workspace.workspace;
+    final liaison = pipeLiaison(workspace, pipe);
+    final letsGo = deletingLetsGoText(workspace, pipe);
     return FormFrame(
       title: 'Delete ${pipe.name}?',
-      body: liaison == null
-          ? 'Its messages are deleted from this Claktory. The other side '
-                'keeps theirs.'
-          : 'Its messages are deleted from this Claktory; the other side '
-                'keeps theirs. ${liaison.name} goes with it, and its '
-                'conversation is saved in the project’s folder, '
-                '${pipe.folder.isEmpty ? 'under pipes' : 'in pipes/${pipe.folder}/conversation'}.',
+      body: [
+        liaison == null
+            ? 'Its messages are deleted from this Claktory. The other side '
+                  'keeps theirs.'
+            : 'Its messages are deleted from this Claktory; the other side '
+                  'keeps theirs. ${liaison.name} goes with it, and its '
+                  'conversation is saved in the project’s folder, '
+                  '${pipe.folder.isEmpty ? 'under pipes' : 'in pipes/${pipe.folder}/conversation'}.',
+        ?letsGo,
+      ].join(' '),
       error: _error,
       fields: const [],
       submitLabel: 'Delete pipe',
@@ -5201,9 +5260,12 @@ class _PipeSettingsFormState extends State<PipeSettingsForm> {
                         if (on) {
                           _members.add(agent.id);
                           // A liaison is limited unless the person
-                          // lets it run commands.
+                          // lets it run commands; one still limited
+                          // after leaving comes back limited.
                           if (!pipe.memberIds.contains(agent.id) &&
-                              agent.role.trim().toLowerCase() == 'liaison') {
+                              (agent.role.trim().toLowerCase() == 'liaison' ||
+                                  pipe.keptLimitedIds.contains(agent.id))) {
+                            _sendOnly.remove(agent.id);
                             _limited.add(agent.id);
                           }
                         } else {
@@ -5220,21 +5282,25 @@ class _PipeSettingsFormState extends State<PipeSettingsForm> {
                             : _limited.contains(agent.id)
                             ? PipeAccess.limited
                             : PipeAccess.commands,
-                        onChanged: (access) => setState(() {
-                          switch (access) {
-                            case PipeAccess.commands:
-                              // Letting it out of the pipe is asked
-                              // first.
-                              _letting = agent;
-                              _error = null;
-                            case PipeAccess.limited:
-                              _sendOnly.remove(agent.id);
-                              _limited.add(agent.id);
-                            case PipeAccess.sendOnly:
-                              _limited.remove(agent.id);
-                              _sendOnly.add(agent.id);
-                          }
-                        }),
+                        // Still limited after leaving: only Lift limit
+                        // frees it.
+                        onChanged: pipe.keptLimitedIds.contains(agent.id)
+                            ? null
+                            : (access) => setState(() {
+                                switch (access) {
+                                  case PipeAccess.commands:
+                                    // Letting it out of the pipe is asked
+                                    // first.
+                                    _letting = agent;
+                                    _error = null;
+                                  case PipeAccess.limited:
+                                    _sendOnly.remove(agent.id);
+                                    _limited.add(agent.id);
+                                  case PipeAccess.sendOnly:
+                                    _limited.remove(agent.id);
+                                    _sendOnly.add(agent.id);
+                                }
+                              }),
                       ),
                   ],
                 ),
@@ -5280,6 +5346,7 @@ class _PipeSettingsFormState extends State<PipeSettingsForm> {
           ],
         ),
       ),
+      if (pipe.keptLimitedIds.isNotEmpty) _KeptLimitedField(pipe: pipe),
       Field(
         label: 'Lead',
         note: lead.isEmpty && _members.isNotEmpty
@@ -5454,7 +5521,9 @@ class _CommandsLine extends StatelessWidget {
   final Agent agent;
   final Pipe pipe;
   final bool value;
-  final ValueChanged<bool> onChanged;
+
+  /// Null: it can't be turned (still limited after leaving the pipe).
+  final ValueChanged<bool>? onChanged;
 
   @override
   Widget build(BuildContext context) {
@@ -5648,6 +5717,90 @@ class _AccessLine extends StatelessWidget {
                 style: TextStyles.caption.copyWith(color: palette.textMuted),
               ),
             ),
+        ],
+      ),
+    );
+  }
+}
+
+/// The agents that left [pipe] after reading it while limited to it, and
+/// stay limited until the person lets each go (UpdatePipe.lift_ids), at
+/// once, apart from Save.
+class _KeptLimitedField extends StatefulWidget {
+  const _KeptLimitedField({required this.pipe});
+
+  final Pipe pipe;
+
+  @override
+  State<_KeptLimitedField> createState() => _KeptLimitedFieldState();
+}
+
+class _KeptLimitedFieldState extends State<_KeptLimitedField> {
+  String? _busy;
+  String? _error;
+
+  Future<void> _letGo(Agent agent) async {
+    setState(() {
+      _busy = agent.id;
+      _error = null;
+    });
+    try {
+      await AppScope.of(context)
+          .updatePipe(UpdatePipe(pipeId: widget.pipe.id, liftIds: [agent.id]));
+    } on RequestFailure catch (failure) {
+      if (mounted) setState(() => _error = failure.message);
+    } finally {
+      if (mounted) setState(() => _busy = null);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: AppScope.of(context).workspace,
+    builder: (context, _) => _build(context),
+  );
+
+  Widget _build(BuildContext context) {
+    final palette = Palette.of(context);
+    final type = TypeScale.of(context);
+    final workspace = AppScope.of(context).workspace.workspace;
+    final pipe =
+        workspace.pipes.where((now) => now.id == widget.pipe.id).firstOrNull ??
+        widget.pipe;
+    final kept = [
+      for (final agent in workspace.agents)
+        if (pipe.keptLimitedIds.contains(agent.id)) agent,
+    ];
+    if (kept.isEmpty) return const SizedBox.shrink();
+    return Field(
+      label: 'Still limited after leaving',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (final agent in kept)
+            Padding(
+              padding: const EdgeInsets.only(bottom: Space.s),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    child: Text(
+                      '${agent.name} left this pipe, but stays limited by it '
+                      'until you lift the limit.',
+                      style: type.body.copyWith(color: palette.textMuted),
+                    ),
+                  ),
+                  const SizedBox(width: Space.s),
+                  Button(
+                    label: 'Lift limit',
+                    semanticLabel: "Lift ${agent.name}'s limit",
+                    onPressed: _busy != null ? null : () => _letGo(agent),
+                  ),
+                ],
+              ),
+            ),
+          if (_error case final error?)
+            Text(error, style: type.caption.copyWith(color: palette.danger)),
         ],
       ),
     );

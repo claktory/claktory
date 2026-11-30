@@ -17,6 +17,7 @@ import 'loopback_forward.dart';
 import 'protocol/factory/v1/factory.pb.dart';
 import 'provider_models.dart' show ProviderModels;
 import 'scope.dart';
+import 'settings_shell.dart' show SettingAnchor;
 import 'state.dart';
 import 'tell_rivet.dart';
 import 'usage.dart';
@@ -938,16 +939,21 @@ class _AccountList extends StatelessWidget {
                   ? null
                   : Border(top: BorderSide(color: palette.hairline)),
             ),
-            child: _AccountRow(
-              provider: provider,
-              account: account,
-              index: index,
-              grip: movable > 1 && kept,
-              gripSpace: movable > 1,
-              onUseFirst: index == 0 || !kept ? null : () => onMove(account, 0),
-              onSignOut: kept ? () => onSignOut(account) : null,
-              onUpdate: onUpdate,
-              onSignInAgain: () => onSignInAgain(account),
+            child: SettingAnchor(
+              id: providerAccountAnchor(provider, account),
+              child: _AccountRow(
+                provider: provider,
+                account: account,
+                index: index,
+                grip: movable > 1 && kept,
+                gripSpace: movable > 1,
+                onUseFirst: index == 0 || !kept
+                    ? null
+                    : () => onMove(account, 0),
+                onSignOut: kept ? () => onSignOut(account) : null,
+                onUpdate: onUpdate,
+                onSignInAgain: () => onSignInAgain(account),
+              ),
             ),
           ),
         );
@@ -955,6 +961,10 @@ class _AccountList extends StatelessWidget {
     );
   }
 }
+
+/// The id Settings' search and links go to [account] of [provider] by.
+String providerAccountAnchor(Provider provider, Account account) =>
+    'provider-account:${provider.id}/${account.id}';
 
 /// Where a provider's API keys get more credit.
 String? _billingUrl(String providerId) => switch (providerId) {

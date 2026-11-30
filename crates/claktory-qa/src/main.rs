@@ -5,9 +5,14 @@
 mod driver;
 mod model;
 mod oidc;
+#[cfg(feature = "org-fixture")]
+mod org_fixture;
 mod person;
 mod replay;
 mod sandbox;
+
+#[cfg(all(feature = "org-fixture", not(debug_assertions)))]
+compile_error!("claktory-qa's org-fixture feature is for QA builds only");
 
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -137,7 +142,18 @@ fn main() -> ExitCode {
         Ok(runtime) => runtime,
         Err(error) => return finish(Err(Failure::failed(error.to_string()))),
     };
-    finish(runtime.block_on(run(&args)))
+    let outcome = runtime.block_on(run(&args));
+    #[cfg(feature = "org-fixture")]
+    if args.first().is_some_and(|arg| arg == org_fixture::WORKER) {
+        return match outcome {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{}", error.message);
+                ExitCode::from(error.exit)
+            }
+        };
+    }
+    finish(outcome)
 }
 
 fn finish(outcome: Outcome) -> ExitCode {
@@ -434,6 +450,34 @@ async fn run(args: &[String]) -> Outcome {
                 }
             }
             pick(&driver::workspace_json(&connection.workspace), Some("account"))
+        }
+        #[cfg(feature = "org-fixture")]
+        "org-up" | org_fixture::WORKER => {
+            let args = Args::parse(args, &["--redirect-uri", "--approval", "--secs"], &["--reach", "--member"])?;
+            if !args.rest.is_empty() {
+                return Err(Failure::usage("org-up accepts options only"));
+            }
+            let secs = args.value("--secs").unwrap_or("300").parse().map_err(|_| Failure::usage("org-up --secs takes seconds"))?;
+            if !(1..=900).contains(&secs) {
+                return Err(Failure::usage("org-up --secs must be between 1 and 900"));
+            }
+            let approval = args.value("--approval").unwrap_or("off");
+            if !matches!(approval, "off" | "on" | "after_first") {
+                return Err(Failure::usage("org-up --approval takes off, on or after_first"));
+            }
+            let reach = args.flag("--reach");
+            if reach && approval != "off" {
+                return Err(Failure::usage("org-up --reach is a separate run from device approval"));
+            }
+            let options = org_fixture::Options {
+                redirect: args.value("--redirect-uri").unwrap_or(oidc::APPLE_CALLBACK), approval, secs, reach, member: args.flag("--member"),
+            };
+            if command == org_fixture::WORKER {
+                org_fixture::worker(options).await?;
+            } else {
+                org_fixture::supervise(options).await?;
+            }
+            Ok(Value::Null)
         }
         "qa-oidc" => {
             let args = Args::parse(args, &["--port", "--redirect-uri", "--secs"], &[])?;

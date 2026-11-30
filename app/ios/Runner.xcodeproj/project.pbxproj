@@ -22,11 +22,14 @@
 		7884E86B2EC3CC0700C636F3 /* LocalNetwork.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E86C2EC3CC0400C636F3 /* LocalNetwork.swift */; };
 		7884E8692EC3CC0700C63800 /* BackgroundGrace.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E86A2EC3CC0400C63800 /* BackgroundGrace.swift */; };
 		5B5E00000000000000000001 /* ShareBrowser.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B5E00000000000000000002 /* ShareBrowser.swift */; };
+		60061E000000000000000001 /* GoogleSignIn.swift in Sources */ = {isa = PBXBuildFile; fileRef = 60061E000000000000000002 /* GoogleSignIn.swift */; };
 		5D0F00000000000000000001 /* Drop.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5D0F00000000000000000002 /* Drop.swift */; };
 		5D0F00000000000000000011 /* DragOut.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5D0F00000000000000000012 /* DragOut.swift */; };
 		5D0F00000000000000000003 /* DropTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5D0F00000000000000000004 /* DropTests.swift */; };
 		5D0F00000000000000000013 /* DragOutTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5D0F00000000000000000014 /* DragOutTests.swift */; };
 		5B5E00000000000000000003 /* ShareBrowserTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B5E00000000000000000004 /* ShareBrowserTests.swift */; };
+		60061E000000000000000003 /* GoogleSignInTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 60061E000000000000000004 /* GoogleSignInTests.swift */; };
+		60061E000000000000000013 /* OrgIdentitiesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 60061E000000000000000014 /* OrgIdentitiesTests.swift */; };
 		7884E8692EC3CC0700C63711 /* Capabilities.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E86A2EC3CC0400C63712 /* Capabilities.swift */; };
 		7884E8812EC3CC0700C63731 /* CommandMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E8822EC3CC0400C63732 /* CommandMenu.swift */; };
 		1A2B3C4D5E6F708100000000 /* InkChannel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A2B3C4D5E6F708200000000 /* InkChannel.swift */; };
@@ -43,6 +46,7 @@
 		7884E8752EC3CC0700C63701 /* NetworkPath.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E8762EC3CC0400C63702 /* NetworkPath.swift */; };
 		7884E8772EC3CC0700C63721 /* SecretClipboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E8782EC3CC0400C63722 /* SecretClipboard.swift */; };
 		7884E8792EC3CC0700C63731 /* DmKeys.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E87A2EC3CC0400C63732 /* DmKeys.swift */; };
+		60061E000000000000000011 /* OrgIdentities.swift in Sources */ = {isa = PBXBuildFile; fileRef = 60061E000000000000000012 /* OrgIdentities.swift */; };
 		7884E8732EC3CC0700C636F7 /* Recorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E8742EC3CC0400C636F8 /* Recorder.swift */; };
 		78A318202AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage in Frameworks */ = {isa = PBXBuildFile; productRef = 78A3181F2AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage */; };
 		97C146FC1CF9000F007C117D /* Main.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FA1CF9000F007C117D /* Main.storyboard */; };
@@ -113,11 +117,14 @@
 		7884E86C2EC3CC0400C636F3 /* LocalNetwork.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalNetwork.swift; sourceTree = "<group>"; };
 		7884E86A2EC3CC0400C63800 /* BackgroundGrace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundGrace.swift; sourceTree = "<group>"; };
 		5B5E00000000000000000002 /* ShareBrowser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareBrowser.swift; sourceTree = "<group>"; };
+		60061E000000000000000002 /* GoogleSignIn.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GoogleSignIn.swift; sourceTree = "<group>"; };
 		5D0F00000000000000000002 /* Drop.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Drop.swift; sourceTree = "<group>"; };
 		5D0F00000000000000000012 /* DragOut.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DragOut.swift; sourceTree = "<group>"; };
 		5D0F00000000000000000004 /* DropTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DropTests.swift; sourceTree = "<group>"; };
 		5D0F00000000000000000014 /* DragOutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DragOutTests.swift; sourceTree = "<group>"; };
 		5B5E00000000000000000004 /* ShareBrowserTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareBrowserTests.swift; sourceTree = "<group>"; };
+		60061E000000000000000004 /* GoogleSignInTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GoogleSignInTests.swift; sourceTree = "<group>"; };
+		60061E000000000000000014 /* OrgIdentitiesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OrgIdentitiesTests.swift; sourceTree = "<group>"; };
 		7884E86A2EC3CC0400C63712 /* Capabilities.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Capabilities.swift; sourceTree = "<group>"; };
 		7884E8822EC3CC0400C63732 /* CommandMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandMenu.swift; sourceTree = "<group>"; };
 		1A2B3C4D5E6F708200000000 /* InkChannel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Ink/InkChannel.swift; sourceTree = "<group>"; };
@@ -134,6 +141,7 @@
 		7884E8762EC3CC0400C63702 /* NetworkPath.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NetworkPath.swift; path = ../../macos/Runner/NetworkPath.swift; sourceTree = "<group>"; };
 		7884E8782EC3CC0400C63722 /* SecretClipboard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SecretClipboard.swift; path = ../../macos/Runner/SecretClipboard.swift; sourceTree = "<group>"; };
 		7884E87A2EC3CC0400C63732 /* DmKeys.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = DmKeys.swift; path = ../../macos/Runner/DmKeys.swift; sourceTree = "<group>"; };
+		60061E000000000000000012 /* OrgIdentities.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = OrgIdentities.swift; path = ../../macos/Runner/OrgIdentities.swift; sourceTree = "<group>"; };
 		7884E8742EC3CC0400C636F8 /* Recorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = Recorder.swift; path = ../../macos/Runner/Recorder.swift; sourceTree = "<group>"; };
 		78E0A7A72DC9AD7400C4905E /* FlutterGeneratedPluginSwiftPackage */ = {isa = PBXFileReference; lastKnownFileType = wrapper; name = FlutterGeneratedPluginSwiftPackage; path = Flutter/ephemeral/Packages/FlutterGeneratedPluginSwiftPackage; sourceTree = "<group>"; };
 		7AFA3C8E1D35360C0083082E /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Release.xcconfig; path = Flutter/Release.xcconfig; sourceTree = "<group>"; };
@@ -185,6 +193,8 @@
 				5D0F00000000000000000004 /* DropTests.swift */,
 				5D0F00000000000000000014 /* DragOutTests.swift */,
 				5B5E00000000000000000004 /* ShareBrowserTests.swift */,
+				60061E000000000000000004 /* GoogleSignInTests.swift */,
+				60061E000000000000000014 /* OrgIdentitiesTests.swift */,
 			);
 			path = RunnerTests;
 			sourceTree = "<group>";
@@ -238,6 +248,7 @@
 				7884E86C2EC3CC0400C636F3 /* LocalNetwork.swift */,
 				7884E86A2EC3CC0400C63800 /* BackgroundGrace.swift */,
 				5B5E00000000000000000002 /* ShareBrowser.swift */,
+				60061E000000000000000002 /* GoogleSignIn.swift */,
 				5D0F00000000000000000002 /* Drop.swift */,
 				5D0F00000000000000000012 /* DragOut.swift */,
 				7884E86A2EC3CC0400C63712 /* Capabilities.swift */,
@@ -255,6 +266,7 @@
 				7884E8762EC3CC0400C63702 /* NetworkPath.swift */,
 				7884E8782EC3CC0400C63722 /* SecretClipboard.swift */,
 				7884E87A2EC3CC0400C63732 /* DmKeys.swift */,
+				60061E000000000000000012 /* OrgIdentities.swift */,
 				7884E8742EC3CC0400C636F8 /* Recorder.swift */,
 				D3B700000000000000000001 /* Push.swift */,
 				D3B70000000000000000001A /* Notifications.swift */,
@@ -455,6 +467,8 @@
 				5D0F00000000000000000003 /* DropTests.swift in Sources */,
 				5D0F00000000000000000013 /* DragOutTests.swift in Sources */,
 				5B5E00000000000000000003 /* ShareBrowserTests.swift in Sources */,
+				60061E000000000000000003 /* GoogleSignInTests.swift in Sources */,
+				60061E000000000000000013 /* OrgIdentitiesTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -469,6 +483,7 @@
 				7884E86B2EC3CC0700C636F3 /* LocalNetwork.swift in Sources */,
 				7884E8692EC3CC0700C63800 /* BackgroundGrace.swift in Sources */,
 				5B5E00000000000000000001 /* ShareBrowser.swift in Sources */,
+				60061E000000000000000001 /* GoogleSignIn.swift in Sources */,
 				5D0F00000000000000000001 /* Drop.swift in Sources */,
 				5D0F00000000000000000011 /* DragOut.swift in Sources */,
 				7884E8692EC3CC0700C63711 /* Capabilities.swift in Sources */,
@@ -486,6 +501,7 @@
 				7884E8752EC3CC0700C63701 /* NetworkPath.swift in Sources */,
 				7884E8772EC3CC0700C63721 /* SecretClipboard.swift in Sources */,
 				7884E8792EC3CC0700C63731 /* DmKeys.swift in Sources */,
+				60061E000000000000000011 /* OrgIdentities.swift in Sources */,
 				7884E8732EC3CC0700C636F7 /* Recorder.swift in Sources */,
 				D3B700000000000000000008 /* Push.swift in Sources */,
 				D3B70000000000000000001B /* Notifications.swift in Sources */,
@@ -855,6 +871,7 @@
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = "$(CLAKTORY_BUNDLE_ID)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) DEBUG";
 				SWIFT_OBJC_BRIDGING_HEADER = "Runner/Runner-Bridging-Header.h";
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 				SWIFT_VERSION = 5.0;

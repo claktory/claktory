@@ -78,7 +78,7 @@ exit 255
 }
 
 fn add(name: &str, ssh: &str, again: &str) -> Request {
-    Request::AddComputer(v1::AddComputer { name: name.into(), ssh: ssh.into(), computer_id: again.into() })
+    Request::AddComputer(v1::AddComputer { name: name.into(), ssh: ssh.into(), computer_id: again.into(), ..Default::default() })
 }
 
 fn join(computer: &str) -> Request {

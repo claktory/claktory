@@ -705,7 +705,7 @@ void main() {
       expect(find.byType(PairScreen), findsOneWidget);
       // First, what's needed and the ways in.
       await pastPairStart(tester, paste: true);
-      expect(find.text('Paste code'), findsOneWidget);
+      expect(find.text('Paste code or link'), findsOneWidget);
       final code = 'factory://?t=${'a' * 64}&e=${'c' * 64}&name=Fixture';
       await tester.enterText(find.byType(EditableText), code);
       await tester.pump();

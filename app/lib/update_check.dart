@@ -147,12 +147,27 @@ String updateSourceText(
 };
 
 /// The last update installed ([Workspace.lastUpdate]), once its new
-/// version is running: "Updated to v0.1.32 by Ana's iPhone, 2 h ago".
+/// version is running: "Updated to v0.1.32 by Ana's iPhone, 2 h ago", or
+/// when an agent asked for it, "Updated to v0.1.32, asked by Rivet and
+/// approved on Ana's iPhone, 2 h ago".
 String? lastUpdateText(Workspace workspace, DateTime now) {
   if (!workspace.hasLastUpdate()) return null;
   final record = workspace.lastUpdate;
   if (record.doneMs == 0 || record.to.isEmpty) return null;
-  final by = record.by.isEmpty ? '' : ' by ${record.by}';
+  final asker = record.askerId.isEmpty
+      ? null
+      : workspace.agents
+                .where((agent) => agent.id == record.askerId)
+                .firstOrNull
+                ?.name ??
+            'an agent';
+  final by = asker != null
+      ? (record.by.isEmpty
+            ? ', asked by $asker'
+            : ', asked by $asker and approved on ${record.by}')
+      : record.by.isEmpty
+      ? ''
+      : ' by ${record.by}';
   return 'Updated to ${versionLabel(record.to)}$by, '
       '${formatAge(record.doneMs.toInt(), now)}.';
 }
@@ -244,11 +259,15 @@ class _UpdateCheckRowState extends State<UpdateCheckRow> with SettingRequests {
           ? null
           : () => run(AppScope.of(context).checkForUpdates),
     );
-    final from = _source == null && replacesItself
-        ? 'from claktory.com'
-        : _source == null
+    // The app on its Claktory's own computer comes with its updates: from
+    // claktory.com, or built there for a Claktory built from its source.
+    final from = _source != null
+        ? 'from ${appComesFrom(_source)}'
+        : !replacesItself
         ? ''
-        : 'from ${appComesFrom(_source)}';
+        : workspace.updateSource == UpdateSource.UPDATE_SOURCE_THIS_COMPUTER
+        ? 'built on ${claktoryComputer(scope.backend)}'
+        : 'from claktory.com';
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [

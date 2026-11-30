@@ -29,6 +29,7 @@ import 'identity.dart';
 import 'layout.dart' show layoutOf, open;
 import 'mobile/metrics.dart';
 import 'mobile/navigation.dart' show PhoneRoutes;
+import 'mobile/presentation.dart' show SheetAction, showActions;
 import 'pipe_timeline.dart' show pipeItemKey, pipeLiaison;
 import 'pipes.dart' show PortalGlyph, pipeChatRevealId, pipeColor;
 import 'protocol/factory/v1/factory.pb.dart';
@@ -83,6 +84,10 @@ class _NeedsYouHistoryListState extends State<NeedsYouHistoryList> {
   /// was left as it was, or why it couldn't.
   final _undoNotes = <String, ({String text, bool failed})>{};
 
+  /// What Remove the login said, by the login's secret: removed, or why
+  /// it couldn't be.
+  final _loginNotes = <String, ({String text, bool failed})>{};
+
   /// Who gave what in every app, every agent's model and effort, and what
   /// waits for the person in each conversation, as last seen: a change to
   /// any (Rivet's, the person's on another device, a card answered or its
@@ -112,6 +117,9 @@ class _NeedsYouHistoryListState extends State<NeedsYouHistoryList> {
       '${agent.id}=${agent.model}/${agent.effort}/${agent.waitingSeqs.join('.')}',
     for (final chat in _backend.workspace.workspace.chats)
       '${chat.id}?${chat.waitingSeqs.join('.')}',
+    // A login an agent's account was made with, removed in Secrets.
+    for (final secret in _backend.workspace.workspace.vault.secrets)
+      'secret:${secret.id}',
   ].join(',');
 
   void _workspaceChanged() {
@@ -143,6 +151,41 @@ class _NeedsYouHistoryListState extends State<NeedsYouHistoryList> {
       setState(() => _undoNotes[key] = (text: failure.message, failed: true));
     }
     if (mounted) await _load();
+  }
+
+  /// Remove the login an agent made an account with, once the person is
+  /// sure: the account stays on its site.
+  Future<void> _removeLogin(NeedsYouRecord record) async {
+    final signUp = record.signUp;
+    final as = signUp.identity.isEmpty ? '' : ' as ${signUp.identity}';
+    final sure = await showActions<bool>(
+      context,
+      title: 'Remove the login for ${signUp.site}?',
+      message:
+          "Agents can't sign in to ${signUp.site}$as any more. The account "
+          'on ${signUp.site} stays; to close it, do that on the site.',
+      actions: const [SheetAction('Remove', true, destructive: true)],
+    );
+    if (sure != true || !mounted) return;
+    setState(() => _loginNotes.remove(signUp.secretId));
+    try {
+      await _backend.deleteSecret(signUp.secretId);
+      if (!mounted) return;
+      setState(
+        () => _loginNotes[signUp.secretId] = (
+          text: 'Login removed.',
+          failed: false,
+        ),
+      );
+    } on RequestFailure catch (failure) {
+      if (!mounted) return;
+      setState(
+        () => _loginNotes[signUp.secretId] = (
+          text: failure.message,
+          failed: true,
+        ),
+      );
+    }
   }
 
   @override
@@ -279,7 +322,10 @@ class _NeedsYouHistoryListState extends State<NeedsYouHistoryList> {
                     child: HistoryRow(
                       record: record,
                       onUndo: _undo,
-                      undoNote: _undoNotes[_undoKey(record)],
+                      undoNote: _ofSignUp(record)
+                          ? _loginNotes[record.signUp.secretId]
+                          : _undoNotes[_undoKey(record)],
+                      onRemoveLogin: _removeLogin,
                     ),
                   ),
                 ),
@@ -344,7 +390,14 @@ bool _ofGivenUp(NeedsYouRecord record) =>
     // no card either; Claktory's sentence, and the secret's description
     // in the agent's words.
     record.kind == NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_SECRET_SAVED ||
+    _ofSignUp(record) ||
     _ofSeal(record);
+
+/// Whether [record] is an agent making a website account for the person
+/// in its browser: no card; Claktory's sentence, the agent's why, and the
+/// login it saved, which the row can remove.
+bool _ofSignUp(NeedsYouRecord record) =>
+    record.kind == NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_SIGN_UP;
 
 /// Whether [record] is something an agent did on its own, which no one
 /// decided: given up, saved or sealed.
@@ -692,6 +745,7 @@ class HistoryRow extends StatelessWidget {
     required this.record,
     this.onUndo,
     this.undoNote,
+    this.onRemoveLogin,
   });
 
   final NeedsYouRecord record;
@@ -699,8 +753,12 @@ class HistoryRow extends StatelessWidget {
   /// Undo, for an app access or model change that can still be undone.
   final ValueChanged<NeedsYouRecord>? onUndo;
 
-  /// What the last Undo of it said.
+  /// What the last Undo of it said, or Remove the login.
   final ({String text, bool failed})? undoNote;
+
+  /// Remove the login, for an account an agent made whose login is still
+  /// saved.
+  final ValueChanged<NeedsYouRecord>? onRemoveLogin;
 
   @override
   Widget build(BuildContext context) {
@@ -738,12 +796,16 @@ class HistoryRow extends StatelessWidget {
     // Approved, but the errand's step couldn't be carried out.
     final failed = handoffActionError(record);
     final outcome = historyEnded(workspace, record);
-    // Rivet's reason, why an agent withdrew its card, closed it as settled
-    // or gave up a secret, as the agent's own words, never as Claktory's.
+    // Rivet's reason (for an app's access, a model, a conversation, or an
+    // agent's browser it stopped), why an agent withdrew its card, closed
+    // it as settled or gave up a secret, as the agent's own words, never as
+    // Claktory's.
     final reason =
         (_ofApp(record) ||
                 _ofModel(record) ||
                 _ofConversation(record) ||
+                record.kind ==
+                    NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_BROWSER ||
                 _ofGivenUp(record) ||
                 record.outcome == NeedsYouOutcome.NEEDS_YOU_OUTCOME_WITHDRAWN ||
                 record.outcome == NeedsYouOutcome.NEEDS_YOU_OUTCOME_RESOLVED) &&
@@ -761,6 +823,20 @@ class HistoryRow extends StatelessWidget {
             !record.superseded &&
             onUndo != null
         ? () => onUndo!(record)
+        : null;
+    // The login an agent made an account with, while it's still saved and
+    // not just removed here.
+    final login =
+        _ofSignUp(record) &&
+            record.signUp.secretId.isNotEmpty &&
+            undoNote?.failed != false &&
+            workspace.vault.secrets.any(
+              (secret) => secret.id == record.signUp.secretId,
+            )
+        ? record.signUp
+        : null;
+    final removeLogin = login != null && onRemoveLogin != null
+        ? () => onRemoveLogin!(record)
         : null;
     final decided = record.decidedMs.toInt();
     final where = historyWhere(record);
@@ -910,6 +986,15 @@ class HistoryRow extends StatelessWidget {
                           ),
                         ),
                       ),
+                    if (login != null)
+                      Text(
+                        'Its login is saved in Secrets as ${login.secretName}.',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyles.caption.copyWith(
+                          color: palette.textMuted,
+                        ),
+                      ),
                     if (reason.isNotEmpty)
                       Text(
                         reason,
@@ -998,6 +1083,14 @@ class HistoryRow extends StatelessWidget {
                 const SizedBox(width: Space.s),
                 Unselectable(
                   child: Button(label: 'Undo', onPressed: undo),
+                ),
+              ] else if (removeLogin != null) ...[
+                const SizedBox(width: Space.s),
+                Unselectable(
+                  child: Button(
+                    label: 'Remove the login…',
+                    onPressed: removeLogin,
+                  ),
                 ),
               ],
             ],

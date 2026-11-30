@@ -9,10 +9,12 @@
 //! smaller. Previews are kept in the data folder's `cache/previews`, by the
 //! original's SHA-256 and the screen, within a budget, oldest first out; an
 //! agent's `show` makes them ahead for the screens that asked lately.
-//! Videos: `video`; big PDFs' pages: `pdf`.
+//! Videos, and their stills for Markdown embeds: `video`; big PDFs' pages:
+//! `pdf`; sound files' waveforms and copies every app plays: `audio`.
 
+pub(crate) mod audio;
 mod pdf;
-mod video;
+pub(crate) mod video;
 
 use std::io::{Cursor, Read};
 #[cfg(unix)]
@@ -46,6 +48,9 @@ const AHEAD_SCREENS: usize = 3;
 /// of 0 keeps "none needed", so the original isn't decoded again.
 const MAGIC: &[u8; 4] = b"CKP2";
 const HEADER: usize = 4 + 5 * 4;
+/// How kept previews' names end, and videos' stills' (`video::still`).
+const PREVIEW: &str = ".preview";
+const STILL: &str = ".still";
 
 /// One preview is made at a time: they're CPU-heavy, and a second ask for
 /// the same one then finds it kept.
@@ -166,7 +171,7 @@ pub(crate) fn read_requested(data: &Path, request: &v1::ReadFile) -> v1::FileCon
     // never the old bytes under the new one.
     let Ok(sha) = viewer::whole_sha256(Path::new(&start.path)) else { return read_as_asked(data, request) };
     if sha.eq_ignore_ascii_case(kept) {
-        return v1::FileContent {
+        let mut unchanged = v1::FileContent {
             path: start.path,
             mime: start.mime,
             size: start.size,
@@ -175,6 +180,25 @@ pub(crate) fn read_requested(data: &Path, request: &v1::ReadFile) -> v1::FileCon
             unchanged: true,
             ..v1::FileContent::default()
         };
+        // A sound file's waveform isn't in the copy the app kept.
+        if request.waveform && viewer::is_audio(&unchanged.mime) {
+            let path = PathBuf::from(&unchanged.path);
+            let first = viewer::read_file(&unchanged.path, 0, 512);
+            let source = audio::Source {
+                open: &|| std::fs::File::open(&path),
+                path: &unchanged.path,
+                sha: &unchanged.sha256,
+                mime: &unchanged.mime,
+                size: unchanged.size,
+                modified_ms: unchanged.modified_ms,
+                start: &first.data,
+                sha_now: &|| viewer::whole_sha256(&path).ok(),
+            };
+            let mut added = v1::FileContent::default();
+            audio::add_waveform(data, &source, &mut added);
+            (unchanged.duration_ms, unchanged.waveform) = (added.duration_ms, added.waveform);
+        }
+        return unchanged;
     }
     let mut content = read_as_asked(data, request);
     if content.error.is_empty() && content.sha256.is_empty() {
@@ -183,9 +207,45 @@ pub(crate) fn read_requested(data: &Path, request: &v1::ReadFile) -> v1::FileCon
     content
 }
 
-/// With a screen (`preview_width`/`preview_height`), a preview when one is
+/// A sound file's copy and waveform when asked (`playable`, `waveform`);
+/// a video's still (`still`); with a screen (`preview_width`/`preview_height`), a preview when one is
 /// worth it; otherwise `viewer::read_requested` as before.
 fn read_as_asked(data: &Path, request: &v1::ReadFile) -> v1::FileContent {
+    if request.playable || request.waveform {
+        let start = viewer::read_requested(&v1::ReadFile {
+            path: request.path.clone(),
+            max_bytes: 512,
+            expected_sha256: request.expected_sha256.clone(),
+            ..v1::ReadFile::default()
+        });
+        if start.error.is_empty() && viewer::is_audio(&start.mime) {
+            return audio::read(data, request, &start);
+        }
+    }
+    if request.still {
+        let start = viewer::read_requested(&v1::ReadFile {
+            path: request.path.clone(),
+            max_bytes: 512,
+            expected_sha256: request.expected_sha256.clone(),
+            ..v1::ReadFile::default()
+        });
+        if start.error.is_empty() && video::is_video(&start.mime) {
+            let path = PathBuf::from(&start.path);
+            let open = || std::fs::File::open(&path);
+            let sha_now = || viewer::whole_sha256(&path).ok();
+            let still = video::Video {
+                here: Some(&path),
+                open: &open,
+                path: &start.path,
+                sha: &start.sha256,
+                mime: &start.mime,
+                size: start.size,
+                modified_ms: start.modified_ms,
+                sha_now: &sha_now,
+            };
+            return video::still(data, &still, request.preview_width, request.preview_height);
+        }
+    }
     let Some(screen) = Screen::of(request.preview_width, request.preview_height) else {
         return viewer::read_requested(request);
     };
@@ -245,18 +305,27 @@ fn read_as_asked(data: &Path, request: &v1::ReadFile) -> v1::FileContent {
 pub(crate) fn ahead(data: &Path, path: &Path) {
     let (data, path) = (data.to_owned(), path.to_owned());
     std::thread::spawn(move || {
-        let screens = recent_screens(&data);
-        if screens.is_empty() {
+        let screens = recent_screens(&data, PREVIEW);
+        let start = viewer::read_file(&path.display().to_string(), 0, 512);
+        let is_video = start.error.is_empty() && video::is_video(&start.mime);
+        // Stills for the screens that asked for them lately.
+        let stills = if is_video { recent_screens(&data, STILL) } else { Vec::new() };
+        // A sound file's waveform and copy fit every screen.
+        if screens.is_empty() && stills.is_empty() && !(start.error.is_empty() && viewer::is_audio(&start.mime)) {
             return;
         }
-        let start = viewer::read_file(&path.display().to_string(), 0, 512);
         let Ok(sha) = viewer::whole_sha256(&path) else { return };
-        if start.error.is_empty() && video::is_video(&start.mime) {
+        if is_video {
+            video::stills_ahead(&data, &path, &start, &sha, &stills);
             video::ahead(&data, &path, &sha, start.size, &screens);
             return;
         }
         if start.error.is_empty() && pdf::is_pdf(&start.mime) {
             pdf::ahead(&data, &path, &sha, start.size, &screens);
+            return;
+        }
+        if start.error.is_empty() && viewer::is_audio(&start.mime) {
+            audio::ahead(&data, &path, &start, &sha);
             return;
         }
         if !start.error.is_empty() || !is_image(&start.mime) || start.size > IMAGE_MOST {
@@ -424,7 +493,7 @@ fn keep_file(folder: &Path, file: &Path, header: &Header, payload: Option<&Path>
 
 /// Where the preview of version `sha` for `screen` is kept.
 fn kept_file(data: &Path, sha: &str, screen: Screen) -> PathBuf {
-    data.join(FOLDER).join(format!("{sha}-{}.preview", screen.name()))
+    data.join(FOLDER).join(format!("{sha}-{}{PREVIEW}", screen.name()))
 }
 
 /// The header of the preview kept in `file`, if it's kept whole.
@@ -494,8 +563,31 @@ fn run(command: &mut std::process::Command, limit: std::time::Duration) -> Resul
     run_unless(command, limit, &|| false)
 }
 
+/// `run`, with `input` as its standard input, and `output` as its standard
+/// output when given (`Ran::out` is then empty).
+fn run_into(
+    command: &mut std::process::Command,
+    input: std::fs::File,
+    output: Option<std::fs::File>,
+    limit: std::time::Duration,
+) -> Result<Ran, String> {
+    let output = output.map_or_else(std::process::Stdio::piped, std::process::Stdio::from);
+    run_with(command, input.into(), output, limit, &|| false)
+}
+
 /// `run`, killed as soon as `stop` says so ("stopped").
 fn run_unless(command: &mut std::process::Command, limit: std::time::Duration, stop: &dyn Fn() -> bool) -> Result<Ran, String> {
+    run_with(command, std::process::Stdio::null(), std::process::Stdio::piped(), limit, stop)
+}
+
+/// `run_unless`, with `input` and `output` as its standard input and output.
+fn run_with(
+    command: &mut std::process::Command,
+    input: std::process::Stdio,
+    output: std::process::Stdio,
+    limit: std::time::Duration,
+    stop: &dyn Fn() -> bool,
+) -> Result<Ran, String> {
     use std::process::Stdio;
     command.env_clear();
     if let Some(path) = std::env::var_os("PATH") {
@@ -510,8 +602,8 @@ fn run_unless(command: &mut std::process::Command, limit: std::time::Duration, s
         }
     }
     let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdin(input)
+        .stdout(output)
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("can't run it: {error}"))?;
@@ -575,14 +667,15 @@ fn trim(folder: &Path, budget: u64) {
     }
 }
 
-/// The screens previews were made for lately, newest first.
-fn recent_screens(data: &Path) -> Vec<Screen> {
+/// The screens the kept files ending in `kind` (`PREVIEW`, `STILL`) were
+/// made for lately, newest first.
+fn recent_screens(data: &Path, kind: &str) -> Vec<Screen> {
     let Ok(entries) = std::fs::read_dir(data.join(FOLDER)) else { return Vec::new() };
     let mut made: Vec<(SystemTime, Screen)> = entries
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
-            let size = name.strip_suffix(".preview")?.rsplit_once('-')?.1.to_owned();
+            let size = name.strip_suffix(kind)?.rsplit_once('-')?.1.to_owned();
             let (short, long) = size.split_once('x')?;
             let screen = Screen::of(short.parse().ok()?, long.parse().ok()?)?;
             Some((entry.metadata().ok()?.modified().ok()?, screen))
@@ -617,6 +710,35 @@ mod tests {
         assert_eq!(Screen::of(2868, 1320), Some(PHONE), "either way round");
         assert_eq!(Screen::of(0, 100), None);
         assert_eq!(Screen::of(100, 9000), None);
+    }
+
+    /// ReadFile.still: a video's still, never its bytes, whatever max_bytes
+    /// says (a JPEG where something here makes one, else none, saying so);
+    /// any other file reads as asked. Stills made lately are made ahead for
+    /// their screens, apart from previews'.
+    #[test]
+    fn a_still_is_asked_of_videos_only() {
+        let dir = std::env::temp_dir().join(format!("claktory-previews-still-{}", std::process::id()));
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let notes = dir.join("notes.md");
+        std::fs::write(&notes, "# Notes\n").unwrap();
+        let asked = |path: &Path| v1::ReadFile { path: path.display().to_string(), max_bytes: 64, still: true, ..v1::ReadFile::default() };
+        let read = read_requested(&data, &asked(&notes));
+        assert_eq!((read.preview(), read.data.as_slice()), (v1::FilePreview::None, b"# Notes\n".as_slice()));
+        // An MP4 with no picture in it.
+        let video = dir.join("clip.mp4");
+        std::fs::write(&video, [&[0, 0, 0, 16][..], b"ftypisom", &[0; 4], &[7; 100]].concat()).unwrap();
+        let read = read_requested(&data, &asked(&video));
+        assert_eq!((read.preview(), read.data.len(), read.mime.as_str()), (v1::FilePreview::Unavailable, 0, "video/mp4"));
+        assert_eq!((read.size, read.sha256.len()), (116, 64));
+
+        std::fs::create_dir_all(data.join(FOLDER)).unwrap();
+        std::fs::write(data.join(FOLDER).join(format!("{}-360x640{STILL}", "a".repeat(64))), "").unwrap();
+        std::fs::write(data.join(FOLDER).join(format!("{}-1320x2868{PREVIEW}", "b".repeat(64))), "").unwrap();
+        assert_eq!(recent_screens(&data, STILL), [Screen { short: 360, long: 640 }]);
+        assert_eq!(recent_screens(&data, PREVIEW), [PHONE]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -745,6 +867,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn the_helper_is_shut_in_and_still_makes_previews() {
+        let _turn = video::test_turn();
         use std::io::Write;
         let dir = std::env::temp_dir().join(format!("claktory-helper-sandbox-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

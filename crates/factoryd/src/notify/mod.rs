@@ -18,8 +18,8 @@
 //! device (SetActive), but an alert, which shows nowhere else; nothing is
 //! pushed for two minutes after.
 //!
-//! An agent that has read a web page (or is quarantined for a pipe) never puts its
-//! own words on the person's lock screen (threat model):
+//! An agent quarantined for a pipe never puts its own words on the
+//! person's lock screen (threat model):
 //! its notifications say only "<agent> has something for you". A pipe's
 //! held messages never carry what the other side wrote.
 
@@ -597,7 +597,7 @@ pub(crate) struct Note {
     pub who: String,
     /// What it says, in full; empty for nothing more than who.
     pub what: String,
-    /// It's from an agent that has read a web page: it says only who.
+    /// It's from an agent quarantined for a pipe: it says only who.
     pub tainted: bool,
     /// An alert its agent marked urgent.
     pub urgent: bool,
@@ -877,7 +877,7 @@ fn changes(data: &mut Data, factory: &Factory, inner: &Inner, settings: &Notific
             Some(seen) => seen,
         };
         let mode = settings.mode(&agent.id);
-        let tainted = !agent.tainted_by_pipes.is_empty() || agent.quarantined;
+        let tainted = agent.quarantined;
         let note = |kind| {
             let mut note = Note::new(kind, format!("agent:{}", agent.id), agent.name.clone());
             note.agent_id = agent.id.clone();
@@ -890,7 +890,7 @@ fn changes(data: &mut Data, factory: &Factory, inner: &Inner, settings: &Notific
             let mut note = note(Kind::NeedsYou);
             note.seq = seq;
             note.waits = format!("agent:{}:{seq}", agent.id);
-            (note.what, note.tainted) = waiting_text(entry.kind.as_ref(), tainted);
+            note.what = waiting_text(entry.kind.as_ref());
             notes.push(note);
         }
         if seen.working
@@ -938,7 +938,7 @@ fn changes(data: &mut Data, factory: &Factory, inner: &Inner, settings: &Notific
                 let mut note = Note::new(Kind::NeedsYou, format!("chat:{}", chat.id), chat.title.clone());
                 (note.chat_id, note.seq) = (chat.id.clone(), seq);
                 note.waits = format!("chat:{}:{seq}", chat.id);
-                note.what = waiting_text(entry.kind.as_ref(), false).0;
+                note.what = waiting_text(entry.kind.as_ref());
                 notes.push(note);
             }
         }
@@ -1136,33 +1136,29 @@ fn save_row<T: Serialize>(factory: &Factory, key: &str, noted: &T) {
     }
 }
 
-/// What a Needs-you item says, and whether it carries a taint of its own
-/// (asked while its agent had read a pipe, in older versions, or a web page).
-fn waiting_text(kind: Option<&EntryKind>, tainted: bool) -> (String, bool) {
+/// What a Needs-you item says.
+fn waiting_text(kind: Option<&EntryKind>) -> String {
     match kind {
-        Some(EntryKind::AskPerson(ask)) => (ask.title.clone(), tainted || !ask.taint.is_empty()),
+        Some(EntryKind::AskPerson(ask)) => ask.title.clone(),
         Some(EntryKind::SecretRequest(request)) => {
             let name = if request.secret_name.is_empty() {
                 request.new_secret.as_ref().map(|secret| secret.name.clone()).unwrap_or_default()
             } else {
                 request.secret_name.clone()
             };
-            let what = if name.is_empty() { "Asks for a secret".to_owned() } else { format!("Asks for a secret: {name}") };
-            (what, tainted)
+            if name.is_empty() { "Asks for a secret".to_owned() } else { format!("Asks for a secret: {name}") }
         }
-        Some(EntryKind::SecretApproval(approval)) => {
-            (format!("Wants to use {} in a command", approval.secret_names.join(", ")), tainted || !approval.taint.is_empty())
-        }
+        Some(EntryKind::SecretApproval(approval)) => format!("Wants to use {} in a command", approval.secret_names.join(", ")),
         Some(EntryKind::Proposal(proposal)) => {
             let first = proposal.text.lines().find(|line| !line.trim().is_empty()).unwrap_or_default().trim();
-            (format!("Proposes to Rivet: {first}"), tainted || !proposal.taint.is_empty())
+            format!("Proposes to Rivet: {first}")
         }
         Some(EntryKind::ConnectProposal(proposal)) => {
             let what = if proposal.purpose.is_empty() { proposal.connector_id.clone() } else { proposal.purpose.clone() };
-            (format!("Asks to connect {what}"), tainted)
+            format!("Asks to connect {what}")
         }
-        Some(EntryKind::DevicePairing(pairing)) => (format!("Is adding a device: {}", pairing.name), tainted),
-        _ => (String::new(), tainted),
+        Some(EntryKind::DevicePairing(pairing)) => format!("Is adding a device: {}", pairing.name),
+        _ => String::new(),
     }
 }
 

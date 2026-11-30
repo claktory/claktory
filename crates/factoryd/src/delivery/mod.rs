@@ -136,7 +136,6 @@ pub(crate) struct Admitted {
     digest: String,
     parts: Vec<Part>,
     treatments: Vec<Treatment>,
-    relays: Vec<String>,
 }
 
 /// The gate: what of `delivery` may go, as the policy decides from its
@@ -152,12 +151,11 @@ pub(crate) fn admit(delivery: Delivery<'_>) -> Result<Admitted, Refusal> {
     };
     match decide(&facts) {
         Decision::Refuse(refusal) => Err(refusal),
-        Decision::Deliver { parts: treatments, relays, .. } => Ok(Admitted {
+        Decision::Deliver { parts: treatments, .. } => Ok(Admitted {
             recipient: delivery.recipient_id.to_owned(),
             digest: delivery.reviewed.digest(),
             parts: delivery.parts,
             treatments,
-            relays,
         }),
     }
 }
@@ -177,53 +175,29 @@ impl Admitted {
     pub(crate) fn digest(&self) -> &str {
         &self.digest
     }
-
-    /// Whether any agent's words go fenced: the recipient reads them.
-    pub(crate) fn fences_agents(&self) -> bool {
-        !self.relays.is_empty()
-    }
 }
 
 impl crate::factory::Factory {
     /// Delivers what the gate admitted, as `by`'s message (the test
     /// person's, or the person's when None), `person` naming whom the
     /// recipient works for. One transaction commits what `decided` writes
-    /// (the decision that sends it), the message, and what the agents whose
-    /// words go fenced read from outside as read by the recipient too, with
-    /// `stored`, what the artifact's author had read when it wrote it; the
-    /// recipient gets the message only after that. An error recorded none
-    /// of it.
+    /// (the decision that sends it) and the message; the recipient gets the
+    /// message only after that. An error recorded none of it.
     pub(crate) fn deliver_admitted(
         self: &std::sync::Arc<Self>,
         admitted: &Admitted,
         person: &str,
         by: Option<factory_agent::SentFrom>,
-        stored: Option<&str>,
         decided: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), crate::factory::RequestError>,
     ) -> Result<(), crate::factory::RequestError> {
         let recipient = admitted.recipient.as_str();
-        let mut marks: Vec<String> =
-            admitted.relays.iter().filter_map(|agent| crate::errands::relayed_mark(self, recipient, agent)).collect();
-        if let Some(stored) = stored.filter(|_| admitted.fences_agents()) {
-            marks.push(stored.to_owned());
-        }
         let text = admitted.render(person);
-        let mut marked = false;
         let mut inner = self.lock();
         if inner.config.agent(recipient).is_none() {
             return Err(crate::factory::RequestError::UnknownAgent(recipient.to_owned()));
         }
-        self.enqueue_with(&mut inner, recipient, crate::factory::Queued::from_person(text.trim(), by), |transaction| {
-            decided(transaction)?;
-            for what in &marks {
-                marked |= crate::errands::mark_outside(transaction, recipient, what)?;
-            }
-            Ok::<_, crate::factory::RequestError>(())
-        })?;
+        self.enqueue_with(&mut inner, recipient, crate::factory::Queued::from_person(text.trim(), by), decided)?;
         drop(inner);
-        if marked {
-            crate::vault::requests::refresh_fitting(self);
-        }
         Ok(())
     }
 }

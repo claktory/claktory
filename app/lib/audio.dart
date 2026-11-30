@@ -1,7 +1,8 @@
-// Playing voice messages back: the recording a voice message
-// carries, fetched from its Claktory into a temporary file and played
-// natively (AudioPlayer.swift, on the factory/audio channel). One plays at
-// a time, app-wide.
+// Playing sound on this device: voice messages (the recording a voice
+// message carries, fetched from its Claktory into a temporary file) and the
+// sound files a viewer shows, played natively (AudioPlayer.swift,
+// AudioPlayback.kt, on the factory/audio channel). One plays at a time,
+// app-wide.
 import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
@@ -14,39 +15,65 @@ import 'backend.dart';
 /// Where a recording is in its playing.
 enum AudioState { playing, paused, ended, stopped }
 
+/// What plays: a voice message, or a sound file a viewer shows (named on
+/// the Lock Screen and in Control Center while it plays).
+enum AudioKind { voice, file }
+
 /// What the native player says as it plays: which file, where it is in it,
-/// how long it is, and whether it's playing.
+/// how long it is, how fast it plays, and whether it's playing.
 class AudioPosition {
   const AudioPosition({
     required this.path,
     required this.position,
     required this.duration,
     required this.state,
+    this.rate = 1,
   });
 
   final String path;
   final Duration position;
   final Duration duration;
   final AudioState state;
+  final double rate;
 }
 
-/// Plays sound files on this device.
+/// Plays sound files on this device, one at a time.
 abstract class AudioOutput {
-  /// Plays the file at [path] from [from]; what played before stops.
-  Future<void> play(String path, {Duration from = Duration.zero});
+  /// Plays the file at [path] from [from]; what played before stops, and
+  /// says so ([AudioState.stopped] for its path) before this one plays. A
+  /// [AudioKind.file] is named [title] and [subtitle] on the Lock Screen.
+  Future<void> play(
+    String path, {
+    Duration from = Duration.zero,
+    AudioKind kind = AudioKind.voice,
+    String title = '',
+    String subtitle = '',
+  });
+
+  /// How long the file at [path] plays, without playing it or stopping
+  /// what plays; a [PlatformException] when it can't be played here.
+  Future<Duration> prepare(String path);
+
   Future<void> pause();
   Future<void> seek(Duration position);
+
+  /// How fast it plays, from 0.5 to 2; a new file starts at 1.
+  Future<void> rate(double rate);
   Future<void> stop();
+
+  /// What plays, as it plays: also when its controls elsewhere (the Lock
+  /// Screen, headphones, a Mac's media keys) play, pause or move it.
   Stream<AudioPosition> get events;
 }
 
-/// The native player (AudioPlayer.swift).
+/// The native player (AudioPlayer.swift, AudioPlayback.kt).
 class NativeAudio implements AudioOutput {
   static const _channel = MethodChannel('factory/audio');
   static const _events = EventChannel('factory/audio/events');
 
-  @override
-  late final Stream<AudioPosition> events = _events
+  /// One stream for every listener, listening natively while anyone is: a
+  /// second one on the same channel would take its events from the first.
+  static final Stream<AudioPosition> _stream = _events
       .receiveBroadcastStream()
       .map((event) {
         final map = (event as Map).cast<String, Object?>();
@@ -58,6 +85,7 @@ class NativeAudio implements AudioOutput {
           duration: Duration(
             milliseconds: (map['durationMs'] as num?)?.toInt() ?? 0,
           ),
+          rate: (map['rate'] as num?)?.toDouble() ?? 1,
           state: switch (map['state']) {
             'playing' => AudioState.playing,
             'paused' => AudioState.paused,
@@ -68,11 +96,32 @@ class NativeAudio implements AudioOutput {
       });
 
   @override
-  Future<void> play(String path, {Duration from = Duration.zero}) =>
-      _channel.invokeMethod<void>('play', {
-        'path': path,
-        'fromMs': from.inMilliseconds,
-      });
+  Stream<AudioPosition> get events => _stream;
+
+  @override
+  Future<void> play(
+    String path, {
+    Duration from = Duration.zero,
+    AudioKind kind = AudioKind.voice,
+    String title = '',
+    String subtitle = '',
+  }) => _channel.invokeMethod<void>('play', {
+    'path': path,
+    'fromMs': from.inMilliseconds,
+    'kind': kind.name,
+    'title': title,
+    'subtitle': subtitle,
+  });
+
+  @override
+  Future<Duration> prepare(String path) async {
+    final answer = await _channel.invokeMapMethod<String, Object?>('prepare', {
+      'path': path,
+    });
+    return Duration(
+      milliseconds: (answer?['durationMs'] as num?)?.toInt() ?? 0,
+    );
+  }
 
   @override
   Future<void> pause() => _channel.invokeMethod<void>('pause');
@@ -82,15 +131,22 @@ class NativeAudio implements AudioOutput {
       _channel.invokeMethod<void>('seek', position.inMilliseconds);
 
   @override
+  Future<void> rate(double rate) => _channel.invokeMethod<void>('rate', rate);
+
+  @override
   Future<void> stop() => _channel.invokeMethod<void>('stop');
 }
+
+/// This device's player, shared by voice messages and viewers; tests set
+/// another.
+AudioOutput audioOutput = NativeAudio();
 
 /// The voice message playing now, if any, app-wide: which recording (by
 /// its path on its Claktory), where it is, and whether it's on its way
 /// here first.
 class VoicePlayer extends ChangeNotifier {
   VoicePlayer({AudioOutput? output, this.temp})
-    : _output = output ?? NativeAudio();
+    : _output = output ?? audioOutput;
 
   final AudioOutput _output;
 
@@ -111,8 +167,14 @@ class VoicePlayer extends ChangeNotifier {
   bool get playing => _state == AudioState.playing;
   AudioState _state = AudioState.stopped;
 
+  AudioState get state => _state;
+
   Duration get position => _position;
   var _position = Duration.zero;
+
+  /// How long [current] plays, once the player has said; zero before.
+  Duration get duration => _duration;
+  var _duration = Duration.zero;
 
   /// Why the last recording couldn't be played, for the person.
   String? get error => _error;
@@ -181,6 +243,72 @@ class VoicePlayer extends ChangeNotifier {
     return toggle(backend, path);
   }
 
+  /// How long the sound file at [localPath] plays, without playing it or
+  /// stopping what plays; zero where the player can't say (an Android app
+  /// from before), for playing to find out.
+  Future<Duration> prepare(String localPath) async {
+    try {
+      return await _output.prepare(localPath);
+    } on PlatformException catch (error) {
+      throw RequestFailure(error.message ?? _unplayable);
+    } on MissingPluginException {
+      return Duration.zero;
+    }
+  }
+
+  static const _unplayable = "This file can't be played.";
+
+  /// Plays the sound file at [localPath] (a viewer's copy) from [from],
+  /// named [title] and [subtitle] on the Lock Screen; it becomes [current],
+  /// and whatever played before stops.
+  Future<void> playFile(
+    String localPath, {
+    Duration from = Duration.zero,
+    String title = '',
+    String subtitle = '',
+  }) async {
+    _listen();
+    _copies[localPath] = localPath;
+    _current = localPath;
+    _error = null;
+    _position = from;
+    notifyListeners();
+    try {
+      await _output.play(
+        localPath,
+        from: from,
+        kind: AudioKind.file,
+        title: title,
+        subtitle: subtitle,
+      );
+    } on PlatformException catch (error) {
+      _failed(localPath, error.message ?? _unplayable);
+    } on MissingPluginException {
+      _failed(localPath, _unplayable);
+    }
+  }
+
+  void _failed(String path, String why) {
+    if (_current != path) return;
+    _error = why;
+    _current = null;
+    notifyListeners();
+  }
+
+  /// Pauses [current].
+  Future<void> pause() async {
+    if (_current == null) return;
+    await _output.pause();
+  }
+
+  /// Moves [current] to [position], shown there at once.
+  Future<void> seek(Duration position) async {
+    if (_current == null) return;
+    _position = position;
+    notifyListeners();
+    await _output.seek(position);
+  }
+
   /// Stops what's playing.
   Future<void> stop() async {
     if (_current == null) return;
@@ -195,10 +323,12 @@ class VoicePlayer extends ChangeNotifier {
       final current = _current;
       if (current == null || _copies[current] != event.path) return;
       _position = event.position;
+      _duration = event.duration;
       _state = event.state;
       if (event.state case AudioState.ended || AudioState.stopped) {
         _current = null;
         _position = Duration.zero;
+        _duration = Duration.zero;
       }
       notifyListeners();
     });

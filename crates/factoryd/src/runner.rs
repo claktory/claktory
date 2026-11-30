@@ -681,7 +681,7 @@ impl Factory {
     /// Makes the agent's own checkout before it works, when its "tree"
     /// extension is on and there's none yet. It takes a while for a big
     /// folder; the agent waits, and works in its plain folder if it fails.
-    async fn ensure_checkout(&self, id: &str) {
+    async fn ensure_checkout(self: &Arc<Self>, id: &str) {
         if self.computers.there(self, id).is_some() {
             return self.ensure_checkout_there(id).await;
         }
@@ -727,7 +727,7 @@ impl Factory {
 
     /// ensure_checkout for an agent on another computer: its checkout there
     /// (`computers::checkouts`), main brought up to date at every run.
-    async fn ensure_checkout_there(&self, id: &str) {
+    async fn ensure_checkout_there(self: &Arc<Self>, id: &str) {
         use crate::computers::checkouts;
         let (plan, made, epoch, name) = {
             let inner = self.lock();
@@ -767,8 +767,17 @@ impl Factory {
             ),
             (true, Err(checkouts::Failed::Said(error))) => {
                 tracing::warn!(agent = id, %error, "could not bring main up to date on another computer");
+                if checkouts::tell_sync(id, Some(&error)) {
+                    let text = format!(
+                        "Claktory couldn't bring the main branch on {computer} up to date with Claktory's computer, so your checkout there may be behind it: {error}"
+                    );
+                    self.deliver_event(id, text, crate::factory::host_event(format!("Main on {computer} isn't up to date")));
+                }
             }
-            (true, _) => {}
+            (true, Ok(())) => {
+                checkouts::tell_sync(id, None);
+            }
+            (true, Err(checkouts::Failed::Offline)) => {}
         }
     }
 
@@ -870,7 +879,7 @@ impl Factory {
         let folder = placed(self, &inner.config, &agent).folder;
         let key = settings_key(&inner.config, &agent, &folder, self.pipes.quarantined(id), self.pipes.curator(id));
         // Quarantined, it messages no one, sees no project folder, secret or app.
-        let roster = if quarantined { BTreeMap::new() } else { crate::extensions::agents::roster(&inner.config, &agent) };
+        let roster = if quarantined { BTreeMap::new() } else { crate::extensions::agents::roster(self, &inner.config, &agent) };
         let folders = if quarantined { BTreeMap::new() } else { folder_lines(&inner.config, &agent) };
         // A new Claktory's first day: models coming and going are news its
         // agents hear of only after it, in one note.
@@ -967,7 +976,7 @@ impl Factory {
             let quarantined = self.pipes.contained(id);
             let (mut sections, pinned) = self.sections(&mut inner, id, &agent, &extensions_of(self, &agent));
             // Quarantined, it messages no one and sees no project folder.
-            let roster = if quarantined { BTreeMap::new() } else { crate::extensions::agents::roster(&inner.config, &agent) };
+            let roster = if quarantined { BTreeMap::new() } else { crate::extensions::agents::roster(self, &inner.config, &agent) };
             let there = self.computers.there(self, id);
             // On another computer, the project's folders here aren't its.
             let folders = if quarantined || there.is_some() { BTreeMap::new() } else { folder_lines(&inner.config, &agent) };
@@ -1145,12 +1154,12 @@ impl Factory {
             thinking_level,
             tools,
             messages: job.messages,
-            stream: self.models.stream_noting(notes),
+            stream: crate::feed::settings::guarded(self, self.models.stream_noting(notes)),
             session_id: Some(id.to_owned()),
             transform_context: None,
             // Its run ends with the step that asked to start over.
             should_stop_after_turn: Some(self.starting_over(id)),
-            // Once it has read a web page, its secrets wait for the person.
+            // A secret that asks each time waits for the person.
             before_tool_call: Some(crate::pipes::agents::gate(self, id)),
             compact_at: Some(job.compact_at),
             inbox: Some(self.inbox(id, job.epoch)),
@@ -1250,22 +1259,20 @@ impl Factory {
             return tools;
         }
         let mut tools = factory_agent::coding_tools(&places.folder, &places.extra_dirs, Some(self.background(id)));
-        // On another computer, its worker runs them there.
-        if let Some(there) = self.computers.there(self, id) {
-            let remote = crate::computers::calls::Remote { factory: Arc::downgrade(self), agent: id.to_owned(), computer: there.computer };
+        let executing = self.computers.there(self, id).map(|there| there.computer);
+        if let Some(computer) = &executing {
+            let remote = crate::computers::calls::Remote { factory: Arc::downgrade(self), agent: id.to_owned(), computer: computer.clone() };
             factory_agent::tools::elsewhere(&mut tools, Arc::new(remote));
         }
+        let route = crate::computers::route::Files { factory: Arc::downgrade(self), agent: id.to_owned(), executing };
+        factory_agent::tools::elsewhere_files(&mut tools, Arc::new(route));
         factory_agent::tools::read_only(&mut tools, &places.read_only);
         // ripgrep and jq are named only when the agent's commands will find them.
         factory_agent::tools::installed(&mut tools, &crate::update::agents_path(&self.home));
         // Ink and its staging are the person's until they send it, and Apple's
         // container tool's folder holds Claktory's browser's sessions on a Mac.
         let browser_tools = extensions.iter().any(|extension| extension.manifest().id == crate::extensions::browser::ID);
-        let denied: Vec<_> = crate::ink::private(&self.home)
-            .into_iter()
-            .map(Into::into)
-            .chain(crate::browser_host::confine::denied(browser_tools))
-            .collect();
+        let denied = self.file_denials(browser_tools);
         factory_agent::tools::denied(&mut tools, &denied);
         // Only agents given a secret see bash's `secrets`.
         if !self.vault.granted(id).is_empty() {
@@ -1278,6 +1285,14 @@ impl Factory {
         tools.extend(crate::pipes::agents::tools(self, id));
         tools.push(self.extension_call(id));
         tools
+    }
+
+    pub(crate) fn file_denials(&self, browser_tools: bool) -> Vec<factory_agent::tools::Denied> {
+        crate::ink::private(&self.home)
+            .into_iter()
+            .map(Into::into)
+            .chain(crate::browser_host::confine::denied(browser_tools))
+            .collect()
     }
 
     /// The agent's extensions' tools as its settings are now.
@@ -1429,20 +1444,6 @@ impl Factory {
                 crate::annotations::written(self, id, &folder, path);
             }
         }
-        // A download a file tool used: whoever reads it has read the pages
-        // it came from (#435 R9).
-        if let AgentEvent::ToolExecutionEnd { tool_name, result, is_error: false, .. } = &event
-            && matches!(tool_name.as_str(), "read_file" | "read_image" | "write_file" | "edit_file" | "show")
-            && let Some(path) = result.details.get("path").and_then(serde_json::Value::as_str)
-        {
-            let folder = {
-                let inner = self.lock();
-                inner.config.agent(id).map(|agent| placed(self, &inner.config, agent).folder)
-            };
-            if let Some(folder) = folder {
-                crate::errands::downloads::touched(self, id, &folder, path);
-            }
-        }
         // macOS refused a tool a protected place (item 12): kept, once
         // checked again, for the person to see.
         if let AgentEvent::ToolExecutionEnd { result, .. } = &event
@@ -1502,6 +1503,10 @@ impl Factory {
             if let AgentEvent::Compacted { messages, .. } = &event {
                 let kept = crate::models::image_digests(messages);
                 forgotten = crate::models::image_digests(transcript.messages()).into_iter().filter(|digest| !kept.contains(digest)).collect();
+            }
+            // What streams, and the response it ends with, shows hidden.
+            if matches!(event, AgentEvent::MessageUpdate { .. } | AgentEvent::MessageEnd { .. }) {
+                transcript.hide_streams_with(self.redaction_for(id).current());
             }
             let applied = match transcript.apply(event) {
                 Ok(applied) => applied,
@@ -1738,7 +1743,7 @@ impl Factory {
                 let Some(factory) = factory.upgrade() else {
                     return Err("Claktory is stopping, so nothing was saved.".to_owned());
                 };
-                crate::vault::saved::store(&factory, &agent, &save, &parents, &value)
+                crate::vault::saved::store(&factory, &agent, &save, &parents, &value, None)
             })
         });
         let save = Some(factory_agent::secrets::Save { check, store });
@@ -1883,9 +1888,11 @@ impl Factory {
 pub(crate) fn no_model(factory: &Factory, models: &[v1::Model], model: &str, choose: &str) -> String {
     let provider = model.split_once('/').map_or(model, |(provider, _)| provider);
     let signed_in = models.iter().any(|listed| listed.id.split_once('/').is_some_and(|(id, _)| id == provider));
-    let name = factory.lock().providers.iter().find(|found| found.id == provider).map(|found| found.name.clone());
-    match name {
-        Some(name) if signed_in => format!("No model available: {name} doesn't offer \"{model}\" any more. Choose another model{choose}."),
+    let found = factory.lock().providers.iter().find(|found| found.id == provider).map(|found| (found.name.clone(), found.held_back.clone()));
+    let (name, held_back) = found.unzip();
+    match (name, held_back.unwrap_or_default()) {
+        (_, held_back) if !held_back.is_empty() => format!("No model available: {held_back} Choose another model{choose}."),
+        (Some(name), _) if signed_in => format!("No model available: {name} doesn't offer \"{model}\" any more. Choose another model{choose}."),
         _ => format!(
             "No model available: \"{model}\" needs its provider signed in. Sign in under Settings → Providers, or choose another model{choose}."
         ),

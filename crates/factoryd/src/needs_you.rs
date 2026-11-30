@@ -29,6 +29,8 @@ use serde_json::Value;
 use crate::factory::{Factory, RequestError};
 use crate::transcript::now_ms;
 
+pub(crate) mod rivet;
+
 const DAYS: i64 = 30;
 const DEFAULT_LIMIT: u32 = 50;
 const MAX_LIMIT: u32 = 200;
@@ -224,6 +226,12 @@ struct Row {
     server_join: Option<v1::ServerJoinRecord>,
     /// COMPUTER_REQUEST: the card as it ended.
     computer_request: Option<v1::ComputerRequest>,
+    /// UPDATE_REQUEST: the card as it ended.
+    update_request: Option<v1::UpdateRequest>,
+    /// PROVIDER_REQUEST: the card as it ended.
+    provider_request: Option<v1::ProviderRequest>,
+    /// SIGN_UP: the account made.
+    sign_up: Option<v1::SignUpRecord>,
     /// Its agent's name when it happened, for one deleted since.
     name_then: String,
     /// All the text a search looks in, lowercase.
@@ -402,6 +410,9 @@ impl Row {
             sealed_path: String::new(),
             server_join: None,
             computer_request: None,
+            update_request: None,
+            provider_request: None,
+            sign_up: None,
             name_then: String::new(),
             search: String::new(),
         }
@@ -423,15 +434,14 @@ impl Row {
 struct Window {
     since: i64,
     before: i64,
+    most: u32,
 }
 
-/// `text`, cut to `max` characters.
-fn cut(text: &str, max: usize) -> String {
-    let text = text.trim();
-    match text.char_indices().nth(max) {
-        Some((at, _)) => format!("{}…", &text[..at]),
-        None => text.to_owned(),
-    }
+/// `text`, cut to `max` characters, the vault's values hidden before the
+/// cut.
+fn cut(hide: &Redactor, text: &str, max: usize) -> String {
+    let quoted = hide.quote(text.trim(), factory_agent::Length::Chars(max));
+    if quoted.cut { format!("{}…", quoted.text) } else { quoted.text }
 }
 
 /// A replied card wins over its stored state. Read the state first even
@@ -466,9 +476,9 @@ fn rows(
     window: &Window,
     make: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<Row>,
 ) -> rusqlite::Result<(Vec<Row>, bool)> {
-    let found = crate::store::query(db, sql, params![window.since, window.before, MAX_SCAN + 1], make)?;
-    let capped = found.len() > MAX_SCAN as usize;
-    Ok((found.into_iter().take(MAX_SCAN as usize).collect(), capped))
+    let found = crate::store::query(db, sql, params![window.since, window.before, window.most + 1], make)?;
+    let capped = found.len() > window.most as usize;
+    Ok((found.into_iter().take(window.most as usize).collect(), capped))
 }
 
 /// Each table's rows in a window, and, when a table had more than it
@@ -482,9 +492,9 @@ struct Found {
 
 impl Found {
     /// Map a table's changes up to the scan cap, keeping whether it had more.
-    fn changes<T>(&mut self, changes: Vec<T>, make: impl FnMut(T) -> Row) {
-        let capped = changes.len() > MAX_SCAN as usize;
-        let rows = changes.into_iter().take(MAX_SCAN as usize).map(make).collect();
+    fn changes<T>(&mut self, window: &Window, changes: Vec<T>, make: impl FnMut(T) -> Row) {
+        let capped = changes.len() > window.most as usize;
+        let rows = changes.into_iter().take(window.most as usize).map(make).collect();
         self.add((rows, capped));
     }
 
@@ -556,11 +566,11 @@ fn from_factory(
             let mut found = Row::new(kind, id.to_string(), row.get(1)?, outcome, row.get(5)?, row.get(6)?);
             let agents_title = hide.redact(&row.get::<_, String>(2)?).into_owned();
             let answer = hide.redact(&row.get::<_, String>(3)?).into_owned();
-            found.title = cut(&command.as_ref().map_or_else(|| agents_title.clone(), crate::command_cards::heading), MAX_TITLE);
-            found.reply = cut(&answer, MAX_REPLY);
+            found.title = cut(hide, &command.as_ref().map_or_else(|| agents_title.clone(), crate::command_cards::heading), MAX_TITLE);
+            found.reply = cut(hide, &answer, MAX_REPLY);
             found.taint = row.get(7)?;
             let reason = hide.redact(&row.get::<_, String>(11)?).into_owned();
-            found.reason = cut(&reason, MAX_REPLY);
+            found.reason = cut(hide, &reason, MAX_REPLY);
             found.updates = updates(row.get(12)?);
             found.procedure = Procedure::of(row.get::<_, Option<String>>(14)?.as_deref(), row.get(10)?, row.get(13)?);
             let words = command.as_ref().map(|command| command.command.clone()).unwrap_or_default();
@@ -572,7 +582,7 @@ fn from_factory(
                 }
                 found.handoff = Some(v1::ErrandHandoff { agreement: String::new(), ..handoff.wire() });
             }
-            found.action_error = cut(&row.get::<_, String>(16)?, MAX_REPLY);
+            found.action_error = cut(hide, &row.get::<_, String>(16)?, MAX_REPLY);
             let choice = hide.redact(&row.get::<_, String>(17)?).into_owned();
             found.choice = choice.clone();
             Ok(found.searched(&[&hide.redact(&row.get::<_, String>(9)?), &answer, &reason, &agents_title, &words, &choice]))
@@ -589,11 +599,11 @@ fn from_factory(
             let mut found = Row::new(Kind::Proposal, row.get::<_, i64>(0)?.to_string(), row.get(1)?, outcome, row.get(5)?, row.get(6)?);
             let title = hide.redact(&row.get::<_, String>(10)?).into_owned();
             let title = if title.is_empty() { text.lines().find(|line| !line.trim().is_empty()).unwrap_or_default() } else { title.as_str() };
-            found.title = cut(title, MAX_TITLE);
+            found.title = cut(hide, title, MAX_TITLE);
             let comment = hide.redact(&row.get::<_, String>(3)?).into_owned();
-            found.reply = cut(&comment, MAX_REPLY);
+            found.reply = cut(hide, &comment, MAX_REPLY);
             let reason = hide.redact(&row.get::<_, String>(8)?).into_owned();
-            found.reason = cut(&reason, MAX_REPLY);
+            found.reason = cut(hide, &reason, MAX_REPLY);
             found.updates = updates(row.get(9)?);
             Ok(found.searched(&[&text, &comment, &reason]))
         },
@@ -609,8 +619,8 @@ fn from_factory(
             let names: Vec<String> = serde_json::from_str(&row.get::<_, String>(2)?).unwrap_or_default();
             let outcome = outcome(row, 3, 7, ("allowed", Outcome::Approved), Outcome::Denied)?;
             let mut found = Row::new(Kind::SecretUse, row.get::<_, i64>(0)?.to_string(), row.get(1)?, outcome, row.get(4)?, row.get(5)?);
-            found.title = cut(&names.join(", "), MAX_TITLE);
-            found.reply = cut(&row.get::<_, String>(8)?, MAX_REPLY);
+            found.title = cut(hide, &names.join(", "), MAX_TITLE);
+            found.reply = cut(hide, &row.get::<_, String>(8)?, MAX_REPLY);
             Ok(found.searched(&[&row.get::<_, String>(6)?]))
         },
     )?);
@@ -658,12 +668,12 @@ fn from_factory(
             };
             let mut found = Row::new(kind, row.get::<_, i64>(8)?.to_string(), row.get(0)?, outcome, row.get(3)?, row.get(4)?);
             found.title = title.to_owned();
-            found.reply = cut(&row.get::<_, String>(9)?, MAX_REPLY);
+            found.reply = cut(hide, &row.get::<_, String>(9)?, MAX_REPLY);
             found.pipe = row.get(5)?;
             found.seq = row.get::<_, i64>(6)?.try_into().unwrap_or_default();
             let text: String = row.get(7)?;
-            found.excerpt = cut(&text, MAX_EXCERPT);
-            found.reason = cut(&withdrawn, MAX_REPLY);
+            found.excerpt = cut(hide, &text, MAX_EXCERPT);
+            found.reason = cut(hide, &withdrawn, MAX_REPLY);
             Ok(found.searched(&[&text, &withdrawn]))
         },
     )?);
@@ -684,8 +694,8 @@ fn from_factory(
             let grantee = names.get(&grantee).cloned().unwrap_or(grantee);
             let app: String = row.get(3)?;
             let app = crate::user_apps::app(&app).map_or(app, |known| known.name.to_owned());
-            found.title = cut(&format!("Give {grantee} access to {app}"), MAX_TITLE);
-            found.reply = cut(&row.get::<_, String>(7)?, MAX_REPLY);
+            found.title = cut(hide, &format!("Give {grantee} access to {app}"), MAX_TITLE);
+            found.reply = cut(hide, &row.get::<_, String>(7)?, MAX_REPLY);
             Ok(found.searched(&[&row.get::<_, String>(7)?, &row.get::<_, String>(8)?]))
         },
     )?);
@@ -706,7 +716,7 @@ fn from_factory(
                     text.parse::<u32>().ok().and_then(|version| crate::pipes::handoff::types::load_version(db, &target, version))
                 };
                 let (made, before) = (version(&new), version(&old));
-                found.title = cut(&type_title(&change, made.as_ref(), before.as_ref(), names), MAX_TITLE);
+                found.title = cut(hide, &type_title(&change, made.as_ref(), before.as_ref(), names), MAX_TITLE);
                 let searched: Vec<String> = made.iter().chain(before.iter()).map(|schema| schema.name.clone()).collect();
                 let proto = |schema: &crate::pipes::handoff::schema::Schema| crate::pipes::handoff::schema::to_proto(schema);
                 found.types = Types {
@@ -728,41 +738,126 @@ fn from_factory(
                 let (before, now) = (listed(&old), listed(&new));
                 let added: Vec<_> = now.iter().filter(|schema| !before.iter().any(|old| old.id == schema.id)).collect();
                 let removed: Vec<_> = before.iter().filter(|schema| !now.iter().any(|new| new.id == schema.id)).collect();
-                found.title = cut(&types_title(&change, place, &added, &removed, names, projects), MAX_TITLE);
+                found.title = cut(hide, &types_title(&change, place, &added, &removed, names, projects), MAX_TITLE);
                 found.types.enabled = added.iter().map(|schema| crate::pipes::handoff::schema::to_proto(schema)).collect();
                 if place == "pipe" {
                     found.pipe = target;
                 }
                 return Ok(found.searched(&[]));
             }
-            found.title = cut(&forward_title(&change, names, projects), MAX_TITLE);
+            found.title = cut(hide, &forward_title(&change, names, projects), MAX_TITLE);
             if kind == "pipe" {
                 found.pipe = target;
             }
             Ok(found.searched(&[]))
         },
     )?);
-    from_app_access(db, window, names, found)?;
-    from_proposal_grants(db, window, found)?;
-    from_model_changes(db, window, names, found)?;
-    from_conversation_changes(db, window, names, found)?;
-    from_member_changes(db, window, names, found)?;
-    from_given_up(db, window, names, found)?;
-    from_access_given_up(db, window, names, found)?;
-    from_saved(db, window, names, found)?;
+    from_app_access(db, hide, window, names, found)?;
+    from_proposal_grants(db, hide, window, found)?;
+    from_model_changes(db, hide, window, names, found)?;
+    from_conversation_changes(db, hide, window, names, found)?;
+    from_member_changes(db, hide, window, names, found)?;
+    from_given_up(db, hide, window, names, found)?;
+    from_access_given_up(db, hide, window, names, found)?;
+    from_saved(db, hide, window, names, found)?;
     from_alerts(db, hide, window, found)?;
-    from_protected(db, window, found)?;
-    from_recovery_key_changes(db, window, found)?;
-    from_browser_switches(db, window, names, found)?;
-    from_seals(db, window, names, found)?;
-    from_server_joins(db, window, found)?;
-    from_computer_requests(db, window, names, found)?;
+    from_protected(db, hide, window, found)?;
+    from_recovery_key_changes(db, hide, window, found)?;
+    from_browser_switches(db, hide, window, names, found)?;
+    from_seals(db, hide, window, names, found)?;
+    from_server_joins(db, hide, window, found)?;
+    from_computer_requests(db, hide, window, names, found)?;
+    from_update_requests(db, hide, window, names, found)?;
+    from_provider_requests(db, hide, window, names, found)?;
+    Ok(())
+}
+
+/// Admin agents' requests about the person's providers, decided: Claktory's
+/// sentence, the agent's reason apart, and the card as it ended (approved
+/// and under way or done, or failed, as it is now).
+fn from_provider_requests(db: &Connection, hide: &Redactor, window: &Window, names: &HashMap<String, String>, found: &mut Found) -> rusqlite::Result<()> {
+    found.add(self::rows(
+        db,
+        "SELECT id, agent, card, state, created, decided, comment, replied, error, device, outcome FROM provider_requests
+         WHERE state IN ('approved', 'done', 'declined', 'failed') AND decided >= ?1 AND decided < ?2 ORDER BY decided DESC LIMIT ?3",
+        window,
+        |row| {
+            let state: String = row.get(3)?;
+            let outcome = if row.get::<_, bool>(7)? {
+                Outcome::Replied
+            } else {
+                match state.as_str() {
+                    "approved" | "done" => Outcome::Approved,
+                    "failed" => Outcome::Failed,
+                    _ => Outcome::Denied,
+                }
+            };
+            let id: String = row.get(0)?;
+            let mut found = Row::new(Kind::ProviderRequest, id, row.get(1)?, outcome, row.get(4)?, row.get(5)?);
+            let card: Vec<u8> = row.get(2)?;
+            let mut card = <v1::ProviderRequest as prost::Message>::decode(card.as_slice()).unwrap_or_default();
+            card.state = crate::provider_requests::state_of(&state).into();
+            card.error = hide.redact(&row.get::<_, String>(8)?).into_owned();
+            card.reason = hide.redact(&card.reason).into_owned();
+            card.comment = hide.redact(&row.get::<_, String>(6)?).into_owned();
+            card.replied = row.get(7)?;
+            card.decided_ms = row.get::<_, Option<i64>>(5)?.unwrap_or_default();
+            card.device = row.get(9)?;
+            card.outcome = row.get(10)?;
+            found.title = cut(hide, &crate::provider_requests::title(&card, names), MAX_TITLE);
+            found.reply = cut(hide, &card.comment, MAX_REPLY);
+            found.reason = cut(hide, &card.reason, MAX_REPLY);
+            let found = found.searched(&[&card.provider_name, &card.account_label, &card.agent_name, &card.reason]);
+            Ok(Row { provider_request: Some(card), ..found })
+        },
+    )?);
+    Ok(())
+}
+
+/// Admin agents' requests to install an update, decided: Claktory's
+/// sentence, the agent's reason apart, and the card as it ended (approved
+/// and going in or done, or failed, as it is now).
+fn from_update_requests(db: &Connection, hide: &Redactor, window: &Window, names: &HashMap<String, String>, found: &mut Found) -> rusqlite::Result<()> {
+    found.add(self::rows(
+        db,
+        "SELECT id, agent, card, state, created, decided, comment, replied, error, device FROM update_requests
+         WHERE state IN ('approved', 'installed', 'declined', 'failed') AND decided >= ?1 AND decided < ?2 ORDER BY decided DESC LIMIT ?3",
+        window,
+        |row| {
+            let state: String = row.get(3)?;
+            let outcome = if row.get::<_, bool>(7)? {
+                Outcome::Replied
+            } else {
+                match state.as_str() {
+                    "approved" | "installed" => Outcome::Approved,
+                    "failed" => Outcome::Failed,
+                    _ => Outcome::Denied,
+                }
+            };
+            let id: String = row.get(0)?;
+            let mut found = Row::new(Kind::UpdateRequest, id, row.get(1)?, outcome, row.get(4)?, row.get(5)?);
+            let card: Vec<u8> = row.get(2)?;
+            let mut card = <v1::UpdateRequest as prost::Message>::decode(card.as_slice()).unwrap_or_default();
+            card.state = crate::update::requests::state_of(&state).into();
+            card.error = hide.redact(&row.get::<_, String>(8)?).into_owned();
+            card.reason = hide.redact(&card.reason).into_owned();
+            card.comment = hide.redact(&row.get::<_, String>(6)?).into_owned();
+            card.replied = row.get(7)?;
+            card.decided_ms = row.get::<_, Option<i64>>(5)?.unwrap_or_default();
+            card.device = row.get(9)?;
+            found.title = cut(hide, &crate::update::requests::title(&card, names), MAX_TITLE);
+            found.reply = cut(hide, &card.comment, MAX_REPLY);
+            found.reason = cut(hide, &card.reason, MAX_REPLY);
+            let found = found.searched(&[&card.from, &card.to, &card.reason]);
+            Ok(Row { update_request: Some(card), ..found })
+        },
+    )?);
     Ok(())
 }
 
 /// Agents' requests to add a computer or move an agent, decided:
 /// Claktory's sentence, the agent's reason apart, and the card as it ended.
-fn from_computer_requests(db: &Connection, window: &Window, names: &HashMap<String, String>, found: &mut Found) -> rusqlite::Result<()> {
+fn from_computer_requests(db: &Connection, hide: &Redactor, window: &Window, names: &HashMap<String, String>, found: &mut Found) -> rusqlite::Result<()> {
     found.add(self::rows(
         db,
         "SELECT id, agent, card, state, created, decided, comment, replied, error, computer FROM computer_requests
@@ -789,13 +884,14 @@ fn from_computer_requests(db: &Connection, window: &Window, names: &HashMap<Stri
                 _ => v1::ComputerRequestState::Declined,
             }
             .into();
-            card.error = row.get(8)?;
+            card.error = hide.redact(&row.get::<_, String>(8)?).into_owned();
+            card.reason = hide.redact(&card.reason).into_owned();
             if card.kind() == v1::ComputerRequestKind::Add {
                 card.computer_id = row.get(9)?;
             }
-            found.title = cut(&crate::computers::requests::title(&card, names), MAX_TITLE);
-            found.reply = cut(&row.get::<_, String>(6)?, MAX_REPLY);
-            found.reason = cut(&card.reason, MAX_REPLY);
+            found.title = cut(hide, &crate::computers::requests::title(&card, names), MAX_TITLE);
+            found.reply = cut(hide, &row.get::<_, String>(6)?, MAX_REPLY);
+            found.reason = cut(hide, &card.reason, MAX_REPLY);
             found.member = card.agent_id.clone();
             let found = found.searched(&[&card.name, &card.computer_name, &card.ssh_target, &card.reason]);
             Ok(Row { computer_request: Some(card), ..found })
@@ -806,12 +902,12 @@ fn from_computer_requests(db: &Connection, window: &Window, names: &HashMap<Stri
 
 /// Files agents sealed (`crate::seals`), with no card: Claktory's sentence,
 /// the seal's note apart, and the file.
-fn from_seals(db: &Connection, window: &Window, names: &HashMap<String, String>, found: &mut Found) -> rusqlite::Result<()> {
-    let seals = crate::seals::between(db, window.since, window.before, i64::from(MAX_SCAN) + 1)?;
-    found.changes(seals, |seal| {
+fn from_seals(db: &Connection, hide: &Redactor, window: &Window, names: &HashMap<String, String>, found: &mut Found) -> rusqlite::Result<()> {
+    let seals = crate::seals::between(db, window.since, window.before, i64::from(window.most) + 1)?;
+    found.changes(window, seals, |seal| {
         let mut row = Row::new(Kind::Sealed, seal.id.to_string(), seal.agent.clone(), Outcome::Changed, seal.at, seal.at);
-        row.title = cut(&seal.title(names), MAX_TITLE);
-        row.reason = cut(&seal.note, MAX_REPLY);
+        row.title = cut(hide, &seal.title(names), MAX_TITLE);
+        row.reason = cut(hide, &seal.note, MAX_REPLY);
         row.sealed_path = seal.path.clone();
         row.name_then = seal.agent_name.clone();
         row.searched(&[&seal.note, &seal.path])
@@ -822,16 +918,16 @@ fn from_seals(db: &Connection, window: &Window, names: &HashMap<String, String>,
 /// Computers' requests to join the account that stopped waiting
 /// (`account::joins`), with no card here: Claktory's sentence, and the
 /// request as the person's devices showed it.
-fn from_server_joins(db: &Connection, window: &Window, found: &mut Found) -> rusqlite::Result<()> {
-    let joins = crate::account::joins::between(db, window.since, window.before, i64::from(MAX_SCAN) + 1)?;
-    found.changes(joins, |join| {
+fn from_server_joins(db: &Connection, hide: &Redactor, window: &Window, found: &mut Found) -> rusqlite::Result<()> {
+    let joins = crate::account::joins::between(db, window.since, window.before, i64::from(window.most) + 1)?;
+    found.changes(window, joins, |join| {
         let outcome = match join.record.ended() {
             v1::ServerJoinEnded::Approved => Outcome::Approved,
             v1::ServerJoinEnded::Declined => Outcome::Denied,
             _ => Outcome::Failed,
         };
         let mut row = Row::new(Kind::ServerJoin, format!("join:{}", join.id), String::new(), outcome, join.asked_ms, join.decided_ms);
-        row.title = cut(join.title(), MAX_TITLE);
+        row.title = cut(hide, join.title(), MAX_TITLE);
         let record = &join.record;
         let row = row.searched(&[&record.name, &record.platform, &record.network, &record.place, &record.answered_by]);
         Row { server_join: Some(join.record), ..row }
@@ -839,16 +935,26 @@ fn from_server_joins(db: &Connection, window: &Window, found: &mut Found) -> rus
     Ok(())
 }
 
-/// Agents' browsers turned on or off (`browser_switches`), with no card:
-/// Claktory's sentence, whose browser as the subject.
-fn from_browser_switches(db: &Connection, window: &Window, names: &HashMap<String, String>, found: &mut Found) -> rusqlite::Result<()> {
-    let switches = crate::browser_switches::between(db, window.since, window.before, i64::from(MAX_SCAN) + 1)?;
-    found.changes(switches, |switch| {
+/// Agents' browsers turned on or off, or stopped by an admin agent
+/// (`browser_switches`), with no card: Claktory's sentence, whose browser
+/// as the subject, and a stop's reason apart.
+fn from_browser_switches(db: &Connection, hide: &Redactor, window: &Window, names: &HashMap<String, String>, found: &mut Found) -> rusqlite::Result<()> {
+    let switches = crate::browser_switches::between(db, window.since, window.before, i64::from(window.most) + 1)?;
+    found.changes(window, switches, |switch| {
         let mut row = Row::new(Kind::Browser, format!("browser:{}", switch.id), switch.admin().to_owned(), Outcome::Changed, switch.at, switch.at);
-        row.title = cut(&switch.title(names), MAX_TITLE);
+        row.title = cut(hide, &switch.title(names), MAX_TITLE);
         row.member = switch.agent.clone();
         let subject = names.get(&switch.agent).cloned().unwrap_or_default();
         row.searched(&[&subject])
+    });
+    let stops = crate::browser_switches::stops_between(db, window.since, window.before, i64::from(window.most) + 1)?;
+    found.changes(window, stops, |stop| {
+        let mut row = Row::new(Kind::Browser, format!("browser-stop:{}", stop.id), stop.by.clone(), Outcome::Changed, stop.at, stop.at);
+        row.title = cut(hide, &stop.title(names), MAX_TITLE);
+        row.member = stop.agent.clone();
+        row.reason = cut(hide, &stop.reason, MAX_REPLY);
+        let subject = names.get(&stop.agent).cloned().unwrap_or_default();
+        row.searched(&[&subject, &stop.reason])
     });
     Ok(())
 }
@@ -856,13 +962,13 @@ fn from_browser_switches(db: &Connection, window: &Window, names: &HashMap<Strin
 /// The places macOS refused whose Needs you item ended (`protected`): the
 /// item's words when it was raised, dismissed with its OK or ended by a
 /// check that found the place let in.
-fn from_protected(db: &Connection, window: &Window, found: &mut Found) -> rusqlite::Result<()> {
-    let ended = crate::protected::between(db, window.since, window.before, i64::from(MAX_SCAN) + 1)?;
-    found.changes(ended, |ended| {
+fn from_protected(db: &Connection, hide: &Redactor, window: &Window, found: &mut Found) -> rusqlite::Result<()> {
+    let ended = crate::protected::between(db, window.since, window.before, i64::from(window.most) + 1)?;
+    found.changes(window, ended, |ended| {
         let outcome = if ended.dismissed { Outcome::Dismissed } else { Outcome::Changed };
         let mut row = Row::new(Kind::ProtectedPlace, format!("protected:{}", ended.id), ended.agent.clone(), outcome, ended.raised, ended.ended);
-        row.title = cut(&ended.title, MAX_TITLE);
-        row.excerpt = cut(&ended.text, MAX_EXCERPT);
+        row.title = cut(hide, &ended.title, MAX_TITLE);
+        row.excerpt = cut(hide, &ended.text, MAX_EXCERPT);
         row.searched(&[&ended.text])
     });
     Ok(())
@@ -871,12 +977,12 @@ fn from_protected(db: &Connection, window: &Window, found: &mut Found) -> rusqli
 /// The alerts the person read (`notify::alerts`): its words as sent (none
 /// when withheld), and the device it was read on.
 fn from_alerts(db: &Connection, hide: &Redactor, window: &Window, found: &mut Found) -> rusqlite::Result<()> {
-    let read = crate::notify::alerts::between(db, window.since, window.before, i64::from(MAX_SCAN) + 1)?;
-    found.changes(read, |read| {
+    let read = crate::notify::alerts::between(db, window.since, window.before, i64::from(window.most) + 1)?;
+    found.changes(window, read, |read| {
         let mut alert = read.alert;
         (alert.title, alert.text) = (hide.redact(&alert.title).into_owned(), hide.redact(&alert.text).into_owned());
         let mut row = Row::new(Kind::Alert, alert.id.clone(), alert.agent_id.clone(), Outcome::Read, alert.sent_ms, read.read);
-        row.title = cut(&alert.title, MAX_TITLE);
+        row.title = cut(hide, &alert.title, MAX_TITLE);
         let searched = [alert.text.clone(), alert.from_name.clone()];
         row.on = Some(read.on);
         row.alert = Some(alert);
@@ -888,11 +994,11 @@ fn from_alerts(db: &Connection, hide: &Redactor, window: &Window, found: &mut Fo
 /// The account's recovery key changes this Claktory sealed its vault to
 /// (`account::recovery`): Claktory's sentence, asked when the
 /// check-in saw the new key.
-fn from_recovery_key_changes(db: &Connection, window: &Window, found: &mut Found) -> rusqlite::Result<()> {
-    let changes = crate::account::recovery::between(db, window.since, window.before, i64::from(MAX_SCAN) + 1)?;
-    found.changes(changes, |change| {
+fn from_recovery_key_changes(db: &Connection, hide: &Redactor, window: &Window, found: &mut Found) -> rusqlite::Result<()> {
+    let changes = crate::account::recovery::between(db, window.since, window.before, i64::from(window.most) + 1)?;
+    found.changes(window, changes, |change| {
         let mut row = Row::new(Kind::RecoveryKeyChanged, format!("recovery:{}", change.id), String::new(), Outcome::Changed, change.seen, change.at);
-        row.title = cut(&change.title, MAX_TITLE);
+        row.title = cut(hide, &change.title, MAX_TITLE);
         row.searched(&[])
     });
     Ok(())
@@ -900,12 +1006,12 @@ fn from_recovery_key_changes(db: &Connection, window: &Window, found: &mut Found
 
 /// The agents an admin agent let only send to a pipe, or stopped
 /// (`pipes::senders`): Claktory's sentence, the pipe's record.
-fn from_member_changes(db: &Connection, window: &Window, names: &HashMap<String, String>, found: &mut Found) -> rusqlite::Result<()> {
-    let changes = crate::pipes::senders::between(db, window.since, window.before, i64::from(MAX_SCAN) + 1)?;
-    found.changes(changes, |change| {
+fn from_member_changes(db: &Connection, hide: &Redactor, window: &Window, names: &HashMap<String, String>, found: &mut Found) -> rusqlite::Result<()> {
+    let changes = crate::pipes::senders::between(db, window.since, window.before, i64::from(window.most) + 1)?;
+    found.changes(window, changes, |change| {
         let mut row =
             Row::new(Kind::PipeMember, format!("member:{}", change.id), change.by.clone(), Outcome::Changed, change.at, change.at);
-        row.title = cut(&change.title(names), MAX_TITLE);
+        row.title = cut(hide, &change.title(names), MAX_TITLE);
         row.pipe = change.pipe.clone();
         row.member = change.agent.clone();
         let subject = names.get(&change.agent).cloned().unwrap_or_default();
@@ -916,12 +1022,12 @@ fn from_member_changes(db: &Connection, window: &Window, names: &HashMap<String,
 
 /// The secrets agents gave up on their own (`vault::given_up`): Claktory's
 /// sentence, the agent's reason apart.
-fn from_given_up(db: &Connection, window: &Window, names: &HashMap<String, String>, found: &mut Found) -> rusqlite::Result<()> {
-    let given = crate::vault::given_up::between(db, window.since, window.before, i64::from(MAX_SCAN) + 1)?;
-    found.changes(given, |given| {
+fn from_given_up(db: &Connection, hide: &Redactor, window: &Window, names: &HashMap<String, String>, found: &mut Found) -> rusqlite::Result<()> {
+    let given = crate::vault::given_up::between(db, window.since, window.before, i64::from(window.most) + 1)?;
+    found.changes(window, given, |given| {
         let mut row = Row::new(Kind::SecretGivenUp, given.id.to_string(), given.agent.clone(), Outcome::Changed, given.at, given.at);
-        row.title = cut(&given.title(names), MAX_TITLE);
-        row.reason = cut(&given.reason, MAX_REPLY);
+        row.title = cut(hide, &given.title(names), MAX_TITLE);
+        row.reason = cut(hide, &given.reason, MAX_REPLY);
         row.searched(&[&given.reason])
     });
     Ok(())
@@ -929,13 +1035,13 @@ fn from_given_up(db: &Connection, window: &Window, names: &HashMap<String, Strin
 
 /// Access agents gave up on their own (`crate::given_up`):
 /// Claktory's sentence, the agent's reason apart, and what it gave up.
-fn from_access_given_up(db: &Connection, window: &Window, names: &HashMap<String, String>, found: &mut Found) -> rusqlite::Result<()> {
+fn from_access_given_up(db: &Connection, hide: &Redactor, window: &Window, names: &HashMap<String, String>, found: &mut Found) -> rusqlite::Result<()> {
     use crate::given_up::What;
-    let given = crate::given_up::between(db, window.since, window.before, i64::from(MAX_SCAN) + 1)?;
-    found.changes(given, |given| {
+    let given = crate::given_up::between(db, window.since, window.before, i64::from(window.most) + 1)?;
+    found.changes(window, given, |given| {
         let mut row = Row::new(Kind::GivenUp, given.id.to_string(), given.agent.clone(), Outcome::Changed, given.at, given.at);
-        row.title = cut(&given.title(names), MAX_TITLE);
-        row.reason = cut(&given.reason, MAX_REPLY);
+        row.title = cut(hide, &given.title(names), MAX_TITLE);
+        row.reason = cut(hide, &given.reason, MAX_REPLY);
         match given.what {
             what if what.pipe() => row.pipe = given.target.clone(),
             What::App => row.app.app = given.target.clone(),
@@ -948,12 +1054,12 @@ fn from_access_given_up(db: &Connection, window: &Window, names: &HashMap<String
 
 /// The secrets agents saved from a command's output (`vault::saved`):
 /// Claktory's sentence, the secret's description apart.
-fn from_saved(db: &Connection, window: &Window, names: &HashMap<String, String>, found: &mut Found) -> rusqlite::Result<()> {
-    let saved = crate::vault::saved::between(db, window.since, window.before, i64::from(MAX_SCAN) + 1)?;
-    found.changes(saved, |saved| {
+fn from_saved(db: &Connection, hide: &Redactor, window: &Window, names: &HashMap<String, String>, found: &mut Found) -> rusqlite::Result<()> {
+    let saved = crate::vault::saved::between(db, window.since, window.before, i64::from(window.most) + 1)?;
+    found.changes(window, saved, |saved| {
         let mut row = Row::new(Kind::SecretSaved, saved.id.to_string(), saved.agent.clone(), Outcome::Changed, saved.at, saved.at);
-        row.title = cut(&saved.title(names), MAX_TITLE);
-        row.reason = cut(&saved.description, MAX_REPLY);
+        row.title = cut(hide, &saved.title(names), MAX_TITLE);
+        row.reason = cut(hide, &saved.description, MAX_REPLY);
         let parents = saved.parents.join(" ");
         row.searched(&[&saved.description, &saved.name, &parents])
     });
@@ -962,13 +1068,13 @@ fn from_saved(db: &Connection, window: &Window, names: &HashMap<String, String>,
 
 /// What agents did to other agents' conversations with the Conversations
 /// extension (`fork::history`): Claktory's sentence, the agent's reason apart.
-fn from_conversation_changes(db: &Connection, window: &Window, names: &HashMap<String, String>, found: &mut Found) -> rusqlite::Result<()> {
-    let changes = crate::fork::history::between(db, window.since, window.before, i64::from(MAX_SCAN) + 1)?;
-    found.changes(changes, |change| {
+fn from_conversation_changes(db: &Connection, hide: &Redactor, window: &Window, names: &HashMap<String, String>, found: &mut Found) -> rusqlite::Result<()> {
+    let changes = crate::fork::history::between(db, window.since, window.before, i64::from(window.most) + 1)?;
+    found.changes(window, changes, |change| {
         let mut row = Row::new(Kind::Conversation, change.id.to_string(), change.by.clone(), Outcome::Changed, change.at, change.at);
-        row.title = cut(&change.title(names), MAX_TITLE);
+        row.title = cut(hide, &change.title(names), MAX_TITLE);
         row.conversation =
-            ConversationChange { change: change.id.to_string(), subject: change.agent.clone(), reason: cut(&change.reason, MAX_REPLY) };
+            ConversationChange { change: change.id.to_string(), subject: change.agent.clone(), reason: cut(hide, &change.reason, MAX_REPLY) };
         let subject = names.get(&change.agent).cloned().unwrap_or_default();
         row.searched(&[&change.reason, &subject])
     });
@@ -977,16 +1083,16 @@ fn from_conversation_changes(db: &Connection, window: &Window, names: &HashMap<S
 
 /// The model changes agents made with models_set
 /// (`extensions::models`): Claktory's sentence, the agent's reason apart.
-fn from_model_changes(db: &Connection, window: &Window, names: &HashMap<String, String>, found: &mut Found) -> rusqlite::Result<()> {
-    let changes = crate::extensions::models::between(db, window.since, window.before, i64::from(MAX_SCAN) + 1)?;
-    found.changes(changes, |change| {
+fn from_model_changes(db: &Connection, hide: &Redactor, window: &Window, names: &HashMap<String, String>, found: &mut Found) -> rusqlite::Result<()> {
+    let changes = crate::extensions::models::between(db, window.since, window.before, i64::from(window.most) + 1)?;
+    found.changes(window, changes, |change| {
         let mut row = Row::new(Kind::Model, change.id.to_string(), change.by.clone(), Outcome::Changed, change.at, change.at);
-        row.title = cut(&change.title(names), MAX_TITLE);
+        row.title = cut(hide, &change.title(names), MAX_TITLE);
         row.model = ModelChange {
             change: change.id.to_string(),
             undone: change.undone.is_some(),
             subject: change.agent.clone(),
-            reason: cut(&change.reason, MAX_REPLY),
+            reason: cut(hide, &change.reason, MAX_REPLY),
             after: (change.model_after.clone(), change.effort_after.clone()),
         };
         row.searched(&[&change.reason, &change.model_after, &change.name_after])
@@ -997,12 +1103,12 @@ fn from_model_changes(db: &Connection, window: &Window, names: &HashMap<String, 
 /// Changes to what an app reads and who uses it (apps::changes), and
 /// Rivet's cards for them that the person declined or that failed: titles
 /// are Claktory's sentences, and Rivet's reason stays apart, as its words.
-fn from_app_access(db: &Connection, window: &Window, names: &HashMap<String, String>, found: &mut Found) -> rusqlite::Result<()> {
+fn from_app_access(db: &Connection, hide: &Redactor, window: &Window, names: &HashMap<String, String>, found: &mut Found) -> rusqlite::Result<()> {
     let names: std::collections::BTreeMap<String, String> = names.iter().map(|(id, name)| (id.clone(), name.clone())).collect();
-    let changes = crate::apps::changes::between(db, window.since, window.before, i64::from(MAX_SCAN) + 1)?;
-    let capped = changes.len() > MAX_SCAN as usize;
+    let changes = crate::apps::changes::between(db, window.since, window.before, i64::from(window.most) + 1)?;
+    let capped = changes.len() > window.most as usize;
     // An agent's giving up its own shows as GIVEN_UP (`from_access_given_up`).
-    let changes = changes.into_iter().take(MAX_SCAN as usize).filter(|change| change.via != crate::apps::changes::Via::Agent);
+    let changes = changes.into_iter().take(window.most as usize).filter(|change| change.via != crate::apps::changes::Via::Agent);
     let rows = changes.map(|change| {
         let card = change.via == crate::apps::changes::Via::Card;
         // A card's change shows in Rivet's conversation, at its card.
@@ -1016,7 +1122,7 @@ fn from_app_access(db: &Connection, window: &Window, names: &HashMap<String, Str
         };
         let outcome = if card { Outcome::Approved } else { Outcome::Changed };
         let mut row = Row::new(Kind::AppAccess, change.id.to_string(), agent, outcome, asked, change.at);
-        row.title = cut(&change.title(&names), MAX_TITLE);
+        row.title = cut(hide, &change.title(&names), MAX_TITLE);
         // Made on an approved proposal (`crate::proposal_grants`).
         if !card && let Some((proposal, _)) = change.reference.strip_prefix("proposal:").and_then(|grant| grant.split_once(':')) {
             row.proposal = proposal.to_owned();
@@ -1026,7 +1132,7 @@ fn from_app_access(db: &Connection, window: &Window, names: &HashMap<String, Str
             change: change.id.to_string(),
             undone: change.undone_by.is_some(),
             app: change.app.clone(),
-            reason: cut(&change.reason, MAX_REPLY),
+            reason: cut(hide, &change.reason, MAX_REPLY),
             card: if card { change.reference.clone() } else { String::new() },
         };
         row.searched(&[&change.labels.app, &change.reason])
@@ -1043,9 +1149,9 @@ fn from_app_access(db: &Connection, window: &Window, names: &HashMap<String, Str
             let mut found = Row::new(Kind::AppAccess, id.clone(), row.get(1)?, outcome, row.get(5)?, row.get(6)?);
             let card: Vec<u8> = row.get(3)?;
             let card = <v1::AppAccessProposal as prost::Message>::decode(card.as_slice()).unwrap_or_default();
-            found.title = cut(&crate::apps::access::title(&card, &names), MAX_TITLE);
-            found.reply = cut(&row.get::<_, String>(7)?, MAX_REPLY);
-            found.app = AppAccess { app: row.get(2)?, reason: cut(&card.reason, MAX_REPLY), card: id, ..AppAccess::default() };
+            found.title = cut(hide, &crate::apps::access::title(&card, &names), MAX_TITLE);
+            found.reply = cut(hide, &row.get::<_, String>(7)?, MAX_REPLY);
+            found.app = AppAccess { app: row.get(2)?, reason: cut(hide, &card.reason, MAX_REPLY), card: id, ..AppAccess::default() };
             Ok(found.searched(&[&card.app_name, &card.reason]))
         },
     )?);
@@ -1055,7 +1161,7 @@ fn from_app_access(db: &Connection, window: &Window, names: &HashMap<String, Str
 /// Changes an admin agent made with no card of their own, approved in an
 /// agent's proposal (`crate::proposal_grants`), other than an app's
 /// access (APP_ACCESS says so).
-fn from_proposal_grants(db: &Connection, window: &Window, found: &mut Found) -> rusqlite::Result<()> {
+fn from_proposal_grants(db: &Connection, hide: &Redactor, window: &Window, found: &mut Found) -> rusqlite::Result<()> {
     found.add(rows(
         db,
         "SELECT g.proposal, g.idx, g.summary, g.used, g.used_by, p.agent FROM proposal_grants g JOIN proposals p ON p.id = g.proposal
@@ -1064,7 +1170,7 @@ fn from_proposal_grants(db: &Connection, window: &Window, found: &mut Found) -> 
         |row| {
             let (proposal, idx, used): (i64, i64, i64) = (row.get(0)?, row.get(1)?, row.get(3)?);
             let mut found = Row::new(Kind::ProposalGrant, format!("{proposal}:{idx}"), row.get(4)?, Outcome::Changed, used, used);
-            found.title = cut(&row.get::<_, String>(2)?, MAX_TITLE);
+            found.title = cut(hide, &row.get::<_, String>(2)?, MAX_TITLE);
             found.proposal = proposal.to_string();
             found.proposer = row.get(5)?;
             Ok(found.searched(&[]))
@@ -1176,13 +1282,13 @@ fn has_column(db: &Connection, table: &str, column: &str) -> bool {
     db.prepare(&format!("SELECT {column} FROM {table} LIMIT 0")).is_ok()
 }
 
-fn from_vault(db: &Connection, window: &Window, found: &mut Found) -> rusqlite::Result<()> {
+fn from_vault(db: &Connection, hide: &Redactor, window: &Window, names: &HashMap<String, String>, found: &mut Found) -> rusqlite::Result<()> {
     // Answered with a reply: 0 in a vault from before it.
     let replied = |table: &str| if has_column(db, table, "replied") { "replied" } else { "0 AS replied" };
     found.add(rows(
         db,
         &format!(
-            "SELECT id, agent, secret_name, new_secret, comment, state, created, MAX(decided, approved) AS at, reason, {}, {}, {} FROM requests
+            "SELECT id, agent, secret_name, new_secret, comment, state, created, MAX(decided, approved) AS at, reason, {}, {}, {}, {} FROM requests
              WHERE state IN ('granted', 'generated', 'approved', 'dismissed') AND at >= ?1 AND at < ?2 ORDER BY at DESC LIMIT ?3",
             replied("requests"),
             // Added later: '' in a vault from before them.
@@ -1190,9 +1296,13 @@ fn from_vault(db: &Connection, window: &Window, found: &mut Found) -> rusqlite::
             // The admin agent only when the request passed to it (its
             // approval stamped): every request names the one it would.
             if has_column(db, "requests", "admin") { "CASE WHEN approved > 0 THEN admin ELSE '' END AS admin" } else { "'' AS admin" },
+            if has_column(db, "requests", "given") { "given" } else { "'' AS given" },
         ),
         window,
         |row| {
+            if let Some(made) = cardless_signup(row, hide, names)? {
+                return Ok(made);
+            }
             let mut name: String = row.get(2)?;
             if name.is_empty() {
                 let new: Value = serde_json::from_str(&row.get::<_, String>(3)?).unwrap_or_default();
@@ -1203,8 +1313,8 @@ fn from_vault(db: &Connection, window: &Window, found: &mut Found) -> rusqlite::
             if outcome == Outcome::Approved {
                 found.secret = SecretOutcome::of(&row.get::<_, String>(5)?, &row.get::<_, String>(3)?, row.get(10)?, row.get(11)?);
             }
-            found.title = cut(&name, MAX_TITLE);
-            found.reply = cut(&row.get::<_, String>(4)?, MAX_REPLY);
+            found.title = cut(hide, &name, MAX_TITLE);
+            found.reply = cut(hide, &row.get::<_, String>(4)?, MAX_REPLY);
             Ok(found.searched(&[&row.get::<_, String>(8)?]))
         },
     )?);
@@ -1220,12 +1330,41 @@ fn from_vault(db: &Connection, window: &Window, found: &mut Found) -> rusqlite::
             let (connector, purpose): (String, String) = (row.get(2)?, row.get(3)?);
             let outcome = outcome(row, 5, 9, ("connected", Outcome::Approved), Outcome::Dismissed)?;
             let mut found = Row::new(Kind::Connect, row.get(0)?, row.get(1)?, outcome, row.get(6)?, row.get(7)?);
-            found.title = cut(if purpose.trim().is_empty() { &connector } else { &purpose }, MAX_TITLE);
-            found.reply = cut(&row.get::<_, String>(4)?, MAX_REPLY);
+            found.title = cut(hide, if purpose.trim().is_empty() { &connector } else { &purpose }, MAX_TITLE);
+            found.reply = cut(hide, &row.get::<_, String>(4)?, MAX_REPLY);
             Ok(found.searched(&[&connector, &row.get::<_, String>(8)?]))
         },
     )?);
     Ok(())
+}
+
+/// A login request Claktory granted itself, an account an agent made with
+/// no card (`vault::requests::make_signup`), as History shows it: what the
+/// agent did, Claktory's sentence, the agent's reason apart. None for any
+/// other request.
+fn cardless_signup(row: &rusqlite::Row<'_>, hide: &Redactor, names: &HashMap<String, String>) -> rusqlite::Result<Option<Row>> {
+    let new: Value = serde_json::from_str(&row.get::<_, String>(3)?).unwrap_or_default();
+    let login = &new["login"];
+    if login["cardless_ms"].as_i64().unwrap_or_default() == 0 {
+        return Ok(None);
+    }
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    let made = v1::SignUpRecord {
+        site: text(&login["site"]),
+        origin: text(&login["origin"]),
+        identity: text(&login["signup"]["username"]),
+        secret_id: row.get(12)?,
+        secret_name: row.get(10)?,
+    };
+    let agent: String = row.get(1)?;
+    let at: i64 = row.get(7)?;
+    let mut found = Row::new(Kind::SignUp, row.get(0)?, agent.clone(), Outcome::Changed, at, at);
+    let who = names.get(&agent).cloned().unwrap_or(agent);
+    found.title = cut(hide, &format!("{who} made an account on {} as {}", made.site, made.identity), MAX_TITLE);
+    found.reason = cut(hide, &row.get::<_, String>(8)?, MAX_REPLY);
+    let searched = [made.origin.clone(), made.secret_name.clone(), found.reason.clone()];
+    found.sign_up = Some(made);
+    Ok(Some(found.searched(&[&searched[0], &searched[1], &searched[2]])))
 }
 
 /// The card's entry in its conversation as loaded now, if it's there: its
@@ -1241,6 +1380,8 @@ fn card<'a>(entries: impl DoubleEndedIterator<Item = &'a v1::Entry>, row: &Row) 
             (Some(Entry::PipeStart(start)), Kind::PipeStart) if start.id == row.id => Vec::new(),
             (Some(Entry::AppGrant(proposal)), Kind::AppGrant) if proposal.id == row.id => Vec::new(),
             (Some(Entry::ComputerRequest(request)), Kind::ComputerRequest) if request.id == row.id => Vec::new(),
+            (Some(Entry::UpdateRequest(request)), Kind::UpdateRequest) if request.id == row.id => Vec::new(),
+            (Some(Entry::ProviderRequest(request)), Kind::ProviderRequest) if request.id == row.id => Vec::new(),
             (Some(Entry::AppAccess(proposal)), Kind::AppAccess) if !row.app.card.is_empty() && proposal.id == row.app.card => Vec::new(),
             (Some(Entry::ToolCall(call)), Kind::AppAccess)
                 if row.app.card.is_empty()
@@ -1347,6 +1488,7 @@ impl Factory {
         let window = Window {
             since: now_ms() - DAYS * 24 * 60 * 60 * 1000,
             before: if request.before_ms > 0 { request.before_ms } else { i64::MAX },
+            most: MAX_SCAN,
         };
         let vault = self.home.root().join("vault/vault.db");
         let vault = if vault.exists() {
@@ -1364,7 +1506,7 @@ impl Factory {
             let mut found = Found::default();
             from_factory(&self.store.db(), &hide, window, &names, &projects, &mut found)?;
             if let Some(db) = &vault {
-                from_vault(db, window, &mut found)?;
+                from_vault(db, &hide, window, &names, &mut found)?;
             }
             Ok(found)
         })?;
@@ -1439,7 +1581,15 @@ impl Factory {
                         _ if row.outcome == Outcome::Resolved => row.reason,
                         Kind::Model => row.model.reason,
                         Kind::Conversation => row.conversation.reason,
-                        Kind::SecretGivenUp | Kind::GivenUp | Kind::SecretSaved | Kind::Sealed | Kind::ComputerRequest => row.reason,
+                        Kind::SecretGivenUp
+                        | Kind::GivenUp
+                        | Kind::SecretSaved
+                        | Kind::Sealed
+                        | Kind::ComputerRequest
+                        | Kind::UpdateRequest
+                        | Kind::ProviderRequest
+                        | Kind::SignUp
+                        | Kind::Browser => row.reason,
                         _ => row.app.reason,
                     },
                     model_change_id: row.model.change,
@@ -1466,7 +1616,7 @@ impl Factory {
                     step: row.procedure.step,
                     steps: row.procedure.steps,
                     step_stopped: row.procedure.stopped,
-                    sign_up: None,
+                    sign_up: row.sign_up,
                     secret_outcome: row.secret.outcome.into(),
                     secret_given_name: row.secret.given_name,
                     secret_given_why: row.secret.given_why,
@@ -1479,6 +1629,8 @@ impl Factory {
                     sealed_path: row.sealed_path,
                     server_join: row.server_join,
                     computer_request: row.computer_request,
+                    update_request: row.update_request,
+                    provider_request: row.provider_request,
                 }
             })
             .collect();
@@ -1501,8 +1653,13 @@ mod tests {
         assert_eq!(page_end(&decided(&[8, 8, 8]), 1), 3);
         assert_eq!(page_end(&decided(&[9]), 5), 1);
         assert_eq!(page_end(&decided(&[]), 5), 0);
-        assert_eq!(cut("  short ", 10), "short");
-        assert_eq!(cut("ééééé", 3), "ééé…");
+        assert_eq!(cut(&Redactor::default(), "  short ", 10), "short");
+        assert_eq!(cut(&Redactor::default(), "ééééé", 3), "ééé…");
+    }
+
+    #[test]
+    fn history_shows_no_piece_of_a_value_where_it_cuts() {
+        crate::straddle::no_piece_across(MAX_REPLY, |hide, text| cut(hide, text, MAX_REPLY));
     }
 
     /// Two tables read at most `cap` rows each, newest first, as `rows` does.
@@ -1531,16 +1688,16 @@ mod tests {
         };
         // The first table read only 10 and 9: the second's 5 waits for a
         // page that has read the first's 8, 7 and 6.
-        let (rows, unscanned) = gathered(Window { since: 0, before: i64::MAX }, 2, &all);
+        let (rows, unscanned) = gathered(Window { since: 0, before: i64::MAX, most: MAX_SCAN }, 2, &all);
         assert_eq!((times(&rows), unscanned), (vec![10, 9, 9], true));
-        let (rows, unscanned) = gathered(Window { since: 0, before: 9 }, 50, &all);
+        let (rows, unscanned) = gathered(Window { since: 0, before: 9, most: MAX_SCAN }, 50, &all);
         assert_eq!((times(&rows), unscanned), (vec![8, 7, 6, 5, 1], false));
         // Scanning goes on until a page has its share of what a search keeps.
-        let (rows, unscanned) = gathered(Window { since: 0, before: i64::MAX }, 1, &|row: &Row| row.decided < 6);
+        let (rows, unscanned) = gathered(Window { since: 0, before: i64::MAX, most: MAX_SCAN }, 1, &|row: &Row| row.decided < 6);
         assert_eq!((times(&rows), unscanned), (vec![5, 1], false));
         // More than the cap in one millisecond still moves on.
         let tables = [vec![4, 4, 4, 2]];
-        let (rows, unscanned) = gather(Window { since: 0, before: 5 }, 9, all, |window| Ok(scan(&tables, 2, window))).expect("gathered");
+        let (rows, unscanned) = gather(Window { since: 0, before: 5, most: MAX_SCAN }, 9, all, |window| Ok(scan(&tables, 2, window))).expect("gathered");
         assert_eq!((times(&rows), unscanned), (vec![4, 4, 2], false));
     }
 

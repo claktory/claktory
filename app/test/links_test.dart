@@ -397,6 +397,56 @@ void main() {
     expect(find.text("Can't use this link"), findsOneWidget);
   });
 
+  group("an organization's link", () {
+    testWidgets('opens Add a Claktory at Join for it, as its own link', (
+      tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final harness = Harness(Workspace());
+      await harness.show(tester);
+      appLinks.receive('HTTPS://Acme.claktory.com/join');
+      await settle(tester);
+      final chooser = find.byType(FactoryChooser);
+      expect(chooser, findsOneWidget);
+      expect(
+        tester.widget<FactoryChooser>(chooser).join,
+        Uri.parse('https://acme.claktory.com/join'),
+      );
+      expect(harness.connections.saved, isEmpty);
+    });
+
+    testWidgets('another claktory.com address goes back to the browser, '
+        'and nothing opens', (tester) async {
+      final browsed = <Object?>[];
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(const MethodChannel('factory/links'), (
+        call,
+      ) async {
+        if (call.method == 'browse') browsed.add(call.arguments);
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(
+          const MethodChannel('factory/links'),
+          null,
+        ),
+      );
+      final harness = Harness(Workspace());
+      await harness.show(tester);
+      appLinks.receive('https://www.claktory.com/join');
+      appLinks.receive('https://acme.claktory.com/join?code=x');
+      await settle(tester);
+      expect(browsed, [
+        'https://www.claktory.com/join',
+        'https://acme.claktory.com/join?code=x',
+      ]);
+      expect(find.byType(FactoryChooser), findsNothing);
+      expect(find.text("Can't use this link"), findsNothing);
+    });
+  });
+
   group('on a phone', () {
     Future<void> phone(WidgetTester tester, Harness harness) async {
       debugDefaultTargetPlatformOverride = TargetPlatform.iOS;

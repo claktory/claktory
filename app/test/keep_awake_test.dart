@@ -5,7 +5,6 @@
 
 import 'package:factory_app/controls.dart' show Button, Toggle;
 import 'package:factory_app/identity.dart' show Palette;
-import 'package:factory_app/highlights.dart' show HighlightStore;
 import 'package:factory_app/inbox.dart';
 import 'package:factory_app/keep_awake_card.dart'
     show KeepAwakeCard, keepAwakeAnswered;
@@ -13,7 +12,7 @@ import 'package:factory_app/name_role_line.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/scope.dart';
 import 'package:factory_app/settings_shell.dart'
-    show SettingsLink, settingGlowKey;
+    show SettingAnchor, SettingAnchors, SettingAnchorsState, SettingsLink;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -302,7 +301,7 @@ void main() {
   });
 
   testWidgets("the card's Settings → General is a link to General's Sleep, "
-      'glowing (Settings spec §5)', (tester) async {
+      'marked (Settings spec §5)', (tester) async {
     final harness = Harness(
       _workspace(KeepAwake(available: true, laptop: true, ask: true))
         ..highlights = true,
@@ -315,20 +314,18 @@ void main() {
     await settle(tester);
     await tester.ensureVisible(find.byType(SettingsLink));
     await settle(tester);
-    final glowed = <String>{};
-    void seen() {
-      glowed.addAll(harness.backend.highlights.glows.map((glow) => glow.key));
-    }
-
-    harness.backend.highlights.addListener(seen);
-    addTearDown(() => harness.backend.highlights.removeListener(seen));
     await tester.tapOnText(find.textRange.ofSubstring('Settings → General'));
     await settle(tester);
     // Beside the conversation, as Settings opens on a Mac; narrow there,
     // so General's page.
     expect(find.byKey(const ValueKey('settings-page:general')), findsOneWidget);
-    expect(glowed, contains(settingGlowKey('keep-awake')));
-    await tester.pump(HighlightStore.duration);
+    expect(
+      tester
+          .state<SettingAnchorsState>(find.byType(SettingAnchors).last)
+          .marked,
+      'keep-awake',
+    );
+    await tester.pump(SettingAnchor.markFor + SettingAnchor.fade);
   });
 
   testWidgets('on a phone the question fits and answers', (tester) async {

@@ -113,10 +113,10 @@ An agent deleted in the app takes its extension data with it (`delete_agent_data
 
 ### Its panel
 
-An extension can show a panel beside the selected agent. Its icon appears in the extension bar for agents that have it on; clicking it opens the panel.
+An extension can show a panel for an agent. Its icon appears in the extension bar for agents that have it on; clicking it opens the panel as a pane of the agent's layout (a `ViewLeaf` of kind `extension`, the extension's key in `path`, such as `checklist` or `memory:factory`), which splits, moves, expands and closes like any viewer. There are no right sidebars (IDENTITY.md, Panes and viewers).
 - `view(factory, inner, agent)` returns the panel's content as an `ExtensionView`: `extension_id`, `agent_id`, `title`, and a `body` oneof in the protocol. Checklist's body is `Checklist { items }`; Memory's is `Memory { preferences, notes, changes }`; Messaging's is `Messaging { reaches, reached_by }`, ids only, since the app has names, colors and status from the workspace. A new panel adds its own case to the oneof (proto rules: only add, never renumber) and its widget to the app.
-- Which panel is open is backend state (`Workspace.open_panel`, set with `OpenPanel`, kept in factory.db), the same on every device.
-- Factory sends the view when it changes: in the connect snapshot, when the panel opens, when the selected agent changes, and whenever the settings change (so a view computed from config, like Messaging's, stays current without more code). After writing data, call `factory.refresh_view(agent)`, which sends it only if that agent is selected and the view changed.
+- Which panels are open is the agent's layout, backend state like any pane, the same on every device. `SetLayout` refuses a panel for an extension Claktory doesn't have, the same one twice, or one the agent has off, and turning an extension off closes its pane in every layout. A phone shows a panel as a page instead, outside the layout (`ViewPanel`, one per connection). `Workspace.open_panel` and `OpenPanel` remain for one release, for older apps: they read and replace the first panel pane.
+- Factory sends the view for every panel pane in the selected agent's layout, and for a panel a device views as a page: in the connect snapshot, when the panel opens, when the selected agent changes, and whenever the settings change (so a view computed from config, like Messaging's, stays current without more code). After writing data, call `factory.refresh_view(agent)`, which sends it only if that agent is selected and the view changed.
 - Anything the person can do in a panel must also be a tool, recording who did it (the person is actor ''). The Checklist and Memory panels are read-only today.
 
 ## Adding one

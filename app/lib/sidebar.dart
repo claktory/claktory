@@ -31,6 +31,8 @@ import 'explorer.dart' show filesShown, openFiles, projectById, shortPath;
 import 'panes.dart' show filesPane;
 import 'computers.dart'
     show
+        ComputerBox,
+        computerBoxSays,
         computerBoxState,
         computerConnected,
         computerName,
@@ -56,14 +58,20 @@ import 'kept.dart';
 import 'layout.dart' as layout show close;
 import 'layout.dart' show layoutOf;
 import 'mobile/platform_policy.dart';
+import 'rooms/rooms_view.dart';
+import 'rooms/rooms.dart' show Rooms, RoomSummary;
 import 'people/people_view.dart' show peopleAvailable, showPeople;
 import 'phone.dart' show PhoneProjects;
 import 'pinned_agents.dart';
 import 'pipe_groups.dart';
+import 'places_search.dart' show Found, FoundKind;
+import 'search_box.dart' show SidebarSearchField;
+import 'app_dock.dart' show openApp;
+import 'mobile/device.dart' show hardwareKeyboard;
 import 'pipe_timeline.dart' show pipeLiaison;
 import 'pipes.dart';
 import 'project_groups.dart';
-import 'protocol/factory/v1/factory.pb.dart';
+import 'protocol/factory/v1/factory.pb.dart' hide Rooms;
 import 'scope.dart';
 import 'settings_view.dart' show versionLabel;
 import 'state.dart' show isAdminAgent;
@@ -107,8 +115,6 @@ class Sidebar extends StatelessWidget {
             backend.reconnecting,
             backend.refused,
             scope.page,
-            SidebarFind.open,
-            SidebarFind.words,
           ]),
           builder: (context, _) {
             final workspace = backend.workspace.workspace;
@@ -148,6 +154,12 @@ class Sidebar extends StatelessWidget {
                 ? backend.workspace.agentsIn('')
                 : [?rivetBeside];
             final top = <Widget>[
+              // Search, always in sight above everything else; a phone's
+              // drawer has its own field.
+              if (!phone) ...[
+                const SidebarSearchField(),
+                const SizedBox(height: Space.s),
+              ],
               // Everything that waits for the person in one place, on a
               // Mac and in a phone's drawer alike: there only while
               // something does.
@@ -306,30 +318,7 @@ class Sidebar extends StatelessWidget {
                     ),
                   ),
                 ),
-                trailing: [
-                  if (!phone) ...[
-                    _QuietPlus(
-                      tip: 'Search Sidebar',
-                      onTap: SidebarFind.show,
-                      glyph: (color) => ExtensionGlyph(
-                        icon: 'search',
-                        name: 'Search',
-                        color: color,
-                      ),
-                    ),
-                    // By touch, apart enough that each keeps a finger's
-                    // target of its own, grown with the text.
-                    SizedBox(
-                      width: touchFirst(context)
-                          ? math.max(
-                              Space.xs,
-                              Touch.target - 20 * _growth(context, 16),
-                            )
-                          : Space.xs,
-                    ),
-                  ],
-                  const _ProjectsAdd(),
-                ],
+                trailing: [const _ProjectsAdd()],
               ),
             );
             final chatsWaiting = chats.fold(
@@ -356,7 +345,44 @@ class Sidebar extends StatelessWidget {
                 ],
               ),
             );
+            // The person's groups, where this Claktory has a rooms host.
+            final rooms = roomsOf(backend);
+            final groupsHeading = rooms == null
+                ? null
+                : _GroupsHeading(rooms: rooms);
+            final groupRows = rooms == null
+                ? null
+                : [_Groups(rooms: rooms, page: page)];
             const inset = EdgeInsets.symmetric(horizontal: Space.s);
+            // Given only the message app: the sidebar is Groups alone.
+            if (rooms != null && messageAppOnlyFor(backend)) {
+              final groups = <Widget>[groupsHeading!, ...groupRows!];
+              if (phone) {
+                return CustomScrollView(
+                  slivers: [
+                    SliverPadding(
+                      padding: inset,
+                      sliver: SliverList.list(children: groups),
+                    ),
+                  ],
+                );
+              }
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const TitleSpace(),
+                  Expanded(
+                    child: ListView(padding: inset, children: groups),
+                  ),
+                  _Footer(
+                    workspace: workspace,
+                    connected: backend.connected.value,
+                    canAddProvider: _canAddProvider(backend, workspace),
+                    page: page,
+                  ),
+                ],
+              );
+            }
             if (phone) {
               // One list, as iOS has it: each section's heading stays at
               // the top while its section is in view.
@@ -376,6 +402,8 @@ class Sidebar extends StatelessWidget {
                     chatsHeading,
                     workspace.chatsCollapsed ? null : [chatRows],
                   ),
+                  if (groupsHeading != null)
+                    _phoneSection(context, groupsHeading, groupRows),
                   SliverPadding(
                     padding: const EdgeInsets.fromLTRB(
                       Space.s,
@@ -402,32 +430,17 @@ class Sidebar extends StatelessWidget {
                   child: FocusTraversalGroup(
                     child: LayoutBuilder(
                       builder: (context, box) {
-                        // Searching: the field where the Projects heading
-                        // was, and once it has words, what they find in
-                        // place of the projects and chats.
-                        final finding = SidebarFind.open.value;
-                        final words = SidebarFind.words.text.trim();
-                        if (finding && words.isNotEmpty) {
-                          return _Sections(
-                            height: box.maxHeight,
-                            top: top,
-                            projectsHeading: const _FindField(),
-                            projects: _foundRows(context, words),
-                            chatsHeading: const SizedBox.shrink(),
-                            chats: null,
-                          );
-                        }
                         return _Sections(
                           height: box.maxHeight,
                           top: top,
-                          projectsHeading: finding
-                              ? const _FindField()
-                              : projectsHeading,
+                          projectsHeading: projectsHeading,
                           projects: workspace.projectsCollapsed
                               ? null
                               : projects,
                           chatsHeading: chatsHeading,
                           chats: workspace.chatsCollapsed ? null : [chatRows],
+                          groupsHeading: groupsHeading,
+                          groups: groupRows,
                         );
                       },
                     ),
@@ -456,8 +469,7 @@ class Sidebar extends StatelessWidget {
 /// ⌘1 to ⌘9 open the pins' conversations in order, as Messages does its
 /// pinned conversations: wherever the keys are, a field's or nothing's,
 /// but not under a dialog or a page opened over the window. ⌘Z undoes a
-/// move in the sidebar while it's offered; ⌘, opens Settings; ⌥⌘F the
-/// sidebar's search.
+/// move in the sidebar while it's offered; ⌘, opens Settings.
 class _PinKeys extends StatefulWidget {
   const _PinKeys({required this.child});
 
@@ -495,17 +507,6 @@ class _PinKeysState extends State<_PinKeys> {
   bool _key(KeyEvent event) {
     if (event is! KeyDownEvent) return false;
     final keys = HardwareKeyboard.instance;
-    // ⌥⌘F: the sidebar's search, Mail's key for its own.
-    if (keys.isMetaPressed &&
-        keys.isAltPressed &&
-        !keys.isShiftPressed &&
-        !keys.isControlPressed &&
-        event.logicalKey == LogicalKeyboardKey.keyF) {
-      if (!mounted || modalOpen) return false;
-      if (ModalRoute.of(context)?.isCurrent == false) return false;
-      SidebarFind.show();
-      return true;
-    }
     if (!keys.isMetaPressed ||
         keys.isShiftPressed ||
         keys.isAltPressed ||
@@ -570,6 +571,71 @@ void _selectAgent(BuildContext context, Agent agent, {bool reach = false}) {
   _toConversation(context);
 }
 
+/// Opens what Search found, as Return or a tap on it does: an agent's
+/// conversation, the agent revealed and selected in the tree, a project
+/// shown open in the tree, a pipe, a chat, an app's view, or Settings at
+/// the row a result names. An agent's or a chat's message box takes the
+/// cursor where [focusComposer] says, by default where a keyboard is
+/// (a computer, an iPad with one attached), so a touch screen's keyboard
+/// doesn't jump up. Nothing is sent.
+void openFound(BuildContext context, Found found, {bool? focusComposer}) {
+  final scope = AppScope.scope(context);
+  final focus =
+      focusComposer ?? (!touchFirst(context) || hardwareKeyboard.value);
+  switch (found.item) {
+    case final Agent agent:
+      _revealAgent(context, agent);
+      _selectAgent(context, agent);
+      if (focus) scope.drafts.focusBox(agent.id);
+    case final Project project:
+      _showProject(context, project);
+    case final Pipe pipe:
+      _selectPipe(context, pipe);
+    case final Chat chat:
+      openChat(context, chat);
+      if (focus) scope.drafts.focusBox('chat:${chat.id}');
+      _toConversation(context);
+    case final AppInfo app:
+      openApp(context, app, found.id.split('/').last);
+    case _ when found.kind == FoundKind.settings:
+      AppScope.openSettingsAt(context, found.section, setting: found.setting);
+  }
+}
+
+/// [agent]'s place in the tree, opened: out of a focused project it
+/// isn't in, its project, its group and the Projects section unfolded.
+void _revealAgent(BuildContext context, Agent agent) {
+  final backend = AppScope.of(context);
+  final workspace = backend.workspace.workspace;
+  final focused = workspace.focusedProjectId;
+  final pinned = pinnedAgents(workspace).any((pin) => pin.id == agent.id);
+  if (focused.isNotEmpty &&
+      agent.projectId != focused &&
+      agent.projectId.isNotEmpty &&
+      !pinned) {
+    fireAndLog(backend.focusProject(''));
+  }
+  if (projectById(workspace, agent.projectId) case final project?) {
+    _unfold(backend, workspace, project);
+  }
+}
+
+/// Unfolds the Projects section, [project]'s group and [project].
+void _unfold(Backend backend, Workspace workspace, Project project) {
+  if (workspace.projectsCollapsed) {
+    fireAndLog(
+      backend.updateSettings(UpdateSettings(projectsCollapsed: false)),
+    );
+  }
+  final group = projectGroupOf(workspace, project);
+  if (group != null && group.collapsed) {
+    fireAndLog(backend.setProjectGroupCollapsed(group.id, false));
+  }
+  if (project.collapsed) {
+    fireAndLog(backend.setProjectCollapsed(project.id, false));
+  }
+}
+
 /// Opens [pipe] in place of the conversation, as [_selectAgent] does an
 /// agent's.
 void _selectPipe(BuildContext context, Pipe pipe) {
@@ -622,6 +688,8 @@ class _Sections extends StatefulWidget {
     required this.projects,
     required this.chatsHeading,
     required this.chats,
+    this.groupsHeading,
+    this.groups,
   });
 
   final double height;
@@ -630,6 +698,10 @@ class _Sections extends StatefulWidget {
   final List<Widget>? projects;
   final Widget chatsHeading;
   final List<Widget>? chats;
+
+  /// Groups under Chats, where this Claktory has a rooms host.
+  final Widget? groupsHeading;
+  final List<Widget>? groups;
 
   @override
   State<_Sections> createState() => _SectionsState();
@@ -764,6 +836,7 @@ class _SectionsState extends State<_Sections> {
           ),
           for (final row in chats ?? const <Widget>[])
             Padding(padding: _inset, child: row),
+          ..._groupsTail(),
         ],
       );
     }
@@ -815,6 +888,7 @@ class _SectionsState extends State<_Sections> {
               ),
               child: list(chats, bottom: Space.m),
             ),
+          ..._groupsTail(),
         ],
       );
     }
@@ -846,9 +920,24 @@ class _SectionsState extends State<_Sections> {
               ),
               child: list(chats, bottom: Space.m),
             ),
+        ..._groupsTail(),
       ],
     );
   }
+
+  /// Groups' heading and rows, under Chats.
+  List<Widget> _groupsTail() => [
+    if (widget.groupsHeading case final heading?)
+      Padding(
+        padding: _inset.copyWith(top: Space.s),
+        child: heading,
+      ),
+    for (final row in widget.groups ?? const <Widget>[])
+      Padding(
+        padding: _inset.copyWith(bottom: Space.s),
+        child: row,
+      ),
+  ];
 }
 
 /// Whether the top group (Rivet and the pins) stays put above the
@@ -1803,7 +1892,7 @@ class _ComputerBox extends StatelessWidget {
     final palette = Palette.of(context);
     final type = TypeScale.of(context);
     final phone = touchFirst(context);
-    final connected = computerConnected(computer);
+    final says = computerBoxSays(computer);
     final state = computerBoxState(computer);
     final name = computerName(computer);
     return Container(
@@ -1835,11 +1924,11 @@ class _ComputerBox extends StatelessWidget {
                 final stateText = Text(
                   state,
                   style: type.caption.copyWith(
-                    color: connected
-                        ? palette.textFaint
-                        : computer.state == ComputerState.COMPUTER_STATE_OFFLINE
-                        ? palette.danger
-                        : palette.textMuted,
+                    color: switch (says) {
+                      ComputerBox.connected => palette.textFaint,
+                      ComputerBox.offline => palette.danger,
+                      _ => palette.textMuted,
+                    },
                   ),
                 );
                 return Row(
@@ -6739,268 +6828,45 @@ class SidebarSearch extends StatelessWidget {
   }
 }
 
-/// The sidebar's search on a Mac and an iPad: its magnifier in the
-/// Projects heading, or ⌥⌘F, puts a field where the heading was; what it
-/// finds shows under it in place of the projects and chats, and Esc or
-/// emptying it brings the tree back as it was, its folds untouched. One for
-/// the window, as its find bar is. A phone's drawer has its own field.
-abstract final class SidebarFind {
-  /// Whether the field shows.
-  static final open = ValueNotifier(false);
-
-  /// The words in it.
-  static final words = TextEditingController();
-
-  static final focus = FocusNode(debugLabel: 'Search Sidebar');
-
-  /// Puts the field in sight with the keys in it.
-  static void show() {
-    open.value = true;
-    SchedulerBinding.instance.addPostFrameCallback((_) {
-      if (open.value) focus.requestFocus();
-    });
-  }
-
-  /// Takes the field away, and its words.
-  static void close() {
-    open.value = false;
-    words.clear();
-    focus.unfocus();
-  }
-}
-
-/// What [words] finds, in the order a search lists it: agents by name or
-/// role, projects by name, pipes by name or liaison, chats by title, each
-/// in the sidebar's order.
-({
-  List<Agent> agents,
-  List<Project> projects,
-  List<Pipe> pipes,
-  List<Chat> chats,
-})
-sidebarFound(Workspace workspace, String words) {
-  final wanted = words.trim().toLowerCase();
-  bool has(String text) => text.toLowerCase().contains(wanted);
-  return (
-    agents: [
-      for (final agent in workspace.agents)
-        if (agent.pipeId.isEmpty &&
-            archivedProjectOf(workspace, agent) == null &&
-            (has(agent.name) || has(agent.role)))
-          agent,
-    ],
-    projects: [
-      for (final project in workspace.projects)
-        if (!project.archived && has(project.name)) project,
-    ],
-    pipes: [
-      for (final pipe in workspace.pipes)
-        if (has(pipe.name) || has(pipeLiaison(workspace, pipe)?.name ?? ''))
-          pipe,
-    ],
-    chats: [
-      for (final chat in chatsNewestFirst(workspace))
-        if (has(chatTitle(chat))) chat,
-    ],
-  );
-}
+/// A found agent's or pipe's menu, as its row in the tree has: at a
+/// pointer's [at], or by touch as a sheet. Null for what has none.
+Future<void> Function(Offset? at)? foundMenu(
+  BuildContext context,
+  Found found,
+) => switch (found.item) {
+  final Agent agent => (at) => _agentMenu(
+    context,
+    agent,
+    pinRow: false,
+    at: at,
+  ),
+  final Pipe pipe => (_) => pipeGroupActions(context, pipe),
+  _ => null,
+};
 
 /// Where [project] lives, for a search's line: its group, then its name
 /// ("Clients › Acme"); its name alone outside any group.
 String _projectPath(Workspace workspace, Project project) =>
     [?projectGroupOf(workspace, project)?.name, project.name].join(' › ');
 
-/// Opens what a search found first, as a tap on it would: Return in the
-/// field.
-void _openFirstFound(BuildContext context, String words) {
-  final workspace = AppScope.of(context).workspace.workspace;
-  final found = sidebarFound(workspace, words);
-  if (found.agents.firstOrNull case final agent?) {
-    _selectAgent(context, agent);
-  } else if (found.projects.firstOrNull case final project?) {
-    _showProject(context, project);
-  } else if (found.pipes.firstOrNull case final pipe?) {
-    _selectPipe(context, pipe);
-  } else if (found.chats.firstOrNull case final chat?) {
-    openChat(context, chat);
-  } else {
-    return;
-  }
-  SidebarFind.close();
-}
-
 /// A project found by a search: the tree back, with it and its group
 /// open.
 void _showProject(BuildContext context, Project project) {
   final backend = AppScope.of(context);
   final workspace = backend.workspace.workspace;
-  SidebarFind.close();
-  if (workspace.projectsCollapsed) {
-    fireAndLog(
-      backend.updateSettings(UpdateSettings(projectsCollapsed: false)),
-    );
+  final focused = workspace.focusedProjectId;
+  if (focused.isNotEmpty && focused != project.id) {
+    fireAndLog(backend.focusProject(''));
   }
-  final group = projectGroupOf(workspace, project);
-  if (group != null && group.collapsed) {
-    fireAndLog(backend.setProjectGroupCollapsed(group.id, false));
-  }
-  if (project.collapsed) {
-    fireAndLog(backend.setProjectCollapsed(project.id, false));
-  }
-}
-
-/// The search's field, where the Projects heading was: the magnifier, the
-/// words, and a way out (Esc, or its ✕). Return opens what it found first.
-class _FindField extends StatelessWidget {
-  const _FindField();
-
-  @override
-  Widget build(BuildContext context) {
-    return CallbackShortcuts(
-      bindings: {
-        const SingleActivator(LogicalKeyboardKey.escape): SidebarFind.close,
-      },
-      child: Padding(
-        padding: const EdgeInsets.only(bottom: Space.xs),
-        child: Row(
-          children: [
-            Expanded(
-              child: TextField(
-                controller: SidebarFind.words,
-                focusNode: SidebarFind.focus,
-                placeholder: 'Search agents and projects',
-                semanticsLabel: 'Search Sidebar',
-                textInputAction: TextInputAction.search,
-                onSubmitted: (words) => _openFirstFound(context, words),
-              ),
-            ),
-            const SizedBox(width: Space.xs),
-            _QuietPlus(
-              tip: 'Close search',
-              onTap: SidebarFind.close,
-              glyph: (color) =>
-                  ExtensionGlyph(icon: 'x', name: '×', color: color),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-/// What the sidebar's search found, under its field: Agents, Projects,
-/// then Pipes and Chats when they match, each under a small heading, each
-/// saying where it lives; or that nothing matches.
-List<Widget> _foundRows(BuildContext context, String words) {
-  final palette = Palette.of(context);
-  final type = TypeScale.of(context);
-  final workspace = AppScope.of(context).workspace.workspace;
-  final found = sidebarFound(workspace, words);
-  Widget heading(String label) => Padding(
-    padding: const EdgeInsets.fromLTRB(Space.s, Space.s, Space.s, Space.xs),
-    child: Semantics(
-      header: true,
-      child: Text(
-        label,
-        style: type.caption.copyWith(
-          color: palette.textFaint,
-          fontWeight: FontWeight.w500,
-        ),
-      ),
-    ),
-  );
-  if (found.agents.isEmpty &&
-      found.projects.isEmpty &&
-      found.pipes.isEmpty &&
-      found.chats.isEmpty) {
-    return [
-      Padding(
-        padding: const EdgeInsets.all(Space.s),
-        child: Text(
-          'No agents or projects match.',
-          style: type.body.copyWith(color: palette.textMuted),
-        ),
-      ),
-    ];
-  }
-  return [
-    if (found.agents.isNotEmpty) ...[
-      heading('Agents'),
-      for (final agent in found.agents) _FlatRow(item: agent, project: true),
-    ],
-    if (found.projects.isNotEmpty) ...[
-      heading('Projects'),
-      for (final project in found.projects)
-        _FoundProject(project: project, workspace: workspace),
-    ],
-    if (found.pipes.isNotEmpty) ...[
-      heading('Pipes'),
-      for (final pipe in found.pipes) _FlatRow(item: pipe, project: true),
-    ],
-    if (found.chats.isNotEmpty) ...[
-      heading('Chats'),
-      for (final chat in found.chats)
-        _ChatRow(
-          key: ValueKey('chat-row/${chat.id}'),
-          chat: chat,
-          selected: false,
-        ),
-    ],
-  ];
-}
-
-/// A project a search found: its folder glyph and name, its group under
-/// it. A tap brings the tree back with it open.
-class _FoundProject extends StatelessWidget {
-  const _FoundProject({required this.project, required this.workspace});
-
-  final Project project;
-  final Workspace workspace;
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = Palette.of(context);
-    final group = projectGroupOf(workspace, project);
-    return _Row(
-      key: ValueKey('found-project/${project.id}'),
-      height: group == null ? 28 : 40,
-      onTap: () => _showProject(context, project),
-      builder: (context, hovered) => Row(
-        children: [
-          SizedBox(
-            width: Space.l + 2,
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: FolderGlyph(color: palette.text),
-            ),
-          ),
-          Expanded(
-            child: group == null
-                ? Text(
-                    project.name,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TypeScale.of(context).body
-                        .copyWith(color: palette.text),
-                  )
-                : _NameOverRole(
-                    name: project.name,
-                    role: group.name,
-                    style: TypeScale.of(context).body
-                        .copyWith(color: palette.text),
-                    roleColor: palette.textMuted,
-                  ),
-          ),
-        ],
-      ),
-    );
-  }
+  _unfold(backend, workspace, project);
 }
 
 /// An agent or a pipe on a row of its own, outside the tree (a search):
 /// its character or portal, its name over its role or status (and with
-/// [project], its project's name), and what waits. A tap opens it.
-class _FlatRow extends StatelessWidget {
+/// [project], its project's name), and what waits. A tap opens it; a right
+/// click, the menu key or a touch and hold, its menu, as its row in the
+/// tree has.
+class _FlatRow extends StatefulWidget {
   const _FlatRow({required this.item, this.project = false});
 
   /// An [Agent] or a [Pipe].
@@ -7008,16 +6874,42 @@ class _FlatRow extends StatelessWidget {
   final bool project;
 
   @override
+  State<_FlatRow> createState() => _FlatRowState();
+}
+
+class _FlatRowState extends State<_FlatRow> {
+  Offset? _downAt;
+  PointerDeviceKind? _downKind;
+
+  /// Where a right click's menu opens: at the pointer; a finger's, by the
+  /// row.
+  Offset? get _menuAt =>
+      _downKind == PointerDeviceKind.touch ||
+          _downKind == PointerDeviceKind.stylus
+      ? null
+      : _downAt;
+
+  /// From the keyboard, under the row's start, as a menu bar's would.
+  Offset? get _keyMenuAt {
+    final box = context.findRenderObject();
+    return box is RenderBox && box.hasSize
+        ? box.localToGlobal(Offset(Space.l, box.size.height))
+        : null;
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final project = widget.project;
     final palette = Palette.of(context);
     final workspace = AppScope.of(context).workspace.workspace;
-    final item = this.item;
+    final item = widget.item;
     final String name;
     final String line;
     final String projectId;
     final int waiting;
     final Widget glyph;
     final VoidCallback onTap;
+    final void Function(Offset? at) menu;
     var waits = false;
     if (item is Pipe) {
       name = item.name;
@@ -7030,6 +6922,7 @@ class _FlatRow extends StatelessWidget {
             : pipeColor,
       );
       onTap = () => _selectPipe(context, item);
+      menu = (_) => unawaited(pipeGroupActions(context, item));
     } else {
       final agent = item as Agent;
       name = agent.name;
@@ -7044,6 +6937,8 @@ class _FlatRow extends StatelessWidget {
         live: true,
       );
       onTap = () => _selectAgent(context, agent);
+      menu = (at) =>
+          unawaited(_agentMenu(context, agent, pinRow: false, at: at));
     }
     final where = project && projectId.isNotEmpty
         ? switch (projectById(workspace, projectId)) {
@@ -7052,10 +6947,12 @@ class _FlatRow extends StatelessWidget {
           }
         : '';
     final under = [line, where].where((part) => part.isNotEmpty).join(' · ');
-    return _Row(
+    final row = _Row(
       key: ValueKey(item is Pipe ? 'pipe/${item.id}' : (item as Agent).id),
       height: 40,
       onTap: onTap,
+      onSecondaryTap: () => menu(_menuAt),
+      onMenuKey: () => menu(_keyMenuAt),
       builder: (context, hovered) => Row(
         children: [
           Padding(
@@ -7080,6 +6977,13 @@ class _FlatRow extends StatelessWidget {
           if (waiting > 0) _needsYou(waitingLabel(name, waiting), waiting),
         ],
       ),
+    );
+    return Listener(
+      onPointerDown: (event) {
+        _downAt = event.position;
+        _downKind = event.kind;
+      },
+      child: row,
     );
   }
 }
@@ -7957,5 +7861,159 @@ class _HoldPointerState extends MultiDragPointerState {
     _timer?.cancel();
     _timer = null;
     super.dispose();
+  }
+}
+
+/// Groups' heading, styled as Chats': its name, and New group's "+" for
+/// those who may make one. A tap opens every group.
+class _GroupsHeading extends StatelessWidget {
+  const _GroupsHeading({required this.rooms});
+
+  final Rooms rooms;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: rooms,
+    builder: (context, _) => _SectionHeading(
+      label: 'Groups',
+      open: true,
+      count: rooms.rooms.length,
+      waiting: 0,
+      onToggle: () => openGroups(context, rooms),
+      trailing: [
+        if (rooms.mayCreate)
+          _QuietPlus(
+            tip: 'New group',
+            onTap: () => unawaited(newGroup(context, rooms)),
+          ),
+      ],
+    ),
+  );
+}
+
+/// The person's groups, the latest first, each a row as a chat's: the
+/// people glyph and its name, bold with how many are new while something
+/// is. With none, what's to come.
+class _Groups extends StatelessWidget {
+  const _Groups({required this.rooms, required this.page});
+
+  final Rooms rooms;
+  final AppPage page;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: Listenable.merge([rooms, openRoomOf(rooms)]),
+    builder: (context, _) {
+      final palette = Palette.of(context);
+      final open = page == AppPage.messages ? openRoomOf(rooms).value : null;
+      if (rooms.loaded && rooms.rooms.isEmpty || rooms.problem != null) {
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(Space.s, 2, Space.s, Space.xs),
+          child: Text(
+            rooms.problem != null && !rooms.loaded
+                ? groupsProblemText(rooms, rooms.problem!)
+                : rooms.rooms.isEmpty
+                ? noGroupsText(rooms)
+                : groupsProblemText(rooms, rooms.problem!),
+            style: TypeScale.of(context).caption
+                .copyWith(color: palette.textFaint),
+          ),
+        );
+      }
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (final room in rooms.rooms)
+            _GroupRow(
+              key: ValueKey('room-row:${room.id}'),
+              rooms: rooms,
+              room: room,
+              selected: room.id == open,
+            ),
+        ],
+      );
+    },
+  );
+}
+
+class _GroupRow extends StatelessWidget {
+  const _GroupRow({
+    super.key,
+    required this.rooms,
+    required this.room,
+    required this.selected,
+  });
+
+  final Rooms rooms;
+  final RoomSummary room;
+  final bool selected;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final type = TypeScale.of(context);
+    final title = rooms.title(room);
+    final unread = room.unread;
+    return Semantics(
+      container: true,
+      button: true,
+      label: groupRowLabel(title, unread),
+      selected: selected,
+      excludeSemantics: true,
+      onTap: () => openRoom(context, rooms, room.id),
+      child: _Row(
+        selected: selected,
+        onTap: () => openRoom(context, rooms, room.id),
+        builder: (context, hovered) => Row(
+          children: [
+            Padding(
+              padding: const EdgeInsets.only(right: Space.s - 2),
+              child: SizedBox.square(
+                dimension: touchFirst(context) ? _phoneAvatar(context) : 24,
+                child: Center(
+                  child: _grown(
+                    context,
+                    ExtensionGlyph(
+                      icon: 'users',
+                      name: '',
+                      color: selected || hovered
+                          ? palette.textMuted
+                          : palette.textFaint,
+                      size: 16,
+                    ),
+                    size: 16,
+                  ),
+                ),
+              ),
+            ),
+            Expanded(
+              child: Text(
+                nameInText(title),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: type.body.copyWith(
+                  color: selected || hovered || unread > 0
+                      ? palette.text
+                      : palette.textMuted,
+                  fontWeight: unread > 0
+                      ? FontWeight.w600
+                      : selected
+                      ? FontWeight.w500
+                      : FontWeight.w400,
+                ),
+              ),
+            ),
+            if (unread > 0)
+              Padding(
+                padding: const EdgeInsets.only(left: Space.s, right: Space.xs),
+                child: Text(
+                  unread > 99 ? '99+' : '$unread',
+                  style: type.caption.copyWith(color: palette.textMuted),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
   }
 }

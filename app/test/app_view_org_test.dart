@@ -2,10 +2,11 @@
 // or a menu option that destroys something asks first, in Claktory's own
 // words naming the app; a state's tag; a value with the app's copy button.
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:factory_app/app_views/app_view.dart';
 import 'package:factory_app/app_views/tag.dart';
-import 'package:factory_app/controls.dart' show Toggle;
+import 'package:factory_app/controls.dart' show TextField, Toggle;
 import 'package:factory_app/app_views/transport.dart';
 import 'package:factory_app/identity.dart';
 import 'package:factory_app/mobile/metrics.dart' show Touch;
@@ -835,6 +836,66 @@ void main() {
           tester.getRect(find.text('One')).top,
       greaterThanOrEqualTo(Touch.row + 1),
     );
+  });
+
+  List<Map<String, Object?>> addForm() => [
+    {
+      'id': 'root',
+      'component': 'Row',
+      'children': ['email', 'add'],
+    },
+    {
+      'id': 'email',
+      'component': 'TextField',
+      'label': 'Email',
+      'value': {'@path': '/email'},
+    },
+    {
+      'id': 'add',
+      'component': 'Button',
+      'child': 'add_t',
+      'action': _event('add'),
+    },
+    {'id': 'add_t', 'component': 'Text', 'text': 'Add person'},
+  ];
+
+  testWidgets("a field's Button sits beside its box, centred on it, the "
+      "field's note under both", (tester) async {
+    _on(TargetPlatform.macOS);
+    await _show(tester, addForm(), data: {'email': ''});
+    final box = tester.getRect(find.byType(TextField));
+    final button = tester.getRect(find.text('Add person'));
+    expect(button.center.dy, moreOrLessEquals(box.center.dy, epsilon: 1));
+    expect(button.left, greaterThan(box.right));
+    final note = tester.getRect(find.text('Org gets what you type here.'));
+    expect(note.top, greaterThanOrEqualTo(box.bottom));
+  });
+
+  testWidgets('on a phone, typing in a field keeps its note and the Button '
+      'under it in sight above the keyboard', (tester) async {
+    _on(TargetPlatform.iOS);
+    for (final scale in [1.0, 2.0]) {
+      tester.platformDispatcher.textScaleFactorTestValue = scale;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await tester.pumpWidget(const SizedBox());
+      await _show(
+        tester,
+        addForm(),
+        size: const Size(390, 844),
+        data: {'email': ''},
+      );
+      final field = tester.widget<TextField>(find.byType(TextField));
+      final box = tester.getRect(find.byType(TextField));
+      final last = [
+        tester.getRect(find.text('Add person')).bottom,
+        tester.getRect(find.text('Org gets what you type here.')).bottom,
+      ].reduce(math.max);
+      expect(
+        field.scrollPadding.bottom,
+        greaterThanOrEqualTo(last - box.bottom + Space.s),
+        reason: 'at ${scale}x',
+      );
+    }
   });
 
   testWidgets('copy on a touch screen also offers the share sheet', (

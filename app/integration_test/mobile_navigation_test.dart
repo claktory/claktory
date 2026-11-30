@@ -37,6 +37,10 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 
+/// The way to the code's field: from the first screen, then from the
+/// camera's screen when there's one.
+final _pasteWay = RegExp(r'^(Scan or paste a code|Paste code instead)$');
+
 const _code = String.fromEnvironment('PAIRING_CODE');
 
 /// With REPORT set (a file on the Mac, as the Simulator shares its disk),
@@ -281,8 +285,8 @@ void main() {
         isNotEmpty,
         reason: 'nothing paired: pass --dart-define=PAIRING_CODE=…',
       );
-      if (find.text('Paste code instead').evaluate().isNotEmpty) {
-        await tester.tap(find.text('Paste code instead'));
+      if (find.textContaining(_pasteWay).evaluate().isNotEmpty) {
+        await tester.tap(find.textContaining(_pasteWay));
         await settle();
       }
       await tester.enterText(find.byType(EditableText), _code);

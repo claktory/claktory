@@ -23,6 +23,10 @@ fn main() -> Result<(), BuildError> {
         .btree_map(["."])
         .boxed(".factory.v1.ServerMessage.body.workspace")
         .boxed(".factory.v1.ServerMessage.body.workspace_patch")
+        // An entry is the largest of the rest by far: inline, it would make
+        // every server message on a connection's stack as large.
+        .boxed(".factory.v1.ServerMessage.body.entry")
+        .boxed(".factory.v1.ServerMessage.body.chat_entry")
         .compile_fds(descriptors)?;
     Ok(())
 }

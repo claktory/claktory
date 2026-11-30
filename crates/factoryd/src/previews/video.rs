@@ -75,6 +75,14 @@ static MAKING: Mutex<Making> = Mutex::new(Making { making: Vec::new(), person: f
 const STOPPED: &str = "stopped for one someone is waiting for";
 /// How many times one made ahead is started again after it stopped.
 const RESTARTS: usize = 5;
+/// Tests that make previews take turns: a person's preview in one stops
+/// what another made ahead (`MAKING` is the whole process's).
+#[cfg(test)]
+pub(crate) fn test_turn() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Wakes those waiting for `MAKING` to change.
 static TURNS: Condvar = Condvar::new();
 
@@ -147,7 +155,7 @@ impl Drop for Turn {
     }
 }
 
-pub(super) fn is_video(mime: &str) -> bool {
+pub(crate) fn is_video(mime: &str) -> bool {
     matches!(mime, "video/mp4" | "video/quicktime")
 }
 
@@ -298,6 +306,278 @@ fn worth_it(path: &Path, size: u64) -> bool {
     }
 }
 
+/// A video to make a still of (ReadFile.still).
+pub(crate) struct Video<'a> {
+    /// Where it is here, for the maker to read; None for a worker's,
+    /// read only from the file it opened and checked (`open`).
+    pub here: Option<&'a Path>,
+    /// Opens it again, from its start.
+    pub open: &'a dyn Fn() -> std::io::Result<std::fs::File>,
+    /// Its path, as the answer has it.
+    pub path: &'a str,
+    /// The whole file's SHA-256, as read.
+    pub sha: &'a str,
+    pub mime: &'a str,
+    pub size: u64,
+    pub modified_ms: i64,
+    /// Its SHA-256 now, to keep only what was made of the version read.
+    pub sha_now: &'a dyn Fn() -> Option<String>,
+}
+
+/// The box a still fits when the read gives no screen.
+const STILL_SCREEN: Screen = Screen { short: 1080, long: 1920 };
+/// How long making a still may take, at most.
+const STILL_MOST: Duration = Duration::from_secs(60);
+/// The biggest still kept: one fitting the biggest screen is well under it.
+const STILL_BYTES_MOST: u64 = 8 << 20;
+/// One still is made at a time, apart from previews (each takes about a
+/// second, and a person's needn't wait for a preview being made): a second
+/// ask for the same one then finds it kept.
+static STILLS: Mutex<()> = Mutex::new(());
+
+/// ReadFile.still of a video: a JPEG of its picture 0.1 s in, fitting
+/// `width` x `height` (`STILL_SCREEN` when 0), made now if it isn't kept;
+/// FILE_PREVIEW_UNAVAILABLE, without data, when nothing here can make one
+/// or the video is damaged.
+pub(crate) fn still(data: &Path, video: &Video, width: u32, height: u32) -> v1::FileContent {
+    still_with(data, video, Screen::of(width, height).unwrap_or(STILL_SCREEN), maker)
+}
+
+/// `still`, with `maker` saying what makes stills here.
+fn still_with(data: &Path, video: &Video, screen: Screen, maker: impl FnOnce() -> Option<Maker>) -> v1::FileContent {
+    let unavailable = || v1::FileContent {
+        path: video.path.to_owned(),
+        mime: video.mime.to_owned(),
+        size: video.size,
+        modified_ms: video.modified_ms,
+        sha256: video.sha.to_owned(),
+        preview: v1::FilePreview::Unavailable.into(),
+        ..v1::FileContent::default()
+    };
+    let hex = video.sha.len() == 64 && video.sha.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if !hex {
+        return unavailable();
+    }
+    let file = still_file(data, video.sha, screen);
+    let header = match super::header_of(&file) {
+        Some(header) => header,
+        None => {
+            let Some(maker) = maker() else { return unavailable() };
+            match make_still(data, video, screen, &maker, Asker::Person) {
+                Ok(header) => header,
+                Err(why) => {
+                    tracing::info!("no still of {}: {why}", video.path);
+                    return unavailable();
+                }
+            }
+        }
+    };
+    super::touch(&file);
+    let Some((jpeg, size)) = super::range(&file, 0, STILL_BYTES_MOST) else { return unavailable() };
+    let seconds = (video.open)().ok().and_then(|mut open| seconds_of(&mut open));
+    v1::FileContent {
+        path: video.path.to_owned(),
+        mime: "image/jpeg".to_owned(),
+        size,
+        data: jpeg,
+        modified_ms: video.modified_ms,
+        sha256: video.sha.to_owned(),
+        preview: v1::FilePreview::Made.into(),
+        pixel_width: header.width,
+        pixel_height: header.height,
+        original_size: video.size,
+        original_pixel_width: header.original_width,
+        original_pixel_height: header.original_height,
+        duration_ms: seconds.map_or(0, |seconds| (seconds * 1000.0).round() as u64),
+        ..v1::FileContent::default()
+    }
+}
+
+/// An agent showed a video: its stills for `screens`, made now, however
+/// long it is.
+pub(super) fn stills_ahead(data: &Path, path: &Path, start: &v1::FileContent, sha: &str, screens: &[Screen]) {
+    let todo: Vec<Screen> = screens.iter().copied().filter(|screen| super::header_of(&still_file(data, sha, *screen)).is_none()).collect();
+    if todo.is_empty() {
+        return;
+    }
+    let Some(maker) = maker() else { return };
+    let open = || std::fs::File::open(path);
+    let sha_now = || viewer::whole_sha256(path).ok();
+    let video = Video {
+        here: Some(path),
+        open: &open,
+        path: &start.path,
+        sha,
+        mime: &start.mime,
+        size: start.size,
+        modified_ms: start.modified_ms,
+        sha_now: &sha_now,
+    };
+    for screen in todo {
+        if let Err(why) = make_still(data, &video, screen, &maker, Asker::Ahead) {
+            tracing::info!("no still of {}: {why}", path.display());
+            return;
+        }
+    }
+}
+
+/// Where the still of version `sha` for `screen` is kept, beside the
+/// previews: its header, then its JPEG.
+fn still_file(data: &Path, sha: &str, screen: Screen) -> PathBuf {
+    data.join(super::FOLDER).join(format!("{sha}-{}{}", screen.name(), super::STILL))
+}
+
+/// Makes and keeps the still of `video` for `screen`, for `asker`; its
+/// header. Kept only as the version read: one that changed meanwhile has
+/// none.
+fn make_still(data: &Path, video: &Video, screen: Screen, maker: &Maker, asker: Asker) -> Result<Header, String> {
+    let file = still_file(data, video.sha, screen);
+    let _one = STILLS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(header) = super::header_of(&file) {
+        return Ok(header);
+    }
+    let folder = data.join(super::FOLDER);
+    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+    let job = super::Job::new(&folder).map_err(|error| error.to_string())?;
+    let made = job.file("still.jpg");
+    // What the maker reads: the video here; a worker's as the file it
+    // opened, which ffmpeg reads as its standard input, or else a copy in
+    // the job's folder (the helper reads only a file it's named).
+    let failed = |error: std::io::Error| error.to_string();
+    let (read, input): (PathBuf, Option<std::fs::File>) = match (video.here, maker) {
+        (Some(here), _) => (here.to_owned(), None),
+        #[cfg(unix)]
+        (None, Maker::Ffmpeg(_)) => (PathBuf::from("/dev/stdin"), Some((video.open)().map_err(failed)?)),
+        (None, _) => {
+            let copy = job.file(if video.mime == "video/quicktime" { "video.mov" } else { "video.mp4" });
+            std::io::copy(&mut (video.open)().map_err(failed)?, &mut std::fs::File::create(&copy).map_err(failed)?).map_err(failed)?;
+            (copy, None)
+        }
+    };
+    // 0.1 s in, past a fade from black; from the start when that finds no
+    // picture (a clip shorter than that).
+    let mut said = String::new();
+    for from in [Some("0.1"), None] {
+        let _ = std::fs::remove_file(&made);
+        let mut command = still_command(maker, &read, &made, screen, from);
+        lower(&mut command, asker);
+        let stdin = match &input {
+            Some(open) => {
+                let mut again = open.try_clone().map_err(failed)?;
+                again.seek(SeekFrom::Start(0)).map_err(failed)?;
+                std::process::Stdio::from(again)
+            }
+            None => std::process::Stdio::null(),
+        };
+        let ran = super::run_with(&mut command, stdin, std::process::Stdio::piped(), STILL_MOST, &|| false)?;
+        if ran.status.success() && std::fs::metadata(&made).is_ok_and(|made| made.len() > 0) {
+            break;
+        }
+        said = format!("{}: {}", ran.status, ran.said.trim());
+        if matches!(maker, Maker::Helper(_)) {
+            break;
+        }
+    }
+    let length = std::fs::metadata(&made).map(|made| made.len()).unwrap_or(0);
+    if length == 0 {
+        return Err(format!("it made no still ({said})"));
+    }
+    if length > STILL_BYTES_MOST {
+        return Err(format!("the still it made has {length} bytes"));
+    }
+    let reader = image::ImageReader::open(&made).and_then(image::ImageReader::with_guessed_format).map_err(|error| error.to_string())?;
+    if reader.format() != Some(image::ImageFormat::Jpeg) {
+        return Err("the still it made isn't a JPEG".to_owned());
+    }
+    let (width, height) = reader.into_dimensions().map_err(|error| error.to_string())?;
+    if width == 0 || height == 0 || width.max(height) > screen.long || width.min(height) > screen.short {
+        return Err(format!("the still it made is {width} x {height}"));
+    }
+    let (original_width, original_height) = (video.open)().ok().and_then(|mut open| picture_size_of(&mut open)).unwrap_or_default();
+    if (video.sha_now)().as_deref() != Some(video.sha) {
+        return Err("it changed while its still was made".to_owned());
+    }
+    let header = Header { width, height, original_width, original_height, pages: 0 };
+    super::keep_file(&folder, &file, &header, Some(&made)).map_err(|error| error.to_string())?;
+    drop(job);
+    Ok(header)
+}
+
+/// The maker's command for a still of `read` into `made`, fitting
+/// `screen`, from `from` seconds in (the start when None).
+fn still_command(maker: &Maker, read: &Path, made: &Path, screen: Screen, from: Option<&str>) -> Command {
+    match maker {
+        Maker::Helper(helper) => {
+            let mut command = Command::new(helper);
+            command.arg("still").arg(read).arg(made).arg(screen.short.to_string()).arg(screen.long.to_string());
+            command
+        }
+        Maker::Ffmpeg(ffmpeg) => {
+            let mut command = Command::new(ffmpeg);
+            let (short, long) = (screen.short, screen.long);
+            // Fits the box the way round the picture is, never larger.
+            let scale = format!(
+                "scale=w='min(iw,if(lte(iw,ih),{short},{long}))':h='min(ih,if(lte(iw,ih),{long},{short}))':force_original_aspect_ratio=decrease"
+            );
+            // Only the file it's given, read as what it was sniffed as, as
+            // for a preview.
+            command.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-protocol_whitelist", "file", "-enable_drefs", "0"]);
+            if let Some(from) = from {
+                command.args(["-ss", from]);
+            }
+            command
+                .args(["-threads", "1", "-f", "mov", "-i"])
+                .arg(read)
+                .args(["-an", "-sn", "-dn", "-frames:v", "1", "-vf", &scale, "-c:v", "mjpeg", "-q:v", "3", "-f", "mjpeg"])
+                .arg(made);
+            limit_memory(&mut command);
+            command
+        }
+    }
+}
+
+/// ffmpeg maps at most `FFMPEG_MEMORY`, on Linux.
+fn limit_memory(command: &mut Command) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: only setrlimit, async-signal-safe, between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                let most = libc::rlimit { rlim_cur: FFMPEG_MEMORY, rlim_max: FFMPEG_MEMORY };
+                if libc::setrlimit(libc::RLIMIT_AS, &most) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = command;
+}
+
+/// One made ahead runs below a person's.
+fn lower(command: &mut Command, asker: Asker) {
+    #[cfg(unix)]
+    if asker == Asker::Ahead {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: only setpriority, a system call, between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                // Below a person's, whose preview may be made beside it.
+                libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+                Ok(())
+            });
+        }
+    }
+    // BELOW_NORMAL_PRIORITY_CLASS on Windows.
+    #[cfg(windows)]
+    if asker == Asker::Ahead {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0000_4000);
+    }
+}
+
 /// Makes and keeps the preview of the video at `path` (version `sha`) for
 /// `screen`, for `asker`; its header. One that isn't smaller than the
 /// original is kept as none needed.
@@ -366,42 +646,11 @@ fn make(data: &Path, path: &Path, sha: &str, size: u64, screen: Screen, maker: &
                     "mp4",
                 ]);
             command.arg(&made);
-            #[cfg(target_os = "linux")]
-            {
-                use std::os::unix::process::CommandExt;
-                // SAFETY: only setrlimit, async-signal-safe, between fork
-                // and exec.
-                unsafe {
-                    command.pre_exec(|| {
-                        let most = libc::rlimit { rlim_cur: FFMPEG_MEMORY, rlim_max: FFMPEG_MEMORY };
-                        if libc::setrlimit(libc::RLIMIT_AS, &most) != 0 {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                        Ok(())
-                    });
-                }
-            }
+            limit_memory(&mut command);
             command
         }
     };
-    #[cfg(unix)]
-    if asker == Asker::Ahead {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: only setpriority, a system call, between fork and exec.
-        unsafe {
-            command.pre_exec(|| {
-                // Below a person's, whose preview may be made beside it.
-                libc::setpriority(libc::PRIO_PROCESS, 0, 10);
-                Ok(())
-            });
-        }
-    }
-    // Below a person's on Windows too: BELOW_NORMAL_PRIORITY_CLASS.
-    #[cfg(windows)]
-    if asker == Asker::Ahead {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0000_4000);
-    }
+    lower(&mut command, asker);
     let stop = || asker == Asker::Ahead && making().stop_ahead;
     let ran = super::run_unless(&mut command, MAKING_MOST, &stop);
     if ran.is_err() && stop() {
@@ -484,10 +733,14 @@ fn movie(file: &mut std::fs::File) -> Option<Atom> {
 
 /// How long a video is, in seconds, from its movie header.
 fn seconds(path: &Path) -> Option<f64> {
-    let mut file = std::fs::File::open(path).ok()?;
-    let movie = movie(&mut file)?;
-    let mvhd = child(&mut file, &movie, b"mvhd")?;
-    let header = contents(&mut file, &mvhd, 32)?;
+    seconds_of(&mut std::fs::File::open(path).ok()?)
+}
+
+/// `seconds`, of a video open.
+fn seconds_of(file: &mut std::fs::File) -> Option<f64> {
+    let movie = movie(file)?;
+    let mvhd = child(file, &movie, b"mvhd")?;
+    let header = contents(file, &mvhd, 32)?;
     let number = |at: usize, wide: bool| -> Option<u64> {
         Some(if wide {
             u64::from_be_bytes(header.get(at..at + 8)?.try_into().ok()?)
@@ -504,10 +757,14 @@ fn seconds(path: &Path) -> Option<f64> {
 /// turned as its track's matrix turns it (a phone's portrait video is
 /// stored 1920 x 1080, turned a quarter).
 fn picture_size(path: &Path) -> Option<(u32, u32)> {
-    let mut file = std::fs::File::open(path).ok()?;
-    let movie = movie(&mut file)?;
-    for track in atoms(&mut file, movie.start, movie.end).into_iter().filter(|atom| &atom.kind == b"trak") {
-        let Some(header) = child(&mut file, &track, b"tkhd").and_then(|atom| contents(&mut file, &atom, 96)) else { continue };
+    picture_size_of(&mut std::fs::File::open(path).ok()?)
+}
+
+/// `picture_size`, of a video open.
+fn picture_size_of(file: &mut std::fs::File) -> Option<(u32, u32)> {
+    let movie = movie(file)?;
+    for track in atoms(file, movie.start, movie.end).into_iter().filter(|atom| &atom.kind == b"trak") {
+        let Some(header) = child(file, &track, b"tkhd").and_then(|atom| contents(file, &atom, 96)) else { continue };
         let at = if header.first() == Some(&1) { 88 } else { 76 };
         let word = |at: usize| Some(u32::from_be_bytes(header.get(at..at + 4)?.try_into().ok()?));
         let fixed = |at: usize| word(at).map(|word| word >> 16);
@@ -579,6 +836,7 @@ mod tests {
 
     #[test]
     fn a_video_gets_a_preview_made_once_and_read_a_range_at_a_time() {
+        let _turn = super::test_turn();
         let dir = std::env::temp_dir().join(format!("claktory-video-previews-{}", std::process::id()));
         let data = dir.join("data");
         std::fs::create_dir_all(&data).unwrap();
@@ -643,6 +901,7 @@ mod tests {
     /// being made ahead gets it once it's done, made once.
     #[test]
     fn a_persons_preview_goes_before_those_made_ahead() {
+        let _turn = super::test_turn();
         let dir = std::env::temp_dir().join(format!("claktory-video-turns-{}", std::process::id()));
         let data = dir.join("data");
         std::fs::create_dir_all(&data).unwrap();
@@ -712,12 +971,16 @@ mod tests {
         std::fs::write(c.with_extension("mp4.go"), "").unwrap();
         behind.join().unwrap();
 
-        // The very preview being made ahead: waited for, and made once.
+        // The very preview being made ahead: waited for, and made once: the
+        // person's open has a helper of its own, which says "opened".
         let d = video("slow-d.mp4");
         let behind = ahead(&d, PHONE);
         started("slow-d.mp4 720", 1);
+        let opener = dir.join("opening-helper");
+        std::fs::write(&opener, format!("#!/bin/sh\necho \"opened $(basename \"$1\")\" >> '{0}/started'\ncp '{0}/made.mp4' \"$2\"\n", dir.display())).unwrap();
+        std::fs::set_permissions(&opener, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let opening = {
-            let (data, d, maker) = (data.clone(), d.clone(), maker.clone());
+            let (data, d, maker) = (data.clone(), d.clone(), Maker::Helper(opener));
             std::thread::spawn(move || {
                 let (request, start) = ask(&d, 0, 0);
                 read_with(&data, &request, &start, PHONE, || Some(maker)).preview()
@@ -729,7 +992,7 @@ mod tests {
         behind.join().unwrap();
         assert_eq!(opening.join().unwrap(), v1::FilePreview::Made);
         let runs = std::fs::read_to_string(dir.join("started")).unwrap();
-        assert_eq!(runs.lines().filter(|line| line.starts_with("slow-d.mp4")).count(), 1, "{runs}");
+        assert!(!runs.lines().any(|line| line == "opened slow-d.mp4"), "{runs}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -737,6 +1000,7 @@ mod tests {
     /// one made ahead with one.
     #[test]
     fn ffmpeg_gives_a_persons_preview_more_threads() {
+        let _turn = super::test_turn();
         let dir = std::env::temp_dir().join(format!("claktory-video-threads-{}", std::process::id()));
         let data = dir.join("data");
         std::fs::create_dir_all(&data).unwrap();
@@ -762,6 +1026,163 @@ mod tests {
         assert!(!ahead.is_empty() && person.len() + ahead.len() == args.lines().count(), "{args}");
         assert!(person[0].contains("-threads 4 -f mov -i") && person[0].contains("opened.mp4 -threads 4 -vf"), "{args}");
         assert!(ahead.iter().all(|line| line.contains("-threads 1 -f mov -i") && line.contains("shown.mp4 -threads 1 -vf")), "{args}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A JPEG `width` x `height`.
+    fn jpeg(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(width, height))
+            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Jpeg)
+            .unwrap();
+        bytes
+    }
+
+    /// A video here, as `previews::read_as_asked` gives it to `still`.
+    fn still_here(data: &Path, path: &Path, screen: Screen, maker: impl FnOnce() -> Option<Maker>) -> v1::FileContent {
+        let (_, start) = ask(path, 0, 0);
+        let open = || std::fs::File::open(path);
+        let sha_now = || viewer::whole_sha256(path).ok();
+        let video = Video {
+            here: Some(path),
+            open: &open,
+            path: &start.path,
+            sha: &start.sha256,
+            mime: &start.mime,
+            size: start.size,
+            modified_ms: start.modified_ms,
+            sha_now: &sha_now,
+        };
+        still_with(data, &video, screen, maker)
+    }
+
+    /// A Markdown file's embedded video shows its still: a JPEG fitting the
+    /// screen, made once and then kept, whole in one answer; a video
+    /// nothing can make one of comes without data, saying so.
+    #[test]
+    fn a_videos_still_is_sized_kept_and_unavailable_when_it_cant_be_made() {
+        let dir = std::env::temp_dir().join(format!("claktory-video-stills-{}", std::process::id()));
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let video = dir.join("render.mp4");
+        let original = mp4(10, 3_000_000, 1080, 1920);
+        std::fs::write(&video, &original).unwrap();
+        // Stands in for ffmpeg: copies the still to its last argument and
+        // counts its runs.
+        let made = jpeg(360, 640);
+        std::fs::write(dir.join("still.jpg"), &made).unwrap();
+        let script = dir.join("ffmpeg");
+        let body = format!("#!/bin/sh\necho \"$*\" >> '{0}/runs'\nfor last; do :; done\ncp '{0}/still.jpg' \"$last\"\n", dir.display());
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let maker = Maker::Ffmpeg(script);
+        let small = Screen { short: 360, long: 640 };
+
+        let still = still_here(&data, &video, small, || Some(maker.clone()));
+        assert_eq!((still.error.as_str(), still.preview()), ("", v1::FilePreview::Made));
+        assert_eq!((still.mime.as_str(), still.data == made, still.size), ("image/jpeg", true, made.len() as u64));
+        assert_eq!((still.offset, still.truncated), (0, false), "whole");
+        assert_eq!((still.pixel_width, still.pixel_height), (360, 640));
+        assert_eq!((still.original_pixel_width, still.original_pixel_height, still.original_size), (1080, 1920, original.len() as u64));
+        assert_eq!((still.duration_ms, still.sha256.len()), (10_000, 64), "the video's length and version");
+        let runs = std::fs::read_to_string(dir.join("runs")).unwrap();
+        assert!(runs.contains("-ss 0.1") && runs.contains("-frames:v 1") && runs.contains("-protocol_whitelist file"), "{runs}");
+        // Kept: read again without making it.
+        let again = still_here(&data, &video, small, || panic!("made again"));
+        assert_eq!((again.preview(), again.data == made), (v1::FilePreview::Made, true));
+        assert_eq!(std::fs::read_to_string(dir.join("runs")).unwrap().lines().count(), 1);
+        // A still bigger than the screen it was asked for isn't kept.
+        let phone = Screen { short: 180, long: 320 };
+        assert_eq!(still_here(&data, &video, phone, || Some(maker.clone())).preview(), v1::FilePreview::Unavailable);
+
+        // Nothing here makes them, or the video is damaged: no data, but
+        // the video's size and version, so the app knows it's there.
+        let other = dir.join("footage.mp4");
+        std::fs::write(&other, mp4(10, 4_000_000, 1080, 1920)).unwrap();
+        let none = still_here(&data, &other, small, || None);
+        assert_eq!((none.preview(), none.data.len(), none.mime.as_str()), (v1::FilePreview::Unavailable, 0, "video/mp4"));
+        assert_eq!((none.size, none.sha256.len(), none.error.as_str()), (std::fs::metadata(&other).unwrap().len(), 64, ""));
+        let failing = dir.join("failing-ffmpeg");
+        std::fs::write(&failing, "#!/bin/sh\necho 'moov atom not found' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&failing, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let damaged = still_here(&data, &other, small, || Some(Maker::Ffmpeg(failing.clone())));
+        assert_eq!((damaged.preview(), damaged.data.len()), (v1::FilePreview::Unavailable, 0));
+        // Not kept: made when asked again.
+        assert_eq!(still_here(&data, &other, small, || Some(maker.clone())).preview(), v1::FilePreview::Made);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// With the real ffmpeg, when it's here: the still of a video, read
+    /// from its path and, as a worker reads it, from the file it opened; one
+    /// of a clip shorter than 0.1 s; none of a damaged one.
+    #[test]
+    fn ffmpeg_makes_stills_of_real_videos() {
+        let Some(Maker::Ffmpeg(ffmpeg)) = std::env::var_os("PATH")
+            .into_iter()
+            .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+            .map(|folder| folder.join("ffmpeg"))
+            .find(|path| path.is_file())
+            .map(Maker::Ffmpeg)
+        else {
+            eprintln!("no ffmpeg here: skipped");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("claktory-video-real-stills-{}", std::process::id()));
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let render = |name: &str, seconds: &str| {
+            let path = dir.join(name);
+            let made = Command::new(&ffmpeg)
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=30", "-t", seconds])
+                .args(["-pix_fmt", "yuv420p", "-c:v", "libx264"])
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(made.success());
+            path
+        };
+        let maker = Maker::Ffmpeg(ffmpeg.clone());
+        let small = Screen { short: 180, long: 320 };
+        let video = render("clip.mp4", "2");
+        let still = still_here(&data, &video, small, || Some(maker.clone()));
+        assert_eq!((still.preview(), still.mime.as_str()), (v1::FilePreview::Made, "image/jpeg"));
+        assert_eq!((still.pixel_width, still.pixel_height), (320, 180), "fits the screen the way round it is");
+        assert_eq!((still.original_pixel_width, still.original_pixel_height, still.duration_ms), (640, 360, 2000));
+        assert_eq!(image::load_from_memory(&still.data).unwrap().width(), 320);
+
+        // As a worker reads it: from the file it opened, never its path.
+        let opened = std::fs::File::open(&video).unwrap();
+        let (_, start) = ask(&video, 0, 0);
+        let open = || {
+            let mut again = opened.try_clone()?;
+            again.seek(SeekFrom::Start(0))?;
+            Ok(again)
+        };
+        let sha_now = || viewer::whole_sha256(&video).ok();
+        let there = Video {
+            here: None,
+            open: &open,
+            path: &start.path,
+            sha: &start.sha256,
+            mime: &start.mime,
+            size: start.size,
+            modified_ms: start.modified_ms,
+            sha_now: &sha_now,
+        };
+        let worker = dir.join("worker");
+        let from_open = still_with(&worker, &there, small, || Some(maker.clone()));
+        assert_eq!((from_open.preview(), from_open.pixel_width, from_open.pixel_height), (v1::FilePreview::Made, 320, 180));
+
+        // Shorter than 0.1 s: its first frame.
+        let blink = render("blink.mp4", "0.05");
+        assert_eq!(still_here(&data, &blink, small, || Some(maker.clone())).preview(), v1::FilePreview::Made);
+
+        // Cut short, its index gone: none.
+        let bytes = std::fs::read(&video).unwrap();
+        let damaged = dir.join("damaged.mp4");
+        std::fs::write(&damaged, &bytes[..bytes.len() / 3]).unwrap();
+        let none = still_here(&data, &damaged, small, || Some(maker.clone()));
+        assert_eq!((none.preview(), none.data.len()), (v1::FilePreview::Unavailable, 0));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

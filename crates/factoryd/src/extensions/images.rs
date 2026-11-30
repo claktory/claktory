@@ -144,11 +144,19 @@ async fn generate(factory: Arc<Factory>, agent: String, args: GenerateArgs) -> R
     let provider = {
         let inner = factory.lock();
         let me = super::caller(&inner.config, &agent)?;
+        me.model.split_once('/').map_or(me.model.as_str(), |(provider, _)| provider).to_owned()
+    };
+    // A provider the organization holds back makes no images either.
+    if let Some(why) = crate::feed::settings::request_refused(&factory, &provider) {
+        return Err(why);
+    }
+    {
+        let inner = factory.lock();
+        let me = super::caller(&inner.config, &agent)?;
         if let Some(why) = unable(&inner, me) {
             return Err(why);
         }
-        me.model.split_once('/').map_or(me.model.as_str(), |(provider, _)| provider).to_owned()
-    };
+    }
     let request = ImageRequest { prompt: prompt.clone(), size: size.clone(), quality: quality.clone(), transparent: args.transparent };
     let made = factory.models.make_image(&provider, request).await.map_err(|failure| said(&failure))?;
     let (mime, extension) = match made.bytes.as_slice() {
@@ -254,4 +262,12 @@ fn said(failure: &ImageFailure) -> String {
         ImageFailure::Unreachable(why) => format!("Couldn't reach ChatGPT to make the image ({why}). No image was made."),
         ImageFailure::Refused(why) => format!("No image was made: {why}."),
     }
+}
+
+/// Makes an image as `agent` would with image_generate: the call's
+/// output, or why it failed.
+#[cfg(feature = "test-hooks")]
+pub(crate) async fn generate_for_tests(factory: Arc<Factory>, agent: &str, prompt: &str) -> Result<(), String> {
+    let args = GenerateArgs { prompt: prompt.to_owned(), size: None, quality: None, transparent: false };
+    generate(factory, agent.to_owned(), args).await.map(drop)
 }

@@ -20,11 +20,13 @@ import '../notification_settings.dart' show NotificationSwitch, minutesOfDay;
 import '../mobile/presentation.dart' show SheetAction, showActions;
 import '../protocol/factory/v1/factory.pb.dart';
 import '../scope.dart';
+import '../settings_shell.dart' show SettingAnchor;
 import '../tell_rivet.dart' show ErrorLine;
 import 'browser_agent.dart';
 import 'browser_session.dart';
 import 'mac_browser.dart' show MacBrowserSection;
 import 'origin.dart';
+import 'signup_email.dart';
 import 'tab_screens.dart' show watchBrowser;
 
 /// Why the browser can't run on this computer, and what sets it up: the
@@ -136,32 +138,74 @@ class AgentBrowserSettings extends StatelessWidget {
         _Status(browser: browser),
         if (workspace.hasMacBrowser())
           MacBrowserSection(mac: workspace.macBrowser),
-        heading("Agents' browsers"),
-        if (agents.isEmpty)
-          Text(
-            'No agent has the browser yet. Ask Rivet to give it to one, or '
-            "turn on Browser in an agent's settings.",
-            style: type.body.copyWith(color: palette.textMuted),
-          )
-        else
-          for (final agent in agents)
-            AgentBrowserRow(key: ValueKey(agent.id), agent: agent),
-        heading('Browser hours'),
-        _Hours(browser: browser),
-        heading('Time zone and languages'),
-        _Locale(browser: browser),
-        heading('Browser log'),
-        ActionLine(
-          lead: Text(
-            'What agents did in their browsers',
-            style: type.body.copyWith(color: palette.text),
+        SettingAnchor(
+          id: 'agent-browsers',
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              heading("Agents' browsers"),
+              if (agents.isEmpty)
+                Text(
+                  'No agent has the browser yet. Ask Rivet to give it to '
+                  "one, or turn on Browser in an agent's settings.",
+                  style: type.body.copyWith(color: palette.textMuted),
+                )
+              else
+                for (final agent in agents)
+                  AgentBrowserRow(key: ValueKey(agent.id), agent: agent),
+            ],
           ),
-          action: Button(
-            label: 'Open',
-            onPressed: () => showModal(
-              context,
-              (context, close) => BrowserLog(close: close),
-            ),
+        ),
+        SettingAnchor(
+          id: signupEmailAnchor,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              heading('Email for sign-ups'),
+              SignupEmail(workspace: workspace),
+            ],
+          ),
+        ),
+        SettingAnchor(
+          id: 'browser-hours',
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              heading('Browser hours'),
+              _Hours(browser: browser),
+            ],
+          ),
+        ),
+        SettingAnchor(
+          id: 'browser-locale',
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              heading('Time zone and languages'),
+              _Locale(browser: browser),
+            ],
+          ),
+        ),
+        SettingAnchor(
+          id: 'agent-browser-log',
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              heading('Browser log'),
+              ActionLine(
+                lead: Text(
+                  'What agents did in their browsers',
+                  style: type.body.copyWith(color: palette.text),
+                ),
+                action: Button(
+                  label: 'Open',
+                  onPressed: () => showModal(
+                    context,
+                    (context, close) => BrowserLog(close: close),
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
       ],

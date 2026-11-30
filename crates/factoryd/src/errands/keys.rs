@@ -68,6 +68,72 @@ pub(crate) fn key(grapheme: &str) -> Option<Key> {
 /// any system (a Mac's Ctrl+A moves to the line's start instead).
 pub(crate) const SELECT_ALL: &str = "selectAll";
 
+const SHIFT: u32 = 8;
+
+/// The key events that press one key of the agent's typing (Shift first
+/// for a capital or a symbol, the typist's lead apart), and those that let
+/// it go. No event carries `nativeVirtualKeyCode`, ever: it's the
+/// platform's own key number, which Chrome reads as such, so a Windows
+/// code sent on a Mac pressed other keys (Shift and C opened Chrome's
+/// settings). Chrome derives the native key from `code` and the Windows
+/// virtual key instead.
+#[derive(Debug)]
+pub(crate) struct Stroke {
+    pub downs: Vec<serde_json::Value>,
+    pub ups: Vec<serde_json::Value>,
+    /// The next key may go down while this one is still held: a
+    /// character's own key, with no Shift that would change the next.
+    pub rolls: bool,
+}
+
+/// The stroke that types `grapheme`, if one key types it; None for text
+/// inserted as it is.
+pub(crate) fn stroke(grapheme: &str) -> Option<Stroke> {
+    let key = key(grapheme)?;
+    let modifiers = if key.shift { SHIFT } else { 0 };
+    let shift = |kind: &str, modifiers: u32| serde_json::json!({"type": kind, "key": "Shift", "code": "ShiftLeft", "windowsVirtualKeyCode": 16, "modifiers": modifiers});
+    let down = serde_json::json!({
+        "type": "keyDown", "key": key.key, "code": key.code, "windowsVirtualKeyCode": key.vk,
+        "text": grapheme, "unmodifiedText": key.unshifted, "modifiers": modifiers,
+    });
+    let up = serde_json::json!({"type": "keyUp", "key": key.key, "code": key.code, "windowsVirtualKeyCode": key.vk, "modifiers": modifiers});
+    Some(if key.shift {
+        Stroke { downs: vec![shift("rawKeyDown", SHIFT), down], ups: vec![up, shift("keyUp", 0)], rolls: false }
+    } else {
+        Stroke { downs: vec![down], ups: vec![up], rolls: true }
+    })
+}
+
+/// Backspace, which types nothing.
+pub(crate) fn backspace() -> Stroke {
+    let event = |kind: &str| serde_json::json!({"type": kind, "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8});
+    Stroke { downs: vec![event("rawKeyDown")], ups: vec![event("keyUp")], rolls: false }
+}
+
+/// Selecting a field's whole text as a person does on this computer:
+/// Command+A on a Mac (Control+A there moves to the line's start), Control+A
+/// elsewhere, with the editing command that selects it whichever key it is.
+pub(crate) fn select_all() -> Stroke {
+    let (key, code, vk, modifier) = if cfg!(target_os = "macos") { ("Meta", "MetaLeft", 91, META) } else { ("Control", "ControlLeft", 17, CONTROL) };
+    let held = |kind: &str, modifiers: u32| serde_json::json!({"type": kind, "key": key, "code": code, "windowsVirtualKeyCode": vk, "modifiers": modifiers});
+    let a = |kind: &str| serde_json::json!({"type": kind, "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": modifier});
+    let mut down = a("rawKeyDown");
+    down["commands"] = serde_json::json!([SELECT_ALL]);
+    Stroke { downs: vec![held("rawKeyDown", modifier), down], ups: vec![a("keyUp"), held("keyUp", 0)], rolls: false }
+}
+
+const CONTROL: u32 = 2;
+const META: u32 = 4;
+
+/// A new line in a text area or an editor: Shift+Enter, as a person writes
+/// one without sending what's typed.
+pub(crate) fn line_break() -> Stroke {
+    let shift = |kind: &str, modifiers: u32| serde_json::json!({"type": kind, "key": "Shift", "code": "ShiftLeft", "windowsVirtualKeyCode": 16, "modifiers": modifiers});
+    let enter = serde_json::json!({"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "text": "\r", "unmodifiedText": "\r", "modifiers": SHIFT});
+    let enter_up = serde_json::json!({"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "modifiers": SHIFT});
+    Stroke { downs: vec![shift("rawKeyDown", SHIFT), enter], ups: vec![enter_up, shift("keyUp", 0)], rolls: false }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

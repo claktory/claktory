@@ -8,6 +8,8 @@ use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use factory_agent::tools::{Denied, Placed, ToolKind};
 use factory_agent::types::ToolResult;
 use iroh::endpoint::SendStream;
@@ -19,11 +21,14 @@ use crate::factory::Factory;
 
 /// The operations this build's worker takes, as its hello says
 /// (`wire::Hello::files`): a worker that says less gets `Unsupported`.
-pub(crate) const FILES: u32 = 1;
+pub(crate) const FILES: u32 = OPENED_FILE;
+const OPENED_FILE: u32 = 2;
 
 /// The most a listing, a search and the text of an answer hold.
 pub(crate) const LIST_MOST: u32 = 5_000;
 pub(crate) const MATCHES_MOST: u32 = 2_000;
+const READ_MOST: u64 = 8 * 1024 * 1024;
+const READ_FRAME_MOST: usize = (READ_MOST as usize).div_ceil(3) * 4 + 4096;
 const TAIL_MOST: u64 = 64 * 1024;
 const LINE_MOST: usize = 400;
 const DEPTH_MOST: u8 = 4;
@@ -80,6 +85,7 @@ pub(crate) enum FileOp {
     /// `EditFile`), with its own arguments: run here as that tool runs, so
     /// its limits, matching and errors are its own.
     Tool { kind: ToolKind, args: serde_json::Value },
+    ReadOpened { path: PathBuf },
     /// What's at `path`.
     Stat { path: PathBuf },
     /// What a folder holds, `depth` levels down.
@@ -107,6 +113,13 @@ pub(crate) enum FileOp {
 }
 
 impl FileOp {
+    fn worker_version(&self) -> u32 {
+        match self {
+            FileOp::ReadOpened { .. } => OPENED_FILE,
+            _ => 1,
+        }
+    }
+
     /// It changes files.
     fn writes(&self) -> bool {
         matches!(self, FileOp::Tool { kind, .. } if !matches!(kind, ToolKind::ReadFile | ToolKind::ReadImage))
@@ -145,6 +158,9 @@ pub(crate) enum FilesReply {
     Done {
         result: ToolResult,
     },
+    Opened {
+        file: OpenedFile,
+    },
     Stat {
         entry: Entry,
     },
@@ -170,6 +186,25 @@ pub(crate) enum FilesReply {
     Failed {
         error: FileError,
     },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct OpenedFile(String);
+
+impl std::fmt::Debug for OpenedFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OpenedFile([withheld])")
+    }
+}
+
+impl OpenedFile {
+    pub(super) fn decode(self) -> Option<Vec<u8>> {
+        if self.0.len() > (READ_MOST as usize).div_ceil(3) * 4 {
+            return None;
+        }
+        let bytes = STANDARD.decode(self.0).ok()?;
+        (bytes.len() as u64 <= READ_MOST).then_some(bytes)
+    }
 }
 
 /// Why it didn't run, or failed.
@@ -203,16 +238,20 @@ pub(crate) async fn ask(factory: &Factory, computer: &str, call: &FilesCall) -> 
     if call.op.writes() && !placed_there {
         return FilesReply::failed(FileError::Denied(format!("Files on {name} are read-only to agents that don't work there.")));
     }
+    if !placed_there && matches!(&call.op, FileOp::Tool { kind: ToolKind::ReadFile, .. }) {
+        return FilesReply::failed(FileError::Denied("A cross-computer text read needs the opened-file operation.".to_owned()));
+    }
     let Ok(connection) = factory.computers.link(factory, computer) else {
         return FilesReply::failed(FileError::Offline(format!("{name} is offline, so its files can't be reached now.")));
     };
-    if factory.computers.files_there(factory, computer) < FILES {
+    if factory.computers.files_there(factory, computer) < call.op.worker_version() {
         return FilesReply::failed(FileError::Unsupported(format!(
             "{name} runs an older Claktory, which can't do this: update it (Settings → Computers), then try again."
         )));
     }
+    let most = if matches!(&call.op, FileOp::ReadOpened { .. }) { READ_FRAME_MOST } else { wire::MOST };
     let request = wire::Request::Files(Box::new(call.clone()));
-    match tokio::time::timeout(ANSWER_WITHIN, wire::ask::<FilesReply>(&connection, &request, wire::MOST)).await {
+    match tokio::time::timeout(ANSWER_WITHIN, wire::ask::<FilesReply>(&connection, &request, most)).await {
         Ok(Ok(reply)) => reply,
         Ok(Err(_)) | Err(_) => FilesReply::failed(FileError::Offline(format!(
             "{name} didn't answer, so this may not have run there. Look before trying again."
@@ -237,6 +276,12 @@ async fn run(dir: &Path, call: FilesCall) -> FilesReply {
         return FilesReply::failed(FileError::Denied(format!("{} isn't one of this computer's agents' folders.", outside.display())));
     }
     match call.op {
+        FileOp::ReadOpened { path } => {
+            let dir = dir.to_owned();
+            tokio::task::spawn_blocking(move || read_opened(&dir, &call.places, &path))
+                .await
+                .unwrap_or_else(|_| FilesReply::failed(FileError::Failed("The read stopped.".to_owned())))
+        }
         FileOp::Tool { kind, args } => tool(call.places.placed(kind), args).await,
         FileOp::Stat { path } => checked(&call.places, &path, || stat(&path)),
         FileOp::List { path, depth, most } => checked(&call.places, &path, || list(&path, depth, most)),
@@ -288,6 +333,37 @@ fn checked(places: &Places, path: &Path, then: impl FnOnce() -> FilesReply) -> F
         }
         Err(error) => FilesReply::failed(FileError::Failed(format!("Can't open {}: {error}", path.display()))),
     }
+}
+
+fn read_opened(dir: &Path, places: &Places, path: &Path) -> FilesReply {
+    if !in_areas(dir, path) || !places.readable(path) {
+        return denied(path);
+    }
+    let (file, metadata) = match super::files::open(dir, path) {
+        Ok(opened) => opened,
+        Err(why) if why.starts_with("No such file:") => return FilesReply::failed(FileError::Missing(why)),
+        Err(why) => return FilesReply::failed(FileError::Denied(why)),
+    };
+    if !super::files::real_path(&file).is_some_and(|real| in_areas(dir, &real) && places.readable(&real)) {
+        return denied(path);
+    }
+    let too_big = || {
+        FilesReply::failed(FileError::Failed(format!(
+            "{} is too large to read through this tool (over 8 MiB). Search on its computer instead.",
+            path.display()
+        )))
+    };
+    if metadata.len() > READ_MOST {
+        return too_big();
+    }
+    let mut bytes = Vec::new();
+    if let Err(error) = file.take(READ_MOST + 1).read_to_end(&mut bytes) {
+        return FilesReply::failed(FileError::Failed(format!("Can't read {}: {error}", path.display())));
+    }
+    if bytes.len() as u64 > READ_MOST {
+        return too_big();
+    }
+    FilesReply::Opened { file: OpenedFile(STANDARD.encode(bytes)) }
 }
 
 async fn tool(placed: Placed, args: serde_json::Value) -> FilesReply {
@@ -532,8 +608,27 @@ mod tests {
             FilesReply::Failed { error: FileError::Failed(why) } if why.contains("ripgrep") => {}
             other => panic!("{other:?}"),
         }
-        let read = ask(FileOp::Tool { kind: ToolKind::ReadFile, args: serde_json::json!({"path": "notes/b.md"}) }).await;
-        assert!(matches!(&read, FilesReply::Done { result } if format!("{result:?}").contains("beta")), "{read:?}");
+        let read = |path: &str| FileOp::ReadOpened { path: workspace.join(path) };
+        let FilesReply::Opened { file } = ask(read("notes/b.md")).await else { panic!("file not read") };
+        assert_eq!(file.decode().as_deref(), Some(&b"beta\n"[..]));
+        let missing = ask(read("notes/missing.md")).await;
+        assert!(matches!(missing, FilesReply::Failed { error: FileError::Missing(_) }), "{missing:?}");
+        let denied_read = ask(read("key")).await;
+        assert!(matches!(denied_read, FilesReply::Failed { error: FileError::Denied(_) }), "{denied_read:?}");
+        let outside = ask(FileOp::ReadOpened { path: dir.join("key") }).await;
+        assert!(matches!(outside, FilesReply::Failed { error: FileError::Denied(_) }), "{outside:?}");
+        let private = dir.join("agents/peer");
+        std::fs::create_dir_all(&private).expect("private folder");
+        std::fs::write(private.join("file.txt"), "private text").expect("private file");
+        std::os::unix::fs::symlink(&private, workspace.join("alias")).expect("a link to the private folder");
+        let alias = ask(read("alias/file.txt")).await;
+        assert!(matches!(alias, FilesReply::Failed { error: FileError::Denied(_) }), "{alias:?}");
+        let large = workspace.join("large.txt");
+        std::fs::write(&large, "first line\n").expect("large file");
+        std::fs::OpenOptions::new().write(true).open(&large).expect("open large file").set_len(READ_MOST + 1).expect("grow it");
+        let refused = ask(read("large.txt")).await;
+        assert!(matches!(&refused, FilesReply::Failed { error: FileError::Failed(why) }
+            if why.contains("over 8 MiB") && !why.contains("first line")), "{refused:?}");
 
         // Never its key, by name or through a link, nor a place outside
         // its agents' folders, whatever home says.

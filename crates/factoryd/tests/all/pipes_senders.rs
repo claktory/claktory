@@ -1,11 +1,11 @@
 //! Members that only send: an agent that sends to a pipe without reading
 //! it. It has pipe_send and pipe_status, never pipe_read; nothing the other
 //! side says reaches it (checked with their words as an
-//! injection); what arrives never wakes it; it never leads; and once it has
-//! read from outside, every message it sends waits for the person. Rivet
-//! sets it with pipes_sender, only on a pipe the person approved and never
-//! while it has read from outside, and each change is in Needs you's
-//! history.
+//! injection); what arrives never wakes it; it never leads; and while it
+//! also reads another pipe, every message it sends waits for the person.
+//! Rivet asks for it with pipes_sender, on the same card as adding agents,
+//! only for a pipe the person approved; it stops one at once, and each
+//! change is in Needs you's history.
 
 use std::sync::Arc;
 
@@ -76,6 +76,22 @@ fn members(ids: &[&str]) -> Option<v1::PipeMembers> {
     Some(v1::PipeMembers { agent_ids: ids.iter().map(|id| (*id).to_owned()).collect() })
 }
 
+/// Rivet asks to let `agent` (a name) send to the pipe "Website": a card,
+/// and nothing changes until the person approves it, then exactly that.
+/// The card.
+async fn let_send(client: &mut Client, view: &mut View, pipe: &str, agent: &str, id: &str) -> v1::AskPerson {
+    let args = format!(r#"{{"pipe": "Website", "agent": "{agent}", "send": true, "reason": "To post release notes."}}"#);
+    let said = call(client, view, "rivet", "pipes_sender", &args).await;
+    assert!(said.starts_with("Asked "), "{said}");
+    assert!(!pipe_of(view, pipe).send_only_ids.contains(&id.to_owned()), "nothing until the person approves");
+    let (seq, card) = crate::rivet_cards::cards(view).pop().expect("a card");
+    assert_eq!(card.title, "Change the pipe \"Website\"");
+    assert_eq!(card.action_reason, "To post release notes.");
+    apply_request(client, view, crate::rivet_cards::answer(seq, false)).await;
+    view.follow(client, |view| pipe_of(view, pipe).send_only_ids.contains(&id.to_owned())).await;
+    card
+}
+
 /// Everything `agent` has received: its conversation (events and tool
 /// results), and every model request made for it (its system prompt and
 /// the messages it read).
@@ -95,16 +111,21 @@ async fn received(client: &mut Client, view: &mut View, models: &Scripted, agent
 async fn rivet_lets_itself_send_and_nothing_the_other_side_says_reaches_it() {
     let (factory, mut client, mut view, pipe, models) = setup().await;
 
-    // Rivet joins the pipe the person approved, though it's in no project.
-    let said = call(&mut client, &mut view, "rivet", "pipes_sender", r#"{"pipe": "Website", "agent": "Rivet", "send": true}"#).await;
-    assert!(said.starts_with("You now only send to the pipe \"Website\", with pipe_send"), "{said}");
+    // Rivet joins the pipe the person approved, though it's in no project,
+    // once they approve its card.
+    let card = let_send(&mut client, &mut view, &pipe, "Rivet", "rivet").await;
+    assert!(
+        card.action_description.starts_with("Rivet asks to let Rivet send to the pipe \"Website\" without reading it."),
+        "{}",
+        card.action_description
+    );
     let shown = pipe_of(&view, &pipe);
     assert_eq!(shown.send_only_ids, ["rivet"]);
     assert_eq!(shown.member_ids, ["lea", "bo", "rivet"]);
     assert_eq!(shown.can_run_commands_ids, ["lea", "bo"]);
     assert_eq!(shown.lead_id, "lea");
     let lines = pipes::messages_for_test(&factory, &pipe);
-    assert!(lines.iter().any(|line| line.text == "Rivet let itself send to this pipe without reading it."));
+    assert!(lines.iter().any(|line| line.text == "Rivet joined the pipe, only sending to it."), "{lines:?}");
 
     // Its tools reach it through extension_call; it sends, and never reads.
     let sent = later(&mut client, &mut view, "rivet", "pipe_send", r#"{"pipe": "Website", "text": "Release notes: v2 is out."}"#).await;
@@ -147,7 +168,7 @@ async fn rivet_lets_itself_send_and_nothing_the_other_side_says_reaches_it() {
     let tools = models.requests.lock().expect("lock").last().expect("a request").tools.clone();
     assert!(tools.iter().any(|tool| tool == "pipe_send") && !tools.iter().any(|tool| tool == "pipe_read"), "{tools:?}");
 
-    // History has Rivet's change; it stops, and that's there too.
+    // It stops at once, and History has that.
     let said = call(&mut client, &mut view, "rivet", "pipes_sender", r#"{"pipe": "Website", "agent": "rivet", "send": false}"#).await;
     assert!(said.starts_with("You no longer send to the pipe \"Website\"."), "{said}");
     view.follow(&mut client, |view| pipe_of(view, &pipe).send_only_ids.is_empty()).await;
@@ -155,7 +176,7 @@ async fn rivet_lets_itself_send_and_nothing_the_other_side_says_reaches_it() {
     let records: Vec<v1::NeedsYouRecord> =
         history(&mut client, &mut view).await.into_iter().filter(|record| record.kind() == v1::NeedsYouRecordKind::PipeMember).collect();
     let titles: Vec<&str> = records.iter().map(|record| record.title.as_str()).collect();
-    assert_eq!(titles, ["Rivet stopped sending to this pipe", "Rivet let itself send to this pipe without reading it"]);
+    assert_eq!(titles, ["Rivet stopped sending to this pipe"]);
     for record in &records {
         assert_eq!(
             (record.agent_id.as_str(), record.subject_agent_id.as_str(), record.pipe_id.as_str()),
@@ -166,7 +187,7 @@ async fn rivet_lets_itself_send_and_nothing_the_other_side_says_reaches_it() {
 }
 
 #[tokio::test]
-async fn rivet_adds_only_untainted_on_an_approved_pipe_and_never_touches_readers() {
+async fn rivet_asks_only_on_an_approved_pipe_and_never_touches_readers() {
     let (factory, mut client, mut view, pipe, _models) = setup().await;
 
     // Readers are the person's: Rivet neither makes one send nor takes one out.
@@ -183,25 +204,35 @@ async fn rivet_adds_only_untainted_on_an_approved_pipe_and_never_touches_readers
     let unapproved = call(&mut client, &mut view, "rivet", "pipes_sender", &args).await;
     assert!(unapproved.contains("isn't one the person approved, or it's closed"), "{unapproved}");
 
-    // Only an admin agent, and never once it has read from outside.
+    // Only an admin agent, and always on a card.
     let bo = call(&mut client, &mut view, "bo", "pipes_sender", r#"{"pipe": "Website", "agent": "Bo", "send": true}"#).await;
     assert!(bo.contains("Tool pipes_sender not found"), "{bo}");
-    pipes::taint_for_test(&factory, "rivet", "browser:https://example.com");
-    let tainted = call(&mut client, &mut view, "rivet", "pipes_sender", r#"{"pipe": "Website", "agent": "Rivet", "send": true}"#).await;
-    assert!(tainted.starts_with("Not while you've read"), "{tainted}");
+    let unsaid = call(&mut client, &mut view, "rivet", "pipes_sender", r#"{"pipe": "Website", "agent": "Rivet", "send": true}"#).await;
+    assert!(unsaid.starts_with("Give reason"), "{unsaid}");
+    let asked = call(&mut client, &mut view, "rivet", "pipes_sender", r#"{"pipe": "Website", "agent": "Rivet", "send": true, "reason": "Notes."}"#).await;
+    assert!(asked.starts_with("Asked "), "{asked}");
+    let (seq, _card) = crate::rivet_cards::cards(&view).pop().expect("a card");
+
+    // Dismissed: nothing changes.
+    apply_request(&mut client, &mut view, crate::rivet_cards::answer(seq, true)).await;
+    view.follow(&mut client, |view| {
+        crate::rivet_cards::cards(view).pop().is_some_and(|(_, card)| card.state() == v1::AskPersonState::Dismissed)
+    })
+    .await;
     assert!(pipe_of(&view, &pipe).send_only_ids.is_empty());
+    assert_eq!(pipe_of(&view, &pipe).member_ids, ["lea", "bo"]);
     let changed = history(&mut client, &mut view).await.into_iter().any(|record| record.kind() == v1::NeedsYouRecordKind::PipeMember);
     assert!(!changed);
 }
 
 #[tokio::test]
-async fn a_sender_that_read_outside_has_every_message_held() {
+async fn a_sender_that_reads_another_pipe_has_every_message_held() {
     let (factory, mut client, mut view, pipe, models) = setup().await;
     let sending = v1::UpdatePipe { pipe_id: pipe.clone(), send_only: members(&["bo"]), ..Default::default() };
     apply_request(&mut client, &mut view, Request::UpdatePipe(sending)).await;
     view.follow(&mut client, |view| pipe_of(view, &pipe).send_only_ids == ["bo"]).await;
 
-    // Untainted, it sends directly (Review outgoing is off: with no
+    // Alone, it sends directly (Review outgoing is off: with no
     // transport here, it reached it); its tools have no pipe_read.
     let sent = call(&mut client, &mut view, "bo", "pipe_send", r#"{"text": "First."}"#).await;
     // (No transport here: it went to it, unheld.)
@@ -212,7 +243,7 @@ async fn a_sender_that_read_outside_has_every_message_held() {
     // Reading another pipe as one of its agents: held.
     let other = pipes::open_for_test(&factory, "site", "Docs", &["bo", "lea"], "lea", false);
     let held = call(&mut client, &mut view, "bo", "pipe_send", r#"{"pipe": "Website", "text": "Second."}"#).await;
-    assert!(held.starts_with("Held for the person: you only send to this pipe and have read from outside this Claktory"), "{held}");
+    assert!(held.starts_with("Held for the person: you only send to this pipe and read another pipe"), "{held}");
     // It reads the one, never the other.
     let read = later(&mut client, &mut view, "bo", "pipe_read", r#"{"pipe": "Website"}"#).await;
     assert!(read.contains("You only send to the pipe \"Website\": you can't read it."), "{read}");
@@ -222,14 +253,6 @@ async fn a_sender_that_read_outside_has_every_message_held() {
     apply_request(&mut client, &mut view, Request::UpdatePipe(leave)).await;
     let direct = call(&mut client, &mut view, "bo", "pipe_send", r#"{"pipe": "Website", "text": "Third."}"#).await;
     assert_eq!(direct, "Not sent: No such pipe.");
-
-    // Having read a web page: held, with the reason on it for the person.
-    pipes::taint_for_test(&factory, "bo", "browser:https://example.com");
-    let held = call(&mut client, &mut view, "bo", "pipe_send", r#"{"pipe": "Website", "text": "Fourth."}"#).await;
-    assert!(held.starts_with("Held for the person: you only send to this pipe"), "{held}");
-    let fourth = pipes::messages_for_test(&factory, &pipe).into_iter().find(|message| message.text == "Fourth.").expect("kept");
-    assert_eq!(fourth.state(), v1::PipeMessageState::Held);
-    assert_eq!(fourth.note, "Bo only sends to this pipe, and has read from outside this Claktory.");
 }
 
 #[tokio::test]
@@ -322,7 +345,7 @@ async fn the_settings_never_make_a_reader_send_only() {
 #[tokio::test]
 async fn a_senders_posts_never_pause_the_pipe_as_a_loop_but_meet_its_limits() {
     let (factory, mut client, mut view, pipe, _models) = setup().await;
-    call(&mut client, &mut view, "rivet", "pipes_sender", r#"{"pipe": "Website", "agent": "Rivet", "send": true}"#).await;
+    let_send(&mut client, &mut view, &pipe, "Rivet", "rivet").await;
     let text = "Feedback from Matt: the checkout page fails on Safari, please look.";
     let feedback = serde_json::json!({"pipe": "Website", "text": text}).to_string();
     for _ in 0..4 {
@@ -442,13 +465,12 @@ async fn a_peer_continuing_its_loop_pauses_never_lifts_our_count() {
     view.follow(&mut client, |view| pipe_of(view, &pipe).paused() == v1::PipePause::Loop).await;
 }
 
-/// Rivet is told it can post to a pipe itself by making
-/// itself its sender, and both rules read the same everywhere: pipes_sender
-/// is refused while the admin agent has read from outside, and a sender
-/// that has read from outside has each message wait for the person.
+/// Rivet is told it can post to a pipe itself by making itself its
+/// sender, and that a sender that also reads another pipe has each message
+/// wait for the person; what a sender read elsewhere holds nothing.
 #[tokio::test]
 async fn rivet_is_told_it_can_make_itself_a_sender_and_the_rules_read_the_same() {
-    let (factory, mut client, mut view, _pipe, models) = setup().await;
+    let (factory, mut client, mut view, pipe, models) = setup().await;
     call(&mut client, &mut view, "rivet", "pipes_list", "{}").await;
     let prompt = models
         .requests
@@ -460,13 +482,14 @@ async fn rivet_is_told_it_can_make_itself_a_sender_and_the_rules_read_the_same()
         .map(|request| request.system_prompt.clone())
         .expect("Rivet's system prompt");
     for said in [
-        "to post to a pipe yourself, one a liaison leads included, make yourself its sender (agent: you)",
-        "pipes_sender is refused while you've read anything from outside",
-        "once a sender has read from outside (a web page, or a pipe it reads), each message it sends waits for",
+        "pipes_sender asks them in a request to let an agent only send to a pipe they approved",
+        "to post to a pipe yourself, one a liaison leads included, ask to be its sender (agent: you)",
+        "A sender that also reads another pipe has each message it sends wait for",
     ] {
         assert!(prompt.contains(said), "{said}");
     }
-    call(&mut client, &mut view, "rivet", "pipes_sender", r#"{"pipe": "Website", "agent": "Rivet", "send": true}"#).await;
+    assert!(!prompt.contains("pipes_sender is refused"), "{prompt}");
+    let_send(&mut client, &mut view, &pipe, "Rivet", "rivet").await;
     let section = pipes::prompt_for_test(&factory, "rivet").expect("its pipes");
-    assert!(section.contains("Once you've read from outside") && section.contains("each message you send waits for"), "{section}");
+    assert!(!section.contains("read from outside"), "{section}");
 }

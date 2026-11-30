@@ -48,6 +48,10 @@ agent = "*"
 reason = "Charts of what your agents keep"
 "#;
 
+/// A Load the stand-in host was sent: the app, its version and the hosts
+/// it may reach.
+pub(crate) type Load = (String, String, Vec<String>);
+
 /// A stand-in host: answers factoryd, and asks it what the test says,
 /// as the running app would.
 #[derive(Clone, Default)]
@@ -56,14 +60,19 @@ pub(crate) struct Stand {
     tell: Arc<Mutex<Option<mpsc::UnboundedSender<Frame>>>>,
     answers: Arc<Mutex<HashMap<u64, Host>>>,
     next: Arc<Mutex<u64>>,
+    loads: Arc<Mutex<Vec<Load>>>,
 }
 
 impl Stand {
-    fn log(&self) -> Vec<String> {
+    pub(crate) fn loads(&self) -> Vec<Load> {
+        self.loads.lock().expect("loads").clone()
+    }
+
+    pub(crate) fn log(&self) -> Vec<String> {
         self.log.lock().expect("log").clone()
     }
 
-    async fn wait_for(&self, line: &str) {
+    pub(crate) async fn wait_for(&self, line: &str) {
         for _ in 0..400 {
             if self.log().iter().any(|logged| logged == line) {
                 return;
@@ -106,7 +115,7 @@ impl Stand {
     }
 
     /// A query as the app makes it during `caller`'s call of its tool.
-    async fn query_by(&self, caller: &str, source: &str, sql: &str, params: &str) -> wire::DataAnswer {
+    pub(crate) async fn query_by(&self, caller: &str, source: &str, sql: &str, params: &str) -> wire::DataAnswer {
         let asked = wire::DataQuery {
             app_id: "charts".into(),
             source: source.into(),
@@ -175,6 +184,7 @@ impl Stand {
                 },
                 Host::Load(load) => {
                     self.log.lock().expect("log").push(format!("load {}", load.world));
+                    self.loads.lock().expect("loads").push((load.app_id.clone(), load.version.clone(), load.hosts.clone()));
                     done("")
                 }
                 Host::Start(start) => {
@@ -185,8 +195,13 @@ impl Stand {
                 Host::ViewOpen(open) => {
                     let create = json!({"version": "1.0", "createSurface": {"surfaceId": open.surface, "catalogId": CATALOG,
                         "components": [{"id": "root", "component": "Text", "text": {"@path": "/title"}}], "dataModel": {"title": "hi"}}});
-                    let push = wire::PushView { app_id: open.app_id, surface: open.surface, message: create.to_string() };
+                    let push = wire::PushView { app_id: open.app_id, surface: open.surface, message: create.to_string(), driven: 0 };
                     out.send(Frame { id: 999, reply_to: 0, body: Some(Host::PushView(push)) }).expect("pushed");
+                    done("")
+                }
+                // Claktory's own notices to a view (`factoryd::apps::board`).
+                Host::ViewAction(action) => {
+                    self.log.lock().expect("log").push(format!("action {} {}", action.surface, action.message));
                     done("")
                 }
                 Host::ViewClosed(closed) => {
@@ -347,14 +362,7 @@ async fn an_app_reads_only_what_the_person_granted_and_only_to_read() {
     assert_eq!(rows(&stand.query("conversations", "SELECT count(text) >= 0 FROM messages", "").await), json!([[1]]));
     let runs = stand.query("conversations", "SELECT count(*) FROM runs", "").await;
     assert_eq!(runs.error(), DataError::Invalid, "{runs:?}");
-    // What a call reads of people's words goes back to its agent, which is
-    // marked as having read outside content; counts, times, and reads
-    // outside a call mark no one.
-    let marked = || {
-        let db = rusqlite::Connection::open(home_of(addr).db_path()).expect("factory.db");
-        let mut marked = db.prepare("SELECT agent, what FROM errand_outside_read").expect("the marks");
-        marked.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).expect("read").map(Result::unwrap).collect::<Vec<_>>()
-    };
+    // A call reads people's words, counts and times alike.
     for (caller, source, sql) in [
         ("rivet", "conversations", "SELECT count(*), max(created) FROM messages"),
         ("rivet", "activity", "SELECT count(*) FROM messages"),
@@ -362,9 +370,7 @@ async fn an_app_reads_only_what_the_person_granted_and_only_to_read() {
     ] {
         assert_eq!(stand.query_by(caller, source, sql, "").await.error(), DataError::None);
     }
-    assert_eq!(marked(), []);
     assert_eq!(stand.query_by("rivet", "conversations", "SELECT count(*) FROM messages WHERE text LIKE '%k%'", "").await.error(), DataError::None);
-    assert_eq!(marked(), [("rivet".to_owned(), "what the Charts app read from Conversations".to_owned())]);
     client.ok(grant("conversations", false)).await;
 
     // An agent's own database, granted, then taken back: refused at once.
@@ -501,7 +507,7 @@ async fn an_app_that_pushes_too_much_fails_its_views() {
     let sent: Vec<u64> = (0..3)
         .map(|_| {
             let update = json!({"version": "1.0", "updateDataModel": {"surfaceId": id, "path": "/title", "value": big}});
-            stand.send(Host::PushView(wire::PushView { app_id: "charts".into(), surface: id.clone(), message: update.to_string() }))
+            stand.send(Host::PushView(wire::PushView { app_id: "charts".into(), surface: id.clone(), message: update.to_string(), driven: 0 }))
         })
         .collect();
     let mut errors = Vec::new();
@@ -519,4 +525,48 @@ async fn an_app_that_pushes_too_much_fails_its_views() {
         .await;
     assert_eq!(failed.error, "The Charts app sent too much at once: an app's views take at most 1048576 bytes a second.");
     stand.wait_for(&format!("closed {id}")).await;
+}
+
+/// A value from the vault in an agent's table reaches an app hidden, in
+/// text and blobs alike, as everywhere else Claktory shows it.
+#[tokio::test]
+async fn a_vault_value_in_an_agents_table_reaches_an_app_hidden() {
+    const VALUE: &str = "QZJ7wvq3KpL9mRt2YbNH";
+    let dir = temp_dir();
+    let (addr, factory) = start(&dir).await;
+    let stand = Stand::default();
+    factory.set_apps_host(stand.launcher());
+    let (mut client, _, _) = Client::connect(addr).await;
+    let secret = v1::CreateSecret {
+        name: "AWS".into(),
+        entries: vec![v1::SecretEntry { variable: "AWS_SECRET".into(), value: VALUE.into(), file: false }],
+        ..Default::default()
+    };
+    client.ok(Request::CreateSecret(secret)).await;
+    let own = home_of(addr).agent_dir("rivet").join("database.sqlite");
+    std::fs::create_dir_all(own.parent().expect("a folder")).expect("its folder");
+    let db = rusqlite::Connection::open(&own).expect("its database");
+    db.execute_batch("PRAGMA journal_mode = wal; CREATE TABLE keys (note TEXT, raw BLOB);").expect("its table");
+    let note = format!("the key is {VALUE}, keep it");
+    db.execute("INSERT INTO keys VALUES (?1, ?2)", rusqlite::params![note, note.as_bytes()]).expect("a row");
+    db.execute("INSERT INTO keys VALUES ('nothing here', x'00ff')", []).expect("a row");
+    drop(db);
+
+    let bundle = clapp(MANIFEST, b"\0asm\x01\0\0\0 data", &SigningKey::from_bytes(&[11; 32]));
+    let install = |approve: bool, sha256: &str| {
+        Request::InstallLocalApp(v1::InstallLocalApp { approve, sha256: sha256.into(), content: bundle.clone(), ..Default::default() })
+    };
+    let Body::AppPermissions(permissions) = client.request(install(false, "")).await.body else { panic!("permissions") };
+    client.ok(install(true, &permissions.sha256)).await;
+    running(&mut client).await;
+    stand.wait_for("start charts").await;
+    client.ok(grant("agent:rivet", true)).await;
+
+    let read = rows(&stand.query("agent:rivet", "SELECT note, raw FROM keys ORDER BY note", "").await);
+    let text = read.to_string();
+    assert!(!text.contains(VALUE), "{text}");
+    let hidden = read[1][0].as_str().expect("the note");
+    assert!(hidden.starts_with("the key is ") && hidden.ends_with(", keep it") && hidden.contains("AWS"), "{hidden}");
+    assert_eq!(read[1][1], read[1][0], "a blob holding it is given as its text, hidden");
+    assert_eq!(read[0], json!(["nothing here", "AP8="]), "anything else as it is");
 }

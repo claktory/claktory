@@ -5,6 +5,7 @@
 //! running agent is never held up for long.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use factory_protocol::v1::{self, Entry, EventSource, entry::Kind};
 use regex::{Regex, RegexBuilder};
@@ -55,7 +56,7 @@ pub(crate) async fn search(factory: &Factory, request: &v1::SearchConversation) 
     } else {
         factory.known_agent(&request.agent_id)?;
     }
-    let Some(finder) = Finder::new(&request.query) else { return Ok(answer) };
+    let Some(finder) = Finder::new(&request.query, factory.redaction.current()) else { return Ok(answer) };
     let mut found = Found { limit, counting: request.before_seq.is_none(), ..Found::default() };
     if !request.pipe_id.is_empty() {
         search_pipe(factory, &request.pipe_id, request.before_seq, &finder, &mut found)?;
@@ -127,18 +128,21 @@ struct Finder {
     /// The query as it reads inside a JSON string (a tool call's input),
     /// to pass over calls it can't be in without parsing them.
     json: Regex,
+    /// Every value in the vault, hidden from what's searched, as the app
+    /// shows it: a snippet never shows a piece of one.
+    hide: Arc<factory_agent::Redactor>,
 }
 
 impl Finder {
     /// None for a blank query, which finds nothing.
-    fn new(query: &str) -> Option<Finder> {
+    fn new(query: &str, hide: Arc<factory_agent::Redactor>) -> Option<Finder> {
         if query.trim().is_empty() {
             return None;
         }
         let build = |text: &str| RegexBuilder::new(&regex::escape(text)).case_insensitive(true).size_limit(1 << 24).build().ok();
         let escaped = serde_json::to_string(query).ok()?;
         let escaped = &escaped[1..escaped.len() - 1];
-        Some(Finder { plain: build(query)?, json: build(escaped)? })
+        Some(Finder { plain: build(query)?, json: build(escaped)?, hide })
     }
 
     fn entry(&self, entry: &Entry) -> Option<v1::ConversationMatch> {
@@ -157,12 +161,13 @@ impl Finder {
                 // The input's strings, then the output as the app shows it
                 // when the call is open. The input is parsed only when the
                 // query can be in it.
-                let parsed = self.json.is_match(&call.input).then(|| serde_json::from_str::<serde_json::Value>(&call.input));
+                let input = self.hide.redact(&call.input);
+                let parsed = self.json.is_match(&input).then(|| serde_json::from_str::<serde_json::Value>(&input));
                 let mut texts = Vec::new();
                 match &parsed {
                     Some(Ok(input)) => string_values(input, &mut texts),
                     // Still being written: as it is so far.
-                    Some(Err(_)) => texts.push(call.input.as_str()),
+                    Some(Err(_)) => texts.push(&*input),
                     None => {}
                 }
                 texts.push(&call.output);
@@ -178,6 +183,7 @@ impl Finder {
         let mut found: Option<v1::ConversationMatch> = None;
         let mut hits = 0u32;
         for text in texts {
+            let text = &*self.hide.redact(text);
             let ranges: Vec<Range<usize>> = self.plain.find_iter(text).map(|hit| hit.range()).collect();
             if ranges.is_empty() {
                 continue;
@@ -271,7 +277,7 @@ mod tests {
 
     #[test]
     fn a_snippet_is_one_line_around_the_first_hit_in_utf16() {
-        let finder = Finder::new("ÉTÉ").unwrap();
+        let finder = Finder::new("ÉTÉ", Arc::default()).unwrap();
         let text = format!("{}\n\n  the été 🌞 and Été\tagain {}", "x".repeat(100), "y".repeat(100));
         let hit = finder.texts(7, 9, &[&text]).unwrap();
         assert_eq!(hit.hits, 2);
@@ -285,10 +291,10 @@ mod tests {
 
     #[test]
     fn a_short_text_is_whole_and_blank_finds_nothing() {
-        let hit = Finder::new("cat").unwrap().texts(0, 0, &["A Cat, a cat."]).unwrap();
+        let hit = Finder::new("cat", Arc::default()).unwrap().texts(0, 0, &["A Cat, a cat."]).unwrap();
         assert_eq!((hit.snippet.as_str(), hit.starts, hit.lengths, hit.hits), ("A Cat, a cat.", vec![2, 9], vec![3, 3], 2));
-        assert!(Finder::new("  ").is_none());
-        assert!(Finder::new("dog").unwrap().texts(0, 0, &["A Cat"]).is_none());
+        assert!(Finder::new("  ", Arc::default()).is_none());
+        assert!(Finder::new("dog", Arc::default()).unwrap().texts(0, 0, &["A Cat"]).is_none());
     }
 
     #[test]
@@ -299,18 +305,38 @@ mod tests {
             ..Default::default()
         };
         let input = "{\n  \"command\": \"grep \\\"needle\\\" src\"\n}";
-        assert!(Finder::new("command").unwrap().entry(&call(input)).is_none());
-        assert!(Finder::new("bash").unwrap().entry(&call(input)).is_none());
+        assert!(Finder::new("command", Arc::default()).unwrap().entry(&call(input)).is_none());
+        assert!(Finder::new("bash", Arc::default()).unwrap().entry(&call(input)).is_none());
         let mut ran = call(input);
         if let Some(Kind::ToolCall(call)) = &mut ran.kind {
             call.output = "src/a.rs: needle\nsrc/b.rs: no NEEDLE here".into();
         }
-        let hit = Finder::new("needle").unwrap().entry(&ran).unwrap();
+        let hit = Finder::new("needle", Arc::default()).unwrap().entry(&ran).unwrap();
         assert_eq!((hit.snippet.as_str(), hit.hits), ("grep \"needle\" src", 3));
-        let hit = Finder::new("b.rs").unwrap().entry(&ran).unwrap();
+        let hit = Finder::new("b.rs", Arc::default()).unwrap().entry(&ran).unwrap();
         assert_eq!((hit.snippet.as_str(), hit.starts.as_slice()), ("src/a.rs: needle src/b.rs: no NEEDLE here", &[21][..]));
-        let hit = Finder::new("\"Needle\"").unwrap().entry(&call(input)).unwrap();
+        let hit = Finder::new("\"Needle\"", Arc::default()).unwrap().entry(&call(input)).unwrap();
         assert_eq!(hit.snippet, "grep \"needle\" src");
         assert_eq!((hit.starts, hit.lengths), (vec![5], vec![8]));
+    }
+
+    #[test]
+    fn what_a_search_shows_has_every_value_hidden() {
+        let hide = Arc::new(crate::straddle::redactor());
+        let value = crate::straddle::VALUE;
+        let text = format!("the key {value} is here");
+        let hit = Finder::new("key", hide.clone()).unwrap().texts(1, 0, &[&text]).unwrap();
+        assert!(!hit.snippet.contains(&value[..4]) && hit.snippet.contains("[secret"), "{}", hit.snippet);
+        assert!(Finder::new(value, hide.clone()).unwrap().texts(1, 0, &[&text]).is_none());
+        let call = Entry {
+            kind: Some(Kind::ToolCall(v1::ToolCall {
+                name: "bash".into(),
+                input: serde_json::json!({ "command": format!("echo {value} > key") }).to_string(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let hit = Finder::new("echo", hide).unwrap().entry(&call).unwrap();
+        assert!(!hit.snippet.contains(&value[..4]) && hit.snippet.starts_with("echo [secret"), "{}", hit.snippet);
     }
 }

@@ -3,9 +3,10 @@
 //! anyone's word.
 //!
 //! What a token must be: signed by one of the issuer's current keys; from
-//! the issuer; for one of the organization's client ids (`aud`); fresh; for
-//! this device's sign-in (`nonce`); with a verified email; and used once
-//! (its `jti`, or its hash, kept until it expires).
+//! the issuer; for one of the organization's client ids alone (`aud`, and
+//! `azp` when it's named); fresh; for this device's sign-in (`nonce`);
+//! with a verified email; and used once (its `jti`, or its hash, kept
+//! until it expires).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -115,6 +116,8 @@ enum Flag {
 struct Claims {
     iss: String,
     aud: Audience,
+    #[serde(default)]
+    azp: Option<String>,
     exp: i64,
     iat: i64,
     sub: String,
@@ -229,11 +232,7 @@ impl State {
             .verify(&RSA_PKCS1_2048_8192_SHA256, signed.as_bytes(), &signature)
             .map_err(|_| "bad_proof")?;
         let claims: Claims = B64.decode(claims).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).ok_or("bad_proof")?;
-        let audience = match &claims.aud {
-            Audience::One(one) => vec![one.clone()],
-            Audience::Many(many) => many.clone(),
-        };
-        if !self.issued_by(&claims.iss) || !audience.iter().any(|aud| client_ids.contains(aud)) {
+        if !self.issued_by(&claims.iss) || !for_us_alone(&claims, client_ids) {
             return Err("bad_proof");
         }
         if claims.exp < now - SKEW || claims.iat > now + SKEW {
@@ -266,6 +265,21 @@ impl State {
     pub(crate) fn trust_issuer(&self, iss: &str, jwks: &serde_json::Value) {
         *lock(&self.issuer) = Issuer::Given { iss: iss.to_owned(), keys: parse_keys(jwks) };
     }
+}
+
+/// Whether a token was made for one of `client_ids` and no one else: one
+/// audience, one of them, and the party it was issued to, when named,
+/// one of them too, so a token Google made for another client of the same
+/// project, naming ours only as an audience, proves nothing here.
+fn for_us_alone(claims: &Claims, client_ids: &[String]) -> bool {
+    let aud = match &claims.aud {
+        Audience::One(one) => one,
+        Audience::Many(many) => match many.as_slice() {
+            [one] => one,
+            _ => return false,
+        },
+    };
+    client_ids.contains(aud) && claims.azp.as_ref().is_none_or(|azp| client_ids.contains(azp))
 }
 
 /// How long the signed part of `token` (header and claims) is.

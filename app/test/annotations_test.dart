@@ -191,6 +191,83 @@ void main() {
       expect(cardMarkdown('#hashtag'), '#hashtag');
     });
 
+    test("a thread's card reads in order: a resolve note as the line saying "
+        'who resolved it, a resolve without one as a line where it came, '
+        'and a reopen where it came', () {
+      ThreadComment said(String id, int ms, {bool resolves = false}) =>
+          ThreadComment(
+            id: id,
+            authorAgentId: 'a1',
+            body: id,
+            createdMs: Int64(ms),
+            resolves: resolves,
+          );
+      String read(List<ThreadMoment> moments) => [
+        for (final moment in moments)
+          switch (moment) {
+            ThreadCommentMoment(:final comment) => comment.id,
+            ThreadChangeMoment(reopened: true, :final ms) => 'reopened@$ms',
+            ThreadChangeMoment(:final by, :final note, :final ms) =>
+              'resolved by "$by"@$ms${note == null ? '' : ' with ${note.id}'}',
+          },
+      ].join(', ');
+
+      final noted = Thread(
+        status: ThreadStatus.THREAD_STATUS_RESOLVED,
+        resolvedBy: 'a1',
+        resolvedMs: Int64(3000),
+        comments: [said('c1', 1000), said('c2', 3000, resolves: true)],
+      );
+      expect(read(threadMoments(noted)), 'c1, resolved by "a1"@3000 with c2');
+
+      final bare = Thread(
+        status: ThreadStatus.THREAD_STATUS_RESOLVED,
+        resolvedMs: Int64(60000),
+        comments: [said('c1', 1000), said('c2', 90000)],
+      );
+      expect(read(threadMoments(bare)), 'c1, resolved by ""@60000, c2');
+
+      final reopened = Thread(
+        status: ThreadStatus.THREAD_STATUS_OPEN,
+        reopenedMs: Int64(60000),
+        comments: [
+          said('c1', 1000),
+          said('c2', 3000, resolves: true),
+          said('c3', 70000),
+        ],
+      );
+      expect(
+        read(threadMoments(reopened)),
+        'c1, resolved by "a1"@3000 with c2, reopened@60000, c3',
+      );
+    });
+
+    test('a folded resolved thread says who resolved it and its replies', () {
+      final backend = RecordingBackend()
+        ..workspace.apply(
+          Workspace(
+            agents: [Agent(id: 'a1', name: 'Bruno')],
+          ),
+        );
+      Thread thread({String by = 'a1', int ms = 1, int comments = 3}) => Thread(
+        status: ThreadStatus.THREAD_STATUS_RESOLVED,
+        resolvedBy: by,
+        resolvedMs: Int64(ms),
+        comments: [
+          for (var i = 0; i < comments; i++)
+            ThreadComment(id: 'c$i', body: 'Words'),
+          ThreadComment(id: 'empty'),
+        ],
+      );
+      expect(foldedLine(backend, thread()), 'Resolved by Bruno · 2 replies');
+      expect(
+        foldedLine(backend, thread(by: '', comments: 2)),
+        'Resolved by you · 1 reply',
+      );
+      expect(foldedLine(backend, thread(comments: 1)), 'Resolved by Bruno');
+      expect(foldedLine(backend, thread(ms: 0, comments: 1)), 'Resolved');
+    });
+
     test('a card widens with its pane, from where the margin starts to '
         'where the document keeps its reading width', () {
       expect(Commented.cardWidthFor(Commented.wideFrom), Commented.cardWidth);
@@ -460,8 +537,103 @@ void main() {
       expect(find.text('Lead with this.'), findsNothing);
       await tester.tap(find.text('Show 1 resolved'));
       await settle(tester);
+      // Folded to what it was on and one line, until it's picked.
+      expect(find.text('Resolved'), findsOneWidget);
+      expect(find.text('Lead with this.'), findsNothing);
+      await tester.tap(find.text('Resolved'));
+      await settle(tester);
       expect(find.text('Lead with this.'), findsOneWidget);
       expect(find.text('Resolved'), findsOneWidget);
+    });
+
+    Thread resolvedByBuilder({bool note = true}) =>
+        _thread(
+            status: ThreadStatus.THREAD_STATUS_RESOLVED,
+            draft: false,
+            body: 'Why this?',
+          )
+          ..resolvedBy = 'a1'
+          ..resolvedMs = Int64(
+            DateTime.now()
+                .subtract(const Duration(hours: 2))
+                .millisecondsSinceEpoch,
+          )
+          ..comments.addAll([
+            ThreadComment(
+              id: 'c2',
+              authorAgentId: 'a1',
+              body: 'Because the claim leads.',
+              createdMs: Int64(
+                DateTime.now()
+                    .subtract(const Duration(hours: 3))
+                    .millisecondsSinceEpoch,
+              ),
+            ),
+            if (note)
+              ThreadComment(
+                id: 'c3',
+                authorAgentId: 'a1',
+                body: 'Moved it up.',
+                resolves: true,
+                createdMs: Int64(
+                  DateTime.now()
+                      .subtract(const Duration(hours: 2))
+                      .millisecondsSinceEpoch,
+                ),
+              ),
+          ]);
+
+    testWidgets('a resolved thread folds to who resolved it and how many '
+        'replies; picked, it says so on a line of its own over the note, '
+        'which the reply field warns replying reopens', (tester) async {
+      await _showEssay(tester, threads: [resolvedByBuilder()]);
+      await tester.tap(find.text('Show 1 resolved'));
+      await settle(tester);
+      expect(find.text('Resolved by Builder · 2 replies'), findsOneWidget);
+      expect(find.text('Moved it up.', findRichText: true), findsNothing);
+      await tester.tap(find.text('Resolved by Builder · 2 replies'));
+      await settle(tester);
+      expect(find.text('Builder resolved this · 2 h ago'), findsOneWidget);
+      expect(find.text('Moved it up.', findRichText: true), findsWidgets);
+      expect(find.text('Resolved'), findsNothing);
+      await tester.tap(find.text('Reply'));
+      await settle(tester);
+      expect(
+        find.text('Replying reopens this. ↩ sends to Builder'),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets('a new reply is marked until the card has been in sight '
+        'for 2 s, then said seen', (tester) async {
+      final harness = await _showEssay(
+        tester,
+        threads: [
+          _thread(draft: false)
+            ..comments.add(
+              ThreadComment(
+                id: 'c2',
+                authorAgentId: 'a1',
+                body: 'On it.',
+                unseen: true,
+              ),
+            ),
+        ],
+      );
+      expect(find.text('New reply'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 1));
+      expect(
+        harness.backend.sent.where((m) => m.hasSeeThreadComments()),
+        isEmpty,
+      );
+      await tester.pump(const Duration(milliseconds: 1600));
+      expect(
+        harness.backend.sent
+            .lastWhere((m) => m.hasSeeThreadComments())
+            .seeThreadComments
+            .commentIds,
+        ['c2'],
+      );
     });
 
     testWidgets("a resolved thread's long reply reads in full: as Markdown, "
@@ -489,6 +661,15 @@ void main() {
       );
       await tester.tap(find.text('Show 1 resolved'));
       await settle(tester);
+      // Folded, it steps back.
+      double opacityOver(Finder finder) => tester
+          .widgetList<Opacity>(
+            find.ancestor(of: finder.first, matching: find.byType(Opacity)),
+          )
+          .fold(1.0, (all, each) => all * each.opacity);
+      expect(opacityOver(find.text('Resolved · 1 reply')), lessThan(1));
+      await tester.tap(find.text('Resolved · 1 reply'));
+      await settle(tester);
       final last = find.text('The last line of the reply.', findRichText: true);
       expect(last, findsWidgets);
       // Its list as a list, not the Markdown's own marks.
@@ -497,13 +678,6 @@ void main() {
         find.textContaining('point number 1,', findRichText: true),
         findsWidgets,
       );
-      // Only the card's header steps back.
-      double opacityOver(Finder finder) => tester
-          .widgetList<Opacity>(
-            find.ancestor(of: finder.first, matching: find.byType(Opacity)),
-          )
-          .fold(1.0, (all, each) => all * each.opacity);
-      expect(opacityOver(find.text('Resolved')), lessThan(1));
       expect(opacityOver(last), 1);
 
       final pane = tester.getRect(find.byType(Commented));

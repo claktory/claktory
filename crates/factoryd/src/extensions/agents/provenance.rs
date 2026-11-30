@@ -5,10 +5,8 @@
 //! sender's run at the time (bound by Claktory: what that run read is
 //! context, not a confirmed reply), the messages it answers (`reply_to`,
 //! each checked to be an agent's message the sender received), why it was
-//! sent as the sender said (`intent`), and what the sender had read then
-//! (its taint: the web pages it read through browser control), kept for
-//! the trail only, since nothing a sender read reaches those it messages.
-//! Rows from before it keep NULLs there: unknown, never clean. An agent
+//! sent as the sender said (`intent`). Rows from before it keep NULLs
+//! there: unknown. An agent
 //! reads each message's number (`msg="…"` on its event) to answer it.
 //!
 //! Quiet copies: a sender can ask for a copy for its lead (`copy_lead`)
@@ -78,13 +76,12 @@ const NOTE_SENDERS: usize = 5;
 pub(crate) const COPIES_TOOL: &str = "agents_copies";
 const COPIES: &str = "The quiet copies agents you lead sent you (they asked for a copy with agents_send's copy_lead; it didn't wake you): the unread ones, oldest first, which then count as read. `all` lists the latest ones instead, read or not, to look again. `limit`: how many (20 at most).";
 
-/// What Claktory records of a send with each row: its id, the sender's
-/// run, and the sender's taint then (JSON).
+/// What Claktory records of a send with each row: its id and the
+/// sender's run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Sent {
     pub send_id: String,
     pub sender_run: Option<i64>,
-    pub taint: String,
     /// The device the sender's run was asked from, the sender added to its
     /// way (`crate::activity::origin`).
     pub origin: Option<crate::activity::origin::Origin>,
@@ -119,17 +116,15 @@ pub(crate) fn send_id() -> String {
     crate::encoding::hex(&crate::vault::crypto::random::<16>())
 }
 
-/// What the sender records now: the send's id, its run and its taint, as
-/// a record of where the message came from; the taint never reaches those
-/// it messages.
+/// What the sender records now: the send's id and its run, as a record of
+/// where the message came from.
 pub(crate) fn sent(factory: &Factory, sender: &str) -> Sent {
-    let taint = serde_json::to_string(&factory.pipes.taint_of(sender)).unwrap_or_else(|_| "{}".to_owned());
     let inner = factory.lock();
     let runtime = inner.agents.get(sender);
     let sender_run = runtime.and_then(|runtime| runtime.run);
     let name = inner.config.agent(sender).map_or(sender, |agent| agent.name.as_str());
     let origin = runtime.and_then(|runtime| runtime.origin.as_ref()).map(|origin| origin.via(name));
-    Sent { send_id: send_id(), sender_run, taint, origin }
+    Sent { send_id: send_id(), sender_run, origin }
 }
 
 /// `said`, checked before anything is sent: a known intent, never a
@@ -195,7 +190,7 @@ pub(crate) fn record(store: &Store, copy: &Copy<'_>) -> rusqlite::Result<i64> {
     let db = store.db();
     db.execute(
         "INSERT INTO quiet_copies (agent, send_id, sender_id, sender, text, to_ids, reply_to, intent, taint, created)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '{}', ?9)",
         params![
             copy.lead,
             copy.sent.send_id,
@@ -205,7 +200,6 @@ pub(crate) fn record(store: &Store, copy: &Copy<'_>) -> rusqlite::Result<i64> {
             json!(copy.to).to_string(),
             json!(copy.said.reply_to).to_string(),
             copy.said.intent,
-            copy.sent.taint,
             now_ms()
         ],
     )?;
@@ -328,8 +322,7 @@ fn read(factory: &Arc<Factory>, reader: &str, args: &ReadArgs) -> Result<ToolRes
         let none = if args.all { "No agent has sent you a quiet copy." } else { "No unread quiet copies. all: true lists the latest ones again." };
         return Ok(ToolResult::text(none, json!({"copies": []})));
     }
-    // Every copy is given: nothing a sender read reaches its readers (its
-    // `taint` column only records it).
+    // Every copy is given.
     let checked = vec![true; rows.len()];
     let unread: Vec<i64> = rows.iter().filter(|copy| !copy.read).map(|copy| copy.id).collect();
     if !unread.is_empty() {
@@ -433,7 +426,7 @@ mod tests {
             pipe_seqs: Vec::new(),
             provenance: Some(provenance),
         };
-        let sent = Sent { send_id: "s1".to_owned(), sender_run: Some(3), taint: "{}".to_owned(), origin: None };
+        let sent = Sent { send_id: "s1".to_owned(), sender_run: Some(3), origin: None };
         let queued = Queued { sent: Some(sent), ..Queued::event("Over to you.".to_owned(), event) };
         let id = store.add_message("max", &queued).expect("added");
         store
@@ -445,13 +438,13 @@ mod tests {
             waiting["max"].iter().map(|queued| queued.event.as_ref().and_then(|event| event.provenance.clone())).collect();
         let restored = Provenance { message: u64::try_from(id).expect("id"), reply_to: vec![7], intent: "handoff".to_owned(), ..Provenance::default() };
         assert_eq!(back, [Some(restored), None]);
-        let (send_id, run, taint): (String, i64, String) = store
+        let (send_id, run): (String, i64) = store
             .db()
-            .query_row("SELECT send_id, sender_run, taint FROM messages WHERE id = ?1", [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .query_row("SELECT send_id, sender_run FROM messages WHERE id = ?1", [id], |row| Ok((row.get(0)?, row.get(1)?)))
             .expect("row");
-        assert_eq!((send_id.as_str(), run, taint.as_str()), ("s1", 3, "{}"));
-        let unknown: Option<String> = store.db().query_row("SELECT taint FROM messages WHERE text = 'old'", [], |row| row.get(0)).expect("row");
-        assert_eq!(unknown, None, "an old row's taint is unknown, not clean");
+        assert_eq!((send_id.as_str(), run), ("s1", 3));
+        let unknown: Option<String> = store.db().query_row("SELECT send_id FROM messages WHERE text = 'old'", [], |row| row.get(0)).expect("row");
+        assert_eq!(unknown, None, "an old row's send is unknown");
         drop(store);
         let _ = std::fs::remove_file(&path);
     }

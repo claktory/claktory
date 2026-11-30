@@ -43,7 +43,10 @@
 		7C3A5E9B2D4F6A8C0E1B2F33 /* OlderApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C3A5E9B2D4F6A8C0E1B2F44 /* OlderApp.swift */; };
 		C0EC71002B3C4D5E6F700053 /* NetworkPath.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0EC71002B3C4D5E6F700054 /* NetworkPath.swift */; };
 		C0EC71002B3C4D5E6F700091 /* SecretClipboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0EC71002B3C4D5E6F700092 /* SecretClipboard.swift */; };
+		D1F7A3E04B5C6D7E8F901A2B /* TextFieldNames.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1F7A3E04B5C6D7E8F901A2C /* TextFieldNames.swift */; };
 		C0EC71002B3C4D5E6F700093 /* DmKeys.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0EC71002B3C4D5E6F700094 /* DmKeys.swift */; };
+		0A6A01D02B3C4D5E6F700001 /* OrgIdentities.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0A6A01D02B3C4D5E6F700002 /* OrgIdentities.swift */; };
+		0A6A01D02B3C4D5E6F700003 /* GoogleSignIn.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0A6A01D02B3C4D5E6F700004 /* GoogleSignIn.swift */; };
 		C0EC71002B3C4D5E6F700071 /* Notifications.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0EC71002B3C4D5E6F700072 /* Notifications.swift */; };
 		B4A0B4A02B3C4D5E6F700001 /* BrowserBroker.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4A0B4A02B3C4D5E6F700002 /* BrowserBroker.swift */; };
 		B4A0B4A02B3C4D5E6F700003 /* BrowserBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4A0B4A02B3C4D5E6F700004 /* BrowserBridge.swift */; };
@@ -109,7 +112,10 @@
 		7C3A5E9B2D4F6A8C0E1B2F44 /* OlderApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OlderApp.swift; sourceTree = "<group>"; };
 		C0EC71002B3C4D5E6F700054 /* NetworkPath.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkPath.swift; sourceTree = "<group>"; };
 		C0EC71002B3C4D5E6F700092 /* SecretClipboard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecretClipboard.swift; sourceTree = "<group>"; };
+		D1F7A3E04B5C6D7E8F901A2C /* TextFieldNames.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TextFieldNames.swift; sourceTree = "<group>"; };
 		C0EC71002B3C4D5E6F700094 /* DmKeys.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DmKeys.swift; sourceTree = "<group>"; };
+		0A6A01D02B3C4D5E6F700002 /* OrgIdentities.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OrgIdentities.swift; sourceTree = "<group>"; };
+		0A6A01D02B3C4D5E6F700004 /* GoogleSignIn.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = GoogleSignIn.swift; path = ../../ios/Runner/GoogleSignIn.swift; sourceTree = "<group>"; };
 		C0EC71002B3C4D5E6F700072 /* Notifications.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Notifications.swift; sourceTree = "<group>"; };
 		B4A0B4A02B3C4D5E6F700002 /* BrowserBroker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserBroker.swift; sourceTree = "<group>"; };
 		B4A0B4A02B3C4D5E6F700004 /* BrowserBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserBridge.swift; sourceTree = "<group>"; };
@@ -228,7 +234,10 @@
 				7C3A5E9B2D4F6A8C0E1B2F44 /* OlderApp.swift */,
 				C0EC71002B3C4D5E6F700054 /* NetworkPath.swift */,
 				C0EC71002B3C4D5E6F700092 /* SecretClipboard.swift */,
+				D1F7A3E04B5C6D7E8F901A2C /* TextFieldNames.swift */,
 				C0EC71002B3C4D5E6F700094 /* DmKeys.swift */,
+				0A6A01D02B3C4D5E6F700002 /* OrgIdentities.swift */,
+				0A6A01D02B3C4D5E6F700004 /* GoogleSignIn.swift */,
 				C0EC71002B3C4D5E6F700072 /* Notifications.swift */,
 				B4A0B4A02B3C4D5E6F700002 /* BrowserBroker.swift */,
 				B4A0B4A02B3C4D5E6F700004 /* BrowserBridge.swift */,
@@ -437,7 +446,10 @@
 				7C3A5E9B2D4F6A8C0E1B2F33 /* OlderApp.swift in Sources */,
 				C0EC71002B3C4D5E6F700053 /* NetworkPath.swift in Sources */,
 				C0EC71002B3C4D5E6F700091 /* SecretClipboard.swift in Sources */,
+				D1F7A3E04B5C6D7E8F901A2B /* TextFieldNames.swift in Sources */,
 				C0EC71002B3C4D5E6F700093 /* DmKeys.swift in Sources */,
+				0A6A01D02B3C4D5E6F700001 /* OrgIdentities.swift in Sources */,
+				0A6A01D02B3C4D5E6F700003 /* GoogleSignIn.swift in Sources */,
 				C0EC71002B3C4D5E6F700071 /* Notifications.swift in Sources */,
 				B4A0B4A02B3C4D5E6F700001 /* BrowserBroker.swift in Sources */,
 				B4A0B4A02B3C4D5E6F700003 /* BrowserBridge.swift in Sources */,

@@ -57,6 +57,12 @@ pub fn relay_config() -> RelayConfig {
         limits: Default::default(),
         key_cache_capacity: Some(1024),
         access: Arc::new(AllowAll),
+        // Claktory: the fallback hook, unused.
+        fallback: None,
+        // Claktory: no connection cap.
+        max_connections: None,
+        #[cfg(test)]
+        establish_timeout: None,
     }
 }
 

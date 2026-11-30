@@ -7,10 +7,15 @@
 //! (UpdateSettings.checklist), how many panes `show` keeps open
 //! (UpdateSettings.max_open_panes), the voice model (InstallSpeechModel,
 //! RemoveSpeechModel) and the app dock's pins (PinApp). Everything else in
-//! Settings lives in the settings file, which admin agents edit.
+//! Settings lives in the settings file, which admin agents edit; how each
+//! kind of window opens (UpdateSettings.open_filling_window) is there too,
+//! and the tool sets it as well.
 //!
 //! projects_group arranges projects into the sidebar's groups
 //! (`crate::project_groups`), through the app's own requests.
+//!
+//! The browsers_ tools read and change Claktory's browser
+//! (`super::browsers`).
 //!
 //! Only admin agents get the tool, and it checks again when it runs. Where
 //! the push relay sends notifications stays the person's (Settings alone).
@@ -36,9 +41,9 @@ static MANIFEST: Manifest = Manifest {
     name: "Settings",
     icon: "gauge",
     #[cfg(target_os = "macos")]
-    description: "Lets an admin agent read and change the settings Claktory keeps outside the settings file, as you would in Settings: advanced diagnostics, keeping this Mac awake, notifications, the checklist's intervals, panes, the voice model and the app dock, and arrange projects into groups.",
+    description: "Lets an admin agent read and change the settings Claktory keeps outside the settings file, as you would in Settings: advanced diagnostics, keeping this Mac awake, notifications, the checklist's intervals, panes, the voice model and the app dock, and how each kind of window opens, and arrange projects into groups. It also reads Claktory's browser, can stop an agent's browser, and asks you before changing the browser's settings.",
     #[cfg(not(target_os = "macos"))]
-    description: "Lets an admin agent read and change the settings Claktory keeps outside the settings file, as you would in Settings: advanced diagnostics, notifications, the checklist's intervals, panes, the voice model and the app dock, and arrange projects into groups.",
+    description: "Lets an admin agent read and change the settings Claktory keeps outside the settings file, as you would in Settings: advanced diagnostics, notifications, the checklist's intervals, panes, the voice model and the app dock, and how each kind of window opens, and arrange projects into groups. It also reads Claktory's browser, can stop an agent's browser, and asks you before changing the browser's settings.",
     default_enabled: false,
     options: &[],
 };
@@ -52,7 +57,7 @@ const SETTINGS: &str = "Read or change the settings Claktory keeps outside the s
 - max_open_panes: how many panes show keeps open beside a conversation, 1 to 11; 0 for the default.
 - voice_model: install (downloads it: it's large, so ask the person first; the answer says its size) or remove (deletes it; voice messages waiting for it fail).
 - pin_app: the app dock: an installed app's id, pinned true (at position, 0 first; left out, last) or false.
-Once you've read a web page or a pipe, you can read these but not change them.";
+- open_filling_window: how each kind of window opens by default, by kind: true fills the window, false opens it as a pane beside the conversation, null puts it back to how it opens by default. Only the kinds you give change. Kinds: text, image, video and pdf (files shown), app (every app's views) or app:<app id> (one app's, which comes first), settings, marketplace, changelog (What's new), map, usage, inbox (Needs you), monitors, files (a project's Files) and browser (an agent's browser, watched). It's the settings file's display.open_filling_window.";
 
 const PROJECTS_GROUP: &str = "Arrange projects into groups in the sidebar, when the person asks (\"put the shop's projects in a group\"): action create (name, and project to move into it at once; a new group goes first), rename (group, name), delete (group: its projects stay, outside any group), move (project, and group, or \"\" to take it out of its group) or order (group, and before: the group it goes before, or \"\" for last). Groups and projects are named by their name or id; the settings file's project_groups lists the groups in order, each with its projects. A group is arrangement only: messaging, leads, pipes, folders and archiving stay per project, and an archived project keeps its group.";
 
@@ -68,7 +73,8 @@ impl Extension for Settings {
         let person = inner.config.person();
         let awake = if cfg!(target_os = "macos") { " keeping this Mac awake," } else { "" };
         vec![PromptSection::static_text(format!(
-            "## Settings\n\nSome of Settings lives in factory.db, not the settings file: advanced diagnostics,{awake} notifications and each agent's Notify me, the checklist's intervals, the pane limit, the voice model and the app dock. Read and change those with the settings tool, never by editing the settings file or the database; change one only when {person} asks. Turning advanced diagnostics off deletes everything they kept: only when {person} explicitly asks. Arrange projects into groups in the sidebar with projects_group, when {person} asks.\n"
+            "## Settings\n\nSome of Settings lives in factory.db, not the settings file: advanced diagnostics,{awake} notifications and each agent's Notify me, the checklist's intervals, the pane limit, the voice model and the app dock. Read and change those with the settings tool, never by editing the settings file or the database; change one only when {person} asks. The tool also sets how each kind of window opens, filling the window or as a pane. Turning advanced diagnostics off deletes everything they kept: only when {person} explicitly asks. Arrange projects into groups in the sidebar with projects_group, when {person} asks.\n{}",
+            super::browsers::prompt(person)
         ))]
     }
 
@@ -124,6 +130,11 @@ impl Extension for Settings {
                     "required": ["app", "pinned"],
                     "additionalProperties": false,
                 },
+                "open_filling_window": {
+                    "type": "object",
+                    "description": "By kind of window: true fills the window, false a pane, null the default.",
+                    "additionalProperties": {"type": ["boolean", "null"]},
+                },
             },
             "additionalProperties": false,
         });
@@ -140,10 +151,16 @@ impl Extension for Settings {
             },
             "additionalProperties": false,
         });
-        vec![
+        let mut tools = vec![
             async_tool(factory, agent, "settings", "Settings", SETTINGS, parameters, settings),
             async_tool(factory, agent, "projects_group", "Group projects", PROJECTS_GROUP, group, group_projects),
-        ]
+        ];
+        tools.extend(super::browsers::tools(factory, agent));
+        tools
+    }
+
+    fn owns_tool(&self, name: &str) -> bool {
+        name == ID || name.starts_with("settings_") || name.starts_with("browsers_")
     }
 
     fn admin_default(&self) -> bool {
@@ -197,6 +214,7 @@ struct SettingsArgs {
     max_open_panes: Option<u32>,
     voice_model: Option<String>,
     pin_app: Option<Pin>,
+    open_filling_window: Option<BTreeMap<String, Option<bool>>>,
 }
 
 /// "22:00" as minutes after midnight.
@@ -311,6 +329,22 @@ fn changes(factory: &Factory, agent: &str, args: SettingsArgs) -> Result<Vec<Cha
     if let Some(pin) = args.pin_app {
         let position = pin.position.unwrap_or(i32::MAX);
         changes.push(Change::Pin(v1::PinApp { app_id: pin.app.trim().to_owned(), pinned: pin.pinned, position }));
+    }
+    if let Some(given) = args.open_filling_window {
+        let mut kinds = factory.lock().config.display.open_filling_window.clone();
+        for (kind, fills) in given {
+            let kind = kind.trim().to_owned();
+            if !crate::config::window_kind(&kind) {
+                return Err(crate::config::not_a_window_kind(&kind));
+            }
+            match fills {
+                Some(fills) => kinds.insert(kind, fills),
+                None => kinds.remove(&kind),
+            };
+        }
+        let kinds = v1::OpenFillingWindow { kinds: kinds.into_iter().collect() };
+        let request = v1::UpdateSettings { open_filling_window: Some(kinds), ..Default::default() };
+        changes.push(Change::Settings(Box::new(request), "how windows open".to_owned()));
     }
     Ok(changes)
 }
@@ -459,11 +493,6 @@ async fn settings(factory: Arc<Factory>, agent: String, args: SettingsArgs) -> R
         return Err("Only an admin agent can change these settings.".to_owned());
     }
     let changes = changes(&factory, &agent, args)?;
-    if !changes.is_empty() {
-        // A page or a pipe it read mustn't change the person's settings
-        // (as for agents_stop); reading them is fine.
-        super::untainted(&factory, &agent, "change these settings", "change them in Settings. Nothing was changed.")?;
-    }
     let mut done = Vec::new();
     for change in changes {
         match apply(&factory, change).await {
@@ -582,6 +611,20 @@ fn now(factory: &Factory) -> String {
         "Panes beside a conversation: {}{}",
         crate::config::open_panes(chosen),
         if chosen == 0 { " (the default)" } else { "" }
+    );
+
+    let windows = factory.lock().config.display.open_filling_window.clone();
+    let (filling, panes): (Vec<_>, Vec<_>) = windows.iter().partition(|(_, fills)| **fills);
+    let list = |kinds: Vec<(&String, &bool)>| kinds.into_iter().map(|(kind, _)| kind.as_str()).collect::<Vec<_>>().join(", ");
+    let _ = writeln!(
+        text,
+        "Windows: {}",
+        match (filling.is_empty(), panes.is_empty()) {
+            (true, true) => "every kind opens as it does by default".to_owned(),
+            (false, true) => format!("filling the window {}; the rest as by default", list(filling)),
+            (true, false) => format!("as a pane {}; the rest as by default", list(panes)),
+            (false, false) => format!("filling the window {}; as a pane {}; the rest as by default", list(filling), list(panes)),
+        }
     );
 
     let voice = factory.speech.view();

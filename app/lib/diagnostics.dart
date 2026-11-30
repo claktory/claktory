@@ -17,6 +17,7 @@ import 'notification_settings.dart' show NotificationSwitch;
 import 'protocol/factory/v1/factory.pb.dart';
 import 'resources.dart' show formatBytes;
 import 'scope.dart';
+import 'settings_shell.dart' show SettingAnchor;
 import 'settings_view.dart' show SettingRequests;
 
 /// The switch's note: what's recorded, who reads it and how long it's
@@ -150,11 +151,14 @@ class _DiagnosticsSettingsState extends State<DiagnosticsSettings>
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        NotificationSwitch(
-          label: 'Record advanced diagnostics',
-          note: diagnosticsNote(diagnostics.keepDays),
-          value: diagnostics.share,
-          onChanged: (on) => _turn(on, diagnostics),
+        SettingAnchor(
+          id: 'record-diagnostics',
+          child: NotificationSwitch(
+            label: 'Record advanced diagnostics',
+            note: diagnosticsNote(diagnostics.keepDays),
+            value: diagnostics.share,
+            onChanged: (on) => _turn(on, diagnostics),
+          ),
         ),
         if (diagnostics.share) ...[
           const SizedBox(height: Space.m),

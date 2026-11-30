@@ -167,6 +167,10 @@ enum MainError {
     /// An import into this home hasn't finished: it doesn't start half made.
     #[error("{0}")]
     ImportUnfinished(String),
+    /// A first start from a bootstrap file didn't finish: it doesn't start
+    /// as anything else.
+    #[error("{0}")]
+    Bootstrap(String),
     /// QA builds only: FACTORY_QA_ANTHROPIC_URL that the guard refuses.
     #[cfg(feature = "qa-provider")]
     #[error("{0}")]
@@ -199,6 +203,10 @@ fn main() -> ExitCode {
     // backend any, no longer inheritable.
     #[cfg(windows)]
     factoryd::windows::handoff::seal();
+    // Before anything loads a DLL by name: never from the folder it was
+    // started in. Failing leaves Windows' own order, as before.
+    #[cfg(windows)]
+    let _ = factoryd::windows::dll_search::limit();
     // A command's log filter (see factory_agent::secrets::filter_main): one
     // per command with secrets, so it starts lean, without a runtime or logs.
     // It holds the command's values, so first it dumps no core and, on
@@ -206,6 +214,13 @@ fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("redact") {
         factoryd::vault::memory::harden();
         return factory_agent::secrets::filter_main();
+    }
+    // A sound file decoded for the viewer (previews/audio.rs), shut in
+    // first: the file on stdin, a WAV on stdout, one JSON line on stderr;
+    // no runtime or logs.
+    if std::env::args().nth(1).as_deref() == Some("audio") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        return factoryd::audio_main(&args);
     }
     // Claktory's browser runner (#435): its stdout is the wire to factoryd,
     // and it makes its own namespaces while it's still a single thread.
@@ -222,6 +237,21 @@ fn main() -> ExitCode {
     if args.iter().map(String::as_str).filter(|arg| *arg != "--dev").eq(["supervisor-version"]) {
         println!("{}", update::SUPERVISOR_VERSION);
         return ExitCode::SUCCESS;
+    }
+    // An installer's check of a bootstrap file, with the factoryd it's
+    // about to install: no home, no network. An older factoryd fails it.
+    let words: Vec<&str> = args.iter().map(String::as_str).filter(|arg| *arg != "--dev").collect();
+    if let ["bootstrap", "check", file] = words.as_slice() {
+        return match factoryd::org::bootstrap::check(std::path::Path::new(file)) {
+            Ok(role) => {
+                println!("{role}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::from(3)
+            }
+        };
     }
     if let Some(at) = args.iter().position(|arg| arg != "--dev")
         && (args[at] == "install" || args[at] == "uninstall")
@@ -1116,7 +1146,10 @@ async fn serve(instance: Instance, handed: Option<factoryd::vault::handoff::Hand
         factoryd::move_import::moved::serve(listener, &home, moved).await;
         return Ok(());
     }
+    // A new home in an organization starts from its bootstrap file.
+    let bootstrap = factoryd::org::bootstrap::wanted();
     let factory = Factory::open(home.clone(), models).await?;
+    factoryd::org::bootstrap::at_start(&factory, bootstrap).await.map_err(MainError::Bootstrap)?;
     // QA builds: the QA person's token, once the home is ready, in a QA
     // sandbox or the dev Claktory alone.
     #[cfg(feature = "qa-person")]

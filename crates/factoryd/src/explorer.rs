@@ -77,10 +77,9 @@ impl Factory {
         {
             let mut inner = self.lock();
             // The newly selected agent's panel.
-            let view = self.current_view(&inner);
-            self.set_view(&mut inner, view);
+            crate::panels::refresh_all(self, &mut inner);
             self.broadcast_workspace(&inner);
-            if let Some(transcript) = inner.state.selected_agent.as_deref().and_then(|agent| crate::factory::transcript_of(&inner, agent)) {
+            if let Some(transcript) = inner.state.selected_agent.as_deref().and_then(|agent| crate::factory::transcript_of(self, &inner, agent)) {
                 self.send_transcript(&inner, transcript);
             }
         }
@@ -90,8 +89,8 @@ impl Factory {
     }
 
     /// Opens or closes a folder: in the project's own folder, with `folder`
-    /// in that folder of the project, or with `agent` in that agent's own
-    /// checkout.
+    /// in that folder of the project, or with `agent` in its checkout or
+    /// its working folder on another computer.
     pub async fn expand_folder(&self, project: &str, folder: &str, agent: &str, path: &str, expanded: bool) -> Result<(), RequestError> {
         let relative = Path::new(path);
         if path.is_empty() || !relative.components().all(|component| matches!(component, Component::Normal(_))) {
@@ -273,6 +272,14 @@ impl Factory {
                     ..v1::ExplorerRoot::default()
                 };
                 roots.push((root, there.folder(), own));
+                continue;
+            }
+            if let Some(there) = self.computers.there(self, &agent.id) {
+                let mut own = inner.state.explorer.get(&checkout_key(&project.id, &agent.id)).cloned().unwrap_or_default();
+                own.show_all = view.show_all;
+                let folder = crate::computers::calls::plain_folder(&there, &inner.config, agent);
+                let root = v1::ExplorerRoot { agent_id: agent.id.clone(), computer_id: there.computer, ..Default::default() };
+                roots.push((root, folder, own));
                 continue;
             }
             let Some(checkout) = crate::runner::checkout(&self.home, &inner.config, agent) else { continue };

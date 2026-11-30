@@ -679,6 +679,39 @@ void main() {
       semantics.dispose();
     });
 
+    testWidgets("at a large text size a sheet's Close grows with its "
+        'title, on a finger-sized target', (tester) async {
+      late BuildContext context;
+      await _show(tester, _Context((found) => context = found));
+      Future<Size> close(double scale) async {
+        tester.platformDispatcher.textScaleFactorTestValue = scale;
+        await tester.pump();
+        showPanel(
+          context,
+          title: 'Checklist',
+          builder: (context, close) => const Text('Body'),
+        );
+        await pumpFrames(tester);
+        final x = find.descendant(
+          of: find.bySemanticsLabel('Close').last,
+          matching: find.byType(ExtensionGlyph),
+        );
+        final size = tester.getRect(x).size;
+        expect(
+          tester.getSize(find.bySemanticsLabel('Close').last).height,
+          greaterThanOrEqualTo(44),
+        );
+        await tester.tap(find.bySemanticsLabel('Close').last);
+        await pumpFrames(tester);
+        return size;
+      }
+
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final small = await close(1);
+      final large = await close(2);
+      expect(large.width, greaterThan(small.width * 1.5));
+    });
+
     testWidgets('with Reduce Motion it fades rather than slides', (
       tester,
     ) async {

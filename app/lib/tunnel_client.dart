@@ -33,12 +33,14 @@ export 'tunnel/api/tunnel.dart'
 abstract interface class Tunnels {
   /// A tunnel to the backend [endpointId] (through [relays], or straight
   /// to its direct [addresses], from its pairing code), as the device
-  /// [deviceKey].
+  /// [deviceKey], looking it up as the code's [lookup] says (`l=`: empty
+  /// for n0's, "none", or a lookup's URL).
   Future<Tunnel> open({
     required String deviceKey,
     required String endpointId,
     required List<String> relays,
     List<String> addresses = const [],
+    String lookup = '',
   });
 
   /// The endpoint ids, as lowercase hex, a pairing number is worked out
@@ -47,6 +49,22 @@ abstract interface class Tunnels {
   Future<({String device, String backend})> pairingIds({
     required String deviceKey,
     required String endpointId,
+  });
+}
+
+/// Tunnels that also reach an organization's Claktories, each as that
+/// organization's identity on this device.
+abstract interface class OrgTunnels implements Tunnels {
+  /// A tunnel to the organization's Claktory [endpointId] as the identity
+  /// whose key is [deviceKey]: on an endpoint of that identity's own, homed
+  /// only on the organization's [relays], which no Claktory changes, and
+  /// looking it up only in the organization's [lookup] (empty: none).
+  Future<Tunnel> openOrg({
+    required String deviceKey,
+    required String endpointId,
+    required List<String> relays,
+    List<String> addresses = const [],
+    String lookup = '',
   });
 }
 
@@ -121,7 +139,7 @@ class AnsweringRuntime implements TunnelRuntime {
 }
 
 /// The tunnel, in Rust, loaded on first use.
-class RustTunnels implements Tunnels {
+class RustTunnels implements OrgTunnels {
   RustTunnels();
 
   static Future<void>? _loaded;
@@ -137,6 +155,7 @@ class RustTunnels implements Tunnels {
     required String endpointId,
     required List<String> relays,
     List<String> addresses = const [],
+    String lookup = '',
   }) async {
     await load();
     final handle = await rust.openTunnel(
@@ -144,6 +163,26 @@ class RustTunnels implements Tunnels {
       endpointId: endpointId,
       relays: relays,
       addresses: addresses,
+      lookup: lookup,
+    );
+    return _RustTunnel(handle);
+  }
+
+  @override
+  Future<Tunnel> openOrg({
+    required String deviceKey,
+    required String endpointId,
+    required List<String> relays,
+    List<String> addresses = const [],
+    String lookup = '',
+  }) async {
+    await load();
+    final handle = await rust.openOrgTunnel(
+      deviceKey: deviceKey,
+      endpointId: endpointId,
+      relays: relays,
+      addresses: addresses,
+      lookup: lookup,
     );
     return _RustTunnel(handle);
   }

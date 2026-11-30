@@ -9,6 +9,7 @@
 import 'api/account.dart';
 import 'api/dm.dart';
 import 'api/dm_transfer.dart';
+import 'api/link.dart';
 import 'api/tunnel.dart';
 import 'api/windows.dart';
 
@@ -199,6 +200,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64 dco_decode_box_autoadd_i_64(dynamic raw);
 
   @protected
+  OrgPlaces dco_decode_box_autoadd_org_places(dynamic raw);
+
+  @protected
   DmByAgent dco_decode_dm_by_agent(dynamic raw);
 
   @protected
@@ -328,6 +332,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64 dco_decode_i_64(dynamic raw);
 
   @protected
+  LinkError dco_decode_link_error(dynamic raw);
+
+  @protected
+  LinkErrorKind dco_decode_link_error_kind(dynamic raw);
+
+  @protected
   List<String> dco_decode_list_String(dynamic raw);
 
   @protected
@@ -364,10 +374,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<Uint8List> dco_decode_list_list_prim_u_8_strict(dynamic raw);
 
   @protected
+  List<OrgReachable> dco_decode_list_org_reachable(dynamic raw);
+
+  @protected
   List<int> dco_decode_list_prim_u_8_loose(dynamic raw);
 
   @protected
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
+
+  @protected
+  List<(String, String)> dco_decode_list_record_string_string(dynamic raw);
 
   @protected
   String? dco_decode_opt_String(dynamic raw);
@@ -417,10 +433,25 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64? dco_decode_opt_box_autoadd_i_64(dynamic raw);
 
   @protected
+  OrgPlaces? dco_decode_opt_box_autoadd_org_places(dynamic raw);
+
+  @protected
   Uint8List? dco_decode_opt_list_prim_u_8_strict(dynamic raw);
 
   @protected
+  OrgPlaces dco_decode_org_places(dynamic raw);
+
+  @protected
+  OrgReachRequest dco_decode_org_reach_request(dynamic raw);
+
+  @protected
+  OrgReachable dco_decode_org_reachable(dynamic raw);
+
+  @protected
   PairingIds dco_decode_pairing_ids(dynamic raw);
+
+  @protected
+  (String, String) dco_decode_record_string_string(dynamic raw);
 
   @protected
   TunnelFailure dco_decode_tunnel_failure(dynamic raw);
@@ -618,6 +649,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64 sse_decode_box_autoadd_i_64(SseDeserializer deserializer);
 
   @protected
+  OrgPlaces sse_decode_box_autoadd_org_places(SseDeserializer deserializer);
+
+  @protected
   DmByAgent sse_decode_dm_by_agent(SseDeserializer deserializer);
 
   @protected
@@ -751,6 +785,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64 sse_decode_i_64(SseDeserializer deserializer);
 
   @protected
+  LinkError sse_decode_link_error(SseDeserializer deserializer);
+
+  @protected
+  LinkErrorKind sse_decode_link_error_kind(SseDeserializer deserializer);
+
+  @protected
   List<String> sse_decode_list_String(SseDeserializer deserializer);
 
   @protected
@@ -797,10 +837,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<OrgReachable> sse_decode_list_org_reachable(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<int> sse_decode_list_prim_u_8_loose(SseDeserializer deserializer);
 
   @protected
   Uint8List sse_decode_list_prim_u_8_strict(SseDeserializer deserializer);
+
+  @protected
+  List<(String, String)> sse_decode_list_record_string_string(
+    SseDeserializer deserializer,
+  );
 
   @protected
   String? sse_decode_opt_String(SseDeserializer deserializer);
@@ -866,10 +916,29 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64? sse_decode_opt_box_autoadd_i_64(SseDeserializer deserializer);
 
   @protected
+  OrgPlaces? sse_decode_opt_box_autoadd_org_places(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   Uint8List? sse_decode_opt_list_prim_u_8_strict(SseDeserializer deserializer);
 
   @protected
+  OrgPlaces sse_decode_org_places(SseDeserializer deserializer);
+
+  @protected
+  OrgReachRequest sse_decode_org_reach_request(SseDeserializer deserializer);
+
+  @protected
+  OrgReachable sse_decode_org_reachable(SseDeserializer deserializer);
+
+  @protected
   PairingIds sse_decode_pairing_ids(SseDeserializer deserializer);
+
+  @protected
+  (String, String) sse_decode_record_string_string(
+    SseDeserializer deserializer,
+  );
 
   @protected
   TunnelFailure sse_decode_tunnel_failure(SseDeserializer deserializer);
@@ -1121,6 +1190,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_org_places(
+    OrgPlaces self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_dm_by_agent(DmByAgent self, SseSerializer serializer);
 
   @protected
@@ -1268,6 +1343,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_i_64(PlatformInt64 self, SseSerializer serializer);
 
   @protected
+  void sse_encode_link_error(LinkError self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_link_error_kind(LinkErrorKind self, SseSerializer serializer);
+
+  @protected
   void sse_encode_list_String(List<String> self, SseSerializer serializer);
 
   @protected
@@ -1325,11 +1406,23 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_org_reachable(
+    List<OrgReachable> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_prim_u_8_loose(List<int> self, SseSerializer serializer);
 
   @protected
   void sse_encode_list_prim_u_8_strict(
     Uint8List self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_record_string_string(
+    List<(String, String)> self,
     SseSerializer serializer,
   );
 
@@ -1413,13 +1506,37 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_org_places(
+    OrgPlaces? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_list_prim_u_8_strict(
     Uint8List? self,
     SseSerializer serializer,
   );
 
   @protected
+  void sse_encode_org_places(OrgPlaces self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_org_reach_request(
+    OrgReachRequest self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_org_reachable(OrgReachable self, SseSerializer serializer);
+
+  @protected
   void sse_encode_pairing_ids(PairingIds self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_record_string_string(
+    (String, String) self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_tunnel_failure(TunnelFailure self, SseSerializer serializer);

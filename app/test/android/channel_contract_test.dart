@@ -320,7 +320,13 @@ void main() {
     script('factory/audio', const [
       ChannelReply(
         'play',
-        arguments: {'path': '/fixture/voice.m4a', 'fromMs': 20},
+        arguments: {
+          'path': '/fixture/voice.m4a',
+          'fromMs': 20,
+          'kind': 'voice',
+          'title': '',
+          'subtitle': '',
+        },
       ),
       ChannelReply('pause'),
       ChannelReply('seek', arguments: 123),
@@ -350,6 +356,54 @@ void main() {
     await audio.stop();
     await sub.cancel();
     expect(events.listening, isFalse);
+  });
+
+  test('a sound file: its kind and names, prepare\'s length, rate', () async {
+    script('factory/audio', const [
+      ChannelReply(
+        'prepare',
+        arguments: {'path': '/fixture/song.mp3'},
+        result: {'durationMs': 183456},
+      ),
+      ChannelReply(
+        'play',
+        arguments: {
+          'path': '/fixture/song.mp3',
+          'fromMs': 0,
+          'kind': 'file',
+          'title': 'song.mp3',
+          'subtitle': 'Mike',
+        },
+      ),
+      ChannelReply('rate', arguments: 1.5),
+    ]);
+    final events = ChannelEvents('factory/audio/events');
+    addTearDown(events.dispose);
+    final audio = NativeAudio();
+    final heard = <AudioPosition>[];
+    final sub = audio.events.listen(heard.add);
+    await Future<void>.delayed(Duration.zero);
+    expect(
+      await audio.prepare('/fixture/song.mp3'),
+      const Duration(milliseconds: 183456),
+    );
+    await audio.play(
+      '/fixture/song.mp3',
+      kind: AudioKind.file,
+      title: 'song.mp3',
+      subtitle: 'Mike',
+    );
+    await audio.rate(1.5);
+    await events.emit({
+      'path': '/fixture/song.mp3',
+      'positionMs': 900,
+      'durationMs': 183456,
+      'rate': 1.5,
+      'state': 'playing',
+    });
+    expect(heard.single.rate, 1.5);
+    expect(heard.single.position.inMilliseconds, 900);
+    await sub.cancel();
   });
 
   test('video is texture-scoped with seconds, rotation, close', () async {

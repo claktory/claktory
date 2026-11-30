@@ -4,6 +4,7 @@
 #include <wincrypt.h>
 
 #include <cstring>
+#include <utility>
 
 #include "app_paths.h"
 #include "utils.h"
@@ -138,6 +139,61 @@ std::optional<std::string> DeleteFileIfThere(const std::wstring& path) {
   return Win32ErrorMessage(error);
 }
 
+std::optional<std::string> SealWithDpapi(const std::string& data,
+                                         const std::string& entropy,
+                                         const wchar_t* description,
+                                         std::string* sealed) {
+  DATA_BLOB plain{};
+  plain.cbData = static_cast<DWORD>(data.size());
+  plain.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(data.data()));
+  DATA_BLOB salt{};
+  salt.cbData = static_cast<DWORD>(entropy.size());
+  salt.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(entropy.data()));
+  DATA_BLOB out{};
+  if (!::CryptProtectData(&plain, description, &salt, nullptr, nullptr,
+                          CRYPTPROTECT_UI_FORBIDDEN, &out)) {
+    // Access denied here is a sign-in without the account's password (ssh
+    // with a key, a scheduled task without one): DPAPI can't open its key.
+    return Win32ErrorMessage(::GetLastError());
+  }
+  sealed->assign(reinterpret_cast<const char*>(out.pbData), out.cbData);
+  ::LocalFree(out.pbData);
+  return std::nullopt;
+}
+
+DpapiOpened OpenWithDpapi(const std::string& sealed,
+                          const std::string& entropy) {
+  DpapiOpened result;
+  DATA_BLOB blob{};
+  blob.cbData = static_cast<DWORD>(sealed.size());
+  blob.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(sealed.data()));
+  DATA_BLOB salt{};
+  salt.cbData = static_cast<DWORD>(entropy.size());
+  salt.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(entropy.data()));
+  DATA_BLOB opened{};
+  if (!::CryptUnprotectData(&blob, nullptr, &salt, nullptr, nullptr,
+                            CRYPTPROTECT_UI_FORBIDDEN, &opened)) {
+    DWORD error = ::GetLastError();
+    // Not this account's, damaged, made with other entropy, or its key gone
+    // (the account's password reset by an administrator): it won't open by
+    // trying again.
+    bool for_good = error == ERROR_INVALID_DATA ||
+                    error == static_cast<DWORD>(NTE_BAD_DATA) ||
+                    error == static_cast<DWORD>(NTE_BAD_KEY_STATE) ||
+                    error == static_cast<DWORD>(NTE_BAD_KEY);
+    result.status = for_good ? DpapiOpened::Status::kNotThisOne
+                             : DpapiOpened::Status::kUnavailable;
+    result.error = Win32ErrorMessage(error);
+    return result;
+  }
+  result.data.assign(reinterpret_cast<const char*>(opened.pbData),
+                     opened.cbData);
+  ::SecureZeroMemory(opened.pbData, opened.cbData);
+  ::LocalFree(opened.pbData);
+  result.status = DpapiOpened::Status::kOpened;
+  return result;
+}
+
 std::optional<claktory::Json> JsonFile::Read() const {
   std::optional<std::wstring> path = AppDataFile(name_);
   if (!path) return std::nullopt;
@@ -190,55 +246,34 @@ DpapiFile::ReadResult DpapiFile::Read() {
     result.error = "The file isn't Claktory's connections.";
     return result;
   }
-  DATA_BLOB sealed{};
-  sealed.cbData = static_cast<DWORD>(kept.data.size() - kDpapiHeaderSize);
-  sealed.pbData = reinterpret_cast<BYTE*>(&kept.data[kDpapiHeaderSize]);
-  DATA_BLOB entropy{};
-  entropy.cbData = static_cast<DWORD>(sizeof(kDpapiEntropy) - 1);
-  entropy.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(kDpapiEntropy));
-  DATA_BLOB opened{};
-  if (!::CryptUnprotectData(&sealed, nullptr, &entropy, nullptr, nullptr,
-                            CRYPTPROTECT_UI_FORBIDDEN, &opened)) {
-    DWORD error = ::GetLastError();
-    // Not this account's, damaged, or its key gone (the account's password
-    // reset by an administrator): it won't open by trying again.
-    bool for_good = error == ERROR_INVALID_DATA ||
-                    error == static_cast<DWORD>(NTE_BAD_DATA) ||
-                    error == static_cast<DWORD>(NTE_BAD_KEY_STATE) ||
-                    error == static_cast<DWORD>(NTE_BAD_KEY);
-    result.status = for_good ? ReadResult::Status::kUnreadable
-                             : ReadResult::Status::kUnavailable;
-    result.error = Win32ErrorMessage(error);
-    return result;
+  DpapiOpened opened = OpenWithDpapi(kept.data.substr(kDpapiHeaderSize),
+                                     kDpapiEntropy);
+  switch (opened.status) {
+    case DpapiOpened::Status::kOpened:
+      result.status = ReadResult::Status::kFound;
+      result.data = std::move(opened.data);
+      return result;
+    case DpapiOpened::Status::kNotThisOne:
+      result.status = ReadResult::Status::kUnreadable;
+      break;
+    case DpapiOpened::Status::kUnavailable:
+      result.status = ReadResult::Status::kUnavailable;
+      break;
   }
-  result.data.assign(reinterpret_cast<const char*>(opened.pbData),
-                     opened.cbData);
-  ::SecureZeroMemory(opened.pbData, opened.cbData);
-  ::LocalFree(opened.pbData);
-  result.status = ReadResult::Status::kFound;
+  result.error = opened.error;
   return result;
 }
 
 std::optional<std::string> DpapiFile::Write(const std::string& data) {
   std::optional<std::wstring> path = AppDataFile(name_);
   if (!path) return std::string("Claktory's folder for this app is missing.");
-  DATA_BLOB plain{};
-  plain.cbData = static_cast<DWORD>(data.size());
-  plain.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(data.data()));
-  DATA_BLOB entropy{};
-  entropy.cbData = static_cast<DWORD>(sizeof(kDpapiEntropy) - 1);
-  entropy.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(kDpapiEntropy));
-  DATA_BLOB sealed{};
-  if (!::CryptProtectData(&plain, L"Claktory connections", &entropy, nullptr,
-                          nullptr, CRYPTPROTECT_UI_FORBIDDEN, &sealed)) {
-    // Access denied here is a sign-in without the account's password (ssh
-    // with a key, a scheduled task without one): DPAPI can't open its key.
-    return "Windows couldn't protect them: " +
-           Win32ErrorMessage(::GetLastError());
+  std::string sealed;
+  if (std::optional<std::string> error =
+          SealWithDpapi(data, kDpapiEntropy, L"Claktory connections", &sealed)) {
+    return "Windows couldn't protect them: " + *error;
   }
   std::string file(kDpapiHeader, kDpapiHeaderSize);
-  file.append(reinterpret_cast<const char*>(sealed.pbData), sealed.cbData);
-  ::LocalFree(sealed.pbData);
+  file += sealed;
   return WriteWholeFile(*path, file);
 }
 

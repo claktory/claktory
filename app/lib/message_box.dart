@@ -219,9 +219,14 @@ class _MessageBoxState extends State<MessageBox> {
     _drafts = AppScope.scope(context).drafts;
     _text = TextEditingController.fromValue(_draftValue(widget.target.key))
       ..addListener(_typed);
-    // A message started elsewhere (the sidebar's "+") lands here; the box
-    // has the focus already, as it autofocuses.
-    _drafts.takeFocus(widget.target.key);
+    // A message started elsewhere (the sidebar's "+", Search) lands here
+    // with the cursor in it: on a computer it autofocuses already, on a
+    // touch screen it takes the focus once it's laid out.
+    if (_drafts.takeFocus(widget.target.key)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !_focus.hasFocus) _focus.requestFocus();
+      });
+    }
     _drafts.addListener(_draftChanged);
     // Files dropped on the window come here, for this target.
     _drops = FileDrop.dropped.listen((paths) {
@@ -742,9 +747,12 @@ class _MessageBoxState extends State<MessageBox> {
       _takeVoice();
       _text.value = _draftValue(widget.target.key);
       _error = null;
-      // A touch screen's keyboard stays down: it would cover the
-      // conversation just chosen.
-      if (!touchFirst(context)) _focus.requestFocus();
+      // A touch screen's keyboard stays down, as it would cover the
+      // conversation just chosen, unless the box was asked for (Search
+      // with a keyboard attached).
+      if (_drafts.takeFocus(widget.target.key) || !touchFirst(context)) {
+        _focus.requestFocus();
+      }
     }
   }
 

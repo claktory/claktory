@@ -694,7 +694,7 @@ impl State {
     }
 
     /// L, the vault's share kept here, made the first time.
-    fn local_share(&self) -> std::io::Result<Zeroizing<[u8; 32]>> {
+    pub(crate) fn local_share(&self) -> std::io::Result<Zeroizing<[u8; 32]>> {
         create_private_dir(&self.dir)?;
         let path = self.dir.join("share.key");
         match std::fs::read_to_string(&path) {

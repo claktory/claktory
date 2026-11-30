@@ -44,6 +44,9 @@ enum AppPage {
   /// A project's Files on their own ([Backend.filesPage]), when the agent
   /// shown isn't in it.
   files,
+
+  /// Messages: the person's rooms, or the room open in it.
+  messages,
 }
 
 /// What widgets below the app share: the backend with its stores, the

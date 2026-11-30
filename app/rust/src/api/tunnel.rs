@@ -54,16 +54,67 @@ pub struct TunnelHandle {
     runtime: tokio::runtime::Handle,
     /// The relays the device's endpoint is made with.
     homes: Arc<Mutex<Vec<iroh::RelayUrl>>>,
+    identity: Identity,
 }
 
-/// Opens a tunnel to the backend [endpoint_id] (its relays [relays] and
-/// direct addresses [addresses], from its pairing code), as the device
-/// [device_key]. It listens at once and dials when the app first connects.
+/// Runs [work] on the tunnels' runtime, where iroh's tasks live.
+pub(crate) async fn on_runtime<T: Send + 'static>(work: impl std::future::Future<Output = T> + Send + 'static) -> anyhow::Result<T> {
+    Ok(runtime().spawn(work).await?)
+}
+
+/// Whose endpoint a tunnel dials from.
+#[derive(Clone, Copy)]
+enum Identity {
+    /// The device's personal one, homed on its Claktory's relays, looking
+    /// it up as its pairing code says.
+    Personal,
+    /// One of its organization identities: only that organization's relays
+    /// and lookup (crate::link).
+    Org,
+}
+
+/// Opens a tunnel to the backend [endpoint_id] (its relays [relays],
+/// direct addresses [addresses] and [lookup], from its pairing code's `r=`,
+/// `a=` and `l=`: none for n0's, "none", or a pkarr relay's URL), as the
+/// device [device_key]. It listens at once and dials when the app first
+/// connects.
 pub async fn open_tunnel(
     device_key: String,
     endpoint_id: String,
     relays: Vec<String>,
     addresses: Vec<String>,
+    lookup: Option<String>,
+) -> anyhow::Result<TunnelHandle> {
+    let lookup = tunnel::pairing_lookup(lookup.as_deref())?;
+    open(Identity::Personal, device_key, endpoint_id, relays, addresses, lookup).await
+}
+
+/// Opens a tunnel to one of an organization's Claktories, [endpoint_id]
+/// (its relays [relays] and [lookup], from the organization's link, and
+/// its direct [addresses]), as the organization identity whose key is
+/// [device_key]: on an endpoint of that identity's own, homed only on the
+/// organization's relays and looking Claktories up only in its lookup
+/// (none when the link names none), never Claktory's or n0's, so nothing of
+/// the personal identity meets the organization's. Otherwise the same as
+/// [open_tunnel].
+pub async fn open_org_tunnel(
+    device_key: String,
+    endpoint_id: String,
+    relays: Vec<String>,
+    addresses: Vec<String>,
+    lookup: String,
+) -> anyhow::Result<TunnelHandle> {
+    let lookup = crate::link::org_lookup(&lookup)?;
+    open(Identity::Org, device_key, endpoint_id, relays, addresses, lookup).await
+}
+
+async fn open(
+    identity: Identity,
+    device_key: String,
+    endpoint_id: String,
+    relays: Vec<String>,
+    addresses: Vec<String>,
+    lookup: claktory_lookup::Lookup,
 ) -> anyhow::Result<TunnelHandle> {
     // Without it iroh would resolve through public fallbacks, not the
     // phone's own DNS; and a Dart that loaded a second copy of this
@@ -84,12 +135,17 @@ pub async fn open_tunnel(
             let make: tunnel::MakeEndpoint = Arc::new({
                 let homes = homes.clone();
                 move || {
-                    let (key, relays) = (key.clone(), homes.lock().unwrap().clone());
-                    Box::pin(async move { tunnel::device_endpoint(key, &relays).await })
+                    let (key, relays, lookup) = (key.clone(), homes.lock().unwrap().clone(), lookup.clone());
+                    Box::pin(async move {
+                        match identity {
+                            Identity::Personal => tunnel::device_endpoint(key, &relays, &lookup).await,
+                            Identity::Org => crate::link::org_endpoint(key, &relays, None, &lookup).await,
+                        }
+                    })
                 }
             });
             let tunnel = tunnel::Tunnel::open_with(make, tunnel::REBUILD_AFTER, backend).await?;
-            Ok(TunnelHandle { tunnel: Arc::new(tunnel), runtime, homes })
+            Ok(TunnelHandle { tunnel: Arc::new(tunnel), runtime, homes, identity })
         })
         .await?
 }
@@ -126,11 +182,13 @@ impl TunnelHandle {
     /// The relays its Claktory uses now, as its Workspace says
     /// (`RemoteAccess.relays`): the device homes on them from its next
     /// endpoint on, and dials through them. Those that aren't http(s) URLs
-    /// are left out; none changes nothing.
+    /// are left out; none changes nothing. An organization's tunnel keeps
+    /// the relays its organization's link gave: no Claktory moves an
+    /// identity elsewhere.
     #[frb(sync)]
     pub fn set_relays(&self, relays: Vec<String>) {
         let urls = tunnel::relay_urls(&relays);
-        if urls.is_empty() {
+        if urls.is_empty() || matches!(self.identity, Identity::Org) {
             return;
         }
         self.tunnel.set_relays(&urls);
@@ -381,4 +439,25 @@ pub enum TunnelFailure {
     Refused,
     Offline,
     Other,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_organizations_tunnel_keeps_its_organizations_relays() {
+        let acme = "https://relay.acme.example/".to_owned();
+        let elsewhere = vec!["https://relay.elsewhere.example/".to_owned()];
+        let place = hex::encode(iroh::SecretKey::generate().public().as_bytes());
+        let org = open_org_tunnel(tunnel::generate_key(), place.clone(), vec![acme.clone()], Vec::new(), String::new()).await.unwrap();
+        org.set_relays(elsewhere.clone());
+        assert_eq!(*org.homes.lock().unwrap(), tunnel::relay_urls(&[acme]));
+        org.close().await;
+
+        let personal = open_tunnel(tunnel::generate_key(), place, Vec::new(), Vec::new(), None).await.unwrap();
+        personal.set_relays(elsewhere.clone());
+        assert_eq!(*personal.homes.lock().unwrap(), tunnel::relay_urls(&elsewhere), "a personal Claktory's Workspace moves it");
+        personal.close().await;
+    }
 }

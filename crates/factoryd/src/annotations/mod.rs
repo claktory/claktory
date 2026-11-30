@@ -226,6 +226,11 @@ struct RemoteChange {
     before: String,
 }
 
+enum CommentAccess {
+    Read,
+    Change,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Seen {
     stamp: Option<(SystemTime, u64)>,
@@ -888,18 +893,22 @@ impl Factory {
     /// Reads a file on another computer now, so its threads are placed on
     /// it as it is: an error saying so while that computer can't answer.
     /// Never with the database held. Blocks.
-    fn read_there_now(&self, file: &FileAt) -> Result<(), RequestError> {
+    fn read_there_now(&self, file: &FileAt, access: CommentAccess) -> Result<(), RequestError> {
         if file.is_here() || !matches!(fetch(self, file), Content::Away) {
             return Ok(());
         }
         let name = self.computers.computer(self, &file.computer).map_or_else(|| file.computer.clone(), |there| there.name);
-        Err(RequestError::Comments(format!("{name} is offline, so its files' comments can't change now. Try again once it's back online.")))
+        let action = match access {
+            CommentAccess::Read => "be read",
+            CommentAccess::Change => "change",
+        };
+        Err(RequestError::Comments(format!("{name} is offline, so its files' comments can't {action} now. Try again once it's back online.")))
     }
 
     /// ListThreads.
     pub(crate) fn list_threads(&self, request: &v1::ListThreads) -> Result<v1::ThreadList, RequestError> {
         let file = FileAt::named(&request.computer_id, &request.path)?;
-        self.read_there_now(&file)?;
+        self.read_there_now(&file, CommentAccess::Read)?;
         let _work = self.comments_lock();
         let db = self.store.db();
         let (list, changed) = list(&self.annotations, &db, &file)?;
@@ -925,7 +934,7 @@ impl Factory {
         if !file.is_here() && request.ink.is_some() {
             return Err(RequestError::Comments(NO_INK_THERE.to_owned()));
         }
-        self.read_there_now(&file)?;
+        self.read_there_now(&file, CommentAccess::Change)?;
         let path = file.path.clone();
         let (thread, comment) = {
             let _work = self.comments_lock();
@@ -984,7 +993,7 @@ impl Factory {
         let kind = Kind::parse(&request.kind)?;
         let file = find_thread(&self.store.db(), &request.thread_id)?.file();
         self.check_remote_decision(&file)?;
-        self.read_there_now(&file)?;
+        self.read_there_now(&file, CommentAccess::Change)?;
         let _work = self.comments_lock();
         self.check_remote_decision(&file)?;
         let db = self.store.db();
@@ -1207,6 +1216,7 @@ impl Factory {
             db.execute("UPDATE thread_comments SET draft = 0 WHERE thread = ?1 AND draft = 1", [thread.id])?;
             touch(&db, thread.id)?;
             self.broadcast_threads(&db, &thread.file())?;
+            drop(db);
             // As the agent that hears of it reads it.
             let reader = if suggestion.by.is_empty() { &thread.agent } else { &suggestion.by };
             let redactor = self.redaction_for(reader).current();
@@ -1263,7 +1273,7 @@ impl Factory {
     /// file's new text and where the change is in it. The worker writes it
     /// only over the version it was made from.
     fn change_there(&self, file: &FileAt, id: &str) -> Result<RemoteChange, RequestError> {
-        self.read_there_now(file)?;
+        self.read_there_now(file, CommentAccess::Change)?;
         let (agent, sha, text, range, before) = {
             let _work = self.comments_lock();
             let db = self.store.db();
@@ -1403,6 +1413,7 @@ impl Factory {
         for file in &there {
             fetch(self, file);
         }
+        let redactor = self.redaction_for(agent).current();
         let (text, summary) = {
             let _work = self.comments_lock();
             let db = self.store.db();
@@ -1452,7 +1463,7 @@ impl Factory {
                 }
                 let first = comments_of(&db, thread.id)?.first().map(|comment| comment.id);
                 sections.push(event_section(
-                    &self.redaction_for(agent).current(),
+                    &redactor,
                     &thread,
                     docs.get(&file).and_then(Option::as_ref),
                     comments,
@@ -1547,7 +1558,9 @@ fn file_name(path: &str) -> String {
 /// A quote as an event shows it: on one line, cut short, the vault's
 /// values hidden before the cut.
 fn shown(redactor: &factory_agent::Redactor, quote: &str) -> String {
-    let line = anchor::collapse(quote);
+    // Hidden before it's put on one line, so a value across lines is
+    // still found whole.
+    let line = anchor::collapse(&redactor.redact(quote));
     let quoted = redactor.quote(line.trim(), factory_agent::Length::Chars(QUOTE_SHOWN));
     if quoted.cut { format!("{}…", quoted.text.trim_end()) } else { quoted.text }
 }
@@ -1845,7 +1858,7 @@ pub(crate) async fn monitor(factory: Weak<Factory>) {
 }
 
 /// The kinds of pane that show a file.
-const FILE_PANES: [&str; 4] = ["text", "image", "video", "pdf"];
+const FILE_PANES: [&str; 5] = ["text", "image", "video", "audio", "pdf"];
 
 fn shows_files(factory: &Factory) -> bool {
     FILE_PANES.iter().any(|kind| !factory.viewer.files(kind).is_empty())
@@ -2259,5 +2272,22 @@ mod tests {
     #[test]
     fn a_quote_shows_no_piece_of_a_value_across_its_cut() {
         crate::straddle::no_piece_across(super::QUOTE_SHOWN, super::shown);
+    }
+
+    /// A value with a run of spaces or a line break in it is hidden
+    /// before the quote is put on one line, which would change it.
+    #[test]
+    fn a_value_with_spaces_in_it_is_hidden_in_a_quote() {
+        let value = "QZJ7wvq3  KpL9\nmRt2YbNH";
+        let redactor = factory_agent::Redactor::new(&[factory_agent::SecretVariable {
+            secret: "AWS".into(),
+            variable: "AWS_SECRET".into(),
+            value: zeroize::Zeroizing::new(value.into()),
+            file: false,
+            public: false,
+            binary: false,
+        }]);
+        let said = super::shown(&redactor, &format!("before {value} after"));
+        assert!(!said.contains("QZJ7") && !said.contains("KpL9"), "{said}");
     }
 }

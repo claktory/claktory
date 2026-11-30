@@ -16,7 +16,8 @@ import 'package:factory_app/protocol/factory/v1/factory.pb.dart' as pb;
 import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/rendering.dart' show RenderParagraph, RendererBinding;
+import 'package:flutter/rendering.dart'
+    show RenderParagraph, RendererBinding, SemanticsAction;
 import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -3058,6 +3059,17 @@ void main() {
       );
       // Drawn as before: narrower than a finger, at the page's edge.
       expect(more.width, lessThan(44));
+      // Read out as one element across the target it takes taps in.
+      final semantics = tester.ensureSemantics();
+      final node = tester.getSemantics(
+        find.byWidgetPredicate(
+          (w) => w is ExtensionGlyph && w.icon == 'ellipsis',
+        ),
+      );
+      expect(node.rect.width, greaterThanOrEqualTo(44));
+      expect(node.rect.height, greaterThanOrEqualTo(44));
+      expect(node.getSemanticsData().hasAction(SemanticsAction.tap), isTrue);
+      semantics.dispose();
       Object? which() =>
           (transport.actions.last.$2['action']! as Map)['context'];
       // Past its end, in the page's edge.

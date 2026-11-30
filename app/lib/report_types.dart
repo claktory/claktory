@@ -25,6 +25,7 @@ import 'mobile/metrics.dart';
 import 'pipes.dart' show ConnectPipeForm, PortalGlyph, pipeColor;
 import 'protocol/factory/v1/factory.pb.dart';
 import 'scope.dart';
+import 'settings_shell.dart' show SettingAnchor;
 import 'usage.dart' show formatAge;
 
 /// What a reader may answer, in the catalogue's order (Claktory's words;
@@ -415,21 +416,27 @@ class ReportTypesSettings extends StatelessWidget {
             ),
             const SizedBox(height: Space.m),
             for (final each in types)
-              ReportTypeRow(key: ValueKey(each.id), type: each),
+              SettingAnchor(
+                key: ValueKey(each.id),
+                id: 'report-type:${each.name}',
+                child: ReportTypeRow(type: each),
+              ),
             const SizedBox(height: Space.s),
             // Report types are the person's.
-            if (approvesElsewhere)
-              const ApproveElsewhere(text: reportTypesElsewhereText)
-            else
-              Align(
-                alignment: Alignment.centerLeft,
-                child: Button(
-                  label: 'New report type…',
-                  onPressed: most > 0 && types.length >= most
-                      ? null
-                      : () => editReportType(context),
-                ),
-              ),
+            SettingAnchor(
+              id: 'new-report-type',
+              child: approvesElsewhere
+                  ? const ApproveElsewhere(text: reportTypesElsewhereText)
+                  : Align(
+                      alignment: Alignment.centerLeft,
+                      child: Button(
+                        label: 'New report type…',
+                        onPressed: most > 0 && types.length >= most
+                            ? null
+                            : () => editReportType(context),
+                      ),
+                    ),
+            ),
             const SizedBox(height: Space.l),
             Text(
               'A pipe’s agent fills in one of these for each report it '

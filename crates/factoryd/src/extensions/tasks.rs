@@ -110,7 +110,7 @@ impl Extension for Tasks {
                 // on another computer is that computer's: never read here.
                 log_tail: match crate::computers::calls::runs_there(factory, &task.agent, &task.task) {
                     Some(_) => String::new(),
-                    None => factory.redaction.redact(&log_tail(&task.log)),
+                    None => log_tail(&factory.redaction.current(), &task.log),
                 },
                 id: task.task,
                 agent_id: task.agent,
@@ -131,26 +131,31 @@ impl Extension for Tasks {
     }
 }
 
-/// The last lines of a task's log; empty when it can't be read.
-fn log_tail(path: &str) -> String {
-    let read = || -> std::io::Result<Vec<u8>> {
+/// The last lines of a task's log, the vault's values hidden before it's
+/// cut; empty when it can't be read.
+fn log_tail(redactor: &factory_agent::Redactor, path: &str) -> String {
+    let read = || -> std::io::Result<(Vec<u8>, bool)> {
         let mut file = std::fs::File::open(path)?;
         let length = file.seek(SeekFrom::End(0))?;
         let from = length.saturating_sub(TAIL_BYTES);
         file.seek(SeekFrom::Start(from))?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
-        // A cut first line is dropped, unless it's all there is.
-        if from > 0
-            && let Some(newline) = bytes.iter().position(|byte| *byte == b'\n')
-            && newline + 1 < bytes.len()
-        {
-            bytes.drain(..=newline);
-        }
-        Ok(bytes)
+        Ok((bytes, from > 0))
     };
-    let Ok(bytes) = read() else { return String::new() };
+    let Ok((bytes, cut)) = read() else { return String::new() };
     let text = String::from_utf8_lossy(&bytes);
+    // Read from inside the log, it may start inside a value: what can't be
+    // recognized of one there goes too.
+    let mut text =
+        if cut { redactor.quote_end_of_cut(&text, factory_agent::Length::Bytes(usize::MAX)).text } else { redactor.redact(&text).into_owned() };
+    // A cut first line is dropped, unless it's all there is.
+    if cut
+        && let Some(newline) = text.find('\n')
+        && newline + 1 < text.len()
+    {
+        text.drain(..=newline);
+    }
     let text = text.trim_end_matches('\n');
     let lines: Vec<&str> = text.lines().collect();
     lines[lines.len().saturating_sub(TAIL_LINES)..].join("\n")
@@ -158,18 +163,17 @@ fn log_tail(path: &str) -> String {
 
 /// Whether an app shows the Tasks panel now.
 fn shown(factory: &Factory) -> bool {
-    factory.clients() > 0 && factory.lock().view.as_ref().is_some_and(|view| view.extension_id == ID)
+    factory.clients() > 0 && crate::panels::shows(&factory.lock(), ID)
 }
 
-/// Shows the open Tasks panel as it is now, if one is open: tasks started or
-/// ended, and running ones' output grew. Sent only when it changed.
+/// Shows the Tasks panels shown as they are now: tasks started or ended,
+/// and running ones' output grew. Sent only when it changed.
 pub(crate) fn refresh_view(factory: &Factory) {
     let mut inner = factory.lock();
-    if inner.view.as_ref().is_none_or(|view| view.extension_id != ID) {
+    if !crate::panels::shows(&inner, ID) {
         return;
     }
-    let view = factory.current_view(&inner);
-    factory.set_view(&mut inner, view);
+    crate::panels::refresh(factory, &mut inner, &|_, key| key == ID);
 }
 
 const LIST: &str = "Background tasks, one line each: your running ones; all: recently finished ones too. agent: another agent's id, or \"*\" for everyone's, if you can see all tasks.";
@@ -418,6 +422,48 @@ fn alert(factory: &Arc<Factory>) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const VALUE: &str = "Rz5Kq8WmT2xLp7VbN4cHs9Dj";
+
+    fn hiding() -> factory_agent::Redactor {
+        factory_agent::Redactor::new(&[factory_agent::SecretVariable {
+            secret: "Deploy".into(),
+            variable: "DEPLOY_KEY".into(),
+            value: zeroize::Zeroizing::new(VALUE.into()),
+            file: false,
+            public: false,
+            binary: false,
+        }])
+    }
+
+    /// The panel's tail of a log never shows a piece of a value, wherever
+    /// the bytes it reads start: it's always part of the whole log hidden.
+    #[test]
+    fn a_log_tail_never_shows_a_piece_of_a_value_where_its_read_starts() {
+        let redactor = hiding();
+        let path = std::env::temp_dir().join(format!("tail-{}-{}.log", std::process::id(), now_ms()));
+        let tail_bytes = usize::try_from(TAIL_BYTES).expect("small");
+        for shift in 0..=VALUE.len() {
+            // The panel starts reading `shift` bytes into the value.
+            let head = format!("{}\nthe key {VALUE}", "x".repeat(100));
+            let rest = tail_bytes + shift - VALUE.len();
+            let tail = format!(" end\n{}\nlast\n", "z".repeat(rest - " end\n\nlast\n".len()));
+            let whole = format!("{head}{tail}");
+            assert_eq!(whole.len() - tail_bytes, head.len() - VALUE.len() + shift);
+            std::fs::write(&path, &whole).expect("log");
+            let shown = log_tail(&redactor, path.to_str().expect("utf-8"));
+            let hidden = redactor.redact(&whole);
+            assert!(hidden.contains(&shown), "{shift}: {shown:?}");
+            for piece in VALUE.as_bytes().windows(4) {
+                assert!(!shown.contains(std::str::from_utf8(piece).expect("ascii")), "{shift}: {shown:?}");
+            }
+            assert!(shown.ends_with("last"), "{shift}: {shown:?}");
+        }
+        // A short log is hidden whole, every line of it.
+        std::fs::write(&path, format!("one\nthe key {VALUE}\nthree\n")).expect("log");
+        assert_eq!(log_tail(&redactor, path.to_str().expect("utf-8")), "one\nthe key [secret Deploy/DEPLOY_KEY]\nthree");
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn a_task_is_one_terse_line() {

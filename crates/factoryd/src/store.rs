@@ -88,7 +88,7 @@ CREATE TABLE show_all (project TEXT PRIMARY KEY);
 /// Changes to the schema since `SCHEMA`, in order: database version n+1 has
 /// the first n+1 of them. Older backends (after a rollback) ignore tables they
 /// don't know.
-const MIGRATIONS: [&str; 167] = [
+const MIGRATIONS: [&str; 185] = [
     "
 -- Agents with a run that finished or failed since the person last opened them.
 CREATE TABLE unseen (agent TEXT PRIMARY KEY);
@@ -341,6 +341,24 @@ ALTER TABLE tasks ADD COLUMN deadline INTEGER;
     crate::annotations::RESOLVED_AND_SEEN,
     crate::computers::requests::SCHEMA,
     crate::computers::checkouts::NAMED,
+    crate::notify::alerts::READ_ON_WINDOWS,
+    crate::vault::saved::ON_COMPUTER,
+    crate::trees::queue::SCHEMA,
+    crate::extensions::checklist::team::LANDED,
+    crate::presentation::CHECKLIST_TEAM,
+    crate::update::requests::SCHEMA,
+    crate::provider_requests::SCHEMA,
+    crate::rooms::SCHEMA,
+    crate::errands::OUTSIDE_READ_GONE,
+    crate::pipes::UNGIVEN_HOLDS,
+    crate::trees::queue::ITEM,
+    crate::vault::org_share::SCHEMA,
+    crate::org::history::SCHEMA,
+    crate::feed::SEEN,
+    crate::org::bootstrap::SCHEMA,
+    crate::vault::saved::TRIES,
+    crate::browser_switches::STOPS,
+    crate::extensions::checklist::CHAINS,
 ];
 
 /// The database held (`Store::db`).
@@ -444,6 +462,24 @@ pub(crate) struct Store {
     /// Model calls counted, written together (`crate::calls`): read them
     /// after `write_calls`.
     pub(crate) calls: crate::calls::Calls,
+}
+
+/// Tests: makes the database at `path` as a release from before `table` had
+/// a migration of its own left it: the schema and every migration before
+/// that one, and nothing after, so the next start runs that one and each
+/// after it once, as on a Claktory that old.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn old_database_for_tests(path: &std::path::Path, table: &str) {
+    let migration = match table {
+        "browser_stops" => crate::browser_switches::STOPS,
+        "secrets_save_tries" => crate::vault::saved::TRIES,
+        _ => panic!("no migration of its own makes {table}"),
+    };
+    let before = MIGRATIONS.iter().position(|each| *each == migration).expect("one of MIGRATIONS");
+    std::fs::create_dir_all(path.parent().expect("its folder")).expect("its folder made");
+    let db = Connection::open(path).expect("a database");
+    migrate(&db, SCHEMA, &MIGRATIONS[..before]).expect("migrated as it was");
 }
 
 /// The schema version this backend writes: a database above it was made by
@@ -1008,7 +1044,7 @@ fn insert_message(db: &Connection, agent: &str, queued: &Queued) -> Result<i64, 
             sent.and_then(|sent| sent.sender_run),
             reply_to,
             intent,
-            sent.map(|sent| sent.taint.as_str()),
+            sent.map(|_| "{}"),
             quiet,
             checklist_item,
             origin,

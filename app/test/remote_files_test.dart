@@ -1,13 +1,15 @@
 // The files of an agent on another computer: its viewers read them there
-// (ReadFile.computer_id), keep no copy on this device, and offer neither
-// Share…, Download nor comments, which all work on this Claktory's own
-// files. A home agent's files are read here as before.
+// (ReadFile.computer_id) and keep no copy on this device; Share…, Download
+// and comments work on them there too. A home agent's files are read here
+// as before.
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:factory_app/controls.dart' show Button;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/scope.dart' show AppPage;
+import 'package:factory_app/share_files.dart'
+    show debugDownloadsFolder, debugSharesFolder;
 import 'package:factory_app/viewers/file_cache.dart';
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter/foundation.dart';
@@ -45,10 +47,14 @@ Workspace _workspace(String computer, {String path = _notes}) {
   return workspace;
 }
 
-Future<Harness> _show(WidgetTester tester, String computer) async {
+Future<Harness> _show(
+  WidgetTester tester,
+  String computer, {
+  Size size = const Size(1200, 900),
+}) async {
   final harness = Harness(_workspace(computer));
   harness.backend.files[_notes] = _text('# Notes\n\nShip it.\n');
-  await harness.show(tester);
+  await harness.show(tester, size: size);
   await _working(tester);
   return harness;
 }
@@ -71,20 +77,117 @@ List<ReadFile> _reads(Harness harness) => [
 bool _listedThreads(Harness harness) =>
     harness.backend.sent.any((message) => message.hasListThreads());
 
+List<ListThreads> _listed(Harness harness) => [
+  for (final message in harness.backend.sent)
+    if (message.hasListThreads()) message.listThreads,
+];
+
+/// A draft on "Ship it" in [_notes], on [computer], saying [body].
+Thread _thread(String body, {String computer = ''}) => Thread(
+  id: computer.isEmpty ? 't-here' : 't-there',
+  agentId: 'a1',
+  path: _notes,
+  computerId: computer,
+  kind: 'markdown',
+  versionSha256: 'v1',
+  status: ThreadStatus.THREAD_STATUS_OPEN,
+  anchor: AnchorState.ANCHOR_STATE_ANCHORED,
+  rendered: TextAnchor(start: 6, end: 13, exact: 'Ship it'),
+  source: TextAnchor(
+    start: 9,
+    end: 16,
+    exact: 'Ship it',
+    firstLine: 3,
+    lastLine: 3,
+  ),
+  originalExact: 'Ship it',
+  comments: [ThreadComment(id: 'c-$body', body: body, draft: true)],
+);
+
 /// On a Mac, where Download shows beside Share….
 final _mac = TargetPlatformVariant.only(TargetPlatform.macOS);
 
 void main() {
   testWidgets('an agent on another computer has its file read there, '
-      'with no Share…, Download or comments', (tester) async {
+      'with Share…, Download and comments', (tester) async {
     final harness = await _show(tester, 'c1');
     expect(find.textContaining('Ship it.'), findsOneWidget);
     final reads = _reads(harness);
     expect(reads, isNotEmpty);
     expect(reads.map((read) => read.computerId).toSet(), {'c1'});
-    expect(glyphButton('Share…'), findsNothing);
-    expect(glyphButton('Download'), findsNothing);
-    expect(_listedThreads(harness), isFalse);
+    expect(glyphButton('Share…'), findsOneWidget);
+    expect(glyphButton('Download'), findsOneWidget);
+    expect(_listedThreads(harness), isTrue);
+    expect(_listed(harness).map((list) => list.computerId).toSet(), {'c1'});
+  }, variant: _mac);
+
+  testWidgets("another computer's file shows the comments on it there, not "
+      "those on the same path here, and its drafts go to the agent from "
+      'there', (tester) async {
+    final harness = await _show(tester, 'c1');
+    tester.view.physicalSize = const Size(2000, 900);
+    addTearDown(tester.view.resetPhysicalSize);
+    harness.backend.threads
+      ..apply(
+        ThreadList(
+          path: _notes,
+          computerId: 'c1',
+          versionSha256: 'v1',
+          threads: [_thread('There first.', computer: 'c1')],
+        ),
+      )
+      ..apply(
+        ThreadList(
+          path: _notes,
+          versionSha256: 'v1',
+          threads: [_thread('Here instead.')],
+        ),
+      );
+    await _working(tester);
+    expect(find.text('There first.'), findsOneWidget);
+    expect(find.text('Here instead.'), findsNothing);
+    await tester.tap(find.text('Send 1 comment to Builder'));
+    await _working(tester);
+    final sent = harness.backend.sent.lastWhere((m) => m.hasSendComments());
+    expect(sent.sendComments.path, _notes);
+    expect(sent.sendComments.computerId, 'c1');
+  }, variant: _mac);
+
+  testWidgets("Download fetches another computer's file from there into "
+      'Downloads', (tester) async {
+    final shares = Directory.systemTemp.createTempSync('remote-shares');
+    final downloads = Directory.systemTemp.createTempSync('remote-downloads');
+    debugSharesFolder = shares;
+    debugDownloadsFolder = downloads;
+    addTearDown(() {
+      debugSharesFolder = null;
+      debugDownloadsFolder = null;
+      shares.deleteSync(recursive: true);
+      downloads.deleteSync(recursive: true);
+    });
+    final harness = await _show(tester, 'c1', size: const Size(1600, 900));
+    final before = harness.backend.sent.length;
+    final semantics = tester.ensureSemantics();
+    await tester.tap(find.bySemanticsLabel('Download'));
+    semantics.dispose();
+    for (
+      var i = 0;
+      i < 100 && find.text('Downloaded').evaluate().isEmpty;
+      i++
+    ) {
+      await _working(tester);
+    }
+    expect(find.text('notes.md is in your Downloads folder.'), findsOneWidget);
+    expect(
+      File('${downloads.path}/notes.md').readAsStringSync(),
+      '# Notes\n\nShip it.\n',
+    );
+    final fetched = [
+      for (final message in harness.backend.sent.skip(before))
+        if (message.hasReadFile()) message.readFile,
+    ];
+    expect(fetched, isNotEmpty);
+    expect(fetched.map((read) => read.computerId).toSet(), {'c1'});
   }, variant: _mac);
 
   testWidgets("an agent on this Claktory's own computer has its file read "

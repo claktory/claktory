@@ -1009,6 +1009,78 @@ void main() {
     }
   });
 
+  testWidgets("the chip's drop-down scrolled on past its rows springs back "
+      'to their end at once, never into room below them, and an answered '
+      'card folds straight to the rows left', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    Entry long(int seq, {bool answered = false}) => Entry(
+      seq: Int64(seq),
+      timestampMs: Int64(1000 + seq),
+      askPerson: AskPerson(
+        id: 'ask$seq',
+        title: 'Question number $seq for you',
+        body: 'The **launch** needs it today. ' * 6,
+        choices: ['Yes', 'No'],
+        state: answered
+            ? AskPersonState.ASK_PERSON_STATE_ANSWERED
+            : AskPersonState.ASK_PERSON_STATE_PENDING,
+        answer: answered ? 'Yes' : '',
+      ),
+    );
+    final harness = Harness(_workspace(june: [1, 2, 3, 4], selected: 'omar'));
+    for (final seq in [1, 2, 3, 4]) {
+      harness.backend.entriesById['june/$seq'] = long(seq);
+    }
+    await harness.show(tester, size: const Size(1200, 700));
+    await settle(tester);
+    await tester.tap(find.text('4 need you'));
+    await settle(tester);
+    await settle(tester);
+    await tester.tap(find.text('Question number 4 for you'));
+    await pumpFrames(tester);
+    final list = find.descendant(
+      of: find.byType(NeedsYouChip),
+      matching: find.byType(NeedsYouList),
+    );
+    ScrollPosition position() => tester
+        .state<ScrollableState>(
+          find.descendant(of: list, matching: find.byType(Scrollable)).first,
+        )
+        .position;
+    final end = position().maxScrollExtent;
+    expect(end, greaterThan(0));
+    // A flick on a trackpad, on past the last row.
+    await tester.drag(list, const Offset(0, -300));
+    for (var i = 0; i < 60; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(position().maxScrollExtent, closeTo(end, 0.5));
+    }
+    expect(position().pixels, closeTo(end, 0.5));
+
+    // Answered while scrolled to its end: the drop-down shrinks to the
+    // rows left and stops there, never taller than it was.
+    final tall = tester.getSize(list).height;
+    harness.backend.entriesById['june/4'] = long(4, answered: true);
+    harness.backend.workspace.apply(
+      _workspace(june: [1, 2, 3], selected: 'omar'),
+    );
+    final heights = <double>[];
+    for (var i = 0; i < 60; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
+      heights.add(tester.getSize(list).height);
+      expect(
+        position().pixels,
+        lessThanOrEqualTo(position().maxScrollExtent + 0.5),
+      );
+    }
+    expect(heights.last, lessThan(tall));
+    for (final height in heights) {
+      expect(height, lessThanOrEqualTo(tall + 0.5));
+    }
+    expect(heights.reversed.take(20).toSet(), hasLength(1));
+  });
+
   testWidgets("Esc folds the chip's drop-down as soon as it opens, and the "
       'message box has the keys again', (tester) async {
     final harness = Harness(_workspace(omar: [2, 3], selected: 'june'));

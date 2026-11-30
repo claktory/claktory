@@ -78,6 +78,17 @@ class TunnelOpenFailure implements Exception {
 }
 
 /// A request the backend refused, or that couldn't reach it.
+/// A follow of another Claktory ended (LinkFollow): [code] is "" when the
+/// target ended it, "unreachable", "bad_answer", or the refusal's.
+class LinkFollowEnded implements Exception {
+  const LinkFollowEnded(this.code);
+
+  final String code;
+
+  @override
+  String toString() => 'LinkFollowEnded($code)';
+}
+
 class RequestFailure implements Exception {
   const RequestFailure(
     this.message, {
@@ -472,6 +483,9 @@ class Backend implements AppViewTransport {
   /// homes on them from its next endpoint on, and dials through them. Its
   /// pairing code's stay as they were kept; this is for this run only.
   void _followRelays(Workspace workspace) {
+    // An organization's Claktory is reached only on the relays its
+    // organization's link gave.
+    if (_target?.ofOrg ?? false) return;
     if (!workspace.hasRemote()) return;
     final relays = workspace.remote.relays;
     if (relays.isEmpty) return;
@@ -767,6 +781,66 @@ class Backend implements AppViewTransport {
       throw const RequestFailure('Claktory sent no state.');
     }
     return reply.dmHome;
+  }
+
+  /// Carries this device's own signed request to [target], another
+  /// Claktory of its organization (LinkRequest): the target's response
+  /// frame, exactly as it came, for the device to check.
+  Future<List<int>> linkRequest(String target, List<int> frame) async {
+    final reply = await _call(
+      ClientMessage(
+        linkRequest: LinkRequest(target: target, frame: frame),
+      ),
+    );
+    if (!reply.hasLinkResponse()) {
+      throw const RequestFailure('Claktory sent no answer.');
+    }
+    return reply.linkResponse.frame;
+  }
+
+  final _linkFollows = <int, StreamController<List<int>>>{};
+  var _nextLinkFollow = 1;
+
+  /// Opens a follow of [target] with this device's signed [frame]
+  /// (LinkFollow): the target's frames, exactly as they came, until it
+  /// ends, with a [LinkFollowEnded] (LinkClosed, or the connection gone).
+  /// Cancelling the stream stops it (LinkUnfollow).
+  Stream<List<int>> linkFollow(String target, List<int> frame) {
+    final follow = _nextLinkFollow++;
+    late final StreamController<List<int>> frames;
+    frames = StreamController<List<int>>(
+      onListen: () {
+        _linkFollows[follow] = frames;
+        _call(
+          ClientMessage(
+            linkFollow: LinkFollow(
+              follow: Int64(follow),
+              target: target,
+              frame: frame,
+            ),
+          ),
+        ).then<void>(
+          (_) {},
+          onError: (Object error) {
+            if (_linkFollows.remove(follow) == null) return;
+            final code = error is RequestFailure
+                ? error.code.name
+                : 'unreachable';
+            frames.addError(LinkFollowEnded(code));
+            unawaited(frames.close());
+          },
+        );
+      },
+      onCancel: () {
+        if (_linkFollows.remove(follow) == null) return;
+        fireAndLog(
+          _request(
+            ClientMessage(linkUnfollow: LinkUnfollow(follow: Int64(follow))),
+          ),
+        );
+      },
+    );
+    return frames.stream;
   }
 
   /// Turns advanced diagnostics on or off, or deletes what they kept
@@ -1519,6 +1593,10 @@ class Backend implements AppViewTransport {
   /// picks a Factory again.
   final refused = ValueNotifier<String?>(null);
 
+  /// The code its Hello was last answered with an error under: what
+  /// [refused] was refused for, while it's set.
+  ErrorCode refusedFor = ErrorCode.ERROR_CODE_UNSPECIFIED;
+
   /// What this Mac's own Claktory said when it didn't let this app in on
   /// its socket (not Claktory's own app, or Claktory Dev not
   /// pinned yet); null otherwise. Unlike [refused] it keeps trying: the
@@ -1586,6 +1664,16 @@ class Backend implements AppViewTransport {
     _account = account?..addListener(_accountChanged);
   }
 
+  /// The person's account as [target] may know it: none for an
+  /// organization's Claktory, which never learns of it, nor gets it a key
+  /// of the organization's identity, whatever this device is signed in to.
+  DeviceAccount? _accountFor(RemoteFactory? target) =>
+      _ofOrg(target) ? null : _account;
+
+  /// Whether [target] is an organization's Claktory, reached as that
+  /// organization's identity rather than as the person.
+  static bool _ofOrg(RemoteFactory? target) => target?.ofOrg ?? false;
+
   /// Why this device can't approve a computer joining or a move here
   /// (`Welcome.cannot_approve`, the backend's words); empty when it can.
   final cannotApprove = ValueNotifier<String>('');
@@ -1597,6 +1685,7 @@ class Backend implements AppViewTransport {
   void _accountChanged() {
     final target = _target;
     final key = _helloKey;
+    final account = _accountFor(target);
     // Signed in or out while on this Mac's own: it's shown the change in
     // a Hello afresh, with its assertion or without (E11-8).
     final signedIn = account?.signedIn ?? false;
@@ -1697,6 +1786,10 @@ class Backend implements AppViewTransport {
   /// This device's iroh key for a Factory reached through the tunnel; the
   /// app keeps one per pairing ([Connections.deviceKey]).
   String Function(RemoteFactory target) deviceKey = (_) => newDeviceKey();
+
+  /// The pass an organization gave this device, for one of its Claktories
+  /// ([Connections.orgPass]); it's what lets the device in there.
+  String Function(RemoteFactory target) orgPass = (_) => '';
 
   /// The private tunnel to [target], while it's reached through one; null
   /// otherwise. What it's doing: connected direct or through a relay, or
@@ -1971,7 +2064,7 @@ class Backend implements AppViewTransport {
                 assertion.timeout(assertionWithin, onTimeout: () => null),
               );
         _helloAssertion = asserted ?? '';
-        _helloSignedIn = account?.signedIn ?? false;
+        _helloSignedIn = _accountFor(via)?.signedIn ?? false;
         if (_closed || target != _target) {
           await _let(socket);
           continue;
@@ -1999,9 +2092,11 @@ class Backend implements AppViewTransport {
               protocolVersion: _protocolVersion,
               clientVersion: _clientVersion,
               token: _helloVia?.token ?? _localAppToken,
+              orgPass: via != null && via.ofOrg ? orgPass(via) : '',
               assertion: _helloAssertion,
-              // It can sign in and confirm it's the owner's.
-              canConfirm: true,
+              // It can sign in and confirm it's the owner's: never on an
+              // organization's, which never learns of the person's account.
+              canConfirm: !_ofOrg(via),
               deviceKind: kind,
               deviceName: name,
               platform: platform,
@@ -2333,7 +2428,7 @@ class Backend implements AppViewTransport {
   void _prefetchAssertion() {
     final target = _target;
     if (_closed || target == null || !target.tunnelled) return;
-    if (!(account?.signedIn ?? false)) return;
+    if (!(_accountFor(target)?.signedIn ?? false)) return;
     unawaited(_assertionAhead(target, deviceKey(target)));
   }
 
@@ -2343,7 +2438,7 @@ class Backend implements AppViewTransport {
   /// can't be had now (claktory.com out of reach, or failing), to try
   /// again.
   Future<String?> _assertionFor(RemoteFactory target, String key) async {
-    final account = this.account;
+    final account = _accountFor(target);
     if (account == null || !account.signedIn) return '';
     final String device;
     try {
@@ -2464,7 +2559,7 @@ class Backend implements AppViewTransport {
     pipeChat.load(PipeTranscript());
     chatTranscript.load(Transcript());
     chatQueued.apply(QueuedMessages());
-    extensionView.apply(ExtensionView());
+    extensionView.clear();
     queued.apply(QueuedMessages());
     unawaited(_socket?.close());
     if (target != _tunnelTarget) unawaited(_closeTunnel());
@@ -2531,12 +2626,27 @@ class Backend implements AppViewTransport {
     final relays = _relaysSaid.isNotEmpty ? _relaysSaid : target.relays;
     final Tunnel opened;
     try {
-      final opening = _tunnels.open(
-        deviceKey: deviceKey(target),
-        endpointId: target.endpointId,
-        relays: relays,
-        addresses: target.addresses,
-      );
+      final tunnels = _tunnels;
+      final opening = target.ofOrg
+          ? switch (tunnels) {
+              OrgTunnels() => tunnels.openOrg(
+                deviceKey: deviceKey(target),
+                endpointId: target.endpointId,
+                relays: target.relays,
+                addresses: target.addresses,
+                lookup: target.lookup,
+              ),
+              _ => Future<Tunnel>.error(
+                StateError("these tunnels don't reach an organization's"),
+              ),
+            }
+          : tunnels.open(
+              deviceKey: deviceKey(target),
+              endpointId: target.endpointId,
+              relays: relays,
+              addresses: target.addresses,
+              lookup: target.lookup,
+            );
       opened = await opening.timeout(
         tunnelOpenWithin,
         onTimeout: () {
@@ -4194,15 +4304,16 @@ class Backend implements AppViewTransport {
     return reply.quietCopies;
   }
 
-  /// Installs an app from a .clapp's [content], or Claktory's own app
-  /// [bundled] with this release: without [approve], what it can reach,
-  /// for the person to review; approved, with that review's [sha256],
-  /// installed (and null).
+  /// Installs an app from a .clapp's [content], Claktory's own app
+  /// [bundled] with this release, or a GitHub release's [link]: without
+  /// [approve], what it can reach, for the person to review; approved,
+  /// with that review's [sha256], installed (and null).
   Future<AppPermissions?> installLocalApp(
     List<int> content, {
     bool approve = false,
     String sha256 = '',
     String bundled = '',
+    String link = '',
   }) async {
     final message = ClientMessage(
       installLocalApp: InstallLocalApp(
@@ -4210,6 +4321,7 @@ class Backend implements AppViewTransport {
         approve: approve,
         sha256: sha256,
         bundled: bundled,
+        link: link.isEmpty ? null : link,
       ),
     );
     if (approve) {
@@ -4228,6 +4340,18 @@ class Backend implements AppViewTransport {
       setAppRunning: SetAppRunning(id: id, running: running),
     ),
   );
+
+  /// What Claktory does with newer releases of an app from GitHub.
+  Future<void> setAppUpdates(String id, AppUpdates updates) => _request(
+    ClientMessage(
+      setAppUpdates: SetAppUpdates(appId: id, updates: updates),
+    ),
+  );
+
+  /// Marketplace → Apps opened: Claktory looks for newer releases of the
+  /// apps from GitHub, and AppInfo.update_available fills in as it finds
+  /// them.
+  Future<void> appsShown() => _request(ClientMessage(appsShown: AppsShown()));
 
   Future<void> uninstallApp(String id, {bool keepData = false}) => _request(
     ClientMessage(
@@ -4448,6 +4572,59 @@ class Backend implements AppViewTransport {
   /// bundle there too, once this app quits.
   Future<void> installUpdate(String appPath) =>
       _request(ClientMessage(installUpdate: InstallUpdate(appPath: appPath)));
+
+  /// Decides an agent's request about a model provider (ProviderRequest,
+  /// entry [seq] in [agentId]'s conversation); [reply] declines with
+  /// [comment] as the person's reply. An approved sign-in with no saved
+  /// key answers what this device signs in to (StartLogin's), else null.
+  Future<ProviderSignInStart?> decideProviderRequest(
+    String agentId,
+    int seq, {
+    required bool approve,
+    String digest = '',
+    String comment = '',
+    bool reply = false,
+  }) async {
+    final answer = await _answered(
+      ClientMessage(
+        decideProviderRequest: DecideProviderRequest(
+          agentId: agentId,
+          seq: Int64(seq),
+          approve: approve,
+          digest: approve ? digest : '',
+          comment: comment,
+          reply: reply,
+        ),
+      ),
+    );
+    return answer.hasProviderSignInStart() ? answer.providerSignInStart : null;
+  }
+
+  /// Decides an agent's request to update Claktory (UpdateRequest, entry
+  /// [seq] in [agentId]'s conversation). Approved, it installs as
+  /// [installUpdate] does, with the same [appPath]; [reply] declines with
+  /// [comment] as the person's reply.
+  Future<void> decideUpdateRequest(
+    String agentId,
+    int seq, {
+    required bool approve,
+    String digest = '',
+    String comment = '',
+    bool reply = false,
+    String appPath = '',
+  }) => _request(
+    ClientMessage(
+      decideUpdateRequest: DecideUpdateRequest(
+        agentId: agentId,
+        seq: Int64(seq),
+        approve: approve,
+        digest: approve ? digest : '',
+        comment: comment,
+        reply: reply,
+        appPath: appPath,
+      ),
+    ),
+  );
 
   /// A piece of release [version]'s app archive from [offset], to update
   /// this app from a Factory on another machine: up to [maxBytes] (0: as
@@ -4798,6 +4975,15 @@ class Backend implements AppViewTransport {
   Future<void> openPanel(String agentId, String extensionId) => _request(
     ClientMessage(
       openPanel: OpenPanel(agentId: agentId, extensionId: extensionId),
+    ),
+  );
+
+  /// Views [agentId]'s panel for [extensionId] on this device alone (a
+  /// phone's page), outside the agent's layout: its ExtensionView comes
+  /// while it lasts. One a connection; an empty [extensionId] ends it.
+  Future<void> viewPanel(String agentId, String extensionId) => _request(
+    ClientMessage(
+      viewPanel: ViewPanel(agentId: agentId, extensionId: extensionId),
     ),
   );
 
@@ -5576,9 +5762,13 @@ class Backend implements AppViewTransport {
   /// When [_qaSlowRead]'s link has sent what it was given.
   static var _qaLinkFree = DateTime.fromMillisecondsSinceEpoch(0);
 
-  /// Asks for the comments on [path]; they arrive in [threads].
-  Future<void> listThreads(String path) =>
-      _call(ClientMessage(listThreads: ListThreads(path: path)));
+  /// Asks for the comments on [path], on [computerId] (empty: this
+  /// Claktory's own); they arrive in [threads].
+  Future<void> listThreads(String path, {String computerId = ''}) => _call(
+    ClientMessage(
+      listThreads: ListThreads(path: path, computerId: computerId),
+    ),
+  );
 
   /// Comments on a passage of [path] (see annotations.dart); answers the
   /// new thread, also put in [threads].
@@ -5624,6 +5814,13 @@ class Backend implements AppViewTransport {
         ),
       );
 
+  /// The person has seen [commentIds]: no device shows them as new.
+  Future<void> seeThreadComments(List<String> commentIds) => _request(
+    ClientMessage(
+      seeThreadComments: SeeThreadComments(commentIds: commentIds),
+    ),
+  );
+
   Future<void> readdressThread(String threadId, String agentId) => _request(
     ClientMessage(
       readdressThread: ReaddressThread(threadId: threadId, agentId: agentId),
@@ -5633,10 +5830,19 @@ class Backend implements AppViewTransport {
   Future<void> reattachThread(ReattachThread reattach) =>
       _request(ClientMessage(reattachThread: reattach));
 
-  /// Sends [agentId] every draft comment on [path] as one message.
-  Future<void> sendComments(String agentId, String path) => _request(
+  /// Sends [agentId] every draft comment on [path], on [computerId]
+  /// (empty: this Claktory's own), as one message.
+  Future<void> sendComments(
+    String agentId,
+    String path, {
+    String computerId = '',
+  }) => _request(
     ClientMessage(
-      sendComments: SendComments(agentId: agentId, path: path),
+      sendComments: SendComments(
+        agentId: agentId,
+        path: path,
+        computerId: computerId,
+      ),
     ),
   );
 
@@ -5773,6 +5979,11 @@ class Backend implements AppViewTransport {
   /// already let in with it.
   Future<void> cancelPairing(String deviceId) =>
       _request(ClientMessage(cancelPairing: CancelPairing(deviceId: deviceId)));
+
+  /// Sets where devices look this Claktory up (RemoteAccess.lookup); a
+  /// refusal says why in Claktory's words.
+  Future<void> setLookup(Lookup lookup) =>
+      _request(ClientMessage(setRemoteAccess: SetRemoteAccess(lookup: lookup)));
 
   /// Turns remote access on or off; [port] 0 keeps it, and [listen] (an
   /// address to listen on only, or empty for every one) is kept when null.
@@ -6078,6 +6289,7 @@ class Backend implements AppViewTransport {
         unawaited(_pairingPending(message.pairingPending));
       case ServerMessage_Body.error:
         final toHello = message.replyTo.toInt() == _helloId;
+        if (toHello) refusedFor = message.error.code;
         if (toHello &&
             message.error.code == ErrorCode.ERROR_CODE_UNAUTHORIZED) {
           if (_target != null) {
@@ -6100,6 +6312,13 @@ class Backend implements AppViewTransport {
             final reading = _reading;
             if (reading != null && !reading.isCompleted) reading.complete();
           }
+        } else if (toHello &&
+            message.error.code == ErrorCode.ERROR_CODE_NO_GRANT &&
+            (_target?.ofOrg ?? false)) {
+          // Its organization gives this person nothing here (any more):
+          // trying again won't help until it does.
+          _log('no grant here: ${message.error.message}');
+          refused.value = message.error.message;
         } else if (toHello &&
             message.error.code == ErrorCode.ERROR_CODE_SIGN_IN_REQUIRED) {
           // Refused until this device signs in: neither will it.
@@ -6275,11 +6494,22 @@ class Backend implements AppViewTransport {
       // AddComputer's and PlaceAgent's answers, to the asker.
       case ServerMessage_Body.computerJoin:
       case ServerMessage_Body.placementProgress:
+      // An approved provider request's sign-in, to the device that approved
+      // it, which runs it.
+      case ServerMessage_Body.providerSignInStart:
       // An answer held for Undo (SetAnswerHold), to the asker.
       case ServerMessage_Body.answerHeld:
       // LinkRequest's answer, to the asker: another Claktory's signed answer.
       case ServerMessage_Body.linkResponse:
         _pending.remove(message.replyTo.toInt())?.complete(message);
+      case ServerMessage_Body.linkFrame:
+        _linkFollows[message.linkFrame.follow.toInt()]?.add(
+          message.linkFrame.frame,
+        );
+      case ServerMessage_Body.linkClosed:
+        final closed = _linkFollows.remove(message.linkClosed.follow.toInt());
+        closed?.addError(LinkFollowEnded(message.linkClosed.code));
+        unawaited(closed?.close());
       case ServerMessage_Body.deviceVouched:
         // VouchDevice's answer, to this app only (#529).
         _pending.remove(message.replyTo.toInt())?.complete(message);
@@ -6377,6 +6607,9 @@ class Backend implements AppViewTransport {
       case ServerMessage_Body.browserCommand:
       case ServerMessage_Body.browserEnded:
         _browser.add(message);
+      case ServerMessage_Body.teamChecklist:
+        // GetTeamChecklist's answer, to the asker.
+        _pending.remove(message.replyTo.toInt())?.complete(message);
       case ServerMessage_Body.notSet:
         // A message kind from a newer backend; nothing to do with it yet.
         break;
@@ -6616,6 +6849,13 @@ class Backend implements AppViewTransport {
     _pending.clear();
     for (final completer in pending) {
       completer.completeError(const RequestFailure('Connection lost.'));
+    }
+    // So did every follow carried on it.
+    final follows = _linkFollows.values.toList();
+    _linkFollows.clear();
+    for (final follow in follows) {
+      follow.addError(const LinkFollowEnded('unreachable'));
+      unawaited(follow.close());
     }
     // Their answers went with the connection.
     final dictations = _dictations.values.toList();

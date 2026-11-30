@@ -14,6 +14,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import 'connections.dart' show hasLocalBackend;
 import 'controls.dart';
+import 'devices.dart' show FactoryChooser;
 import 'identity.dart';
 import 'main.dart' show isDevBuild;
 import 'name_step.dart' show StepCard;
@@ -34,9 +35,13 @@ bool get setsUpThisMac =>
     kReleaseMode &&
     !isDevBuild;
 
-/// This computer, in a sentence: "this PC" on Windows, "this Mac" elsewhere.
-String get thisComputer =>
-    defaultTargetPlatform == TargetPlatform.windows ? 'this PC' : 'this Mac';
+/// This computer, in a sentence: "this PC" on Windows, "this computer" on
+/// Linux, "this Mac" elsewhere.
+String get thisComputer => switch (defaultTargetPlatform) {
+  TargetPlatform.windows => 'this PC',
+  TargetPlatform.linux => 'this computer',
+  _ => 'this Mac',
+};
 
 /// Whether this device runs a Claktory of its own: a Mac does, unless
 /// it's marked app only (`install.sh --app-only`, or the person chose a
@@ -570,7 +575,7 @@ class MacSetup extends ChangeNotifier {
     final check = await channel.install(const ['install', '--check']);
     if (check.result == 'not_installed') {
       if (ask && elsewhere != null) return _set(SetupStage.choosing);
-      return _run(const ['install']);
+      return _run(_install);
     }
     _settled(check);
   }
@@ -595,8 +600,16 @@ class MacSetup extends ChangeNotifier {
   /// it, with Start when the person did, and once macOS allows it again.
   Future<void> startEngine() => _run(const ['install', '--start']);
 
+  /// Setting Claktory up here. On Windows, saying it starts when the person
+  /// signs in to Windows, as setting up on a Mac adds it to what starts at
+  /// login; Settings → General changes it.
+  static List<String> get _install =>
+      defaultTargetPlatform == TargetPlatform.windows
+      ? const ['install', '--consent=yes']
+      : const ['install'];
+
   /// Sets Claktory up on this Mac, as chosen.
-  Future<void> setUpHere() => _run(const ['install']);
+  Future<void> setUpHere() => _run(_install);
 
   /// Uses a Claktory on another computer instead: nothing is installed.
   void useElsewhere() {
@@ -607,7 +620,7 @@ class MacSetup extends ChangeNotifier {
   /// Repair: completes an install, or starts one that doesn't run.
   Future<void> repair() => _run(const ['install', '--repair']);
 
-  Future<void> tryAgain() => _run(const ['install']);
+  Future<void> tryAgain() => _run(_install);
 
   /// Not now, while it doesn't answer: the app keeps trying.
   void putOff() => _set(SetupStage.done);
@@ -775,8 +788,8 @@ class MacSetup extends ChangeNotifier {
   /// supervisor stops it), for [stopWithin]; then waits as for any lost
   /// connection.
   Future<void> _untilStopped() async {
-    final tries =
-        (stopWithin.inMicroseconds / stopCheckEvery.inMicroseconds).ceil();
+    final tries = (stopWithin.inMicroseconds / stopCheckEvery.inMicroseconds)
+        .ceil();
     for (var tried = 0; tried < tries; tried++) {
       if (_disposed || connected.value || _stage != SetupStage.done) return;
       final check = await channel.install(const ['install', '--check']);
@@ -823,17 +836,78 @@ class SetupStep extends StatefulWidget {
 
   final MacSetup setup;
 
+  /// An organization's join [link] opened while this Mac chooses how it
+  /// uses Claktory: Join in this card, looking it up, in place of a
+  /// dialog over it. False when no such choice shows.
+  static bool openJoin(Uri link) {
+    final state = _SetupStepState._shown;
+    if (state == null ||
+        !state.mounted ||
+        state.widget.setup.stage != SetupStage.choosing) {
+      return false;
+    }
+    state._openJoin(link);
+    return true;
+  }
+
   @override
   State<SetupStep> createState() => _SetupStepState();
 }
 
 class _SetupStepState extends State<SetupStep> {
+  /// The step showing now, for [SetupStep.openJoin].
+  static _SetupStepState? _shown;
+
   var _details = false;
+
+  /// Join an organization chosen: its link's form in the card, Cancel
+  /// back to the choices.
+  var _joining = false;
+
+  /// The join link it was opened with, looked up in the form.
+  Uri? _join;
+
+  @override
+  void initState() {
+    super.initState();
+    _shown = this;
+  }
+
+  @override
+  void dispose() {
+    if (identical(_shown, this)) _shown = null;
+    super.dispose();
+  }
+
+  void _openJoin(Uri link) => setState(() {
+    _joining = true;
+    _join = link;
+  });
 
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
     final setup = widget.setup;
+    if (_joining && setup.stage == SetupStage.choosing) {
+      return StepCard(
+        child: FactoryChooser(
+          key: ValueKey(_join),
+          join: _join,
+          link: true,
+          close: () {
+            if (mounted) {
+              setState(() {
+                _joining = false;
+                _join = null;
+              });
+            }
+          },
+          // Joined (or another Claktory added from there): nothing is set
+          // up here, as with a Claktory on another computer.
+          opened: setup.useElsewhere,
+        ),
+      );
+    }
     final body = TextStyles.body.copyWith(color: palette.textMuted);
     Widget title(String text) =>
         Text(text, style: TextStyles.emphasis.copyWith(color: palette.text));
@@ -879,26 +953,33 @@ class _SetupStepState extends State<SetupStep> {
           ),
         ]),
       ],
+      // Three equal ways in, none the default: someone who only came to
+      // join their organization isn't steered into setting one up.
       SetupStage.choosing => [
         title('Set up Claktory'),
         const SizedBox(height: Space.s),
-        Text(
-          'Claktory runs your agents on $thisComputer. If it already runs on '
-          'another computer, such as a server, use that one instead.',
-          style: body,
+        Text('How will you use Claktory?', style: body),
+        const SizedBox(height: Space.l),
+        SetupChoice(
+          icon: 'monitor',
+          title: 'Set up on $thisComputer',
+          detail: 'Your own agents, running here.',
+          onTap: setup.setUpHere,
         ),
-        const SizedBox(height: Space.xl),
-        buttons([
-          Button(
-            label: 'Use a Claktory on another computer',
-            onPressed: setup.useElsewhere,
-          ),
-          Button(
-            label: 'Set up on $thisComputer',
-            primary: true,
-            onPressed: setup.setUpHere,
-          ),
-        ]),
+        const SizedBox(height: Space.s),
+        SetupChoice(
+          icon: 'building-2',
+          title: 'Join an organization',
+          detail: 'Your company or team gave you a link.',
+          onTap: () => setState(() => _joining = true),
+        ),
+        const SizedBox(height: Space.s),
+        SetupChoice(
+          icon: 'server',
+          title: 'Use a Claktory on another computer',
+          detail: 'One that already runs elsewhere, such as on a server.',
+          onTap: setup.useElsewhere,
+        ),
       ],
       SetupStage.settingUp => [
         Row(
@@ -910,6 +991,14 @@ class _SetupStepState extends State<SetupStep> {
         ),
         const SizedBox(height: Space.s),
         Text('This takes a few seconds.', style: body),
+        if (defaultTargetPlatform == TargetPlatform.windows) ...[
+          const SizedBox(height: Space.s),
+          Text(
+            'Your agents start when you sign in to Windows. You can change '
+            'this in Settings → General.',
+            style: body,
+          ),
+        ],
       ],
       SetupStage.starting => [
         Row(
@@ -1058,5 +1147,89 @@ class _SetupStepState extends State<SetupStep> {
         ),
       ],
     ];
+  }
+}
+
+/// One way in on the first launch: its glyph in a tile, what it is over
+/// what it means, and a chevron; the whole row is the button.
+class SetupChoice extends StatelessWidget {
+  const SetupChoice({
+    super.key,
+    required this.icon,
+    required this.title,
+    required this.detail,
+    required this.onTap,
+  });
+
+  /// A Lucide icon's name ([ExtensionGlyph]).
+  final String icon;
+  final String title;
+  final String detail;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    return Semantics(
+      button: true,
+      label: title,
+      hint: detail,
+      excludeSemantics: true,
+      onTap: onTap,
+      child: Pressable(
+        onTap: onTap,
+        builder: (context, hovered) => AnimatedContainer(
+          duration: Motion.fast,
+          curve: Curves.easeOut,
+          padding: const EdgeInsets.all(Space.m),
+          decoration: BoxDecoration(
+            color: hovered ? palette.hover : null,
+            borderRadius: BorderRadius.circular(Radii.panel),
+            border: Border.all(color: palette.hairline),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 32,
+                height: 32,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: palette.sidebar,
+                  borderRadius: BorderRadius.circular(Radii.control),
+                ),
+                child: ExtensionGlyph(
+                  icon: icon,
+                  name: title,
+                  color: palette.textMuted,
+                ),
+              ),
+              const SizedBox(width: Space.m),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      style: TextStyles.body.copyWith(
+                        color: palette.text,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    Text(
+                      detail,
+                      style: TextStyles.caption.copyWith(
+                        color: palette.textMuted,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: Space.s),
+              Chevron(color: palette.textFaint, down: false),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 }

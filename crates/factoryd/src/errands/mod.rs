@@ -87,13 +87,26 @@ CREATE INDEX errand_log_at ON errand_log (at);
 CREATE TABLE errand_agents (agent TEXT PRIMARY KEY, since INTEGER NOT NULL);
 ";
 
-/// Agents whose conversation has read outside content through Claktory's
-/// own tools (web_search, web_fetch, an app with web access) since it last
-/// started afresh. Nothing refuses on it since errand_open
-/// went (browser-simple): to remove in a later release. Not pipes' taint, which would make every
-/// such agent's secrets ask (card 283). Cleared at /clear.
+/// Agents that had read outside content, when reading it marked them.
 pub(crate) const OUTSIDE_READ: &str = "
 CREATE TABLE errand_outside_read (agent TEXT PRIMARY KEY, what TEXT NOT NULL, since INTEGER NOT NULL);
+";
+
+/// Reading outside content (a web page, a pipe, an app's data, another
+/// agent's words) marks no one any more: the marks go, and the cards asked
+/// while marked stop saying what was read. A marked agent's secret use
+/// waiting for the person was kept with no pipes named, as one that asks
+/// each time is, so it's tagged here, while the marks still say whose, for
+/// `pipes::load` to withdraw.
+pub(crate) const OUTSIDE_READ_GONE: &str = "
+UPDATE pipe_secret_approvals SET pipes = '[\"outside\"]'
+    WHERE state = 'pending' AND pipes IN ('', '[]')
+    AND (agent IN (SELECT agent FROM pipe_taint) OR agent IN (SELECT agent FROM errand_outside_read));
+DROP TABLE IF EXISTS errand_outside_read;
+DROP TABLE IF EXISTS pipe_taint;
+UPDATE asks SET taint = NULL WHERE taint IS NOT NULL;
+UPDATE proposals SET taint = NULL WHERE taint IS NOT NULL;
+UPDATE app_grant_proposals SET read_pipes = 0 WHERE read_pipes != 0;
 ";
 
 /// Whether browser control's old "browser" entries were turned off
@@ -126,103 +139,6 @@ pub(crate) fn owe_cache_clear(factory: &Factory, origin: &str) {
 /// The origins owed a clear.
 fn caches_owed(factory: &Factory) -> Vec<String> {
     crate::store::query(&factory.store.db(), "SELECT origin FROM errand_cache_owed ORDER BY since", [], |row| row.get(0)).unwrap_or_default()
-}
-
-/// `agent` read outside content through one of Claktory's tools: `what`,
-/// in words for its refusal ("a web page"). The first one is kept.
-pub(crate) fn read_outside(factory: &Factory, agent: &str, what: &str) {
-    let marked = mark_outside(&factory.store.db(), agent, what);
-    match marked {
-        // An admin agent that read it can't choose secrets for requests now.
-        Ok(true) => crate::vault::requests::refresh_fitting(factory),
-        Ok(false) => {}
-        Err(error) => tracing::error!(%agent, %error, "could not record that an agent read outside content"),
-    }
-}
-
-/// `read_outside`'s record alone, for a caller that commits it with what
-/// brings the words and refreshes the vault's fitting itself: whether it's
-/// new.
-pub(crate) fn mark_outside(db: &rusqlite::Connection, agent: &str, what: &str) -> rusqlite::Result<bool> {
-    let marked = db.execute(
-        "INSERT OR IGNORE INTO errand_outside_read (agent, what, since) VALUES (?1, ?2, ?3)",
-        params![agent, what, now_ms()],
-    )?;
-    Ok(marked == 1)
-}
-
-/// Claktory's tools whose results carry another person's words, and those
-/// words for the refusal: called with `args` before the tool runs, it
-/// marks the agent (`read_outside`) through `pipes::agents::gate`, which
-/// every agent's tool call passes (Fugo 50817, row 1721). The web's tools
-/// and apps mark in their own handlers (row 1695).
-pub(crate) fn outside_tool(tool: &str, args: &serde_json::Value) -> Option<&'static str> {
-    match tool {
-        "pipe_read" => Some("a pipe's messages"),
-        "pipe_status" => Some("a pipe's status, with what its other side shares"),
-        // text: false gives only a report's facts, without their words,
-        // unless it opens a file.
-        "handoff_read" if args.get("text").and_then(serde_json::Value::as_bool) != Some(false) || args.get("file").is_some_and(|file| !file.is_null()) => {
-            Some("reports from a pipe")
-        }
-        "dm_read" => Some("a direct message from another Claktory"),
-        _ => None,
-    }
-}
-
-/// The events that bring another person's words, or what an agent that
-/// read them says, mark the agent they're given to (Fugo 50817, row 1721),
-/// from `Factory::deliver_queued`, which every event passes: a pipe's
-/// messages, an app's events, and an agent's message whose sender has read
-/// something from outside.
-pub(crate) fn heard(factory: &Factory, recipient: &str, event: &factory_agent::Event) {
-    match event.source {
-        factory_agent::EventSource::Pipe => read_outside(factory, recipient, &format!("a message from the pipe {}", event.from)),
-        // An app's events may carry anyone's words (a bot's messages, an
-        // email, a webhook): every app's, the simplest (Fugo 51140).
-        factory_agent::EventSource::App => read_outside(factory, recipient, &format!("a message from the app {}", event.from)),
-        factory_agent::EventSource::Agent => relayed(factory, recipient, &event.id),
-        _ => {}
-    }
-}
-
-/// `recipient` was given `sender`'s words (its message, a quiet copy of
-/// one, a monitor it set): when `sender` has read something from outside
-/// (the errand mark, or pipes' taint), so has `recipient`, for errands
-/// only (Fugo 50817 #3: nothing more asks for its secrets).
-pub(crate) fn relayed(factory: &Factory, recipient: &str, sender: &str) {
-    if let Some(what) = relayed_mark(factory, recipient, sender) {
-        read_outside(factory, recipient, &what);
-    }
-}
-
-/// What `relayed` marks `recipient` with for `sender`'s words, if anything.
-pub(crate) fn relayed_mark(factory: &Factory, recipient: &str, sender: &str) -> Option<String> {
-    if sender.is_empty() || recipient == sender {
-        return None;
-    }
-    if factory.pipes.tainted(sender).is_empty() && outside_read(factory, sender).is_none() {
-        return None;
-    }
-    let name = factory.lock().config.agent(sender).map_or_else(|| sender.to_owned(), |agent| agent.name.clone());
-    Some(format!("a message from {name}, who read outside content"))
-}
-
-/// What `agent` read from outside since its conversation started afresh,
-/// if it did. An unreadable record counts as read.
-pub(crate) fn outside_read(factory: &Factory, agent: &str) -> Option<String> {
-    use rusqlite::OptionalExtension;
-    match factory.store.db().query_row("SELECT what FROM errand_outside_read WHERE agent = ?1", [agent], |row| row.get(0)).optional() {
-        Ok(what) => what,
-        Err(_) => Some("something from outside".to_owned()),
-    }
-}
-
-/// /clear: a new conversation has read nothing from outside.
-pub(crate) fn clear_outside_read(factory: &Factory, agent: &str) {
-    if let Err(error) = factory.store.db().execute("DELETE FROM errand_outside_read WHERE agent = ?1", [agent]) {
-        tracing::error!(%agent, %error, "could not clear that an agent read outside content");
-    }
 }
 
 /// Why a session open when Claktory stopped ended.
@@ -400,6 +316,25 @@ impl Drop for Using<'_> {
 pub(crate) const LISTS_MISSING: &str =
     "Claktory's browser is still getting Safe Browsing's lists for this new profile, so signing in and payments wait a few minutes. Try again shortly.";
 
+/// How long a profile goes without Safe Browsing's lists before the wait
+/// is said to be stuck: Chrome fetches them within a few minutes.
+const LISTS_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Why signing in and payments wait, on a profile without Safe Browsing's
+/// lists for `waited`: a few minutes' wait, or past `LISTS_PATIENCE`, what
+/// to do about it.
+pub(crate) fn lists_paused(waited: std::time::Duration) -> (String, String) {
+    let why = if waited < LISTS_PATIENCE {
+        LISTS_MISSING.to_owned()
+    } else {
+        format!(
+            "Claktory's browser still hasn't got Safe Browsing's lists for this profile after {} minutes, so signing in and payments wait. Close your browser with browser_close and open it again. If this still shows then, tell the person.",
+            waited.as_secs() / 60
+        )
+    };
+    ("paused".to_owned(), why)
+}
+
 /// Why a session ends when its agent leaves it unused.
 const UNUSED: &str = "Its browser closed after 10 minutes unused.";
 
@@ -425,6 +360,13 @@ pub fn browser_ready_for_test(factory: &Factory) {
 /// Whether a test said this computer needs nothing set up.
 pub(crate) fn set_up_for_test(factory: &Factory) -> bool {
     factory.errands.set_up.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Tests: updates the database at `path` as `OUTSIDE_READ_GONE` does.
+#[doc(hidden)]
+pub fn outside_read_gone_for_test(path: &std::path::Path) {
+    let db = rusqlite::Connection::open(path).expect("factory.db");
+    db.execute_batch(OUTSIDE_READ_GONE).expect("the update");
 }
 
 /// Tests: sessions end after `after` unused instead.
@@ -460,7 +402,7 @@ async fn close_when_unused(factory: std::sync::Weak<Factory>, seat: std::sync::W
         factory.end_errand(&errand, State::Done, UNUSED).await;
         seat.browser.close_if_warm();
         log::write(
-            &factory.store,
+            &factory,
             &log::Entry { errand, agent: session.agent_id, action: "Closed the browser, unused for 10 minutes".to_owned(), ..Default::default() },
         );
         return;
@@ -848,7 +790,7 @@ impl Factory {
             ..Default::default()
         };
         self.save_errand(session.clone(), None);
-        log::write(&self.store, &log::Entry { errand: id, agent: agent.to_owned(), action: "Opened the browser".to_owned(), ..Default::default() });
+        log::write(self, &log::Entry { errand: id, agent: agent.to_owned(), action: "Opened the browser".to_owned(), ..Default::default() });
         Ok(session)
     }
 
@@ -856,7 +798,7 @@ impl Factory {
     pub(crate) async fn close_browser(&self, agent: &str) -> bool {
         let Some(session) = self.errands.open_of(agent) else { return false };
         self.end_errand(&session.id, State::Done, CLOSED).await;
-        log::write(&self.store, &log::Entry { errand: session.id, agent: agent.to_owned(), action: "Closed the browser".to_owned(), ..Default::default() });
+        log::write(self, &log::Entry { errand: session.id, agent: agent.to_owned(), action: "Closed the browser".to_owned(), ..Default::default() });
         // Its live view beside the conversation goes with it, though Chrome
         // stays warm a while for the next page.
         if let Err(error) = crate::extensions::viewer::close_kind(self, agent, crate::extensions::browser::WATCH_PANE) {
@@ -1016,8 +958,7 @@ impl Factory {
     }
 
     /// Runs `op` for `agent`'s errand: the page's answer, fenced as a
-    /// stranger's words, with the agent tainted by the site first, and the
-    /// downloads it made; or the failure, as the extension's are.
+    /// stranger's words, and the downloads it made; or the failure, as the extension's are.
     ///
     /// A check that the visitor is a person that doesn't clear by itself
     /// is the agent's to get past (`checks`), or to hand to the person.
@@ -1246,7 +1187,7 @@ impl Factory {
             None => action,
         };
         log::write(
-            &self.store,
+            self,
             &log::Entry {
                 errand: errand.id.clone(),
                 agent: agent.to_owned(),
@@ -1263,7 +1204,7 @@ impl Factory {
         for (frame, words) in page.take_agreed() {
             let on = frame.unwrap_or_else(|| origin.clone());
             log::write(
-                &self.store,
+                self,
                 &log::Entry {
                     errand: errand.id.clone(),
                     agent: agent.to_owned(),
@@ -1280,7 +1221,7 @@ impl Factory {
         // their own line (Bruno 40530).
         if dismissed.is_some_and(|dismissed| dismissed.accepted_cookies) {
             log::write(
-                &self.store,
+                self,
                 &log::Entry {
                     errand: errand.id.clone(),
                     agent: agent.to_owned(),
@@ -1313,7 +1254,7 @@ impl Factory {
             match page.check().await {
                 Some(who) => {
                     log::write(
-                        &self.store,
+                        self,
                         &log::Entry { errand: errand.id.clone(), agent: agent.to_owned(), origin: origin.clone(), action: "Met a check that it's a person".to_owned(), ..Default::default() },
                     );
                     let person = self.lock().config.person().to_owned();
@@ -1337,12 +1278,6 @@ impl Factory {
         // it should: the page staying says it all.
         let outcome = if stayed { outcome.or(Ok(None)) } else { outcome };
         let answer = outcome.map_err(|failure| format!("{notice}{}{files}", said(failure)))?;
-        let read_page = matches!(answer, Some(Answer::Page(_) | Answer::Filled(_) | Answer::Navigated(_) | Answer::Dismissed(_)));
-        if !origin.is_empty() && (read_page || !landed.is_empty()) {
-            // As web_fetch: the agent keeps its commands and shell secrets
-            // (browser-simple.md, "The browsing agent keeps…").
-            read_outside(self, agent, "a web page in Claktory's browser");
-        }
         let shown = if origin.is_empty() { "about:blank".to_owned() } else { origin };
         // A step whose page the fence stopped is only that: Chrome's error
         // page in its place says nothing more.
@@ -1400,7 +1335,7 @@ impl Factory {
         let inside = match seat.browser.upload(&file, &roots).await {
             Ok(inside) => inside,
             Err(why) => {
-                log::write(&self.store, &entry(why.clone()));
+                log::write(self, &entry(why.clone()));
                 return Err(format!("{name} wasn't attached: {why}"));
             }
         };
@@ -1413,7 +1348,7 @@ impl Factory {
                 match self.upload_through(agent, &page, document, target, &inside).await {
                     Ok((set, site, clicked)) => (set, Some((site, clicked))),
                     Err(why) => {
-                        log::write(&self.store, &entry(why.clone()));
+                        log::write(self, &entry(why.clone()));
                         return Err(why);
                     }
                 }
@@ -1421,10 +1356,10 @@ impl Factory {
         };
         if let Err(error) = set {
             let why = schema::one_line(&error.to_string(), 200);
-            log::write(&self.store, &entry(why.clone()));
+            log::write(self, &entry(why.clone()));
             return Err(said(("interrupted".to_owned(), why)));
         }
-        log::write(&self.store, &entry(String::new()));
+        log::write(self, &entry(String::new()));
         let size = downloads::size(bytes);
         Ok(match through {
             // The click's own answer as it was, its fences whole.
@@ -1641,7 +1576,7 @@ impl Factory {
         let path = url.as_ref().map(fence::path_of).unwrap_or_default();
         let picture = screenshot::take(&page).await;
         log::write(
-            &self.store,
+            self,
             &log::Entry {
                 errand: errand.id.clone(),
                 agent: agent.to_owned(),
@@ -1653,9 +1588,6 @@ impl Factory {
             },
         );
         let picture = picture.map_err(said)?;
-        if !origin.is_empty() {
-            read_outside(self, agent, "a web page in Claktory's browser");
-        }
         let at = if origin.is_empty() { frame.url.chars().take(100).collect() } else { format!("{origin}{path}") };
         Ok((picture, at))
     }
@@ -1715,8 +1647,8 @@ impl Factory {
         let seat = self.seat(agent)?;
         let _using = seat.using();
         self.settle_held(&seat, agent).await;
-        if seat.browser.lists_missing() {
-            return Err(said(("paused".to_owned(), LISTS_MISSING.to_owned())));
+        if let Some(waited) = seat.browser.lists_missing() {
+            return Err(said(lists_paused(waited)));
         }
         let mut lane = seat.lane.lock().await;
         if lane.as_ref().is_some_and(|pacing| pacing.errand != errand.id) {
@@ -1778,7 +1710,7 @@ impl Factory {
             if begun.progress == downloads::Progress::Canceled {
                 browser.drop_download(&begun.guid);
                 lines.push("A download was cancelled, by Chrome (it may have judged the file dangerous) or by Claktory (too big, or too little disk space): nothing was kept.".to_owned());
-                log::write(&self.store, &entry("A download was cancelled".to_owned(), String::new(), String::new()));
+                log::write(self, &entry("A download was cancelled".to_owned(), String::new(), String::new()));
                 continue;
             }
             let download = downloads::Download {
@@ -1804,12 +1736,12 @@ impl Factory {
                         landed.path.display()
                     ));
                     let target = format!("{}, {} bytes, sha256 {}", landed.name, landed.bytes, landed.sha256);
-                    log::write(&self.store, &entry("Downloaded a file".to_owned(), target, String::new()));
+                    log::write(self, &entry("Downloaded a file".to_owned(), target, String::new()));
                 }
                 Err(why) => {
                     browser.drop_download(&begun.guid);
                     lines.push(format!("A download wasn't kept: {why}"));
-                    log::write(&self.store, &entry("A download wasn't kept".to_owned(), String::new(), why));
+                    log::write(self, &entry("A download wasn't kept".to_owned(), String::new(), why));
                 }
             }
         }
@@ -1963,10 +1895,11 @@ pub(crate) trait Browser: Transport {
         false
     }
 
-    /// Whether its profile has no Safe Browsing lists yet (a new one,
-    /// before Chrome fetched them): signing in and payments wait.
-    fn lists_missing(&self) -> bool {
-        false
+    /// How long its profile has been without Safe Browsing lists (a new
+    /// one, before Chrome fetched them), if it is: signing in and payments
+    /// wait.
+    fn lists_missing(&self) -> Option<std::time::Duration> {
+        None
     }
 
     /// Lets the errand's input (Input.*) reach Chrome for one action, at
@@ -2010,7 +1943,7 @@ impl Browser for cdp::Local {
 
 /// P4's host, as is.
 impl Browser for crate::browser_host::Handle {
-    fn lists_missing(&self) -> bool {
+    fn lists_missing(&self) -> Option<std::time::Duration> {
         crate::browser_host::Handle::lists_missing(self)
     }
 
@@ -2104,13 +2037,13 @@ async fn follow(factory: std::sync::Weak<Factory>, seat: std::sync::Weak<Seat>, 
                 let mut record = errand.clone();
                 record.state = v1::ErrandState::TakenOver as i32;
                 factory.save_errand(record, None);
-                log::write(&factory.store, &entry("You took the browser over"));
+                log::write(&factory, &entry("You took the browser over"));
             }
             (BrowserState::Driven, State::TakenOver) => {
                 let mut record = errand.clone();
                 record.state = v1::ErrandState::Running as i32;
                 factory.save_errand(record, None);
-                log::write(&factory.store, &entry("You handed the browser back"));
+                log::write(&factory, &entry("You handed the browser back"));
                 let text = format!("{person} handed the browser back. The page may have changed: read it with browser_read before you go on.");
                 factory.deliver_event(&agent, text, crate::factory::host_event("The browser is yours again".to_owned()));
             }
@@ -2121,7 +2054,7 @@ async fn follow(factory: std::sync::Weak<Factory>, seat: std::sync::Weak<Seat>, 
                     (State::Failed, "Claktory's browser closed.".to_owned(), "Claktory's browser closed".to_owned())
                 };
                 factory.end_errand(&errand.id, state, &reason).await;
-                log::write(&factory.store, &entry(&reason));
+                log::write(&factory, &entry(&reason));
                 let text = format!("{said}, which closed your browser. Open it again with browser_open if you still need it.");
                 factory.deliver_event(&agent, text, crate::factory::host_event("Your browser closed".to_owned()));
             }
@@ -2260,8 +2193,9 @@ struct Turns {
     factory: std::sync::Weak<Factory>,
     /// Why its driven start fails, while the test says so.
     unbooted: Mutex<Option<String>>,
-    /// Its profile has no Safe Browsing lists, while the test says so.
-    lists_missing: std::sync::atomic::AtomicBool,
+    /// Since when its profile has had no Safe Browsing lists, while the
+    /// test says so.
+    lists_missing: Mutex<Option<Instant>>,
 }
 
 /// A lease of `Turns`': it ends when dropped.
@@ -2325,8 +2259,8 @@ impl Transport for Turns {
 }
 
 impl Browser for Turns {
-    fn lists_missing(&self) -> bool {
-        self.lists_missing.load(std::sync::atomic::Ordering::SeqCst)
+    fn lists_missing(&self) -> Option<std::time::Duration> {
+        crate::locking::lock(&self.lists_missing).map(|since| since.elapsed())
     }
 
     fn begin(&self, errand: &str, url: Option<String>) -> Result<(), String> {
@@ -2464,7 +2398,7 @@ pub fn local_chrome_with_turns_for_test(factory: &Arc<Factory>, profile: &std::p
         staged: Arc::default(),
         factory: Arc::downgrade(factory),
         unbooted: Mutex::default(),
-        lists_missing: std::sync::atomic::AtomicBool::new(false),
+        lists_missing: Mutex::default(),
     });
     crate::locking::lock(&TURNS).push((Arc::as_ptr(factory) as usize, turns.clone()));
     install(factory, Arc::new(Shared(turns)));
@@ -2510,8 +2444,15 @@ pub fn browser_state_for_test(factory: &Arc<Factory>, state: i32) {
 /// or has them.
 #[doc(hidden)]
 pub fn lists_missing_for_test(factory: &Arc<Factory>, missing: bool) {
+    lists_missing_since_for_test(factory, missing.then_some(std::time::Duration::ZERO));
+}
+
+/// Tests: the browser's profile has had no Safe Browsing lists for `for_`,
+/// or has them (None).
+#[doc(hidden)]
+pub fn lists_missing_since_for_test(factory: &Arc<Factory>, for_: Option<std::time::Duration>) {
     if let Some(turns) = turns_of(factory) {
-        turns.lists_missing.store(missing, std::sync::atomic::Ordering::SeqCst);
+        *crate::locking::lock(&turns.lists_missing) = for_.and_then(|ago| Instant::now().checked_sub(ago));
     }
 }
 
@@ -2522,6 +2463,21 @@ pub fn browser_unbooted_for_test(factory: &Arc<Factory>, why: Option<&str>) {
     if let Some(turns) = turns_of(factory) {
         *crate::locking::lock(&turns.unbooted) = why.map(str::to_owned);
     }
+}
+
+/// Tests: a step of `agent`'s in the errand log, as its browser wrote it.
+#[doc(hidden)]
+pub fn log_for_test(factory: &Factory, agent: &str, origin: &str, path: &str, action: &str, target: &str) {
+    let entry = log::Entry {
+        errand: "errand-1".to_owned(),
+        agent: agent.to_owned(),
+        origin: origin.to_owned(),
+        path: path.to_owned(),
+        action: action.to_owned(),
+        target: target.to_owned(),
+        ..Default::default()
+    };
+    log::write(factory, &entry);
 }
 
 /// Tests: `agent` opens its browser, as browser_open does before it goes
@@ -2616,13 +2572,6 @@ pub async fn drop_connection_for_test(factory: &Factory) {
     for seat in seats {
         *seat.live.lock().await = None;
     }
-}
-
-/// Tests: `agent` read `what` from outside, as web_search marks it (a
-/// search needs the internet).
-#[doc(hidden)]
-pub fn read_outside_for_test(factory: &Factory, agent: &str, what: &str) {
-    read_outside(factory, agent, what);
 }
 
 /// Tests: a message on a pipe reaches its lead `agent`, as a pipe's

@@ -745,7 +745,7 @@ const inviteLifetime = Duration(minutes: 10);
 /// as long as it works ([expiresMs], else [inviteLifetime]) and cleared
 /// then, if it's still there: a dead code, never one the person is about
 /// to paste into a messenger. Where this device has no such clipboard
-/// (Linux, Windows), the plain one.
+/// (Linux), the plain one.
 Future<void> copyInviteCode(String code, {required int expiresMs}) async {
   final now = DateTime.now().millisecondsSinceEpoch;
   final lasts = expiresMs > now

@@ -317,7 +317,29 @@ BuildContext? get permissionHost {
 VoidCallback registerPermissionHost(BuildContext context) {
   _hosts.add(context);
   permissionHosts.value++;
-  return () => _hosts.remove(context);
+  return () {
+    _hosts.remove(context);
+    _covered.remove(context);
+  };
+}
+
+/// The screens a first-launch step covers ([coverPermissionHost]).
+final _covered = <BuildContext>{};
+
+/// [context]'s screen is covered by a first-launch step ("What's your
+/// name?", signing in), or no longer: a permission asked for away from any
+/// screen waits until it's uncovered rather than coming over the step.
+void coverPermissionHost(BuildContext context, {required bool covered}) {
+  final changed = covered ? _covered.add(context) : _covered.remove(context);
+  // Uncovered, it's a new place to ask, as a new screen is.
+  if (changed && !covered) permissionHosts.value++;
+}
+
+/// Whether the screen showing now is covered by a first-launch step
+/// ([coverPermissionHost]).
+bool get permissionHostCovered {
+  final host = permissionHost;
+  return host != null && _covered.contains(host);
 }
 
 /// Counts up as each screen registers ([registerPermissionHost]): a new

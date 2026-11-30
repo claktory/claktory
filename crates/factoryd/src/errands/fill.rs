@@ -258,9 +258,6 @@ const CLEAR: &str = r#"function () {
   return true;
 }"#;
 
-/// Shift, as the Input domain's modifiers say it.
-const SHIFT: u32 = 8;
-
 /// Why a sign-in stopped, as an errand's tools say it.
 type Refused = (String, String);
 
@@ -325,7 +322,8 @@ impl Typing<'_> {
     }
 
     /// The mouse goes to the field over a person's time and presses it, as
-    /// a person clicks into a field, unless it has the keyboard already.
+    /// a person clicks into a field, unless it has the keyboard already;
+    /// then a person's look before the first key.
     async fn click_into(&self, hand: &mut super::reader::Hand<'_>, object: &str) -> Result<(), Refused> {
         if self.held(object).await.is_some() {
             return Ok(());
@@ -334,7 +332,8 @@ impl Typing<'_> {
         if self.held(object).await.is_none() {
             return Err(refused("unsupported_target", "the field didn't take the keyboard when clicked: read the page again"));
         }
-        Ok(())
+        let pause = super::pace::to_keys(hand.rng);
+        hand.wait_until(std::time::Instant::now() + pause).await
     }
 
     /// The mouse goes to `object` (a `what`, as the agent is told) over a
@@ -351,12 +350,13 @@ impl Typing<'_> {
             return Err(refused("stale_target", format!("the {what} isn't shown: read the page again")));
         }
         let view = (view_width, view_height);
-        let mut at = super::pace::aim(hand.rng, (left, top, width, height), view);
+        let pointer = super::pace::Pointer::HERE;
+        let mut at = super::pace::aim(hand.rng, pointer, (left, top, width, height), view);
         if self.on(object, HITS, vec![json!({"value": at.0}), json!({"value": at.1})]).await? != true {
-            at = super::pace::pixel((left + width / 2.0, top + height / 2.0), view);
+            at = super::pace::place(pointer, (left + width / 2.0, top + height / 2.0), view);
         }
         self.page.move_to(hand, at, view, width.min(height)).await?;
-        let pause = super::pace::hover(hand.rng);
+        let pause = super::pace::poise(hand.rng);
         hand.wait_until(std::time::Instant::now() + pause).await?;
         // Checked right before the press, nothing awaited between.
         if self.on(object, HITS, vec![json!({"value": at.0}), json!({"value": at.1})]).await? != true {
@@ -364,7 +364,7 @@ impl Typing<'_> {
         }
         self.mouse("mousePressed", at).await?;
         let hold = super::pace::hold(hand.rng);
-        let at = self.page.held_down(hand, at, view, hold).await;
+        let at = self.page.held_down(hand, at, Some((left, top, width, height)), view, hold).await;
         self.mouse("mouseReleased", at).await?;
         let pause = super::pace::hover(hand.rng);
         hand.wait_until(std::time::Instant::now() + pause).await
@@ -398,14 +398,12 @@ impl Typing<'_> {
         Err(refused("interrupted", "the page didn't keep exactly what was typed into the field, so nothing was sent"))
     }
 
-    /// Ctrl+A then Backspace, as a person clears a field that holds the
+    /// Select-all then Backspace, as a person clears a field that holds the
     /// keyboard; stops if it doesn't empty it.
     async fn select_and_delete(&self, hand: &mut super::reader::Hand<'_>, object: &str) -> Result<(), Refused> {
-        let control = if cfg!(target_os = "macos") { 4 } else { 2 };
-        let key = |kind: &str, modifiers: u32| json!({"type": kind, "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": modifiers, "commands": ["selectAll"]});
-        self.page.call("Input.dispatchKeyEvent", key("rawKeyDown", control)).await.map_err(lost)?;
-        tokio::time::sleep(super::pace::key_hold(hand.rng, hand.person)).await;
-        self.page.call("Input.dispatchKeyEvent", key("keyUp", control)).await.map_err(lost)?;
+        let held = super::pace::key_hold(hand.rng, hand.person);
+        let lead = std::time::Duration::from_millis(u64::from(hand.rng.whole(25, 70)));
+        self.page.select_all(held, lead).await.map_err(lost)?;
         let pause = gap(hand);
         hand.wait_until(std::time::Instant::now() + pause).await?;
         self.press("Backspace", "Backspace", 8, "", hand).await?;
@@ -432,7 +430,6 @@ impl Typing<'_> {
 
     /// `type_value`, each character by its key or as text.
     async fn type_as(&self, hand: &mut super::reader::Hand<'_>, object: &str, value: &str, keys: Keys) -> Result<(), Refused> {
-        use unicode_segmentation::UnicodeSegmentation;
         self.click_into(hand, object).await?;
         let Some(mut length) = self.held(object).await else { return Err(self.abort(object).await) };
         if length > 0 {
@@ -440,59 +437,49 @@ impl Typing<'_> {
             length = 0;
         }
         let mut typist = super::pace::Typist::new(hand.person, hand.rng);
-        let mut next = std::time::Instant::now() + typist.gap(hand.rng, "", std::time::Duration::ZERO);
-        for grapheme in value.graphemes(true) {
+        let mut next = std::time::Instant::now() + typist.gap(hand.rng, "", None, std::time::Duration::ZERO);
+        let strokes = super::pace::keystrokes(hand.rng, hand.person, &mut typist, value, false);
+        let mut down = Vec::new();
+        let mut last: Option<std::time::Instant> = None;
+        for stroke in strokes {
+            if let Some(last) = last {
+                next = last + stroke.gap;
+            }
+            let super::pace::Press::Char(grapheme) = &stroke.press else {
+                let _ = self.page.let_go(&mut down, None).await;
+                return Err(self.abort(object).await);
+            };
+            let key = match keys {
+                Keys::Keys => super::keys::stroke(grapheme),
+                Keys::Text => None,
+            };
+            let rolls = key.as_ref().is_some_and(|key| key.rolls);
+            if self.page.let_go(&mut down, Some((next, rolls))).await.is_err() {
+                return Err(self.abort(object).await);
+            }
             if let Err(stopped) = hand.wait_until(next).await {
+                let _ = self.page.let_go(&mut down, None).await;
                 let _ = self.abort(object).await;
                 return Err(stopped);
             }
             if self.held(object).await != Some(length) {
+                let _ = self.page.let_go(&mut down, None).await;
                 return Err(self.abort(object).await);
             }
-            let down = std::time::Instant::now();
-            let held = super::pace::key_hold(hand.rng, hand.person);
-            let typed = match keys {
-                Keys::Keys => self.type_one(grapheme, held).await,
-                Keys::Text => self.page.call("Input.insertText", json!({"text": grapheme})).await.map(drop),
+            last = Some(std::time::Instant::now());
+            let lead = std::time::Duration::from_millis(u64::from(hand.rng.whole(25, 70)));
+            let typed = match key {
+                Some(key) => self.page.key_down(key, lead, stroke.held).await.map(|key| down.push(key)),
+                None => self.page.call("Input.insertText", json!({"text": grapheme})).await.map(drop),
             };
-            if typed.is_err() {
-                return Err(self.abort(object).await);
-            }
             length += grapheme.encode_utf16().count() as i64;
-            if self.held(object).await != Some(length) {
+            if typed.is_err() || self.held(object).await != Some(length) {
+                let _ = self.page.let_go(&mut down, None).await;
                 return Err(self.abort(object).await);
             }
-            next = down + typist.gap(hand.rng, grapheme, held);
         }
-        Ok(())
-    }
-
-    /// One character's key, held `held` (Shift first for a capital or a
-    /// symbol), or the character as text when no key types it. No key
-    /// event carries `nativeVirtualKeyCode`: Chrome reads it as the
-    /// platform's own key number, so a Windows code on a Mac presses other
-    /// keys (Shift and C open Chrome's settings).
-    async fn type_one(&self, grapheme: &str, held: std::time::Duration) -> Result<(), super::cdp::Error> {
-        let Some(key) = super::keys::key(grapheme) else {
-            return self.page.call("Input.insertText", json!({"text": grapheme})).await.map(drop);
-        };
-        let modifiers = if key.shift { SHIFT } else { 0 };
-        if key.shift {
-            let shift = json!({"type": "rawKeyDown", "key": "Shift", "code": "ShiftLeft", "windowsVirtualKeyCode": 16, "modifiers": SHIFT});
-            self.page.call("Input.dispatchKeyEvent", shift).await?;
-            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-        }
-        let down = json!({
-            "type": "keyDown", "key": key.key, "code": key.code, "windowsVirtualKeyCode": key.vk,
-            "text": grapheme, "unmodifiedText": key.unshifted, "modifiers": modifiers,
-        });
-        self.page.call("Input.dispatchKeyEvent", down).await?;
-        tokio::time::sleep(held).await;
-        let up = json!({"type": "keyUp", "key": key.key, "code": key.code, "windowsVirtualKeyCode": key.vk, "modifiers": modifiers});
-        self.page.call("Input.dispatchKeyEvent", up).await?;
-        if key.shift {
-            let shift = json!({"type": "keyUp", "key": "Shift", "code": "ShiftLeft", "windowsVirtualKeyCode": 16, "modifiers": 0});
-            self.page.call("Input.dispatchKeyEvent", shift).await?;
+        if self.page.let_go(&mut down, None).await.is_err() {
+            return Err(self.abort(object).await);
         }
         Ok(())
     }
@@ -514,7 +501,7 @@ impl Typing<'_> {
 
 /// From one key going down to the next, at the errand's person's pace.
 fn gap(hand: &mut super::reader::Hand<'_>) -> std::time::Duration {
-    super::pace::Typist::new(hand.person, hand.rng).gap(hand.rng, "", std::time::Duration::ZERO)
+    super::pace::Typist::new(hand.person, hand.rng).gap(hand.rng, "", None, std::time::Duration::ZERO)
 }
 
 /// What the page shows as a sign-in settles, asked in the reader's world:
@@ -946,7 +933,7 @@ async fn type_login(
     match settled {
         Seen::Settled(Settled::SignedIn) => {
             outcome(SecretLoginOutcome::SignedIn);
-            log::write(&factory.store, &entry(format!("Signed in with {}", login.name), String::new(), String::new()));
+            log::write(factory, &entry(format!("Signed in with {}", login.name), String::new(), String::new()));
             Ok((format!("Signed in to {site} with {}: it left its sign-in page for {address}. Read the page to go on.", login.name), Value::Null))
         }
         Seen::Settled(Settled::CodeNext) => {
@@ -958,7 +945,7 @@ async fn type_login(
             ))
         }
         Seen::Settled(Settled::Refused) => {
-            log::write(&factory.store, &entry(format!("Signed in with {}", login.name), "the site didn't accept it".to_owned(), String::new()));
+            log::write(factory, &entry(format!("Signed in with {}", login.name), "the site didn't accept it".to_owned(), String::new()));
             // The person is asked again, on the card they gave it on, or
             // on a new one; Sign in replaces the login's values.
             if let Some(asked) = &card {
@@ -983,7 +970,7 @@ async fn type_login(
         }
         Seen::Check(who) => {
             outcome(SecretLoginOutcome::Unspecified);
-            log::write(&factory.store, &entry(format!("Signed in with {}", login.name), format!("a check that you're a person ({who})"), String::new()));
+            log::write(factory, &entry(format!("Signed in with {}", login.name), format!("a check that you're a person ({who})"), String::new()));
             Ok((
                 format!(
                     "Typed {} on {site} and sent it, and the site shows a check that you're a person. You're not signed in yet: get past the check yourself (browser_screenshot shows it; act on it as a person would), then read the page to see whether you're signed in.",
@@ -994,7 +981,7 @@ async fn type_login(
         }
         Seen::Settled(Settled::Form) => {
             outcome(SecretLoginOutcome::Unspecified);
-            log::write(&factory.store, &entry(format!("Signed in with {}", login.name), "still on the sign-in page".to_owned(), String::new()));
+            log::write(factory, &entry(format!("Signed in with {}", login.name), "still on the sign-in page".to_owned(), String::new()));
             Ok((
                 format!(
                     "Not signed in: {site} still shows its sign-in form at {address}, with no error Claktory recognized. Take a browser_screenshot to see what it says (an error, a check that you're a person, or something else) and go on from there; don't say you're signed in."
@@ -1004,7 +991,7 @@ async fn type_login(
         }
         Seen::Settled(Settled::Unsure(path)) => {
             outcome(SecretLoginOutcome::Unspecified);
-            log::write(&factory.store, &entry(format!("Signed in with {}", login.name), format!("the site shows what may be an error at {path}"), String::new()));
+            log::write(factory, &entry(format!("Signed in with {}", login.name), format!("the site shows what may be an error at {path}"), String::new()));
             Ok((
                 format!(
                     "Typed {} on {site} and sent it. Not signed in as far as Claktory can tell: the site went to {address}, which shows words of an error (such as a wrong password) and no sign-in form. Take a browser_screenshot to see what it says, and go on from there; don't say you're signed in.",
@@ -1015,7 +1002,7 @@ async fn type_login(
         }
         Seen::Settled(Settled::Asks(path)) => {
             outcome(SecretLoginOutcome::Unspecified);
-            log::write(&factory.store, &entry(format!("Signed in with {}", login.name), format!("the site asks for more at {path}"), String::new()));
+            log::write(factory, &entry(format!("Signed in with {}", login.name), format!("the site asks for more at {path}"), String::new()));
             Ok((
                 format!(
                     "Typed {} on {site} and sent it. Not signed in: the site went to {address}, which asks for something more (a check, a code or another step). The site hasn't said whether the login was right, so don't say it was accepted or that you're signed in. Take a browser_screenshot and read the page to see what it asks, and go on from there.",
@@ -1066,10 +1053,10 @@ async fn type_fields(
         let typed = typing.type_value(hand, &field.object, &value.value).await;
         let target = format!("{} field", field.field.word());
         if let Err(stopped) = typed {
-            log::write(&factory.store, &entry(format!("Typed {} into the {target}", login.name), said(stopped.clone()), target.clone()));
+            log::write(factory, &entry(format!("Typed {} into the {target}", login.name), said(stopped.clone()), target.clone()));
             return Err(said(stopped));
         }
-        log::write(&factory.store, &entry(format!("Typed {} into the {target}", login.name), String::new(), target.clone()));
+        log::write(factory, &entry(format!("Typed {} into the {target}", login.name), String::new(), target.clone()));
         let detail = format!("typed into a {} field on {}", field.field.word(), typing.origin);
         if let Err(error) = factory.vault.record_fill(&login.id, agent, errand, &detail) {
             tracing::error!(%error, "a sign-in wasn't logged in the login's uses");
@@ -1081,7 +1068,7 @@ async fn type_fields(
     for field in fields {
         let Some(value) = value_for(login, field.field) else { continue };
         if let Err(stopped) = typing.keep(hand, &field.object, &value.value).await {
-            log::write(&factory.store, &entry(format!("Typed {} into the {} field", login.name, field.field.word()), said(stopped.clone()), String::new()));
+            log::write(factory, &entry(format!("Typed {} into the {} field", login.name, field.field.word()), said(stopped.clone()), String::new()));
             return Err(said(stopped));
         }
     }

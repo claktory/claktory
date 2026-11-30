@@ -212,13 +212,12 @@ struct Row {
     comment: String,
     error: String,
     grant_id: String,
-    read_pipes: bool,
     /// Declined by a reply: the comment is what to do instead.
     replied: bool,
 }
 
 const COLUMNS: &str =
-    "id, agent, grantee, incarnation, app, scopes, resources, expires, reason, state, created, decided, comment, error, grant_id, read_pipes, replied";
+    "id, agent, grantee, incarnation, app, scopes, resources, expires, reason, state, created, decided, comment, error, grant_id, replied";
 
 fn state_of(word: &str) -> State {
     match word {
@@ -250,8 +249,7 @@ impl Row {
             comment: row.get(12)?,
             error: row.get(13)?,
             grant_id: row.get(14)?,
-            read_pipes: row.get(15)?,
-            replied: row.get(16)?,
+            replied: row.get(15)?,
         })
     }
 
@@ -265,7 +263,6 @@ impl Row {
             expires_ms: self.expires,
             reason: self.reason.clone(),
             created_ms: self.created,
-            read_pipes: self.read_pipes,
         })
         .map(|card| v1::AppGrantProposal {
             state: self.state.into(),
@@ -292,9 +289,6 @@ pub(crate) struct Card {
     pub expires_ms: i64,
     pub reason: String,
     pub created_ms: i64,
-    /// The grantee has read a web page (or, in older versions, a pipe).
-    #[serde(default)]
-    pub read_pipes: bool,
 }
 
 /// The card, waiting, worded for the person.
@@ -324,7 +318,6 @@ fn card(card: &Card) -> Option<v1::AppGrantProposal> {
         reason: card.reason.clone(),
         state: State::Pending.into(),
         created_ms: card.created_ms,
-        grantee_read_pipes: card.read_pipes,
         ..Default::default()
     })
 }
@@ -353,7 +346,7 @@ pub(crate) fn open(store: &Store, agent: &str, incarnation: &str, shown: &Card) 
     }
     db.execute(
         &format!(
-            "INSERT INTO app_grant_proposals ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10, NULL, '', '', '', ?11, 0)"
+            "INSERT INTO app_grant_proposals ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10, NULL, '', '', '', 0)"
         ),
         params![
             shown.id,
@@ -366,7 +359,6 @@ pub(crate) fn open(store: &Store, agent: &str, incarnation: &str, shown: &Card) 
             shown.expires_ms,
             shown.reason,
             shown.created_ms,
-            shown.read_pipes,
         ],
     )
     .map_err(|error| format!("Couldn't keep the proposal: {error}"))?;
@@ -515,16 +507,6 @@ pub(crate) async fn decide(factory: &Arc<Factory>, request: &v1::DecideAppGrant)
         }
         return Ok(());
     }
-    // It read a web page after the card was shown: the card says so now, and
-    // the person decides again, knowing.
-    if !row.read_pipes && !factory.pipes.tainted(&row.grantee).is_empty() {
-        factory.store.db().execute("UPDATE app_grant_proposals SET read_pipes = 1 WHERE id = ?1", [&row.id])?;
-        reshow(factory, &row.id);
-        return Err(RequestError::Proposal(format!(
-            "{name} has read {} since Rivet suggested this. Look at it again.",
-            crate::pipes::agents::what_was_read(factory, &row.grantee)
-        )));
-    }
     if row.expires != 0 && row.expires <= now_ms() {
         let error = "The access would already have ended, so nothing was given.";
         if let Some(row) = end(factory, &row.id, State::Failed, comment, error, "", false) {
@@ -617,20 +599,6 @@ fn end(factory: &Factory, id: &str, state: State, comment: &str, error: &str, gr
     }
     drop(inner);
     Some(row)
-}
-
-/// Shows a proposal as it is now in its agent's conversation.
-fn reshow(factory: &Factory, id: &str) {
-    let Some(row) = row(&factory.store, id) else { return };
-    let mut inner = factory.lock();
-    let entry = inner
-        .agents
-        .get_mut(&row.agent)
-        .and_then(|runtime| runtime.transcript.as_mut())
-        .and_then(|transcript| transcript.set_app_grant(row.to_proto()));
-    if let Some(entry) = entry {
-        factory.send_change(&inner, &row.agent, crate::transcript::Change::Entry(entry));
-    }
 }
 
 /// Tells Rivet how the person decided.

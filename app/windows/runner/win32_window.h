@@ -5,7 +5,10 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+
+#include "core/caption.h"
 
 // A class abstraction for a high DPI-aware Win32 Window. Intended to be
 // inherited from by classes that wish to specialize with custom
@@ -41,6 +44,34 @@ class Win32Window {
   // Return a RECT representing the bounds of the current client area.
   RECT GetClientArea();
 
+  // Whether the title bar is drawn into the window (title_bar.h).
+  bool integrated() const { return integrated_; }
+
+  // Where the app drew its caption buttons, in the client area's physical
+  // pixels; none to stop answering for them.
+  void SetCaptionButtons(std::optional<claktory::CaptionButtons> buttons);
+
+  // Acts as the caption [button] clicked: also how the app's own buttons
+  // act when pressed another way (a screen reader, the keyboard).
+  void PressCaptionButton(claktory::CaptionButton button);
+
+  bool maximized();
+
+  // Whether the window is the one in front, as Windows last said.
+  bool active() const { return active_; }
+
+  // Opens Windows' window menu (Restore, Move, Size, Minimize, Maximize,
+  // Close) at [screen], and does what's chosen.
+  void ShowSystemMenu(POINT screen);
+
+  // The caption button the pointer is over, and the one it's pressing.
+  std::optional<claktory::CaptionButton> hovered_caption_button() const {
+    return caption_pointer_.hovered();
+  }
+  std::optional<claktory::CaptionButton> pressed_caption_button() const {
+    return caption_pointer_.pressed();
+  }
+
  protected:
   // Processes and route salient window messages for mouse handling,
   // size change and DPI. Delegates handling of these to member overloads that
@@ -56,6 +87,10 @@ class Win32Window {
 
   // Called when Destroy is called.
   virtual void OnDestroy();
+
+  // Called when what the caption buttons show changed: hovered, pressed, or
+  // the window maximized or restored.
+  virtual void OnCaptionChanged() {}
 
  private:
   friend class WindowClassRegistrar;
@@ -92,6 +127,24 @@ class Win32Window {
 
   // window handle for hosted content.
   HWND child_content_ = nullptr;
+
+  // The title bar is drawn into the window (title_bar.h).
+  bool integrated_ = false;
+
+  std::optional<claktory::CaptionButtons> caption_buttons_;
+  claktory::CaptionPointer caption_pointer_;
+
+  // Asked to hear when the pointer leaves the non-client area.
+  bool tracking_caption_ = false;
+
+  bool active_ = true;
+
+  // What a point on the screen is, with the title bar drawn in.
+  claktory::CaptionHit CaptionHitAt(POINT screen);
+
+  // The Flutter view's window procedure, with the title bar drawn in.
+  static LRESULT CALLBACK ViewProc(HWND view, UINT message, WPARAM wparam,
+                                   LPARAM lparam);
 };
 
 #endif  // RUNNER_WIN32_WINDOW_H_

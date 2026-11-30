@@ -30,7 +30,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::{Record, Taint};
+use super::Record;
 use crate::factory::{Factory, RequestError};
 use crate::transcript::now_ms;
 
@@ -691,7 +691,6 @@ pub(crate) struct Report {
     pub revision: u32,
     pub recipient: String,
     pub fields: Map<String, Value>,
-    pub taint: Taint,
     pub received: i64,
     pub state: String,
     pub alias: String,
@@ -715,7 +714,6 @@ fn report_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<Report> {
         revision: row.get(5)?,
         recipient: row.get(6)?,
         fields: serde_json::from_str(&row.get::<_, String>(7)?).unwrap_or_default(),
-        taint: serde_json::from_str(&row.get::<_, String>(8)?).unwrap_or_default(),
         received: row.get(9)?,
         state: row.get(10)?,
         alias: row.get(11)?,
@@ -845,6 +843,12 @@ pub(crate) fn submit(factory: &Arc<Factory>, submission: &Submission<'_>) -> Str
     };
     let state = if ungiven.is_some() { "waiting" } else { "new" };
     let held = ungiven.unwrap_or_default();
+    // Kept hidden: a value the liaison wasn't given is never stored, so
+    // nothing that lists the report later shows it.
+    let hide = factory.redaction.current();
+    for value in checked.fields.values_mut() {
+        hide.redact_value(value);
+    }
     let fields = serde_json::to_string(&checked.fields).unwrap_or_default();
     // Reading a report marks no one; the column stays, empty.
     let taint = "{}".to_owned();
@@ -1227,26 +1231,6 @@ pub(crate) fn list(factory: &Factory, request: &v1::ListPipeReports) -> Result<v
     };
     let more = reports.len() > limit as usize;
     reports.truncate(limit as usize);
-    let routes = |taint: &Taint| -> Vec<v1::PipeTaint> {
-        let inner = factory.lock();
-        let name = |id: &String| inner.config.agent(id).map_or_else(|| id.clone(), |agent| agent.name.clone());
-        taint
-            .iter()
-            .map(|(key, via)| {
-                let kind = super::agents::Kind::of(key);
-                v1::PipeTaint {
-                    pipe_name: super::agents::taint_name(factory, key),
-                    pipe_id: if let super::agents::Kind::Pipe(id) = kind { id.to_owned() } else { String::new() },
-                    via_names: via.iter().map(name).collect(),
-                    kind: match kind {
-                        super::agents::Kind::Pipe(_) => String::new(),
-                        super::agents::Kind::Browser(_) => "browser".to_owned(),
-                        super::agents::Kind::Dm(_) => "dm".to_owned(),
-                    },
-                }
-            })
-            .collect()
-    };
     // The versions its reports use that aren't current, for the app to show
     // each against its own.
     let mut schemas: Vec<v1::ReportSchema> = Vec::new();
@@ -1257,9 +1241,15 @@ pub(crate) fn list(factory: &Factory, request: &v1::ListPipeReports) -> Result<v
             schemas.push(schema::to_proto(&schema));
         }
     }
+    // Reports kept before they were stored hidden, or with a value saved
+    // since, list hidden too.
+    let hide = factory.redaction.current();
     let reports = reports
         .into_iter()
-        .map(|report| {
+        .map(|mut report| {
+            for value in report.fields.values_mut() {
+                hide.redact_value(value);
+            }
             let schema = types::version(factory, &report.schema, report.type_version);
             let order: Vec<&str> = schema.as_ref().map(|schema| schema.fields.iter().map(|field| field.name.as_str()).collect()).unwrap_or_default();
             let mut values: Vec<v1::ReportValue> =
@@ -1282,7 +1272,6 @@ pub(crate) fn list(factory: &Factory, request: &v1::ListPipeReports) -> Result<v
                 received_ms: report.received,
                 read: report.read.is_some(),
                 read_ms: report.read.unwrap_or_default(),
-                taint: routes(&report.taint),
                 attachments: attachments::of(factory, report.id)
                     .into_iter()
                     .map(|file| v1::ReportAttachment {
@@ -1293,6 +1282,7 @@ pub(crate) fn list(factory: &Factory, request: &v1::ListPipeReports) -> Result<v
                     })
                     .collect(),
                 type_version: report.type_version,
+                taint: Vec::new(),
             }
         })
         .collect();

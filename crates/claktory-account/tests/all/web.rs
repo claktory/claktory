@@ -15,7 +15,24 @@ pub async fn web_sign_in(instance: &Instance, email: &str, ip: &str) -> String {
     assert_eq!(answer.status, 303, "{}", answer.text());
     let cookie = answer.headers.get("set-cookie").and_then(|value| value.to_str().ok()).expect("a cookie").to_owned();
     assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict") && cookie.contains("Secure"), "{cookie}");
+    assert!(cookie.starts_with("__Host-claktory_account=") && cookie.contains("; Path=/;") && !cookie.contains("Domain"), "{cookie}");
     cookie.split(';').next().expect("the cookie").to_owned()
+}
+
+/// Another host under the same domain can set a cookie for the whole
+/// domain, but not one named `__Host-`: a session sent under any other name
+/// signs no one in, so such a host can't put its own session in place of
+/// the person's.
+#[tokio::test]
+async fn only_the_host_only_session_cookie_signs_in() {
+    let instance = start().await;
+    let cookie = web_sign_in(&instance, "matt@example.com", "192.0.2.60").await;
+    let page = get(&instance, "/account", &cookie).await.text();
+    assert!(page.contains("matt@example.com"), "{page}");
+    let token = cookie.split_once('=').expect("a value").1;
+    let tossed = format!("claktory_account={token}");
+    let page = get(&instance, "/account", &tossed).await.text();
+    assert!(!page.contains("matt@example.com") && page.contains("name=\"email\""), "{page}");
 }
 
 /// A hidden field's value on a page.

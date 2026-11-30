@@ -9,7 +9,7 @@ import 'package:factory_app/inbox.dart' show NeedsYouChip, NeedsYouList;
 import 'package:factory_app/markdown.dart' show Markdown;
 import 'package:factory_app/message_box.dart' show MessageBox;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
-import 'package:factory_app/sidebar.dart' show SidebarFind;
+import 'package:factory_app/search_box.dart' show PlaceSearch, SearchBox;
 import 'package:factory_app/transcript.dart' show TranscriptView, EntryView;
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter/services.dart';
@@ -383,9 +383,9 @@ void main() {
       expect(session.field.hasFocus, isTrue);
     }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
-    testWidgets("⌥⌘F is the sidebar's search: the bar stays shut and the "
-        'words go to the sidebar', (tester) async {
-      addTearDown(SidebarFind.close);
+    testWidgets("⌥⌘F is Search's: the bar stays shut and the words go to "
+        "Search's box", (tester) async {
+      addTearDown(PlaceSearch.close);
       final harness = _harness([_reply(1, 'Hello there')]);
       await harness.show(tester);
       await settle(tester);
@@ -396,8 +396,12 @@ void main() {
       await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
       await pumpFrames(tester);
       expect(find.byType(FindBar), findsNothing);
-      expect(SidebarFind.open.value, isTrue);
-      expect(SidebarFind.focus.hasFocus, isTrue);
+      expect(PlaceSearch.open.value, isTrue);
+      final field = find.descendant(
+        of: find.byType(SearchBox),
+        matching: find.byType(EditableText),
+      );
+      expect(tester.widget<EditableText>(field).focusNode.hasFocus, isTrue);
     }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
     testWidgets("the header's Find and the conversation's right-click "

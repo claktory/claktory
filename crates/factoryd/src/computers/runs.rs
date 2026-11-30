@@ -36,6 +36,9 @@ pub(crate) struct Here {
     taken: Mutex<Taken>,
     /// How many tool calls are under way.
     calls: std::sync::atomic::AtomicUsize,
+    /// It joined as a host: it runs whole Claktories, so none of an
+    /// agent's requests.
+    host: bool,
 }
 
 /// How many tool calls' ids the worker keeps.
@@ -56,7 +59,7 @@ fn call_id(id: &str) -> bool {
 }
 
 impl Here {
-    pub(crate) fn new(dir: &Path) -> Arc<Here> {
+    pub(crate) fn new(dir: &Path, host: bool) -> Arc<Here> {
         Arc::new(Here {
             dir: dir.to_path_buf(),
             watched: Mutex::default(),
@@ -64,6 +67,7 @@ impl Here {
             more: tokio::sync::Notify::new(),
             taken: Mutex::new(Taken { ids: read_taken(&taken_file(dir)), appended: 0 }),
             calls: std::sync::atomic::AtomicUsize::new(0),
+            host,
         })
     }
 
@@ -217,6 +221,11 @@ async fn serve(here: Arc<Here>, mut send: SendStream, mut receive: RecvStream) {
             return;
         }
     };
+    // A host takes none of an agent's requests: the stream ends unanswered.
+    if here.host && !matches!(request, wire::Request::Ping) {
+        tracing::warn!("home asked a host for an agent's request: refused");
+        return;
+    }
     match request {
         wire::Request::Tool(call) => tool(&here, *call, send, receive).await,
         wire::Request::Files(call) => super::ops::serve(&here.dir, *call, send).await,
@@ -232,7 +241,7 @@ async fn serve(here: Arc<Here>, mut send: SendStream, mut receive: RecvStream) {
         }
         wire::Request::RepoSync { repo, main } => {
             let synced = super::repos::sync(&here.dir, &repo, &main, &mut receive).await;
-            let _ = wire::write(&mut send, &wire::Answer::of(synced)).await;
+            let _ = wire::write(&mut send, &synced).await;
             let _ = send.finish();
         }
         wire::Request::Worktree { repo, agent, name, branch, main } => {
@@ -256,6 +265,31 @@ async fn serve(here: Arc<Here>, mut send: SendStream, mut receive: RecvStream) {
         wire::Request::Arrive { repo, agent, name, branch, work } => {
             let arrived = super::repos::arrive(&here.dir, &repo, &agent, &name, &branch, work.as_deref(), &mut receive).await;
             let _ = wire::write(&mut send, &wire::Answer::of(arrived)).await;
+            let _ = send.finish();
+        }
+        wire::Request::Forget { repo, agent, name, branch } => {
+            let forgot = tokio::task::spawn_blocking({
+                let dir = here.dir.clone();
+                move || super::repos::forget(&dir, &repo, &agent, &name, &branch)
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()));
+            let _ = wire::write(&mut send, &wire::Answer::of(forgot)).await;
+            let _ = send.finish();
+        }
+        wire::Request::Prepare { repo, agent, name, main, onto, check } => {
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let stopped = send.stopped();
+            let work = super::repos::prepare(&here.dir, &repo, &agent, &name, &main, onto.as_deref(), check, &cancel);
+            tokio::pin!(work);
+            let prepared = tokio::select! {
+                prepared = &mut work => prepared,
+                _ = stopped => {
+                    cancel.cancel();
+                    work.await
+                }
+            };
+            let _ = wire::write(&mut send, &prepared).await;
             let _ = send.finish();
         }
         wire::Request::Depart { repo, agent, name, branch, not } => {
@@ -445,7 +479,8 @@ async fn tool(here: &Arc<Here>, call: wire::ToolCall, mut send: SendStream, mut 
         match factory_agent::tools::there(tool, Some(background)) {
             Some(tool) => {
                 let variables: Vec<SecretVariable> = secrets.into_iter().map(Into::into).collect();
-                let secrets = bash.then(|| self::secrets(&agent, variables, &replies));
+                let saving: Saving = Arc::new(Mutex::new(None));
+                let secrets = bash.then(|| self::secrets(&agent, variables, &replies, &saving));
                 let (cancel, detach) = (CancellationToken::new(), CancellationToken::new());
                 let update = {
                     let replies = replies.clone();
@@ -461,12 +496,24 @@ async fn tool(here: &Arc<Here>, call: wire::ToolCall, mut send: SendStream, mut 
                         result = &mut run => break result.map_err(|error| error.to_string()),
                         control = wire::next::<wire::Control>(&mut receive, 1024), if listening => match control {
                             Ok(Some(wire::Control::Detach)) => detach.cancel(),
-                            Ok(Some(wire::Control::Cancel)) | Err(_) => cancel.cancel(),
-                            Ok(None) => listening = false,
+                            Ok(Some(wire::Control::Saved { record, error })) => {
+                                if let Some(saved) = lock(&saving).take() {
+                                    let _ = saved.send(record.ok_or_else(|| error.unwrap_or_default()));
+                                }
+                            }
+                            Ok(Some(wire::Control::Cancel)) | Err(_) => {
+                                cancel.cancel();
+                                lock(&saving).take();
+                            }
+                            Ok(None) => {
+                                listening = false;
+                                lock(&saving).take();
+                            }
                         },
                         Some(reply) = out.recv() => {
-                            if wire::write(&mut send, &reply).await.is_err() {
+                            if write_reply(&mut send, &reply).await.is_err() {
                                 cancel.cancel();
+                                lock(&saving).take();
                             }
                         }
                     }
@@ -479,7 +526,7 @@ async fn tool(here: &Arc<Here>, call: wire::ToolCall, mut send: SendStream, mut 
     };
     drop(replies);
     while let Ok(reply) = out.try_recv() {
-        let _ = wire::write(&mut send, &reply).await;
+        let _ = write_reply(&mut send, &reply).await;
     }
     let done = match result {
         Ok(result) => wire::Reply::Done { result: Some(result), error: None },
@@ -488,6 +535,18 @@ async fn tool(here: &Arc<Here>, call: wire::ToolCall, mut send: SendStream, mut 
     let _ = wire::write(&mut send, &done).await;
     let _ = send.finish();
 }
+
+/// Writes a reply to a tool call; one holding a command's output to save,
+/// with no copy of it left behind.
+async fn write_reply(send: &mut SendStream, reply: &wire::Reply) -> Result<(), String> {
+    match reply {
+        wire::Reply::Save(output) => wire::write_within(send, reply, output.0.len() + 64).await,
+        _ => wire::write(send, reply).await,
+    }
+}
+
+/// Where home's word on a call's saved output goes, while it's awaited.
+type Saving = Arc<Mutex<Option<tokio::sync::oneshot::Sender<Result<String, String>>>>>;
 
 /// A tool call under way, counted until it's dropped.
 struct CallUnderWay(Arc<Here>);
@@ -545,16 +604,20 @@ fn background(here: &Arc<Here>, agent: &str, replies: &mpsc::UnboundedSender<wir
     }
 }
 
-/// A bash call's secrets: the ones home sent for it, and nothing more.
-fn secrets(agent: &str, variables: Vec<SecretVariable>, replies: &mpsc::UnboundedSender<wire::Reply>) -> Secrets {
+/// A bash call's secrets: the ones home sent for it, and nothing more. A
+/// command's output to save (`save_as`) goes home on the call's stream,
+/// held only in memory: home checked the save before sending the call,
+/// and saves it as a command of its own would (`calls::Remote::save`).
+fn secrets(agent: &str, variables: Vec<SecretVariable>, replies: &mpsc::UnboundedSender<wire::Reply>, saving: &Saving) -> Secrets {
     let redaction = Redaction::new(Redactor::new(&variables));
     let given: Vec<String> = variables.iter().map(|variable| variable.secret.clone()).collect();
     let variables = Arc::new(variables);
     let resolve: factory_agent::secrets::Resolve = Arc::new(move |_, names: Vec<String>| {
         let (variables, given) = (variables.clone(), given.clone());
         Box::pin(async move {
-            if names.iter().all(|name| given.contains(name)) {
-                Ok(variables.iter().filter(|variable| names.contains(&variable.secret)).cloned().collect())
+            let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
+            if names.iter().all(|name| given.iter().any(|secret| same(secret, name))) {
+                Ok(variables.iter().filter(|variable| names.iter().any(|name| same(name, &variable.secret))).cloned().collect())
             } else {
                 Err("Claktory didn't send that secret with this command.".to_owned())
             }
@@ -571,7 +634,23 @@ fn secrets(agent: &str, variables: Vec<SecretVariable>, replies: &mpsc::Unbounde
         Some(factoryd) => vec![factoryd.into_os_string(), "redact".into()],
         None => Vec::new(),
     };
-    Secrets { agent: agent.to_owned(), resolve, used, redaction, filter, save: None, outlives: None }
+    let check: factory_agent::secrets::CheckSave = Arc::new(|_, _, _| Box::pin(async { Ok(()) }));
+    let store: factory_agent::secrets::StoreSave = {
+        let (replies, saving) = (replies.clone(), saving.clone());
+        Arc::new(move |_, _, _, output| {
+            let (replies, saving) = (replies.clone(), saving.clone());
+            Box::pin(async move {
+                let unanswered = "Claktory's computer didn't answer, so the secret may not have been saved: check Settings → Secrets before running the command again.";
+                let (saved, answer) = tokio::sync::oneshot::channel();
+                *lock(&saving) = Some(saved);
+                replies.send(wire::Reply::Save(wire::Output::of(&output))).map_err(|_| unanswered.to_owned())?;
+                drop(output);
+                answer.await.map_err(|_| unanswered.to_owned())?
+            })
+        })
+    };
+    let save = Some(factory_agent::secrets::Save { check, store });
+    Secrets { agent: agent.to_owned(), resolve, used, redaction, filter, save, outlives: None }
 }
 
 #[cfg(all(test, unix))]
@@ -585,18 +664,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("worker-taken-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let id = |n: usize| format!("{n:032x}");
-        let here = Here::new(&dir);
+        let here = Here::new(&dir, false);
         assert!(here.take(&id(1)) && !here.take(&id(1)));
         assert!(here.take(&id(2)));
         here.untake(&id(2));
 
-        let again = Here::new(&dir);
+        let again = Here::new(&dir, false);
         assert!(!again.take(&id(1)), "taken before the restart");
         assert!(again.take(&id(2)), "never run, so it may come again");
         for n in 3..TAKEN_KEPT + 10 {
             assert!(again.take(&id(n)));
         }
-        let later = Here::new(&dir);
+        let later = Here::new(&dir, false);
         assert!(!later.take(&id(TAKEN_KEPT + 9)) && !later.take(&id(20)));
         assert!(later.take(&id(1)), "only the latest are kept");
         assert!(later.take("not\none") && later.take("not\none"), "an id that isn't home's isn't kept");
@@ -611,7 +690,7 @@ mod tests {
     #[tokio::test]
     async fn after_a_restart_the_worker_watches_only_tasks_it_recorded_itself_that_still_run() {
         let dir = std::env::temp_dir().join(format!("worker-runs-{}", std::process::id()));
-        let here = Here::new(&dir);
+        let here = Here::new(&dir, false);
         let mut child = std::process::Command::new("sleep").arg("30").process_group(0).spawn().unwrap();
         let pid = child.id();
         let now = factory_agent::clock::now_ms();

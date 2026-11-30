@@ -147,27 +147,19 @@ fn keep(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// Its bound agent left the pipe's members (`before`: the pipe as it was):
 /// it isn't the pipe's any more, has its own place in the sidebar again,
-/// and is told, with what it has back if it was limited to the pipe.
+/// and is told.
 pub(crate) fn unbind_if_gone(factory: &Arc<Factory>, before: &Record) {
     let Some(record) = factory.pipes.get(&before.id) else { return };
     if record.bound.is_empty() || record.members.contains(&record.bound) {
         return;
     }
-    let (name, person) = {
-        let inner = factory.lock();
-        (inner.config.agent(&record.bound).map(|agent| agent.name.clone()), inner.config.person_capitalized().to_owned())
-    };
+    let name = factory.lock().config.agent(&record.bound).map(|agent| agent.name.clone());
     let agent = record.bound.clone();
     change(factory, &record.id, |record| record.bound.clear());
     let Some(name) = name else { return };
     line(factory, &record.id, format!("{name} isn't this pipe's liaison any more: it's in the sidebar with your other agents."));
-    // Whoever did, the person or an admin agent narrowing it.
+    // Whoever did, the person or an admin agent narrowing it. One that was
+    // limited to it is told it stays so (`quarantine::kept`).
     let summary = format!("You were taken out of the pipe \"{}\": you're no longer its liaison, and its tools are gone", record.name);
-    let mut text = format!("{summary}.");
-    if before.quarantined.contains(&agent) {
-        text.push_str(&format!(
-            " Your usual tools and folders are back from your next step. What you read from the pipe stays in your conversation, so using a secret still needs {person}'s approval each time until it's cleared."
-        ));
-    }
-    factory.deliver_event(&agent, text, host_event(summary));
+    factory.deliver_event(&agent, format!("{summary}."), host_event(summary));
 }

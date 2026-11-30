@@ -8,6 +8,7 @@ pub mod app_install;
 pub mod app_token;
 pub mod authenticode;
 pub mod dirs;
+pub mod dll_search;
 pub mod dpapi;
 pub mod fs;
 pub mod handoff;

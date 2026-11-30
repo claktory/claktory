@@ -7,6 +7,7 @@
 #include <shobjidl.h>
 
 #include <cwchar>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -15,6 +16,7 @@
 #include "flavor.h"
 #include "core/links.h"
 #include "flutter_window.h"
+#include "library_search.h"
 #include "links_channel.h"
 #include "toast_activator.h"
 #include "utils.h"
@@ -99,6 +101,10 @@ void PinTheLauncher(HWND window) {
 
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                       _In_ wchar_t *command_line, _In_ int show_command) {
+  if (!LimitLibrarySearch()) {
+    Log("libraries can't be held to System32 and the app's folder: " +
+        Win32ErrorMessage(::GetLastError()));
+  }
   // Attach to console when present (e.g., 'flutter run') or create a
   // new console when running with a debugger.
   if (!::AttachConsole(ATTACH_PARENT_PROCESS) && ::IsDebuggerPresent()) {
@@ -130,6 +136,13 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     Log("OLE didn't start: files can't be dropped on the window");
     ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
   }
+
+  // The app's own private folder, for what the Dart side keeps there
+  // itself (its diagnostics); unset when there's none, whatever started
+  // the app said.
+  std::optional<std::wstring> folder = AppDataFolder();
+  ::SetEnvironmentVariableW(L"CLAKTORY_APP_FOLDER",
+                            folder ? folder->c_str() : nullptr);
 
   flutter::DartProject project(L"data");
 

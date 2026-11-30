@@ -1,7 +1,9 @@
 // The pieces Settings is made of at every width:
 // the search field, the Claktory's heading, a section's row in the index or
 // the list, a search result, and the anchors a link or a result brings into
-// view and glows. settings_view.dart puts them together.
+// view and marks. settings_view.dart puts them together.
+import 'dart:async';
+
 import 'package:flutter/gestures.dart' show TapGestureRecognizer;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -68,6 +70,7 @@ class SettingsSearchField extends StatelessWidget {
                           size: touch ? 16 : 14,
                         ),
                       ),
+                      const SizedBox(width: Space.xs),
                       Expanded(
                         child: TextField(
                           controller: controller,
@@ -327,6 +330,7 @@ class SettingsResultRow extends StatefulWidget {
     required this.result,
     required this.onTap,
     this.first = false,
+    this.selected = false,
   });
 
   final SettingsResult result;
@@ -334,6 +338,9 @@ class SettingsResultRow extends StatefulWidget {
 
   /// Return in the search field opens it.
   final bool first;
+
+  /// It's the one shown beside the results, picked or stepped to with ↑/↓.
+  final bool selected;
 
   @override
   State<SettingsResultRow> createState() => _SettingsResultRowState();
@@ -367,6 +374,7 @@ class _SettingsResultRowState extends State<SettingsResultRow> {
     return Semantics(
       container: true,
       button: true,
+      selected: widget.selected,
       child: FocusableActionDetector(
         mouseCursor: SystemMouseCursors.click,
         onShowHoverHighlight: (value) => setState(() => _hovered = value),
@@ -381,7 +389,8 @@ class _SettingsResultRowState extends State<SettingsResultRow> {
         },
         child: Pressable(
           onTap: widget.onTap,
-          builder: (context, pressed) => Container(
+          builder: (context, pressed) => AnimatedContainer(
+            duration: Motion.fast,
             constraints: BoxConstraints(
               minHeight: touchFirst(context)
                   ? PhonePlatformPolicy.least(context, Touch.target)
@@ -389,7 +398,9 @@ class _SettingsResultRowState extends State<SettingsResultRow> {
             ),
             padding: padding,
             decoration: BoxDecoration(
-              color: pressed || _hovered
+              color: widget.selected
+                  ? palette.selected
+                  : pressed || _hovered
                   ? palette.hover
                   : const Color(0x00000000),
               borderRadius: phone ? null : BorderRadius.circular(Radii.control),
@@ -478,22 +489,33 @@ class SettingAnchors extends StatefulWidget {
 }
 
 class SettingAnchorsState extends State<SettingAnchors> {
-  final _anchors = <String, BuildContext>{};
+  final _anchors = <String, _SettingAnchorState>{};
+
+  /// The settings shown now that a link or a result can go to, by id.
+  @visibleForTesting
+  Iterable<String> get ids => _anchors.keys;
+
+  /// The setting a link or a result went to last, while it's marked.
+  @visibleForTesting
+  String? get marked =>
+      _anchors.entries.where((entry) => entry.value._marked).firstOrNull?.key;
 
   /// Brings the setting [id] into view once it's laid out, its top near
-  /// the top, and glows it in signal as a Highlight. Whether it's
-  /// there.
+  /// the top, marks it for a moment, and opens it where it's a row that
+  /// opens in place. Whether it's there.
   bool reveal(String id) {
     final anchor = _anchors[id];
     if (anchor == null || !anchor.mounted) return false;
+    for (final other in _anchors.values) {
+      if (other != anchor) other._unmark();
+    }
     Scrollable.ensureVisible(
-      anchor,
+      anchor.context,
       alignment: 0.1,
       duration: Motion.base,
       curve: Curves.easeOut,
     );
-    AppScope.of(context).highlights
-        .glow(settingGlowKey(id), [Palette.of(context).signal]);
+    anchor._revealed();
     return true;
   }
 
@@ -506,20 +528,50 @@ class SettingAnchorsState extends State<SettingAnchors> {
     WidgetsBinding.instance.ensureVisualUpdate();
   }
 
+  /// The person clicked or scrolled: the mark has done its work.
+  void _unmarkAll() {
+    for (final anchor in _anchors.values) {
+      anchor._unmark();
+    }
+  }
+
   @override
-  Widget build(BuildContext context) => widget.child;
+  Widget build(BuildContext context) => Listener(
+    onPointerDown: (_) => _unmarkAll(),
+    onPointerSignal: (_) => _unmarkAll(),
+    child: NotificationListener<UserScrollNotification>(
+      onNotification: (_) {
+        _unmarkAll();
+        return false;
+      },
+      child: widget.child,
+    ),
+  );
 }
 
 /// The highlight key a setting glows under.
 String settingGlowKey(String id) => 'setting:$id';
 
 /// A setting a link or a search result can go to by [id] ("zoom",
-/// "move"): brought into view and glowed.
+/// "move"): brought into view and marked in signal for a moment, whether
+/// or not Highlights are on. Agents' highlights glow it as before.
 class SettingAnchor extends StatefulWidget {
   const SettingAnchor({super.key, required this.id, required this.child});
 
   final String id;
   final Widget child;
+
+  /// Has [open] run when a link or a result goes to the anchor above
+  /// [context]: a row that opens in place (a secret) opens.
+  static void opensWith(BuildContext context, VoidCallback open) {
+    context.findAncestorStateOfType<_SettingAnchorState>()?._opens = open;
+  }
+
+  /// How long the mark shows before it fades.
+  static const markFor = Duration(seconds: 2);
+
+  /// How long it takes to fade.
+  static const fade = Duration(milliseconds: 400);
 
   @override
   State<SettingAnchor> createState() => _SettingAnchorState();
@@ -527,12 +579,19 @@ class SettingAnchor extends StatefulWidget {
 
 class _SettingAnchorState extends State<SettingAnchor> {
   SettingAnchorsState? _host;
+  VoidCallback? _opens;
+  var _marked = false;
+  var _fading = false;
+  Timer? _timer;
+
+  /// The route this anchor's page came in on, while it still comes in.
+  Animation<double>? _coming;
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     _host = SettingAnchors.of(context);
-    _host?._anchors[widget.id] = context;
+    _host?._anchors[widget.id] = this;
   }
 
   @override
@@ -540,32 +599,106 @@ class _SettingAnchorState extends State<SettingAnchor> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.id == widget.id) return;
     _forget(oldWidget.id);
-    _host?._anchors[widget.id] = context;
+    _host?._anchors[widget.id] = this;
   }
 
   @override
   void dispose() {
     _forget(widget.id);
+    _timer?.cancel();
+    _coming?.removeStatusListener(_came);
     super.dispose();
   }
 
   void _forget(String id) {
     final anchors = _host?._anchors;
-    if (anchors != null && anchors[id] == context) anchors.remove(id);
+    if (anchors != null && anchors[id] == this) anchors.remove(id);
+  }
+
+  void _revealed() {
+    _opens?.call();
+    // On a page still sliding in (a phone's), once it's there.
+    final coming = ModalRoute.of(context)?.animation;
+    if (coming != null && !coming.isCompleted) {
+      _coming?.removeStatusListener(_came);
+      _coming = coming..addStatusListener(_came);
+      return;
+    }
+    _mark();
+  }
+
+  void _came(AnimationStatus status) {
+    if (status != AnimationStatus.completed) return;
+    _coming?.removeStatusListener(_came);
+    _coming = null;
+    if (mounted) _mark();
+  }
+
+  void _mark() {
+    _timer?.cancel();
+    setState(() {
+      _marked = true;
+      _fading = false;
+    });
+    _timer = Timer(SettingAnchor.markFor, () {
+      if (!mounted) return;
+      if (MediaQuery.disableAnimationsOf(context)) {
+        _unmark();
+        return;
+      }
+      setState(() => _fading = true);
+      _timer = Timer(SettingAnchor.fade, _unmark);
+    });
+  }
+
+  void _unmark() {
+    _timer?.cancel();
+    _timer = null;
+    _coming?.removeStatusListener(_came);
+    _coming = null;
+    if (!_marked || !mounted) return;
+    setState(() {
+      _marked = false;
+      _fading = false;
+    });
   }
 
   @override
-  Widget build(BuildContext context) => Glow(
-    store: AppScope.of(context).highlights,
-    matches: (key) => key == settingGlowKey(widget.id),
-    child: widget.child,
-  );
+  Widget build(BuildContext context) {
+    final signal = Palette.of(context).signal;
+    return Stack(
+      fit: StackFit.passthrough,
+      children: [
+        Glow(
+          store: AppScope.of(context).highlights,
+          matches: (key) => key == settingGlowKey(widget.id),
+          child: widget.child,
+        ),
+        if (_marked)
+          Positioned.fill(
+            child: IgnorePointer(
+              child: AnimatedOpacity(
+                opacity: _fading ? 0 : 1,
+                duration: SettingAnchor.fade,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: signal.withValues(alpha: 0.14),
+                    border: Border.all(color: signal.withValues(alpha: 0.45)),
+                    borderRadius: BorderRadius.circular(Radii.control),
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
 }
 
 /// A sentence that names a place in Settings, with the place as a link to
 /// it: [before], then [label] ("Settings →
 /// General"), then [after], in [style]. The link opens [section], with
-/// [setting] in it glowing; [onOpen] runs first (a dialog closing, say).
+/// [setting] in it marked; [onOpen] runs first (a dialog closing, say).
 class SettingsLink extends StatefulWidget {
   const SettingsLink({
     super.key,

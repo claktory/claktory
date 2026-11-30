@@ -55,8 +55,8 @@ Future<FindSession> _find(
 }
 
 void main() {
-  testWidgets('the checklist: an item far up a long list is scrolled to and '
-      'marked', (tester) async {
+  testWidgets('the checklist: an item folded far down a long list is '
+      'unfolded, scrolled to and marked', (tester) async {
     final harness = await showWith(tester, workspace(openPanel: 'checklist'));
     harness.backend.extensionView.apply(
       ExtensionView(
@@ -67,8 +67,10 @@ void main() {
             for (var i = 1; i <= 60; i++)
               ChecklistItem(
                 id: i,
-                text: i == 3 ? 'Find the needle' : 'Item $i',
-                status: ChecklistStatus.CHECKLIST_STATUS_DONE,
+                text: i == 60 ? 'Find the needle' : 'Item $i',
+                status: i == 60
+                    ? ChecklistStatus.CHECKLIST_STATUS_DONE
+                    : ChecklistStatus.CHECKLIST_STATUS_OPEN,
                 created: at(now.subtract(Duration(days: 60 - i))),
               ),
           ],
@@ -79,7 +81,7 @@ void main() {
     await tester.pump();
     expect(find.text('Find the needle'), findsNothing);
 
-    final session = await _find(tester, find.text('Item 60'), 'needle');
+    final session = await _find(tester, find.text('Item 1'), 'needle');
     expect(session.target.placeholder, 'Search this checklist');
     expect(session.target.countLabel, '1 of 1');
     await pumpFrames(tester);

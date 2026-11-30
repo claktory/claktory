@@ -2,6 +2,7 @@
 // the conversation and a pane beside it end above the
 // keyboard, so the message box and Send stay in sight; the rail and the
 // sidebar stay put under it, and nothing moves on a Mac, which has none.
+import 'package:factory_app/extension_pane.dart' show ExtensionPane;
 import 'package:factory_app/message_box.dart' show MessageBox;
 import 'package:factory_app/sidebar.dart' show Sidebar;
 import 'package:flutter/widgets.dart';
@@ -67,7 +68,7 @@ void main() {
     );
     await harness.show(tester, size: _tablet);
     await pumpFrames(tester);
-    final pane = find.byKey(const ValueKey('checklist/mike'));
+    final pane = find.byType(ExtensionPane);
     expect(pane, findsOneWidget);
     expect(tester.getRect(pane).bottom, _tablet.height);
 

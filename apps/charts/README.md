@@ -11,7 +11,12 @@ what its manifest asks for and you approve.
   `activity`: runs, usage, tasks, monitors, checklists and messages' times,
   never their text) and, one by one as you choose, agents' own databases
   (`agent-database`, `agent = "*"`), and CSV or TSV files you choose
-  (`file`: each one table, `rows`, read again at every query). Nothing is
+  (`file`: each one table, `rows`, read again at every query), and a
+  project's checklists (`checklist`, one source `checklist:<project>` per
+  project you give it: tables `items`, `goals` and `transitions`, built by
+  Claktory for each query; an open view hears `$changed` when they change and
+  reads again, and Mark as seen keeps `seen/<dashboard>/<source>`, bound as
+  `$seen`). Nothing is
   shared by default: Rivet sets up what it reads and which agents may change
   it when you ask (a card asks you first for anything private, such as an
   agent's database or a file), or you turn a source on in Marketplace →

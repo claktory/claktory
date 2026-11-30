@@ -1,7 +1,7 @@
 // Small fixes in the Checklist panel: a copy from the Checklist panel is each item's
-// words, what it waits on and its note, a line each, never the panel's
-// labels run together ("router#1OpenUnassignToday"); with no goals, the
-// items start under Add goal…, not two fifths down the panel; and an ask
+// words and the line under them, a line each, never the panel's labels run
+// together ("router#1OpenUnassignToday"); with no goals, the items start at
+// the top, Add goal… after them; and an ask
 // card in a narrow Mac column keeps its words readable, its buttons under
 // them inside the card.
 import 'package:factory_app/ask_card.dart';
@@ -63,25 +63,29 @@ void main() {
     expect(
       text,
       contains(
-        'Install the router\nWaiting for Builder to ask you\n'
-        'Needs the admin password\nChoose the hosting plan',
+        "Install the router\nBuilder hasn't asked you yet. Open it to "
+        'reply.\n',
       ),
       reason: text,
     );
-    for (final label in ['#1', '#2', 'Open', 'Unassigned', 'Today']) {
+    expect(text, contains('Choose the hosting plan'), reason: text);
+    for (final label in ['#1', '#2', 'Open1', 'Unassigned', 'Today']) {
       expect(text, isNot(contains(label)), reason: text);
     }
   }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
-  testWidgets('with no goals, the items start right under Add goal…', (
-    tester,
-  ) async {
+  testWidgets('with no goals, the items start at the top, Add goal… after '
+      'them', (tester) async {
     final harness = await showWith(tester, workspace(openPanel: 'checklist'));
     harness.backend.extensionView.apply(_view());
     await settle(tester);
-    final add = tester.getRect(find.text('Add goal…'));
+    final list = tester.getRect(find.byType(Scrollable).last);
     final first = tester.getRect(find.text('Install the router'));
-    expect(first.top - add.bottom, lessThan(80));
+    expect(first.top - list.top, lessThan(80));
+    expect(
+      tester.getRect(find.text('Add goal…')).top,
+      greaterThan(tester.getRect(find.text('Choose the hosting plan')).bottom),
+    );
   });
 
   for (final width in const [185.0, 220.0, 300.0, 340.0]) {

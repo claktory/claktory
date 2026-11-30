@@ -225,6 +225,9 @@ $env:CARGO_TARGET_DIR = "$R\target"
 # otherwise (app/hook/shared_build.dart): this build's stays its own.
 $env:CARGO_BUILD_BUILD_DIR = "$R\target\app-build"
 $env:FACTORY_VERSION = $Version
+# Crates that build C libraries with CMake (libopus, for voice messages)
+# take Visual Studio's, which isn't on this PATH.
+$env:CMAKE = Cmake
 if ($UpdateUrl) { $env:FACTORY_UPDATE_URL = $UpdateUrl } else { Remove-Item Env:FACTORY_UPDATE_URL -ErrorAction SilentlyContinue }
 
 Say 'backend'

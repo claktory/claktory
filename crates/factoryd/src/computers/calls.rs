@@ -192,7 +192,7 @@ impl Remote {
             },
             () = gone.notified() => return Sent::NotTaken,
         };
-        let (mut cancelled, mut detached, mut taken) = (false, false, false);
+        let (mut cancelled, mut detached, mut taken, mut saved) = (false, false, false, false);
         let dropped = |taken: bool| if taken { Sent::Answered(Err(Error::Other(WENT_OFFLINE.to_owned()))) } else { Sent::NotTaken };
         loop {
             tokio::select! {
@@ -223,6 +223,19 @@ impl Remote {
                         }
                         Ok(Some(wire::Reply::TaskStarted(task))) => {
                             task_started(&factory, &self.computer, &self.agent, task);
+                        }
+                        Ok(Some(wire::Reply::Save(output))) => {
+                            let done = if std::mem::replace(&mut saved, true) {
+                                Err("This command's output was saved already.".to_owned())
+                            } else {
+                                self.save(&factory, call, named, &output).await
+                            };
+                            drop(output);
+                            let (record, error) = match done {
+                                Ok(record) => (Some(record), None),
+                                Err(why) => (None, Some(why)),
+                            };
+                            let _ = wire::write(&mut send, &wire::Control::Saved { record, error }).await;
                         }
                         Ok(Some(wire::Reply::Done { result: Some(result), .. })) => return Sent::Answered(Ok(result)),
                         Ok(Some(wire::Reply::Done { result: None, error })) => {
@@ -270,24 +283,56 @@ impl Remote {
     }
 
     /// The secrets a bash call names, resolved here as for a command at
-    /// home (only those its agent was given), for this call alone.
+    /// home (only those its agent was given), for this call alone. A call
+    /// that saves its output (`save_as`) is checked here first, as one at
+    /// home is, before its command runs there.
     async fn secrets(&self, call: &Call<'_>) -> Result<Vec<wire::Secret>, Error> {
-        if call.args.get("save_as").is_some_and(|save| !save.is_null()) {
-            return Err(Error::Other(
-                "save_as can't be used yet by an agent on another computer: run the command on Claktory's computer through another agent."
-                    .to_owned(),
-            ));
-        }
         let names: Vec<String> = match call.args.get("secrets") {
             Some(Value::Array(names)) => names.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
             _ => Vec::new(),
         };
+        if let Some(save) = save_as(call)? {
+            if call.args.get("run_in_background").and_then(Value::as_bool) == Some(true) {
+                return Err(Error::Other(
+                    "save_as keeps a command's output out of every log, so it runs in the foreground only: leave out run_in_background. The command didn't run."
+                        .to_owned(),
+                ));
+            }
+            let factory = self.factory.upgrade().ok_or_else(stopping)?;
+            crate::account::unlock_now(&factory).await;
+            crate::vault::saved::check(&factory, &self.agent, &save, &names).map_err(Error::Other)?;
+        }
         if names.is_empty() {
             return Ok(Vec::new());
         }
         let Some(given) = call.secrets else { return Err(Error::Other("This agent was given no secrets.".to_owned())) };
         let variables = (given.resolve)(self.agent.clone(), names).await.map_err(Error::Other)?;
         Ok(variables.iter().map(wire::Secret::from).collect())
+    }
+}
+
+impl Remote {
+    /// Saves a command's output the worker sent for the call's `save_as`,
+    /// as one run here is saved, saying which computer it ran on: the
+    /// record's id, or why nothing was saved.
+    async fn save(&self, factory: &Arc<Factory>, call: &Call<'_>, named: &[String], output: &wire::Output) -> Result<String, String> {
+        let nothing = "Nothing was saved: if the command made a key at a service, revoke it there, then run it again.";
+        let Ok(Some(save)) = save_as(call) else { return Err(format!("This command had nothing to save. {nothing}")) };
+        let value = output.bytes().ok_or_else(|| format!("What came from the computer isn't a command's output. {nothing}"))?;
+        if value.len() > factory_agent::secrets::SAVE_MOST {
+            return Err(format!("The output is more than a secret holds. {nothing}"));
+        }
+        let on = factory.computers.computer(factory, &self.computer).map(|there| there.name).unwrap_or_else(|| self.computer.clone());
+        crate::account::unlock_now(factory).await;
+        crate::vault::saved::store(factory, &self.agent, &save, named, &value, Some(&on))
+    }
+}
+
+/// The call's `save_as`, if it has one.
+fn save_as(call: &Call<'_>) -> Result<Option<factory_agent::secrets::SaveAs>, Error> {
+    match call.args.get("save_as") {
+        None | Some(Value::Null) => Ok(None),
+        Some(save) => serde_json::from_value(save.clone()).map(Some).map_err(|error| Error::Other(format!("save_as: {error}"))),
     }
 }
 

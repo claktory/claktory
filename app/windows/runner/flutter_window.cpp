@@ -35,7 +35,7 @@ bool FlutterWindow::OnCreate() {
   flutter::BinaryMessenger* messenger = flutter_controller_->engine()->messenger();
   device_channel_ = std::make_unique<DeviceChannel>(messenger);
   window_channel_ = std::make_unique<WindowChannel>(
-      messenger, GetHandle(), flutter_controller_->view()->GetNativeWindow());
+      messenger, this, flutter_controller_->view()->GetNativeWindow());
   network_channel_ = std::make_unique<NetworkChannel>(messenger, GetHandle());
   presence_ = std::make_unique<Presence>(GetHandle());
   notifications_channel_ =
@@ -44,6 +44,10 @@ bool FlutterWindow::OnCreate() {
   setup_channel_ = std::make_unique<SetupChannel>(messenger, GetHandle());
   engine_channel_ = std::make_unique<EngineChannel>(messenger, GetHandle());
   links_channel_ = std::make_unique<LinksChannel>(messenger, std::move(links_));
+  secret_clipboard_channel_ =
+      std::make_unique<SecretClipboardChannel>(messenger, GetHandle());
+  google_channel_ = std::make_unique<GoogleChannel>(messenger, GetHandle());
+  org_identities_channel_ = std::make_unique<OrgIdentitiesChannel>(messenger);
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
@@ -69,7 +73,14 @@ bool FlutterWindow::OnCreate() {
   return true;
 }
 
+void FlutterWindow::OnCaptionChanged() {
+  if (window_channel_) window_channel_->CaptionChanged();
+}
+
 void FlutterWindow::OnDestroy() {
+  secret_clipboard_channel_ = nullptr;
+  org_identities_channel_ = nullptr;
+  google_channel_ = nullptr;
   links_channel_ = nullptr;
   engine_channel_ = nullptr;
   setup_channel_ = nullptr;
@@ -135,6 +146,9 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       return 0;
     case kSetupDoneMessage:
       if (setup_channel_) setup_channel_->Done(wparam);
+      return 0;
+    case kGoogleSignInDoneMessage:
+      if (google_channel_) google_channel_->Done(wparam);
       return 0;
   }
 

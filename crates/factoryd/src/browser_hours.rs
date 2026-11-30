@@ -7,7 +7,8 @@
 //! browser's time zone; until the person sets one, there are no hours and
 //! agents act at any time. Kept in factory.db, not the
 //! settings file, which admin agents edit: only the person sets them,
-//! from a device (SetBrowserHours), never an agent.
+//! from a device (SetBrowserHours) or by approving an admin agent's card
+//! (`crate::extensions::browsers`), never an agent.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -173,6 +174,45 @@ fn zone(browser: &BrowserConfig) -> (TimeZone, String) {
 
 fn clock(at: &ZonedDateTime) -> String {
     format!("{}:{:02}", at.hour(), at.minute())
+}
+
+/// `agent`'s hours now ('' for the default): from and until, in minutes
+/// after midnight, or None for any time; and whether they're its own
+/// rather than the default's.
+pub(crate) fn of(factory: &Factory, agent: &str) -> (Option<(u32, u32)>, bool) {
+    let (rule, own) = factory.browser_hours.rule(factory, agent);
+    let hours = match rule {
+        Rule::Any => None,
+        Rule::Hours(hours) => Some((hours.from, hours.until)),
+    };
+    (hours, own)
+}
+
+/// Hours in words: "from 9:00 until 18:00", "from 22:00 until 6:00",
+/// "from 7:00 until midnight", "any time".
+pub(crate) fn words(hours: Option<(u32, u32)>) -> String {
+    let clock = |minute: u32| format!("{}:{:02}", minute / 60, minute % 60);
+    match hours {
+        None => "any time".to_owned(),
+        Some((from, DAY)) => format!("from {} until midnight", clock(from)),
+        Some((from, until)) => format!("from {} until {}", clock(from), clock(until)),
+    }
+}
+
+/// Hours an admin agent asks for, checked as SetBrowserHours checks them:
+/// from and until, minutes after midnight (until 1440 is midnight).
+pub(crate) fn checked(from: u32, until: u32) -> Result<(u32, u32), String> {
+    match Rule::of(Some(&v1::BrowserHours { from_minute: from, until_minute: until }))? {
+        Rule::Hours(hours) => Ok((hours.from, hours.until)),
+        Rule::Any => Ok((from, until)),
+    }
+}
+
+/// The clock hours are on, in words: "Europe/Rome time", or "this
+/// computer's time" when it has no name.
+pub(crate) fn zone_words(browser: &BrowserConfig) -> String {
+    let (_, name) = zone(browser);
+    if name.is_empty() { "this computer's time".to_owned() } else { format!("{name} time") }
 }
 
 /// Whether `agent` may act in its browser now; if not, why, in words for

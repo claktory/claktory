@@ -96,48 +96,6 @@ fn sentinels_in(dir: &Path) -> Vec<String> {
     found
 }
 
-/// What Claktory's own code logs, at every level, in every test of this
-/// binary (a scoped subscriber misses what other tests' threads first
-/// logged): the lines about Grok alone are kept.
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Captured {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.windows(4).any(|window| window.eq_ignore_ascii_case(b"grok")) {
-            self.0.lock().expect("lock").extend_from_slice(bytes);
-        }
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
-    type Writer = Captured;
-
-    fn make_writer(&'a self) -> Captured {
-        self.clone()
-    }
-}
-
-/// The capture, from the first call on.
-fn captured() -> &'static Captured {
-    static CAPTURED: std::sync::OnceLock<Captured> = std::sync::OnceLock::new();
-    CAPTURED.get_or_init(|| {
-        let captured = Captured::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_env_filter(tracing_subscriber::EnvFilter::new("warn,factoryd=trace,factory_agent=trace"))
-            .with_ansi(false)
-            .with_writer(captured.clone())
-            .finish();
-        tracing::subscriber::set_global_default(subscriber).expect("no other subscriber");
-        captured
-    })
-}
-
 fn signing_in() -> Request {
     Request::StartLogin(v1::StartLogin { provider_id: "grok".into(), method_id: "oauth".into(), ..Default::default() })
 }
@@ -152,7 +110,7 @@ fn grok(view: &View) -> v1::Provider {
 /// other file. Signing out revokes the sign-in at xAI.
 #[tokio::test]
 async fn a_grok_sign_in_is_kept_in_the_vault_alone_and_revoked_on_sign_out() {
-    let captured = captured();
+    let captured = crate::common::logged(&["grok"]);
     let dir = temp_dir();
     let (base_url, seen) = serve_xai().await;
     // The backend before reads only auth.json: it keeps a copy of the others.
@@ -191,7 +149,7 @@ async fn a_grok_sign_in_is_kept_in_the_vault_alone_and_revoked_on_sign_out() {
     assert_eq!(grok(&view).signed_in_with, "");
 
     assert_eq!(sentinels_in(&dir), Vec::<String>::new());
-    let logged = String::from_utf8_lossy(&captured.0.lock().expect("lock")).into_owned();
+    let logged = captured.text();
     assert!(logged.contains("provider=grok"), "the capture works: {logged}");
     assert!(!logged.contains("grok-sentinel"), "a token was logged");
 }

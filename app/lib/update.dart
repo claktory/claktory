@@ -26,6 +26,7 @@ import 'state.dart' show WorkspaceStore;
 import 'tell_rivet.dart';
 import 'tunnel_client.dart' show TunnelPath;
 import 'usage_wait.dart';
+import 'windows_caption.dart' show CaptionGap;
 
 /// What this app knows about its own build, for offering and installing
 /// updates.
@@ -285,11 +286,16 @@ bool restartsBackend(Workspace workspace) => isNewer(
 /// connection: a slow link never holds the Claktory back. Only a
 /// release this app can't work with (another line, [mismatch]) is
 /// downloaded first, so the app never faces a Claktory it can't follow.
+///
+/// [install] asks the Claktory to install, with the app's path ('' unless
+/// this Mac's own app is replaced there): InstallUpdate, or an agent's
+/// request approved (DecideUpdateRequest), which installs the same way.
 Future<bool> installLatest(
   AppScope scope,
   Workspace workspace, {
   void Function(UpdateProgress?)? onProgress,
   bool app = true,
+  Future<void> Function(String appPath)? install,
 }) async {
   if (_underWay case final running?) {
     // Already under way: this joins it, rather than a second download of
@@ -311,6 +317,7 @@ Future<bool> installLatest(
     workspace,
     app: app,
     onProgress: (step) => progress.value = step,
+    install: install ?? scope.backend.installUpdate,
   );
   final mine = (done: done, progress: progress);
   _underWay = mine;
@@ -335,6 +342,7 @@ Future<bool> _install(
   Workspace workspace, {
   required void Function(UpdateProgress?) onProgress,
   required bool app,
+  required Future<void> Function(String appPath) install,
 }) async {
   final build = scope.appBuild;
   final latest = workspace.latestRelease;
@@ -376,9 +384,7 @@ Future<bool> _install(
   StagedApp? staged;
   try {
     if (appFirst) staged = await fetch();
-    await scope.backend.installUpdate(
-      !remote && appOlder ? build.bundlePath : '',
-    );
+    await install(!remote && appOlder ? build.bundlePath : '');
     if (fetches && !appFirst) staged = await fetch();
     if (staged != null) {
       await build.updater.replace(staged, app: build.bundlePath);
@@ -802,9 +808,13 @@ class UpdateRun extends ChangeNotifier {
     }
   }
 
-  /// Installs the latest release ([installLatest]), quitting this app when
-  /// it's being replaced.
-  Future<void> update(AppScope scope, Workspace workspace) async {
+  /// Installs the latest release ([installLatest], through [install] when
+  /// given), quitting this app when it's being replaced.
+  Future<void> update(
+    AppScope scope,
+    Workspace workspace, {
+    Future<void> Function(String appPath)? install,
+  }) async {
     final restarts = restartsBackend(workspace);
     _set(() {
       _updating = true;
@@ -824,6 +834,7 @@ class UpdateRun extends ChangeNotifier {
         // only the Claktory there.
         app: replacesItself,
         onProgress: (progress) => _set(() => _progress = progress),
+        install: install,
       );
     } on Exception catch (failure) {
       _set(() {
@@ -1939,45 +1950,47 @@ class _Strip extends StatelessWidget {
           color: palette.sidebar,
           border: Border(bottom: BorderSide(color: palette.hairline)),
         ),
-        child: LayoutBuilder(
-          builder: (context, box) {
-            final row = Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                for (final (index, button) in buttons.indexed) ...[
-                  if (index > 0) const SizedBox(width: Space.xs),
-                  button,
-                ],
-              ],
-            );
-            if (buttons.isNotEmpty &&
-                box.maxWidth - buttonsWide < box.maxWidth / 2) {
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
+        child: CaptionGap(
+          child: LayoutBuilder(
+            builder: (context, box) {
+              final row = Row(
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      mark,
-                      Expanded(child: words),
-                    ],
-                  ),
-                  const SizedBox(height: Space.s),
-                  Align(alignment: Alignment.centerRight, child: row),
+                  for (final (index, button) in buttons.indexed) ...[
+                    if (index > 0) const SizedBox(width: Space.xs),
+                    button,
+                  ],
                 ],
               );
-            }
-            return Row(
-              children: [
-                mark,
-                Expanded(child: words),
-                if (buttons.isNotEmpty) ...[
-                  const SizedBox(width: Space.m),
-                  row,
+              if (buttons.isNotEmpty &&
+                  box.maxWidth - buttonsWide < box.maxWidth / 2) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        mark,
+                        Expanded(child: words),
+                      ],
+                    ),
+                    const SizedBox(height: Space.s),
+                    Align(alignment: Alignment.centerRight, child: row),
+                  ],
+                );
+              }
+              return Row(
+                children: [
+                  mark,
+                  Expanded(child: words),
+                  if (buttons.isNotEmpty) ...[
+                    const SizedBox(width: Space.m),
+                    row,
+                  ],
                 ],
-              ],
-            );
-          },
+              );
+            },
+          ),
         ),
       ),
     );

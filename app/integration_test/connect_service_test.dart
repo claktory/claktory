@@ -38,6 +38,10 @@ import 'package:integration_test/integration_test.dart';
 
 import 'phone_test.dart' show hold, waitFor;
 
+/// The way to the code's field: from the first screen, then from the
+/// camera's screen when there's one.
+final _pasteWay = RegExp(r'^(Scan or paste a code|Paste code instead)$');
+
 const _code2 = String.fromEnvironment('PAIRING_CODE_2');
 
 /// This phone's own code, for a Simulator that isn't paired yet.
@@ -51,8 +55,8 @@ Future<void> _open(WidgetTester tester) async {
     expect(_code, isNotEmpty, reason: 'pass --dart-define=PAIRING_CODE=…');
     for (var i = 0; i < 50; i++) {
       if (find.byType(EditableText).evaluate().isNotEmpty) break;
-      if (find.text('Paste code instead').evaluate().isNotEmpty) {
-        await tester.tap(find.text('Paste code instead'));
+      if (find.textContaining(_pasteWay).evaluate().isNotEmpty) {
+        await tester.tap(find.textContaining(_pasteWay));
       }
       await tester.pump(const Duration(milliseconds: 200));
     }

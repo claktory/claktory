@@ -775,21 +775,33 @@ impl Redactor {
     /// and when that keeps happening (a value holding its own label), none
     /// of the text shows.
     pub fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        let first = self.redact_once(text);
+        self.redact_with(text, false)
+    }
+
+    /// As `redact`, keeping `text`'s lines where they were: a value that
+    /// spanned lines leaves as many line breaks after its label, so every
+    /// line after it keeps its number (a file read with line numbers).
+    pub fn redact_keeping_lines<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        self.redact_with(text, true)
+    }
+
+    fn redact_with<'a>(&self, text: &'a str, lines: bool) -> Cow<'a, str> {
+        let first = self.redact_once(text, lines);
         let Cow::Owned(mut out) = first else { return first };
         if !self.recheck {
             return Cow::Owned(out);
         }
         for _ in 0..RECHECKS {
-            match self.redact_once(&out) {
+            match self.redact_once(&out, lines) {
                 Cow::Borrowed(_) => return Cow::Owned(out),
                 Cow::Owned(again) => out = again,
             }
         }
-        Cow::Owned(UNSETTLED.to_owned())
+        let breaks = if lines { "\n".repeat(line_breaks(text)) } else { String::new() };
+        Cow::Owned(format!("{UNSETTLED}{breaks}"))
     }
 
-    fn redact_once<'a>(&self, text: &'a str) -> Cow<'a, str> {
+    fn redact_once<'a>(&self, text: &'a str, lines: bool) -> Cow<'a, str> {
         if self.is_empty() {
             return Cow::Borrowed(text);
         }
@@ -802,6 +814,9 @@ impl Redactor {
         for span in spans {
             out.push_str(&text[last..span.start]);
             out.push_str(span.replacement);
+            if lines {
+                out.extend(std::iter::repeat_n('\n', line_breaks(&text[span.start..span.end])));
+            }
             last = span.end;
         }
         out.push_str(&text[last..]);
@@ -1024,6 +1039,11 @@ impl Redactor {
         }
         None
     }
+}
+
+/// How many line breaks `text` holds: "\r\n", "\r" and "\n" each one.
+fn line_breaks(text: &str) -> usize {
+    text.matches('\n').count() + text.match_indices('\r').filter(|(at, _)| text.as_bytes().get(at + 1) != Some(&b'\n')).count()
 }
 
 /// How much of a text to keep (`Redactor::quote`).

@@ -109,6 +109,14 @@ zeroize = "1.9"
 # Move bundles (move_bundle.rs); already linked through async-compression.
 zstd = "0.14"
 toml = "1.2.1"
+# Sound files in the viewer (previews/audio.rs): their length, waveform and
+# a copy every app plays, decoded in a child `factoryd audio`; pure Rust,
+# claktory-speech's with Apple Lossless and ID3 tags.
+symphonia = { version = "0.6.1", default-features = false, features = ["isomp4", "aac", "alac", "wav", "pcm", "mp3", "flac", "ogg", "vorbis", "adpcm", "aiff", "caf", "id3v2"] }
+# Opus (most voice notes in .ogg), which symphonia doesn't decode: Xiph's
+# libopus (BSD), built from its source with cmake, as claktory-speech builds
+# its engine.
+symphonia-adapter-libopus = { version = "0.3", default-features = false, features = ["bundled"] }
 
 # Claktory's browser runner (browser_runner, #435): its private screen, an X
 # client (capture, input, the clipboard and the screen's size); pure Rust,
@@ -127,8 +135,9 @@ claktory-browser-host = { path = "../claktory-browser-host" }
 landlock = "0.4.8"
 
 [target.'cfg(windows)'.dependencies]
-# factoryd on Windows (src/windows): Known Folders for its homes, and its
-# loopback listener bound exclusively (SO_EXCLUSIVEADDRUSE). Already in the
+# factoryd on Windows (src/windows): Known Folders for its homes, its
+# loopback listener bound exclusively (SO_EXCLUSIVEADDRUSE), and its DLL
+# search kept to System32 and its own folder. Already in the
 # tree through tokio and factory-agent.
 windows-sys = { version = "0.61", features = [
     "Wdk_Storage_FileSystem",
@@ -147,6 +156,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_ErrorReporting",
     "Win32_System_IO",
     "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Pipes",
     "Win32_System_SystemInformation",

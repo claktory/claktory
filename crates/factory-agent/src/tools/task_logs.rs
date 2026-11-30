@@ -73,21 +73,33 @@ fn cut(file: &std::fs::File, length: u64) -> std::io::Result<()> {
     head.truncate(read);
     // An earlier cut's line ends the start where it is (the start's last
     // line would otherwise fall after it): counted, and replaced. Else
-    // the start is its last whole line in HEAD.
+    // the start is its last whole line in HEAD, or nothing: a cut inside
+    // a line could fall inside a secret's value, whose piece then shows,
+    // where each line of a value is hidden on its own.
     let at_cut = (0..head.len()).filter(|at| *at == 0 || head[at - 1] == b'\n').find(|at| earlier_cut(&head[*at..]).1 > 0);
     let head_end = match at_cut {
         Some(at) => at,
         None => {
             let start = &head[..head.len().min(HEAD as usize)];
-            start.iter().rposition(|byte| *byte == b'\n').map_or(start.len(), |at| at + 1)
+            start.iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1)
         }
     } as u64;
     let (before, earlier) = at_cut.map_or((0, 0), |at| earlier_cut(&head[at..]));
+    // The end starts at a line's start too, however far that is; with
+    // none, all of it goes.
     let mut tail_start = length.saturating_sub(TAIL);
     let mut line = vec![0u8; 64 * 1024];
-    let read = file.read_at(&mut line, tail_start)?;
-    if let Some(at) = line[..read].iter().position(|byte| *byte == b'\n') {
-        tail_start += at as u64 + 1;
+    loop {
+        let read = file.read_at(&mut line, tail_start)?;
+        if let Some(at) = line[..read].iter().position(|byte| *byte == b'\n') {
+            tail_start += at as u64 + 1;
+            break;
+        }
+        tail_start += read as u64;
+        if read == 0 || tail_start >= length {
+            tail_start = tail_start.max(length);
+            break;
+        }
     }
     let cut_now = tail_start.saturating_sub(head_end + earlier);
     let marker = cut_line(before + cut_now);
@@ -268,6 +280,29 @@ mod tests {
         let resumed: u64 = first_kept[5..14].parse().unwrap();
         assert_eq!(total, (resumed - lines_before) * line(0).len() as u64);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cut never falls inside a line, where it could fall inside a
+    /// value: a log of one long line keeps none of it, and an end whose
+    /// line starts far from where the end would start begins there.
+    #[test]
+    fn a_cut_falls_only_between_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("task-1.log");
+        let one = "v".repeat((CAP + 1024 * 1024) as usize);
+        std::fs::write(&log, &one).unwrap();
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(&log).unwrap();
+        cut(&file, one.len() as u64).unwrap();
+        let kept = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(kept, cut_line(one.len() as u64));
+
+        let long = format!("start\n{}\nend {}\nlast\n", "w".repeat((CAP - TAIL / 2) as usize), "e".repeat(200 * 1024));
+        std::fs::write(&log, &long).unwrap();
+        cut(&file, long.len() as u64).unwrap();
+        let kept = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = kept.lines().collect();
+        assert_eq!(lines.len(), 4, "{}", kept.len());
+        assert!(lines[0] == "start" && lines[1].starts_with(CUT) && lines[2].starts_with("end e") && lines[3] == "last");
     }
 
     /// Only a log its task appends to is cut: one an older version's task

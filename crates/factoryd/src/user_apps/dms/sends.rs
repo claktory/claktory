@@ -574,6 +574,22 @@ pub(super) async fn withdraw(factory: &Arc<Factory>, agent: &str, args: Withdraw
     }
 }
 
+const WAITING: &str = "s.state = 'pending' AND s.expires > ?1";
+
+pub(crate) fn waiting_metadata(factory: &Factory) -> Vec<(String, i64)> {
+    if !super::preview() {
+        return Vec::new();
+    }
+    let db = factory.store.db();
+    let listed = db
+        .prepare(&format!("SELECT s.agent, MIN(s.created) FROM dm_sends s WHERE {WAITING} GROUP BY s.agent, s.conversation"))
+        .and_then(|mut statement| statement.query_map([now_ms()], crate::store::row2)?.collect());
+    listed.unwrap_or_else(|error| {
+        tracing::warn!(%error, "couldn't read pending direct message metadata");
+        Vec::new()
+    })
+}
+
 /// Needs you: the agents' messages waiting for the person's review, oldest
 /// first. Only in the preview.
 pub(crate) fn waiting(factory: &Factory) -> Vec<v1::DmSendWaiting> {
@@ -582,11 +598,11 @@ pub(crate) fn waiting(factory: &Factory) -> Vec<v1::DmSendWaiting> {
     }
     let db = factory.store.db();
     let listed = db
-        .prepare(
+        .prepare(&format!(
             "SELECT s.id, s.agent, s.conversation, COALESCE(p.name, ''), COALESCE(p.tag, ''), s.created, s.expires
              FROM dm_sends s LEFT JOIN dm_peers p ON p.conversation = s.conversation
-             WHERE s.state = 'pending' AND s.expires > ?1 ORDER BY s.created, s.id",
-        )
+             WHERE {WAITING} ORDER BY s.created, s.id",
+        ))
         .and_then(|mut statement| {
             statement
                 .query_map([now_ms()], |row| {

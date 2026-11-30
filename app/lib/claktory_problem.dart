@@ -20,8 +20,10 @@ import 'identity.dart';
 import 'mobile/local_network.dart' show localNetwork, showLocalNetwork;
 import 'mobile/metrics.dart' show Metrics, PhoneType, Touch, TypeScale;
 import 'pairing.dart' show AllowCommand;
+import 'phone.dart' show PairScreen;
 import 'rail.dart' show ClaktoriesScope, PhoneClaktories, confirmRemoveClaktory;
 import 'scope.dart';
+import 'setup.dart' show SetupStep;
 
 /// One of a problem page's buttons. Remove… is quiet too, on every
 /// device: it only asks, and the red is the question's own Remove.
@@ -214,16 +216,24 @@ class _ProblemPrimary extends StatelessWidget {
 }
 
 /// Add a Claktory, at "Use a code instead" when [code]: where a new code
-/// is the way back. On a phone, its own Add a Claktory page, pushed over
-/// the problem with Back to it, never the Mac's chooser in a sheet.
-void showAddClaktory(BuildContext context, {bool code = false}) {
-  if (isPhoneLayout(context) && PhoneClaktories.showAdding(code: code)) {
+/// is the way back; on Join for [join], an organization's link opened in
+/// the browser, looking it up and going no further without the person.
+/// On a phone, its own Add a Claktory page, pushed over the problem with
+/// Back to it, never the Mac's chooser in a sheet.
+void showAddClaktory(BuildContext context, {bool code = false, Uri? join}) {
+  if (isPhoneLayout(context) &&
+      PhoneClaktories.showAdding(code: code, join: join)) {
+    return;
+  }
+  // No Claktory yet: Join on the first-run screen (an iPad's, centred
+  // beside the rail; a Mac's choice of how it uses Claktory).
+  if (join != null && (PairScreen.openJoin(join) || SetupStep.openJoin(join))) {
     return;
   }
   unawaited(
     showModal(
       context,
-      (context, close) => FactoryChooser(close: close, code: code),
+      (context, close) => FactoryChooser(close: close, code: code, join: join),
     ),
   );
 }

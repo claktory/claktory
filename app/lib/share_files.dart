@@ -20,6 +20,7 @@ import 'package:flutter/widgets.dart';
 import 'backend.dart';
 import 'claktory_identity.dart' show claktoryName;
 import 'controls.dart';
+import 'files_on.dart' show FilesOn;
 import 'forms.dart' show FormFrame;
 import 'mobile/haptics.dart';
 import 'identity.dart' show touchFirst;
@@ -175,6 +176,7 @@ Future<bool> shareFiles(
   // cut short an hour ago isn't still being made.
   await _sweep(cutShort: const Duration(hours: 1));
   if (!context.mounted) return false;
+  final computers = _computersOf(context, paths);
   final folder = newShareFolder();
   List<_Fetched>? fetched;
   var sent = false;
@@ -184,6 +186,7 @@ Future<bool> shareFiles(
       context,
       (context, close) => _Fetching(
         paths: paths,
+        computers: computers,
         folder: folder,
         runs: runs,
         onDone: (files) {
@@ -236,6 +239,7 @@ Future<List<File>?> downloadFiles(
   if (paths.isEmpty || !canDownloadFiles) return null;
   await _sweep(cutShort: const Duration(hours: 1));
   if (!context.mounted) return null;
+  final computers = _computersOf(context, paths);
   final folder = newShareFolder();
   List<File>? saved;
   final runs = <Future<void>>[];
@@ -244,6 +248,7 @@ Future<List<File>?> downloadFiles(
       context,
       (context, close) => _Downloading(
         paths: paths,
+        computers: computers,
         folder: folder,
         runs: runs,
         onSaved: (files) => saved = files,
@@ -258,6 +263,12 @@ Future<List<File>?> downloadFiles(
     unawaited(Future.wait(runs).then((_) => _delete(folder), onError: (_) {}));
   }
 }
+
+/// The computer each of [paths], shown under [context], is on: read there
+/// (an agent's on another computer), as its viewer reads it.
+List<String> _computersOf(BuildContext context, List<String> paths) => [
+  for (final path in paths) FilesOn.forFile(context, path),
+];
 
 /// This device's Downloads folder: on Windows wherever the person moved it,
 /// as the runner says (Windows has no HOME).
@@ -338,6 +349,7 @@ Future<void> _showInFinder(List<File> files) async {
 class _Downloading extends StatefulWidget {
   const _Downloading({
     required this.paths,
+    required this.computers,
     required this.folder,
     required this.runs,
     required this.onSaved,
@@ -345,6 +357,7 @@ class _Downloading extends StatefulWidget {
   });
 
   final List<String> paths;
+  final List<String> computers;
   final Directory folder;
   final List<Future<void>> runs;
   final ValueChanged<List<File>> onSaved;
@@ -392,6 +405,7 @@ class _DownloadingState extends State<_Downloading> {
       return _Fetching(
         verb: downloadLabel,
         paths: paths,
+        computers: widget.computers,
         folder: widget.folder,
         runs: widget.runs,
         onDone: _move,
@@ -705,6 +719,7 @@ class _Fetching extends StatefulWidget {
   const _Fetching({
     this.verb = 'Share',
     required this.paths,
+    required this.computers,
     required this.folder,
     required this.runs,
     required this.onDone,
@@ -714,6 +729,9 @@ class _Fetching extends StatefulWidget {
   /// What it's fetched for, in its title: "Share", "Download".
   final String verb;
   final List<String> paths;
+
+  /// The computer each of [paths] is on; empty for this Claktory's own.
+  final List<String> computers;
   final Directory folder;
 
   /// Each fetch started, to know when the last has stopped.
@@ -784,6 +802,7 @@ class _FetchingState extends State<_Fetching> {
   OriginalFetch _fetchFor(int index) => OriginalFetch(
     widget.paths[index],
     File('${widget.folder.path}/$index/${_name(widget.paths[index])}'),
+    computerId: widget.computers[index],
   );
 
   Future<void> _fetch() async {

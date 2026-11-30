@@ -22,6 +22,11 @@ import 'identity.dart';
 import 'links.dart' show LinkOpener;
 import 'login.dart';
 import 'mobile/back.dart';
+import 'org/identity.dart';
+import 'org/identities.dart' show OrgAsk, OrgIdentities;
+import 'org/join_view.dart'
+    show OrgWaitingPage, orgHasNothing, orgOnly, showOrgWaiting;
+import 'org_places.dart' show SignOutOfOrgQuestion;
 import 'mobile/drawer.dart' show PhoneDrawerHost;
 import 'mobile/haptics.dart';
 import 'mobile/input.dart' show InputKind;
@@ -76,8 +81,10 @@ class Claktory {
   final AccountMatch Function()? match;
 
   /// What the person's Claktory account says of it, by the endpoint the
-  /// app dials it by; null until it's known (or with no rail).
-  AccountCheck? get account => match?.call().check(target?.endpointId);
+  /// app dials it by; null until it's known (or with no rail), and for an
+  /// organization's, which is never on it.
+  AccountCheck? get account =>
+      (target?.ofOrg ?? false) ? null : match?.call().check(target?.endpointId);
 
   /// Known not to be on the person's account (its list read, and it isn't
   /// there): marked wherever it shows. Signed out, or the list unreadable,
@@ -114,6 +121,16 @@ class Claktory {
   }
 }
 
+/// One group of the rail: the person's own Claktories ([org] null), or
+/// one organization's (none while this device waits to be let in).
+@immutable
+class ClaktoryGroup {
+  const ClaktoryGroup({required this.org, required this.claktories});
+
+  final OrgIdentity? org;
+  final List<Claktory> claktories;
+}
+
 /// Every Claktory the app is connected to, all live at once, kept in step
 /// with [connections]: a Claktory paired there is connected here, and one
 /// forgotten there is closed. Which one the window shows is
@@ -130,6 +147,9 @@ class Claktories extends ChangeNotifier {
     // ignore: prefer_initializing_formals
     : _localBackend = localBackend {
     connections.addListener(_sync);
+    _opened = connections.orgs.opened.listen(_openOrg);
+    connections.orgs.addListener(_orgsChanged);
+    _orgsChanged();
     _sync();
     unawaited(_readOwn());
     // iOS suspends the app in the background, and its connections die
@@ -268,10 +288,33 @@ class Claktories extends ChangeNotifier {
   final _open = <String, Claktory>{};
 
   /// The Claktories in the rail: this Mac's first, then the others in the
-  /// order they were added.
+  /// order they were added, then each organization's.
   List<Claktory> get all => [
     if (localBackend) _open['']!,
     for (final target in connections.saved) _open[target.code]!,
+    for (final target in connections.orgPlaces) _open[target.code]!,
+  ];
+
+  /// The rail's groups: the person's own Claktories (this device's and
+  /// those paired with it) first, then each organization's, in the order
+  /// they were joined, each in the order its organization gives them.
+  List<ClaktoryGroup> get groups => [
+    ClaktoryGroup(
+      org: null,
+      claktories: [
+        if (localBackend) _open['']!,
+        for (final target in connections.saved) _open[target.code]!,
+      ],
+    ),
+    for (final identity in connections.orgs.all)
+      ClaktoryGroup(
+        org: identity,
+        claktories: [
+          if (identity.state == OrgState.admitted)
+            for (final place in _placesOf(identity))
+              ?_open[RemoteFactory.orgPlace(identity, place).code],
+        ],
+      ),
   ];
 
   /// The one the window shows. On a phone with nothing paired, an empty
@@ -329,6 +372,81 @@ class Claktories extends ChangeNotifier {
     unawaited(match.relist());
   }
 
+  late final StreamSubscription<OrgIdentity> _opened;
+
+  /// An organization just joined (or opened again): its first Claktory
+  /// shows, once this device is let in.
+  void _openOrg(OrgIdentity identity) {
+    final places = _placesOf(identity);
+    if (identity.state != OrgState.admitted || places.isEmpty) return;
+    connections.use(RemoteFactory.orgPlace(identity, places.first));
+  }
+
+  /// The organizations that let this device in but gave its person no
+  /// Claktory yet, as they last said: each is asked again every
+  /// [_askEmptyEvery], and the first Claktory one then gives opens by
+  /// itself.
+  final _empty = <String>{};
+  Timer? _askEmpty;
+  static const _askEmptyEvery = Duration(minutes: 1);
+
+  void _orgsChanged() {
+    final orgs = connections.orgs;
+    final empty = <String>{};
+    for (final identity in orgs.all) {
+      if (identity.state != OrgState.admitted) continue;
+      final places = orgs.placesOf(identity.org)?.places;
+      if (places == null ? _empty.contains(identity.org) : places.isEmpty) {
+        empty.add(identity.org);
+      } else if (_empty.contains(identity.org)) {
+        orgs.open(identity);
+      }
+    }
+    _empty
+      ..clear()
+      ..addAll(empty);
+    if (_empty.isEmpty) {
+      _askEmpty?.cancel();
+      _askEmpty = null;
+    } else {
+      _askEmpty ??= Timer.periodic(_askEmptyEvery, (_) {
+        for (final org in _empty.toList()) {
+          if (orgs.of(org) case final identity?) {
+            unawaited(orgs.askPlaces(identity, why: OrgAsk.empty));
+          }
+        }
+      });
+    }
+  }
+
+  /// Where [identity]'s organization lets this device go, as it last said.
+  List<OrgPlace> _placesOf(OrgIdentity identity) =>
+      connections.orgs.placesOf(identity.org)?.places ?? const [];
+
+  /// One of an organization's Claktories turned this device away for
+  /// giving its person no grant there: the organization is asked what it
+  /// may enter now. Gone from that list, its tile goes; still there with a
+  /// new pass or list (its grant back meanwhile), it connects again.
+  Future<void> _orgRefused(RemoteFactory target, Backend backend) async {
+    if (backend.refused.value == null ||
+        backend.refusedFor != ErrorCode.ERROR_CODE_NO_GRANT) {
+      return;
+    }
+    final before = connections.identityOf(target);
+    final placesBefore = before == null ? null : _placesOf(before);
+    await connections.refreshOrg(target.org);
+    final after = connections.identityOf(target);
+    if (_disposed || !connections.orgPlaces.contains(target)) return;
+    // Listed still, with nothing new to show it: asking again would only be
+    // turned away again.
+    if (after == null ||
+        (after.pass == before?.pass &&
+            listEquals(_placesOf(after), placesBefore))) {
+      return;
+    }
+    backend.retry();
+  }
+
   /// Whether [_sync] is running, and whether [connections] changed
   /// meanwhile.
   var _syncing = false;
@@ -366,6 +484,7 @@ class Claktories extends ChangeNotifier {
     final wanted = <String, RemoteFactory?>{
       '': null,
       for (final target in saved) target.code: target,
+      for (final target in connections.orgPlaces) target.code: target,
     };
     for (final key in _open.keys.toList()) {
       if (!wanted.containsKey(key)) unawaited(_open.remove(key)!.close());
@@ -382,6 +501,9 @@ class Claktories extends ChangeNotifier {
         );
         if (target != null) {
           backend.connected.addListener(() => _lost(backend));
+          if (target.ofOrg) {
+            backend.refused.addListener(() => _orgRefused(target, backend));
+          }
         } else {
           backend.connected.addListener(() {
             if (backend.connected.value) unawaited(_readOwn());
@@ -417,6 +539,9 @@ class Claktories extends ChangeNotifier {
     _lifecycle.dispose();
     _accountMatch?.dispose();
     connections.removeListener(_sync);
+    connections.orgs.removeListener(_orgsChanged);
+    _askEmpty?.cancel();
+    unawaited(_opened.cancel());
     for (final claktory in _open.values) {
       unawaited(claktory.close());
     }
@@ -626,6 +751,9 @@ class _Glance {
 /// [claktory]'s name as VoiceOver reads it: with its mark ("nixos, not on
 /// your Claktory account").
 String claktoryLabel(String name, Claktory claktory) {
+  if (claktory.target case final target? when target.ofOrg) {
+    return '$name · ${target.orgLabel}';
+  }
   final words = accountWords(claktory.account);
   if (words == null) return name;
   final label = words.label;
@@ -757,15 +885,69 @@ String claktoryInitials(String name) {
 /// tile for each, the one showing tinted with a signal mark at the edge,
 /// and "+" at the bottom to add one. A click shows it; a right click
 /// renames or removes it.
-class ClaktoryRail extends StatelessWidget {
+class ClaktoryRail extends StatefulWidget {
   const ClaktoryRail({super.key});
+
+  @override
+  State<ClaktoryRail> createState() => _ClaktoryRailState();
+}
+
+class _ClaktoryRailState extends State<ClaktoryRail> {
+  StreamSubscription<OrgIdentity>? _opened;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    unawaited(_opened?.cancel());
+    // An organization that keeps this device waiting, or gives it nothing
+    // to open yet: its page, once it's joined or opened again.
+    final orgs = AppScope.scope(context).connections.orgs;
+    _opened = orgs.opened.listen((identity) {
+      if (mounted && orgHasNothing(orgs, identity)) _showOrg(identity);
+    });
+  }
+
+  /// The organizations whose dialog is open, so opening one again doesn't
+  /// show a second.
+  final _showing = <String>{};
+
+  /// Its page in a dialog, unless the window shows it already, in place
+  /// of Connect to your Claktory ([orgOnly]).
+  void _showOrg(OrgIdentity identity) {
+    if (orgOnly(context) != null) return;
+    if (!_showing.add(identity.org)) return;
+    unawaited(
+      showOrgWaiting(
+        context,
+        identity,
+      ).whenComplete(() => _showing.remove(identity.org)),
+    );
+  }
+
+  @override
+  void dispose() {
+    unawaited(_opened?.cancel());
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
     final claktories = ClaktoriesScope.of(context);
     if (claktories == null) return const SizedBox.shrink();
-    final selected = claktories.selected;
+    final orgs = AppScope.scope(context).connections.orgs;
+    // The organization the window shows, in place of any Claktory.
+    final only = orgOnly(context);
+    final selected = only == null ? claktories.selected : null;
+    Widget tile(Claktory claktory) => Padding(
+      padding: const EdgeInsets.only(bottom: Space.xs),
+      child: _RailTile(
+        key: ValueKey(claktory.key),
+        claktory: claktory,
+        selected: claktory == selected,
+        onTap: () => claktories.select(claktory),
+      ),
+    );
     return Unselectable(
       child: Container(
         width: railWidth,
@@ -786,18 +968,30 @@ class ClaktoryRail extends StatelessWidget {
                       child: SingleChildScrollView(
                         child: Column(
                           children: [
-                            for (final claktory in claktories.all)
-                              Padding(
-                                padding: const EdgeInsets.only(
-                                  bottom: Space.xs,
+                            for (final group in claktories.groups)
+                              if (group.org == null)
+                                for (final claktory in group.claktories)
+                                  tile(claktory)
+                              else if (group.org!.state == OrgState.waiting ||
+                                  _givesNothing(orgs, group.org!))
+                                _OrgGroup(
+                                  key: ValueKey('org ${group.org!.org}'),
+                                  children: [
+                                    _FaintOrgTile(
+                                      group.org!,
+                                      selected: only?.org == group.org!.org,
+                                      onTap: () => _showOrg(group.org!),
+                                    ),
+                                  ],
+                                )
+                              else if (group.claktories.isNotEmpty)
+                                _OrgGroup(
+                                  key: ValueKey('org ${group.org!.org}'),
+                                  children: [
+                                    for (final claktory in group.claktories)
+                                      tile(claktory),
+                                  ],
                                 ),
-                                child: _RailTile(
-                                  key: ValueKey(claktory.key),
-                                  claktory: claktory,
-                                  selected: claktory == selected,
-                                  onTap: () => claktories.select(claktory),
-                                ),
-                              ),
                           ],
                         ),
                       ),
@@ -825,6 +1019,155 @@ class ClaktoryRail extends StatelessWidget {
                     // The shown Claktory's pinned apps, at the rail's foot.
                     const AppDock(),
                   ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// An organization's Claktories in the rail, after the person's own: a
+/// hairline, then their tiles on a shared faint rounded ground, as an open
+/// folder looks. No header: each tile's card names the organization.
+class _OrgGroup extends StatelessWidget {
+  const _OrgGroup({super.key, required this.children});
+
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    return Column(
+      children: [
+        Container(
+          height: 1,
+          margin: const EdgeInsets.fromLTRB(Space.s, 0, Space.s, Space.xs),
+          color: palette.hairline,
+        ),
+        Padding(
+          padding: const EdgeInsets.only(bottom: Space.xs),
+          child: Stack(
+            children: [
+              Positioned.fill(
+                left: Space.xs,
+                right: Space.xs,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: palette.hover,
+                    borderRadius: BorderRadius.circular(Radii.panel),
+                  ),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.only(top: Space.xs),
+                child: Column(children: children),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// Whether [identity]'s organization let this device in but, as it last
+/// said, gave its person nothing to open; unknown until it says.
+bool _givesNothing(OrgIdentities orgs, OrgIdentity identity) =>
+    identity.state == OrgState.admitted &&
+    (orgs.placesOf(identity.org)?.places.isEmpty ?? false);
+
+/// An organization's tile while it has no Claktory to show here (it keeps
+/// this device waiting, or gives its person none yet): its initials,
+/// faint, on a hairline square; a click shows its page.
+class _FaintOrgTile extends StatelessWidget {
+  const _FaintOrgTile(
+    this.identity, {
+    required this.selected,
+    required this.onTap,
+  });
+
+  final OrgIdentity identity;
+
+  /// The window shows its page ([orgOnly]): marked at the edge as a
+  /// Claktory showing is.
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final org = identity.answer.shownName;
+    final label =
+        '$org (${identity.answer.shownDomain}) · '
+        '${identity.state == OrgState.waiting ? 'Waiting for $org to allow this $thisDeviceKind' : 'No Claktory yet'}';
+    return Padding(
+      padding: const EdgeInsets.only(bottom: Space.xs),
+      child: SizedBox(
+        width: railWidth,
+        height: 28,
+        child: Stack(
+          clipBehavior: Clip.none,
+          alignment: Alignment.center,
+          children: [
+            Positioned(
+              left: 0,
+              top: 6,
+              bottom: 6,
+              child: AnimatedOpacity(
+                duration: Motion.fast,
+                opacity: selected ? 1 : 0,
+                child: Container(
+                  width: 2,
+                  decoration: BoxDecoration(
+                    color: palette.signal,
+                    borderRadius: const BorderRadius.horizontal(
+                      right: Radius.circular(1),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            HoverCard(
+              beside: true,
+              card: (context) => Text(
+                label,
+                style: TextStyles.caption.copyWith(color: palette.textMuted),
+              ),
+              child: Semantics(
+                button: true,
+                selected: selected,
+                label: label,
+                child: Pressable(
+                  onTap: selected ? null : onTap,
+                  builder: (context, hovered) => AnimatedContainer(
+                    duration: Motion.fast,
+                    width: 28,
+                    height: 28,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: selected
+                          ? palette.selected
+                          : hovered
+                          ? palette.hover
+                          : null,
+                      borderRadius: BorderRadius.circular(Radii.control),
+                      border: Border.all(color: palette.hairline),
+                    ),
+                    child: Text(
+                      claktoryInitials(org),
+                      maxLines: 1,
+                      style: TextStyles.caption.copyWith(
+                        color: selected || hovered
+                            ? palette.textMuted
+                            : palette.textFaint,
+                        fontWeight: FontWeight.w600,
+                        height: 1,
+                      ),
+                    ),
+                  ),
                 ),
               ),
             ),
@@ -897,10 +1240,18 @@ class _RailTile extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Text(
-                      name,
-                      style: TextStyles.label.copyWith(color: palette.text),
-                    ),
+                    Text(switch (claktory.target) {
+                      final target? when target.ofOrg =>
+                        '$name · ${target.orgName}',
+                      _ => name,
+                    }, style: TextStyles.label.copyWith(color: palette.text)),
+                    if (claktory.target case final target? when target.ofOrg)
+                      Text(
+                        target.orgDomain,
+                        style: TextStyles.caption.copyWith(
+                          color: palette.textMuted,
+                        ),
+                      ),
                     Text(
                       glance.line,
                       style: TextStyles.caption.copyWith(
@@ -1374,9 +1725,38 @@ class _ClaktoryFormState extends State<ClaktoryForm> {
     }
   }
 
+  /// One of an organization's: named by it, which it can't rename or
+  /// recolor here, and left only with the whole organization.
+  Widget _orgForm(RemoteFactory target) {
+    final identity = AppScope.scope(context).connections.identityOf(target);
+    if (_confirmingRemove && identity != null) {
+      return SignOutOfOrgQuestion(
+        identity: identity,
+        close: widget.close,
+        onCancel: () => setState(() => _confirmingRemove = false),
+      );
+    }
+    return FormFrame(
+      title: '${target.name} · ${target.orgName}',
+      body: '${target.orgDomain} · Organization',
+      fields: const [],
+      error: null,
+      submitLabel: 'Done',
+      onSubmit: widget.close,
+      onCancel: widget.close,
+      secondary: identity == null
+          ? null
+          : Button(
+              label: 'Sign out of ${target.orgName}…',
+              onPressed: () => setState(() => _confirmingRemove = true),
+            ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final target = widget.claktory.target;
+    if (target != null && target.ofOrg) return _orgForm(target);
     final name = claktoryName(_backend);
     if (_confirmingRemove && target != null) {
       return RemoveClaktoryQuestion(
@@ -1749,7 +2129,8 @@ class PhoneConnectionWord extends StatelessWidget {
 }
 
 /// What a phone shows: the Claktory chosen, with a way back to the list of
-/// them; the list, to choose another or add one; or pairing a new one.
+/// them; the list, to choose another or add one; pairing a new one; or an
+/// organization's page while it waits to let this phone in.
 class PhoneClaktories extends StatefulWidget {
   const PhoneClaktories({super.key, required this.shell});
 
@@ -1769,13 +2150,18 @@ class PhoneClaktories extends StatefulWidget {
   }
 
   /// Add a Claktory, pushed over what shows, at "Use a code instead" when
-  /// [code] (a Claktory's Use a new code: area 2); Back returns to
-  /// where it came from.
-  /// False when no list of Claktories is up to push it over.
-  static bool showAdding({bool code = false}) {
+  /// [code] (a Claktory's Use a new code: area 2), or at Join for an
+  /// organization's [join] link; Back returns to where it came from.
+  /// With no Claktory yet, [join] opens Join on the first-run screen
+  /// instead ([PairScreen.openJoin]). False when neither is up.
+  static bool showAdding({bool code = false, Uri? join}) {
     final hosts = _PhoneClaktoriesState._live.toList();
+    if (join != null &&
+        !hosts.any((host) => host._claktories?.all.isNotEmpty ?? false)) {
+      return PairScreen.openJoin(join);
+    }
     for (final host in hosts) {
-      host._add(code: code);
+      host._add(code: code, join: join);
     }
     return hosts.isNotEmpty;
   }
@@ -1784,7 +2170,7 @@ class PhoneClaktories extends StatefulWidget {
   State<PhoneClaktories> createState() => _PhoneClaktoriesState();
 }
 
-enum _PhoneScreen { claktory, list, adding }
+enum _PhoneScreen { claktory, list, adding, waiting }
 
 class _PhoneClaktoriesState extends State<PhoneClaktories> {
   static final _live = <_PhoneClaktoriesState>{};
@@ -1800,6 +2186,9 @@ class _PhoneClaktoriesState extends State<PhoneClaktories> {
   /// Add a Claktory opened at its code, and the screen it came from, which
   /// its Back returns to.
   var _addingCode = false;
+
+  /// The organization's link Add a Claktory opened at Join for.
+  Uri? _addingJoin;
   var _addedFrom = _PhoneScreen.list;
   Claktory? _shown;
   Claktory? _returnTo;
@@ -1809,17 +2198,41 @@ class _PhoneClaktoriesState extends State<PhoneClaktories> {
   BackHandle? _screenBackHandle;
   _PhoneScreen? _backScreen;
 
+  /// The organization whose waiting page shows, and the screen its Back
+  /// returns to.
+  OrgIdentity? _waitingOrg;
+  var _waitingFrom = _PhoneScreen.list;
+  OrgIdentities? _orgs;
+  StreamSubscription<OrgIdentity>? _opened;
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    // A new one paired: it shows. (One removed from the list leaves the
-    // list showing, with the next one chosen.)
+    // A new one paired, or an organization's first let in: it shows. (One
+    // removed from the list leaves the list showing, with the next one
+    // chosen.)
     final claktories = _claktories = ClaktoriesScope.of(context);
     final selected = claktories?.selected;
     if (_shown != null &&
         selected != _shown &&
-        _screen == _PhoneScreen.adding) {
+        (_screen == _PhoneScreen.adding || _screen == _PhoneScreen.waiting)) {
       _screen = _PhoneScreen.claktory;
+    }
+    final orgs = AppScope.scope(context).connections.orgs;
+    if (!identical(orgs, _orgs)) {
+      _orgs?.removeListener(_orgsChanged);
+      unawaited(_opened?.cancel());
+      _orgs = orgs..addListener(_orgsChanged);
+      // Opened again while it still waits: its page. Add a Claktory shows
+      // its own once Join is done there.
+      _opened = orgs.opened.listen((identity) {
+        if (mounted &&
+            identity.state == OrgState.waiting &&
+            _screen != _PhoneScreen.adding &&
+            (_claktories?.all.isNotEmpty ?? false)) {
+          _wait(identity);
+        }
+      });
     }
     _shown = selected;
     final policy = PhonePlatformPolicy.of(context);
@@ -1843,10 +2256,36 @@ class _PhoneClaktoriesState extends State<PhoneClaktories> {
       CallbackBackToken(
         onBack: () {
           if (!mounted || _screen != screen) return;
-          screen == _PhoneScreen.adding ? _leaveAdding() : _returnFromList();
+          switch (screen) {
+            case _PhoneScreen.adding:
+              _leaveAdding();
+            case _PhoneScreen.waiting:
+              _go(_waitingFrom);
+            case _PhoneScreen.list || _PhoneScreen.claktory:
+              _returnFromList();
+          }
         },
       ),
     );
+  }
+
+  /// [identity]'s waiting page, Back returning to where it was opened.
+  void _wait(OrgIdentity identity) {
+    _waitingOrg = identity;
+    if (_screen != _PhoneScreen.waiting) {
+      _waitingFrom = _screen == _PhoneScreen.claktory
+          ? _PhoneScreen.claktory
+          : _PhoneScreen.list;
+    }
+    _go(_PhoneScreen.waiting);
+  }
+
+  /// The organization waited for was removed from this phone: back to
+  /// where its page was opened. (Let in, its first Claktory shows.)
+  void _orgsChanged() {
+    final waited = _waitingOrg;
+    if (!mounted || _screen != _PhoneScreen.waiting || waited == null) return;
+    if (_orgs?.of(waited.org) == null) _go(_waitingFrom);
   }
 
   void _returnFromList() {
@@ -1862,11 +2301,14 @@ class _PhoneClaktoriesState extends State<PhoneClaktories> {
     _go(_PhoneScreen.claktory);
   }
 
-  void _add({bool code = false}) {
+  void _add({bool code = false, Uri? join}) {
     _addingCode = code;
-    _addedFrom = _screen == _PhoneScreen.claktory
-        ? _PhoneScreen.claktory
-        : _PhoneScreen.list;
+    _addingJoin = join;
+    if (_screen != _PhoneScreen.adding) {
+      _addedFrom = _screen == _PhoneScreen.claktory
+          ? _PhoneScreen.claktory
+          : _PhoneScreen.list;
+    }
     _go(_PhoneScreen.adding);
   }
 
@@ -1887,6 +2329,8 @@ class _PhoneClaktoriesState extends State<PhoneClaktories> {
   void dispose() {
     _live.remove(this);
     _screenBackHandle?.release();
+    _orgs?.removeListener(_orgsChanged);
+    unawaited(_opened?.cancel());
     super.dispose();
   }
 
@@ -1908,7 +2352,7 @@ class _PhoneClaktoriesState extends State<PhoneClaktories> {
           key: const ValueKey('claktory'),
           back: () => _go(_PhoneScreen.list),
           child: PhoneDrawerHost(
-            rail: PhoneClaktoryRail(onAdd: () => _add()),
+            rail: PhoneClaktoryRail(onAdd: () => _add(), onWaiting: _wait),
             onClaktories: () => _go(_PhoneScreen.list),
             child: widget.shell,
           ),
@@ -1922,6 +2366,30 @@ class _PhoneClaktoriesState extends State<PhoneClaktories> {
               _go(_PhoneScreen.claktory);
             },
             onAdd: () => _add(),
+            onWaiting: _wait,
+          ),
+        );
+      case _PhoneScreen.waiting:
+        final waited = _waitingOrg!;
+        child = _PhoneScreenFrame(
+          key: const ValueKey('waiting'),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _BackRow(
+                label: _waitingFrom == _PhoneScreen.claktory && _shown != null
+                    ? claktoryName(_shown!.backend)
+                    : 'Claktories',
+                onTap: () => _go(_waitingFrom),
+              ),
+              Expanded(
+                child: OrgWaitingPage(
+                  key: ValueKey('org-waiting:${waited.org}'),
+                  identity: _orgs?.of(waited.org) ?? waited,
+                  enrollment: phoneOrgEnrollment,
+                ),
+              ),
+            ],
           ),
         );
       case _PhoneScreen.adding:
@@ -1938,8 +2406,9 @@ class _PhoneClaktoriesState extends State<PhoneClaktories> {
               ),
               Expanded(
                 child: PairScreen(
-                  key: ValueKey(_addingCode),
+                  key: ValueKey((_addingCode, _addingJoin)),
                   code: _addingCode,
+                  join: _addingJoin,
                 ),
               ),
             ],
@@ -1968,13 +2437,21 @@ const _railRow = 46.0;
 const _railTile = 36.0;
 
 /// The Claktories at the drawer's leading edge on a phone: a 36pt tile for
-/// each in a 46pt row, the one showing marked at the edge, then "+" to add
-/// one. A tap shows another (the drawer stays open, to choose an agent in
-/// it); a touch and hold renames or removes one.
+/// each in a 46pt row, the one showing marked at the edge, each
+/// organization's after the person's own on a ground of their own, then
+/// "+" to add one. A tap shows another (the drawer stays open, to choose an
+/// agent in it); a touch and hold renames or removes one. An organization
+/// that hasn't let this phone in yet is a faint tile of its initials, and a
+/// tap on it shows its waiting page ([onWaiting]).
 class PhoneClaktoryRail extends StatelessWidget {
-  const PhoneClaktoryRail({super.key, required this.onAdd});
+  const PhoneClaktoryRail({
+    super.key,
+    required this.onAdd,
+    required this.onWaiting,
+  });
 
   final VoidCallback onAdd;
+  final ValueChanged<OrgIdentity> onWaiting;
 
   @override
   Widget build(BuildContext context) {
@@ -1982,21 +2459,40 @@ class PhoneClaktoryRail extends StatelessWidget {
     final claktories = ClaktoriesScope.of(context);
     if (claktories == null) return const SizedBox.shrink();
     final selected = claktories.selected;
+    Widget tile(Claktory claktory) => _PhoneRailTile(
+      key: ValueKey(claktory.key),
+      claktory: claktory,
+      selected: claktory == selected,
+      onTap: () {
+        if (claktory == selected) return;
+        unawaited(Haptics.selection());
+        claktories.select(claktory);
+      },
+    );
     return Unselectable(
       child: ListView(
         padding: const EdgeInsets.symmetric(vertical: Space.s),
         children: [
-          for (final claktory in claktories.all)
-            _PhoneRailTile(
-              key: ValueKey(claktory.key),
-              claktory: claktory,
-              selected: claktory == selected,
-              onTap: () {
-                if (claktory == selected) return;
-                unawaited(Haptics.selection());
-                claktories.select(claktory);
-              },
-            ),
+          for (final group in claktories.groups)
+            if (group.org case final org?)
+              if (org.state == OrgState.waiting)
+                _PhoneOrgGroup(
+                  key: ValueKey('org ${org.org}'),
+                  children: [
+                    _PhoneWaitingTile(org, onTap: () => onWaiting(org)),
+                  ],
+                )
+              else if (group.claktories.isNotEmpty)
+                _PhoneOrgGroup(
+                  key: ValueKey('org ${org.org}'),
+                  children: [
+                    for (final claktory in group.claktories) tile(claktory),
+                  ],
+                )
+              else
+                const SizedBox.shrink()
+            else
+              for (final claktory in group.claktories) tile(claktory),
           Semantics(
             button: true,
             label: 'Add a Claktory',
@@ -2027,6 +2523,131 @@ class PhoneClaktoryRail extends StatelessWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// An organization's Claktories in the drawer's rail: a hairline, then
+/// their tiles on a shared faint rounded ground, as the Mac's rail groups
+/// them. Each tile's label names the organization.
+class _PhoneOrgGroup extends StatelessWidget {
+  const _PhoneOrgGroup({super.key, required this.children});
+
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    return Column(
+      children: [
+        Container(
+          height: 1,
+          margin: const EdgeInsets.symmetric(
+            horizontal: Space.m,
+            vertical: Space.xs,
+          ),
+          color: palette.hairline,
+        ),
+        Padding(
+          padding: const EdgeInsets.only(bottom: Space.xs),
+          child: Stack(
+            children: [
+              // Inset from the rail's edges, so the mark of the one showing
+              // stays at the edge.
+              Positioned.fill(
+                left: Space.xs,
+                right: Space.xs,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: palette.hover,
+                    borderRadius: BorderRadius.circular(Radii.panel),
+                  ),
+                ),
+              ),
+              Column(children: children),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// What an organization waiting to let this device in says of itself,
+/// read out for its tile and row: its name never alone.
+String _waitingLabel(OrgIdentity identity) {
+  final org = identity.answer.shownName;
+  return '$org (${identity.answer.shownDomain}) · Waiting for $org to '
+      'allow this $thisDeviceKind';
+}
+
+/// An organization's tile in the drawer's rail while it waits to let this
+/// phone in: its initials, faint, on a hairline square.
+class _PhoneWaitingTile extends StatelessWidget {
+  const _PhoneWaitingTile(this.identity, {required this.onTap});
+
+  final OrgIdentity identity;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    button: true,
+    label: _waitingLabel(identity),
+    onTap: onTap,
+    excludeSemantics: true,
+    child: Pressable(
+      onTap: onTap,
+      builder: (context, hovered) => SizedBox(
+        height: _railRow,
+        child: Center(
+          child: _WaitingSquare(identity, size: _railTile, hovered: hovered),
+        ),
+      ),
+    ),
+  );
+}
+
+/// A waiting organization's initials, faint, on a hairline square [size]
+/// wide: in the drawer's rail and leading its row in the list.
+class _WaitingSquare extends StatelessWidget {
+  const _WaitingSquare(
+    this.identity, {
+    required this.size,
+    this.hovered = false,
+  });
+
+  final OrgIdentity identity;
+  final double size;
+  final bool hovered;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    return Container(
+      width: size,
+      height: size,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: hovered ? palette.hover : null,
+        borderRadius: BorderRadius.circular(Radii.control),
+        border: Border.all(color: palette.hairline),
+      ),
+      // As a Claktory's tile: they grow with the text size until they fill
+      // the square, and no further.
+      padding: EdgeInsets.all(3 * size / 28),
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Text(
+          claktoryInitials(identity.answer.shownName),
+          maxLines: 1,
+          style: TextStyles.caption.copyWith(
+            color: palette.textFaint,
+            fontWeight: FontWeight.w600,
+            height: 1,
+            fontSize: (TextStyles.caption.fontSize ?? 11) * size / 28,
+          ),
+        ),
       ),
     );
   }
@@ -2148,19 +2769,34 @@ class _PhoneScreenFrame extends StatelessWidget {
 }
 
 /// The phone's list of Claktories: a 44pt row for each (its tile, its
-/// name and how it's doing), the one showing tinted, and "Add a Claktory".
-/// A long press renames or removes one.
+/// name and how it's doing), the one showing tinted, each organization's
+/// after the person's own under its name and where it is, and "Add a
+/// Claktory". A long press renames or removes one. An organization that
+/// hasn't let this phone in yet is one row saying so, which shows its
+/// waiting page ([onWaiting]).
 class ClaktoryList extends StatelessWidget {
-  const ClaktoryList({super.key, required this.onChoose, required this.onAdd});
+  const ClaktoryList({
+    super.key,
+    required this.onChoose,
+    required this.onAdd,
+    required this.onWaiting,
+  });
 
   final ValueChanged<Claktory> onChoose;
   final VoidCallback onAdd;
+  final ValueChanged<OrgIdentity> onWaiting;
 
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
     final claktories = ClaktoriesScope.of(context)!;
     final selected = claktories.selected;
+    Widget row(Claktory claktory) => _ListRow(
+      key: ValueKey(claktory.key),
+      claktory: claktory,
+      selected: claktory == selected,
+      onTap: () => onChoose(claktory),
+    );
     return Unselectable(
       child: ListView(
         padding: const EdgeInsets.all(Space.s),
@@ -2177,13 +2813,18 @@ class ClaktoryList extends StatelessWidget {
               style: DenseType.title.copyWith(color: palette.text),
             ),
           ),
-          for (final claktory in claktories.all)
-            _ListRow(
-              key: ValueKey(claktory.key),
-              claktory: claktory,
-              selected: claktory == selected,
-              onTap: () => onChoose(claktory),
-            ),
+          for (final group in claktories.groups)
+            if (group.org case final org?) ...[
+              if (org.state == OrgState.waiting || group.claktories.isNotEmpty)
+                _OrgHeading(org, key: ValueKey('org ${org.org}')),
+              if (org.state == OrgState.waiting)
+                _WaitingRow(org, onTap: () => onWaiting(org))
+              else
+                for (final claktory in group.claktories) row(claktory),
+            ] else
+              for (final claktory in group.claktories) row(claktory),
+          if (claktories.groups.any((group) => group.org != null))
+            const SizedBox(height: Space.s),
           Semantics(
             button: true,
             label: 'Add a Claktory',
@@ -2228,6 +2869,95 @@ class ClaktoryList extends StatelessWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// An organization's name, and where it is under it, over its Claktories
+/// in the phone's list; read out as "Acme (acme.com)".
+class _OrgHeading extends StatelessWidget {
+  const _OrgHeading(this.identity, {super.key});
+
+  final OrgIdentity identity;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final name = identity.answer.shownName;
+    final where = identity.answer.shownDomain;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(Space.s, Space.l, Space.s, Space.xs),
+      child: Semantics(
+        header: true,
+        label: name == where ? where : '$name ($where)',
+        excludeSemantics: true,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (name != where)
+              Text(
+                name,
+                style: DenseType.caption.copyWith(
+                  color: palette.textMuted,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            Text(
+              where,
+              style: DenseType.caption.copyWith(color: palette.textFaint),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// An organization's row in the phone's list while it waits to let this
+/// phone in: its initials, faint, and what it waits for.
+class _WaitingRow extends StatelessWidget {
+  const _WaitingRow(this.identity, {required this.onTap});
+
+  final OrgIdentity identity;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final org = identity.answer.shownName;
+    return Semantics(
+      button: true,
+      label: _waitingLabel(identity),
+      onTap: onTap,
+      excludeSemantics: true,
+      child: Pressable(
+        onTap: onTap,
+        builder: (context, hovered) => Container(
+          constraints: BoxConstraints(
+            minHeight: PhonePlatformPolicy.least(context, Touch.denseRow),
+          ),
+          padding: const EdgeInsets.symmetric(
+            horizontal: Space.s,
+            vertical: Space.xs,
+          ),
+          decoration: BoxDecoration(
+            color: hovered ? palette.hover : null,
+            borderRadius: BorderRadius.circular(Radii.control),
+          ),
+          child: Row(
+            children: [
+              _WaitingSquare(identity, size: 28),
+              const SizedBox(width: Space.m),
+              Expanded(
+                child: Text(
+                  'Waiting for $org to allow this $thisDeviceKind',
+                  style: DenseType.body.copyWith(color: palette.textMuted),
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

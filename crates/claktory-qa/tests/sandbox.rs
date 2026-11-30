@@ -211,10 +211,13 @@ fn agents_in_a_sandbox_run_on_the_scripted_model() {
 
     // A rule, then the built-in answers: a tool call, and its result.
     assert_eq!(ok(root, &["ask", "two", "Lea", "When's the launch?"])["reply"], "Launch is Friday.");
+    // "qa-model" is also OpenRouter's key here, and an AI key in factoryd's
+    // environment is hidden like a secret's value, from the model too.
     let ran = ok(root, &["ask", "two", "Lea", r#"call bash {"command": "echo hi from qa-model"}"#]);
-    assert_eq!(ran["reply"], "bash answered: hi from qa-model", "{ran}");
+    let hidden = "hi from [secret AI key/OPENROUTER_API_KEY]";
+    assert_eq!(ran["reply"], format!("bash answered: {hidden}"), "{ran}");
     let call = ran["entries"].as_array().expect("entries").iter().find_map(|entry| entry.get("tool_call")).expect("a tool call");
-    assert!(call["output"].as_str().is_some_and(|output| output.starts_with("hi from qa-model")), "{call}");
+    assert!(call["output"].as_str().is_some_and(|output| output.starts_with(hidden)), "{call}");
     assert_eq!(ok(root, &["ask", "two", "Rivet", "Hello"])["reply"], "OK: Hello");
 
     // A new script answers from the next request on.

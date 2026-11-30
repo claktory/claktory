@@ -133,8 +133,8 @@ async fn hand_payment(factory: &Arc<Factory>, agent: &str, what: String) -> Resu
         (inner.config.person().to_owned(), name)
     };
     let errand = factory.driving(agent).map_err(super::said)?;
-    if factory.errands.seat_of(agent).is_some_and(|seat| seat.browser.lists_missing()) {
-        return Err(super::said(("paused".to_owned(), super::LISTS_MISSING.to_owned())));
+    if let Some(waited) = factory.errands.seat_of(agent).and_then(|seat| seat.browser.lists_missing()) {
+        return Err(super::said(super::lists_paused(waited)));
     }
     if payment_waiting(factory, agent) {
         return Err("A payment request of yours already waits for the person: wait for their answer.".to_owned());
@@ -171,7 +171,7 @@ async fn hand_payment(factory: &Arc<Factory>, agent: &str, what: String) -> Resu
     record.handoff = Some(handoff.clone().wire());
     factory.save_errand(record, None);
     log::write(
-        &factory.store,
+        factory,
         &log::Entry { errand: errand.id.clone(), agent: agent.to_owned(), origin, action: format!("Asked you to pay on {domain}"), ..Default::default() },
     );
     let said = format!(
@@ -239,7 +239,7 @@ async fn hand_check(factory: &Arc<Factory>, agent: &str, what: String) -> Result
     factory.save_errand(record, None);
     factory.downloads_while_checked(agent, true).await;
     log::write(
-        &factory.store,
+        factory,
         &log::Entry { errand: errand.id.clone(), agent: agent.to_owned(), origin, action: format!("Asked you to get past a check on {domain}"), ..Default::default() },
     );
     let said = format!(
@@ -308,7 +308,7 @@ pub(super) async fn check_left(factory: Arc<Factory>, agent: String, ask: i64) {
     let mut record = errand.clone();
     record.handoff = None;
     factory.save_errand(record, None);
-    log::write(&factory.store, &log::Entry { errand: errand.id.clone(), agent: agent.clone(), action: format!("The check's tab left {site}"), ..Default::default() });
+    log::write(&factory, &log::Entry { errand: errand.id.clone(), agent: agent.clone(), action: format!("The check's tab left {site}"), ..Default::default() });
     let page = match factory.errand_step(&agent, super::Step::Read { limit: 4096 }).await {
         Ok((page, _)) => format!("The page is now:\n{page}"),
         Err(why) => format!("Reading the page didn't work ({why}): read it with browser_read."),
@@ -377,7 +377,7 @@ pub(crate) fn opened(factory: &Arc<Factory>, request: &v1::PaymentOpened) -> Res
         factory.save_errand(errand, None);
     }
     log::write(
-        &factory.store,
+        factory,
         &log::Entry { errand: handoff.errand.clone(), origin: handoff.origin.clone(), action: format!("You opened the payment page on {}", handoff.domain), ..Default::default() },
     );
     crate::extensions::ask::show(factory, &request.agent_id, ask, false);
@@ -434,7 +434,7 @@ pub(crate) async fn answered(factory: &Arc<Factory>, agent: &str, handoff: &Hand
         (true, false, false) => "You finished your turn".to_owned(),
         (false, _, _) => "You couldn't do it".to_owned(),
     };
-    log::write(&factory.store, &log::Entry { errand: errand.id.clone(), origin: handoff.origin.clone(), action: logged, outcome: if done { String::new() } else { why.clone() }, ..Default::default() });
+    log::write(factory, &log::Entry { errand: errand.id.clone(), origin: handoff.origin.clone(), action: logged, outcome: if done { String::new() } else { why.clone() }, ..Default::default() });
     // Requests made before browser-simple handed the person the browser
     // itself: it's driven again. A payment never left the agent's hands.
     let resumed = if paid || checked { Ok(()) } else { factory.errands.seat_of(agent).map_or(Ok(()), |seat| seat.browser.resume()) };

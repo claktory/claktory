@@ -836,7 +836,7 @@ impl OAuthFlow for Pasted {
 fn who(_base_url: String, auth: RequestAuth) -> futures_util::future::BoxFuture<'static, Result<Identity, Error>> {
     let token = auth.api_key.unwrap_or_default();
     let person = token.split('-').next().unwrap_or_default().to_owned();
-    Box::pin(async move { Ok(Identity { key: person.clone(), label: format!("{person}@x.com") }) })
+    Box::pin(async move { Ok(Identity { key: person.clone(), label: format!("{person}@x.com"), email: format!("{person}@x.com") }) })
 }
 
 fn pasted_registry(file: &std::path::Path) -> Registry {
@@ -893,6 +893,24 @@ async fn accounts_are_added_signed_in_again_reordered_and_signed_out_of() {
     assert_eq!(labels(&registry).await, ["dan@x.com", "cat@x.com"]);
     registry.logout_account("pasted", "").await.expect("all out");
     assert!(labels(&registry).await.is_empty());
+}
+
+#[tokio::test]
+async fn renaming_an_account_keeps_the_email_its_provider_reported() {
+    let dir = tempfile::tempdir().expect("dir");
+    let registry = pasted_registry(&dir.path().join("auth.json"));
+    registry.login_account("pasted", "oauth", &Login::new("ann-1"), false).await.expect("ann");
+    let id = registry.accounts("pasted").await.expect("accounts")[0].id.clone();
+    registry.update_account("pasted", &id, Some("bob@urcompany.com"), false).await.expect("renamed");
+    let account = registry.accounts("pasted").await.expect("accounts").remove(0);
+    assert_eq!((account.label.as_str(), account.email.as_str()), ("bob@urcompany.com", "ann@x.com"));
+    // Read again from the file, as a restart would.
+    let again = pasted_registry(&dir.path().join("auth.json")).accounts("pasted").await.expect("accounts").remove(0);
+    assert_eq!(again.email, "ann@x.com");
+    // A sign-in to it again takes what the provider reports now.
+    registry.login_account("pasted", "oauth", &Login::new("ann-2"), true).await.expect("ann again");
+    let renewed = registry.accounts("pasted").await.expect("accounts").remove(0);
+    assert_eq!((renewed.id.as_str(), renewed.label.as_str(), renewed.email.as_str()), (id.as_str(), "ann@x.com", "ann@x.com"));
 }
 
 /// Anthropic's answer to a key without credit.
@@ -1373,8 +1391,6 @@ impl AuthInteraction for Told {
     }
 }
 
-/// Walk #71: a provider that doesn't answer the key's check keeps the
-/// person waiting a few seconds, told what for, and the key is kept.
 #[tokio::test]
 async fn a_key_check_the_provider_doesn_t_answer_gives_up_within_seconds_and_keeps_the_key() {
     let dir = tempfile::tempdir().expect("dir");

@@ -99,7 +99,11 @@ $Q down qa1                            # or: down --all (only yours)
     it `left` (someone else's, or a sandbox from before owners were recorded),
     with each one's owner in `owners`.
   - `down --all-agents` ends everyone's. Use it only when you mean it.
-  - `down NAME` ends that one, whoever made it.
+  - `down NAME` ends that one, whoever made it. It waits for the registered
+    backend, account service and model to exit and their loopback ports to
+    close before removing the folder. If a process cannot be verified or a
+    port stays open, `down` fails, names the registered PID and leaves
+    `sandbox.json` for inspection. It never stops a process by port alone.
 
 - **Requests:** `send` takes any request of `proto/factory/v1/factory.proto`
   by its message name, with its fields as JSON under the proto's names
@@ -492,9 +496,14 @@ namespace (run it in the background from your test runner). Use a callback
 port owned by the test for an HTTP callback. For Sign in with Google in
 an Apple Simulator test, pass `--redirect-uri
 com.googleusercontent.apps.claktory-qa:/oauth2redirect` instead. This is the
-only accepted custom-scheme callback; it doesn't change the issuer's
-loopback listener. The first JSON line gives `issuer`, `client_id`, and
-`redirect_uri`; leave off `--port` for an OS-assigned issuer port. It exits
+only accepted custom-scheme callback. For Android and Windows tests that
+let the OS choose a callback port, pass `--redirect-uri
+http://127.0.0.1:0/oauth2redirect`. This selects a mode, not a callback
+address: the client sends `http://127.0.0.1:<actual-port>/oauth2redirect`
+at authorization and must send that exact URL again at exchange. These
+options don't change the issuer's loopback listener. The first JSON line
+gives `issuer`, `client_id`, and `redirect_uri`; leave off `--port` for an
+OS-assigned issuer port. It exits
 after `--secs` (default 300, max 900) or when stopped. It uses no home, account
 files, or log outside its one readiness line. If a test starts it in a
 networkless container, use that container's loopback for both endpoints.
@@ -553,3 +562,78 @@ scripts/qa.sh --container down --all
 
 What a sandbox can't show: the app's screens (they need Claktory Dev or a
 simulator), and how a real model would behave.
+
+## Disposable organization join
+
+Build this fixture from the revision under test. It isn't built by
+`scripts/qa.sh` or available in a release:
+
+```sh
+cargo build --locked -p claktory-qa --features org-fixture
+CLAKTORY_QA_ROOT=/path/to/private/qa-root target/debug/claktory-qa org-up --secs 300
+```
+
+Use `claktory-qa.exe` from a signed-in Windows desktop test session; the
+fixture opens a real DPAPI-backed vault in its fresh home. A key-only SSH
+session does not have the Windows profile needed to open that vault.
+The default callback is Apple's; for an Android emulator or Windows/Linux
+using an OS-assigned port, add
+`--redirect-uri http://127.0.0.1:0/oauth2redirect`. A fixed loopback
+callback can also be specified. The command starts a new private home and
+uses a fresh profile in a worker without the caller's credential or proxy
+environment. It doesn't require another Claktory, an account or a model key.
+The model only replies `OK: Org QA fixture`; it never asks to run tools.
+
+Read the first JSON line. `link`, `issuer`, and `agent` are the inputs to
+the Debug app driver. `lookup` and `relay` are also reported: Android's
+runner forwards the four TCP ports in these URLs with `adb reverse`, but
+not the app's own callback port. All four listen on OS-assigned ports at
+`127.0.0.1`. The model also uses an OS-assigned IPv4 loopback TCP port;
+the Claktory's own tunnel sockets bind on loopback only (UDP, on `127.0.0.1`
+and, where available, `::1`). This exercises the relay and lookup on one
+machine, not direct paths between devices on different networks. The link
+only answers `GET /join` with the
+org link media type. This uses neither a real Google account nor any
+hosted door, provisioning, seat or billing service.
+
+Sign in as `cto@org.example.test` (the issuer's default) or
+`member@org.example.test`. Both may use the fixture agent. With
+`--approval on`, enrolling devices wait rather than receive a pass; this
+mode is for testing the waiting state. With no flag, eligible devices are
+admitted immediately. With `--approval after_first`, the first device
+for each identity can join, and the next waits for a real admin decision.
+The limit is two devices per identity; use a fresh run for a new test.
+Stop the foreground command with Ctrl-C, or let
+it expire (`--secs` 1–900, default 300). The supervisor removes the run's
+home when the worker stops. Do not use a hard kill as normal teardown.
+
+To check the fixture from the CLI without a native sign-in sheet:
+
+```sh
+cargo test --locked -p claktory-qa --features org-fixture --test all org_fixture::
+```
+
+For a post-enrollment reach check use a separate `org-up --reach` run.
+Enroll one device before restarting the app: the test link initially omits
+`door` and advertises it only after the org Claktory's signed list contains
+an admitted device's places. Then restart with that device's store intact.
+The app fetches the link again and asks the stand-in which Claktories it may
+open. Count complete lines on the fixture's stderr before and after the
+restart. A successful link response prints `org-up: join door absent` or
+`org-up: join door advertised`; subtract any link requests made by the test
+driver before relaunch. A reach request the handler receives prints exactly
+one of `org-up: reach served`, `org-up: reach forbidden`,
+`org-up: reach bad body`, or `org-up: reach unknown`. The labels contain no
+values from the request or response. The door forwards each device's sealed
+places unchanged (up to 256 KiB per device), within a bounded full snapshot sized
+for the fixture's four devices. The door uses the link's existing port, not a
+new forwarding port. It accepts only lists and reach; there is no ticket
+endpoint. Keep device approval and repeat enrollments in separate runs.
+
+`org-up --member` also starts a separately pinned member Claktory, in a
+fresh home with only loopback tunnel sockets. Read `member.endpoint` and
+`member.name` from readiness. The fixture does not list the member in the
+organization or give anyone access to it. In the real org app's Claktories
+page, the admin adds that endpoint and assigns its owner. After the signed
+feed reaches the member, its agent replies `OK: Member QA fixture`, distinct
+from the org Claktory's reply.

@@ -82,7 +82,7 @@ class PlaybackTest {
     }
 
     private fun audio(events: MutableList<Map<String, Any>>) = AudioCore(
-        open = { path, onEnd -> MediaSound(path) { main.post(onEnd) } },
+        open = { path, kind, onEnd -> MediaSound(path, kind) { main.post(onEnd) } },
         ticker = MainTicker(main),
         emit = { synchronized(events) { events += it } },
     )
@@ -151,6 +151,45 @@ class PlaybackTest {
         val refused = onMain { runCatching { core.play(path, 0) }.exceptionOrNull() }
         assertTrue(refused is AudioCore.Refused)
         assertEquals("This recording can't be played.", refused!!.message)
+    }
+
+    @Test
+    fun aSoundFilePlaysFasterAtTwiceTheSpeedAndAPausedOneStaysPaused() {
+        val events = mutableListOf<Map<String, Any>>()
+        val core = audio(events)
+        val path = tone("song.wav", 3_000).path
+        onMain {
+            core.play(path, 0, AudioKind.FILE, "Song", "")
+            core.pause()
+            core.rate(2f)
+        }
+        Thread.sleep(400)
+        val paused = synchronized(events) { events.last() }
+        assertEquals("paused", paused["state"])
+        assertEquals(2.0, paused["rate"])
+        assertTrue("stayed paused", (paused["positionMs"] as Int) < 300)
+        val started = System.currentTimeMillis()
+        onMain { core.play(path, 0, AudioKind.FILE, "Song", "") }
+        await(events, "end", seconds = 10) { it["state"] == "ended" }
+        val took = System.currentTimeMillis() - started
+        assertTrue("3 s at twice the speed took $took ms", took in 1_000..2_400)
+    }
+
+    @Test
+    fun prepareSaysASoundFilesLengthWithoutPlayingIt() {
+        val events = mutableListOf<Map<String, Any>>()
+        val core = audio(events)
+        val playing = tone("playing.wav", 3_000).path
+        onMain { core.play(playing, 0) }
+        val length = onMain { core.prepare(tone("other.wav", 2_000).path) }
+        assertTrue("lasts $length ms", abs(length - 2_000) < 100)
+        val refused = onMain { runCatching { core.prepare(File(folder, "notes.mp3").apply { writeText("not sound") }.path) }.exceptionOrNull() }
+        assertEquals("This file can't be played.", refused?.message)
+        Thread.sleep(300)
+        val last = synchronized(events) { events.last() }
+        assertEquals(playing, last["path"])
+        assertEquals("playing", last["state"])
+        onMain { core.stop() }
     }
 
     /**

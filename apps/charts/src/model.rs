@@ -29,7 +29,7 @@ pub const MAX_HEIGHT: u32 = 13;
 pub const FORMAT: u32 = 1;
 
 /// How a panel can show its answer.
-pub const KINDS: [&str; 9] = ["stat", "timeseries", "bars", "stackedBars", "pie", "scatter", "heatmap", "map", "table"];
+pub const KINDS: [&str; 10] = ["stat", "timeseries", "bars", "stackedBars", "pie", "scatter", "heatmap", "map", "table", "groups"];
 /// The Chart component's kinds, of those.
 pub const CHART_KINDS: [&str; 6] = ["timeseries", "bars", "stackedBars", "pie", "scatter", "heatmap"];
 const COLORS: [&str; 4] = ["palette", "agent", "signal", "muted"];
@@ -223,6 +223,54 @@ pub struct Viz {
     pub size_min: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_max: Option<f64>,
+    /// A groups panel's column whose value picks a row's section (a
+    /// status, a severity, an owner).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_by: Option<String>,
+    /// Its sections in order, each shown even when empty; unset, one per
+    /// value in the order they come.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<Group>,
+    /// A card's columns: its title (unset, the first text column), its
+    /// detail, its badge, the badge's tone (a column of muted, signal or
+    /// danger) and what it opens (agent:, item:, monitor: or task:).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge_tone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    /// Rows with one value here go under one head card (three tasks
+    /// waiting on one item), titled and opened by these columns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nest_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nest_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nest_link: Option<String>,
+}
+
+/// One section of a groups panel: the value its rows have (matched as
+/// text: 3 is "3"), and its title (unset, the value).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Group {
+    #[serde(deserialize_with = "trimmed")]
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// A groups panel's most sections.
+pub const MAX_GROUPS: usize = 12;
+
+/// A string without the spaces around it.
+fn trimmed<'de, D: serde::Deserializer<'de>>(from: D) -> Result<String, D::Error> {
+    String::deserialize(from).map(|text| text.trim().to_owned())
 }
 
 /// One step of a stat's thresholds.
@@ -334,8 +382,43 @@ impl Viz {
         {
             problems.push(("size_min", "at most size_max".into()));
         }
-        if self.location.as_deref().is_some_and(|location| location.is_empty() || location.chars().count() > 64) {
-            problems.push(("location", "a column's name".into()));
+        let column = |name: &Option<String>| name.as_deref().is_some_and(|name| name.is_empty() || name.chars().count() > 64);
+        for (field, name) in [
+            ("location", &self.location),
+            ("group_by", &self.group_by),
+            ("name", &self.name),
+            ("detail", &self.detail),
+            ("badge", &self.badge),
+            ("badge_tone", &self.badge_tone),
+            ("link", &self.link),
+            ("nest_by", &self.nest_by),
+            ("nest_title", &self.nest_title),
+            ("nest_link", &self.nest_link),
+        ] {
+            if column(name) {
+                problems.push((field, "a column's name".into()));
+            }
+        }
+        if self.kind == "groups" && self.group_by.is_none() {
+            problems.push(("group_by", "a groups panel names the column its sections come from".into()));
+        }
+        if self.groups.len() > MAX_GROUPS {
+            problems.push(("groups", format!("at most {MAX_GROUPS}")));
+        }
+        let mut values = BTreeSet::new();
+        for group in &self.groups {
+            if group.value.is_empty() || group.value.chars().count() > 64 {
+                problems.push(("groups", "each value is 1 to 64 characters".into()));
+                break;
+            }
+            if !values.insert(group.value.as_str()) {
+                problems.push(("groups", format!("\"{}\" is there twice", group.value)));
+                break;
+            }
+            if group.title.as_deref().is_some_and(|title| !words(title, 40)) {
+                problems.push(("groups", "each title is 1 to 40 characters, on one line".into()));
+                break;
+            }
         }
         problems
     }
@@ -559,6 +642,123 @@ fn tokens_sql(at: &str) -> String {
     )
 }
 
+/// A work board over one project's checklists (`source`, a granted
+/// checklist:<project>): its items as cards in Ready, In progress,
+/// Blocked, Parked and Done (done ones from the range shown), each blocked
+/// on an item or an agent of the project under that item or agent's head
+/// card, every other wait a card of its own; and what changed since you
+/// last marked it seen. Filtered by goal and by owner.
+pub fn work_board(id: &str, name: &str, source: &str) -> Dashboard {
+    let query = |sql: &str| Query { source: source.into(), sql: sql.into() };
+    let group = |value: &str, title: &str| Group { value: value.into(), title: Some(title.into()) };
+    let filters = "($goal = '' OR agent || ':' || goal = $goal) AND ($owner = '' OR owner = $owner)";
+    Dashboard {
+        id: id.into(),
+        name: name.into(),
+        time: TimeRange { from: "now-14d".into(), to: "now".into() },
+        refresh_s: MAX_REFRESH_S,
+        variables: vec![
+            Variable {
+                name: "goal".into(),
+                label: "Goal".into(),
+                query: query("SELECT agent || ':' || goal AS goal, text FROM goals WHERE status = 'open' ORDER BY text"),
+                default: String::new(),
+            },
+            Variable {
+                name: "owner".into(),
+                label: "Owner".into(),
+                query: query("SELECT owner, MAX(owner_name) AS name FROM items WHERE owner != '' GROUP BY owner ORDER BY name"),
+                default: String::new(),
+            },
+        ],
+        panels: vec![
+            Panel {
+                id: "board".into(),
+                title: "Work".into(),
+                grid: Grid { x: 0, y: 0, w: COLUMNS, h: MAX_HEIGHT },
+                query: query(&format!(
+                    "SELECT text AS title, board, \
+                     CASE WHEN owner_name != '' THEN owner_name ELSE agent_name END AS who, \
+                     CASE board WHEN 'blocked' THEN 'danger' WHEN 'in_progress' THEN 'signal' ELSE 'muted' END AS tone, \
+                     CASE board WHEN 'blocked' THEN COALESCE(NULLIF(blocked_on, ''), blocked_text) ELSE goal_text END AS detail, \
+                     link, \
+                     CASE WHEN board = 'blocked' AND blocked_kind IN ('item', 'agent') THEN blocked_ref ELSE '' END AS nest, \
+                     blocked_text AS nest_title, blocked_link AS nest_link \
+                     FROM items WHERE board != '' AND (board != 'done' OR changed >= $from) AND {filters} \
+                     ORDER BY CASE WHEN board = 'blocked' THEN COALESCE(blocked_since, changed) ELSE -changed END, ref"
+                )),
+                viz: Viz {
+                    kind: "groups".into(),
+                    group_by: Some("board".into()),
+                    groups: vec![
+                        group("ready", "Ready"),
+                        group("in_progress", "In progress"),
+                        group("blocked", "Blocked"),
+                        group("parked", "Parked"),
+                        group("done", "Done"),
+                    ],
+                    name: Some("title".into()),
+                    detail: Some("detail".into()),
+                    badge: Some("who".into()),
+                    badge_tone: Some("tone".into()),
+                    link: Some("link".into()),
+                    nest_by: Some("nest".into()),
+                    nest_title: Some("nest_title".into()),
+                    nest_link: Some("nest_link".into()),
+                    ..Viz::default()
+                },
+            },
+            Panel {
+                id: "since".into(),
+                title: "Since you last looked".into(),
+                grid: Grid { x: 0, y: 1, w: COLUMNS, h: HEIGHT },
+                query: query(&format!(
+                    "SELECT t.time, t.actor_name AS who, i.text AS item, {CHANGE_WORDS} AS change \
+                     FROM transitions t LEFT JOIN items i ON i.agent = t.agent AND i.item = t.item \
+                     WHERE t.seq > $seen ORDER BY t.seq DESC LIMIT 200"
+                )),
+                viz: Viz {
+                    kind: "table".into(),
+                    columns: vec![
+                        Column { name: "time".into(), title: Some("When".into()), format: Some("time".into()) },
+                        Column { name: "who".into(), title: Some("Who".into()), format: None },
+                        Column { name: "item".into(), title: Some("Item".into()), format: None },
+                        Column { name: "change".into(), title: Some("Change".into()), format: None },
+                    ],
+                    ..Viz::default()
+                },
+            },
+        ],
+        rev: 0,
+        by: String::new(),
+        format: FORMAT,
+    }
+}
+
+/// A checklist change (`transitions`' kind and value) in the words an
+/// item's history uses: "Blocked", "Waits on Cy", "Owner: Ana", agents
+/// named as their items name them where the board has any.
+const CHANGE_WORDS: &str = "CASE t.kind \
+     WHEN 'created' THEN 'Added' \
+     WHEN 'status' THEN CASE t.value WHEN 'open' THEN 'Open' WHEN 'in_progress' THEN 'In progress' WHEN 'done' THEN 'Done' \
+         WHEN 'dropped' THEN 'Dropped' WHEN 'blocked' THEN 'Blocked' WHEN 'parked' THEN 'Parked' ELSE t.value END \
+     WHEN 'owner' THEN CASE WHEN t.value = '' THEN 'Unassigned' \
+         ELSE 'Owner: ' || COALESCE((SELECT MAX(agent_name) FROM items WHERE agent = t.value), t.value) END \
+     WHEN 'waits_on' THEN CASE \
+         WHEN t.value = 'person decision' THEN 'Waits on your decision' \
+         WHEN t.value = 'person action' THEN 'Waits on you' \
+         WHEN t.value = 'external' THEN 'Waits on something outside' \
+         WHEN t.value LIKE 'agent %' THEN 'Waits on ' || COALESCE((SELECT MAX(agent_name) FROM items WHERE agent = substr(t.value, 7)), substr(t.value, 7)) \
+         WHEN t.value LIKE 'item %#%' THEN 'Waits on ' \
+             || COALESCE((SELECT MAX(agent_name) FROM items WHERE agent = substr(t.value, 6, instr(t.value, '#') - 6)), substr(t.value, 6, instr(t.value, '#') - 6)) \
+             || ' #' || substr(t.value, instr(t.value, '#') + 1) \
+         ELSE 'Waits on ' || t.value END \
+     WHEN 'blocked_on' THEN 'Blocked on: ' || t.value \
+     WHEN 'goal' THEN CASE WHEN t.value = '' THEN 'No goal' \
+         ELSE 'Serves ' || COALESCE((SELECT g.text FROM goals g WHERE g.agent = t.agent AND 'G' || g.goal = t.value), t.value) END \
+     WHEN 'edited' THEN 'Edited: ' || t.value \
+     ELSE t.value END";
+
 /// The dashboard Charts starts with: what your agents did over the last
 /// week, from your agents' activity.
 pub fn default_dashboard() -> Dashboard {
@@ -685,6 +885,33 @@ fn write<T: Serialize>(host: &mut impl Host, key: &str, value: &T) -> Result<(),
 
 /// Where the person's home and starred dashboards are kept.
 pub const PREFS_KEY: &str = "prefs";
+
+/// A dashboard's last-seen mark for one project's checklists (Work Board):
+/// the last change the person marked seen (its `transitions.seq`) and when.
+/// Only ids and times. One per dashboard and source, for this Claktory as a
+/// whole: Charts never learns which device or person looks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Seen {
+    pub seq: i64,
+    pub at_ms: i64,
+}
+
+fn seen_key(dashboard: &str, source: &str) -> String {
+    format!("seen/{dashboard}/{source}")
+}
+
+pub fn seen(host: &mut impl Host, dashboard: &str, source: &str) -> Seen {
+    read(host, &seen_key(dashboard, source)).unwrap_or_default()
+}
+
+/// Marks `source`'s changes up to `seq` seen on `dashboard`; never back.
+pub fn mark_seen(host: &mut impl Host, dashboard: &str, source: &str, seq: i64) -> Result<(), String> {
+    let now = host.now_ms();
+    if seen(host, dashboard, source).seq >= seq {
+        return Ok(());
+    }
+    write(host, &seen_key(dashboard, source), &Seen { seq, at_ms: now })
+}
 
 /// How the person arranges the dashboards, the same on every device: the
 /// one Charts opens on, and those starred, first in the dashboards' menu.

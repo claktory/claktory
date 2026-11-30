@@ -7,13 +7,22 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use claktory_apps::{Deadlines, frames};
-use factory_protocol::apps::{DataAnswer, DataQuery, DataSource, DataSourceList, Done, Frame, Load, PushView, SecretValue, frame::Body};
+use factory_protocol::apps::{
+    DataAnswer, DataQuery, DataSource, DataSourceList, Done, Frame, Load, OrgAnswer, OrgAsk, OrgNothing, PushView, SecretValue, frame::Body,
+    org_answer::Answer, org_ask::Ask,
+};
 use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
 
 /// The test app's component (world app-with-views), built once per run.
 pub fn guest() -> &'static Path {
     static BUILT: OnceLock<PathBuf> = OnceLock::new();
     BUILT.get_or_init(|| build("guest", &[]))
+}
+
+/// The same app built for 1.2 (world app-with-org): it uses claktory:org.
+pub fn guest_org() -> &'static Path {
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    BUILT.get_or_init(|| build("guest-org", &["--features", "org"]))
 }
 
 /// The same app built for 1.0 (wit-1.0, as released), without views.
@@ -113,8 +122,9 @@ pub fn quick() -> Deadlines {
 /// factoryd, as far as the host can tell: it asks, answers GetSecret from
 /// `secrets`, PushView with `push_error` (keeping the message in
 /// `pushed`), GetDataSources with `sources` and DataQuery with `answer`
-/// (keeping the query in `queries`), and keeps the one-way frames it's
-/// sent.
+/// (keeping the query in `queries`), OrgAsk (keeping it in `org_asked`:
+/// `driver` says "driven <token>", or none for 0; anything else is
+/// `org_answer`), and keeps the one-way frames it's sent.
 pub struct Factoryd {
     to_host: WriteHalf<DuplexStream>,
     from_host: ReadHalf<DuplexStream>,
@@ -127,6 +137,9 @@ pub struct Factoryd {
     /// What DataQuery is answered.
     pub answer: DataAnswer,
     pub queries: Vec<DataQuery>,
+    pub org_asked: Vec<OrgAsk>,
+    /// What an OrgAsk other than `driver` is answered.
+    pub org_answer: OrgAnswer,
     /// One-way frames not looked at yet.
     told: VecDeque<Body>,
     host: tokio::task::JoinHandle<std::io::Result<()>>,
@@ -149,12 +162,14 @@ impl Factoryd {
             sources: Vec::new(),
             answer: DataAnswer::default(),
             queries: Vec::new(),
+            org_asked: Vec::new(),
+            org_answer: OrgAnswer::default(),
             told: VecDeque::new(),
             host,
         };
         let hello = factoryd.ask(Body::Hello(factory_protocol::apps::Hello { version: "test".into() })).await;
         let Body::Ready(ready) = hello else { panic!("ready: {hello:?}") };
-        assert_eq!(ready.worlds, ["claktory:app@1", "claktory:app@1.1"]);
+        assert_eq!(ready.worlds, ["claktory:app@1", "claktory:app@1.1", "claktory:app@1.2"]);
         factoryd
     }
 
@@ -211,6 +226,17 @@ impl Factoryd {
                     frames::write(&mut self.to_host, &reply).await.expect("write");
                     None
                 }
+                Some(Body::OrgAsk(ref asked)) => {
+                    self.org_asked.push(asked.clone());
+                    let answer = match asked.ask {
+                        Some(Ask::Driver(_)) if asked.driven == 0 => OrgAnswer { answer: Some(Answer::None(OrgNothing {})) },
+                        Some(Ask::Driver(_)) => OrgAnswer { answer: Some(Answer::Driver(format!("driven {}", asked.driven))) },
+                        _ => self.org_answer.clone(),
+                    };
+                    let reply = Frame { id: 0, reply_to: frame.id, body: Some(Body::OrgAnswer(answer)) };
+                    frames::write(&mut self.to_host, &reply).await.expect("write");
+                    None
+                }
                 Some(body) if frame.reply_to == 0 => {
                     self.told.push_back(body);
                     None
@@ -251,6 +277,7 @@ impl Factoryd {
             storage_mb: 0,
             upgrade_from: String::new(),
             world: "claktory:app@1.1".into(),
+            org_role: String::new(),
         };
         change(&mut load);
         error(self.ask(Body::Load(load)).await)
@@ -275,6 +302,7 @@ impl Factoryd {
             caller_project: "site".into(),
             caller_admin: false,
             caller_tainted: true,
+            driven: 0,
         };
         self.ask(Body::Call(call)).await
     }

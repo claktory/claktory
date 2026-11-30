@@ -508,16 +508,16 @@ struct CommandMenuTests {
     #expect(rebuilds() == 1)
 
     let keys = menu.keyCommands(action: #selector(AppDelegate.runWorkbenchCommand(_:)))
-    #expect(keys.map(\.title) == ["Hide Sidebar", "Next Pane", "Previous Pane", "Panes…", "Find", "Settings", "Search Sidebar", "Next Tab", "Previous Tab"])
-    #expect(keys.map { $0.propertyList as? String } == ["sidebar", "next-pane", "previous-pane", "panes", "find", "settings", "search-sidebar", "next-tab", "previous-tab"])
-    #expect(keys.map(\.input) == ["s", "\t", "\t", "p", "f", ",", "f", "]", "["])
+    #expect(keys.map(\.title) == ["Hide Sidebar", "Next Pane", "Previous Pane", "Panes…", "Find", "Settings", "Search…", "Next Tab", "Previous Tab"])
+    #expect(keys.map { $0.propertyList as? String } == ["sidebar", "next-pane", "previous-pane", "panes", "find", "settings", "search", "next-tab", "previous-tab"])
+    #expect(keys.map(\.input) == ["s", "\t", "\t", "p", "f", ",", "k", "]", "["])
     #expect(keys[0].modifierFlags == [.command, .control])
     #expect(keys[1].modifierFlags == [.control])
     #expect(keys[2].modifierFlags == [.control, .shift])
     #expect(keys[3].modifierFlags == [.command, .alternate])
     #expect(keys[4].modifierFlags == [.command])
     #expect(keys[5].modifierFlags == [.command])
-    #expect(keys[6].modifierFlags == [.command, .alternate])
+    #expect(keys[6].modifierFlags == [.command])
     #expect(keys[7].modifierFlags == [.command, .shift])
     #expect(keys[8].modifierFlags == [.command, .shift])
     #expect(keys.filter { !$0.wantsPriorityOverSystemBehavior }.isEmpty)
@@ -690,6 +690,49 @@ struct LinksTests {
     #expect(Links.page(handoff) == nil)
     let waiting = await messenger.call("factory/links", "listen") as? [String]
     #expect(waiting == [page])
+  }
+
+  /// An organization's join link: one label before claktory.com and /join,
+  /// nothing more, comes to the app; any other page of the site handed
+  /// over goes to Safari, as does one the app turns away.
+  @Test func joinLinksComeAndOtherPagesGoToSafari() async throws {
+    let join = "https://acme.claktory.com/join"
+    #expect(Links.isJoinLink(URL(string: join)!))
+    #expect(Links.isJoinLink(URL(string: "https://ACME.claktory.com/join")!))
+    for other in [
+      "https://acme.claktory.com/",
+      "https://acme.claktory.com",
+      "https://acme.claktory.com/join/",
+      "https://acme.claktory.com/join?x=1",
+      "https://acme.claktory.com/join#x",
+      "https://a.b.claktory.com/join",
+      "https://claktory.com/join",
+      "https://acme.claktory.com:8443/join",
+      "https://u@acme.claktory.com/join",
+      "https://acme.claktory.com.evil.example/join",
+      "http://acme.claktory.com/join",
+    ] {
+      #expect(!Links.isJoinLink(URL(string: other)!), "\(other)")
+    }
+    let links = Links()
+    var browsed: [URL] = []
+    links.browser = { browsed.append($0) }
+    let messenger = FakeMessenger()
+    links.register(with: messenger)
+    let activity = NSUserActivity(activityType: NSUserActivityTypeBrowsingWeb)
+    activity.webpageURL = URL(string: join)
+    #expect(Links.page(activity) == URL(string: join))
+    #expect(links.open([URL(string: join)!]))
+    let home = NSUserActivity(activityType: NSUserActivityTypeBrowsingWeb)
+    home.webpageURL = URL(string: "https://www.claktory.com/join?from=mail")
+    #expect(Links.page(home) == nil)
+    #expect(Links.otherPage(home) == URL(string: "https://www.claktory.com/join?from=mail"))
+    #expect(Links.otherPage(activity) == nil)
+    let waiting = await messenger.call("factory/links", "listen") as? [String]
+    #expect(waiting == [join])
+    _ = await messenger.call("factory/links", "browse", "https://www.claktory.com/join")
+    _ = await messenger.call("factory/links", "browse", "claktory://add?code=x")
+    #expect(browsed == [URL(string: "https://www.claktory.com/join")!])
   }
 }
 

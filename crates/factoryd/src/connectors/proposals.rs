@@ -340,7 +340,5 @@ pub(crate) fn connected(
     );
     for admin in admins {
         factory.deliver_event(&admin, text.clone(), host_event(summary.clone()));
-        // What the proposer read from outside comes with its words.
-        crate::errands::relayed(factory, &admin, &proposal.agent_id);
     }
 }

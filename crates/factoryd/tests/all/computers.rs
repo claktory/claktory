@@ -463,6 +463,14 @@ async fn a_computer_on_an_older_version_keeps_working_and_shows_the_line_that_up
     assert!(!view.agent("mei").folder_git, "the workspace isn't a git repository");
     let listed = factoryd::computers::files_for_test(&factory, "build-box", list(&there)).await;
     assert_eq!(listed["error"]["error"], "unsupported", "{listed}");
+    let opened = serde_json::json!({
+        "asker": "rivet",
+        "places": {"cwd": there.join("workspace"), "extra_dirs": [], "read_only": [], "denied": []},
+        "op": {"op": "read_opened", "path": there.join("workspace/notes.md")},
+    });
+    let refused = factoryd::computers::files_for_test(&factory, "build-box", opened).await;
+    assert_eq!(refused["error"]["error"], "unsupported", "{refused}");
+    assert!(refused["error"]["why"].as_str().is_some_and(|why| why.contains("update it")), "{refused}");
 
     // What its worker says of its updating shows on it.
     factoryd::computers::worker_updating_for_test(&factory, "build-box", "v0.1.40", None);
@@ -674,6 +682,94 @@ async fn call(client: &mut Client, view: &mut View, agent: &str, tool: &str, arg
             _ => None,
         })
         .expect("a tool call")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn named_file_tools_read_on_the_owner_without_granting_cross_computer_writes() {
+    let dir = temp_dir();
+    let (addr, factory) = start(&dir).await;
+    factory.set_tunnel_online_wait(Duration::from_millis(100));
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    on_this_machine(&mut client, &mut view).await;
+    let (there, running) = joined(&factory, &mut client, &mut view, &dir, "Build box").await;
+    for (name, computer) in [("Mei", "build-box"), ("Lin", "")] {
+        let request = v1::CreateAgent {
+            name: name.into(),
+            model: MODEL.into(),
+            effort: "off".into(),
+            computer_id: computer.into(),
+            ..Default::default()
+        };
+        assert!(matches!(apply_request(&mut client, &mut view, Request::CreateAgent(request)).await, Body::Ack(_)));
+    }
+    let worker_folder = there.join("workspace");
+    let home_folder = home(&dir).workspace();
+    std::fs::create_dir_all(&worker_folder).expect("worker folder");
+    let worker_path = worker_folder.join("notes.txt");
+    let home_path = home_folder.join("notes.txt");
+    std::fs::write(&worker_path, "worker text\n").expect("worker notes");
+    std::fs::write(&home_path, "home text\n").expect("home notes");
+    let peer_private = there.join("agents/mei/private-example.txt");
+    std::fs::create_dir_all(peer_private.parent().expect("parent")).expect("agent folder");
+    std::fs::write(&peer_private, "agent private test fixture").expect("fixture");
+    for path in [peer_private, worker_folder.join("../agents/mei/private-example.txt")] {
+        let args = serde_json::json!({"path": format!("build-box:{}", path.display())});
+        let denied = call(&mut client, &mut view, "lin", "read_file", &args.to_string()).await;
+        assert!(denied.contains("isn't in a folder this agent may read") && !denied.contains("agent private test fixture"), "{denied}");
+    }
+    let outside = home(&dir).root().join("private-example.txt");
+    std::fs::write(&outside, "home private test fixture").expect("fixture");
+    let args = serde_json::json!({"path": format!("home:{}", outside.display())});
+    let denied = call(&mut client, &mut view, "mei", "read_file", &args.to_string()).await;
+    assert!(denied.starts_with("On home:") && denied.contains("escapes") && !denied.contains("home private test fixture"), "{denied}");
+    let home_name = format!("home:{}", home_path.display());
+    let worker_name = format!("build-box:{}", worker_path.display());
+    for (agent, text, owner) in [("lin", "worker text", &worker_name), ("mei", "home text", &home_name)] {
+        let args = serde_json::json!({"path": owner});
+        let read = call(&mut client, &mut view, agent, "read_file", &args.to_string()).await;
+        assert!(read.contains(text) && read.contains(owner.as_str()), "{read}");
+        let args = serde_json::json!({"path": owner, "content": "changed"});
+        let refused = call(&mut client, &mut view, agent, "write_file", &args.to_string()).await;
+        assert!(refused.contains("read-only"), "{refused}");
+    }
+    let read = call(&mut client, &mut view, "lin", "read_file", &serde_json::json!({"path": worker_path}).to_string()).await;
+    assert!(read.contains("worker text") && read.contains(&worker_name), "{read}");
+
+    let (first, second) = ("fixture-top-KfsV7zxCEG9q", "fixture-bottom-6AzS2kTpvQSd");
+    let value = format!("{first}\n{second}");
+    let secret = v1::CreateSecret {
+        name: "Fixture multiline".into(),
+        entries: vec![v1::SecretEntry { variable: "VALUE".into(), value: value.clone(), file: true }],
+        ..Default::default()
+    };
+    assert!(!matches!(apply_request(&mut client, &mut view, Request::CreateSecret(secret)).await, Body::Error(_)));
+    let secret_path = worker_folder.join("ranged.txt");
+    std::fs::write(&secret_path, format!("before\n{value}\nafter\n")).expect("ranged read fixture");
+    let name = format!("build-box:{}", secret_path.display());
+    for (offset, limit, expected) in [(1, 2, "2: [secret"), (3, 2, "4: after")] {
+        let args = serde_json::json!({"path": name, "offset": offset, "limit": limit});
+        let shown = call(&mut client, &mut view, "lin", "read_file", &args.to_string()).await;
+        assert!(shown.contains(expected) && !shown.contains(first) && !shown.contains(second), "range {offset}/{limit}");
+    }
+
+    let edited = call(
+        &mut client,
+        &mut view,
+        "mei",
+        "edit_file",
+        &serde_json::json!({"path": worker_name, "edits": [{"oldText": "worker text", "newText": "edited there"}]}).to_string(),
+    )
+    .await;
+    assert!(edited.contains(&worker_name), "{edited}");
+    assert_eq!(std::fs::read_to_string(&worker_path).expect("worker notes"), "edited there\n");
+    assert_eq!(std::fs::read_to_string(&home_path).expect("home notes"), "home text\n");
+
+    running.abort();
+    let _ = running.await;
+    factoryd::computers::drop_link_for_test(&factory, "build-box");
+    let read = call(&mut client, &mut view, "lin", "read_file", &serde_json::json!({"path": worker_name}).to_string()).await;
+    assert!(read.contains("offline") && !read.contains("edited there") && !read.contains("home text"), "{read}");
 }
 
 fn events(view: &View) -> Vec<String> {
@@ -919,6 +1015,64 @@ async fn home_never_opens_what_a_worker_says_its_task_logs_to() {
     assert_eq!(events(&view).iter().filter(|line| line.contains("task-5 finished")).count(), 1);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explorer_opens_the_working_folder_of_a_placed_agent_without_a_checkout() {
+    let dir = temp_dir();
+    let (addr, factory) = start(&dir).await;
+    factory.set_tunnel_online_wait(Duration::from_millis(100));
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    on_this_machine(&mut client, &mut view).await;
+    let (there, running) = joined(&factory, &mut client, &mut view, &dir, "Build box").await;
+    let project = dir.join("site");
+    std::fs::create_dir_all(project.join("docs")).expect("home project");
+    std::fs::write(project.join("docs/report.md"), "home copy\n").expect("home report");
+    apply_request(&mut client, &mut view, crate::common::create_project("Site", &project)).await;
+    let create = Request::CreateAgent(v1::CreateAgent {
+        project_id: "site".into(),
+        name: "Mei".into(),
+        model: MODEL.into(),
+        effort: "off".into(),
+        computer_id: "build-box".into(),
+        ..Default::default()
+    });
+    assert!(matches!(apply_request(&mut client, &mut view, create).await, Body::Ack(_)));
+    let folder = there.join("projects/site");
+    std::fs::create_dir_all(folder.join("docs")).expect("worker folder");
+    let report = folder.join("docs/report.md");
+    std::fs::write(&report, "worker report\n").expect("worker report");
+    let focus = || Request::FocusProject(v1::FocusProject { project_id: "site".into() });
+    apply_request(&mut client, &mut view, focus()).await;
+    let hers =
+        |view: &View| view.explorer.as_ref().and_then(|explorer| explorer.folders.iter().find(|root| root.agent_id == "mei").cloned());
+    view.follow(&mut client, |view| hers(view).is_some_and(|root| root.entries.iter().any(|entry| entry.path == "docs"))).await;
+    let root = hers(&view).expect("worker folder root");
+    assert_eq!((root.computer_id.as_str(), root.path.as_str(), root.branch.as_str()), ("build-box", folder.to_str().unwrap(), ""));
+    let expand = Request::ExpandFolder(v1::ExpandFolder {
+        project_id: "site".into(),
+        agent_id: "mei".into(),
+        path: "docs".into(),
+        expanded: true,
+        ..Default::default()
+    });
+    assert!(matches!(apply_request(&mut client, &mut view, expand).await, Body::Ack(_)));
+    view.follow(&mut client, |view| hers(view).is_some_and(|root| root.entries.iter().any(|entry| entry.path == "docs/report.md"))).await;
+    let read =
+        || Request::ReadFile(v1::ReadFile { path: report.to_str().unwrap().into(), computer_id: "build-box".into(), ..Default::default() });
+    let Body::FileContent(file) = client.request(read()).await.body else { panic!("expected file") };
+    assert!(file.error.is_empty(), "{}", file.error);
+    assert_eq!(file.data.as_slice(), b"worker report\n");
+
+    running.abort();
+    let _ = running.await;
+    factoryd::computers::drop_link_for_test(&factory, "build-box");
+    apply_request(&mut client, &mut view, focus()).await;
+    view.follow(&mut client, |view| hers(view).is_some_and(|root| root.error.contains("offline"))).await;
+    assert!(hers(&view).expect("offline root").entries.is_empty());
+    let Body::FileContent(file) = client.request(read()).await.body else { panic!("expected file reply") };
+    assert!(file.data.is_empty() && file.error.contains("offline"));
+}
+
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().expect("git");
     assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
@@ -1025,19 +1179,73 @@ async fn an_agent_on_another_computer_has_its_own_checkout_there_and_lands_its_w
     git(&repo, &["add", "."]);
     git(&repo, &[&COMMIT[..], &["commit", "-q", "-m", "theirs"]].concat());
 
-    // Landing brings main there up to date and asks her to rebase; then it
-    // lands here.
-    let refused = call(&mut client, &mut view, "mei", "tree_land", "{}").await;
-    assert!(refused.contains("main has moved on"), "{refused}");
-    let rebased = call(&mut client, &mut view, "mei", "bash", r#"{"command":"git rebase -q main && ls"}"#).await;
-    assert!(rebased.contains("other.txt"), "main there follows main here: {rebased}");
-    let landed = call(&mut client, &mut view, "mei", "tree_land", "{}").await;
+    // Landing brings main there up to date, rebases her branch onto it
+    // there, runs the project's check there, and lands it here.
+    let check = |command: &str| {
+        Request::UpdateProject(v1::UpdateProject { project_id: "site".into(), land_check: Some(command.into()), ..Default::default() })
+    };
+    apply_request(&mut client, &mut view, check("test -f other.txt")).await;
+    let queued = call(&mut client, &mut view, "mei", "tree_land", "{}").await;
+    assert!(queued.starts_with("1st in line for main"), "{queued}");
+    let landed = |view: &View| {
+        view.entries.iter().find_map(|entry| match &entry.kind {
+            Some(Kind::Event(event)) if event.summary == "Your branch landed on main" => Some(event.text.clone()),
+            _ => None,
+        })
+    };
+    view.follow(&mut client, |view| landed(view).is_some()).await;
+    let landed = landed(&view).unwrap_or_default();
     assert!(landed.starts_with("Landed 1 commit on main"), "{landed}");
+    apply_request(&mut client, &mut view, check("")).await;
+    let rebased = call(&mut client, &mut view, "mei", "bash", r#"{"command":"ls"}"#).await;
+    assert!(rebased.contains("other.txt"), "main there follows main here: {rebased}");
     assert_eq!(std::fs::read_to_string(repo.join("mei.txt")).expect("landed"), "hers\n");
     assert_eq!(git(&repo, &["rev-parse", "HEAD"]), git(&tree, &["rev-parse", "HEAD"]));
     assert_eq!(git(&repo, &["status", "--porcelain"]), "");
     let again = call(&mut client, &mut view, "mei", "tree_land", "{}").await;
     assert!(again.starts_with("Nothing to land"), "{again}");
+
+    // She checks out main there, which git won't move under her: her next
+    // run detaches her at the same commit, main there follows main here,
+    // and she hears why.
+    call(&mut client, &mut view, "mei", "bash", r#"{"command":"git checkout -q main && echo mine > scratch.txt"}"#).await;
+    let held = git(&tree, &["rev-parse", "HEAD"]);
+    std::fs::write(repo.join("later.txt"), "later\n").expect("later");
+    git(&repo, &["add", "."]);
+    git(&repo, &[&COMMIT[..], &["commit", "-q", "-m", "later"]].concat());
+    let detached = |view: &View| {
+        view.entries.iter().find_map(|entry| match &entry.kind {
+            Some(Kind::Event(event)) if event.summary == "Your checkout on Build box was detached from main" => Some(event.text.clone()),
+            _ => None,
+        })
+    };
+    apply_request(&mut client, &mut view, send_message("mei", "hello")).await;
+    view.follow(&mut client, |view| detached(view).is_some() && idle(view, "mei")).await;
+    let detached = detached(&view).unwrap_or_default();
+    assert!(detached.contains("detached it at the same commit"), "{detached}");
+    assert_eq!(git(&tree, &["rev-parse", "HEAD"]), held, "detached where it was");
+    assert_eq!(git(&tree, &["branch", "--show-current"]), "");
+    assert_eq!(std::fs::read_to_string(tree.join("scratch.txt")).expect("her file"), "mine\n");
+    assert_eq!(git(&tree, &["rev-parse", "main"]), git(&repo, &["rev-parse", "main"]));
+
+    // A checkout outside the worker's folders with main checked out is
+    // left alone: main there can't move, and she's told why.
+    let outside = dir.join("outside");
+    git(&tree, &["worktree", "add", "-q", outside.to_str().expect("a path"), "main"]);
+    std::fs::write(repo.join("last.txt"), "last\n").expect("last");
+    git(&repo, &["add", "."]);
+    git(&repo, &[&COMMIT[..], &["commit", "-q", "-m", "last"]].concat());
+    let behind = |view: &View| {
+        view.entries.iter().find_map(|entry| match &entry.kind {
+            Some(Kind::Event(event)) if event.summary == "Main on Build box isn't up to date" => Some(event.text.clone()),
+            _ => None,
+        })
+    };
+    apply_request(&mut client, &mut view, send_message("mei", "hello again")).await;
+    view.follow(&mut client, |view| behind(view).is_some() && idle(view, "mei")).await;
+    let behind = behind(&view).unwrap_or_default();
+    assert!(behind.contains("A checkout outside Claktory's folder has main checked out there"), "{behind}");
+    assert_eq!(git(&outside, &["branch", "--show-current"]), "main", "left as it was");
 }
 
 /// An agent on another computer has home's branches it needs there as
@@ -1114,21 +1322,17 @@ async fn an_agent_on_another_computer_has_the_branches_it_names_lands_on_one_and
     assert_eq!(git(&repo, &["rev-parse", "main"]), main);
     assert_eq!(git(&repo, &["status", "--porcelain"]), "");
 
-    // org moves on here: no fast-forward, until she rebases onto it.
+    // org moves on here, and she commits more. Not landed while a checkout
+    // here has org checked out, though her branch is rebased onto it there.
     let theirs = commit_on("org", "org two");
     let more = r#"{"command":"echo more >> mei.txt && git -c user.name=T -c user.email=t@t commit -qam more"}"#;
     call(&mut client, &mut view, "mei", "bash", more).await;
-    let refused = call(&mut client, &mut view, "mei", "tree_land", r#"{"onto":"org"}"#).await;
-    assert!(refused.contains("org has moved on") && refused.contains("git rebase home/org"), "{refused}");
-    assert_eq!(git(&repo, &["rev-parse", "org"]), theirs);
-    call(&mut client, &mut view, "mei", "bash", r#"{"command":"git -c user.name=T -c user.email=t@t rebase -q home/org"}"#).await;
-
-    // Not while a checkout here has org checked out.
     let checkout = dir.join("org-checkout");
     git(&repo, &["worktree", "add", "-q", checkout.to_str().expect("a path"), "org"]);
     let refused = call(&mut client, &mut view, "mei", "tree_land", r#"{"onto":"org"}"#).await;
     assert!(refused.contains("org is checked out in"), "{refused}");
     assert_eq!(git(&repo, &["rev-parse", "org"]), theirs);
+    assert_eq!(git(&tree, &["rev-parse", "HEAD~"]), theirs, "rebased onto org there");
     git(&repo, &["worktree", "remove", "--force", checkout.to_str().expect("a path")]);
 
     // A branch of her own there comes home with the landing.
@@ -1161,6 +1365,88 @@ async fn an_agent_on_another_computer_has_the_branches_it_names_lands_on_one_and
         format!("refs/claktory/fetched/mei/later {later}")
     );
     assert_eq!(git(&repo, &["rev-parse", "org"]), git(&repo, &["rev-parse", "home/mei"]), "her branch came home at org's tip");
+    assert!(!tree.exists(), "her checkout there went with her");
+    let repos = there.join("repos");
+    let bare = std::fs::read_dir(&repos).expect("repos").flatten().next().expect("the project's repository stays").path();
+    assert_eq!(git(&bare, &["branch", "--list", "home/mei"]), "", "her branch there went with her");
+}
+
+/// An agent on another computer saves a key it makes there as a new
+/// secret: its command's output goes home on the call's stream alone (never
+/// into what she sees, a log or a file there or here but the vault), the
+/// secret is hers alone, and History says which computer it came from. Only
+/// in the foreground, as here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_on_another_computer_saves_a_key_it_makes_there_and_only_the_vault_holds_it() {
+    const MADE: &str = "nk-864192-296295";
+    const MAKE: &str = "printf 'nk-%s-%s' $((123456*7)) $((98765*3))";
+    let dir = temp_dir();
+    let (addr, factory) = start(&dir).await;
+    factory.set_tunnel_online_wait(Duration::from_millis(100));
+    factory.set_vault_passphrase_cost("argon2id m=1024 t=1 p=1");
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    on_this_machine(&mut client, &mut view).await;
+    let (_there, _running) = joined(&factory, &mut client, &mut view, &dir, "Build box").await;
+    let create = Request::CreateAgent(v1::CreateAgent {
+        name: "Mei".into(),
+        model: MODEL.into(),
+        effort: "off".into(),
+        computer_id: "build-box".into(),
+        ..Default::default()
+    });
+    assert!(matches!(apply_request(&mut client, &mut view, create).await, Body::Ack(_)));
+    let secret = v1::CreateSecret {
+        name: "Google Cloud".into(),
+        entries: vec![v1::SecretEntry { variable: "GOOGLE_TOKEN".into(), value: VALUE.into(), file: false }],
+        ..Default::default()
+    };
+    assert!(!matches!(apply_request(&mut client, &mut view, Request::CreateSecret(secret)).await, Body::Error(_)));
+    let secrets = |view: &View| view.workspace.vault.clone().expect("vault").secrets;
+    let id = secrets(&view).into_iter().find(|secret| secret.name == "Google Cloud").expect("kept").id;
+    let grant = Request::GrantSecret(v1::GrantSecret { id, agent_id: "mei".into(), proof: None, fill_only: false });
+    assert!(!matches!(apply_request(&mut client, &mut view, grant).await, Body::Error(_)));
+    let save = |background: bool| {
+        serde_json::json!({
+            "command": format!("echo \"made $({MAKE})\" >&2; {MAKE}"),
+            "secrets": ["Google Cloud"],
+            "run_in_background": background,
+            "save_as": {"name": "Play deploy key", "variable": "PLAY_KEY", "description": "The Play deploy key, made with Google Cloud owner."},
+        })
+        .to_string()
+    };
+
+    let refused = call(&mut client, &mut view, "mei", "bash", &save(true)).await;
+    assert!(refused.contains("runs in the foreground only"), "{refused}");
+    let said = call(&mut client, &mut view, "mei", "bash", &save(false)).await;
+    assert!(
+        said.starts_with(&format!(
+            "Saved the command's output ({} bytes) as the secret Play deploy key, which sets PLAY_KEY; it's granted to you alone.",
+            MADE.len()
+        )),
+        "{said}"
+    );
+    assert!(said.contains("It said (stderr):\nmade [secret Play deploy key/PLAY_KEY]"), "{said}");
+    let saved = secrets(&view).into_iter().find(|secret| secret.name == "Play deploy key").expect("saved");
+    assert_eq!(saved.owner_agent_id, "mei");
+    assert_eq!(saved.grants.iter().map(|grant| grant.agent_id.as_str()).collect::<Vec<_>>(), ["mei"]);
+
+    // She uses it there as any other.
+    let used = call(&mut client, &mut view, "mei", "bash", r#"{"command": "echo got $PLAY_KEY", "secrets": ["play deploy key"]}"#).await;
+    assert!(used.starts_with("got [secret Play deploy key/PLAY_KEY]"), "{used}");
+    let again = call(&mut client, &mut view, "mei", "bash", &save(false)).await;
+    assert!(again.contains("There's a secret named Play deploy key already"), "checked before it runs: {again}");
+
+    let list = v1::ListNeedsYouHistory { query: String::new(), before_ms: 0, limit: 0 };
+    let Body::NeedsYouHistory(history) = apply_request(&mut client, &mut view, Request::ListNeedsYouHistory(list)).await else {
+        panic!("history")
+    };
+    let record = history.records.iter().find(|record| record.kind() == v1::NeedsYouRecordKind::SecretSaved).expect("a record");
+    assert_eq!(record.title, "Mei saved Play deploy key, a new secret made with Google Cloud, saved from a command on Build box");
+
+    // No file holds it, there or here, but the vault's, sealed.
+    assert_eq!(holding(&dir, MADE), Vec::<String>::new());
+    assert!(!format!("{:?}{:?}", view.entries, view.workspace).contains(MADE));
 }
 
 fn place(agent: &str, computer: &str) -> Request {
@@ -1233,6 +1519,7 @@ async fn an_agent_that_has_worked_moves_there_with_its_work_and_comes_home_with_
     call(&mut client, &mut view, "mei", "write_file", r#"{"path":"there.txt","content":"made there\n"}"#).await;
     apply_request(&mut client, &mut view, place("mei", "")).await;
     view.follow(&mut client, |view| view.agent("mei").computer_id.is_empty() && view.agent("mei").placement.is_none()).await;
+    assert!(!tree.exists(), "her checkout there went with her");
     assert_eq!(std::fs::read_to_string(home_tree.join("there.txt")).expect("came home"), "made there\n");
     assert_eq!(std::fs::read_to_string(home_tree.join("lib.rs")).expect("came home"), "three\n");
     assert_eq!(git(&home_tree, &["log", "-1", "--format=%s"]), "two");
@@ -1459,6 +1746,29 @@ async fn an_agent_on_another_computer_has_its_files_read_there() {
     let Body::FileContent(content) = client.request(read(&key)).await.body else { panic!("expected FileContent") };
     assert!(content.data.is_empty() && content.error.contains("isn't in a folder of this computer's agents"), "{content:?}");
 
+    // A voice note of hers plays from a copy made there, with its waveform.
+    let opus = include_bytes!("../fixtures/sound/tone.opus");
+    let voice = folder.join("voice.ogg");
+    std::fs::write(&voice, opus).expect("her voice note");
+    let sound = |offset: u64, max_bytes: u64| {
+        Request::ReadFile(v1::ReadFile {
+            path: voice.display().to_string(),
+            computer_id: "build-box".into(),
+            playable: true,
+            waveform: true,
+            offset,
+            max_bytes,
+            ..Default::default()
+        })
+    };
+    let Body::FileContent(first) = client.request(sound(0, 1000)).await.body else { panic!("expected FileContent") };
+    assert_eq!((first.error.as_str(), first.preview()), ("", v1::FilePreview::Made), "{first:?}");
+    assert!(matches!(first.mime.as_str(), "audio/mp4" | "audio/wav"), "{}", first.mime);
+    assert_eq!((first.original_size, first.data.len()), (opus.len() as u64, 1000));
+    assert!(first.duration_ms.abs_diff(1000) < 30 && !first.waveform.is_empty(), "{first:?}");
+    let Body::FileContent(next) = client.request(sound(1000, 1000)).await.body else { panic!("expected FileContent") };
+    assert_eq!((next.offset, next.sha256.as_str(), next.size), (1000, first.sha256.as_str(), first.size));
+
     // The paths she names are found there.
     let resolve = Request::ResolveAgentPaths(v1::ResolveAgentPaths {
         agent_id: "mei".into(),
@@ -1654,7 +1964,11 @@ async fn comments_on_a_file_on_another_computer_are_read_and_changed_there() {
         .await;
     std::fs::write(&essay, "three\n").expect("changed while offline");
     let Body::Error(away) = client.request(threads_of(&essay, "build-box")).await.body else { panic!("expected an error") };
-    assert!(away.message.starts_with("Build box is offline"), "{}", away.message);
+    assert!(
+        away.message.starts_with("Build box is offline, so its files' comments can't be read now."),
+        "{}",
+        away.message
+    );
     let reply = v1::ReplyThread { thread_id: "t-2".into(), body: "Agreed.".into(), ..Default::default() };
     let replied = client.request(Request::ReplyThread(reply)).await;
     assert!(matches!(replied.body, Body::Ack(_)), "{:?}", replied.body);
@@ -1666,7 +1980,10 @@ async fn comments_on_a_file_on_another_computer_are_read_and_changed_there() {
     assert_eq!((hers.anchor(), hers.source.as_ref().map(|source| source.first_line)), (v1::AnchorState::Anchored, Some(4)));
     let accept = v1::DecideSuggestion { thread_id: hers.id.clone(), accept: true, ..Default::default() };
     let failed = client.request(Request::DecideSuggestion(accept.clone())).await.body;
-    assert!(matches!(&failed, Body::Error(error) if error.message.starts_with("Build box is offline")), "{failed:?}");
+    assert!(
+        matches!(&failed, Body::Error(error) if error.message.starts_with("Build box is offline, so its files' comments can't change now.")),
+        "{failed:?}"
+    );
     let reject = v1::DecideSuggestion { accept: false, ..accept };
     client.ok(Request::DecideSuggestion(reject)).await;
     assert_eq!(std::fs::read_to_string(&essay).expect("the essay"), "three\n");

@@ -72,13 +72,18 @@ class VersionStep extends StatelessWidget {
   /// The adapter still restricts it to the stable public install page.
   final Future<bool> Function(Uri)? openAndroidPage;
 
+  /// Whether the step has its own button to update with (an iPhone, an
+  /// iPad, the Android app), so no banner need offer it over the step.
+  static bool get updatesItself =>
+      defaultTargetPlatform == TargetPlatform.iOS ||
+      (defaultTargetPlatform == TargetPlatform.android &&
+          PhonePlatformPolicy.current.touch);
+
   @override
   Widget build(BuildContext context) {
     // An iPhone, an iPad and the Android app: the step names which side to
     // update and has the button for it.
-    if (defaultTargetPlatform == TargetPlatform.iOS ||
-        (defaultTargetPlatform == TargetPlatform.android &&
-            PhonePlatformPolicy.current.touch)) {
+    if (updatesItself) {
       return _TouchVersionStep(which: which, openAndroidPage: openAndroidPage);
     }
     final palette = Palette.of(context);

@@ -7,8 +7,9 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `runtime`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `fmt`, `fmt`, `from`
+// These functions are ignored because they are not marked as `pub`: `on_runtime`, `open`, `runtime`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Identity`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `fmt`, `fmt`, `from`
 
 /// Whether the tunnels' runtime runs a task: one that never answers (the
 /// app times this out) is stuck, and only [fresh_runtime] gets past it.
@@ -21,19 +22,45 @@ Future<bool> runtimeAnswers() =>
 /// relaunching it: only for a runtime that stopped answering.
 void freshRuntime() => RustLib.instance.api.crateApiTunnelFreshRuntime();
 
-/// Opens a tunnel to the backend [endpoint_id] (its relays [relays] and
-/// direct addresses [addresses], from its pairing code), as the device
-/// [device_key]. It listens at once and dials when the app first connects.
+/// Opens a tunnel to the backend [endpoint_id] (its relays [relays],
+/// direct addresses [addresses] and [lookup], from its pairing code's `r=`,
+/// `a=` and `l=`: none for n0's, "none", or a pkarr relay's URL), as the
+/// device [device_key]. It listens at once and dials when the app first
+/// connects.
 Future<TunnelHandle> openTunnel({
   required String deviceKey,
   required String endpointId,
   required List<String> relays,
   required List<String> addresses,
+  String? lookup,
 }) => RustLib.instance.api.crateApiTunnelOpenTunnel(
   deviceKey: deviceKey,
   endpointId: endpointId,
   relays: relays,
   addresses: addresses,
+  lookup: lookup,
+);
+
+/// Opens a tunnel to one of an organization's Claktories, [endpoint_id]
+/// (its relays [relays] and [lookup], from the organization's link, and
+/// its direct [addresses]), as the organization identity whose key is
+/// [device_key]: on an endpoint of that identity's own, homed only on the
+/// organization's relays and looking Claktories up only in its lookup
+/// (none when the link names none), never Claktory's or n0's, so nothing of
+/// the personal identity meets the organization's. Otherwise the same as
+/// [open_tunnel].
+Future<TunnelHandle> openOrgTunnel({
+  required String deviceKey,
+  required String endpointId,
+  required List<String> relays,
+  required List<String> addresses,
+  required String lookup,
+}) => RustLib.instance.api.crateApiTunnelOpenOrgTunnel(
+  deviceKey: deviceKey,
+  endpointId: endpointId,
+  relays: relays,
+  addresses: addresses,
+  lookup: lookup,
 );
 
 PairingIds pairingIds({
@@ -93,7 +120,9 @@ abstract class TunnelHandle implements RustOpaqueInterface {
   /// The relays its Claktory uses now, as its Workspace says
   /// (`RemoteAccess.relays`): the device homes on them from its next
   /// endpoint on, and dials through them. Those that aren't http(s) URLs
-  /// are left out; none changes nothing.
+  /// are left out; none changes nothing. An organization's tunnel keeps
+  /// the relays its organization's link gave: no Claktory moves an
+  /// identity elsewhere.
   void setRelays({required List<String> relays});
 
   TunnelStatus status();

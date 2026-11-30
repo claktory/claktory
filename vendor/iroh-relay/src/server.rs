@@ -70,6 +70,12 @@ pub(crate) mod resolver;
 pub mod streams;
 #[cfg(feature = "test-utils")]
 pub mod testing;
+// Claktory: the fallback hook's tests.
+#[cfg(test)]
+mod fallback_tests;
+// Claktory: the accept loop's backoff and the connection cap's tests.
+#[cfg(test)]
+mod connection_cap_tests;
 
 pub use self::{
     http_server::{Handlers, RelayService},
@@ -145,6 +151,21 @@ pub struct RelayConfig {
     pub key_cache_capacity: Option<usize>,
     /// Access control for incoming connections.
     pub access: Arc<dyn DynAccessControl>,
+    /// Claktory: what serves the main listener's requests the relay has no
+    /// route for, instead of its 404. See [`Fallback`].
+    pub fallback: Option<Arc<dyn Fallback>>,
+    /// Claktory: the most connections open at once that aren't relay
+    /// connections yet, on the relay's listeners together (the captive
+    /// portal's included); None, the default, for no limit. One past it
+    /// waits in the listener's backlog, unaccepted, until a connection
+    /// becomes a relay connection or closes, so a flood can't run the
+    /// process out of file descriptors. Relay connections count against
+    /// the process's descriptor limit only.
+    pub max_connections: Option<std::num::NonZeroUsize>,
+    /// Claktory: tests shorten the time a connection has to become a relay
+    /// connection.
+    #[cfg(test)]
+    pub(crate) establish_timeout: Option<Duration>,
 }
 
 impl RelayConfig {
@@ -160,8 +181,39 @@ impl RelayConfig {
             limits: Limits::default(),
             key_cache_capacity: None,
             access: Arc::new(AllowAll),
+            fallback: None,
+            max_connections: None,
+            #[cfg(test)]
+            establish_timeout: None,
         }
     }
+}
+
+/// Claktory: an HTTP service sharing the relay's main listener (HTTPS, or
+/// plain HTTP without TLS), and so its TLS and certificates.
+///
+/// It's called for a request the relay has no route for, of any method and
+/// path, instead of the relay's 404: never for the relay's own routes
+/// (the relay endpoint, of any method, and the handlers such as `/ping`),
+/// never on the captive portal's listener or over QUIC. `peer` is the
+/// connection's TCP peer, never read from a header. A fallback request
+/// touches none of the relay's admission: [`AccessControl`] isn't asked,
+/// and a relay request later on the same connection is checked as a fresh
+/// one would be.
+///
+/// The relay's default headers are added to its response for the names it
+/// didn't set. A response that would take the connection over (any 1xx
+/// status, or a 2xx to `CONNECT`) is replaced by a 500, as is a panic
+/// while it's made; a panic while its body is read drops that connection
+/// only. The connection still closes at the establish timeout unless it
+/// becomes a relay connection, fallback requests included.
+pub trait Fallback: std::fmt::Debug + Send + Sync + 'static {
+    /// The response to `request`, which came from `peer`.
+    fn call(
+        &self,
+        request: Request<Incoming>,
+        peer: SocketAddr,
+    ) -> Pin<Box<dyn Future<Output = Response<BytesBody>> + Send>>;
 }
 
 /// A process-unique identifier for a single relay client connection.
@@ -760,6 +812,21 @@ impl Server {
                     .request_handler(Method::GET, probe_route(), Box::new(probe_handler))
                     .request_handler(Method::GET, "/robots.txt", Box::new(robots_handler))
                     .request_handler(Method::GET, "/healthz", Box::new(healthz_handler));
+                // Claktory: the fallback hook.
+                if let Some(fallback) = relay_config.fallback {
+                    builder = builder.fallback(fallback);
+                }
+                // Claktory: one cap for the relay's listeners together.
+                let slots = relay_config
+                    .max_connections
+                    .map(|most| Arc::new(tokio::sync::Semaphore::new(most.get())));
+                if let Some(slots) = &slots {
+                    builder = builder.slots(slots.clone());
+                }
+                #[cfg(test)]
+                if let Some(timeout) = relay_config.establish_timeout {
+                    builder = builder.establish_timeout(timeout);
+                }
                 if let Some(cfg) = relay_config.limits.client_rx {
                     builder = builder.client_rx_ratelimit(cfg);
                 }
@@ -831,7 +898,7 @@ impl Server {
                             .map_err(|err| e!(SpawnError::NoLocalAddr, err))?;
                         tasks.spawn(
                             async move {
-                                run_captive_portal_service(http_listener).await;
+                                run_captive_portal_service(http_listener, slots).await;
                                 Ok(())
                             }
                             .instrument(info_span!("http-service", addr = %http_addr)),
@@ -1132,7 +1199,10 @@ fn healthz_handler(
 }
 
 /// This is a future that never returns, drop it to cancel/abort.
-async fn run_captive_portal_service(http_listener: TcpListener) {
+async fn run_captive_portal_service(
+    http_listener: TcpListener,
+    slots: Option<Arc<tokio::sync::Semaphore>>,
+) {
     info!("serving");
 
     // If this future is cancelled, this is dropped and all tasks are aborted.
@@ -1150,9 +1220,10 @@ async fn run_captive_portal_service(http_listener: TcpListener) {
                 }
             }
 
-            res = http_listener.accept() => {
+            // Claktory: in a free slot, when capped.
+            res = http_server::accept(&http_listener, slots.as_ref()) => {
                 match res {
-                    Ok((stream, peer_addr)) => {
+                    Ok((stream, peer_addr, slot)) => {
                         debug!(%peer_addr, "Connection opened",);
                         let handler = CaptivePortalService;
 
@@ -1162,6 +1233,8 @@ async fn run_captive_portal_service(http_listener: TcpListener) {
                             .keep_alive(false)
                             .serve_connection(stream, handler);
                         tasks.spawn(async move {
+                            // Claktory: held while the connection is open.
+                            let _slot = slot;
                             match tokio::time::timeout(Duration::from_secs(30), connection).await {
                                 Ok(Ok(())) => {}
                                 Ok(Err(err)) => error!("Failed to serve connection: {err:?}"),
@@ -1174,6 +1247,8 @@ async fn run_captive_portal_service(http_listener: TcpListener) {
                             "[CaptivePortalService] failed to accept connection: {:#?}",
                             err
                         );
+                        // Claktory: not at once again, which would spin.
+                        tokio::time::sleep(http_server::after_accept_error(&err)).await;
                     }
                 }
             }

@@ -669,11 +669,21 @@ fn quote(name: &str) -> String {
 
 /// The file's bytes as a database of one table, `rows`, read only from then
 /// on: only reading `rows` is allowed, for 10 s.
-pub(crate) fn table(bytes: &[u8], file: &FileId, shown: &str) -> Result<rusqlite::Connection, String> {
+pub(crate) fn table(redactor: &factory_agent::Redactor, bytes: &[u8], file: &FileId, shown: &str) -> Result<rusqlite::Connection, String> {
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     let text = std::str::from_utf8(bytes).map_err(|_| format!("{shown} isn't plain text, so it can't be read as a table."))?;
     let separator = if file.tsv() { '\t' } else { ',' };
-    let records = records(text, separator).map_err(|why| format!("{shown} can't be read as a table: {why}."))?;
+    // The vault's values are hidden before the table is made, in the text
+    // and in each cell as quoting leaves it: an app's query can't undo
+    // what it never had (a value transformed, or searched for byte by
+    // byte), and one of digits alone is text, not a number.
+    let text = redactor.redact(text);
+    let mut records = records(&text, separator).map_err(|why| format!("{shown} can't be read as a table: {why}."))?;
+    for cell in records.iter_mut().flatten() {
+        if let std::borrow::Cow::Owned(hidden) = redactor.redact(cell) {
+            *cell = hidden;
+        }
+    }
     let Some((header, rows)) = records.split_first() else {
         return Err(format!("{shown} is empty: it needs a header row naming its columns."));
     };
@@ -854,12 +864,49 @@ mod tests {
             .unwrap()
     }
 
+    /// A file's values from the vault are hidden before its table is made,
+    /// so no query can transform one back out or search for it byte by
+    /// byte, and one of digits alone is no number.
+    #[test]
+    fn a_files_table_holds_no_value_from_the_vault_whatever_is_asked() {
+        const KEY: &str = "Rz5Kq8WmT2xLp7VbN4cHs9Dj";
+        const PIN: &str = "84736251908473625190";
+        let variable = |variable: &str, value: &str| factory_agent::SecretVariable {
+            secret: "Deploy".into(),
+            variable: variable.into(),
+            value: zeroize::Zeroizing::new(value.into()),
+            file: false,
+            public: false,
+            binary: false,
+        };
+        let redactor = factory_agent::Redactor::new(&[variable("DEPLOY_KEY", KEY), variable("DEPLOY_PIN", PIN)]);
+        let file = parse("file:workspace:keys.csv").unwrap();
+        let text = format!("name,c,pin\nprod,\"the {KEY}, quoted\",{PIN}\n{KEY},plain {KEY},7\n");
+        let db = table(&redactor, text.as_bytes(), &file, "keys.csv").unwrap();
+        let everything = |sql: &str| format!("{:?}", rows(&db, sql));
+        for sql in ["SELECT * FROM rows", "SELECT hex(c), hex(name), hex(pin) FROM rows", "SELECT substr(c, 5, 8), typeof(pin) FROM rows"] {
+            let read = everything(sql);
+            let hex = |value: &str| value.bytes().map(|byte| format!("{byte:02X}")).collect::<String>();
+            for value in [KEY, PIN] {
+                assert!(!read.contains(&value[..8]) && !read.contains(&hex(&value[..4])), "{sql}: {read}");
+            }
+        }
+        assert_eq!(everything("SELECT typeof(pin) FROM rows LIMIT 1"), "[[Text(\"text\")]]", "a value of digits is hidden text");
+        for sql in [
+            format!("SELECT count(*) FROM rows WHERE c LIKE '%{}%' OR name LIKE '{}%'", &KEY[..4], &KEY[..4]),
+            format!("SELECT count(*) FROM rows WHERE c >= 'the {}' AND c < 'the {}~'", &KEY[..4], &KEY[..4]),
+            format!("SELECT count(*) FROM rows WHERE CAST(pin AS TEXT) LIKE '{}%'", &PIN[..4]),
+        ] {
+            assert_eq!(rows(&db, &sql), [[rusqlite::types::Value::Integer(0)]], "{sql}");
+        }
+    }
+
     #[test]
     fn a_csv_is_one_table_of_typed_columns_and_only_reading_it_is_allowed() {
         use rusqlite::types::Value::{Integer, Null, Real, Text};
         let file = parse("file:workspace:bugs.csv").unwrap();
         let text = "\u{feff}severity,count,ratio,note,\r\nhigh,3,0.5,\"a, b\",x\nlow,,1e3,\"say \"\"hi\"\"\nthere\"\n\nlow,2\n";
-        let db = table(text.as_bytes(), &file, "bugs.csv").unwrap();
+        let db = table(&factory_agent::Redactor::default(), text.as_bytes(), &file, "bugs.csv").unwrap();
         let names = |db: &rusqlite::Connection| -> Vec<String> {
             db.prepare("SELECT * FROM rows").unwrap().column_names().map(str::to_owned).collect()
         };
@@ -890,16 +937,16 @@ mod tests {
         }
 
         let tsv = parse("file:workspace:a.tsv").unwrap();
-        let db = table(b"a\ta\tA\n1\t2\t3\n", &tsv, "a.tsv").unwrap();
+        let db = table(&factory_agent::Redactor::default(), b"a\ta\tA\n1\t2\t3\n", &tsv, "a.tsv").unwrap();
         assert_eq!(names(&db), ["a", "a_2", "A_3"]);
         assert_eq!(rows(&db, "SELECT * FROM rows"), [[Integer(1), Integer(2), Integer(3)]]);
 
         for (text, why) in [("", "is empty"), ("a,b\n1,2,3\n", "row 2 has more columns"), ("a\n\"open\n", "never closed")] {
-            let error = table(text.as_bytes(), &file, "bugs.csv").unwrap_err();
+            let error = table(&factory_agent::Redactor::default(), text.as_bytes(), &file, "bugs.csv").unwrap_err();
             assert!(error.contains(why), "{text:?}: {error}");
         }
-        assert!(table(b"a\n\xff\n", &file, "bugs.csv").unwrap_err().contains("isn't plain text"));
+        assert!(table(&factory_agent::Redactor::default(), b"a\n\xff\n", &file, "bugs.csv").unwrap_err().contains("isn't plain text"));
         let many = format!("a\n{}", "1\n".repeat(MOST_ROWS + 1));
-        assert!(table(many.as_bytes(), &file, "bugs.csv").unwrap_err().contains("more than 100000 rows"));
+        assert!(table(&factory_agent::Redactor::default(), many.as_bytes(), &file, "bugs.csv").unwrap_err().contains("more than 100000 rows"));
     }
 }

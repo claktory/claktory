@@ -328,7 +328,17 @@ pub async fn run(instance: &Instance, flags: &Flags, stdin: impl FnOnce() -> Str
         Err(answer) => return answer,
     };
     match words.as_slice() {
-        ["status"] => Answer::ok(status(&client.workspace, &instance.home), status_text(&client.workspace, &instance.home)),
+        ["status"] => {
+            let mut json = status(&client.workspace, &instance.home);
+            let seen = crate::org::bootstrap::seen(&instance.home);
+            if seen.bootstrapped {
+                json["bootstrap"] = json!("done");
+            }
+            if let Some(role) = seen.role {
+                json["org"] = json!({ "role": role });
+            }
+            Answer::ok(json, status_text(&client.workspace, &instance.home))
+        }
         ["account", "authorize"] => account_authorize(&mut client, flags).await,
         ["account", "sign-in"] => account_sign_in(&mut client, flags).await,
         ["account", "verify"] => account_verify(&mut client, flags).await,

@@ -1154,6 +1154,36 @@ pub const KIND_CLAKTORY: &str = "claktory";
 /// A request's kind: a move's destination, receiving one of the account's
 /// Claktories.
 pub const KIND_MOVE: &str = "move";
+/// A request's kind: something done on the account page that only a
+/// device's approval carries out (`WebAction`).
+pub const KIND_WEB: &str = "web";
+
+/// What the account page asks a device to approve, in a request of kind
+/// `KIND_WEB`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebAction {
+    /// Deletes the account and everything linked to it.
+    DeleteAccount,
+    /// Removes one of the account's Claktories (`says.name` is its name).
+    RemoveClaktory,
+    /// Removes one of the account's devices (`says.name` is its name).
+    RemoveDevice,
+}
+
+impl WebAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WebAction::DeleteAccount => "delete_account",
+            WebAction::RemoveClaktory => "remove_claktory",
+            WebAction::RemoveDevice => "remove_device",
+        }
+    }
+
+    pub fn parse(said: &str) -> Option<WebAction> {
+        [WebAction::DeleteAccount, WebAction::RemoveClaktory, WebAction::RemoveDevice].into_iter().find(|action| action.as_str() == said)
+    }
+}
 
 fn kind_claktory() -> String {
     KIND_CLAKTORY.to_owned()
@@ -1265,6 +1295,9 @@ pub struct DeviceAuthorization {
     pub answered_by: String,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub answered_at: i64,
+    /// A request of kind `KIND_WEB`: what the account page asks to do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<WebAction>,
 }
 
 fn is_zero(value: &i64) -> bool {

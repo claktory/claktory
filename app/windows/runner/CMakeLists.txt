@@ -4,12 +4,15 @@ project(runner LANGUAGES CXX)
 # The runner's own code that builds anywhere (core/): the tests build it on a
 # Mac or Linux too (../test/README.md).
 add_library(claktory_core STATIC
+  "core/caption.cpp"
   "core/connection_store.cpp"
   "core/command_line.cpp"
   "core/json.cpp"
   "core/launcher_plan.cpp"
   "core/links.cpp"
   "core/media.cpp"
+  "core/google_auth.cpp"
+  "core/org_identities.cpp"
   "core/window_geometry.cpp"
 )
 apply_standard_settings(claktory_core)
@@ -29,13 +32,20 @@ add_executable(${BINARY_NAME} WIN32
   "file_dialogs.cpp"
   "file_store.cpp"
   "flutter_window.cpp"
+  "google_channel.cpp"
+  "google_loopback.cpp"
   "links_channel.cpp"
   "main.cpp"
   "network_channel.cpp"
   "notifications_channel.cpp"
+  "org_identities_channel.cpp"
+  "org_identity_files.cpp"
   "presence.cpp"
+  "secret_clipboard.cpp"
+  "secret_clipboard_channel.cpp"
   "setup_channel.cpp"
   "sight_channel.cpp"
+  "title_bar.cpp"
   "toast_activator.cpp"
   "utils.cpp"
   "video_opener.cpp"
@@ -78,7 +88,8 @@ target_compile_definitions(${BINARY_NAME} PRIVATE
 target_link_libraries(${BINARY_NAME} PRIVATE flutter flutter_wrapper_app claktory_core)
 target_link_libraries(${BINARY_NAME} PRIVATE
   "dwmapi.lib" "crypt32.lib" "shell32.lib" "ole32.lib" "advapi32.lib" "uuid.lib" "iphlpapi.lib"
-  "runtimeobject.lib" "wtsapi32.lib" "propsys.lib")
+  "runtimeobject.lib" "wtsapi32.lib" "propsys.lib" "ws2_32.lib" "winhttp.lib"
+  "bcrypt.lib")
 target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
 
 # Run the Flutter tool portions of the build. This must not be removed.
@@ -92,6 +103,9 @@ add_executable(windows_smoke EXCLUDE_FROM_ALL
   "../test/windows_smoke.cpp"
   "app_paths.cpp"
   "file_store.cpp"
+  "secret_clipboard.cpp"
+  "google_loopback.cpp"
+  "org_identity_files.cpp"
   "utils.cpp"
   "video_opener.cpp"
 )
@@ -100,4 +114,4 @@ target_compile_definitions(windows_smoke PRIVATE
   "CLAKTORY_FLAVOR_REAL=0" "CLAKTORY_FLAVOR_DEV=0" "NOMINMAX"
   "_WIN32_WINNT=0x0A00" "WINVER=0x0A00" "NTDDI_VERSION=0x0A00000B")
 target_include_directories(windows_smoke PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_SOURCE_DIR}")
-target_link_libraries(windows_smoke PRIVATE flutter claktory_core "crypt32.lib")
+target_link_libraries(windows_smoke PRIVATE flutter claktory_core "crypt32.lib" "ws2_32.lib")

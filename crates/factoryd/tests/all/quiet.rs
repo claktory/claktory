@@ -9,7 +9,6 @@ use rusqlite::Connection;
 use crate::common::{Client, Scripted, View, apply_request, create_agent, create_project, send_message, start_with, temp_dir};
 use crate::pipes::{call, idle, select};
 use factory_protocol::v1::{self, entry::Kind};
-use factoryd::pipes;
 
 /// Site with Bo and Max; Max has a conversation.
 async fn setup() -> (std::path::PathBuf, std::sync::Arc<factoryd::Factory>, Client, View) {
@@ -108,13 +107,4 @@ async fn a_quiet_message_waits_for_the_next_wake_and_comes_with_it() {
     .map(|events| events.first().expect("delivered").quiet)
     .collect();
     assert_eq!(quiet, [true, false]);
-}
-
-#[tokio::test]
-async fn a_quiet_message_from_a_marked_sender_marks_no_one() {
-    let (_dir, factory, mut client, mut view) = setup().await;
-    pipes::taint_for_test(&factory, "bo", "browser:https://example.com");
-    let sent = call(&mut client, &mut view, "bo", "agents_send", r#"{"to": "max", "text": "From the page.", "quiet": true}"#).await;
-    assert!(sent.starts_with("Sent quietly to Max"), "{sent}");
-    assert_eq!(pipes::taint_of_for_test(&factory, "max"), "{}");
 }

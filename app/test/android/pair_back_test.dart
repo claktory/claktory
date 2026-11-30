@@ -109,7 +109,7 @@ void main() {
     });
   });
 
-  for (final way in ['Paste code instead', 'Sign in with your email']) {
+  for (final way in ['Scan or paste a code', 'Sign in with your email']) {
     testWidgets('Back from $way goes to the first screen, then leaves', (
       tester,
     ) async {

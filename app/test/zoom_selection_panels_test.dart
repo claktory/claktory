@@ -141,7 +141,7 @@ void main() {
       expect(got.trimRight(), endsWith('finish${mid - 1}'));
     }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
-    testWidgets('the Checklist panel scrolled up: a drag selects what is '
+    testWidgets('the Checklist panel scrolled down: a drag selects what is '
         'under the pointer (zoom $zoom)', (tester) async {
       final copied = watchClipboard(tester);
       final harness = Harness(workspace(openPanel: 'checklist'));
@@ -168,9 +168,9 @@ void main() {
       );
       await pumpFrames(tester);
       await settle(tester);
-      // It follows its end: back up through it.
+      // It opens at the top: down into it.
       final list = _scrolling(tester);
-      list.position.jumpTo(list.position.pixels - 900);
+      list.position.jumpTo(list.position.pixels + 900);
       await settle(tester);
       final shown = _shown(tester, list, 'start', 60);
       expect(shown.length, greaterThan(3));

@@ -21,6 +21,7 @@ impl Factory {
     /// The agent's current run, started now if it isn't in one.
     pub(crate) fn begin_run(&self, id: &str, runtime: &mut Runtime) -> Option<i64> {
         if runtime.run.is_none() {
+            runtime.cross_reads = Default::default();
             runtime.origin = None;
             match self.store.start_run(id, VERSION) {
                 Ok(run) => {

@@ -138,7 +138,7 @@ const FORM: &str = "data:text/html,<title>form</title><input id=x style='positio
 fn a_macs_runner_shows_the_page_in_front_and_takes_the_persons_input() {
     let Some(chrome) = chrome() else { return };
     let mut runner = Runner::start(&chrome);
-    let start = Control::Start { profile: "macrunner".into(), mode: Mode::Driven, url: None, width: 1024, height: 768, time_zone: None, languages: Vec::new() };
+    let start = Control::Start { profile: "macrunner".into(), mode: Mode::Driven, url: None, width: 1024, height: 768, time_zone: None, languages: Vec::new(), screen: None };
     runner.control(&start);
     let Report::Ready { wire: version, chrome: said, mode, .. } = runner.report(|report| matches!(report, Report::Ready { .. })) else { unreachable!() };
     assert_eq!((version, mode), (wire::VERSION, Mode::Driven));

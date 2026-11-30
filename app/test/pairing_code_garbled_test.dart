@@ -6,6 +6,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'harness.dart';
+import 'pair_start.dart' show pastPairStart;
 
 /// A garbled paste or link (a broken %-escape, which decoding the query
 /// throws on) is not a code: it says so, rather than taking the form away.
@@ -39,10 +40,7 @@ void main() {
     harness.camera.state = CameraAccess.granted;
     await harness.show(tester, size: const Size(393, 852));
     await pumpFrames(tester);
-    await tester.ensureVisible(find.text('Paste code instead'));
-    await pumpFrames(tester);
-    await tester.tap(find.text('Paste code instead'));
-    await pumpFrames(tester);
+    await pastPairStart(tester, paste: true);
     await tester.enterText(find.byType(EditableText), garbled.first);
     await pumpFrames(tester);
     expect(tester.takeException(), isNull);

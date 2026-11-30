@@ -593,3 +593,19 @@ async fn a_question_with_choices_is_answered_by_picking_one() {
     let record = history.records.iter().find(|record| record.title == "When do we ship?").expect("in History");
     assert_eq!((record.choice.as_str(), record.reply.as_str()), ("Wait for QA", "The phone checks matter most."));
 }
+
+/// Approving a question changes nothing, so the Windows app's token may;
+/// a card Claktory doesn't keep any more is approved by no one but the
+/// person, whatever its entry shows.
+#[tokio::test]
+async fn the_windows_app_approves_a_question_but_never_a_card_it_cant_read() {
+    let dir = temp_dir();
+    let (factory, mut client, mut view) = setup(&dir).await;
+    let (_, card) = ask(&mut client, &mut view, "Ship it?", false).await;
+    let (seq, asked) = card.expect("a card");
+    assert!(factoryd::authority::local_may_for_tests(&factory, &answer(seq, false, "")));
+    let db = rusqlite::Connection::open(dir.join("home/factory.db")).expect("factory.db");
+    db.execute("DELETE FROM asks WHERE id = ?1", [asked.id.parse::<i64>().expect("an id")]).expect("delete");
+    assert!(!factoryd::authority::local_may_for_tests(&factory, &answer(seq, false, "")));
+    assert!(factoryd::authority::local_may_for_tests(&factory, &answer(seq, true, "")), "dismissing stays open");
+}

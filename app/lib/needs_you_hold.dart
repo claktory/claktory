@@ -21,8 +21,9 @@ import 'mobile/platform_policy.dart';
 /// top of the view where it is when what's above it changes height: the
 /// offset moves by as much before anything is painted. Where the rows
 /// can't scroll that far (a short list at its top), it makes the room
-/// below, for as long as the offset needs it. [rows] gives each row's box
-/// by its key, to tell which one is at the top.
+/// below, for as long as the offset needs it, never more: scrolling on
+/// past the rows finds their end. [rows] gives each row's box by its key,
+/// to tell which one is at the top.
 class HeldBox extends SingleChildRenderObjectWidget {
   const HeldBox({
     super.key,
@@ -30,6 +31,7 @@ class HeldBox extends SingleChildRenderObjectWidget {
     this.movedUp,
     this.onPushedAbove,
     this.holdsAtTop = true,
+    this.makesRoom = true,
     super.child,
   });
 
@@ -50,12 +52,18 @@ class HeldBox extends SingleChildRenderObjectWidget {
   /// the top rows stay in view (focus mode's queue, beside its stage).
   final bool holdsAtTop;
 
+  /// Whether it makes room below the rows to hold them. False (a list as
+  /// tall as its rows, such as the chip's drop-down): it holds them only as
+  /// far as they scroll, so the list never grows past its rows.
+  final bool makesRoom;
+
   @override
   RenderHeldBox createRenderObject(BuildContext context) => RenderHeldBox(
     rows: rows,
     movedUp: movedUp,
     onPushedAbove: onPushedAbove,
     holdsAtTop: holdsAtTop,
+    makesRoom: makesRoom,
   );
 
   @override
@@ -64,7 +72,8 @@ class HeldBox extends SingleChildRenderObjectWidget {
       ..rows = rows
       ..movedUp = movedUp
       ..onPushedAbove = onPushedAbove
-      ..holdsAtTop = holdsAtTop;
+      ..holdsAtTop = holdsAtTop
+      ..makesRoom = makesRoom;
   }
 }
 
@@ -74,12 +83,14 @@ class RenderHeldBox extends RenderSliverSingleBoxAdapter {
     this.movedUp,
     this.onPushedAbove,
     this.holdsAtTop = true,
+    this.makesRoom = true,
   });
 
   Map<String, RenderBox> Function() rows;
   Set<String> Function()? movedUp;
   void Function(List<String> keys)? onPushedAbove;
   bool holdsAtTop;
+  bool makesRoom;
 
   /// The rows in view as last laid out, top first, and where each was in
   /// the box.
@@ -177,7 +188,12 @@ class RenderHeldBox extends RenderSliverSingleBoxAdapter {
       for (final MapEntry(:key, value: box) in boxes.entries)
         if (box.attached && box.hasSize && _inside(box)) key: _top(box),
     };
-    final correction = _correction(now, offset);
+    var correction = _correction(now, offset);
+    if (!makesRoom) {
+      // No further than the rows scroll.
+      final end = math.max(0.0, extent - constraints.viewportMainAxisExtent);
+      correction = correction.clamp(-offset, math.max(0.0, end - offset));
+    }
     if (correction.abs() > 0.5) {
       // Laid out again at the offset that holds them, where these are
       // the rows in view as they were.
@@ -185,12 +201,14 @@ class RenderHeldBox extends RenderSliverSingleBoxAdapter {
         for (final (key, _) in _inView)
           if (now[key] case final at?) (key, at),
       ];
-      _room = _roomFor(offset + correction, extent);
+      _room = makesRoom ? _roomFor(offset + correction, extent) : 0;
       geometry = SliverGeometry(scrollOffsetCorrection: correction);
       return;
     }
 
-    _room = offset <= 0 ? 0 : _roomFor(offset, extent);
+    // What a hold made, shrinking as the view goes back up and never
+    // growing again.
+    _room = offset <= 0 ? 0 : math.min(_room, _roomFor(offset, extent));
     final total = extent + _room;
     final painted = calculatePaintOffset(constraints, from: 0, to: total);
     geometry = SliverGeometry(
@@ -219,13 +237,10 @@ class RenderHeldBox extends RenderSliverSingleBoxAdapter {
     _known = now.keys.toSet();
   }
 
-  /// The room past the rows that lets the view sit at [offset].
+  /// The room past the rows that lets the view sit at [offset], this
+  /// sliver's own scroll offset (what's before it already left out).
   double _roomFor(double offset, double extent) {
-    final room =
-        offset +
-        constraints.viewportMainAxisExtent -
-        constraints.precedingScrollExtent -
-        extent;
+    final room = offset + constraints.viewportMainAxisExtent - extent;
     return room > 0 ? room : 0;
   }
 }

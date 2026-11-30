@@ -29,8 +29,10 @@ pub(crate) mod import;
 pub mod logins;
 pub mod memory;
 pub(crate) mod org_key;
+pub mod org_share;
 pub(crate) mod recovery;
 pub(crate) mod requests;
+pub(crate) mod retired;
 pub(crate) mod runner_key;
 pub(crate) mod saved;
 pub(crate) mod signins;
@@ -1080,6 +1082,9 @@ impl Vault {
     pub(crate) fn new_recovery_key(&self) -> Result<String, VaultError> {
         let mut inner = self.lock();
         let vmk = Self::open_vmk(&inner)?;
+        if account::organizations(Self::db(&inner)?)? {
+            return Err(account::organizations_own());
+        }
         let (text, protector) = Self::recovery_protector(&inner.vault_id, vmk);
         let db = Self::db(&inner)?;
         Self::save_protector(db, &protector)?;
@@ -1141,7 +1146,9 @@ impl Vault {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
                 _ => {}
             }
-        } else {
+        } else if !account::organizations(Self::db(&inner)?)? {
+            // The organization's protector opens it by itself: a key on disk
+            // would open it without the organization.
             let protector = self.auto_protector(&inner.vault_id, &vmk)?;
             Self::save_protector(Self::db(&inner)?, &protector)?;
         }
@@ -1174,6 +1181,8 @@ impl Vault {
         let dek = crypto::new_key();
         let version = version.to_string();
         let sealed_dek = crypto::seal(vmk, dek.as_slice(), &dek_aad(vault_id, id, &version, ask));
+        // What it had before stays hidden a while.
+        retired::secret(db, vault_id, vmk, id);
         db.execute("DELETE FROM variables WHERE secret = ?1", [id])?;
         let has_sites = db
             .query_row("SELECT sites FROM secrets WHERE id = ?1", [id], |row| row.get::<_, String>(0))
@@ -1266,11 +1275,17 @@ impl Vault {
     /// its name and the agents it was granted to.
     pub(crate) fn delete_secret(&self, id: &str) -> Result<(String, Vec<String>), VaultError> {
         let mut inner = self.lock();
+        // Locked, no value of it is hidden now to keep hidden.
+        let vmk = Self::open_vmk(&inner).ok().map(|vmk| Zeroizing::new(*vmk));
+        let vault_id = inner.vault_id.clone();
         let Some(db) = inner.db.as_mut() else { return Err(VaultError::NoVault) };
         let transaction = db.transaction()?;
         let (id, name) = Self::secret_id(&transaction, id)?;
         if Self::kind_of(&transaction, &id)? == connections::KIND_CONNECTION {
             return Err(VaultError::Invalid(format!("To remove {name}, disconnect it.")));
+        }
+        if let Some(vmk) = &vmk {
+            retired::secret(&transaction, &vault_id, vmk, &id);
         }
         let agents = query(&transaction, "SELECT agent FROM grants WHERE secret = ?1 ORDER BY granted", [&id], |row| row.get(0))?;
         for table in ["variables", "grants"] {
@@ -1444,6 +1459,31 @@ impl Vault {
         let values = Self::values_of(db, &inner.vault_id, vmk, &id)?;
         Self::log(db, &id, &name, "reveal", "", "", device)?;
         Ok((id, values))
+    }
+
+    /// The value of secret `id`'s `variable`, for Claktory to sign in to
+    /// a model provider with, as the person approved on an agent's request
+    /// (`crate::provider_requests`): never a file's or a binary value, nor
+    /// a website login's. Logged as a sign-in, with the agent that asked
+    /// and `detail` (where, and on which device).
+    pub(crate) fn sign_in_value(&self, id: &str, variable: &str, agent: &str, detail: &str) -> Result<Zeroizing<String>, VaultError> {
+        let inner = self.lock();
+        let vmk = Self::open_vmk(&inner)?;
+        let db = Self::db(&inner)?;
+        let found: Option<(String, String)> =
+            db.query_row("SELECT name, sites FROM secrets WHERE id = ?1", [id], crate::store::row2).optional()?;
+        let (name, sites) = found.ok_or_else(|| VaultError::NoSecret(id.to_owned()))?;
+        let refused = || VaultError::Invalid(format!("The secret {name} holds no key to sign in with."));
+        if !sites.is_empty() {
+            return Err(refused());
+        }
+        let value = Self::values_of(db, &inner.vault_id, vmk, id)?
+            .into_iter()
+            .find(|value| value.variable == variable && !value.binary && !value.file)
+            .map(|value| value.value)
+            .ok_or_else(refused)?;
+        Self::log(db, id, &name, "sign_in", agent, "", detail)?;
+        Ok(value)
     }
 
     /// Who used secrets and how, newest first.
@@ -1699,6 +1739,34 @@ impl Vault {
         read().unwrap_or_else(|error| {
             tracing::warn!(%error, "could not read the secrets an agent was given");
             BTreeSet::new()
+        })
+    }
+
+    /// The secrets granted to `agent` for its commands that ask the person
+    /// each time it's used, not a website's login: each one's name and when
+    /// it was granted. Empty while the vault is locked.
+    pub(crate) fn asking_grants(&self, agent: &str) -> Vec<(String, i64)> {
+        let inner = self.lock();
+        let Ok(key) = Self::grant_key(&inner) else { return Vec::new() };
+        let read = || -> Result<Vec<(String, i64)>, VaultError> {
+            let rows: Vec<(String, String, i64)> = crate::store::query(
+                Self::db(&inner)?,
+                "SELECT secrets.id, secrets.name, grants.granted FROM grants JOIN secrets ON secrets.id = grants.secret
+                 WHERE grants.agent = ?1 AND secrets.ask = 1 AND secrets.sites = ''",
+                [agent],
+                crate::store::row3,
+            )?;
+            let mut asking = Vec::new();
+            for (id, name, granted) in rows {
+                if Self::is_granted(&inner, &key, &id, agent)? {
+                    asking.push((name, granted));
+                }
+            }
+            Ok(asking)
+        };
+        read().unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read the secrets an agent was given");
+            Vec::new()
         })
     }
 
@@ -2017,11 +2085,17 @@ impl Vault {
                 });
             }
         }
+        // And the values they had before, a while.
+        let retired = retired::hidden(db, &inner.vault_id, vmk).unwrap_or_else(|error| {
+            tracing::error!(%error, "could not read the values kept hidden after a change");
+            Vec::new()
+        });
         let shared = same_values(&owners, &variables);
         if shared != inner.shared {
             inner.shared = shared;
             inner.state = None;
         }
+        variables.extend(retired);
         Ok(variables)
     }
 

@@ -15,14 +15,16 @@ async fn keeping_the_mac_awake_is_on_for_a_desktop_asked_for_a_laptop_and_the_an
     let (mut client, workspace, _) = Client::connect(addr).await;
     let mut view = View { workspace, ..View::default() };
     let first = keep_awake(&view);
-    assert_eq!(first.available, cfg!(target_os = "macos"));
+    // A Mac, or Linux whose systemd lets Claktory hold sleep off.
+    assert!(!first.available || cfg!(any(target_os = "macos", target_os = "linux")), "{first:?}");
     // A desktop is on by default; a laptop waits for the person's yes.
     assert_eq!(first.on, first.available && !first.laptop, "{first:?}");
     assert!(!first.answered && !first.holding && !first.ask, "{first:?}");
 
     let yes = apply_request(&mut client, &mut view, Request::SetKeepAwake(v1::SetKeepAwake { on: true })).await;
-    if !cfg!(target_os = "macos") {
-        assert!(matches!(yes, Body::Error(ref error) if error.message == "Claktory can keep only a Mac awake."), "{yes:?}");
+    if !first.available {
+        let refused = "Claktory can't keep this computer awake: it needs a Mac, or Linux with systemd that lets it.";
+        assert!(matches!(yes, Body::Error(ref error) if error.message == refused), "{yes:?}");
         return;
     }
     assert!(matches!(yes, Body::Ack(_)), "{yes:?}");
@@ -120,11 +122,13 @@ async fn the_lid_is_kept_from_sleeping_the_mac_only_while_agents_work_and_it_is_
     apply_request(&mut client, &mut view, Request::StopAgent(v1::StopAgent { agent_id: "ops".into() })).await;
 }
 
-/// #371 (Fugo, 23585): turning it on is taken only from a connection
-/// authenticated as this Mac's own app (over its socket; the
-/// tests' person token stands for it); a paired device is refused even from
-/// this machine's address, and may turn it off; an agent's command, with
-/// the tool token, is refused it.
+/// On a Mac, turning it on is taken only from a connection authenticated
+/// as this Mac's own app (over its socket; the tests' person token stands
+/// for it): a closed laptop kept awake in a bag is a matter of safety. A
+/// paired device is refused even from this machine's address, and may turn
+/// it off. Elsewhere (Linux) a headless machine has no app of its own, so
+/// any of the person's devices may, and the thermal trip points let go.
+/// An agent's command, with the tool token, is refused it everywhere.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_this_macs_own_app_turns_the_lid_closed_setting_on_over_either_way_in() {
     let dir = temp_dir();
@@ -136,11 +140,13 @@ async fn only_this_macs_own_app_turns_the_lid_closed_setting_on_over_either_way_
     let mut view = View { workspace, ..View::default() };
     assert!(keep_awake(&view).lid_closed_available, "the helper makes it available");
 
-    // A paired device: refused on, even though it connects from this machine.
+    // A paired device: on a Mac, refused on, even though it connects from
+    // this machine; elsewhere, taken.
     let (mut phone, _) = crate::remote::another_device(addr, "Phone").await;
     match phone.request(lid(true)).await.body {
-        Body::Error(error) => assert_eq!(error.message, "Turn it on from the Mac."),
-        other => panic!("expected the refusal, got {other:?}"),
+        Body::Error(error) if cfg!(target_os = "macos") => assert_eq!(error.message, "Turn it on from the Mac."),
+        Body::Ack(_) if !cfg!(target_os = "macos") => {}
+        other => panic!("expected the Mac's refusal or Linux's yes, got {other:?}"),
     }
 
     // The Mac app: on.

@@ -7,7 +7,7 @@ publish.workspace = true
 description = "Where an iroh endpoint publishes and looks up where it can be reached: n0's public lookup, none, or a pkarr relay at a URL, each request to it signed with the endpoint's key when asked."
 
 [dependencies]
-base64 = "0.23"
+claktory-link = { path = "../claktory-link" }
 iroh = { version = "=1.5.0", default-features = false, features = ["tls-ring"] }
 iroh-dns = { version = "=1.5.0", default-features = false }
 n0-future = "0.3"
@@ -23,6 +23,7 @@ url = "2"
 stand-in = ["tokio/net", "tokio/io-util"]
 
 [dev-dependencies]
+base64 = "0.23"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde_json = "1"
 tokio = { version = "1", features = ["sync", "time", "rt", "macros", "net", "io-util"] }

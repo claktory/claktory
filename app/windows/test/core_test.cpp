@@ -3,17 +3,23 @@
 // prints what failed, and the exit status counts failures. Builds anywhere
 // with a C++17 compiler (README.md says how).
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <memory>
+#include <optional>
 #include <string>
+#include <vector>
 
 #include "core/connection_store.h"
+#include "core/google_auth.h"
 #include "core/json.h"
+#include "core/caption.h"
 #include "core/command_line.h"
 #include "core/launcher_plan.h"
 #include "core/links.h"
 #include "core/media.h"
+#include "core/org_identities.h"
 #include "core/window_geometry.h"
 
 using claktory::ConnectionStore;
@@ -313,6 +319,53 @@ void SavedFrameMustStillBeOnAScreen() {
   CHECK(claktory::FrameStillFits(Rect{2000, 100, 3200, 900}, screens, 1.0));
 }
 
+// ---- The title bar drawn into the window ----
+
+void CaptionButtonsWinOverTheTopEdge() {
+  using claktory::CaptionHit;
+  using claktory::HitInClient;
+  // A 1000 px wide client area, an 8 px top edge, and the buttons at the
+  // top right, 46 x 32 each.
+  claktory::CaptionButtons buttons{Rect{862, 0, 908, 32}, Rect{908, 0, 954, 32},
+                                   Rect{954, 0, 1000, 32}};
+  CHECK(HitInClient(930, 2, 1000, 8, buttons) == CaptionHit::kMaximize);
+  CHECK(HitInClient(999, 0, 1000, 8, buttons) == CaptionHit::kClose);
+  CHECK(HitInClient(862, 31, 1000, 8, buttons) == CaptionHit::kMinimize);
+  // Just past them, the app's own.
+  CHECK(HitInClient(861, 20, 1000, 8, buttons) == CaptionHit::kClient);
+  CHECK(HitInClient(930, 32, 1000, 8, buttons) == CaptionHit::kClient);
+  // Elsewhere along the top, the edge resizes, its corners diagonally.
+  CHECK(HitInClient(400, 7, 1000, 8, buttons) == CaptionHit::kTop);
+  CHECK(HitInClient(3, 3, 1000, 8, buttons) == CaptionHit::kTopLeft);
+  CHECK(HitInClient(400, 8, 1000, 8, buttons) == CaptionHit::kClient);
+  // Maximized there's no edge; before the app says where its buttons are,
+  // there are none.
+  CHECK(HitInClient(400, 0, 1000, 0, buttons) == CaptionHit::kClient);
+  CHECK(HitInClient(930, 2, 1000, 8, std::nullopt) == CaptionHit::kTop);
+  CHECK(HitInClient(995, 2, 1000, 8, std::nullopt) == CaptionHit::kTopRight);
+}
+
+void ACaptionButtonActsOnlyReleasedWhereItWentDown() {
+  using claktory::CaptionButton;
+  claktory::CaptionPointer pointer;
+  CHECK(pointer.Move(CaptionButton::kMaximize));
+  CHECK(!pointer.Move(CaptionButton::kMaximize));
+  CHECK(pointer.Press(CaptionButton::kMaximize));
+  CHECK(pointer.Release(CaptionButton::kMaximize) == CaptionButton::kMaximize);
+  CHECK(!pointer.pressed().has_value());
+  // Pressed on Close, released on Minimize: nothing.
+  pointer.Press(CaptionButton::kClose);
+  CHECK(!pointer.Release(CaptionButton::kMinimize).has_value());
+  CHECK(pointer.hovered() == CaptionButton::kMinimize);
+  // Pressed, then the pointer left the window: nothing, and nothing shows.
+  pointer.Press(CaptionButton::kClose);
+  CHECK(pointer.Leave());
+  CHECK(!pointer.hovered().has_value() && !pointer.pressed().has_value());
+  CHECK(!pointer.Release(CaptionButton::kClose).has_value());
+  CHECK(pointer.Leave());
+  CHECK(!pointer.Leave());
+}
+
 // ---- the launcher's rules ----
 
 void LauncherVersionsAreDigitsAndDots() {
@@ -492,6 +545,199 @@ void OnlyALocalVideoIsOpenedElsewhere() {
   CHECK(!IsVideoToOpen(""));
 }
 
+// ---- Sign in with Google ----
+
+std::string Hex(const std::array<uint8_t, 32>& digest) {
+  static const char kDigits[] = "0123456789abcdef";
+  std::string out;
+  for (uint8_t byte : digest) {
+    out.push_back(kDigits[byte >> 4]);
+    out.push_back(kDigits[byte & 15]);
+  }
+  return out;
+}
+
+void Sha256MatchesItsStandard() {
+  using claktory::Sha256;
+  CHECK(Hex(Sha256("")) ==
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  CHECK(Hex(Sha256("abc")) ==
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  CHECK(Hex(Sha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")) ==
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+  CHECK(Hex(Sha256(std::string(1000, 'a'))) ==
+        "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3");
+}
+
+// RFC 7636's example: these bytes, their verifier and its S256 challenge.
+const std::vector<uint8_t> kRfcVerifierBytes = {
+    116, 24,  223, 180, 151, 153, 224, 37,  79,  250, 96,
+    125, 216, 173, 187, 186, 22,  212, 37,  77,  105, 214,
+    191, 240, 91,  88,  5,   88,  83,  132, 141, 121};
+const std::vector<uint8_t> kStateBytes(32, 7);
+
+std::optional<claktory::GoogleAuthRequest> TestRequest(
+    const std::string& authorize = claktory::kGoogleAuthorize,
+    const std::string& token = claktory::kGoogleToken, bool test_build = false,
+    const std::string& secret = "") {
+  return claktory::GoogleAuthRequest::Make(
+      "123-abc.apps.googleusercontent.com", authorize, token, "bm9uY2U",
+      "me@acme.com", secret, kRfcVerifierBytes, kStateBytes, 5555, test_build);
+}
+
+void GoogleSignInGoesOnlyToGoogleInARelease() {
+  using claktory::GoogleAuthRequest;
+  CHECK(TestRequest().has_value());
+  CHECK(!TestRequest("https://accounts.google.com.evil.example/auth").has_value());
+  CHECK(!TestRequest(claktory::kGoogleAuthorize, "https://evil.example/token")
+             .has_value());
+  // A test build also reaches a stand-in issuer on this PC, or any https
+  // page; never plain http elsewhere, or a page with a user name in it.
+  CHECK(!TestRequest("http://127.0.0.1:19050/authorize",
+                     "http://127.0.0.1:19050/token")
+             .has_value());
+  CHECK(TestRequest("http://127.0.0.1:19050/authorize",
+                    "http://127.0.0.1:19050/token", true)
+            .has_value());
+  CHECK(!TestRequest("http://qa.example/authorize", "http://qa.example/token",
+                     true)
+             .has_value());
+  CHECK(!TestRequest("https://google.com@evil.example/auth",
+                     "https://evil.example/token", true)
+             .has_value());
+  // No random bytes to be had: no sign-in, rather than a guessable one.
+  CHECK(!GoogleAuthRequest::Make("id", claktory::kGoogleAuthorize,
+                                 claktory::kGoogleToken, "bm9uY2U", "", "", {},
+                                 kStateBytes, 5555, false)
+             .has_value());
+  CHECK(!GoogleAuthRequest::Make("id", claktory::kGoogleAuthorize,
+                                 claktory::kGoogleToken, "bm9uY2U", "", "",
+                                 kRfcVerifierBytes, std::vector<uint8_t>(31),
+                                 5555, false)
+             .has_value());
+  CHECK(!GoogleAuthRequest::Make("id&scope=all", claktory::kGoogleAuthorize,
+                                 claktory::kGoogleToken, "bm9uY2U", "", "",
+                                 kRfcVerifierBytes, kStateBytes, 5555, false)
+             .has_value());
+  CHECK(!GoogleAuthRequest::Make("id", claktory::kGoogleAuthorize,
+                                 claktory::kGoogleToken, "", "", "",
+                                 kRfcVerifierBytes, kStateBytes, 5555, false)
+             .has_value());
+  CHECK(!GoogleAuthRequest::Make("id", claktory::kGoogleAuthorize,
+                                 claktory::kGoogleToken, "bm9uY2U", "", "",
+                                 kRfcVerifierBytes, kStateBytes, 0, false)
+             .has_value());
+}
+
+void GoogleSignInAsksForTheLeast() {
+  std::optional<claktory::GoogleAuthRequest> request = TestRequest();
+  CHECK(request.has_value());
+  if (!request) return;
+  CHECK(request->verifier == "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk");
+  CHECK(request->Challenge() == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+  CHECK(request->redirect == "http://127.0.0.1:5555/oauth2redirect");
+  std::string url = request->Url();
+  CHECK(url.rfind(std::string(claktory::kGoogleAuthorize) + "?", 0) == 0);
+  CHECK(url.find("&scope=openid%20email&") != std::string::npos);
+  CHECK(url.find("&prompt=select_account") != std::string::npos);
+  CHECK(url.find("&code_challenge_method=S256&") != std::string::npos);
+  CHECK(url.find(
+            "&redirect_uri=http%3A%2F%2F127.0.0.1%3A5555%2Foauth2redirect&") !=
+        std::string::npos);
+  CHECK(url.find("&login_hint=me%40acme.com") != std::string::npos);
+  CHECK(url.find("&state=" + request->state + "&") != std::string::npos);
+  CHECK(url.find("access_type") == std::string::npos);
+  CHECK(url.find(request->verifier) == std::string::npos);
+  std::string body = request->ExchangeBody("4/a b");
+  CHECK(body ==
+        "code=4%2Fa%20b&client_id=123-abc.apps.googleusercontent.com"
+        "&redirect_uri=http%3A%2F%2F127.0.0.1%3A5555%2Foauth2redirect"
+        "&grant_type=authorization_code"
+        "&code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk");
+  std::optional<claktory::GoogleAuthRequest> with_secret =
+      TestRequest(claktory::kGoogleAuthorize, claktory::kGoogleToken, false,
+                  "GOCSPX-public");
+  CHECK(with_secret.has_value() &&
+        with_secret->ExchangeBody("c").find("&client_secret=GOCSPX-public&") !=
+            std::string::npos);
+}
+
+void OnlyThisSignInsAnswerEndsTheWait() {
+  using Kind = claktory::GoogleCallback::Kind;
+  using claktory::ReadGoogleCallback;
+  std::optional<claktory::GoogleAuthRequest> request = TestRequest();
+  if (!request) return;
+  const std::string state = request->state;
+  auto head = [](const std::string& line) {
+    return line + "\r\nHost: 127.0.0.1:5555\r\n\r\n";
+  };
+  auto kind = [&](const std::string& line) {
+    return ReadGoogleCallback(*request, head(line)).kind;
+  };
+  // Strays: answered 400, and the wait goes on.
+  CHECK(kind("GET /favicon.ico HTTP/1.1") == Kind::kStray);
+  CHECK(kind("GET /oauth2redirect?code=x&state=other HTTP/1.1") == Kind::kStray);
+  CHECK(kind("GET /oauth2redirect?code=x HTTP/1.1") == Kind::kStray);
+  CHECK(kind("GET /?code=x&state=" + state + " HTTP/1.1") == Kind::kStray);
+  CHECK(kind("POST /oauth2redirect?code=x&state=" + state + " HTTP/1.1") ==
+        Kind::kStray);
+  CHECK(kind("GET /oauth2redirect?code=x&state=" + state + "&state=" + state +
+             " HTTP/1.1") == Kind::kStray);
+  CHECK(kind("GET /oauth2redirect?code=x&state=" + state + "%zz HTTP/1.1") ==
+        Kind::kStray);
+  CHECK(kind("garbage") == Kind::kStray);
+  CHECK(kind("") == Kind::kStray);
+  // This sign-in's answers.
+  claktory::GoogleCallback code = ReadGoogleCallback(
+      *request, head("GET /oauth2redirect?state=" + state +
+                     "&code=4%2F0Ab&scope=email HTTP/1.1"));
+  CHECK(code.kind == Kind::kCode && code.value == "4/0Ab");
+  CHECK(kind("GET /oauth2redirect?error=access_denied&state=" + state +
+             " HTTP/1.1") == Kind::kDeclined);
+  claktory::GoogleCallback failed = ReadGoogleCallback(
+      *request, head("GET /oauth2redirect?error=%3Cb%3Eserver_error&state=" +
+                     state + " HTTP/1.1"));
+  CHECK(failed.kind == Kind::kFailed &&
+        failed.value == "Google said bserver_error.");
+  CHECK(kind("GET /oauth2redirect?state=" + state + "&code= HTTP/1.1") ==
+        Kind::kFailed);
+  // The page says only that.
+  std::string page = claktory::GoogleAnswerPage();
+  CHECK(page.rfind("HTTP/1.1 200 OK\r\n", 0) == 0);
+  CHECK(page.find("You can go back to Claktory.") != std::string::npos);
+  CHECK(page.find("Location") == std::string::npos);
+  CHECK(claktory::GoogleStrayPage().rfind("HTTP/1.1 400 ", 0) == 0);
+}
+
+void OnlyTheIdTokenComesBack() {
+  using claktory::ReadGoogleTokenAnswer;
+  claktory::GoogleTokenAnswer ok = ReadGoogleTokenAnswer(
+      200, R"({"access_token":"ya29","id_token":"eyJ.x.y","expires_in":3599})");
+  CHECK(ok.ok && ok.value == "eyJ.x.y");
+  claktory::GoogleTokenAnswer refused = ReadGoogleTokenAnswer(
+      400, R"({"error":"invalid_grant","error_description":"Bad Request"})");
+  CHECK(!refused.ok && refused.value == "Google refused the sign-in: Bad Request");
+  claktory::GoogleTokenAnswer odd = ReadGoogleTokenAnswer(502, "<html>");
+  CHECK(!odd.ok && odd.value == "Google's sign-in answered 502.");
+  claktory::GoogleTokenAnswer none =
+      ReadGoogleTokenAnswer(200, R"({"access_token":"ya29"})");
+  CHECK(!none.ok && none.value.find("ya29") == std::string::npos);
+}
+
+void OrgIdentitiesArePlainFileNames() {
+  using claktory::IsOrgIdentityName;
+  CHECK(IsOrgIdentityName("index"));
+  CHECK(IsOrgIdentityName("org-0123456789abcdef0123456789ab"));
+  CHECK(!IsOrgIdentityName(""));
+  CHECK(!IsOrgIdentityName("org-0123456789abcdef0123456789abc"));
+  CHECK(!IsOrgIdentityName("..\\connections"));
+  CHECK(!IsOrgIdentityName("org.dpapi"));
+  CHECK(!IsOrgIdentityName("Index"));
+  CHECK(!IsOrgIdentityName("con:x"));
+  CHECK(claktory::OrgIdentityEntropy("index") !=
+        claktory::OrgIdentityEntropy("org-1"));
+}
+
 }  // namespace
 
 int main() {
@@ -510,6 +756,8 @@ int main() {
   DefaultFrameIsCenteredAndCapped();
   SavedFrameRoundTrips();
   SavedFrameMustStillBeOnAScreen();
+  CaptionButtonsWinOverTheTopEdge();
+  ACaptionButtonActsOnlyReleasedWhereItWentDown();
   LauncherVersionsAreDigitsAndDots();
   LauncherReadsOnlyAVersionFromItsPointer();
   LauncherCountsOnlyAFailedExitAsFailing();
@@ -520,6 +768,12 @@ int main() {
   OnlyTheAppsLinksAreTaken();
   AStartFromALinkCarriesNothingElse();
   OnlyALocalVideoIsOpenedElsewhere();
+  Sha256MatchesItsStandard();
+  GoogleSignInGoesOnlyToGoogleInARelease();
+  GoogleSignInAsksForTheLeast();
+  OnlyThisSignInsAnswerEndsTheWait();
+  OnlyTheIdTokenComesBack();
+  OrgIdentitiesArePlainFileNames();
   std::printf("%d checks, %d failed\n", checks, failures);
   return failures == 0 ? 0 : 1;
 }

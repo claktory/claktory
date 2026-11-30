@@ -47,7 +47,32 @@ pub enum Permission {
     AppCall,
     /// A piece of the organization's app.
     Org(OrgPiece, Access),
+    /// Rooms a Claktory hosts (`crate::rooms`).
+    Room(RoomAct),
 }
+
+/// What a room permission lets one do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RoomAct {
+    /// A room's messages and members; following it; marking it seen.
+    Read,
+    /// Posting to a room.
+    Post,
+    /// A room's name and members; deleting it.
+    Manage,
+    /// Opening a room of two (on the host).
+    Start,
+    /// Making a group room (on the host).
+    Create,
+}
+
+const ROOM_ACTS: [(RoomAct, &str); 5] = [
+    (RoomAct::Read, "room.read"),
+    (RoomAct::Post, "room.post"),
+    (RoomAct::Manage, "room.manage"),
+    (RoomAct::Start, "room.start"),
+    (RoomAct::Create, "room.create"),
+];
 
 /// The organization app's pieces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -107,6 +132,9 @@ impl Permission {
                 let piece = PIECES.iter().find(|(known, _)| *known == piece).map(|(_, name)| *name).unwrap_or_default();
                 format!("org.{piece}.{}", if access == Access::Read { "read" } else { "write" })
             }
+            Permission::Room(act) => {
+                ROOM_ACTS.iter().find(|(known, _)| *known == act).map(|(_, name)| (*name).to_owned()).unwrap_or_default()
+            }
             other => NAMED.iter().find(|(known, _)| *known == other).map(|(_, name)| (*name).to_owned()).unwrap_or_default(),
         }
     }
@@ -116,6 +144,9 @@ impl Permission {
     pub fn named(name: &str) -> Option<Permission> {
         if let Some((_, permission)) = NAMED.iter().map(|(permission, known)| (*known, *permission)).find(|(known, _)| *known == name) {
             return Some(permission);
+        }
+        if let Some((act, _)) = ROOM_ACTS.iter().find(|(_, known)| *known == name) {
+            return Some(Permission::Room(*act));
         }
         let (piece, access) = name.strip_prefix("org.")?.rsplit_once('.')?;
         let piece = PIECES.iter().find(|(_, known)| *known == piece)?.0;
@@ -148,14 +179,24 @@ pub enum Bundle {
     Admin,
     /// Only the message app.
     MessageAppOnly,
+    /// In a room: reading and posting (given on a room).
+    RoomMember,
+    /// Running a room: reading, posting, its name and members (given on a
+    /// room).
+    RoomAdmin,
+    /// Opening rooms of two (given on the host).
+    Chatter,
 }
 
-const BUNDLES: [(Bundle, &str); 5] = [
+const BUNDLES: [(Bundle, &str); 8] = [
     (Bundle::All, "all"),
     (Bundle::Owner, "owner"),
     (Bundle::Visitor, "visitor"),
     (Bundle::Admin, "admin"),
     (Bundle::MessageAppOnly, "message_app_only"),
+    (Bundle::RoomMember, "room_member"),
+    (Bundle::RoomAdmin, "room_admin"),
+    (Bundle::Chatter, "chatter"),
 ];
 
 impl Bundle {
@@ -170,13 +211,16 @@ impl Bundle {
     }
 
     pub fn allows(self, permission: Permission) -> bool {
-        use Permission::{Enter, MemberAppRead, MessageApp, Org, Pipes, Providers, Use};
+        use Permission::{Enter, MemberAppRead, MessageApp, Org, Pipes, Providers, Room, Use};
         match self {
             Bundle::All => true,
-            Bundle::Owner => matches!(permission, Enter | Use | Providers | Pipes | MemberAppRead | MessageApp),
-            Bundle::Visitor => permission != Providers && Bundle::Owner.allows(permission),
+            Bundle::Owner => matches!(permission, Enter | Use | Providers | Pipes | MemberAppRead | MessageApp | Room(_)),
+            Bundle::Visitor => !matches!(permission, Providers | Room(_)) && Bundle::Owner.allows(permission),
             Bundle::Admin => matches!(permission, Enter | Org(..)),
             Bundle::MessageAppOnly => matches!(permission, Enter | MessageApp),
+            Bundle::RoomMember => matches!(permission, Room(RoomAct::Read | RoomAct::Post)),
+            Bundle::RoomAdmin => matches!(permission, Room(RoomAct::Read | RoomAct::Post | RoomAct::Manage)),
+            Bundle::Chatter => permission == Room(RoomAct::Start),
         }
     }
 }
@@ -244,6 +288,29 @@ impl GrantSet {
         self.grants.iter().any(|grant| {
             grant.who == *who && grant.place != Place::Org && grant.place.covers(place) && grant.what == What::Bundle(Bundle::All)
         })
+    }
+
+    /// The grants `who` holds, wherever.
+    pub fn of(&self, who: &Principal) -> Vec<Grant> {
+        self.grants.iter().filter(|grant| grant.who == *who).cloned().collect()
+    }
+
+    /// The bundles `who` holds at `place` or under it, by name: never the
+    /// organization's own grants, which reach a Claktory only for the
+    /// organization's pieces.
+    pub fn bundles(&self, who: &Principal, place: &Place) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .grants
+            .iter()
+            .filter(|grant| grant.who == *who && grant.place != Place::Org && place.covers(&grant.place))
+            .filter_map(|grant| match grant.what {
+                What::Bundle(bundle) => Some(bundle.name().to_owned()),
+                What::Permission(_) => None,
+            })
+            .collect();
+        names.sort();
+        names.dedup();
+        names
     }
 
     /// As `may`, counting only grants that name `permission` itself, not
@@ -346,9 +413,9 @@ fn grants_where(factory: &crate::Factory, owner: Principal, here: Key, pinned: b
 }
 
 /// Whether `caller`, asking over a link, may do what needs `permission`
-/// at `place`. An agent of another Claktory brings no word of whether it
-/// read something from outside, so it's taken as marked: it holds no
-/// organization piece's write.
+/// at `place`. An agent of another Claktory asks with nothing this Claktory
+/// can check about who gave it the write, so it holds no organization
+/// piece's write.
 pub(crate) fn caller_may(factory: &crate::Factory, caller: &Principal, permission: Permission, place: &Place) -> Decision {
     if matches!(caller, Principal::Agent { .. }) && matches!(permission, Permission::Org(_, Access::Write)) {
         return Decision::NotGranted;
@@ -357,7 +424,78 @@ pub(crate) fn caller_may(factory: &crate::Factory, caller: &Principal, permissio
         tracing::error!("no endpoint key, so no grant can be checked");
         return Decision::NotGranted;
     };
-    grants(factory, owner(factory, here), here).may(caller, permission, place)
+    let decision = grants(factory, owner(factory, here), here).may(caller, permission, place);
+    // A room's own records widen nothing but that room's room.* (M13-3).
+    match (decision, permission, place) {
+        (Decision::NotGranted, Permission::Room(_), Place::Room { claktory, room }) if *claktory == here => {
+            if crate::rooms::record_allows(factory, caller, permission, room) { Decision::Allowed } else { Decision::NotGranted }
+        }
+        _ => decision,
+    }
+}
+
+/// The principal `asker` asks as here now: the owner's (as signed in
+/// now), or the person's.
+pub(crate) fn principal_of(factory: &crate::Factory, asker: &Asker) -> Option<Principal> {
+    match asker {
+        Asker::Owner => Some(owner(factory, crate::link::here(factory)?)),
+        Asker::Person(person) => Some(person.clone()),
+    }
+}
+
+/// Whether `who` holds `permission` at `place` here, by the grants in force
+/// now: what an app that holds a role checks for whoever drives it.
+pub(crate) fn holds(factory: &crate::Factory, who: &Principal, permission: Permission, place: &Place) -> bool {
+    let Some(here) = crate::link::here(factory) else { return false };
+    grants(factory, owner(factory, here), here).may(who, permission, place) == Decision::Allowed
+}
+
+/// The grants `who` holds here now: what a role app's surface of theirs
+/// was opened under.
+pub(crate) fn held_by(factory: &crate::Factory, who: &Principal) -> Vec<Grant> {
+    let Some(here) = crate::link::here(factory) else { return Vec::new() };
+    grants(factory, owner(factory, here), here).of(who)
+}
+
+/// The permission a request about an app that holds a role needs, and
+/// where: the member app is read with `member_app.read` and managed with
+/// `member_app.write`, on it; the org app is opened with `enter` (each of
+/// its imports is checked as it's used) and managed with
+/// `org.deploy.write`, on this Claktory. None for any other request.
+fn for_role_app(factory: &crate::Factory, here: Key, body: &factory_protocol::v1::client_message::Body) -> Option<(Permission, Place)> {
+    let (app, about) = messages::app_of(body)?;
+    let app = match app {
+        messages::AppRef::Id(id) => id.to_owned(),
+        messages::AppRef::Surface(surface) => crate::apps::surfaces::app_of(factory, surface)?,
+    };
+    let role = crate::apps::org::role_of(factory, &app)?.role;
+    let on_app = Place::App { claktory: here, app, piece: None };
+    Some(match (role, about) {
+        (crate::apps::bundle::OrgRole::Member, messages::AppUse::Open) => (Permission::MemberAppRead, on_app),
+        (crate::apps::bundle::OrgRole::Member, messages::AppUse::Manage) => (Permission::MemberAppWrite, on_app),
+        (crate::apps::bundle::OrgRole::Org, messages::AppUse::Open) => (Permission::Enter, Place::Claktory(here)),
+        (crate::apps::bundle::OrgRole::Org, messages::AppUse::Manage) => {
+            (Permission::Org(OrgPiece::Deploy, Access::Write), Place::Claktory(here))
+        }
+    })
+}
+
+/// What `body` needs here: `permission_of`, but a request about a computer
+/// added already needs what the role it was added with does, whatever the
+/// request says: a host's, deploying; a worker's, the Claktory's custody.
+pub(crate) fn needed(factory: &crate::Factory, body: &factory_protocol::v1::client_message::Body) -> Permission {
+    use factory_protocol::v1::client_message::Body;
+    let computer = match body {
+        Body::AddComputer(add) if !add.computer_id.is_empty() => Some(&add.computer_id),
+        Body::RemoveComputer(remove) => Some(&remove.computer_id),
+        Body::JoinComputerOverSsh(join) => Some(&join.computer_id),
+        _ => None,
+    };
+    match computer.and_then(|id| factory.computers.role(factory, id)) {
+        Some(factory_protocol::v1::ComputerRole::Host) => Permission::Org(OrgPiece::Deploy, Access::Write),
+        Some(_) => Permission::Custody,
+        None => permission_of(body),
+    }
 }
 
 /// Whether `asker` may send `body` here, by its grants: None when it may,
@@ -389,9 +527,9 @@ pub(crate) fn refused(
         Asker::Owner => (owner.clone(), false),
         Asker::Person(person) => (person.clone(), !crate::authority::local_may(factory, body)),
     };
+    let (permission, place) = for_role_app(factory, here, body).unwrap_or_else(|| (needed(factory, body), Place::Claktory(here)));
     let grants = grants(factory, owner, here);
-    let place = Place::Claktory(here);
-    let decision = if named { grants.names(&who, permission_of(body), &place) } else { grants.may(&who, permission_of(body), &place) };
+    let decision = if named { grants.names(&who, permission, &place) } else { grants.may(&who, permission, &place) };
     match decision {
         Decision::Allowed => None,
         Decision::NotGranted => Some(not_granted()),
@@ -403,7 +541,7 @@ mod tests {
     use super::*;
     use claktory_link::Issuer;
 
-    const ALL: [Permission; 13] = [
+    const ALL: [Permission; 14] = [
         Permission::Enter,
         Permission::Use,
         Permission::Providers,
@@ -417,6 +555,7 @@ mod tests {
         Permission::AppCall,
         Permission::Org(OrgPiece::People, Access::Read),
         Permission::Org(OrgPiece::Grants, Access::Write),
+        Permission::Room(RoomAct::Manage),
     ];
 
     fn person(email: &str) -> Principal {
@@ -472,6 +611,29 @@ mod tests {
     }
 
     #[test]
+    fn room_bundles_give_only_rooms_and_an_owner_runs_every_room() {
+        use RoomAct::{Create, Manage, Post, Read, Start};
+        let here = Key([1; 32]);
+        let room = Place::Room { claktory: here, room: "AAAAAAAAAAAAAAAAAAAAAA".into() };
+        let (ana, bob, carol, dana) = (person("ana@x.com"), person("bob@x.com"), person("carol@x.com"), person("dana@x.com"));
+        let set = GrantSet::new(vec![
+            Grant { who: ana.clone(), what: What::Bundle(Bundle::Owner), place: Place::Claktory(here) },
+            Grant { who: bob.clone(), what: What::Bundle(Bundle::RoomAdmin), place: room.clone() },
+            Grant { who: carol.clone(), what: What::Bundle(Bundle::Chatter), place: Place::Claktory(here) },
+            Grant { who: dana.clone(), what: What::Bundle(Bundle::Visitor), place: Place::Claktory(here) },
+        ]);
+        let may = |who: &Principal, act, place: &Place| set.may(who, Permission::Room(act), place) == Decision::Allowed;
+        for act in [Read, Post, Manage, Start, Create] {
+            assert!(may(&ana, act, &room) && may(&ana, act, &Place::Claktory(here)), "the host's owner: {act:?}");
+            assert!(!may(&dana, act, &room), "a visitor isn't in rooms: {act:?}");
+        }
+        assert!(may(&bob, Read, &room) && may(&bob, Post, &room) && may(&bob, Manage, &room));
+        assert!(!may(&bob, Create, &Place::Claktory(here)) && !may(&bob, Read, &Place::Claktory(here)), "a room's admin, on the room only");
+        assert!(may(&carol, Start, &Place::Claktory(here)) && !may(&carol, Read, &room) && !may(&carol, Create, &Place::Claktory(here)));
+        assert_eq!(set.may(&bob, Permission::Use, &room), Decision::NotGranted, "nothing but rooms");
+    }
+
+    #[test]
     fn one_permission_given_alone_gives_only_itself() {
         let here = Key([1; 32]);
         let rivet = Principal::Agent { id: "rivet".into(), claktory: here };
@@ -487,7 +649,8 @@ mod tests {
         let every = NAMED
             .iter()
             .map(|(permission, _)| *permission)
-            .chain(pieces.iter().flat_map(|piece| [Permission::Org(*piece, Access::Read), Permission::Org(*piece, Access::Write)]));
+            .chain(pieces.iter().flat_map(|piece| [Permission::Org(*piece, Access::Read), Permission::Org(*piece, Access::Write)]))
+            .chain(ROOM_ACTS.iter().map(|(act, _)| Permission::Room(*act)));
         for permission in every {
             assert_eq!(Permission::named(&permission.name()), Some(permission));
         }

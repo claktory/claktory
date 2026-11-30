@@ -48,7 +48,11 @@ Workspace _waiting(List<int> seqs) {
 
 const _imagePath = '/w/shot.png';
 
-Future<Harness> _show(WidgetTester tester, {bool image = false}) async {
+Future<Harness> _show(
+  WidgetTester tester, {
+  bool image = false,
+  LogicalKeyboardKey? holding,
+}) async {
   asIPad();
   final messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -103,6 +107,7 @@ Future<Harness> _show(WidgetTester tester, {bool image = false}) async {
     ),
   );
   await settle(tester);
+  if (holding != null) await tester.sendKeyDownEvent(holding);
   setFocusMode(harness.backend, true);
   await settle(tester);
   return harness;
@@ -236,6 +241,28 @@ void main() {
     final answer = sentOf(harness, (m) => m.hasAnswerAsk()).single.answerAsk;
     expect(answer.text, 'Page 3 adds up');
     expect(answer.reply, isTrue);
+  });
+
+  testWidgets("Return in the comment's field waits, as ⌘↩ does, while a key "
+      'held from before the card came up is still down', (tester) async {
+    DocumentNative();
+    final harness = await _show(tester, holding: LogicalKeyboardKey.keyA);
+    final field = find.descendant(
+      of: find.byKey(const ValueKey('review-answer')),
+      matching: find.byType(EditableText),
+    );
+    await tester.enterText(field, 'Page 3 adds up');
+    await settle(tester);
+    await tester.testTextInput.receiveAction(TextInputAction.send);
+    await settle(tester);
+    expect(sentOf(harness, (m) => m.hasAnswerAsk()), isEmpty);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.keyA);
+    // Return took the keyboard away with it, as a field's Return does.
+    await tester.showKeyboard(field);
+    await tester.testTextInput.receiveAction(TextInputAction.send);
+    await settle(tester);
+    final answer = sentOf(harness, (m) => m.hasAnswerAsk()).single.answerAsk;
+    expect(answer.text, 'Page 3 adds up');
   });
 
   testWidgets('a refusal keeps the card, the words and the ink', (

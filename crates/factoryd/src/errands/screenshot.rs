@@ -624,6 +624,10 @@ fn black_out(picture: &mut image::RgbImage, rect: (f64, f64, f64, f64)) {
 /// and hold takes up to about ten seconds.
 pub(crate) const HOLD_MAX: f64 = 15.0;
 
+/// How far from a point the agent named the hand may move while it holds
+/// the button there, in CSS pixels: well inside any check's box.
+const PRESS_SLACK: f64 = 2.5;
+
 /// Why a point outside a check's frame isn't clicked.
 const PAGES_OWN: &str = "that point isn't inside a check that you're a person (a Cloudflare, reCAPTCHA, hCaptcha, Arkose, DataDome or HUMAN frame): click the page's elements with op click and the ref browser_read gave";
 
@@ -638,21 +642,22 @@ pub(crate) async fn click_at(page: &Page, hand: &mut Hand<'_>, x: f64, y: f64, h
     if !inside((x, y)) || to.is_some_and(|to| !inside(to)) {
         return Err(("invalid_arguments".to_owned(), format!("x and y are a point of the screenshot: 0 to {} across, 0 to {} down", width.floor(), height.floor())));
     }
-    let at = pace::pixel((x, y), (width, height));
-    let to = to.map(|to| pace::pixel(to, (width, height)));
+    let pixel = |at: Point| pace::place(pace::Pointer::Pixels, at, (width, height));
+    if to.is_some_and(|to| pixel(to) == pixel((x, y))) {
+        return Err(("unsupported_target".to_owned(), PAGES_OWN.to_owned()));
+    }
+    let at = pace::on_pixel(hand.rng, pace::Pointer::HERE, (x, y), (width, height));
+    let to = to.map(|to| pace::on_pixel(hand.rng, pace::Pointer::HERE, to, (width, height)));
     let Some(frame) = check_frame_at(page, at).await? else {
         return Err(("unsupported_target".to_owned(), PAGES_OWN.to_owned()));
     };
-    if to.is_some_and(|to| to == at) {
-        return Err(("unsupported_target".to_owned(), PAGES_OWN.to_owned()));
-    }
     if let Some(to) = to
         && check_frame_at(page, to).await?.as_ref() != Some(&frame)
     {
         return Err(("unsupported_target".to_owned(), format!("a drag ends inside the same check's frame: {PAGES_OWN}")));
     }
     page.move_to(hand, at, (width, height), 24.0).await?;
-    let pause = pace::hover(hand.rng);
+    let pause = pace::poise(hand.rng);
     hand.wait_until(std::time::Instant::now() + pause).await?;
     // Checked again right before the press: the page may have moved.
     if check_frame_at(page, at).await?.as_ref() != Some(&frame) {
@@ -662,7 +667,7 @@ pub(crate) async fn click_at(page: &Page, hand: &mut Hand<'_>, x: f64, y: f64, h
     page.mouse("mousePressed", at).await.map_err(gone)?;
     let (moved, end) = match to {
         Some(to) => {
-            let moved = drag(page, hand, at, to).await;
+            let moved = drag(page, hand, at, to, (width, height)).await;
             let end = if moved.is_ok() { to } else { at };
             (moved, end)
         }
@@ -672,7 +677,7 @@ pub(crate) async fn click_at(page: &Page, hand: &mut Hand<'_>, x: f64, y: f64, h
         }
         None => {
             let held = pace::hold(hand.rng);
-            let end = page.held_down(hand, at, (width, height), held).await;
+            let end = page.held_down(hand, at, Some((at.0 - PRESS_SLACK, at.1 - PRESS_SLACK, 2.0 * PRESS_SLACK, 2.0 * PRESS_SLACK)), (width, height), held).await;
             ((hand.still)(), end)
         }
     };
@@ -681,8 +686,9 @@ pub(crate) async fn click_at(page: &Page, hand: &mut Hand<'_>, x: f64, y: f64, h
 }
 
 /// The mouse, its button down, from `from` to `to` over a person's time:
-/// eased, a move about every 16 ms, a moment's rest at each end.
-async fn drag(page: &Page, hand: &mut Hand<'_>, from: Point, to: Point) -> Result<(), (String, String)> {
+/// eased, a move about every 16 ms, a moment's rest at each end, inside
+/// the `view`.
+async fn drag(page: &Page, hand: &mut Hand<'_>, from: Point, to: Point, view: Point) -> Result<(), (String, String)> {
     let rest = pace::hold(hand.rng);
     hand.wait_until(std::time::Instant::now() + rest).await?;
     let took = pace::travel(hand.rng, (to.0 - from.0).hypot(to.1 - from.1), 24.0) * 2;
@@ -692,7 +698,7 @@ async fn drag(page: &Page, hand: &mut Hand<'_>, from: Point, to: Point) -> Resul
         let t = f64::from(step) / f64::from(steps);
         let eased = t * t * (3.0 - 2.0 * t);
         let wobble = if step < steps { hand.rng.between(-0.8, 0.8) } else { 0.0 };
-        let at = ((from.0 + (to.0 - from.0) * eased + wobble).round(), (from.1 + (to.1 - from.1) * eased + wobble).round());
+        let at = if step < steps { pace::place(pace::Pointer::HERE, (from.0 + (to.0 - from.0) * eased + wobble, from.1 + (to.1 - from.1) * eased + wobble), view) } else { to };
         let moved = json!({"type": "mouseMoved", "x": at.0, "y": at.1, "button": "left", "buttons": 1, "pointerType": "mouse"});
         page.call("Input.dispatchMouseEvent", moved).await.map_err(|error| failed(crate::browser::schema::one_line(&error.to_string(), 200)))?;
         hand.wait_until(start + took * step / steps).await?;

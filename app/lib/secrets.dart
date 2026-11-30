@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
@@ -25,6 +27,8 @@ import 'mobile/drawer.dart' show largeText;
 import 'mobile/metrics.dart' show TypeScale;
 import 'mobile/presentation.dart' show showPanel;
 import 'mobile/input.dart' show InputKind;
+import 'people/messages_setup.dart' show secretClipboard;
+import 'people/secret_clipboard.dart' show clearWhenDue;
 import 'loopback_forward.dart' show openLink;
 import 'markdown.dart';
 import 'protocol/factory/v1/factory.pb.dart';
@@ -44,6 +48,24 @@ const secretShownFor = Duration(seconds: 30);
 const secretCopiedFor = Duration(minutes: 1);
 
 VaultState _vault(Backend backend) => backend.workspace.workspace.vault;
+
+/// That [secret] has a value another secret in [vault] has too
+/// ([SecretInfo.sameValueAs]), so where Claktory hides it in what agents
+/// read it may show as that one; null when none does.
+String? sameValueLine(VaultState vault, SecretInfo secret) {
+  final names = [
+    for (final id in secret.sameValueAs)
+      if (vault.secrets.where((other) => other.id == id).firstOrNull
+          case final other?)
+        other.name,
+  ];
+  if (names.isEmpty) return null;
+  final listed = names.length == 1
+      ? names.single
+      : '${names.take(names.length - 1).join(', ')} and ${names.last}';
+  return 'Same value as $listed, so where Claktory hides it, it may show as '
+      '${names.length == 1 ? names.single : 'one of those'} instead.';
+}
 
 /// A secret's description asks what it grants: agents, the Map and the
 /// Secrets panel show it, and a vague one ("a Cloudflare secret") reads as
@@ -118,33 +140,36 @@ class SecretsSettings extends StatelessWidget {
                   child: _SecretRow(secret: secret),
                 ),
             const SizedBox(height: Space.s),
-            Wrap(
-              spacing: Space.s,
-              runSpacing: Space.s,
-              children: [
-                if (vault.connectors.isNotEmpty)
+            SettingAnchor(
+              id: 'add-secret',
+              child: Wrap(
+                spacing: Space.s,
+                runSpacing: Space.s,
+                children: [
+                  if (vault.connectors.isNotEmpty)
+                    Button(
+                      label: 'Connect a service…',
+                      onPressed: () => showModal(
+                        context,
+                        (context, close) => ConnectServiceForm(close: close),
+                      ),
+                    ),
                   Button(
-                    label: 'Connect a service…',
+                    label: 'Add a secret…',
                     onPressed: () => showModal(
                       context,
-                      (context, close) => ConnectServiceForm(close: close),
+                      (context, close) => SecretForm(close: close),
                     ),
                   ),
-                Button(
-                  label: 'Add a secret…',
-                  onPressed: () => showModal(
-                    context,
-                    (context, close) => SecretForm(close: close),
+                  Button(
+                    label: 'Paste .env…',
+                    onPressed: () => showModal(
+                      context,
+                      (context, close) => EnvForm(close: close),
+                    ),
                   ),
-                ),
-                Button(
-                  label: 'Paste .env…',
-                  onPressed: () => showModal(
-                    context,
-                    (context, close) => EnvForm(close: close),
-                  ),
-                ),
-              ],
+                ],
+              ),
             ),
             const SizedBox(height: Space.l),
             Text(
@@ -435,6 +460,15 @@ class _SecretRowState extends State<_SecretRow> {
 
   SecretInfo get secret => widget.secret;
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // Found by search or a link: open, to look at it or what uses it.
+    SettingAnchor.opensWith(context, () {
+      if (!_open) unawaited(_toggle());
+    });
+  }
+
   void _say(String? note, {bool error = false}) => setState(() {
     _note = note;
     _noteIsError = error;
@@ -493,8 +527,13 @@ class _SecretRowState extends State<_SecretRow> {
   Future<void> _copy(String variable) async {
     final value = (_shown ?? await _fetch())?[variable];
     if (value == null || !mounted) return;
-    await copySecret(value);
-    if (mounted) _say('Copied. The clipboard clears in a minute.');
+    final copied = await copySecret(value);
+    if (!mounted) return;
+    _say(
+      copied
+          ? 'Copied. The clipboard clears in a minute.'
+          : "Couldn't copy. Another app is using the clipboard. Try again.",
+    );
   }
 
   Future<void> _askEachTime(bool on) async {
@@ -774,6 +813,13 @@ class _SecretRowState extends State<_SecretRow> {
                               style: TypeScale.of(context).caption
                                   .copyWith(color: palette.textFaint),
                             ),
+                            if (sameValueLine(_vault(backend), secret)
+                                case final same?)
+                              Text(
+                                same,
+                                style: TypeScale.of(context).caption
+                                    .copyWith(color: palette.textMuted),
+                              ),
                             for (final warning in secret.warnings)
                               Text(
                                 warning,
@@ -1090,8 +1136,24 @@ class _UseLine extends StatelessWidget {
 }
 
 /// Puts [value] on the clipboard, and clears it after a minute if it still
-/// holds it.
-Future<void> copySecret(String value) async {
+/// holds it. On Windows it goes on as the secret clipboard copies, kept out
+/// of the clipboard's history and the cloud clipboard; elsewhere, and where
+/// that clipboard isn't there, as plain text. False when it couldn't be
+/// copied safely, and then it isn't copied at all.
+Future<bool> copySecret(String value) async {
+  if (defaultTargetPlatform == TargetPlatform.windows) {
+    final clipboard = secretClipboard;
+    final int? token;
+    try {
+      token = await clipboard.copy(value, lasts: secretCopiedFor.inSeconds);
+    } on PlatformException {
+      return false;
+    }
+    if (token != null) {
+      clearWhenDue(clipboard, token, secretCopiedFor);
+      return true;
+    }
+  }
   await Clipboard.setData(ClipboardData(text: value));
   Timer(secretCopiedFor, () async {
     try {
@@ -1103,6 +1165,7 @@ Future<void> copySecret(String value) async {
       // No clipboard to clear.
     }
   });
+  return true;
 }
 
 /// Gives [secret] to [agent]; with [fillOnly], only for Claktory's browser
@@ -2529,13 +2592,6 @@ String adminWaitLine(SecretRequest request, Agent? admin, String adminName) {
 String askAdminLine(String admin, String agent) =>
     '$admin finds it in your secrets and tells you which one it gave $agent.';
 
-/// Why the person chooses the secret themselves while an admin agent
-/// could otherwise: it has read a web page or a pipe, whose words may be
-/// someone else's (SecretRequest.admin_can_choose).
-String adminBarredLine(String admin) =>
-    "Choose this one yourself: $admin has read a web page or a pipe, so it "
-    "can't pick secrets for you right now.";
-
 /// That nothing in the vault has the name asked for or sets the variables
 /// asked for.
 String noneFitsLine(List<String> variables) => variables.isEmpty
@@ -2551,23 +2607,8 @@ List<SecretInfo> secretsToChoose(
   List<SecretInfo> secrets, {
   String query = '',
 }) {
-  Set<String> words(String text) => {
-    for (final word in text.toLowerCase().split(RegExp('[^a-z0-9]+')))
-      if (word.length > 1 && !_commonWords.contains(word)) word,
-  };
-  final asked = words(wanted.name);
-  final about = words(wanted.description);
-  final variables = {for (final variable in wanted.variables) variable.name};
-  int likeness(SecretInfo secret) {
-    if (secret.name.toLowerCase() == wanted.name.toLowerCase()) return 1000;
-    final name = words(secret.name);
-    final description = words(secret.description);
-    final sets = {for (final variable in secret.variables) variable.name};
-    return name.intersection(asked).length * 20 +
-        sets.intersection(variables).length * 15 +
-        name.intersection(about).length * 5 +
-        description.intersection(asked.union(about)).length * 2;
-  }
+  Set<String> words(String text) => _nameWords(text);
+  final likeness = _likeness(wanted);
 
   int lastGiven(SecretInfo secret) => [
     secret.lastUsedMs.toInt(),
@@ -2595,6 +2636,58 @@ List<SecretInfo> secretsToChoose(
   });
   return [for (final entry in scored) entry.secret];
 }
+
+/// The few of [secrets] most like the one [wanted] describes, the closest
+/// first: Closest matches, on a card where the person gives one of theirs.
+/// None when nothing has a word or a variable in common with it.
+List<SecretInfo> closestMatches(
+  NewSecret wanted,
+  List<SecretInfo> secrets, {
+  int count = 3,
+}) {
+  final likeness = _likeness(wanted);
+  return secretsToChoose(
+    wanted,
+    secrets,
+  ).takeWhile((secret) => likeness(secret) > 0).take(count).toList();
+}
+
+Set<String> _nameWords(String text) => {
+  for (final word in text.toLowerCase().split(RegExp('[^a-z0-9]+')))
+    if (word.length > 1 && !_commonWords.contains(word)) word,
+};
+
+/// How like the secret [wanted] describes one of the person's is: by
+/// name, the variables it sets and its description; 0 for nothing in
+/// common. Between two alike, the one whose name is the same kind (a
+/// token for a token, a key for a key) comes first.
+int Function(SecretInfo) _likeness(NewSecret wanted) {
+  final asked = _nameWords(wanted.name);
+  final about = _nameWords(wanted.description);
+  final kind = _kindWords(wanted.name);
+  final variables = {for (final variable in wanted.variables) variable.name};
+  return (secret) {
+    if (secret.name.toLowerCase() == wanted.name.toLowerCase()) return 10000;
+    final name = _nameWords(secret.name);
+    final description = _nameWords(secret.description);
+    final sets = {for (final variable in secret.variables) variable.name};
+    final like =
+        name.intersection(asked).length * 20 +
+        sets.intersection(variables).length * 15 +
+        name.intersection(about).length * 5 +
+        description.intersection(asked.union(about)).length * 2;
+    return like == 0
+        ? 0
+        : like * 10 + _kindWords(secret.name).intersection(kind).length;
+  };
+}
+
+/// The words in [text] that say what kind of secret it is ("token", "key"),
+/// too common to say two are the same one.
+Set<String> _kindWords(String text) => {
+  for (final word in text.toLowerCase().split(RegExp('[^a-z0-9]+')))
+    if (_commonWords.contains(word)) word,
+};
 
 /// What an import request (SecretRequest.imports) brings into the vault:
 /// "a file", "2 files".
@@ -2966,20 +3059,12 @@ class _SecretRequestCardState extends State<SecretRequestCard>
   bool get _adminChooses =>
       request.adminAgentId.isNotEmpty && request.adminCanChoose;
 
-  /// An admin agent has Secrets, but can't choose for it now. Decided, it
-  /// never can, so that's said only while it's still the admin agent's to
-  /// choose.
-  bool get _adminBarred =>
-      request.adminAgentId.isNotEmpty &&
-      !request.adminCanChoose &&
-      (request.state == SecretRequestState.SECRET_REQUEST_STATE_PENDING ||
-          request.state == SecretRequestState.SECRET_REQUEST_STATE_APPROVED);
-
   /// Where the answer stands: the secret chosen, or a new one;
   /// whether the admin agent makes it from a connected service ([derives]),
   /// is offered ([asks]), and leads with the form folded ([leads]); and,
   /// where it can't choose, whether the person picks from their secrets
-  /// ([choose]).
+  /// ([choose]). Where the person gives one of theirs themselves, the
+  /// [closest] of them to pick from on the card, the one chosen among them.
   ({
     SecretInfo? chosen,
     bool adding,
@@ -2987,32 +3072,62 @@ class _SecretRequestCardState extends State<SecretRequestCard>
     bool asks,
     bool leads,
     bool choose,
+    List<SecretInfo> closest,
+    bool near,
   })
   _shape(List<SecretInfo> secrets) {
+    final admin = _adminChooses;
+    final givable = [
+      for (final secret in secrets)
+        if (_givable(secret)) secret,
+    ];
+    final matches = closestMatches(request.newSecret, givable);
     if (_adding == null) {
-      final fitting = secrets
-          .where((secret) => secret.id == request.fittingSecretId)
-          .firstOrNull;
+      // The backend's fit; else, where the person chooses, the closest.
+      final fitting =
+          secrets
+              .where((secret) => secret.id == request.fittingSecretId)
+              .firstOrNull ??
+          (admin ? null : matches.firstOrNull);
       _adding = fitting == null;
       _chosen = fitting?.id ?? '';
     }
     final found = secrets.where((secret) => secret.id == _chosen).firstOrNull;
-    final admin = _adminChooses;
     // A connected service is given only by the admin agent making one.
     final adding =
         _adding! || found == null || (found.hasConnection() && !admin);
     final derives = !adding && found.hasConnection();
     // Taken back to do here, it's not offered to the admin agent again.
     final asks = admin && !derives && !_here;
+    final leads = asks && adding && !opensLink(request) && !_unfolded;
+    final choose = !admin && givable.isNotEmpty;
+    final chosen = adding ? null : found;
+    // One picked from all of them shows first, with the closest after it.
+    final picks = !derives && !leads && (choose || (asks && _unfolded));
+    final closest = !picks || matches.isEmpty
+        ? const <SecretInfo>[]
+        : chosen == null || matches.any((secret) => secret.id == chosen.id)
+        ? matches
+        : [chosen, ...matches.take(2)];
     return (
-      chosen: adding ? null : found,
+      chosen: chosen,
       adding: adding,
       derives: derives,
       asks: asks,
-      leads: asks && adding && !opensLink(request) && !_unfolded,
-      choose: !admin && secrets.any(_givable),
+      leads: leads,
+      choose: choose,
+      closest: closest,
+      near: matches.isNotEmpty,
     );
   }
+
+  /// Give [secret], one of the person's, rather than a new one.
+  void _pick(SecretInfo secret) => setState(() {
+    _adding = false;
+    _chosen = secret.id;
+    _error = null;
+    _aliases.clear();
+  });
 
   /// Add a new one: the form, open.
   void _addNew() => setState(() {
@@ -3046,12 +3161,7 @@ class _SecretRequestCardState extends State<SecretRequestCard>
     );
     final secret = picked;
     if (!mounted || secret == null) return;
-    setState(() {
-      _adding = false;
-      _chosen = secret.id;
-      _error = null;
-      _aliases.clear();
-    });
+    _pick(secret);
   }
 
   /// Go to Rivet's request: the admin agent's conversation, where its card
@@ -3367,12 +3477,7 @@ class _SecretRequestCardState extends State<SecretRequestCard>
     CardChoice choice(SecretInfo secret) => CardChoice(
       secret.name,
       chosen: _adding == false && _chosen == secret.id,
-      choose: () => setState(() {
-        _adding = false;
-        _chosen = secret.id;
-        _error = null;
-        _aliases.clear();
-      }),
+      choose: () => _pick(secret),
     );
     if (_imports) {
       final blocked = request.imports.any((file) => file.problem.isNotEmpty);
@@ -3410,6 +3515,7 @@ class _SecretRequestCardState extends State<SecretRequestCard>
       } else {
         final shape = _shape(secrets);
         final chosen = shape.chosen;
+        choices = [for (final secret in shape.closest) choice(secret)];
         yes = shape.derives
             ? 'Ask $admin to make it'
             : shape.leads
@@ -4308,16 +4414,6 @@ class _SecretRequestCardState extends State<SecretRequestCard>
     final type = TypeScale.of(context);
     final approved =
         request.state == SecretRequestState.SECRET_REQUEST_STATE_APPROVED;
-    final barred = _adminBarred
-        ? [
-            Text(
-              adminBarredLine(adminName),
-              key: const ValueKey('secret-admin-barred'),
-              style: type.caption.copyWith(color: palette.textMuted),
-            ),
-            const SizedBox(height: Space.m),
-          ]
-        : const <Widget>[];
     if (approved && !_here && request.collecting) {
       // It found none and asked the person to add it, in its own
       // conversation: that's where this goes on.
@@ -4337,7 +4433,6 @@ class _SecretRequestCardState extends State<SecretRequestCard>
     if (approved && !_here) {
       // Nothing waits on the person: no primary.
       return [
-        ...barred,
         _row(
           agent,
           base: adminWaitLine(request, admin, adminName),
@@ -4417,8 +4512,8 @@ class _SecretRequestCardState extends State<SecretRequestCard>
     // On a phone, the other way is a full-width button in the page, under
     // the body; the thumb row keeps Dismiss and the primary.
     final inPage = bareInDock && isPhoneLayout(context);
+    final closest = shape.closest;
     return [
-      ...barred,
       if (showsLink) ...[
         Align(
           alignment: AlignmentDirectional.centerStart,
@@ -4446,7 +4541,19 @@ class _SecretRequestCardState extends State<SecretRequestCard>
         ],
         const SizedBox(height: Space.m),
       ],
-      if (chosen != null && !derives) ...[
+      if (closest.isNotEmpty) ...[
+        _closestMatches(
+          context,
+          palette,
+          closest,
+          chosen: chosen,
+          // Beside Ask Rivet, all of them are here too.
+          everything: shape.choose
+              ? null
+              : () => unawaited(_chooseOwn(context, secrets)),
+        ),
+        const SizedBox(height: Space.m),
+      ] else if (chosen != null && !derives) ...[
         _fitTile(context, palette, chosen, variables),
         const SizedBox(height: Space.m),
       ] else if (chosen != null && variables.isNotEmpty) ...[
@@ -4463,20 +4570,24 @@ class _SecretRequestCardState extends State<SecretRequestCard>
       ],
       if (chosen != null && !derives && _missing(chosen).isNotEmpty)
         _mismatch(palette, agent, chosen),
+      // Folded under Ask Rivet: that nothing fits, unless some of theirs
+      // are close (under Add it yourself), when it says nothing of none.
       if (adding && shape.leads) ...[
-        Container(
-          key: const ValueKey('secret-none-fits'),
-          padding: const EdgeInsets.all(Space.m),
-          decoration: BoxDecoration(
-            color: palette.hover,
-            borderRadius: BorderRadius.circular(Radii.control),
+        if (!shape.near) ...[
+          Container(
+            key: const ValueKey('secret-none-fits'),
+            padding: const EdgeInsets.all(Space.m),
+            decoration: BoxDecoration(
+              color: palette.hover,
+              borderRadius: BorderRadius.circular(Radii.control),
+            ),
+            child: Text(
+              proseCodes(noneFitsLine(variables)),
+              style: type.body.copyWith(color: palette.textMuted),
+            ),
           ),
-          child: Text(
-            proseCodes(noneFitsLine(variables)),
-            style: type.body.copyWith(color: palette.textMuted),
-          ),
-        ),
-        const SizedBox(height: Space.m),
+          const SizedBox(height: Space.m),
+        ],
       ] else if (adding)
         ..._newSecret(context, palette),
       if (inPage && other != null) ...[
@@ -4565,6 +4676,147 @@ class _SecretRequestCardState extends State<SecretRequestCard>
           ),
           if (!stacked) ...[const SizedBox(width: Space.s), addNew],
         ],
+      ),
+    );
+  }
+
+  /// Closest matches: the person's secrets most like the one asked for,
+  /// one a tap away, the chosen one checked; Add a new one while one is
+  /// chosen, and with [everything], Choose from your secrets… for the rest.
+  Widget _closestMatches(
+    BuildContext context,
+    Palette palette,
+    List<SecretInfo> closest, {
+    required SecretInfo? chosen,
+    required VoidCallback? everything,
+  }) {
+    final type = TypeScale.of(context);
+    final idle = !_deciding;
+    final phone = isPhoneLayout(context);
+    return Column(
+      key: const ValueKey('secret-closest'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          'Closest matches',
+          style: type.caption.copyWith(
+            color: palette.textMuted,
+            fontWeight: FontWeight.w500,
+          ),
+        ),
+        const SizedBox(height: Space.xs),
+        Container(
+          padding: const EdgeInsets.all(Space.xs / 2),
+          decoration: BoxDecoration(
+            border: Border.all(color: palette.hairline),
+            borderRadius: BorderRadius.circular(Radii.control),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (final secret in closest)
+                _closestRow(
+                  context,
+                  palette,
+                  secret,
+                  picked: secret.id == chosen?.id,
+                  phone: phone,
+                ),
+            ],
+          ),
+        ),
+        if (chosen != null || everything != null) ...[
+          const SizedBox(height: Space.s),
+          Wrap(
+            spacing: Space.s,
+            runSpacing: Space.s,
+            children: [
+              if (chosen != null)
+                Button(
+                  label: 'Add a new one',
+                  filled: true,
+                  onPressed: idle ? _addNew : null,
+                ),
+              if (everything != null)
+                Button(
+                  label: 'Choose from your secrets…',
+                  filled: true,
+                  onPressed: idle ? everything : null,
+                ),
+            ],
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _closestRow(
+    BuildContext context,
+    Palette palette,
+    SecretInfo secret, {
+    required bool picked,
+    required bool phone,
+  }) {
+    final type = TypeScale.of(context);
+    final sets = [for (final variable in secret.variables) variable.name];
+    final pick = _deciding ? null : () => _pick(secret);
+    return Semantics(
+      button: true,
+      selected: picked,
+      label: secret.name,
+      excludeSemantics: true,
+      onTap: pick,
+      child: Pressable(
+        onTap: pick,
+        builder: (context, hovered) => Container(
+          constraints: BoxConstraints(minHeight: phone ? 44 : 32),
+          padding: const EdgeInsets.symmetric(
+            horizontal: Space.s,
+            vertical: Space.xs,
+          ),
+          decoration: BoxDecoration(
+            color: picked
+                ? palette.selected
+                : hovered
+                ? palette.hover
+                : null,
+            borderRadius: BorderRadius.circular(Radii.control),
+          ),
+          child: Row(
+            children: [
+              ExtensionGlyph(
+                icon: 'key-round',
+                name: '',
+                color: palette.textMuted,
+              ),
+              const SizedBox(width: Space.s),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Text(
+                      proseCodes(secret.name),
+                      style: type.body.copyWith(
+                        color: palette.text,
+                        fontWeight: picked ? FontWeight.w600 : null,
+                      ),
+                    ),
+                    if (sets.isNotEmpty)
+                      Text(
+                        'Sets ${_and(sets)}',
+                        style: type.caption.copyWith(color: palette.textMuted),
+                      ),
+                  ],
+                ),
+              ),
+              if (picked) ...[
+                const SizedBox(width: Space.s),
+                ExtensionGlyph(icon: 'check', name: '', color: palette.signal),
+              ],
+            ],
+          ),
+        ),
       ),
     );
   }

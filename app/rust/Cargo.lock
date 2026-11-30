@@ -631,6 +631,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "claktory-link"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "ed25519-dalek",
+ "hpke-rs",
+ "serde",
+ "serde_json",
+ "sha2",
+ "zeroize",
+]
+
+[[package]]
+name = "claktory-lookup"
+version = "0.1.0"
+dependencies = [
+ "claktory-link",
+ "iroh",
+ "iroh-dns",
+ "n0-future",
+ "reqwest",
+ "rustls",
+ "serde",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "claktory_tunnel"
 version = "0.1.0"
 dependencies = [
@@ -638,7 +667,11 @@ dependencies = [
  "async-compression",
  "base64 0.23.1",
  "claktory-dm-crypto",
+ "claktory-link",
+ "claktory-lookup",
+ "ed25519-dalek",
  "flutter_rust_bridge",
+ "getrandom 0.4.3",
  "hex",
  "hkdf 0.13.0",
  "iroh",
@@ -655,6 +688,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
  "windows-sys 0.61.2",
  "x25519-dalek",
  "zeroize",
@@ -5618,6 +5652,7 @@ version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 dependencies = [
+ "serde",
  "zeroize_derive",
 ]
 

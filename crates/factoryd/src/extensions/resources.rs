@@ -85,7 +85,7 @@ const ABOUT: &str = "How this machine and Claktory use its resources, in a few l
 
 /// Check for updates now, as Settings' button does.
 pub(crate) const UPDATES_TOOL: &str = "updates_check";
-const UPDATES: &str = "Check now for a newer version of Claktory, as the person's Check for updates in Settings does, and say what it found: up to date, a new version downloading, or one ready to install. Only the person installs it, from the Update banner in the app, when they choose.";
+const UPDATES: &str = "Check now for a newer version of Claktory, as the person's Check for updates in Settings does, and say what it found: up to date, a new version downloading, or one ready to install. Only the person installs it, from the Update banner in the app when they choose; an admin agent may ask them to with updates_install.";
 /// How long updates_check waits for the check to finish.
 const UPDATES_WAIT: Duration = Duration::from_secs(60);
 
@@ -113,8 +113,9 @@ async fn check_updates(factory: Arc<Factory>, agent: String, _args: NoArgs) -> R
     let running = crate::update::VERSION;
     let said = match check.state() {
         v1::UpdateCheckState::Ready => format!(
-            "Claktory {} is ready to install (this one is {running}). {person} installs it from the Update banner in the app when they choose; you can't install it.",
-            check.version
+            "Claktory {} is ready to install (this one is {running}). {person} installs it from the Update banner in the app when they choose; you can't install it{}.",
+            check.version,
+            if crate::update::requests::offered(&factory, &agent) { ", but you can ask them to with updates_install" } else { "" }
         ),
         v1::UpdateCheckState::Downloading => {
             format!("Claktory {} is downloading. Once it's ready, {person} sees the Update banner in the app and installs it when they choose.", check.version)
@@ -929,14 +930,11 @@ fn tell_person(factory: &Factory, config: &Config, what: String) {
     tracing::info!(?delivered, "told the person about the machine itself: no admin agent can take it");
 }
 
-/// The selected agent's panel, if it's this one.
+/// Its panels shown, if any.
 fn refresh_panel(factory: &Factory) {
-    let selected = {
-        let inner = factory.lock();
-        inner.state.selected_agent.clone().filter(|agent| inner.state.open_panels.get(agent).is_some_and(|panel| panel == ID))
-    };
-    if let Some(agent) = selected {
-        factory.refresh_view(&agent);
+    let mut inner = factory.lock();
+    if crate::panels::shows(&inner, ID) {
+        crate::panels::refresh(factory, &mut inner, &|_, key| key == ID);
     }
 }
 
@@ -1244,14 +1242,26 @@ impl Extension for Resources {
             "additionalProperties": false,
         });
         let nothing = json!({"type": "object", "properties": {}, "additionalProperties": false});
-        vec![
+        let mut tools = vec![
             factory_tool(factory, agent, "resources", "Resources", ABOUT, parameters, run),
             super::async_tool(factory, agent, UPDATES_TOOL, "Check for updates", UPDATES, nothing, check_updates),
-        ]
+        ];
+        // Asking the person to install the update that's ready: admin agents.
+        if crate::update::requests::offered(factory, agent) {
+            let install = json!({
+                "type": "object",
+                "properties": {"version": {"type": "string"}, "reason": {"type": "string"}},
+                "required": ["version", "reason"],
+                "additionalProperties": false,
+            });
+            use crate::update::requests::{ABOUT as INSTALL, TOOL as INSTALL_TOOL, ask};
+            tools.push(super::async_tool(factory, agent, INSTALL_TOOL, "Install an update", INSTALL, install, ask));
+        }
+        tools
     }
 
     fn owns_tool(&self, name: &str) -> bool {
-        name == ID || name == UPDATES_TOOL
+        name == ID || name == UPDATES_TOOL || name == crate::update::requests::TOOL
     }
 
     fn view(&self, factory: &Factory, _inner: &Inner, agent: &str) -> Option<v1::ExtensionView> {

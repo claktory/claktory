@@ -110,7 +110,7 @@ impl Stand {
         let mut next = 1_000;
         let mut push = |app: &str, surface: &str, message: String| {
             next += 1;
-            let push = wire::PushView { app_id: app.into(), surface: surface.into(), message };
+            let push = wire::PushView { app_id: app.into(), surface: surface.into(), message, driven: 0 };
             out.send(Frame { id: next, reply_to: 0, body: Some(Host::PushView(push)) }).expect("pushed");
         };
         loop {

@@ -213,12 +213,12 @@ async fn a_card_to_approve_a_pipe_is_checked_as_the_persons_approval_and_void_on
     let (_, card) = cards(&view).pop().expect("the card");
     assert_eq!(card.withdraw_reason, "This request is void: the pipe was approved in its own view.");
 
-    // Only an admin agent that hasn't read from outside.
+    // Only an admin agent; it asks on a card, which only the person's tap
+    // approves.
     let lea = call(&mut client, &mut view, "lea", "pipes_approve", &args.to_string()).await;
     assert!(lea.contains("Tool pipes_approve not found"), "{lea}");
     let fresh = waiting(&mut client, &mut view, &factory).await;
-    pipes::taint_for_test(&factory, "rivet", "browser:https://example.com");
     let args = json!({"pipe": fresh, "reason": "x", "members": ["Lea"], "lead": "Lea"});
-    let tainted = call(&mut client, &mut view, "rivet", "pipes_approve", &args.to_string()).await;
-    assert!(tainted.starts_with("Not while you've read"), "{tainted}");
+    let asked = call(&mut client, &mut view, "rivet", "pipes_approve", &args.to_string()).await;
+    assert!(asked.starts_with("Asked Matt"), "{asked}");
 }

@@ -220,7 +220,7 @@ fn post(factory: &Arc<Factory>, at: Target, card: Card<'_>) -> Result<i64, Strin
     record.handoff = Some(card.handoff.wire());
     factory.save_errand(record, None);
     log::write(
-        &factory.store,
+        factory,
         &log::Entry { errand: at.errand.id.clone(), agent: card.agent.to_owned(), origin: at.origin, action: card.logged.to_owned(), ..Default::default() },
     );
     Ok(id)
@@ -495,7 +495,7 @@ pub(crate) async fn codes_saved(factory: &Arc<Factory>, agent: &str, handoff: &H
         None => ("You saved the recovery codes", format!("{person} saved the recovery codes.")),
     };
     let Some(errand) = factory.errands.get(&handoff.errand).filter(|errand| State::from_wire(errand.state) == State::PersonsTurn) else {
-        log::write(&factory.store, &log::Entry { errand: handoff.errand.clone(), origin: handoff.origin.clone(), action: logged.to_owned(), ..Default::default() });
+        log::write(factory, &log::Entry { errand: handoff.errand.clone(), origin: handoff.origin.clone(), action: logged.to_owned(), ..Default::default() });
         factory.deliver_event(agent, format!("{told} (Your browser had closed by then.)"), crate::factory::host_event("Recovery codes saved".to_owned()));
         return;
     };
@@ -503,7 +503,7 @@ pub(crate) async fn codes_saved(factory: &Arc<Factory>, agent: &str, handoff: &H
     record.state = v1::ErrandState::Running as i32;
     record.handoff = None;
     factory.save_errand(record, None);
-    log::write(&factory.store, &log::Entry { errand: errand.id.clone(), origin: handoff.origin.clone(), action: logged.to_owned(), ..Default::default() });
+    log::write(factory, &log::Entry { errand: errand.id.clone(), origin: handoff.origin.clone(), action: logged.to_owned(), ..Default::default() });
     let page = match factory.errand_step(agent, super::Step::Read { limit: 4096 }).await {
         Ok((page, _)) => format!("The page is now:\n{page}"),
         Err(why) => format!("Reading the page didn't work ({why}): read it with browser_read."),
@@ -629,7 +629,7 @@ pub(crate) async fn two_step_approved(factory: &Arc<Factory>, agent: &str, hando
     record.handoff = None;
     factory.save_errand(record, None);
     log::write(
-        &factory.store,
+        factory,
         &log::Entry { errand: errand.id.clone(), origin: handoff.origin.clone(), action: format!("You approved two-step sign-in on {}", handoff.origin), ..Default::default() },
     );
     let page = match factory.errand_step(agent, super::Step::Read { limit: 4096 }).await {
@@ -695,7 +695,7 @@ pub(crate) fn sweep_codes(factory: &Factory) {
             Ok(name) => {
                 if let Some(handoff) = &handoff {
                     log::write(
-                        &factory.store,
+                        factory,
                         &log::Entry { errand: handoff.errand.clone(), origin: handoff.origin.clone(), action: format!("Recovery codes kept in Secrets as {name}: their request closed"), ..Default::default() },
                     );
                 }
@@ -859,7 +859,7 @@ pub(crate) async fn answered(factory: &Arc<Factory>, agent: &str, handoff: &Hand
     let ticked = agreement && !replied && outcome.is_ok();
     let words = if ticked { handoff.agreement.clone() } else { String::new() };
     log::write(
-        &factory.store,
+        factory,
         &log::Entry { errand: errand.id.clone(), origin: handoff.origin.clone(), action: logged, outcome: why, target: words, agreement: ticked, ..Default::default() },
     );
     let page = match factory.errand_step(agent, super::Step::Read { limit: 4096 }).await {
@@ -904,7 +904,7 @@ pub(crate) async fn sign_out_request(factory: &Arc<Factory>, request: &v1::SignO
         Ok(SignedOut::Pending) => (format!("You signed {name}'s browser out of {site}, from when it closes"), String::new()),
         Err(why) => (format!("Signing {name}'s browser out of {site}"), why.clone()),
     };
-    log::write(&factory.store, &log::Entry { errand: session, agent: request.agent_id.clone(), action, outcome, ..Default::default() });
+    log::write(factory, &log::Entry { errand: session, agent: request.agent_id.clone(), action, outcome, ..Default::default() });
     factory.broadcast_workspace(&factory.lock());
     signed_out.map(|_| ()).map_err(|why| refused(format!("Signing out of {site} didn't work: {why}")))
 }

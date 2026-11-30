@@ -733,7 +733,10 @@ than the review box's: nothing waits), `409 backend_key_retired`, `409
 no_device_to_approve` (the
 account has no Claktory signed in or no device that may approve: sign in on
 your own computer with the emailed code instead), `409 two_at_once` (another
-was waiting: both are cancelled), `429 rate_limited` (5 an hour per email,
+computer's was waiting: both are cancelled; one the same computer has
+waiting, with the same kind, `claktory_id` and `backend_key`, is replaced by
+the new one instead, and its poll answers `410 expired_token`; it isn't
+listed in `ended`), `429 rate_limited` (5 an hour per email,
 10 an hour per IP), `503 email_unavailable`.
 
 #### `POST /v1/claktories/authorize/poll` (signed by the start's key, without a token)
@@ -745,7 +748,8 @@ device that approved, the only one the new Claktory lets in at once (for 30
 minutes; not the generic first-device window). Spent then: polled again,
 `410 expired_token`. Errors: `401` (another key), `403 access_denied` (the
 person declined), `409 two_at_once` (cancelled: another computer asked at
-the same time), `410 expired_token` (10 minutes passed, or spent; an
+the same time), `410 expired_token` (10 minutes passed, spent, or replaced
+by the same computer asking again; an
 approved request not polled within 10 minutes of its expiry too), and
 sign-in verify's `409 claktory_taken`, `403 too_many_claktories`, `409
 backend_key_retired`, and `403 review_account` (a review email's request
@@ -756,7 +760,8 @@ under a key other than the review box's: ended, never registered).
 Claktory signed in and a device that may approve, answers `409
 authorization_pending` with `request_id`, `expires_in` and `interval`: the
 code is spent, the request now waits for the person's approval as a
-start's does, and the Claktory polls as above. The account's first
+start's does (replacing one the same Claktory, with the same key, had
+waiting), and the Claktory polls as above. The account's first
 Claktory, and a Claktory signing in again to its account with the backend
 key it has there now (proven as for a move), are signed in by the code
 alone.
@@ -797,9 +802,11 @@ unavailable` (the DM list couldn't be read: nothing was decided).
 #### `GET /v1/claktories/authorizations` (signed)
 `200 {"waiting": ["<id>"], "ended": [...]}`: the account's request waiting,
 by id only, for a Claktory to ring the bell on the person's devices. The
-check-in's answer carries the same list, as `authorizations_waiting`.
+check-in's answer carries the same list, as `authorizations_waiting`. A
+computer joining only: never a move or the account page's (below).
 
-`ended` lists the account's requests to join (never a move, nor the asking
+`ended` lists the account's requests to join (never a move, the account
+page's, nor the asking
 Claktory's own) that stopped in the last 7 days, oldest first, for the Claktory's History: `{"id", "how",
 "seen": {"ip", "network", "place"}, "says": {"name", "platform", "version"},
 "started", "ended", "answered_by"}`, as the card showed them. `how` is
@@ -810,6 +817,27 @@ the device that approved or declined it, empty otherwise or once that device
 is gone. A service from before it sends no `ended`. The service forgets a
 request to join, the whole of it, 7 days after it ended (answered or run
 out); a move 10 minutes after its expiry.
+
+#### The account page's Delete account and Remove (`--web-approval`)
+The account page signs in with an emailed code alone. So with
+`--web-approval`, once the account has a device that may approve (a
+Claktory signed in, and a device signed in by email itself, as for a
+computer joining), its **Delete account**, **Remove** (a Claktory) and
+**Remove** (a device) do nothing by themselves: each asks the account's
+devices for approval, as a computer joining does (one request at a time,
+for 10 minutes; another waiting ends both), and the page shows where it
+stands at `GET /account/approval?id=<id>`, looking again every 5 seconds.
+`GET /v1/devices/authorizations` lists it with `"kind": "web"` and
+`"action"`: `delete_account`, `remove_claktory` or `remove_device`, with
+`says.name` the Claktory's or device's name ("" for the account), `seen` the
+browser's address, and a `fingerprint` of this request alone. An app that
+knows only `"claktory"` shows nothing of it, and no Claktory rings for it
+(it's in neither `waiting` nor `ended`). It's approved as a computer is, by
+a device signed in by email itself with a Claktory's word that it's allowed
+there (and on the DM list when that applies), and only then carried out, at
+once; declined or run out, nothing changes. Asking counts 5 an hour per
+email. An account with no device that may approve, a review account, or a
+service without `--web-approval` does it at once, as before.
 
 ### Moves with an account (#546 moves)
 

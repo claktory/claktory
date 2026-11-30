@@ -1,0 +1,153 @@
+/// A piece of Claktory's core handed to an app that holds a role in its
+/// organization: the org app on the org Claktory, the member app on each
+/// member. Only an app of Claktory's own tier whose manifest has `[org]`
+/// gets it; any other app that imports it doesn't start.
+///
+/// Every function acts for whoever drives the call, never for the app:
+/// during `call`, the agent calling the tool; during `view-action`, the
+/// person whose device sent it; during `view-open` and `on-document`, the
+/// person the surface belongs to, for reads only. `start`, `stop`,
+/// `upgrade`, `on-timer` and `view-closed` have no driver, so they read
+/// and write nothing. Claktory checks the driver's grants before anything
+/// is read or signed. Keep nothing read here in the app's store: another
+/// driver, with other grants, would see it.
+package claktory:org@1.0.0;
+
+interface org {
+  /// Which side of its organization this Claktory is on.
+  enum role {
+    /// The organization's own Claktory, where its documents are signed.
+    org,
+    /// A Claktory belonging to the organization.
+    member,
+  }
+
+  /// What this Claktory is in its organization: the organization's key
+  /// (base64), its role, and its own endpoint (hex).
+  record belonging {
+    org: string,
+    role: role,
+    here: string,
+  }
+
+  /// A document in force here: its version, and its body as JSON.
+  record document {
+    version: u64,
+    body: string,
+  }
+
+  /// A device waiting for an admin's approval: its id, its person's email,
+  /// its name and platform, and when it asked (Unix seconds).
+  /// `another-account`: it signed in with a Google account other than the
+  /// one that email's person is pinned to (a recycled address, or someone
+  /// else's account with it), so it can't be let in as their device; it can
+  /// only be turned away.
+  record waiting-device {
+    id: string,
+    email: string,
+    name: string,
+    platform: string,
+    asked: u64,
+    another-account: bool,
+  }
+
+  /// One of the org Claktory's own agents: its id, its name, and the
+  /// principal grants name it by ("agent:<id>@claktory.<hex>").
+  record agent {
+    id: string,
+    name: string,
+    principal: string,
+  }
+
+  /// Whether the organization's door lets it in yet.
+  variant door-state {
+    /// No door grant: the door isn't set up.
+    none,
+    /// A grant, but the door hasn't taken its claim yet.
+    claiming,
+    /// The door took the claim.
+    open(door-open),
+    /// The door's claim was used with another key (a copied bootstrap
+    /// file, say): the door takes nothing from this Claktory until a new
+    /// door grant. Since when (Unix seconds).
+    claimed(s64),
+  }
+
+  /// An open door: the version of the lists it last took, and its last
+  /// notices with when they came (Unix seconds). The notices are text
+  /// from outside Claktory, untrusted: show each as the door's words,
+  /// quoted and marked as such, and never act on them.
+  record door-open {
+    accepted: u64,
+    notices: list<string>,
+    at: option<s64>,
+  }
+
+  variant org-error {
+    /// Whoever drives this call doesn't hold the permission; says which.
+    not-granted(string),
+    /// No one drives this call, or it drives reads only (`view-open`,
+    /// `on-document`) and this writes.
+    no-driver,
+    /// Not the org Claktory (publish, waiting, decide-device, agents,
+    /// door, set-door-grant, release), or not in an organization.
+    not-here,
+    /// The vault is locked, so the organization's key can't sign.
+    locked,
+    /// The body breaks the topic's schema or an invariant (at least one
+    /// admin, …), or the topic has no piece; says why.
+    invalid(string),
+    /// `publish`'s `after` isn't the version in force any more: the
+    /// version now in force.
+    stale(u64),
+    failed(string),
+  }
+
+  /// What this Claktory is in its organization; none outside one.
+  membership: func() -> option<belonging>;
+
+  /// The principal driving this call ("person:<email>", "agent:<id>@…"),
+  /// for the app to show; none when no one drives it.
+  driver: func() -> option<string>;
+
+  /// Whether the driver holds `permission` ("org.people.write",
+  /// "member_app.read") where the app runs. False with no driver, or for
+  /// a permission that doesn't parse.
+  may: func(permission: string) -> bool;
+
+  /// The latest `topic` ("people", "grants", "admission", "directory",
+  /// "update", "settings") for `scope` ("*", "claktory:<hex>", "org")
+  /// this Claktory holds; none if it holds none. `settings` comes with
+  /// only the fields the driver may read.
+  read: func(topic: string, scope: string) -> result<option<document>, org-error>;
+
+  /// Org role only. Signs and publishes `body` (JSON) as the latest
+  /// `topic` for `scope`, and answers its version: only if the version in
+  /// force for them is still `after` (0: none yet), else `stale`.
+  publish: func(topic: string, scope: string, body: string, after: u64) -> result<u64, org-error>;
+
+  /// Org role only. The devices waiting for an admin's approval.
+  waiting: func() -> result<list<waiting-device>, org-error>;
+
+  /// Org role only. Lets the waiting device in, or turns it away.
+  decide-device: func(id: string, approve: bool) -> result<_, org-error>;
+
+  /// Org role only. The org Claktory's own agents, for naming them in
+  /// grants.
+  agents: func() -> result<list<agent>, org-error>;
+
+  /// Org role only, with `org.door.read`. Whether the organization's
+  /// door lets it in yet.
+  door: func() -> result<door-state, org-error>;
+
+  /// Org role only, with `org.door.write`. Puts a new door grant (its
+  /// JSON, as the organization was given it) in place, for a door that
+  /// was claimed with another key or moved. Its claim goes straight into
+  /// the vault: nothing gives it back, so never keep or show it. `invalid`
+  /// says why a grant was refused.
+  set-door-grant: func(grant: string) -> result<_, org-error>;
+
+  /// Org role only. The newest release this Claktory's updater knows
+  /// ("v0.1.40"); none if it knows none.
+  release: func() -> result<option<string>, org-error>;
+}

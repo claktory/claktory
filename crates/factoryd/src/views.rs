@@ -1,5 +1,5 @@
 //! What each agent's view hides: every value too strong to guess, and the
-//! weak values of the secrets it was given. A weak value it wasn't given is
+//! weak values of the secrets it holds (`Factory::in_view`). A weak value it wasn't given is
 //! left showing, since hiding it would tell the agent which of its guesses
 //! is the value. What the person sees, and what goes out through pipes,
 //! is checked against every value (`Factory::redaction`).
@@ -25,27 +25,45 @@ struct Inner {
 impl Views {
     /// The vault's values are now `hidden`; `given` names the secrets an
     /// agent was given.
+    /// `given` reads the vault and the database, so it's called with no
+    /// view locked.
     pub(crate) fn set(&self, hidden: &[SecretVariable], partial: bool, given: impl Fn(&str) -> BTreeSet<String>) {
         let (strong, weak): (Vec<SecretVariable>, Vec<SecretVariable>) =
             hidden.iter().filter(|variable| !variable.public).cloned().partition(|variable| factory_agent::secrets::hard_to_guess(&variable.bytes()));
         let strong = Redactor::new(&strong);
-        let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.strong = Arc::new(if partial { strong.partial() } else { strong });
-        inner.weak = weak;
-        for (agent, redaction) in &inner.agents {
-            redaction.set(view(&inner.strong, &inner.weak, &given(agent)));
+        let agents: Vec<String> = {
+            let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            inner.strong = Arc::new(if partial { strong.partial() } else { strong });
+            inner.weak = weak;
+            inner.agents.keys().cloned().collect()
+        };
+        for agent in agents {
+            let names = given(&agent);
+            self.renew(&agent, &names);
         }
     }
 
     /// `agent`'s view, which follows the vault's changes.
     pub(crate) fn of(&self, agent: &str, given: impl FnOnce() -> BTreeSet<String>) -> Redaction {
+        if let Some(redaction) = self.0.lock().unwrap_or_else(PoisonError::into_inner).agents.get(agent) {
+            return redaction.clone();
+        }
+        let names = given();
         let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(redaction) = inner.agents.get(agent) {
             return redaction.clone();
         }
-        let redaction = Redaction::new(view(&inner.strong, &inner.weak, &given()));
+        let redaction = Redaction::new(view(&inner.strong, &inner.weak, &names));
         inner.agents.insert(agent.to_owned(), redaction.clone());
         redaction
+    }
+
+    /// `agent`'s view, made again with `given`, when it has one.
+    pub(crate) fn renew(&self, agent: &str, given: &BTreeSet<String>) {
+        let inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(redaction) = inner.agents.get(agent) {
+            redaction.set(view(&inner.strong, &inner.weak, given));
+        }
     }
 }
 

@@ -6,6 +6,7 @@
 use factory_protocol::v1;
 use rusqlite::params;
 
+use crate::factory::Factory;
 use crate::store::Store;
 use crate::transcript::now_ms;
 
@@ -57,22 +58,28 @@ pub(crate) struct Entry {
     pub agreement: bool,
 }
 
-/// Writes `entry` now, and forgets entries past 7 days.
-pub(crate) fn write(store: &Store, entry: &Entry) {
+/// What an entry keeps, as one line each: its origin, its path without
+/// its query or fragment, its action, its outcome and its target, the
+/// vault's values hidden before they're cut.
+fn kept(hide: &factory_agent::Redactor, entry: &Entry) -> [String; 5] {
     let path = entry.path.split(['?', '#']).next().unwrap_or_default();
-    let db = store.db();
+    let line = |text: &str, max: usize| line(&hide.redact(text), max);
+    [
+        line(&entry.origin, PATH_MAX),
+        line(path, PATH_MAX),
+        line(&entry.action, LINE_MAX),
+        line(&entry.outcome, LINE_MAX),
+        line(&entry.target, if entry.agreement { AGREEMENT_MAX } else { TARGET_MAX }),
+    ]
+}
+
+/// Writes `entry` now, and forgets entries past 7 days.
+pub(crate) fn write(factory: &Factory, entry: &Entry) {
+    let [origin, path, action, outcome, target] = kept(&factory.redaction.current(), entry);
+    let db = factory.store.db();
     let written = db.execute(
         "INSERT INTO errand_log (at, errand, agent, origin, path, action, outcome, target) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![
-            now_ms(),
-            entry.errand,
-            entry.agent,
-            line(&entry.origin, PATH_MAX),
-            line(path, PATH_MAX),
-            line(&entry.action, LINE_MAX),
-            line(&entry.outcome, LINE_MAX),
-            line(&entry.target, if entry.agreement { AGREEMENT_MAX } else { TARGET_MAX }),
-        ],
+        params![now_ms(), entry.errand, entry.agent, origin, path, action, outcome, target],
     );
     if let Err(error) = written {
         tracing::warn!(%error, "couldn't log an errand's step");
@@ -113,7 +120,17 @@ pub(crate) fn list(store: &Store, errand: &str, agent: &str) -> Result<v1::Erran
 
 #[cfg(test)]
 mod tests {
-    use super::line;
+    use super::{Entry, kept, line};
+
+    #[test]
+    fn an_entry_shows_no_piece_of_a_value_where_it_is_cut() {
+        crate::straddle::no_piece_across(super::TARGET_MAX, |hide, text| {
+            kept(hide, &Entry { target: text.to_owned(), ..Entry::default() })[4].trim_end_matches('…').to_owned()
+        });
+        crate::straddle::no_piece_across(super::LINE_MAX, |hide, text| {
+            kept(hide, &Entry { outcome: text.to_owned(), ..Entry::default() })[3].trim_end_matches('…').to_owned()
+        });
+    }
 
     #[test]
     fn lines_are_plain_and_short() {

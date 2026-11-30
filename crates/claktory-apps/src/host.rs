@@ -5,19 +5,20 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use factory_protocol::apps::{Call, Done, Frame, Load, Ready, ViewAction, ViewClosed, ViewOpen, frame::Body};
+use factory_protocol::apps::{Call, Done, Frame, Load, OnDocument, Ready, ViewAction, ViewClosed, ViewOpen, frame::Body};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine};
 
-use crate::app::{Caller, Deadlines, Owner, Request, Spec, State};
+use crate::app::{Caller, Deadlines, Document, Owner, Request, Spec, State};
 use crate::frames::{self, Outbox};
 use crate::net::Rule;
 
-/// The WIT worlds this host runs: 1.0 apps, and 1.1 apps (views).
-pub const WORLDS: [&str; 2] = ["claktory:app@1", "claktory:app@1.1"];
+/// The WIT worlds this host runs: 1.0 apps, 1.1 apps (views), and 1.2
+/// apps (a role in an organization).
+pub const WORLDS: [&str; 3] = ["claktory:app@1", "claktory:app@1.1", "claktory:app@1.2"];
 
 /// How often the epoch ticks: how soon a busy app yields.
 const TICK: Duration = Duration::from_millis(10);
@@ -31,6 +32,8 @@ struct Loaded {
 pub struct Host {
     engine: Engine,
     linker: Linker<State>,
+    /// `linker` and claktory:org, for an app that holds a role.
+    org_linker: Linker<State>,
     outbox: Arc<Outbox>,
     apps: Mutex<HashMap<String, Loaded>>,
     deadlines: Deadlines,
@@ -67,6 +70,7 @@ pub async fn serve_with(
 ) -> std::io::Result<()> {
     let engine = engine().map_err(std::io::Error::other)?;
     let linker = crate::app::linker(&engine).map_err(std::io::Error::other)?;
+    let org_linker = crate::app::org_linker(&engine).map_err(std::io::Error::other)?;
     let (frames, mut outgoing) = mpsc::unbounded_channel::<Frame>();
     let writer = tokio::spawn(async move {
         while let Some(frame) = outgoing.recv().await {
@@ -76,7 +80,7 @@ pub async fn serve_with(
             }
         }
     });
-    let host = Arc::new(Host { engine, linker, outbox: Arc::new(Outbox::new(frames)), apps: Mutex::new(HashMap::new()), deadlines });
+    let host = Arc::new(Host { engine, linker, org_linker, outbox: Arc::new(Outbox::new(frames)), apps: Mutex::new(HashMap::new()), deadlines });
     let ended = loop {
         let frame = match frames::read(&mut input).await {
             Ok(Some(frame)) => frame,
@@ -110,20 +114,24 @@ impl Host {
         let queued = match body {
             Body::Start(start) => self.enqueue(&start.app_id, Request::Start),
             Body::Stop(stop) => self.enqueue(&stop.app_id, Request::Stop),
-            Body::Call(Call { app_id, tool, args, caller, caller_project, caller_admin, caller_tainted }) => {
+            Body::Call(Call { app_id, tool, args, caller, caller_project, caller_admin, caller_tainted, driven }) => {
                 let caller = Caller {
                     id: caller,
                     project: (!caller_project.is_empty()).then_some(caller_project),
                     admin: caller_admin,
                     tainted: caller_tainted,
                 };
-                self.enqueue(&app_id, |answer| Request::Call { tool, args, caller, answer })
+                self.enqueue(&app_id, |answer| Request::Call { tool, args, caller, driven, answer })
             }
-            Body::ViewOpen(ViewOpen { app_id, view, params, surface }) => {
-                self.enqueue(&app_id, |answer| Request::ViewOpen { view, params, surface, answer })
+            Body::ViewOpen(ViewOpen { app_id, view, params, surface, driven }) => {
+                self.enqueue(&app_id, |answer| Request::ViewOpen { view, params, surface, driven, answer })
             }
-            Body::ViewAction(ViewAction { app_id, surface, message }) => {
-                self.enqueue(&app_id, |answer| Request::ViewAction { surface, message, answer })
+            Body::ViewAction(ViewAction { app_id, surface, message, driven }) => {
+                self.enqueue(&app_id, |answer| Request::ViewAction { surface, message, driven, answer })
+            }
+            Body::OnDocument(OnDocument { app_id, surface, topic, scope, version, driven }) => {
+                let document = Document { surface, topic, scope, version };
+                self.enqueue(&app_id, |answer| Request::OnDocument { document, driven, answer })
             }
             Body::ViewClosed(ViewClosed { app_id, surface }) => self.enqueue(&app_id, |answer| Request::ViewClosed { surface, answer }),
             Body::Hello(hello) => {
@@ -184,7 +192,12 @@ impl Host {
             upgrade_from: Some(load.upgrade_from.clone()).filter(|from| !from.is_empty()),
             deadlines: self.deadlines,
         };
-        let owner = Owner::new(spec, &component, &self.linker, self.outbox.clone())?;
+        let linker = match load.org_role.as_str() {
+            "" => &self.linker,
+            "org" | "member" => &self.org_linker,
+            other => return Err(format!("\"{other}\" isn't a role in an organization.")),
+        };
+        let owner = Owner::new(spec, &component, linker, self.outbox.clone())?;
         self.unload(&load.app_id).await;
         let (requests, receiver) = mpsc::unbounded_channel();
         let task = tokio::spawn(owner.run(receiver));

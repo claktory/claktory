@@ -9,6 +9,7 @@ use iroh::endpoint::{RecvStream, SendStream};
 use serde::de::DeserializeOwned;
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 /// The worker link's ALPN, a worker's only one: never a device's.
 pub const ALPN: &[u8] = b"claktory-worker/1";
@@ -19,6 +20,9 @@ pub const REMOVED: u32 = 2;
 
 /// What a worker joins as.
 pub const ROLE_WORKER: &str = "worker";
+
+/// What a host joins as: it runs whole Claktories, never agents' tools.
+pub const ROLE_HOST: &str = "host";
 
 /// At most this big, a frame either way in this version: a tool's result,
 /// an image read with read_image included.
@@ -38,6 +42,10 @@ pub(crate) struct Hello {
     /// Where it keeps its agents' folders.
     pub root: String,
     pub disk_free: u64,
+    /// A host's container runtime and disk mode ("podman, quota"); empty
+    /// for a worker, or a host with none it can use.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub runtime: String,
     /// Only when it joins: the computer and its join code's token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub join: Option<Join>,
@@ -133,6 +141,13 @@ pub(crate) enum Request {
     /// it's Ok, a bundle of its branch and its work not committed, without
     /// what `not` holds, to the stream's end.
     Depart { repo: String, agent: String, name: String, branch: String, not: Vec<String> },
+    /// Removes an agent's checkout there and its branch, once they came
+    /// home. Answered with `Answer`.
+    Forget { repo: String, agent: String, name: String, branch: String },
+    /// Rebases an agent's checkout there onto main, or home's branch
+    /// `onto` there, and runs the project's check in it, stopped when home
+    /// stops reading. Answered with `trees::queue::Prepared`.
+    Prepare { repo: String, agent: String, name: String, main: String, onto: Option<String>, check: Option<crate::trees::queue::Check> },
     /// An agent's next task there comes after task-`after`. Answered with
     /// `Answer`.
     TasksAfter { agent: String, after: u64 },
@@ -258,6 +273,15 @@ impl Answer {
     }
 }
 
+/// RepoSync's answer: an `Answer`, with the agents whose checkouts there
+/// had main checked out and were detached for it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Synced {
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detached: Vec<String>,
+}
+
 /// One call of an agent's coding tool.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ToolCall {
@@ -325,6 +349,9 @@ pub(crate) enum Control {
     Detach,
     /// Stop it.
     Cancel,
+    /// What became of the output the worker sent to save (`Reply::Save`):
+    /// the saved secret's record, or why nothing was saved.
+    Saved { record: Option<String>, error: Option<String> },
 }
 
 /// What the worker says during a tool call.
@@ -345,6 +372,57 @@ pub(crate) enum Reply {
     TaskStarted(Task),
     /// Its result, or why it failed.
     Done { result: Option<factory_agent::types::ToolResult>, error: Option<String> },
+    /// The command's whole output, to save as a new secret (its bash
+    /// call's `save_as`): home saves it and answers with `Control::Saved`.
+    Save(Output),
+}
+
+/// A command's whole output for its `save_as`, as hex, wiped from memory
+/// when dropped; never shown or logged.
+#[derive(Clone)]
+pub(crate) struct Output(pub Zeroizing<String>);
+
+impl Output {
+    pub(crate) fn of(bytes: &[u8]) -> Output {
+        let mut hex = Zeroizing::new(String::with_capacity(bytes.len() * 2));
+        for byte in bytes {
+            hex.push(char::from(b"0123456789abcdef"[usize::from(byte >> 4)]));
+            hex.push(char::from(b"0123456789abcdef"[usize::from(byte & 15)]));
+        }
+        Output(hex)
+    }
+
+    /// The output's bytes; None when it isn't hex.
+    pub(crate) fn bytes(&self) -> Option<Zeroizing<Vec<u8>>> {
+        let hex = self.0.as_bytes();
+        if !hex.len().is_multiple_of(2) {
+            return None;
+        }
+        let digit = |byte: u8| char::from(byte).to_digit(16).and_then(|digit| u8::try_from(digit).ok());
+        let mut bytes = Zeroizing::new(Vec::with_capacity(hex.len() / 2));
+        for pair in hex.chunks(2) {
+            bytes.push((digit(pair[0])? << 4) | digit(pair[1])?);
+        }
+        Some(bytes)
+    }
+}
+
+impl std::fmt::Debug for Output {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Output(…)")
+    }
+}
+
+impl Serialize for Output {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Output {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Output, D::Error> {
+        String::deserialize(deserializer).map(|hex| Output(Zeroizing::new(hex)))
+    }
 }
 
 /// A background task, as `factory_agent::tools::bash::Task`.
@@ -406,13 +484,19 @@ impl From<factory_agent::tools::bash::Finished> for Finished {
 
 /// Writes one frame.
 pub(crate) async fn write<T: Serialize>(send: &mut SendStream, value: &T) -> Result<(), String> {
-    let body = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+    write_within(send, value, 0).await
+}
+
+/// As `write`, made in a buffer of `room` bytes to start with, wiped when
+/// it's dropped: room enough leaves no copy of a value behind.
+pub(crate) async fn write_within<T: Serialize>(send: &mut SendStream, value: &T, room: usize) -> Result<(), String> {
+    let mut body = Zeroizing::new(Vec::with_capacity(room));
+    serde_json::to_writer(&mut *body, value).map_err(|error| error.to_string())?;
     if body.len() > MOST {
         return Err("a frame too big to send".to_owned());
     }
-    let mut frame = (body.len() as u32).to_be_bytes().to_vec();
-    frame.extend_from_slice(&body);
-    send.write_all(&frame).await.map_err(|error| error.to_string())
+    send.write_all(&(body.len() as u32).to_be_bytes()).await.map_err(|error| error.to_string())?;
+    send.write_all(&body).await.map_err(|error| error.to_string())
 }
 
 /// One request on a stream of its own, answered with one frame of at most
@@ -467,7 +551,7 @@ async fn body<T: DeserializeOwned>(receive: &mut RecvStream, length: usize, most
     if length > most.min(MOST) {
         return Err(format!("a frame of {length} bytes, more than {most}"));
     }
-    let mut body = vec![0u8; length];
+    let mut body = Zeroizing::new(vec![0u8; length]);
     receive.read_exact(&mut body).await.map_err(|error| error.to_string())?;
     serde_json::from_slice(&body).map_err(|error| format!("a frame that doesn't read: {error}"))
 }

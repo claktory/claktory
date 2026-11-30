@@ -41,6 +41,16 @@ CREATE TABLE presentation_sidebars (
 );
 ";
 
+/// The migration that kept, per device, the agents whose checklist it
+/// shows as their whole team's (SetChecklistScope, card 666).
+pub(crate) const CHECKLIST_TEAM: &str = "
+CREATE TABLE presentation_checklist_team (
+    device TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    PRIMARY KEY (device, agent)
+);
+";
+
 /// The most places a record keeps, and the longest pane id.
 const PLACES_MOST: usize = 64;
 const LEAF_ID_MOST: usize = 128;
@@ -129,7 +139,11 @@ pub(crate) fn of(db: &Connection, device: &str) -> rusqlite::Result<v1::Presenta
         .collect::<rusqlite::Result<_>>()?;
     let sidebar_hidden =
         db.query_row("SELECT hidden FROM presentation_sidebars WHERE device = ?1", [device], |row| row.get(0)).optional()?.unwrap_or(false);
-    Ok(v1::Presentation { agents, sidebar_hidden })
+    let checklist_team =
+        crate::store::query(db, "SELECT agent FROM presentation_checklist_team WHERE device = ?1 ORDER BY agent", [device], |row| {
+            row.get(0)
+        })?;
+    Ok(v1::Presentation { agents, sidebar_hidden, checklist_team })
 }
 
 /// Sends `devices`' records to their connections.
@@ -209,6 +223,26 @@ pub(crate) fn set(factory: &Factory, device: &str, request: &v1::SetPresentation
     Ok(())
 }
 
+/// SetChecklistScope, from `device`'s connection: whether it shows the
+/// agent's checklist as its team's. Only an agent that leads others has a
+/// team.
+pub(crate) fn set_checklist_scope(factory: &Factory, device: &str, request: &v1::SetChecklistScope) -> Result<(), RequestError> {
+    let agent = request.agent_id.trim();
+    factory.known_agent(agent)?;
+    if request.team && crate::extensions::checklist::team::of(&factory.lock().config, agent).is_none() {
+        let name = crate::extensions::checklist::name_of(factory, agent);
+        return Err(RequestError::Checklist(format!("{name} leads no one, so its checklist has no team.")));
+    }
+    let db = factory.store.db();
+    if request.team {
+        db.execute("INSERT OR IGNORE INTO presentation_checklist_team (device, agent) VALUES (?1, ?2)", params![device, agent])?;
+    } else {
+        db.execute("DELETE FROM presentation_checklist_team WHERE device = ?1 AND agent = ?2", params![device, agent])?;
+    }
+    tell(factory, &db, [device.to_owned()]);
+    Ok(())
+}
+
 /// The agent's layout changed: panes it no longer has leave every device's
 /// record, and those devices hear of it.
 pub(crate) fn layout_changed(factory: &Factory, agent: &str) {
@@ -241,10 +275,13 @@ pub(crate) fn layout_changed(factory: &Factory, agent: &str) {
 pub(crate) fn forget_agent(factory: &Factory, agent: &str) -> rusqlite::Result<()> {
     let db = factory.store.db();
     let devices: Vec<String> = {
-        let mut statement = db.prepare("SELECT device FROM presentations WHERE agent = ?1")?;
+        let mut statement = db.prepare(
+            "SELECT device FROM presentations WHERE agent = ?1 UNION SELECT device FROM presentation_checklist_team WHERE agent = ?1",
+        )?;
         statement.query_map([agent], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?
     };
     db.execute("DELETE FROM presentations WHERE agent = ?1", [agent])?;
+    db.execute("DELETE FROM presentation_checklist_team WHERE agent = ?1", [agent])?;
     tell(factory, &db, devices);
     Ok(())
 }
@@ -254,6 +291,7 @@ pub(crate) fn forget_device(factory: &Factory, device: &str) -> rusqlite::Result
     let db = factory.store.db();
     db.execute("DELETE FROM presentations WHERE device = ?1", [device])?;
     db.execute("DELETE FROM presentation_sidebars WHERE device = ?1", [device])?;
+    db.execute("DELETE FROM presentation_checklist_team WHERE device = ?1", [device])?;
     factory.presentations.devices.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(device);
     Ok(())
 }

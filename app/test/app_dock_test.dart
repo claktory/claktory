@@ -51,6 +51,7 @@ final _telegram = AppInfo(
 Workspace _workspace({
   bool available = true,
   List<String> pinned = const ['charts', 'notes'],
+  Map<String, bool> filling = const {},
 }) => Workspace(
   agents: [
     Agent(
@@ -65,7 +66,7 @@ Workspace _workspace({
     ),
   ],
   selectedAgentId: 'june',
-  settings: Settings(userName: 'Matt'),
+  settings: Settings(userName: 'Matt', openFillingWindow: filling.entries),
   apps: available ? [_charts.deepCopy(), _notes, _telegram] : [],
   appsAvailable: available,
   pinnedApps: available ? pinned : [],
@@ -223,6 +224,45 @@ void main() {
       harness.backend.workspace.workspace.agents.single.layout,
       _workspace().agents.single.layout,
     );
+  });
+
+  testWidgets("where Settings say apps open beside the conversation, an "
+      "app's view is a pane there; this app can still fill the window", (
+    tester,
+  ) async {
+    final harness = await _show(tester, _workspace(filling: {'app': false}));
+    await tester.tap(_labeled('Charts, Running'));
+    await settle(tester);
+    expect(find.byType(ExpandedPane), findsNothing);
+    final sent = [
+      for (final m in harness.backend.sent)
+        if (m.hasSetLayout()) m.setLayout,
+    ];
+    expect(sent, hasLength(1));
+    expect(sent.single.agentId, 'june');
+    expect(sent.single.focus, isEmpty);
+    final opened = leaves(
+      harness.backend.workspace.workspace.agents.single.layout,
+    ).map((node) => node.leaf);
+    expect(
+      opened.where((leaf) => leaf.kind == appKind && leaf.appId == 'charts'),
+      hasLength(1),
+    );
+    // Open already: it glows, and the layout stays.
+    await tester.tap(_labeled('Charts, Running'));
+    await settle(tester);
+    expect(harness.backend.sent.where((m) => m.hasSetLayout()), hasLength(1));
+
+    // Charts alone set to fill the window: it does, over the layout.
+    await harness.apply(
+      tester,
+      _workspace(filling: {'app': false, 'app:charts': true}),
+    );
+    await settle(tester);
+    await tester.tap(_labeled('Charts, Running'));
+    await settle(tester);
+    expect(find.byType(ExpandedPane), findsOneWidget);
+    expect(harness.backend.sent.where((m) => m.hasSetLayout()), hasLength(1));
   });
 
   testWidgets('an app\'s view opens its entries\' places: the view filling '

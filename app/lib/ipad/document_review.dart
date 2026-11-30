@@ -583,10 +583,12 @@ class _DocumentReviewBarState extends State<DocumentReviewBar> {
 
   /// Return in the field: Submit, the typed comment as a reply (or the
   /// words a question asked for); nothing when it's empty, so a stray
-  /// Return never approves.
+  /// Return never approves. In focus mode it's a key like ⌘↩: nothing
+  /// while a key held from before the card came up is still down.
   void _submit(PendingReview ask) {
     if (_busy || _comment.text.trim().isEmpty) return;
     final session = widget.session;
+    if (session != null && !session.keysAnswerable) return;
     unawaited(session != null ? session.yes() : _answer(ask));
   }
 

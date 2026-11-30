@@ -32,6 +32,7 @@
 
 #include "core/launcher_plan.h"
 #include "flavor.h"
+#include "library_search.h"
 
 namespace {
 
@@ -269,6 +270,7 @@ void Tell(const wchar_t* text) {
 
 int APIENTRY wWinMain(_In_ HINSTANCE, _In_opt_ HINSTANCE, _In_ wchar_t*,
                       _In_ int) {
+  LimitLibrarySearch();
   // The app it starts comes to the front, as if the person had opened it.
   ::AllowSetForegroundWindow(ASFW_ANY);
   std::wstring root = OwnFolder();

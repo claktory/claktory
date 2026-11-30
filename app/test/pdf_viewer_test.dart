@@ -433,7 +433,8 @@ void main() {
     Finder field() =>
         find.descendant(of: bar, matching: find.byType(EditableText));
     expect(bar, findsNothing);
-    await tester.tap(find.text('Search'));
+    // The pane's Search; the sidebar's comes first.
+    await tester.tap(find.text('Search').last);
     await tester.pump();
     await tester.pump();
     expect(bar, findsOneWidget);

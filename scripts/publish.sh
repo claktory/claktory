@@ -551,9 +551,26 @@ for arch in ${LINUX[@]+"${LINUX[@]}"}; do
     [[ ! -f "$RELEASE/safe-browsing-seed.tar" ]] || cp "$RELEASE/safe-browsing-seed.tar" "$build/scripts/"
     BROWSER_SETUP=(scripts)
   fi
+  # An organization's host runs its Claktories with the seccomp profile
+  # Claktory ships, read beside its factoryd and only when its SHA-256 is the
+  # one that factoryd pins, and loads the AppArmor profile beside it where
+  # Docker runs with AppArmor on (install.sh --host).
+  HOST_FILES=()
+  if [[ -f "$SRC/scripts/image/seccomp.json" ]]; then
+    pinned="$(sed -n 's/^const SECCOMP_SHA256: &str = "\([0-9a-f]\{64\}\)";$/\1/p' "$SRC/crates/factoryd/src/computers/deploy.rs" 2>/dev/null)"
+    [[ "$(shasum -a 256 "$SRC/scripts/image/seccomp.json" | cut -d' ' -f1)" == "$pinned" ]] ||
+      { echo "scripts/image/seccomp.json isn't the profile factoryd pins (${pinned:-no pin found}): a host would refuse it" >&2; exit 1; }
+    cp "$SRC/scripts/image/seccomp.json" "$build/seccomp.json"
+    HOST_FILES+=(seccomp.json)
+  fi
+  if [[ -f "$SRC/scripts/image/apparmor/claktory-member" ]]; then
+    mkdir -p "$build/apparmor"
+    cp "$SRC/scripts/image/apparmor/claktory-member" "$build/apparmor/"
+    HOST_FILES+=(apparmor)
+  fi
   linux_name="factory-$VERSION-linux-$arch.tar.gz"
   COPYFILE_DISABLE=1 tar --no-xattrs --uid 0 --gid 0 --uname "" --gname "" -czf "$STAGE/$linux_name" \
-    -C "$build" factoryd claktory-apps claktory-speech claktory-wsl backend-version CHANGELOG.md ${APPS_DIR[@]+"${APPS_DIR[@]}"} ${TOOLS_DIR[@]+"${TOOLS_DIR[@]}"} ${BROWSER_SETUP[@]+"${BROWSER_SETUP[@]}"} \
+    -C "$build" factoryd claktory-apps claktory-speech claktory-wsl backend-version CHANGELOG.md ${APPS_DIR[@]+"${APPS_DIR[@]}"} ${TOOLS_DIR[@]+"${TOOLS_DIR[@]}"} ${BROWSER_SETUP[@]+"${BROWSER_SETUP[@]}"} ${HOST_FILES[@]+"${HOST_FILES[@]}"} \
     -C "$SRC" LICENSE.md \
     -C "$SRC/scripts" install-linux.sh claktory-wsl.sh
   FILES+=("$STAGE/$linux_name")

@@ -24,6 +24,10 @@
          Granted at install, nothing to ask; a phone without either confirms
          with its screen lock. -->
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <!-- A sound file plays on with the screen locked or in another app,
+         shown in the media controls (SoundSession.kt). Granted at install. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
 
     <application
         android:name=".ClaktoryApplication"
@@ -64,6 +68,13 @@
                 <action android:name="com.google.firebase.MESSAGING_EVENT" />
             </intent-filter>
         </service>
+        <!-- In the foreground while a sound file plays, with its media
+             notification (SoundSession.kt). Only the app's own
+             notification starts it. -->
+        <service
+            android:name=".PlaybackService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
         <!-- Firebase asks for no token until the person allows
              notifications (PushChannel.kt), and collects nothing of its own.
              It never shows a notification by itself: Play services doesn't

@@ -12,6 +12,10 @@
 //! install as "Install from a file…" (`install_local_app`), its file read
 //! and checked again then.
 //!
+//! The organization's two apps (`[org]`: the org app, the member app) are
+//! the exception: each is installed only on a Claktory with that place in
+//! its organization, whatever the person uninstalled, and never offered.
+//!
 //! The folder, the first that exists: `FACTORY_BUNDLED_APPS`; the running
 //! version's release (`<home>/releases/<version>/apps`, which an update and
 //! a roll-back always match); beside factoryd (`bin/apps`, put there by the
@@ -142,7 +146,8 @@ pub(crate) fn note_uninstalled(factory: &Factory, id: &str, key: &str, gone: boo
     let db = factory.store.db();
     let done = if !gone {
         db.execute("DELETE FROM app_uninstalled WHERE app = ?1", [id])
-    } else if factory.apps.bundled.offers(factory).iter().any(|offer| offer.manifest.id == id && offer.key == key) {
+    } else if factory.apps.bundled.offers(factory).iter().any(|offer| offer.manifest.id == id && offer.key == key && offer.manifest.org.is_none())
+    {
         db.execute("INSERT OR REPLACE INTO app_uninstalled (app, at) VALUES (?1, ?2)", rusqlite::params![id, crate::transcript::now_ms()])
     } else {
         return;
@@ -179,9 +184,12 @@ pub(crate) async fn keep_installed(factory: &Arc<Factory>) {
     let offers = factory.apps.bundled.offers(factory);
     for offer in offers {
         let id = offer.manifest.id.clone();
+        if offer.manifest.org.as_ref().is_some_and(|org| !role_here(factory, org.role)) {
+            continue;
+        }
         let installed = factory.lock().config.apps.iter().find(|app| app.id == id).cloned();
         match &installed {
-            None if uninstalled(&factory.store, &id) => continue,
+            None if offer.manifest.org.is_none() && uninstalled(&factory.store, &id) => continue,
             None => {}
             Some(app) if app.key != offer.key || !newer(&offer.manifest.version, &app.version) => continue,
             Some(_) => {
@@ -193,7 +201,7 @@ pub(crate) async fn keep_installed(factory: &Arc<Factory>) {
             }
         }
         let ask = v1::InstallLocalApp { bundled: id.clone(), ..Default::default() };
-        let reviewed = match factory.install_local_app(&ask).await {
+        let reviewed = match factory.install_app(&ask, super::Installer::Claktory).await {
             Ok(Some(reviewed)) => reviewed,
             Ok(None) => continue,
             Err(error) => {
@@ -202,7 +210,7 @@ pub(crate) async fn keep_installed(factory: &Arc<Factory>) {
             }
         };
         let approve = v1::InstallLocalApp { bundled: id.clone(), approve: true, sha256: reviewed.sha256, ..Default::default() };
-        match factory.install_local_app(&approve).await {
+        match factory.install_app(&approve, super::Installer::Claktory).await {
             Ok(_) if installed.is_none() => {
                 tracing::info!(app = %id, version = %offer.manifest.version, "installed one of Claktory's own apps, granting it nothing")
             }
@@ -212,13 +220,31 @@ pub(crate) async fn keep_installed(factory: &Arc<Factory>) {
     }
 }
 
+/// Whether this Claktory has the place in its organization an app holding
+/// `role` is for: the org app on the org Claktory, the member app on a
+/// member.
+pub(crate) fn role_here(factory: &Factory, role: bundle::OrgRole) -> bool {
+    let place = crate::feed::membership(factory).map(|membership| membership.role);
+    matches!(
+        (role, place),
+        (bundle::OrgRole::Org, Some(crate::feed::Role::Org)) | (bundle::OrgRole::Member, Some(crate::feed::Role::Member))
+    )
+}
+
+/// This Claktory joined an organization: the organization's app for its
+/// place is installed.
+pub(crate) fn place_changed(factory: &Factory) {
+    factory.apps.bundled.kept.store(false, std::sync::atomic::Ordering::Release);
+    factory.apps.poke();
+}
+
 /// Whether the installed `app` is one of the bundled ones (AppInfo.bundled).
 pub(crate) fn is_bundled(factory: &Factory, id: &str, key: &str) -> bool {
     factory.apps.available() && factory.apps.bundled.offers(factory).iter().any(|offer| offer.manifest.id == id && offer.key == key)
 }
 
 /// Whether app version `candidate` is newer than `than` ("0.2.1" > "0.2.0").
-fn newer(candidate: &str, than: &str) -> bool {
+pub(crate) fn newer(candidate: &str, than: &str) -> bool {
     crate::update::newer(&format!("v{candidate}"), &format!("v{than}"))
 }
 
@@ -252,6 +278,7 @@ pub(crate) fn view(factory: &Factory, config: &Config) -> Vec<v1::BundledApp> {
         .bundled
         .offers(factory)
         .into_iter()
+        .filter(|offer| offer.manifest.org.is_none())
         .filter_map(|offer| {
             let installed = config.apps.iter().find(|app| app.id == offer.manifest.id);
             let installed_version = offered(&offer, installed.map(|app| (app.version.as_str(), app.key.as_str())))?;

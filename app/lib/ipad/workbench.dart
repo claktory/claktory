@@ -14,13 +14,15 @@ import '../identity.dart';
 import '../layout.dart';
 import '../mobile/device.dart' show WindowControls, windowControls;
 import '../mobile/metrics.dart';
-import '../mobile/permission.dart' show registerPermissionHost;
+import '../mobile/permission.dart'
+    show coverPermissionHost, registerPermissionHost;
 import '../mobile/popover.dart' show presentPopover;
 import '../needs_you_focus.dart' show focusModeKey, focusModeOf, setFocusMode;
 import '../panes.dart' show PaneProjection, paneTitle, paneGlyph;
 import '../pinned_agents.dart' show openPinned, pinnedAgents;
 import '../protocol/factory/v1/factory.pb.dart';
 import '../scope.dart' show AppPage, AppScope;
+import '../search_box.dart' show PlaceSearch, openSearch;
 import '../selection.dart' show Unselectable;
 import '../sidebar.dart' show sidebarMove, undoSidebarMove;
 import 'columns.dart';
@@ -364,6 +366,7 @@ class Workbench extends StatefulWidget {
     this.panel,
     this.panelWidth = 0,
     this.agent,
+    this.covered = false,
   });
 
   /// The Claktories rail (ClaktoryRail).
@@ -386,6 +389,10 @@ class Workbench extends StatefulWidget {
   /// The selected agent, whose panes the switch and Panes go through.
   final Agent? agent;
 
+  /// A first-launch step ("What's your name?") is over the window: asks
+  /// from outside a screen wait until it's gone.
+  final bool covered;
+
   @override
   State<Workbench> createState() => _WorkbenchState();
 }
@@ -407,10 +414,22 @@ class _WorkbenchState extends State<Workbench> {
     super.initState();
     windowControls.addListener(_controlsChanged);
     _unhostPermissions = registerPermissionHost(context);
+    coverPermissionHost(context, covered: widget.covered);
     sidebarMove.addListener(_moveUndoChanged);
     FocusManager.instance.addListener(_moveUndoChanged);
     AppTabsKeys.available.addListener(_appTabsChanged);
+    PlaceSearch.open.addListener(_searchOpened);
     PointerHighlights.hold();
+  }
+
+  /// Search's box opening (the sidebar's Search, ⌘K) takes the sidebar's
+  /// place over the window: the sidebar goes, the box shows alone.
+  void _searchOpened() {
+    if (!mounted || !PlaceSearch.open.value) return;
+    final focus = context
+        .getInheritedWidgetOfExactType<WorkbenchScope>()
+        ?.notifier;
+    focus?.closeOverlay();
   }
 
   /// Tabs come and go as their views build and go, while this can't
@@ -481,6 +500,7 @@ class _WorkbenchState extends State<Workbench> {
     sidebarMove.removeListener(_moveUndoChanged);
     FocusManager.instance.removeListener(_moveUndoChanged);
     AppTabsKeys.available.removeListener(_appTabsChanged);
+    PlaceSearch.open.removeListener(_searchOpened);
     _moveEnds?.cancel();
     PointerHighlights.release();
     _focusMode?.removeListener(_focusModeChanged);
@@ -561,6 +581,12 @@ class _WorkbenchState extends State<Workbench> {
   @override
   void didUpdateWidget(Workbench old) {
     super.didUpdateWidget(old);
+    if (old.covered != widget.covered) {
+      // After the frame: an ask that waited shows over what's uncovered.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) coverPermissionHost(context, covered: widget.covered);
+      });
+    }
     // Choosing an agent in the sidebar over the window closes it.
     if (old.agent?.id != widget.agent?.id) {
       WorkbenchScope.of(context)._closeOverlayWhileBuilding();
@@ -615,6 +641,7 @@ class _WorkbenchState extends State<Workbench> {
         moveUndo: _moveUndo,
         undoMove: () => undoSidebarMove(context),
         appTabs: AppTabsKeys.available.value,
+        search: () => openSearch(context),
       );
       final textFactor = textFactorOf(MediaQuery.textScalerOf(context).scale);
       // The agent's panes show what fits this window, focused as the person

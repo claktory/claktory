@@ -350,6 +350,67 @@ async fn two_computers_asking_at_once_both_end_and_say_why() {
     assert_eq!(ask(&instance, &first, EMAIL, "mine").await.status, 200);
 }
 
+/// A computer asking again while its own request waits (it restarted, say)
+/// replaces that request rather than ending both as two at once; one
+/// claiming the same Claktory under another key is another computer.
+#[tokio::test]
+async fn a_computer_asking_again_replaces_its_own_request() {
+    let (instance, _studio, phone, _) = matts().await;
+    let server = Claktory::new("203.0.113.9");
+    let first = ask(&instance, &server, EMAIL, "box").await.json::<AuthorizeStarted>().request_id;
+    let again = ask(&instance, &server, EMAIL, "box").await;
+    assert_eq!(again.status, 200, "{}", again.text());
+    let again = again.json::<AuthorizeStarted>().request_id;
+    let (old, _) = poll(&instance, &server, &first).await;
+    assert_eq!(old.error(), "expired_token");
+    let (pending, _) = poll(&instance, &server, &again).await;
+    assert_eq!(pending.error(), "authorization_pending");
+    let cards = shown(&instance, &phone).await;
+    assert_eq!(cards.iter().map(|card| (card.id.as_str(), card.state.as_str())).collect::<Vec<_>>(), [(again.as_str(), "waiting")]);
+
+    let mut impostor = Claktory::new("198.51.100.99");
+    impostor.id = server.id.clone();
+    assert_eq!(ask(&instance, &impostor, EMAIL, "box").await.error(), "two_at_once");
+    let (ended, _) = poll(&instance, &server, &again).await;
+    assert_eq!(ended.error(), "two_at_once");
+}
+
+/// Path 4b: a Claktory that restarted while its sign-in waited for
+/// approval signs in again with a new code; its new request takes the old
+/// one's place, and History keeps only the one that was answered.
+#[tokio::test]
+async fn signing_in_again_while_waiting_for_approval_replaces_the_request() {
+    let (instance, studio, phone, account) = matts().await;
+    instance.advance(60);
+    let agents = Claktory::new("203.0.113.9");
+    let mut waiting = Vec::new();
+    for _ in 0..2 {
+        let started: SignInStarted = instance.start_sign_in(&agents, EMAIL, "agent-box").await.json();
+        let verify =
+            SignInVerify { request_id: started.request_id, code: instance.last_code(EMAIL), eph_pub: Ephemeral::new().public_b64() };
+        let answer = instance.post("/v1/sign-in/verify", &verify, &agents.ip).await;
+        assert_eq!((answer.status, answer.error()), (409, "authorization_pending".to_owned()), "{}", answer.text());
+        waiting.push(answer.value()["request_id"].as_str().expect("a request").to_owned());
+    }
+    let [old, id] = <[String; 2]>::try_from(waiting).expect("two");
+    let cards = shown(&instance, &phone).await;
+    assert_eq!(cards.iter().map(|card| (card.id.as_str(), card.state.as_str())).collect::<Vec<_>>(), [(id.as_str(), "waiting")]);
+    let approve =
+        json!({"approve": true, "fingerprint": cards[0].fingerprint, "allowed": word(&instance, &studio, &account, &phone, &id, None)});
+    assert_eq!(decide(&instance, &phone, &id, approve).await.status, 200);
+    let (answer, _) = poll(&instance, &agents, &id).await;
+    assert_eq!(answer.status, 200, "{}", answer.text());
+
+    let history = instance.signed(&studio, "GET", "/v1/claktories/authorizations", &json!({}), None).await;
+    let ended = history.json::<ClaktoryAuthorizations>().ended.unwrap_or_default();
+    assert_eq!(ended.iter().map(|join| (join.id.as_str(), join.how)).collect::<Vec<_>>(), [(id.as_str(), AuthorizationEnding::Approved)]);
+    let logged: String = rusqlite::Connection::open(&instance.db)
+        .expect("the database")
+        .query_row("SELECT what FROM authorization_log WHERE request_id = ?1", [&old], |row| row.get(0))
+        .expect("logged");
+    assert_eq!(logged, "replaced");
+}
+
 #[tokio::test]
 async fn nobody_to_approve_is_said_and_starts_are_limited() {
     let instance = start().await;
@@ -427,8 +488,9 @@ async fn a_request_declined_or_run_out_gives_back_its_start() {
     started(ask(&instance, &server, EMAIL, "box").await);
     let (again, _) = poll(&instance, &server, &ran_out).await;
     assert_eq!(again.error(), "expired_token", "polled again, it gives nothing back");
+    let other = Claktory::new("203.0.113.12");
     for _ in 0..2 {
-        assert_eq!(ask(&instance, &server, EMAIL, "box").await.error(), "two_at_once");
+        assert_eq!(ask(&instance, &other, EMAIL, "theirs").await.error(), "two_at_once");
         started(ask(&instance, &server, EMAIL, "box").await);
     }
     assert_eq!(ask(&instance, &server, EMAIL, "box").await.status, 429, "five starts, none given back");

@@ -35,6 +35,8 @@ use serde_json::{Value, json};
 
 use crate::Failure;
 
+mod shutdown;
+
 /// The real Claktory's port and the dev Claktory's: never a sandbox's.
 pub const REAL_PORTS: [u16; 2] = [7420, 7421];
 /// Where free ports are looked for.
@@ -178,6 +180,9 @@ pub struct Sandbox {
     pub account_pid: Option<i32>,
     pub model_port: Option<u16>,
     pub model_pid: Option<i32>,
+    started: Option<String>,
+    account_started: Option<String>,
+    model_started: Option<String>,
     pub bin: PathBuf,
     pub commit: String,
     /// The machine name its Claktory shows (devices, the footer, move
@@ -286,6 +291,9 @@ impl Sandbox {
             "account_pid": self.account_pid,
             "model_port": self.model_port,
             "model_pid": self.model_pid,
+            "started": self.started,
+            "account_started": self.account_started,
+            "model_started": self.model_started,
             "bin": self.bin,
             "commit": self.commit,
             "machine_name": self.machine_name,
@@ -308,6 +316,7 @@ impl Sandbox {
     fn load(dir: &Path) -> Option<Sandbox> {
         let record: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("sandbox.json")).ok()?).ok()?;
         let number = |key: &str| record.get(key).and_then(Value::as_i64);
+        let text = |key: &str| record.get(key).and_then(Value::as_str).map(str::to_owned);
         let name = record.get("name")?.as_str()?.to_owned();
         Some(Sandbox {
             // Sandboxes from before it had one: the default.
@@ -320,6 +329,9 @@ impl Sandbox {
             account_pid: number("account_pid").and_then(|pid| i32::try_from(pid).ok()),
             model_port: number("model_port").and_then(|port| u16::try_from(port).ok()),
             model_pid: number("model_pid").and_then(|pid| i32::try_from(pid).ok()),
+            started: text("started"),
+            account_started: text("account_started"),
+            model_started: text("model_started"),
             bin: PathBuf::from(record.get("bin")?.as_str()?),
             commit: record.get("commit").and_then(Value::as_str).unwrap_or_default().to_owned(),
             speech: record.get("speech").and_then(Value::as_bool).unwrap_or(false),
@@ -473,6 +485,9 @@ pub fn up(request: Up) -> Result<Sandbox, Failure> {
         account_pid: None,
         model_port: None,
         model_pid: None,
+        started: None,
+        account_started: None,
+        model_started: None,
         bin: bin.clone(),
         commit: std::env::var("CLAKTORY_QA_COMMIT").unwrap_or_default(),
         machine_name,
@@ -495,7 +510,11 @@ pub fn up(request: Up) -> Result<Sandbox, Failure> {
     if let Err(mut failure) = started {
         // Whatever started goes again, and the folder with it; its logs
         // stay, where the failure now says.
-        stop(&sandbox);
+        if let Err(cleanup) = shutdown::stop(&sandbox) {
+            let registered = sandbox.save().err().map_or(String::new(), |error| format!(" {}", error.message));
+            failure.message = format!("{} {}{registered}", failure.message, cleanup.message);
+            return Err(failure);
+        }
         if let Some(kept) = keep_logs(&root, &dir) {
             failure.message = failure.message.replace(&dir.display().to_string(), &kept.display().to_string());
         }
@@ -563,6 +582,7 @@ fn start(sandbox: &mut Sandbox, account: bool, model: Option<&Option<PathBuf>>, 
         let child = spawn_detached(&mut serve).map_err(|error| Failure::failed(format!("Can't start qa-model: {error}")))?;
         sandbox.model_port = Some(port);
         sandbox.model_pid = i32::try_from(child.id()).ok();
+        sandbox.model_started = sandbox.model_pid.and_then(shutdown::started_at);
         drop(child);
         sandbox.save()?;
         let address = SocketAddr::from(([127, 0, 0, 1], port));
@@ -602,6 +622,7 @@ fn start(sandbox: &mut Sandbox, account: bool, model: Option<&Option<PathBuf>>, 
         let child = spawn_detached(&mut serve).map_err(|error| Failure::failed(format!("Can't start claktory-account: {error}")))?;
         sandbox.account_port = Some(port);
         sandbox.account_pid = i32::try_from(child.id()).ok();
+        sandbox.account_started = sandbox.account_pid.and_then(shutdown::started_at);
         drop(child);
         sandbox.save()?;
         let address = SocketAddr::from(([127, 0, 0, 1], port));
@@ -659,6 +680,7 @@ fn launch(sandbox: &mut Sandbox) -> Result<(), Failure> {
     sandbox.save()?;
     let child = spawn_detached(&mut factoryd).map_err(|error| Failure::failed(format!("Can't start factoryd: {error}")))?;
     sandbox.pid = i32::try_from(child.id()).unwrap_or(0);
+    sandbox.started = shutdown::started_at(sandbox.pid);
     drop(child);
     sandbox.save()?;
     let address = SocketAddr::from(([127, 0, 0, 1], sandbox.port));
@@ -928,30 +950,6 @@ fn end(pid: i32) {
     }
 }
 
-/// Ends a sandbox's processes, each with its process group (what factoryd
-/// started), asking first and insisting after 10 s.
-pub fn stop(sandbox: &Sandbox) {
-    let processes = [
-        (sandbox.pid, sandbox.factoryd()),
-        (sandbox.account_pid.unwrap_or(0), sandbox.bin.join(program("claktory-account"))),
-        (sandbox.model_pid.unwrap_or(0), sandbox.bin.join(program("claktory-qa"))),
-    ];
-    for (pid, program) in &processes {
-        if alive(*pid, program) {
-            ask_to_end(*pid);
-        }
-    }
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while processes.iter().any(|(pid, program)| alive(*pid, program)) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    for (pid, program) in &processes {
-        if alive(*pid, program) {
-            end(*pid);
-        }
-    }
-}
-
 /// What factoryd's environment always holds, beyond what any program
 /// needs: its home and port, the machine name it shows (so no sandbox
 /// shows this computer's), Claktory's browser when asked for, and with
@@ -1024,7 +1022,7 @@ pub fn restart(sandbox: &mut Sandbox, kill: bool) -> Result<(), Failure> {
 
 /// Ends a sandbox and, unless `keep`, deletes its folder.
 pub fn down(sandbox: &Sandbox, keep: bool) -> Result<(), Failure> {
-    stop(sandbox);
+    shutdown::stop(sandbox)?;
     if !keep {
         // The folder is the root's child, checked by `root`.
         std::fs::remove_dir_all(&sandbox.dir)

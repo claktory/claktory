@@ -1,6 +1,5 @@
-//! Report types as data: anyone untainted defines one (the person in the
-//! app, an admin agent through pipes_report_type while it has read nothing
-//! from outside), and a pipe enables a few of them. A type can only narrow
+//! Report types as data: the person defines one in the app, or an admin
+//! agent through pipes_report_type, and a pipe enables a few of them. A type can only narrow
 //! what crosses from a liaison to its reader: its fields are of the closed
 //! kinds (`schema::Kind`), within the ceilings in code, and no field
 //! addresses anyone (each rule checked in `validate`).
@@ -497,8 +496,7 @@ pub(crate) fn widened(before: &Schema, fields: &[Field]) -> Vec<String> {
 
 /// Defines a type (`draft.id` empty), or edits one into its next version
 /// (`base`: the version the editor started from; None takes the current).
-/// `by`: "" for the person, else the admin agent, untainted (the caller
-/// checks). An edit that changes nothing keeps the current version.
+/// `by`: "" for the person, else the admin agent (the caller checks). An edit that changes nothing keeps the current version.
 pub(crate) fn save(factory: &Arc<Factory>, draft: &Draft, base: Option<u32>, by: &str) -> Result<Arc<Schema>, String> {
     let (name, fields, outcomes) = validate(draft)?;
     let known = all(factory);

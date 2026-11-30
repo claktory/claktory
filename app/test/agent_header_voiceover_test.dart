@@ -3,6 +3,7 @@
 // does what a click does, rather than landing on the pane around it.
 import 'dart:ui' show Tristate;
 
+import 'package:factory_app/layout.dart' show extensionKind, leaves;
 import 'package:factory_app/inbox.dart' show NeedsYouList;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:fixnum/fixnum.dart';
@@ -33,6 +34,12 @@ Future<void> _press(WidgetTester tester, String label) async {
   }
   await settle(tester);
 }
+
+/// The panels a layout sent shows.
+List<String> _panels(ViewNode root) => [
+  for (final leaf in leaves(root))
+    if (leaf.leaf.kind == extensionKind) leaf.leaf.path,
+];
 
 void main() {
   testWidgets('the name opens its settings', (tester) async {
@@ -74,9 +81,9 @@ void main() {
       header(checklistOpen: 4, tasksRunning: 2),
     );
     await _press(tester, 'Tasks, 2 running');
-    expect(harness.last.openPanel.extensionId, 'tasks');
+    expect(_panels(harness.last.setLayout.root), ['tasks']);
     await _press(tester, 'Checklist, 4 open');
-    expect(harness.last.openPanel.extensionId, 'checklist');
+    expect(_panels(harness.last.setLayout.root), ['checklist']);
     // Toggles that read as on, never dimmed.
     for (final label in ['Tasks, 2 running', 'Checklist, 4 open']) {
       final flags = _node(tester, label).getSemanticsData().flagsCollection;

@@ -1288,6 +1288,25 @@ class _ThumbDockState extends State<_ThumbDock> {
                       ),
                     ),
                   );
+            // The card's own word on its answer, keyboard up or not: why
+            // its yes waits (the file to review doesn't open), or that it
+            // isn't sent yet.
+            final status = answer.status;
+            final statusText = status == null || status.isEmpty
+                ? null
+                : Padding(
+                    padding: const EdgeInsets.only(bottom: Space.s),
+                    child: MediaQuery.withClampedTextScaling(
+                      maxScaleFactor: phoneTitleTextScale,
+                      child: Text(
+                        status,
+                        key: const ValueKey('phone-dock-status'),
+                        textAlign: TextAlign.center,
+                        style: TypeScale.of(context).caption
+                            .copyWith(color: palette.textMuted),
+                      ),
+                    ),
+                  );
             final row = _row(context, noButton, yesButton);
             // The buttons stay; what's above them scrolls when the
             // answer is taller than its room.
@@ -1305,6 +1324,7 @@ class _ThumbDockState extends State<_ThumbDock> {
                           fieldRow,
                           const SizedBox(height: Space.s),
                         ],
+                        ?statusText,
                         ?lineText,
                       ],
                     ),

@@ -24,6 +24,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/scheduler.dart' show SchedulerBinding;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart' show AppLifecycleListener, BuildContext;
 
@@ -40,6 +41,7 @@ import 'permission.dart'
         PermissionFlow,
         PermissionStage,
         permissionHost,
+        permissionHostCovered,
         permissionHosts,
         presentPermission;
 
@@ -347,7 +349,7 @@ class PushRegistrar {
         // Just paired, and in: the person paired this iPhone to hear from
         // their agents, so the system asks now whether Claktory may notify
         // them, rather than only once they first send something.
-        if (_paired.add(claktory)) unawaited(askInContext());
+        if (_paired.add(claktory)) unawaited(_askOnceIn(claktory));
       }
 
       _followed[claktory] = connected;
@@ -355,6 +357,30 @@ class PushRegistrar {
       connected();
     }
   }
+
+  /// The in-context ask for [claktory], just paired: once its workspace is
+  /// in and the window has drawn it, so a first-launch step it brings
+  /// ("What's your name?") covers the window first and the ask waits for it.
+  Future<void> _askOnceIn(Claktory claktory) async {
+    final store = claktory.backend.workspace;
+    if (!store.received) {
+      final arrived = Completer<void>();
+      void check() {
+        if (store.received && !arrived.isCompleted) arrived.complete();
+      }
+
+      store.addListener(check);
+      await arrived.future.timeout(_workspaceWait, onTimeout: () {});
+      store.removeListener(check);
+    }
+    // The frame that builds what it brings, then the one after it, where
+    // the screen says it's covered.
+    await SchedulerBinding.instance.endOfFrame;
+    await SchedulerBinding.instance.endOfFrame;
+    await askInContext();
+  }
+
+  static const _workspaceWait = Duration(seconds: 10);
 
   /// [gone] is no longer among this device's Claktories: the person
   /// removed it. Its key goes, so a push from it no longer opens, nor can
@@ -525,6 +551,11 @@ class PushRegistrar {
     _asked = true;
     final state = _state ?? await _safely(device.state);
     if (state == null || state.permission != 'not_determined') return;
+    // Not over a first-launch step ("What's your name?"): once it's done.
+    if (permissionHostCovered) {
+      _held = true;
+      return;
+    }
     // Why first, in the permission sheet, where the person is (area 5a,
     // P3); with no screen to show it on, the system asks straight.
     final host = permissionHost;
@@ -542,6 +573,9 @@ class PushRegistrar {
   /// The in-context ask on screen, until it closes.
   PermissionFlow? _asking;
 
+  /// The in-context ask waiting for a first-launch step to go.
+  var _held = false;
+
   Future<void> _askOn(BuildContext host) async {
     final permission = NotificationsPermission(this);
     final access = await permission.access();
@@ -557,6 +591,18 @@ class PushRegistrar {
   /// A new window: an ask lost with the old one shows there, once it's
   /// built.
   void _newHost() {
+    if (_held && !permissionHostCovered) {
+      _held = false;
+      Timer.run(() async {
+        final host = permissionHost;
+        if (host != null && host.mounted && !permissionHostCovered) {
+          await _askOn(host);
+        } else {
+          _held = true;
+        }
+      });
+      return;
+    }
     if (_asking == null) return;
     // After the window registering it is built.
     Timer.run(() => unawaited(_askAgainIfLost()));

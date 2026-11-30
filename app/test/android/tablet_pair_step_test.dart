@@ -129,8 +129,8 @@ void main() {
       for (final text in [
         'Send me the link',
         'Sign in with your email',
-        'Scan code instead',
-        'Paste code instead',
+        'Join an organization',
+        'Scan or paste a code',
       ]) {
         expect(find.text(text), findsOneWidget);
       }
@@ -156,7 +156,7 @@ void main() {
       await fresh.show(tester, idiom: Idiom.phone);
       expect(find.byType(AndroidPairStep), findsOneWidget);
       expect(find.text('Sign in with your email'), findsOneWidget);
-      expect(find.text('Scan code instead'), findsOneWidget);
+      expect(find.text('Scan or paste a code'), findsOneWidget);
       expect(fresh.connections.saved, isEmpty);
       fresh.noSend();
     },
@@ -166,7 +166,10 @@ void main() {
       'asks before connecting', (tester) async {
     final fresh = _Fresh();
     await fresh.show(tester);
-    await _tap(tester, 'Paste code instead');
+    await _tap(tester, 'Scan or paste a code');
+    if (find.text('Paste code instead').evaluate().isNotEmpty) {
+      await _tap(tester, 'Paste code instead');
+    }
     final field = find.descendant(
       of: find.byType(PairScreen),
       matching: find.byType(EditableText),
@@ -196,7 +199,7 @@ void main() {
   ) async {
     final fresh = _Fresh();
     await fresh.show(tester);
-    await _tap(tester, 'Scan code instead');
+    await _tap(tester, 'Scan or paste a code');
     // Why first (area 5a, P7): Continue asks.
     expect(fresh.calls.where((c) => c.method == 'requestCamera'), isEmpty);
     await _tap(tester, 'Continue');

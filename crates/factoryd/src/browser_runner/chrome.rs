@@ -17,7 +17,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
 use super::Event;
-use super::wire::{MAX_CDP, Mode};
+use super::wire::{MAX_CDP, Mode, Screen};
 use super::xvfb::{Display, above_stdio, pipe};
 
 /// The PATH the screen and Chrome run with.
@@ -103,10 +103,9 @@ const ALLOWED: [&str; 19] = [
     "--disable-sync",
     "--password-store=basic",
     "--lang=",
-    "--window-position=0,0",
+    "--window-position=",
     "--window-size=",
     "--start-maximized",
-    "--enable-unsafe-swiftshader",
     SPEAKERS,
     MICROPHONE,
     NO_PROMPTS,
@@ -115,6 +114,7 @@ const ALLOWED: [&str; 19] = [
     HEADLESS,
     MOCK_KEYCHAIN,
     "--user-agent=",
+    "--screen-info=",
 ];
 
 /// On a Mac, Chrome runs in its own headless mode: no window, Dock icon or
@@ -124,12 +124,32 @@ const ALLOWED: [&str; 19] = [
 const HEADLESS: &str = "--headless=new";
 /// A headless Chrome's user agent: the one Chrome on a Mac sends in a
 /// window, from its own major version. Headless, Chrome names itself
-/// HeadlessChrome there (its client hints' brands are its own either way),
-/// which sites read as a bot.
+/// HeadlessChrome there, which sites read as a bot. This flag empties its
+/// client hints, which the runner fills on every page and worker over
+/// DevTools (`hints`); it stays as what any request outside them says (a
+/// service worker's script, one made before a page is held).
 fn user_agent(version: &str) -> Result<String, String> {
     let major = version.split('.').next().filter(|major| !major.is_empty() && major.len() <= 4 && major.bytes().all(|byte| byte.is_ascii_digit()));
     let major = major.ok_or_else(|| format!("couldn't read Chrome's version ({version:?}), so it didn't start"))?;
     Ok(format!("--user-agent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"))
+}
+
+/// A headless Chrome's screen: the person's display, in pixels as
+/// `--screen-info` takes its size and work area.
+fn screen_info(screen: &Screen) -> String {
+    let pixels = |points: u16| u32::from(points) * u32::from(screen.scale);
+    format!(
+        "--screen-info={{{}x{} devicePixelRatio={} colorDepth={} isInternal={} workAreaTop={} workAreaLeft={} workAreaBottom={} workAreaRight={}}}",
+        pixels(screen.width),
+        pixels(screen.height),
+        screen.scale,
+        screen.color_depth,
+        screen.internal,
+        pixels(screen.work_top),
+        pixels(screen.work_left),
+        pixels(screen.work_bottom),
+        pixels(screen.work_right),
+    )
 }
 
 /// The browser's user has no login keychain unlocked (it never logs in):
@@ -184,7 +204,14 @@ pub(crate) fn find(names: &[&str]) -> Option<PathBuf> {
 /// the browser's daemon installed, root's.
 #[cfg(target_os = "macos")]
 pub(crate) fn binary() -> Result<PathBuf, String> {
+    // Uncontained, Google Chrome as the person installed it, the Chrome the
+    // browser's daemon installs: Chrome for Testing puts a bar of its own
+    // across every tab, which pages measure.
     if super::uncontained() {
+        let installed = Path::new(crate::browser_host::setup::MAC_CHROME);
+        if installed.is_file() {
+            return Ok(installed.to_owned());
+        }
         return crate::errands::cdp::find_chrome().ok_or_else(|| "no Chrome on this Mac to run uncontained".to_owned());
     }
     let binary = PathBuf::from(MAC_CHROME);
@@ -230,11 +257,14 @@ pub(crate) struct Person {
     pub zone_folder: Option<PathBuf>,
     /// BCP 47 tags, the preferred first; never empty.
     pub languages: Vec<String>,
+    /// Their main display, which a headless Chrome shows pages as its
+    /// screen, its window inside the work area; None for Chrome's own.
+    pub screen: Option<Screen>,
 }
 
 impl Default for Person {
     fn default() -> Person {
-        Person { time_zone: "UTC".to_owned(), zone_folder: None, languages: vec!["en-US".to_owned(), "en".to_owned()] }
+        Person { time_zone: "UTC".to_owned(), zone_folder: None, languages: vec!["en-US".to_owned(), "en".to_owned()], screen: None }
     }
 }
 
@@ -430,29 +460,29 @@ pub(crate) fn arguments(launch: &Launch<'_>) -> Result<Vec<OsString>, String> {
         "--window-position=0,0".into(),
         format!("--window-size={},{}", launch.width, launch.height).into(),
         "--start-maximized".into(),
-        // WebGL through SwiftShader, on the CPU: Chrome reaches no GPU here
-        // (a server has none, and Landlock leaves out /dev/dri), and Chrome
-        // (158 on the spike box) falls back to SwiftShader only when told. A
-        // browser with no WebGL is a bot tell (spike box: sannysoft, CreepJS,
-        // webscraper.io). Unsafe because SwiftShader compiles pages' shaders
-        // in the GPU process, which is still sandboxed and fenced as all of
-        // Chrome is; it holds while Chrome is rebuilt within a week of each
-        // security release (Fugo 37222, Bruno 37225). The Mac image's VM
-        // runs this runner too, so it gets it as well: P6's first run checks
-        // that the VM has no WebGL without it, or it becomes the host's
-        // choice (Fugo 37292).
-        "--enable-unsafe-swiftshader".into(),
+        // No WebGL where Chrome reaches no GPU (a server has none, and
+        // Landlock leaves out /dev/dri), as a person's own Chrome on such a
+        // computer has none: scanners take that for a person, and
+        // SwiftShader's renderer, which only a flag turns on, for a virtual
+        // machine (fingerprint.com, deviceandbrowserinfo, rebrowser, against
+        // a person's Chrome 158 on the same box).
         SPEAKERS.into(),
         MICROPHONE.into(),
         NO_PROMPTS.into(),
     ];
     if launch.display.is_none() {
-        // A Mac's real graphics and sound: no SwiftShader, and its own
-        // speakers and microphone, refused to pages by the profile all the
-        // same.
-        arguments.retain(|argument| !["--enable-unsafe-swiftshader", SPEAKERS, MICROPHONE].iter().any(|flag| argument == flag));
+        // A Mac's real graphics and sound: its own speakers and microphone,
+        // refused to pages by the profile all the same.
+        arguments.retain(|argument| ![SPEAKERS, MICROPHONE].iter().any(|flag| argument == flag));
         arguments.extend([HEADLESS.into(), MOCK_KEYCHAIN.into()]);
         arguments.push(user_agent(launch.version)?.into());
+        if let Some(screen) = &launch.person.screen {
+            arguments.push(screen_info(screen).into());
+            let at = arguments.iter().position(|argument| argument == "--window-position=0,0");
+            if let Some(at) = at {
+                arguments[at] = format!("--window-position={},{}", screen.work_left, screen.work_top).into();
+            }
+        }
     }
     if piped(launch) {
         arguments.push("--remote-debugging-pipe".into());
@@ -878,7 +908,8 @@ mod tests {
         let display = Display { number: 10, cookie_path: PathBuf::from("/tmp/x/Xauthority"), cookie: [0; 16] };
         let driven = arguments(&launch(&display, Mode::Driven, Some("https://play.google.com/console"))).unwrap();
         let driven: Vec<String> = driven.iter().map(|argument| argument.to_string_lossy().into_owned()).collect();
-        assert!(driven.contains(&"--remote-debugging-pipe".to_owned()) && driven.contains(&"--enable-unsafe-swiftshader".to_owned()));
+        assert!(driven.contains(&"--remote-debugging-pipe".to_owned()));
+        assert!(!driven.iter().any(|flag| flag.contains("swiftshader")), "no WebGL on the CPU, as a person's Chrome without a GPU has none");
         assert!(driven.contains(&SPEAKERS.to_owned()) && driven.contains(&MICROPHONE.to_owned()), "a silent speaker and microphone");
         // Driven, always a blank page first, whatever it was asked for (R11.2).
         assert_eq!(&driven[driven.len() - 2..], ["--", "about:blank"]);
@@ -927,8 +958,8 @@ mod tests {
 
     /// A Mac's headless Chrome keeps its pipe in both modes (the runner
     /// shows the page and takes the person's input over it), hides
-    /// webdriver in both, renders on the Mac's own graphics rather than
-    /// SwiftShader, and still opens only the page the person asked for.
+    /// webdriver in both, renders on the Mac's own graphics, and still
+    /// opens only the page the person asked for.
     #[test]
     fn a_headless_chrome_is_always_piped_on_the_macs_own_graphics() {
         let strings = |launch: &Launch<'_>| -> Vec<String> { arguments(launch).unwrap().iter().map(|argument| argument.to_string_lossy().into_owned()).collect() };
@@ -938,7 +969,7 @@ mod tests {
             for flag in ["--remote-debugging-pipe", AUTOMATION_HIDDEN, HEADLESS, MOCK_KEYCHAIN, NO_PROMPTS] {
                 assert!(every.contains(&flag.to_owned()), "{flag}");
             }
-            for flag in ["--enable-unsafe-swiftshader", SPEAKERS, MICROPHONE] {
+            for flag in [SPEAKERS, MICROPHONE] {
                 assert!(!every.contains(&flag.to_owned()), "{flag}");
             }
             for flag in every.iter().take_while(|argument| *argument != "--") {
@@ -962,5 +993,31 @@ mod tests {
         let screen = strings(&launch(&display, Mode::Driven, None));
         assert!(!screen.contains(&HEADLESS.to_owned()) && !screen.contains(&MOCK_KEYCHAIN.to_owned()));
         assert!(!screen.iter().any(|flag| flag.starts_with("--user-agent=")), "a windowed Chrome keeps its own");
+    }
+
+    /// A Mac's headless Chrome shows pages the person's display as its
+    /// screen, its size and work area in pixels as `--screen-info` takes
+    /// them, and puts its window at the work area's corner rather than over
+    /// the menu bar; without a display, Chrome's own; a Linux screen is
+    /// the window's own.
+    #[test]
+    fn a_headless_chrome_shows_pages_the_persons_display() {
+        let strings = |launch: &Launch<'_>| -> Vec<String> { arguments(launch).unwrap().iter().map(|argument| argument.to_string_lossy().into_owned()).collect() };
+        let screen = Screen { width: 1512, height: 982, scale: 2, work_top: 37, work_left: 0, work_bottom: 75, work_right: 0, color_depth: 30, p3: true, internal: true };
+        let person = Person { screen: Some(screen), ..Person::default() };
+        let laptop = strings(&Launch { person: &person, width: 1512, height: 870, ..headless(Mode::Driven, None) });
+        assert!(
+            laptop.contains(&"--screen-info={3024x1964 devicePixelRatio=2 colorDepth=30 isInternal=true workAreaTop=74 workAreaLeft=0 workAreaBottom=150 workAreaRight=0}".to_owned()),
+            "{laptop:?}"
+        );
+        assert!(laptop.contains(&"--window-position=0,37".to_owned()) && laptop.contains(&"--window-size=1512,870".to_owned()), "{laptop:?}");
+        for flag in laptop.iter().take_while(|argument| *argument != "--") {
+            assert!(allowed(flag), "{flag}");
+        }
+        let unknown = strings(&headless(Mode::Driven, None));
+        assert!(unknown.contains(&"--window-position=0,0".to_owned()) && !unknown.iter().any(|flag| flag.starts_with("--screen-info=")));
+        let display = Display { number: 10, cookie_path: PathBuf::from("/tmp/x/Xauthority"), cookie: [0; 16] };
+        let linux = strings(&Launch { display: Some(&display), ..Launch { person: &person, ..headless(Mode::Driven, None) } });
+        assert!(linux.contains(&"--window-position=0,0".to_owned()) && !linux.iter().any(|flag| flag.starts_with("--screen-info=")));
     }
 }

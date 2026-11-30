@@ -9,6 +9,7 @@
 //! (`log`).
 
 mod hide;
+pub(crate) mod person;
 mod images;
 pub(crate) mod log;
 pub(crate) mod resume;
@@ -24,6 +25,8 @@ use factory_agent::{
     AgentEvent, AssistantMessage, AssistantPart, EventSource, Message, StopReason, StreamEvent, ToolResult, ToolResultPart, UserContent,
     UserMessage, UserPart,
 };
+use factory_agent::Redactor;
+use factory_agent::secrets::StreamRedactor;
 use factory_protocol::v1::{self, Entry, NoticeLevel, ToolCallState, entry::Kind};
 use serde::{Deserialize, Serialize};
 
@@ -250,6 +253,12 @@ struct Live {
     /// The seq of the first entry of the response being shown, which all
     /// its entries share as `reply`.
     reply: Option<u64>,
+    /// What hides vault values in what streams, the agent's view
+    /// (`Transcript::hide_streams_with`).
+    hide: Arc<Redactor>,
+    /// Each streaming part's own, by entry seq: it holds back an end that
+    /// could still become a value until the next piece, or the part's end.
+    hiding: HashMap<u64, StreamRedactor>,
 }
 
 pub struct Transcript {
@@ -845,6 +854,8 @@ impl Transcript {
             (Some(Kind::AppGrant(shown)), Kind::AppGrant(updated)) => shown.id == updated.id,
             (Some(Kind::AppAccess(shown)), Kind::AppAccess(updated)) => shown.id == updated.id,
             (Some(Kind::ComputerRequest(shown)), Kind::ComputerRequest(updated)) => shown.id == updated.id,
+            (Some(Kind::UpdateRequest(shown)), Kind::UpdateRequest(updated)) => shown.id == updated.id,
+            (Some(Kind::ProviderRequest(shown)), Kind::ProviderRequest(updated)) => shown.id == updated.id,
             _ => false,
         })?;
         entry.kind = Some(kind);
@@ -944,6 +955,18 @@ impl Transcript {
         self.replace_shown(Kind::ComputerRequest(request))
     }
 
+    /// Shows an agent's update request as it is now (decided, say); the
+    /// changed entry, or None if the conversation doesn't show it.
+    pub(crate) fn set_update_request(&mut self, request: v1::UpdateRequest) -> Option<Entry> {
+        self.replace_shown(Kind::UpdateRequest(request))
+    }
+
+    /// Shows an agent's request about a provider as it is now (decided,
+    /// say); the changed entry, or None if the conversation doesn't show it.
+    pub(crate) fn set_provider_request(&mut self, request: v1::ProviderRequest) -> Option<Entry> {
+        self.replace_shown(Kind::ProviderRequest(request))
+    }
+
     /// Shows a pipe secret approval as decided; None if it isn't shown.
     /// `reply`: the person's reply when they answered it with a comment,
     /// else None.
@@ -1011,7 +1034,16 @@ impl Transcript {
     fn end_live(&mut self) {
         self.shown_only |= self.live.reply.is_some() || self.live.parts.iter().any(Option::is_some);
         self.live.parts.clear();
+        // Stopped for good: what a part held back never shows.
+        self.live.hiding.clear();
         self.live.reply = None;
+    }
+
+    /// Vault values `hide` hides, the agent's view, are hidden in what
+    /// streams from here on and in the response it ends with; the reply
+    /// comes hidden but its thinking doesn't, kept as it came.
+    pub(crate) fn hide_streams_with(&mut self, hide: Arc<Redactor>) {
+        self.live.hide = hide;
     }
 
     pub fn apply(&mut self, event: AgentEvent) -> Result<Applied, serde_json::Error> {
@@ -1191,7 +1223,7 @@ impl Transcript {
                 if let Some(proposal) = crate::connectors::proposals::proposed(&result.tool_name, result.is_error, &result.details) {
                     changed.push(self.push(result.timestamp as i64, Kind::ConnectProposal(proposal)));
                 }
-                // And a secret a tainted agent asked the person for.
+                // And a secret that asks each time, which an agent asked the person for.
                 if let Some(approval) = crate::pipes::agents::asked(&result.tool_name, &result.details) {
                     changed.push(self.push(result.timestamp as i64, Kind::SecretApproval(approval)));
                 }
@@ -1218,6 +1250,14 @@ impl Transcript {
                 // And an agent's request to add a computer or move an agent.
                 if let Some(request) = crate::computers::requests::proposed(&result.tool_name, result.is_error, &result.details) {
                     changed.push(self.push(result.timestamp as i64, Kind::ComputerRequest(request)));
+                }
+                // And an admin agent's request to install an update.
+                if let Some(request) = crate::update::requests::proposed(&result.tool_name, result.is_error, &result.details) {
+                    changed.push(self.push(result.timestamp as i64, Kind::UpdateRequest(request)));
+                }
+                // And an admin agent's request about a provider.
+                if let Some(request) = crate::provider_requests::proposed(&result.tool_name, result.is_error, &result.details) {
+                    changed.push(self.push(result.timestamp as i64, Kind::ProviderRequest(request)));
                 }
                 changed
             }
@@ -1252,10 +1292,17 @@ impl Transcript {
                     ..v1::ToolCall::default()
                 }),
             };
+            let mut kind = Some(kind);
+            hide::hide_kind(&self.live.hide, &mut kind);
+            let Some(kind) = kind else { continue };
             let seq = match streamed {
                 Some(seq) => {
                     let Some(entry) = Self::at(&mut self.entries, &mut self.kept, self.base, seq) else { continue };
-                    if entry.kind.as_ref() != Some(&kind) {
+                    // A streamed text goes whole once more: the person's
+                    // app got its pieces hidden as they came
+                    // (`person::Streams`), which may have held its end back.
+                    let text = !matches!(part, AssistantPart::ToolCall { .. });
+                    if text || entry.kind.as_ref() != Some(&kind) {
                         entry.kind = Some(kind);
                         changed.push(entry.clone());
                     }
@@ -1289,6 +1336,7 @@ impl Transcript {
             }
         }
         self.live.parts.clear();
+        self.live.hiding.clear();
         self.live.reply = None;
         match message.stop_reason {
             // A refusal is itself, not a failure: the model's safety
@@ -1359,14 +1407,16 @@ impl Transcript {
             }
             StreamEvent::TextDelta { content_index, delta, .. } | StreamEvent::ThinkingDelta { content_index, delta, .. } => {
                 let Some(seq) = self.live.parts.get(content_index).copied().flatten() else { return };
-                let Some(entry) = Self::at(&mut self.entries, &mut self.kept, self.base, seq) else { return };
-                match &mut entry.kind {
-                    Some(Kind::Assistant(v1::AssistantText { text })) | Some(Kind::Thinking(v1::Thinking { text })) => {
-                        text.push_str(&delta);
-                        changes.push(Change::Delta { seq, text: delta });
-                    }
-                    _ => {}
-                }
+                let Some(hiding) = self.live.hiding.get_mut(&seq) else { return };
+                let shown = hiding.push(&delta);
+                self.stream_text(seq, shown, changes);
+            }
+            // The rest a part held back, now that no more of it comes.
+            StreamEvent::TextEnd { content_index, .. } | StreamEvent::ThinkingEnd { content_index, .. } => {
+                let Some(seq) = self.live.parts.get(content_index).copied().flatten() else { return };
+                let Some(mut hiding) = self.live.hiding.remove(&seq) else { return };
+                let shown = hiding.finish();
+                self.stream_text(seq, shown, changes);
             }
             // The arguments as the model writes them, raw JSON so far, so the
             // call shows what it does early; replaced with the whole at the end.
@@ -1374,9 +1424,11 @@ impl Transcript {
                 let Some(seq) = self.live.parts.get(content_index).copied().flatten() else { return };
                 let now = Instant::now();
                 let due = self.live.tool_pushed.get(&seq).is_none_or(|last| now.duration_since(*last) >= TOOL_OUTPUT_INTERVAL);
+                let Some(hiding) = self.live.hiding.get_mut(&seq) else { return };
+                let shown = hiding.push(&delta);
                 let Some(entry) = Self::at(&mut self.entries, &mut self.kept, self.base, seq) else { return };
                 if let Some(Kind::ToolCall(call)) = &mut entry.kind {
-                    call.input.push_str(&delta);
+                    call.input.push_str(&shown);
                     if due {
                         self.live.tool_pushed.insert(seq, now);
                         changes.push(Change::Entry(entry.clone()));
@@ -1385,10 +1437,13 @@ impl Transcript {
             }
             StreamEvent::ToolcallEnd { content_index, tool_call: AssistantPart::ToolCall { id, name, arguments, .. }, .. } => {
                 let Some(seq) = self.live.parts.get(content_index).copied().flatten() else { return };
+                self.live.hiding.remove(&seq);
+                let mut shown = arguments.clone();
+                self.live.hide.redact_value(&mut shown);
                 let Some(entry) = Self::at(&mut self.entries, &mut self.kept, self.base, seq) else { return };
                 if let Some(Kind::ToolCall(call)) = &mut entry.kind {
                     call.call_id = id.clone();
-                    call.input = pretty(&arguments);
+                    call.input = pretty(&shown);
                     call.timeout_ms = timeout_ms(&name, &arguments);
                     changes.push(Change::Entry(entry.clone()));
                 }
@@ -1404,7 +1459,21 @@ impl Transcript {
             self.live.parts.resize(index + 1, None);
         }
         self.live.parts[index] = Some(entry.seq);
+        self.live.hiding.insert(entry.seq, StreamRedactor::new(self.live.hide.clone()));
         entry
+    }
+
+    /// `shown`, the next of a streaming text or thinking part as it may
+    /// show, added to its entry and sent on.
+    fn stream_text(&mut self, seq: u64, shown: String, changes: &mut Vec<Change>) {
+        if shown.is_empty() {
+            return;
+        }
+        let Some(entry) = Self::at(&mut self.entries, &mut self.kept, self.base, seq) else { return };
+        if let Some(Kind::Assistant(v1::AssistantText { text }) | Kind::Thinking(v1::Thinking { text })) = &mut entry.kind {
+            text.push_str(&shown);
+            changes.push(Change::Delta { seq, text: shown });
+        }
     }
 
     /// `output` is the call's output so far (with no details) while it runs,
@@ -1535,10 +1604,14 @@ pub(crate) async fn page_of(
         inner.agents.get(id)?.transcript.as_ref()?.page(before, limit, from)?
     };
     match page {
-        Page::Here(entries, more) => Some((entries, more)),
+        Page::Here(mut entries, more) => {
+            person::hidden(factory, &mut entries);
+            Some((entries, more))
+        }
         Page::Older(page) => match tokio::task::spawn_blocking(move || page.read()).await {
             Ok(Ok((mut entries, more))) => {
                 hide_read(factory, id, &mut entries);
+                person::hidden(factory, &mut entries);
                 Some((entries, more))
             }
             Ok(Err(error)) => {
@@ -1722,6 +1795,8 @@ fn keeps(entry: &Entry) -> bool {
             | Kind::AppGrant(_)
             | Kind::AppAccess(_)
             | Kind::ComputerRequest(_)
+            | Kind::UpdateRequest(_)
+            | Kind::ProviderRequest(_)
             | Kind::SecretApproval(_),
         ) => true,
         Some(Kind::ToolCall(call)) => {
@@ -1783,6 +1858,8 @@ fn waits(kind: Option<&Kind>, owner: &str) -> bool {
         Some(Kind::AppGrant(proposal)) => proposal.state() == v1::AppGrantState::Pending,
         Some(Kind::AppAccess(proposal)) => proposal.state() == v1::AppGrantState::Pending,
         Some(Kind::ComputerRequest(request)) => request.state() == v1::ComputerRequestState::Pending,
+        Some(Kind::UpdateRequest(request)) => request.state() == v1::UpdateRequestState::Pending,
+        Some(Kind::ProviderRequest(request)) => request.state() == v1::ProviderRequestState::Pending,
         _ => false,
     }
 }

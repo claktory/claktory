@@ -3,6 +3,7 @@
 // check, "Copied" and, on an iPhone, the tap you feel), shared with a tap
 // on inline code.
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart' show PointerDeviceKind;
@@ -291,11 +292,14 @@ class _CopyButtonState extends State<_CopyButton> {
     final palette = Palette.of(context);
     final touch = touchFirst(context);
     final lit = _hovered || _pressed || widget.copied;
-    // On a phone, the glyph grows with the text up to twice, as the phone's
-    // other glyphs do; an iPad's stays as it is, its target the same.
-    final grow = deviceCapabilities.idiom == Idiom.phone
+    // On a phone or an iPad, the glyph grows with the text up to twice, as
+    // their other glyphs do. An iPad's lit square grows around it, inside
+    // its target; a phone's stays as it is.
+    final idiom = deviceCapabilities.idiom;
+    final grow = idiom == Idiom.phone || idiom == Idiom.pad
         ? glyphGrowth(context, size: 14)
         : 1.0;
+    final square = idiom == Idiom.pad ? math.max(28.0, 14 * grow + 8) : 28.0;
     Widget button = Semantics(
       container: true,
       button: true,
@@ -327,8 +331,8 @@ class _CopyButtonState extends State<_CopyButton> {
             child: Center(
               child: AnimatedContainer(
                 duration: Motion.fast,
-                width: 28,
-                height: 28,
+                width: square,
+                height: square,
                 alignment: Alignment.center,
                 decoration: BoxDecoration(
                   color: _hovered || _pressed

@@ -108,6 +108,9 @@ struct Held {
     shown: v1::HeldAnswer,
     /// Not kept across a restart: delivered then, it has no row.
     activity: Option<Activity>,
+    /// Other cards it answers, beside `shown`'s: an admin agent's copy of
+    /// a secret request's card (an agent's or a chat's id, and its seq).
+    also: Vec<(String, u64)>,
 }
 
 /// The answers held now, and those whose delivery failed, for a while.
@@ -122,9 +125,38 @@ impl HeldAnswers {
     }
 }
 
+/// What the request answers, for every device to hide it, when it's held
+/// for Undo now; None when it goes at once. A procedure's Done on a step
+/// before its last goes at once, as a reply does, so the next step shows
+/// straight away: only the answer that finishes the card (the last step's
+/// Done, or Can't do this, which stops it) waits.
+pub(crate) fn holds_now(factory: &Factory, request: &Request) -> Option<v1::HeldAnswer> {
+    if let Request::AnswerAsk(answer) = request
+        && let Some(step) = answer.step
+        && !answer.dismiss
+        && !answer.reply
+        && steps_after(factory, answer, step)
+    {
+        return None;
+    }
+    holds(factory, request)
+}
+
+/// Whether the procedure `answer` is about has steps after `step`. Not
+/// known (its conversation isn't loaded, or the card is gone): no, so the
+/// answer waits as before.
+fn steps_after(factory: &Factory, answer: &v1::AnswerAsk, step: u32) -> bool {
+    let inner = factory.lock();
+    let entry = inner.agents.get(&answer.agent_id).and_then(|runtime| runtime.transcript.as_ref()).and_then(|transcript| transcript.entry(answer.seq));
+    match entry.and_then(|entry| entry.kind.as_ref()) {
+        Some(v1::entry::Kind::AskPerson(ask)) => (step as usize) + 1 < ask.steps.len(),
+        _ => false,
+    }
+}
+
 /// What the request answers, for every device to hide it, when it's one
 /// that's held; None when it goes at once.
-pub(crate) fn holds(request: &Request) -> Option<v1::HeldAnswer> {
+pub(crate) fn holds(factory: &Factory, request: &Request) -> Option<v1::HeldAnswer> {
     let shown = |name: &str| v1::HeldAnswer { request: name.to_owned(), ..Default::default() };
     let held = match request {
         Request::AnswerAsk(answer) if !answer.reply => {
@@ -162,14 +194,53 @@ pub(crate) fn holds(request: &Request) -> Option<v1::HeldAnswer> {
             v1::HeldAnswer { agent_id: decide.agent_id.clone(), seq: decide.seq, ..shown("DecideAppGrant") }
         }
         // A value or a vault proof never waits on disk.
-        Request::DecideSecretRequest(decide) if !decide.reply && decide.entries.is_empty() && decide.proof.is_none() => {
-            v1::HeldAnswer { agent_id: decide.agent_id.clone(), target_id: decide.request_id.clone(), ..shown("DecideSecretRequest") }
-        }
+        // Its card's seq in the asker's conversation, which the answer
+        // doesn't say: with it, the card leaves Needs you and offers Undo
+        // as any other answered card does.
+        Request::DecideSecretRequest(decide) if !decide.reply && decide.entries.is_empty() && decide.proof.is_none() => v1::HeldAnswer {
+            agent_id: decide.agent_id.clone(),
+            target_id: decide.request_id.clone(),
+            seq: secret_request_cards(factory, &decide.agent_id, &decide.request_id).first().map_or(0, |(_, seq)| *seq),
+            ..shown("DecideSecretRequest")
+        },
         Request::ApproveDevice(approve) => v1::HeldAnswer { target_id: approve.device_id.clone(), ..shown("ApproveDevice") },
         Request::DenyDevice(deny) => v1::HeldAnswer { target_id: deny.device_id.clone(), ..shown("DenyDevice") },
         _ => return None,
     };
     Some(held)
+}
+
+/// The cards showing the secret request `id` that `asker` made: its own,
+/// then its admin agent's copy, which waits for the person too; each
+/// conversation's id and the card's seq. Only conversations held in memory,
+/// as every one with a card waiting is.
+fn secret_request_cards(factory: &Factory, asker: &str, id: &str) -> Vec<(String, u64)> {
+    let inner = factory.lock();
+    let card = |agent: &str| {
+        inner.agents.get(agent)?.transcript.as_ref()?.in_memory().rev().find_map(|entry| match &entry.kind {
+            Some(v1::entry::Kind::SecretRequest(shown)) if shown.id == id => Some((entry.seq, shown.admin_agent_id.clone())),
+            _ => None,
+        })
+    };
+    let Some((seq, admin)) = card(asker) else { return Vec::new() };
+    let mut cards = vec![(asker.to_owned(), seq)];
+    if !admin.is_empty()
+        && admin != asker
+        && let Some((seq, _)) = card(&admin)
+    {
+        cards.push((admin, seq));
+    }
+    cards
+}
+
+/// The cards `request` answers beside the one `holds` names.
+fn also_answers(factory: &Factory, request: &Request) -> Vec<(String, u64)> {
+    match request {
+        Request::DecideSecretRequest(decide) => {
+            secret_request_cards(factory, &decide.agent_id, &decide.request_id).into_iter().skip(1).collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// Holds `request`, which `holds` named, for `hold_ms` (0 for the default),
@@ -205,7 +276,8 @@ pub(crate) async fn hold(
         if held_already(&list, &shown) {
             return Err(RequestError::Account(v1::ErrorCode::InvalidRequest, ANSWERED_ALREADY.to_owned()));
         }
-        list.push(Held { request, who, shown, activity });
+        let also = also_answers(factory, &request);
+        list.push(Held { request, who, shown, activity, also });
     }
     let kept = factory.store.db().execute(
         "INSERT INTO held_answers (id, request, who, held, deliver_at) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -228,7 +300,7 @@ const ANSWERED_ALREADY: &str = "You answered this already. Undo that answer to c
 /// Why `request`, an answer that goes at once, is refused: another
 /// answer to the same request is held now.
 pub(crate) fn answered_already(factory: &Factory, request: &Request) -> Result<(), RequestError> {
-    match holds(request) {
+    match holds(factory, request) {
         Some(shown) if held_already(&factory.held.list(), &shown) => {
             Err(RequestError::Account(v1::ErrorCode::InvalidRequest, ANSWERED_ALREADY.to_owned()))
         }
@@ -273,6 +345,7 @@ impl Answered {
                 Request::DecidePipeMessage(_) => answered.pipes.insert((held.shown.pipe_id.clone(), held.shown.seq)),
                 _ => answered.conversations.insert((held.shown.agent_id.clone(), held.shown.seq)),
             };
+            answered.conversations.extend(held.also.iter().cloned());
         }
         answered
     }
@@ -491,12 +564,13 @@ pub fn resume(factory: &Arc<Factory>) {
             forget(factory, &id);
             continue;
         };
-        let Some(shown) = holds(&request) else {
+        let Some(shown) = holds(factory, &request) else {
             forget(factory, &id);
             continue;
         };
         let shown = v1::HeldAnswer { id: id.clone(), held_ms, deliver_at_ms, ..shown };
-        factory.held.list().push(Held { request, who, shown, activity: None });
+        let also = also_answers(factory, &request);
+        factory.held.list().push(Held { request, who, shown, activity: None, also });
         deliver_at(factory, id, deliver_at_ms);
     }
 }

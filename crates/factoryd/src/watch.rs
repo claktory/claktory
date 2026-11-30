@@ -183,14 +183,14 @@ impl Port {
                 factory.ensure_loaded(id).await?;
                 let inner = factory.lock();
                 self.start(agent_key(id));
-                Ok(agent_snapshot(&inner, id))
+                Ok(agent_snapshot(factory, &inner, id))
             }
             Some(Target::ChatId(id)) => {
                 crate::chats::known(factory, id)?;
                 factory.ensure_loaded(id).await?;
                 let inner = factory.lock();
                 self.start(chat_key(id));
-                Ok(chat_snapshot(&inner, id))
+                Ok(chat_snapshot(factory, &inner, id))
             }
             Some(Target::PipeId(id)) => {
                 if factory.pipes.get(id).is_none() {
@@ -256,9 +256,9 @@ impl Drop for Port {
 /// What a watch of `key` starts with.
 fn snapshot(factory: &Factory, inner: &Inner, key: &str) -> Vec<Bytes> {
     if let Some(id) = key.strip_prefix("agent:") {
-        agent_snapshot(inner, id)
+        agent_snapshot(factory, inner, id)
     } else if let Some(id) = key.strip_prefix("chat:") {
-        chat_snapshot(inner, id)
+        chat_snapshot(factory, inner, id)
     } else if let Some(id) = key.strip_prefix("pipe:") {
         vec![encode(Body::PipeTranscript(crate::pipes::transcript(factory, id)))]
     } else {
@@ -266,15 +266,19 @@ fn snapshot(factory: &Factory, inner: &Inner, key: &str) -> Vec<Bytes> {
     }
 }
 
-fn agent_snapshot(inner: &Inner, id: &str) -> Vec<Bytes> {
+fn agent_snapshot(factory: &Factory, inner: &Inner, id: &str) -> Vec<Bytes> {
     let transcript =
-        crate::factory::transcript_of(inner, id).unwrap_or_else(|| v1::Transcript { agent_id: id.to_owned(), ..Default::default() });
+        crate::factory::transcript_of(factory, inner, id).unwrap_or_else(|| v1::Transcript { agent_id: id.to_owned(), ..Default::default() });
     vec![encode(Body::Transcript(transcript)), encode(Body::QueuedMessages(crate::factory::queued_for(inner, id)))]
 }
 
-fn chat_snapshot(inner: &Inner, id: &str) -> Vec<Bytes> {
-    let (entries, has_earlier) =
-        inner.agents.get(id).and_then(|runtime| runtime.transcript.as_ref()).map(crate::transcript::Transcript::recent).unwrap_or_default();
+fn chat_snapshot(factory: &Factory, inner: &Inner, id: &str) -> Vec<Bytes> {
+    let (entries, has_earlier) = inner
+        .agents
+        .get(id)
+        .and_then(|runtime| runtime.transcript.as_ref())
+        .map(|transcript| crate::transcript::person::recent(factory, transcript))
+        .unwrap_or_default();
     let transcript = v1::ChatTranscript { chat_id: id.to_owned(), entries, has_earlier };
     vec![encode(Body::ChatTranscript(transcript)), encode(Body::ChatQueuedMessages(crate::chats::queue_of(inner, id)))]
 }

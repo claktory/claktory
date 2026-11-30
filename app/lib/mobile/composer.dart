@@ -5,6 +5,7 @@ import 'package:flutter/widgets.dart';
 
 import '../controls.dart';
 import '../identity.dart';
+import 'metrics.dart' show glyphGrowth;
 import 'platform_policy.dart';
 import 'push.dart' show PushRegistrar;
 
@@ -192,6 +193,12 @@ void _requestKeyboard(BuildContext context) {
 class SendButton extends StatelessWidget {
   const SendButton({super.key, required this.onSend, this.accent});
 
+  /// With the text, as headers' buttons grow: up to 1.6 times.
+  static double _growth(BuildContext context) =>
+      glyphGrowth(context, size: 18).clamp(1.0, 1.6);
+
+  static double _disc(BuildContext context) => 32 * _growth(context);
+
   final VoidCallback? onSend;
 
   /// The disc's color in place of signal, such as a pipe's; the arrow on
@@ -213,12 +220,15 @@ class SendButton extends StatelessWidget {
       child: Pressable(
         onTap: onSend,
         builder: (context, pressed) => SizedBox.square(
-          dimension: PhonePlatformPolicy.of(context).touchTarget,
+          dimension: math.max(
+            PhonePlatformPolicy.of(context).touchTarget,
+            _disc(context) + 12,
+          ),
           child: Center(
             child: AnimatedContainer(
               duration: Motion.fast,
-              width: 32,
-              height: 32,
+              width: _disc(context),
+              height: _disc(context),
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
                 color: enabled
@@ -241,7 +251,7 @@ class SendButton extends StatelessWidget {
                       : accent != null
                       ? const Color(0xFFFFFFFF)
                       : const Color(0xFF000000),
-                  size: 18,
+                  size: 18 * _growth(context),
                 ),
               ),
             ),

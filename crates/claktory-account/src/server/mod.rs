@@ -140,6 +140,11 @@ pub struct Config {
     /// email but a review account's is refused at sign-in, so it's no
     /// account service anyone can use, and it sends no email.
     pub review_only: bool,
+    /// The account page's Delete account and Remove wait for a device's
+    /// approval (`--web-approval`) once the account has a device that may
+    /// approve, so an emailed code alone can't lock the person out. Off
+    /// until the apps show these requests.
+    pub web_approval: bool,
 }
 
 impl Default for Config {
@@ -160,6 +165,7 @@ impl Default for Config {
             review_accounts: Vec::new(),
             review_claktory_key: None,
             review_only: false,
+            web_approval: false,
         }
     }
 }

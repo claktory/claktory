@@ -12,6 +12,7 @@ import 'mobile/back.dart' show BackHandle, CallbackBackToken, PhoneBack;
 import 'mobile/metrics.dart';
 import 'mobile/navigation.dart' show PhoneRoutes;
 import 'mobile/presentation.dart';
+import 'open_filling_window.dart' show opensFillingWindow;
 import 'panes.dart';
 import 'protocol/factory/v1/factory.pb.dart';
 import 'rail.dart' show railWidth;
@@ -69,8 +70,10 @@ void openAppsTab(BuildContext context) {
 /// Opens [app]'s [view] (empty: its first). On a Mac or an iPad it fills
 /// the window, as an expanded pane does, over everything as it was: the
 /// agent's layout doesn't change, and Back, Collapse or Esc returns to it.
-/// On a phone it opens as a page over the agent's conversation. An app
-/// with no views opens its place in the Marketplace's Apps tab.
+/// Where Settings → Display says apps (or this one) open beside the
+/// conversation, it's a pane there instead. On a phone it opens as a page
+/// over the agent's conversation. An app with no views opens its place in
+/// the Marketplace's Apps tab.
 void openApp(BuildContext context, AppInfo app, [String view = '']) {
   final scope = AppScope.scope(context);
   if (app.views.isEmpty) {
@@ -86,7 +89,45 @@ void openApp(BuildContext context, AppInfo app, [String view = '']) {
     phone.pushApp(_appLeaf(app, view));
     return;
   }
+  final backend = scope.backend;
+  if (!opensFillingWindow(
+    backend.workspace.workspace.settings,
+    appKind,
+    appId: app.id,
+  )) {
+    _openBeside(context, backend, app, view);
+    return;
+  }
   _expandIn(context, _appLeaf(app, view));
+}
+
+/// [app]'s [view] as a pane beside the selected agent's conversation, or
+/// its pane glowing where it's open already.
+void _openBeside(
+  BuildContext context,
+  Backend backend,
+  AppInfo app,
+  String view,
+) {
+  final workspace = backend.workspace;
+  final agent =
+      workspace.selectedAgent ?? workspace.workspace.agents.firstOrNull;
+  if (agent == null) return;
+  if (AppScope.scope(context).page.value != AppPage.agent) {
+    AppScope.closePage(context);
+  }
+  final root = layoutOf(agent);
+  final first = app.views.firstOrNull?.id ?? '';
+  final shown = appPane(root, app.id, view, first);
+  if (shown != null) {
+    backend.highlights.glow('pane:${agent.id}:${shown.id}', [
+      agentColor(agent.color),
+    ]);
+    return;
+  }
+  fireAndLog(
+    backend.setLayout(agent.id, withApp(root, app, view, paneFitOf(backend))),
+  );
 }
 
 /// Shows [leaf] filling the window, beside the selected agent (or the

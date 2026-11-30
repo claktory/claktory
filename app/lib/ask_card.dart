@@ -8,6 +8,7 @@ import 'package:flutter/widgets.dart';
 import 'package:url_launcher/url_launcher.dart' show LaunchMode, launchUrl;
 
 import 'avatar.dart';
+import 'app_ask_cards.dart';
 import 'approve_elsewhere.dart';
 import 'agent_paths.dart' show AgentFiles, FilesOf;
 import 'backend.dart';
@@ -884,7 +885,9 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
         !ask.hasPipeTrust() &&
         !ask.hasPipeApproval() &&
         // An errand's cards keep their own buttons (#435).
-        !ask.hasHandoff();
+        !ask.hasHandoff() &&
+        // An app's secret has its own hidden field.
+        !ask.hasAppSecret();
   }
 
   /// For focus mode's keys and dock (#514): as the card's own buttons.
@@ -943,7 +946,10 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
         onYes: busy
             ? null
             : () => _fromDock(() async {
-                await _answer(dismiss: false, step: at);
+                await _answer(
+                  dismiss: false,
+                  step: currentStep(widget.ask) ?? at,
+                );
                 // As the card's own Done: by touch the keyboard goes down,
                 // so the next step shows, and is read out.
                 if (tap && !hardwareKeyboard.value && _error == null) {
@@ -959,7 +965,11 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
                   setState(() => _cantAsked = true);
                   throw const AnswerNotSent();
                 }
-                await _answer(dismiss: true, step: at, reason: reason);
+                await _answer(
+                  dismiss: true,
+                  step: currentStep(widget.ask) ?? at,
+                  reason: reason,
+                );
               }),
         onReply: busy ? null : () => _fromDock(_reply),
         onResolve: busy || ask.thread.isEmpty
@@ -970,6 +980,8 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
     // A recovery-codes card has only its own two answers, no no (Fugo
     // 40694).
     if (isRecoveryCodes(ask)) return null;
+    // An app's secret goes only from its own field, by Save.
+    if (ask.hasAppSecret()) return null;
     if (isPayment(ask)) {
       final opened = ask.handoff.openedMs > 0;
       final page = paymentPage(ask);
@@ -1075,6 +1087,25 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
       );
     }
     final name = _backend?.workspace.agent(widget.agentId)?.name ?? 'the agent';
+    if (_noTalk) {
+      return CardAnswer(
+        key: key,
+        docked: true,
+        field: _text,
+        placeholder: _whyNot(name),
+        yes: 'Approve',
+        no: 'Dismiss',
+        busy: busy,
+        error: _waiting ? null : _error,
+        status: _waiting ? _error : null,
+        line: typed ? onlyWithDismissLine : null,
+        onYes: busy || typed
+            ? null
+            : () => _fromDock(() => _answer(dismiss: false)),
+        onNo: dismiss,
+        wordsTakeYes: false,
+      );
+    }
     if (ask.choices.isNotEmpty) {
       // A choice answers it (the stage's buttons, 1–4); words alone are
       // its Answer, sent as a reply, never a choice.
@@ -1281,6 +1312,12 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
                           ? '$name asked'
                           : ask.hasCommand()
                           ? '$name asks to run a command'
+                          : ask.hasAppInstall()
+                          ? (ask.appInstall.update
+                                ? '$name asks to update an app'
+                                : '$name asks to install an app')
+                          : ask.hasAppSecret()
+                          ? "$name asks for an app's secret"
                           : ask.steps.isEmpty
                           ? '$name needs your answer'
                           : '$name needs you to do something',
@@ -1391,7 +1428,19 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
               const SizedBox(height: Space.s),
               SiteWords(ask.handoff.agreement),
             ],
-          ] else
+          ] else if (ask.hasAppInstall() || ask.hasAppSecret())
+            // Claktory's heading, from what the request carries.
+            Text(
+              ask.hasAppInstall()
+                  ? appInstallHeading(ask.appInstall)
+                  : appSecretHeading(ask.appSecret),
+              style: (bare ? type.title : type.emphasis).copyWith(
+                color: dismissed || ask.withdrawn
+                    ? palette.textMuted
+                    : palette.text,
+              ),
+            )
+          else
             // What the agent wrote, to decide on: what reorders text shows
             // by its code (proseCodes). Standing alone, a title grows
             // only as far as a phone header's title, so a long word still
@@ -1408,7 +1457,16 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
           // An admin agent's action card (#423): what Approve does, in
           // Claktory's own words, then the agent's reason apart and named
           // as its, so its words never read as part of the action (Fugo).
-          if (ask.actionDescription.isNotEmpty) ...[
+          if (ask.hasAppSecret()) ...[
+            if (pending && !ask.withdrawn) ...[
+              const SizedBox(height: Space.xs),
+              AppSecretDetails(entry: ask.appSecret),
+            ],
+            if (ask.actionReason.isNotEmpty) ...[
+              const SizedBox(height: Space.s),
+              _reason(palette, type, name),
+            ],
+          ] else if (ask.actionDescription.isNotEmpty) ...[
             const SizedBox(height: Space.xs),
             Text(
               proseCodes(ask.actionDescription),
@@ -1451,7 +1509,8 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
               !ask.code &&
               !isPayment(ask) &&
               !isCheck(ask) &&
-              !isRecoveryCodes(ask)) ...[
+              !isRecoveryCodes(ask) &&
+              !ask.hasAppInstall()) ...[
             const SizedBox(height: Space.xs),
             // Past 8 lines, its middle folds (Lucy's Needs you cards).
             FoldedBody(
@@ -1472,6 +1531,11 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
                 ],
               ),
             ),
+          ],
+          // What an app to install can reach, as Install's form shows it.
+          if (ask.hasAppInstall() && pending && !ask.withdrawn) ...[
+            const SizedBox(height: Space.m),
+            AppInstallDetails(proposal: ask.appInstall),
           ],
           // A site's recovery codes, asked for only while the card is on
           // screen and waiting (#435 W8b).
@@ -1573,6 +1637,8 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
             ..._execute(palette, type, name)
           else if (pending && ask.code)
             ..._codeCard(palette, type, name)
+          else if (pending && ask.hasAppSecret())
+            _appSecretCard(palette, name)
           else if (pending && isPayment(ask))
             ..._paymentCard(palette, name)
           else if (pending && isRecoveryCodes(ask))
@@ -1909,6 +1975,67 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
         ),
       ),
     ];
+  }
+
+  /// An app's secret (AskPerson.app_secret): its hidden field, Save and
+  /// Dismiss. A conversation's card takes focus only while it's the one
+  /// waiting there now.
+  Widget _appSecretCard(Palette palette, String name) {
+    final agent = AppScope.of(context).workspace.agent(widget.agentId);
+    final waitingHere =
+        agent == null ||
+        agent.waitingSeqs.isEmpty ||
+        agent.waitingSeqs.last.toInt() == widget.seq;
+    return AppSecretAnswer(
+      entry: widget.ask.appSecret,
+      busy: _busy,
+      status: _status,
+      statusColor: _statusColor(palette),
+      autofocus: touchFirst(context) && waitingHere,
+      onSave: (value) async {
+        await _saveSecret(value);
+        return mounted && _error == null;
+      },
+      onDismiss: () => unawaited(_dismissSecret()),
+    );
+  }
+
+  /// Saves the value (AnswerAsk with it as the text): Claktory keeps it in
+  /// the person's secrets for the app alone, and its agent never sees it.
+  Future<void> _saveSecret(String value, {bool again = false}) async {
+    if (_busy || value.isEmpty) return;
+    await _send(
+      (backend) => backend.answerAsk(
+        widget.agentId,
+        widget.seq,
+        text: value,
+        revision: widget.ask.revision,
+        talkSeen: widget.ask.thread.length,
+        from: widget.from,
+      ),
+      () => _saveSecret(value, again: true),
+      again: again,
+      // Never the value itself, even set aside.
+      said: 'Save',
+    );
+  }
+
+  /// Dismiss on an app's secret: no words go, since Claktory keeps none.
+  Future<void> _dismissSecret({bool again = false}) async {
+    if (_busy) return;
+    await _send(
+      (backend) => backend.answerAsk(
+        widget.agentId,
+        widget.seq,
+        dismiss: true,
+        revision: widget.ask.revision,
+        talkSeen: widget.ask.thread.length,
+        from: widget.from,
+      ),
+      () => _dismissSecret(again: true),
+      again: again,
+      said: 'Dismiss',
+    );
   }
 
   List<Widget> _ownWordsBlock(Palette palette, String name) => [
@@ -2344,7 +2471,8 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
     final takes = _wordsTakeYes;
     // A written answer before any talk is the answer itself: Claktory
     // takes no reply to it then, and Return answers.
-    final replies = !choosing && (!wantsText || ask.thread.isNotEmpty);
+    final replies =
+        !_noTalk && !choosing && (!wantsText || ask.thread.isNotEmpty);
     void submitAnswer() {
       if (_busy || _text.text.trim().isEmpty) return;
       unawaited(_answer(dismiss: false));
@@ -2383,11 +2511,15 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
                 ? ownAnswerPlaceholder
                 : wantsText
                 ? 'Your answer'
+                : _noTalk
+                ? _whyNot(name)
                 : null,
             onSubmit: choosing
                 ? submitOwn
                 : replies
                 ? _reply
+                : _noTalk
+                ? null
                 : submitAnswer,
             above: _changedLine(name),
             keep: _keep(name),
@@ -2408,6 +2540,8 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
                 unopened ??
                 (choosing && typed
                     ? choiceWordsLine
+                    : words && _noTalk
+                    ? onlyWithDismissLine
                     : words
                     ? takes
                           ? wordsGoLine(
@@ -2483,6 +2617,13 @@ class _AskPersonCardState extends State<AskPersonCard> with PublishesAnswer {
   /// Whether what's typed goes with the yes: not on a request that does
   /// exactly what it shows (an action card).
   bool get _wordsTakeYes => widget.ask.actionDescription.isEmpty;
+
+  /// A request that can't be talked on: an app's install, approved or
+  /// dismissed, words going only with Dismiss.
+  bool get _noTalk => widget.ask.hasAppInstall();
+
+  String _whyNot(String name) =>
+      'Why not? $name sees this only if you dismiss.';
 
   /// What answering means after a talk on the card (#492): agreeing with
   /// where it ended, when the agent's reply came after the card's words
@@ -3311,6 +3452,8 @@ String askSummary(AskPerson ask) => switch (currentStep(ask)) {
   // A command to run (#494): Claktory's heading, never the agent's title.
   // And its first line, so cards for one machine can be told apart.
   _ when ask.hasCommand() => commandSummary(ask.command),
+  _ when ask.hasAppInstall() => appInstallHeading(ask.appInstall),
+  _ when ask.hasAppSecret() => appSecretHeading(ask.appSecret),
   _ when isPayment(ask) => 'Asks you to pay on ${paymentSite(ask)}',
   _ when isCheck(ask) => 'Solve a check on ${checkSite(ask)}',
   final at? => '${ask.title} · Step ${at + 1} of ${ask.steps.length}',
@@ -3415,6 +3558,7 @@ const codePageChanged = "The page changed, so it wasn't filled in.";
 
 String askOutcome(AskPerson ask, {required String agent, bool short = false}) {
   if (ask.withdrawn) return 'Withdrawn';
+  if (appAskOutcome(ask) case final outcome?) return outcome;
   // A code card (#435 W8): never the code.
   if (ask.code) {
     if (ask.state == AskPersonState.ASK_PERSON_STATE_DISMISSED) {

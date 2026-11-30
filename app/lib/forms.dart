@@ -110,6 +110,29 @@ class FormFrame extends StatelessWidget {
     // Too narrow for three buttons in a row on a phone, and at the largest
     // text anywhere (an iPad's dialog).
     final apart = phone || largeText(context);
+    final scrollsWhole = largeText(context);
+    List<Widget> head() => [
+      Text(
+        title,
+        style: TypeScale.of(context).emphasis.copyWith(color: palette.text),
+      ),
+      if (FormNote.of(context) case final note?) ...[
+        const SizedBox(height: Space.s),
+        note,
+      ],
+      if (body != null) ...[
+        const SizedBox(height: Space.s),
+        Text(
+          body!,
+          style: TypeScale.of(context).body.copyWith(color: palette.textMuted),
+        ),
+      ],
+      if (points.isNotEmpty) ...[
+        const SizedBox(height: Space.s),
+        _Points(points),
+      ],
+      const SizedBox(height: Space.xl),
+    ];
     return CallbackShortcuts(
       bindings: {
         const SingleActivator(LogicalKeyboardKey.enter, meta: true): submit,
@@ -132,34 +155,14 @@ class FormFrame extends StatelessWidget {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Text(
-                    title,
-                    style: TypeScale.of(context).emphasis
-                        .copyWith(color: palette.text),
-                  ),
-                  if (FormNote.of(context) case final note?) ...[
-                    const SizedBox(height: Space.s),
-                    note,
-                  ],
-                  if (body != null) ...[
-                    const SizedBox(height: Space.s),
-                    Text(
-                      body!,
-                      style: TypeScale.of(context).body
-                          .copyWith(color: palette.textMuted),
-                    ),
-                  ],
-                  if (points.isNotEmpty) ...[
-                    const SizedBox(height: Space.s),
-                    _Points(points),
-                  ],
-                  const SizedBox(height: Space.xl),
-                  // A long form scrolls between its title and its buttons.
+                  if (!scrollsWhole) ...head(),
+                  // A long form scrolls between its title and its buttons;
+                  // at the largest text (an iPad's dialog), its words too.
                   Flexible(
                     child: SingleChildScrollView(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: fields,
+                        children: [if (scrollsWhole) ...head(), ...fields],
                       ),
                     ),
                   ),
@@ -185,13 +188,11 @@ class FormFrame extends StatelessWidget {
                         secondary!
                       else
                         const SizedBox.shrink(),
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
+                      _Buttons(
+                        stackable: scrollsWhole,
                         children: [
-                          if (cancelLabel case final cancelLabel?) ...[
+                          if (cancelLabel case final cancelLabel?)
                             Button(label: cancelLabel, onPressed: onCancel),
-                            const SizedBox(width: Space.s),
-                          ],
                           Button(
                             label: submitLabel,
                             onPressed: onSubmit,
@@ -3742,3 +3743,32 @@ String _shapeChoice(Agent agent) =>
     agent.hasAvatarShapeOverride() ? agent.avatarShapeOverride : '';
 
 String _capitalized(String id) => id[0].toUpperCase() + id.substring(1);
+
+/// A dialog's Cancel and its action, side by side; when [stackable] and
+/// they don't fit beside each other (the largest text in a narrow
+/// window), the action on top of Cancel, each at its end.
+class _Buttons extends StatelessWidget {
+  const _Buttons({required this.stackable, required this.children});
+
+  final bool stackable;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) => stackable
+      ? OverflowBar(
+          spacing: Space.s,
+          overflowSpacing: Space.s,
+          overflowAlignment: OverflowBarAlignment.end,
+          overflowDirection: VerticalDirection.up,
+          children: children,
+        )
+      : Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final (i, child) in children.indexed) ...[
+              if (i > 0) const SizedBox(width: Space.s),
+              child,
+            ],
+          ],
+        );
+}

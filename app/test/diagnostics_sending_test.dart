@@ -145,6 +145,7 @@ class _Tunnels implements Tunnels {
     required String endpointId,
     required List<String> relays,
     List<String> addresses = const [],
+    String lookup = '',
   }) async {
     opening?.call();
     opened++;
@@ -200,7 +201,7 @@ void main() {
     }
   }
 
-  for (final system in ['ios', 'android', 'macos']) {
+  for (final system in ['ios', 'android', 'macos', 'windows']) {
     test('$system: turned on, the device records its connection, sends it once '
         'connected, and keeps nothing the Claktory has', () async {
       final deviceFolder = diagnosticsFolderFor(
@@ -209,6 +210,7 @@ void main() {
           '${folder.path}/${system == 'ios' ? 'tmp' : 'code_cache'}',
         ),
         home: folder.path,
+        appFolder: folder.path,
       );
       expect(deviceFolder, isNotNull);
       final recorder = DiagnosticsRecorder(deviceFolder!);
@@ -441,7 +443,7 @@ void main() {
     await app.close();
   });
 
-  for (final system in ['ios', 'android', 'macos']) {
+  for (final system in ['ios', 'android', 'macos', 'windows']) {
     test(
       '$system: remembered on the device: what happens before it connects is '
       'recorded too, and sent once it does',
@@ -452,6 +454,7 @@ void main() {
             '${folder.path}/${system == 'ios' ? 'tmp' : 'code_cache'}',
           ),
           home: folder.path,
+          appFolder: folder.path,
         );
         expect(deviceFolder, isNotNull);
         // On from an earlier run.

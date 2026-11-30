@@ -40,17 +40,14 @@ void main() {
     final harness = Harness(workspace());
     await harness.show(tester, size: const Size(393, 852));
     await settle(tester);
-    // Pointed at first, as Show in checklist does; the sheet and its
+    // Pointed at first, as Show in checklist does; the page and its
     // items come after.
     harness.backend.highlights.pointedAt.value = (
       keys: ['checklist_item:a1#50'],
       at: DateTime.now(),
     );
-    await harness.apply(
-      tester,
-      workspace(openPanel: 'checklist')..highlights = true,
-    );
-    await pumpFrames(tester);
+    await harness.apply(tester, workspace()..highlights = true);
+    await openPhonePanel(tester, 'a1', 'checklist');
     harness.backend.extensionView.apply(
       checklistView()
         ..checklist.items.addAll([
@@ -253,7 +250,7 @@ void main() {
       harness.backend.sent.any((m) => m.selectAgent.agentId == 'a2'),
       isTrue,
     );
-    final open = harness.last.openPanel;
+    final open = panelOpened(harness.backend.sent);
     expect(open.agentId, 'a2');
     expect(open.extensionId, 'checklist');
   });

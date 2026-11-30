@@ -25,6 +25,10 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 
+/// The way to the code's field: from the first screen, then from the
+/// camera's screen when there's one.
+final _pasteWay = RegExp(r'^(Scan or paste a code|Paste code instead)$');
+
 const _code = String.fromEnvironment('PAIRING_CODE');
 const _agent = String.fromEnvironment('AGENT', defaultValue: 'Builder');
 
@@ -98,8 +102,8 @@ void main() {
       // The Simulator has no camera to scan with: paste it.
       for (var i = 0; i < 50; i++) {
         if (find.byType(EditableText).evaluate().isNotEmpty) break;
-        if (find.text('Paste code instead').evaluate().isNotEmpty) {
-          await tester.tap(find.text('Paste code instead'));
+        if (find.textContaining(_pasteWay).evaluate().isNotEmpty) {
+          await tester.tap(find.textContaining(_pasteWay));
         }
         await tester.pump(const Duration(milliseconds: 200));
       }

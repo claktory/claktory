@@ -162,7 +162,7 @@ pub(crate) async fn release(factory: &Arc<Factory>, agent: &str, clear: bool) ->
             if clear {
                 "Your conversation started fresh, so nothing you read is in it.".to_owned()
             } else {
-                format!("What you read stays in your conversation, so using a secret still needs {person}'s approval each time until it's cleared.")
+                "What you read stays in your conversation.".to_owned()
             }
         ),
         host_event(format!("{person} no longer limits you to reading reports")),

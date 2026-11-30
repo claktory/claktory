@@ -38,7 +38,10 @@ case "$arch" in
 esac
 # Debian 12's packages as they were on this day. A newer day is a new pin.
 SNAPSHOT=20261129T000000Z
-PACKAGES="bash ca-certificates curl git less openssh-client procps python3 tini unzip xz-utils zstd"
+# nftables: a host loads each member's network rules with a one-shot
+# container of this image in the member's network namespace, running nft
+# with only NET_ADMIN, so no host needs nsenter or root for it.
+PACKAGES="bash ca-certificates curl git less nftables openssh-client procps python3 tini unzip xz-utils zstd"
 epoch="${SOURCE_DATE_EPOCH:-0}"
 [[ -f "$tarball" ]] || { echo "$tarball isn't there" >&2; exit 1; }
 engine=podman

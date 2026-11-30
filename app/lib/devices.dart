@@ -13,6 +13,7 @@ import 'claktory_identity.dart' show claktoryName;
 import 'connections.dart';
 import 'controls.dart';
 import 'settings_shell.dart' show SettingAnchor;
+import 'devices_more.dart' show ClaktoryKeyRow, LookupRow;
 import 'device_activity.dart' show deviceActivityAvailable, openDeviceActivity;
 import 'forms.dart';
 import 'identity.dart';
@@ -24,6 +25,8 @@ import 'mobile/device.dart' show deviceCapabilities;
 import 'mobile/drawer.dart' show largeText;
 import 'mobile/local_network.dart' show connectNewClaktory;
 import 'mobile/metrics.dart' show Metrics, TypeScale;
+import 'org/enroll.dart' show LinkFailure, orgLinkFrom;
+import 'org/join_view.dart' show OrgJoin;
 import 'mobile/input.dart' show InputKind;
 import 'mobile/lines.dart' show ActionLine, ControlsLine;
 import 'protocol/factory/v1/factory.pb.dart';
@@ -107,7 +110,10 @@ class _DevicesSettingsState extends State<DevicesSettings>
         const SizedBox(height: Space.m),
         // A device joins through a phone or Mac (approve_elsewhere.dart).
         if (approvesElsewhere) ...[
-          const ApproveElsewhere(text: addDeviceElsewhereText),
+          const SettingAnchor(
+            id: 'add-device',
+            child: ApproveElsewhere(text: addDeviceElsewhereText),
+          ),
           if (deviceActivityAvailable(widget.workspace))
             Align(
               alignment: Alignment.centerLeft,
@@ -117,25 +123,28 @@ class _DevicesSettingsState extends State<DevicesSettings>
               ),
             ),
         ] else
-          Align(
-            alignment: Alignment.centerLeft,
-            child: Wrap(
-              spacing: Space.s,
-              runSpacing: Space.s,
-              children: [
-                Button(
-                  label: 'Add a device…',
-                  onPressed: () => showModal(
-                    context,
-                    (context, close) => PairDeviceForm(close: close),
-                  ),
-                ),
-                if (deviceActivityAvailable(widget.workspace))
+          SettingAnchor(
+            id: 'add-device',
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: Wrap(
+                spacing: Space.s,
+                runSpacing: Space.s,
+                children: [
                   Button(
-                    label: 'All activity',
-                    onPressed: () => openDeviceActivity(context),
+                    label: 'Add a device…',
+                    onPressed: () => showModal(
+                      context,
+                      (context, close) => PairDeviceForm(close: close),
+                    ),
                   ),
-              ],
+                  if (deviceActivityAvailable(widget.workspace))
+                    Button(
+                      label: 'All activity',
+                      onPressed: () => openDeviceActivity(context),
+                    ),
+                ],
+              ),
             ),
           ),
         // macOS 15 asks before letting the backend take connections from
@@ -154,6 +163,18 @@ class _DevicesSettingsState extends State<DevicesSettings>
                 .copyWith(color: palette.textMuted),
           ),
         ],
+        // Least used, last: which Claktory this is, and where devices look
+        // it up.
+        if (remote.endpointId.isNotEmpty) const SizedBox(height: Space.l),
+        SettingAnchor(
+          id: 'claktory-key',
+          child: ClaktoryKeyRow(workspace: widget.workspace),
+        ),
+        const SizedBox(height: Space.l),
+        SettingAnchor(
+          id: 'lookup',
+          child: LookupRow(workspace: widget.workspace),
+        ),
       ],
     );
   }
@@ -746,6 +767,20 @@ class _PairingInstructionsState extends State<PairingInstructions> {
     final device = widget.device;
     final code = widget.code;
     final target = code == null ? null : parsePairingCode(code);
+    // What the other device shows before it connects, to compare.
+    Widget its(TextAlign align) => Text.rich(
+      TextSpan(
+        children: [
+          const TextSpan(text: 'Its code: '),
+          TextSpan(
+            text: pairingFingerprint(target!),
+            style: TextStyle(fontFamily: TextStyles.mono, color: palette.text),
+          ),
+        ],
+      ),
+      textAlign: align,
+      style: TypeScale.of(context).caption.copyWith(color: palette.textMuted),
+    );
     final qr = Column(
       children: [
         Center(
@@ -757,26 +792,9 @@ class _PairingInstructionsState extends State<PairingInstructions> {
                   size: widget.qrSize,
                 ),
         ),
-        // What the other device shows before it connects, to compare.
         if (target != null) ...[
           const SizedBox(height: Space.s),
-          Text.rich(
-            TextSpan(
-              children: [
-                const TextSpan(text: 'Its code: '),
-                TextSpan(
-                  text: pairingFingerprint(target),
-                  style: TextStyle(
-                    fontFamily: TextStyles.mono,
-                    color: palette.text,
-                  ),
-                ),
-              ],
-            ),
-            textAlign: TextAlign.center,
-            style: TypeScale.of(context).caption
-                .copyWith(color: palette.textMuted),
-          ),
+          its(TextAlign.center),
         ],
       ],
     );
@@ -803,6 +821,10 @@ class _PairingInstructionsState extends State<PairingInstructions> {
         ],
         PairingWay.paste => [
           paste,
+          if (!_qrShown && target != null) ...[
+            const SizedBox(height: Space.xs),
+            its(TextAlign.start),
+          ],
           getApp,
           if (_qrShown) ...[
             const SizedBox(height: Space.l),
@@ -1081,7 +1103,14 @@ class _QrPainter extends CustomPainter {
 /// and at the code ([code]) wherever a new code is the way back. The
 /// Claktories already here are the rail's, never listed here.
 class FactoryChooser extends StatefulWidget implements ModalWidth {
-  const FactoryChooser({super.key, required this.close, this.code = false});
+  const FactoryChooser({
+    super.key,
+    required this.close,
+    this.code = false,
+    this.link = false,
+    this.join,
+    this.opened,
+  });
 
   final VoidCallback close;
 
@@ -1091,6 +1120,18 @@ class FactoryChooser extends StatefulWidget implements ModalWidth {
 
   /// Opens at "Use a code instead".
   final bool code;
+
+  /// Opens at Join an organization, its link's field.
+  final bool link;
+
+  /// Opens on Join for this organization's link, looking it up, with no
+  /// field and no Back: a link opened in the browser. One that answers no
+  /// organization comes back to the link's field, saying so.
+  final Uri? join;
+
+  /// Told as it adds a Claktory, an organization's included, before it
+  /// closes (first launch's step, which then ends).
+  final VoidCallback? opened;
 
   @override
   State<FactoryChooser> createState() => _FactoryChooserState();
@@ -1123,9 +1164,22 @@ class _FactoryChooserState extends State<FactoryChooser> {
   (RemoteFactory, bool?)? _checking;
   var _lookingUp = false;
 
+  /// Joining an organization from its link: the link's field, rather
+  /// than the account's list.
+  late var _withLink = widget.link || widget.join != null;
+
+  /// An organization's link pasted, scanned or opened, being joined.
+  late Uri? _joining = widget.join;
+
+  /// Why the link in the field, as it reads, didn't answer.
+  (String, LinkFailure)? _linkFailed;
+
   @override
   void initState() {
     super.initState();
+    // A link opened elsewhere stays in the field, to say why if it
+    // answers no organization.
+    if (widget.join case final link?) _code.text = '$link';
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted) return;
       final can = await canOfferScan(context);
@@ -1139,12 +1193,28 @@ class _FactoryChooserState extends State<FactoryChooser> {
     final scanned = await scanCode(
       context,
       title: 'Scan code',
-      check: (text) => pairingProblem(text, scanned: true),
+      check: (text) =>
+          _orgLink(text) != null ? null : pairingProblem(text, scanned: true),
     );
     if (scanned == null || !mounted) return;
     _code.text = scanned;
-    if (pastedPairingCode(scanned) case final target?) await _check(target);
+    if (pastedPairingCode(scanned) case final target?) {
+      await _check(target);
+    } else if (_orgLink(scanned) case final link?) {
+      _join(link);
+    }
   }
+
+  /// [text] as an organization's link, when it's no code of Claktory's.
+  static Uri? _orgLink(String text) =>
+      pastedPairingCode(text) == null && otherCode(text) == null
+      ? orgLinkFrom(text)
+      : null;
+
+  void _join(Uri link) => setState(() {
+    _linkFailed = null;
+    _joining = link;
+  });
 
   @override
   void dispose() {
@@ -1170,7 +1240,9 @@ class _FactoryChooserState extends State<FactoryChooser> {
   /// so the sheet comes over it.
   Future<void> _connect(RemoteFactory target) async {
     final close = widget.close;
+    final opened = widget.opened;
     await connectNewClaktory(context, target);
+    opened?.call();
     close();
   }
 
@@ -1194,10 +1266,23 @@ class _FactoryChooserState extends State<FactoryChooser> {
     return ListenableBuilder(
       listenable: Listenable.merge([connections.account, _code]),
       builder: (context, _) {
+        if (_joining case final link?) {
+          return OrgJoin(
+            link: link,
+            close: widget.close,
+            opened: widget.opened,
+            // Opened by the link itself: Join alone, as the link asked.
+            offersBack: link != widget.join,
+            back: (failure) => setState(() {
+              _joining = null;
+              if (failure != null) _linkFailed = (_code.text.trim(), failure);
+            }),
+          );
+        }
         final checking = _checking;
         if (checking != null) {
           final (target, onAccount) = checking;
-          return _AddFrame(
+          return AddClaktoryFrame(
             title: pairingCheckTitle,
             body: null,
             fields: [PairingCheck(target: target, onAccount: onAccount)],
@@ -1209,9 +1294,10 @@ class _FactoryChooserState extends State<FactoryChooser> {
           );
         }
         if (_withCode && !approvesElsewhere) return _codeForm(context);
+        if (_withLink) return _linkForm(context);
         final account = connections.account;
         final codes = !approvesElsewhere;
-        return _AddFrame(
+        return AddClaktoryFrame(
           title: 'Add a Claktory',
           body: !account.signedIn
               ? null
@@ -1239,6 +1325,10 @@ class _FactoryChooserState extends State<FactoryChooser> {
                 label: 'Use a code instead',
                 onTap: () => setState(() => _withCode = true),
               ),
+            QuietLink(
+              label: 'Join an organization',
+              onTap: () => setState(() => _withLink = true),
+            ),
             ?setUpHere,
           ],
           onCancel: _asking ? null : widget.close,
@@ -1246,6 +1336,71 @@ class _FactoryChooserState extends State<FactoryChooser> {
           onPrimary: () => setState(() => _withCode = true),
         );
       },
+    );
+  }
+
+  /// An organization's link: a code pasted here says where codes go (on
+  /// Windows, which takes none, that they're used elsewhere).
+  Widget _linkForm(BuildContext context) {
+    final pasted = _code.text.trim();
+    final orgLink = _orgLink(pasted);
+    final failed = switch (_linkFailed) {
+      (final text, final failure) when text == pasted => failure,
+      _ => null,
+    };
+    final unreachable = orgLink != null && (failed?.unreachable ?? false);
+    // A Claktory's code pasted here connects as one, where codes are
+    // taken.
+    final pairing = approvesElsewhere ? null : pastedPairingCode(pasted);
+    final canSubmit =
+        pairing != null || (orgLink != null && (failed == null || unreachable));
+    void submit() {
+      if (!canSubmit) return;
+      if (pairing != null) {
+        unawaited(_check(pairing));
+      } else if (orgLink != null) {
+        _join(orgLink);
+      }
+    }
+
+    const notLink = "That's not an organization's link.";
+    final code = pastedPairingCode(pasted) != null || otherCode(pasted) != null;
+    return AddClaktoryFrame(
+      title: 'Join an organization',
+      body: null,
+      error: pasted.isEmpty || pairing != null
+          ? null
+          : orgLink == null
+          ? (code && approvesElsewhere ? addClaktoryElsewhereText : notLink)
+          : failed == null
+          ? null
+          : unreachable
+          ? "Can't reach ${orgLink.host}. Check your connection and try again."
+          : notLink,
+      primary: unreachable ? 'Try again' : 'Continue',
+      onPrimary: !canSubmit ? null : submit,
+      onCancel: widget.close,
+      quiet: [
+        QuietLink(
+          label: 'Sign in with your email instead',
+          onTap: () => setState(() => _withLink = false),
+        ),
+      ],
+      fields: [
+        Field(
+          label: 'Link',
+          note: 'Paste the link your organization gave you.',
+          child: TextField(
+            controller: _code,
+            placeholder: 'acme.claktory.com',
+            semanticsLabel: 'Link',
+            autocorrect: false,
+            textCapitalization: TextCapitalization.none,
+            autofocus: true,
+            onSubmitted: (_) => submit(),
+          ),
+        ),
+      ],
     );
   }
 
@@ -1260,7 +1415,7 @@ class _FactoryChooserState extends State<FactoryChooser> {
         (defaultTargetPlatform == TargetPlatform.iOS ||
             defaultTargetPlatform == TargetPlatform.android);
     if (scanFirst && !_pasting) {
-      return _AddFrame(
+      return AddClaktoryFrame(
         title: 'Add a Claktory with a code',
         body:
             "Scan the code from that Claktory's Settings → Devices, or paste "
@@ -1282,14 +1437,30 @@ class _FactoryChooserState extends State<FactoryChooser> {
     }
     final pasted = _code.text.trim();
     final target = pastedPairingCode(pasted);
+    final orgLink = _orgLink(pasted);
+    final failed = switch (_linkFailed) {
+      (final text, final failure) when text == pasted => failure,
+      _ => null,
+    };
+    final unreachable = orgLink != null && (failed?.unreachable ?? false);
+    final canSubmit =
+        target != null || (orgLink != null && (failed == null || unreachable));
     void submit() {
-      if (target != null) unawaited(_check(target));
+      if (target != null) {
+        unawaited(_check(target));
+      } else if (orgLink != null && canSubmit) {
+        _join(orgLink);
+      }
     }
 
-    return _AddFrame(
+    const notCodeOrLink =
+        "That's not a Claktory code or an organization's link.";
+    return AddClaktoryFrame(
       title: 'Add a Claktory with a code',
       body: null,
-      error: pasted.isNotEmpty && target == null
+      error: pasted.isEmpty || target != null
+          ? null
+          : orgLink == null
           ? otherCodeProblem(
                   pasted,
                   device: thisDeviceKind,
@@ -1299,10 +1470,14 @@ class _FactoryChooserState extends State<FactoryChooser> {
                       ? onMac
                       : whereItRuns,
                 ) ??
-                "That isn't a Claktory code."
-          : null,
-      primary: 'Connect',
-      onPrimary: target == null || _lookingUp ? null : submit,
+                notCodeOrLink
+          : failed == null
+          ? null
+          : unreachable
+          ? "Can't reach ${orgLink.host}. Check your connection and try again."
+          : notCodeOrLink,
+      primary: unreachable ? 'Try again' : 'Connect',
+      onPrimary: !canSubmit || _lookingUp ? null : submit,
       onCancel: widget.close,
       quiet: [useAccount],
       fields: [
@@ -1318,7 +1493,7 @@ class _FactoryChooserState extends State<FactoryChooser> {
             children: [
               TextField(
                 controller: _code,
-                placeholder: 'Paste code',
+                placeholder: 'Code or link',
                 autocorrect: false,
                 textCapitalization: TextCapitalization.none,
                 autofocus: true,
@@ -1346,8 +1521,9 @@ class _FactoryChooserState extends State<FactoryChooser> {
 /// presses [primary]), for its states: none until a row is chosen (the
 /// row is the button), no Cancel while a row asks, and [quiet] links at
 /// the left of the buttons, wrapping under them where they don't fit.
-class _AddFrame extends StatelessWidget {
-  const _AddFrame({
+class AddClaktoryFrame extends StatelessWidget {
+  const AddClaktoryFrame({
+    super.key,
     required this.title,
     required this.body,
     required this.fields,
@@ -1357,10 +1533,20 @@ class _AddFrame extends StatelessWidget {
     required this.onPrimary,
     this.error,
     this.cancelLabel = 'Cancel',
+    this.subtitle,
+    this.bodyStrong,
+    this.primaryButton,
   });
 
   final String title;
+
+  /// A line right under [title], in the caption's muted type: Join's
+  /// domain.
+  final String? subtitle;
   final String? body;
+
+  /// A part of [body] drawn bold: Join's domain.
+  final String? bodyStrong;
   final List<Widget> fields;
   final List<Widget> quiet;
   final String? error;
@@ -1373,10 +1559,15 @@ class _AddFrame extends StatelessWidget {
   final String? primary;
   final VoidCallback? onPrimary;
 
+  /// Drawn in place of [primary]'s button, where it has its own look
+  /// (Sign in with Google); [onPrimary] stays Cmd+Enter's.
+  final Widget? primaryButton;
+
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
     final type = TypeScale.of(context);
+    final subtitle = this.subtitle;
     final body = this.body;
     final error = this.error;
     final onCancel = this.onCancel;
@@ -1384,6 +1575,35 @@ class _AddFrame extends StatelessWidget {
     void submit() {
       if (primary != null) onPrimary?.call();
     }
+
+    final large = largeText(context);
+    final action =
+        primaryButton ??
+        (primary == null
+            ? null
+            : Button(label: primary, primary: true, onPressed: onPrimary));
+    List<Widget> head() => [
+      Semantics(
+        header: true,
+        child: Text(title, style: type.emphasis.copyWith(color: palette.text)),
+      ),
+      if (subtitle != null) ...[
+        const SizedBox(height: Space.xs),
+        Text(subtitle, style: type.caption.copyWith(color: palette.textMuted)),
+      ],
+      if (body != null) ...[
+        const SizedBox(height: Space.s),
+        Text.rich(
+          _strong(
+            body,
+            bodyStrong,
+            type.body.copyWith(color: palette.textMuted),
+            palette.text,
+          ),
+        ),
+      ],
+      const SizedBox(height: Space.xl),
+    ];
 
     return CallbackShortcuts(
       bindings: {
@@ -1395,23 +1615,14 @@ class _AddFrame extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Semantics(
-              header: true,
-              child: Text(
-                title,
-                style: type.emphasis.copyWith(color: palette.text),
-              ),
-            ),
-            if (body != null) ...[
-              const SizedBox(height: Space.s),
-              Text(body, style: type.body.copyWith(color: palette.textMuted)),
-            ],
-            const SizedBox(height: Space.xl),
+            if (!large) ...head(),
+            // At the largest text (an iPad's dialog), its words scroll with
+            // its fields.
             Flexible(
               child: SingleChildScrollView(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: fields,
+                  children: [if (large) ...head(), ...fields],
                 ),
               ),
             ),
@@ -1424,25 +1635,45 @@ class _AddFrame extends StatelessWidget {
                 ),
               ),
             const SizedBox(height: Space.s),
-            Row(
-              children: [
-                Expanded(
-                  child: Wrap(
-                    spacing: Space.m,
-                    runSpacing: Space.xs,
-                    children: quiet,
-                  ),
-                ),
-                if (onCancel != null) ...[
-                  const SizedBox(width: Space.s),
-                  Button(label: cancelLabel, onPressed: onCancel),
-                ],
-                if (primary != null) ...[
-                  const SizedBox(width: Space.s),
-                  Button(label: primary, primary: true, onPressed: onPrimary),
-                ],
+            if (large) ...[
+              // Its links on a line of their own, then its buttons beside
+              // each other where they fit, else the action over Cancel.
+              if (quiet.isNotEmpty) ...[
+                Wrap(spacing: Space.m, runSpacing: Space.xs, children: quiet),
+                const SizedBox(height: Space.s),
               ],
-            ),
+              OverflowBar(
+                alignment: MainAxisAlignment.end,
+                spacing: Space.s,
+                overflowSpacing: Space.s,
+                overflowAlignment: OverflowBarAlignment.end,
+                overflowDirection: VerticalDirection.up,
+                children: [
+                  if (onCancel != null)
+                    Button(label: cancelLabel, onPressed: onCancel),
+                  ?action,
+                ],
+              ),
+            ] else
+              Row(
+                children: [
+                  Expanded(
+                    child: Wrap(
+                      spacing: Space.m,
+                      runSpacing: Space.xs,
+                      children: quiet,
+                    ),
+                  ),
+                  if (onCancel != null) ...[
+                    const SizedBox(width: Space.s),
+                    Button(label: cancelLabel, onPressed: onCancel),
+                  ],
+                  if (action != null) ...[
+                    const SizedBox(width: Space.s),
+                    action,
+                  ],
+                ],
+              ),
           ],
         ),
       ),
@@ -1539,4 +1770,27 @@ class TunnelLine extends StatelessWidget {
       ],
     );
   }
+}
+
+
+/// [text] with its first [strong] bold, in [strongColor].
+TextSpan _strong(
+  String text,
+  String? strong,
+  TextStyle style,
+  Color strongColor,
+) {
+  final at = strong == null || strong.isEmpty ? -1 : text.indexOf(strong);
+  if (at < 0) return TextSpan(text: text, style: style);
+  return TextSpan(
+    style: style,
+    children: [
+      TextSpan(text: text.substring(0, at)),
+      TextSpan(
+        text: strong,
+        style: style.copyWith(color: strongColor, fontWeight: FontWeight.w600),
+      ),
+      TextSpan(text: text.substring(at + strong!.length)),
+    ],
+  );
 }

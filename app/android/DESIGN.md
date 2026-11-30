@@ -851,6 +851,52 @@ screenshots show it black.
 
 Still owed: a fingerprint and a face on a phone, and Android 9 or older.
 
+### Sign in with Google for an organization
+
+`factory/google` `idToken {clientId, clientSecret?, authorize, token,
+nonce, loginHint?}` (`GoogleSignIn.kt`), as the iPhone's and the Mac's
+`GoogleSignIn.swift`: joining an organization, the person signs in with
+Google and only Google's ID token goes back to Dart, which hands it to the
+organization's Claktory. `cancel` closes the page open now.
+
+- **How:** Google's own page in a Custom Tab (the browser's, never a web
+  view of the app's), with PKCE, the nonce Dart made, `openid email`,
+  `prompt=select_account` (a `loginHint` only fills in the chooser) and no
+  offline access. Google no longer sends a phone's sign-in back to an
+  app's own scheme, so the answer comes back as a desktop app's does: to
+  a listener on `http://127.0.0.1:<port>/oauth2redirect`, on a port the
+  system picks, and the app presents the organization's `desktop`
+  client. The code is exchanged over HTTPS (no cache, no redirects
+  followed), with the desktop client's secret when the organization gave
+  one; it's public by Google's own account, yet it's never logged or put
+  in an error. The access token is dropped at once.
+- **The listener:** 127.0.0.1 only. Other apps on the phone can reach it,
+  so a request that isn't this sign-in's (another path, another `state`,
+  compared in constant time) gets a 400 and the wait goes on, for 20
+  requests and 5 minutes at most. The browser that brings the answer gets
+  only "You can go back to Claktory.", with no code and no redirect
+  onwards, and the app comes back over the page.
+- **Answers:** the ID token; `cancelled` when the person closes the page
+  or says no on Google's, or the app cancels; `busy` while one is open;
+  `failed` with what went wrong otherwise. With no secure randomness for
+  the verifier and state, there's no sign-in.
+- **Only Google:** a release build goes only to Google's two endpoints,
+  whatever it's asked. A debug build (`BuildConfig.DEBUG`, compiled out
+  of release) also takes a stand-in issuer on https or on this phone's
+  loopback, reached through `adb reverse`; its debug-only network
+  security config lets plain http reach 127.0.0.1 and localhost and
+  nothing else.
+
+Proof: `GoogleAuthRequestTest` (JVM: the page asked for, the answer taken
+only for this sign-in, a stray request first and then the right callback
+completing it, the listener's limits, the exchange and its answer) and
+`GoogleSignInTest` (instrumentation, through Chrome's Custom Tab and a
+stand-in issuer on the phone's loopback: the ID token back and the app
+over the page, saying no, closing the page, Cancel, busy).
+
+Still owed: a real Google sign-in on a phone, with an organization's
+desktop client.
+
 ### Take photo (Bruno 46437)
 
 The attach menu's Take photo, first in the menu, as on the iPhone. The app
@@ -1168,10 +1214,11 @@ on a phone, still owed for every item.
 | `factory/device` `saveText` | `TextSave.kt`: the system's save dialog (`ACTION_CREATE_DOCUMENT`), the text written as UTF-8 into the document made, only another app's provider | the iPhone's own save sheet |
 | `factory/device` `takePhoto` | `PhotoCapture.kt`: the phone's camera app through `ACTION_IMAGE_CAPTURE` into `CameraFiles` (write grant, one address), GPS tags removed, moved into the Attachments folder | `Attach` |
 | `factory/recorder` (+`/events`) | `VoiceRecorder.kt`: `MediaRecorder`, AAC in .m4a, 16 kHz mono, 32 kbps, ten minutes; audio focus; a call or leaving the screen interrupts, keeping the file | `Recorder.swift` |
-| `factory/audio` (+`/events`) | `AudioPlayback.kt`: `MediaPlayer`, transient audio focus; a call, unplugged headphones or leaving the screen pause | `AudioPlayer.swift` |
+| `factory/audio` (+`/events`) | `AudioPlayback.kt`: `MediaPlayer`; `play` with `kind` (`voice`, or `file` for a viewer's sound file), `prepare` (a length, without playing), `rate` (0.5–2, 1 for each new file), the old file's `stopped` before a new one plays. A voice message takes transient focus and pauses for a call, unplugged headphones or leaving the screen. A sound file takes full focus, plays on with the screen locked or in another app, and after a call; `SoundSession.kt` shows it in the media controls (a `MediaSession` and its notification, `PlaybackService` in the foreground while it plays, `mediaPlayback`), whose play, pause, ±15 s and seek come back as ordinary events | `AudioPlayer.swift` |
 | `claktory/video` | `VideoPlayback.kt`: `MediaPlayer` into a `SurfaceProducer` texture; the file's turn reported as `quarterTurns` unless the texture turns frames itself | `VideoPlayers.swift` |
 | `factory/device` `cameraAccess`, `cameraRefusedOnce`, `requestCamera`, `openCameraSettings`, `qrCode`; `claktory/scanner` view | `QrScanner.kt`: Camera2 into a `TextureView`, frames read with ZXing core 3.5.3 (Apache-2.0, Fugo's review; pinned, Maven Central only); the camera open only while the view shows and the app is on screen; frames in memory only, nothing read logged, codes over 4 KB ignored | `Scanner.swift`, `AppDelegate.qrCode` |
 | `factory/push`, `factory/notifications` | `PushChannel.kt` and the rest (Notifications, below): Firebase Cloud Messaging's token, the per-Claktory keys sealed in `no_backup/`, pushes opened and shown without Flutter | `Notifications.swift`, `Push.swift` |
+| `factory/google` `idToken`, `cancel` | `GoogleSignIn.kt`: Google's page in a Custom Tab with PKCE, the answer to a one-sign-in listener on 127.0.0.1, the code exchanged here and only the ID token returned | `GoogleSignIn.swift` |
 | `factory/links`; `factory/device` `webAuth`, `cancelWebAuth` | `WebLinks.kt`: `LinkActivity` takes `claktory[-dev\|-debug]://` links and sign-in redirects on the application id's scheme; a Custom Tab (no library) for the page | Mac `Links`, iPhone `WebAuth` |
 
 - **Permissions** are asked on use, never at launch: `RECORD_AUDIO` and
@@ -1302,6 +1349,20 @@ on a phone, still owed for every item.
   `PairLinks` takes only https, `claktory.com` exactly (no port, user or
   other subdomain) and the path `/pair`; the code rides in the fragment,
   which Dart reads, and nothing native logs it.
+- **An organization's join link**, `https://<label>.claktory.com/join`, is
+  an App Link of the release build only too: a filter of its own in
+  `src/prod/AndroidManifest.xml` (`*.claktory.com`, the path `/join`), so
+  its host and path don't combine with the pairing page's. Android verifies
+  a wildcard host against the assetlinks.json at the bare domain, the same
+  file as the pairing page's, which needs no change; the bare claktory.com
+  isn't matched. `JoinLinks` passes only https, one label of letters,
+  digits and hyphens before `.claktory.com`, no port or user, and the path
+  `/join`; which labels are an organization's (none of the reserved names)
+  and that the rest is exactly right is the app's one check, in Dart
+  (`org/join_link.dart`), shared with the iPhone, the Mac and Windows. A
+  link it refuses goes back to the browser through `factory/links`'
+  `browse`, an intent whose selector is the browser
+  (`CATEGORY_APP_BROWSER`), so the App Link can't bring it back.
 - **Links** never become Flutter routes (`flutter_deeplinking_enabled`
   false); `LinkActivity` hands each to the one `MainActivity`, found in
   its own task by `CLEAR_TOP | SINGLE_TOP | NEW_TASK`, never a second.
@@ -1366,7 +1427,9 @@ never at launch; the camera and the microphone are optional features, so Play of
 receivers. `POST_NOTIFICATIONS` (Android 13+), asked for in context, never
 at launch; Firebase's library adds `WAKE_LOCK` and
 `com.google.android.c2dm.permission.RECEIVE` (receiving pushes through
-Google Play services; §10, Notifications). No storage, contacts, location, phone or account
+Google Play services; §10, Notifications). `FOREGROUND_SERVICE` and
+`FOREGROUND_SERVICE_MEDIA_PLAYBACK`, granted at install: a sound file the
+person plays plays on with the screen locked (§10, `factory/audio`). No storage, contacts, location, phone or account
 permissions.
 
 **Components:** `MainActivity`, `LinkActivity` (links, the sign-in
@@ -1378,7 +1441,8 @@ library declares with it: `FirebaseInstanceIdReceiver` (exported, but
 only to holders of Google's `c2dm.permission.SEND`, which is Play
 services), its own messaging service, component discovery service and init
 provider, and the data transport's scheduler service and receiver (not
-exported).
+exported); `PlaybackService` (not exported), in the foreground only while
+a sound file the person started plays.
 No other background work.
 
 **Libraries with code on the phone:** Flutter's engine and the app's Dart,
@@ -1400,10 +1464,12 @@ against its checksum at build time (§1).
 | Messages, files, approvals | what the person writes and sends | To the person's own Claktory through the tunnel; nothing kept on the phone but unsent drafts (by the person's decision) and the files they chose, copied to the app's cache for upload and deleted after a day. |
 | Attachments | only the photos, videos and files the person picks (system pickers, no storage permission), or the image they paste | Copied into the app's cache, uploaded to their Claktory. |
 | Voice messages | a recording made while the person holds record | A file in the app's cache, sent to their Claktory, which transcribes it on its own machine. |
+| Sound files | a file's name and where it is, while the person plays it | Shown in the phone's media controls and on its lock screen; given to nothing else. |
 | Camera | frames while the pairing screen's scanner shows | In memory only, read for a QR code on the phone; never stored, logged or sent. Only the code's text goes to the app. |
 | Notifications | this phone's FCM token (from Google, once the person allows notifications); one key per Claktory (made on the phone) | The token to the person's own Claktory and Claktory's push relay, which sends through Google; the key to the person's own Claktory only, kept on the phone in `no_backup/`, encrypted with a Keystore key. What a notification says is sealed with that key end to end: Google and the relay see only that something came. |
 | Clipboard | read only when the person taps Paste or Paste image; written when they tap Copy (Copy code's secret marked sensitive, cleared later if it's still there) | As above. |
 | Share sheet | the text the person chose to share | To the app they pick. |
+| Sign in with Google, to join an organization | the person's Google account, chosen on Google's page in a Custom Tab | Only Google's ID token (who they are, their email) goes on, to the organization's Claktory; the code's exchange is with Google, the access token is dropped at once, and nothing of the sign-in is kept on the phone. |
 | Web sign-in for a service | the service's page, in a Custom Tab (the browser's) | The redirect's code goes to the person's Claktory, which finishes the sign-in. |
 | Logs | codes and counts only (§5, §10): never codes, keys, addresses, messages or what a QR code says | logcat on the phone; never sent anywhere. |
 

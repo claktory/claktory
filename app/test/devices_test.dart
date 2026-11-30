@@ -14,7 +14,9 @@ import 'package:factory_app/devices.dart'
         openAppPage,
         pairingQrText,
         thisDeviceKind;
+import 'package:factory_app/claktory_problem.dart' show showAddClaktory;
 import 'package:factory_app/links.dart' show pairingFingerprint;
+import 'package:factory_app/org/join_words.dart' show breakingAtDots;
 import 'package:factory_app/pairing.dart' show DeviceNumberField;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/scanner.dart' show CameraAccess;
@@ -335,6 +337,9 @@ void main() {
       findsOneWidget,
     );
     expect(find.byType(QrCode), findsNothing);
+    // What the other device asks to compare shows without the QR code.
+    final its = find.textContaining('Its code: ', findRichText: true);
+    expect(its, findsOneWidget);
     // A computer gets the Mac app.
     expect(find.text("Don't have the app?"), findsOneWidget);
     expect(find.text('Get it for Mac'), findsOneWidget);
@@ -348,6 +353,8 @@ void main() {
     await tester.tap(find.text('Show QR code'));
     await pumpFrames(tester);
     expect(find.byType(QrCode), findsOneWidget);
+    // Under the QR code now, once.
+    expect(its, findsOneWidget);
     await tester.tap(find.text('Cancel').last);
     await pumpFrames(tester);
     expect(harness.last.cancelPairing.deviceId, 'd9');
@@ -573,6 +580,68 @@ void main() {
     );
   });
 
+  testWidgets("on a Mac Add a Claktory joins an organization from its link "
+      "too: the link's form, where a Claktory's code still connects as one, "
+      'and Sign in with your email instead goes back', (tester) async {
+    final harness = Harness(workspace());
+    await harness.show(tester);
+    await pumpFrames(tester);
+    unawaited(
+      showModal(
+        tester.element(find.byType(Sidebar).first),
+        (context, close) => FactoryChooser(close: close),
+      ),
+    );
+    await pumpFrames(tester);
+    await tester.tap(find.text('Join an organization'));
+    await pumpFrames(tester);
+    expect(find.text('Paste the link your organization gave you.'), findsOne);
+    await tester.enterText(find.byType(EditableText).last, 'nonsense');
+    await tester.pump();
+    expect(find.text("That's not an organization's link."), findsOneWidget);
+    await tester.enterText(find.byType(EditableText).last, _code);
+    await tester.pump();
+    expect(find.text("That's not an organization's link."), findsNothing);
+    await tester.tap(find.text('Continue'));
+    await pumpFrames(tester);
+    expect(find.text('Connect to this Claktory?'), findsOneWidget);
+    await tester.tap(find.text('Back'));
+    await pumpFrames(tester);
+    await tester.tap(find.text('Sign in with your email instead'));
+    await pumpFrames(tester);
+    expect(find.text('Add a Claktory'), findsOneWidget);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+  testWidgets("an organization's link opened in the browser opens Add a "
+      'Claktory on its lookup, going no further; one that answers no '
+      'organization comes back to the field, holding it, saying so', (
+    tester,
+  ) async {
+    final harness = Harness(workspace());
+    await harness.show(tester);
+    await pumpFrames(tester);
+    showAddClaktory(
+      tester.element(find.byType(Sidebar).first),
+      join: Uri.parse('https://acme.claktory.com/join'),
+    );
+    await tester.pump();
+    expect(
+      find.text(breakingAtDots('Looking up acme.claktory.com…')),
+      findsOneWidget,
+    );
+    // Tests' web answers 400 to everything.
+    await pumpFrames(tester);
+    expect(find.text('Join an organization'), findsOneWidget);
+    expect(
+      tester
+          .widget<EditableText>(find.byType(EditableText).last)
+          .controller
+          .text,
+      'https://acme.claktory.com/join',
+    );
+    expect(find.text("That's not an organization's link."), findsOneWidget);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
   testWidgets('the chooser connects to another Factory from its code', (
     tester,
   ) async {
@@ -613,7 +682,10 @@ void main() {
     expect(find.text('Use your account instead'), findsOneWidget);
     await tester.enterText(find.byType(EditableText).last, 'nonsense');
     await tester.pump();
-    expect(find.text("That isn't a Claktory code."), findsOneWidget);
+    expect(
+      find.text("That's not a Claktory code or an organization's link."),
+      findsOneWidget,
+    );
     // Another of Claktory's codes says what it is.
     await tester.enterText(
       find.byType(EditableText).last,
@@ -822,7 +894,10 @@ void _claktoryCodes() {
     await pumpFrames(tester);
     await tester.enterText(find.byType(EditableText).last, code);
     await tester.pump();
-    expect(find.text("That isn't a Claktory code."), findsNothing);
+    expect(
+      find.text("That's not a Claktory code or an organization's link."),
+      findsNothing,
+    );
     // A quick double click asks once.
     await tester.tap(find.text('Connect'));
     await tester.tap(find.text('Connect'));

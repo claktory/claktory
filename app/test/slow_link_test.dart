@@ -481,6 +481,7 @@ class _LinkTunnels implements Tunnels {
     required String endpointId,
     required List<String> relays,
     List<String> addresses = const [],
+    String lookup = '',
   }) async => _LinkTunnel(port);
 
   @override

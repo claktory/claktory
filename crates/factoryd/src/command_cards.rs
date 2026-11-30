@@ -1273,6 +1273,12 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("clean");
     }
 
+    // The output is cut once, for its agent's view, and kept so; the
+    // person's copy is that, hidden again with every value. A value the
+    // view doesn't hide (a short one of a secret its agent wasn't given)
+    // can lose its first bytes at the cut, and its last few then show to
+    // the person: cutting where every value would decide it would tell the
+    // agent which of its guesses is one.
     #[test]
     fn what_a_run_printed_shows_no_piece_of_a_value_across_where_its_cut() {
         crate::straddle::no_piece_across_end(SHOWN, |redactor, text| shown(redactor, text.as_bytes(), text.len()).0);

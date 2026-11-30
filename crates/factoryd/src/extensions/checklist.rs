@@ -21,6 +21,8 @@ use crate::factory::{Factory, Inner};
 use crate::store::Store;
 use crate::transcript::now_ms;
 
+pub(crate) mod team;
+
 pub(crate) const ID: &str = "checklist";
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 500;
@@ -96,6 +98,18 @@ ALTER TABLE asks ADD COLUMN item TEXT NOT NULL DEFAULT '';
 CREATE TABLE checklist_settings (name TEXT PRIMARY KEY, minutes INTEGER NOT NULL);
 UPDATE checklist_items SET blocked_kind = 'person_decision' WHERE status = 'blocked' AND blocked_on = 'person';
 ";
+
+/// The migration that added handoff chains: the agents an item passes
+/// through, in order, as a JSON array of their ids ('' for none), and the
+/// step it's at (`chain_step`, 0 for the first). While it goes, its owner
+/// is the chain's agent at that step.
+pub(crate) const CHAINS: &str = "
+ALTER TABLE checklist_items ADD COLUMN chain TEXT NOT NULL DEFAULT '';
+ALTER TABLE checklist_items ADD COLUMN chain_step INTEGER NOT NULL DEFAULT 0;
+";
+
+/// The most agents a handoff chain passes through.
+const MAX_CHAIN: usize = 10;
 
 /// Settings → Checklist: how Claktory follows up on blocked items,
 /// in minutes. Kept in factory.db, not config.json, which an older backend
@@ -266,22 +280,28 @@ const PROMPT: &str = "## Checklist
 
 You keep a checklist of everything the person asks you for, so nothing they said is forgotten across days and compactions. The person sees it beside your conversation.
 - When they ask for things, record each as an item right away. checklist_add takes many at once.
+- Every piece of work is a checklist item. Name it wherever the work shows: pass item to ask_person, secrets_request and tree_land, and start a status message with its number (\"#326: …\"). When your lead assigns you an item, update that item; don't copy it onto your own list.
 - Keep items current with checklist_update: in_progress or an owner when work starts, done or dropped with a short note when it ends.
 - in_progress means someone is working on it right now; work waiting its turn stays open, with its owner. Hand each worker one or two items at a time, and the next when one is done.
+- Work that passes from agent to agent (build, then review, then QA) goes as a handoff chain: checklist_add with chain, the agents in order. Each marking it done with a note passes it to the next, who's told; you get a quiet copy of each step. An item handed to you in a chain stays on its maker's checklist: mark it with checklist_update and agent, its maker.
 - blocked means nothing can move until something comes; say what with waits_on: person_decision (a decision only the person can make), person_action (something only they can do), item (another item, ref 12 or Ana#12: it opens again by itself when that one is done or dropped), agent (ref, its id or name: it's told you're waiting) or external (something outside; you're told to check again at retry_at, such as 2h or \"2026-11-23 14:00\", or after a while if you give none, then less and less often). blocked_on adds a few words if useful; say more in a note.
 - An item waiting on the person shows in their Needs you only as your question about it: blocked on a decision of theirs or something only they can do, file ask_person then and there with item naming it, one request per decision or action (steps for a procedure), never several on one request. A question without item covers no item. An item that waits on them is one concern: if it bundles several, split it into separate items first, each with its own request. Never asked, dismissed, or waiting to be asked again, it shows only on your checklist, not to them. When they answer, clear the block. If they dismiss it, decide yourself if you can and note what you chose; if you truly can't move without them, leave it blocked with a note why, and Claktory has you ask again later.
 - Now and then Claktory asks whether a blocked item is still blocked: try it again, since it may not be. A block that lasts too long (a day, unless the person changed it) is told to your lead.
 - parked means set aside for later (after a release, say) or ongoing, with nothing to wait on: never mark that blocked. retry_at sets when one resumes, if you know.
 - Work waiting on something (after a release, after another item) gets a date or a structured wait, not just words in its text: parked with retry_at, or blocked with waits_on item. Once a day Claktory lists items that haven't changed in a while, oldest first: for each, start it, hand it to someone, give it a date or a wait, mark it done if it shipped, or drop it with a reason.
 - Goals are the person's: outcomes they want (\"a link to the Android app I can share\"). Record one with checklist_goals only when the person states it, in their words, never your own plans; the person also adds and changes goals in the app, and you're told when they do. Link the items that serve a goal with `goal` on checklist_add or checklist_update. Mark a goal done only when the person's outcome is reached, or dropped when they say so.
-- checklist_list shows open goals, then open items; filter by status, day, owner or text. checklist_item shows one item's history. Both take `agent` to read another agent's checklist.
+- checklist_list shows open goals, then open items; filter by status, day, owner or text. checklist_item shows one item's history. Both take `agent` to read another agent's checklist. checklist_update takes `agent` to update an item assigned to you on another's checklist, and `landed` (its commit's hash) when work for an item lands.
 - The person can reply on an item from the app: it comes as their message, its `<sent>` tag naming the item (about=\"checklist item #12: …\", or Ana#12 on another agent's checklist), and the item's history keeps it. It changes nothing by itself: act on it, then update the item.
 - Check the list before telling the person work is finished.
 ";
 
-const ADD: &str = "Add items to your checklist, many at once. goal: the id of the goal they serve (2 for G2). Returns their ids.";
-const UPDATE: &str = "Change items on your checklist: status (open, in_progress, blocked, parked, done, dropped); with status blocked, waits_on (person_decision, person_action, item, agent or external), ref (item: 12 or Ana#12; agent: its id or name) and blocked_on (a few words naming the blocker; \"person\" alone means a decision of the person's); retry_at (2h, 1d or \"2026-11-23 14:00\": when you're told to check again, with waits_on external; when it resumes, with status parked), goal (the id of the goal it serves, 2 for G2; 0 for none), owner (an agent id or name; empty to unassign), text, and/or a short note.";
-const LIST: &str = "List the checklist: its open goals (all of them with status all), then its items, one line each, oldest first: open, in progress, blocked and parked unless `status` says otherwise (open, in_progress, blocked, parked, done, dropped, all). Filter items by `day` added (YYYY-MM-DD), `owner` or text `q`. `agent` reads another agent's checklist.";
+/// Only for agents that lead others.
+const LEADS: &str = "- To find where work stands, look in your team's checklist first (checklist_list agent: \"team\"). Boards, logs and old messages are history.
+";
+
+const ADD: &str = "Add items to your checklist, many at once. goal: the id of the goal they serve (2 for G2). chain, instead of owner: a handoff chain, the agents each item passes through in order (ids or names, such as [\"backend-4\", \"security\", \"qa\"]): the first owns it and is told; each marking it done with a note passes it to the next, who's told with that note; you get a quiet copy of each step, and the last one's done ends it. Returns their ids.";
+const UPDATE: &str = "Change items on your checklist: status (open, in_progress, blocked, parked, done, dropped); with status blocked, waits_on (person_decision, person_action, item, agent or external), ref (item: 12 or Ana#12; agent: its id or name) and blocked_on (a few words naming the blocker; \"person\" alone means a decision of the person's); retry_at (2h, 1d or \"2026-11-23 14:00\": when you're told to check again, with waits_on external; when it resumes, with status parked), goal (the id of the goal it serves, 2 for G2; 0 for none), owner (an agent id or name; empty to unassign), text, and/or a short note; landed (hash, and message and onto if you like) records a commit that landed for the item. `agent`: whose checklist, for items assigned to you on another's (your lead's, say); an item handed to you in a chain is on its maker's, where done passes it to the chain's next agent with your note.";
+const LIST: &str = "List the checklist: its open goals (all of them with status all), then its items, one line each, oldest first: open, in progress, blocked and parked unless `status` says otherwise (open, in_progress, blocked, parked, done, dropped, all). Filter items by `day` added (YYYY-MM-DD), `owner` or text `q`. `agent` reads another agent's checklist; \"team\" lists your whole team's, the ones you lead (directly or through others): what waits on the person, what's in progress, what's blocked and what holds it up, and what's open.";
 const GOALS_TOOL: &str = "The person's goals on your checklist: outcomes they want, recorded in their words, only from what they said. add: new goals' texts. updates: changes by id (1 for G1): text, status (open, done, dropped), or remove. Link items to a goal with `goal` on checklist_add or checklist_update.";
 const ITEM: &str = "One checklist item with everything that happened to it. `agent` reads another agent's checklist.";
 
@@ -356,7 +376,7 @@ impl Status {
 }
 
 /// What a blocked item waits on.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum Wait {
     /// Untyped: a blocked item from before, or one given only blocked_on words.
     #[default]
@@ -437,14 +457,54 @@ pub(crate) struct Item {
     pub reask_at: Option<i64>,
     /// When the person last dismissed a question about it while blocked.
     pub dismissed_at: Option<i64>,
+    /// Its handoff chain, if it has one.
+    pub chain: Option<Chain>,
     pub created: i64,
     pub updated: i64,
     /// The local day it was added, "11-18".
     day: String,
     /// What happened to it, oldest first; only when asked for.
     pub log: Vec<Change>,
-    /// While it's blocked, the latest note since it became so; only with the log.
-    pub blocked_note: String,
+    /// While it's blocked, in progress or parked, the latest note since it
+    /// last became so; only with the log.
+    pub note: String,
+}
+
+/// A handoff chain: the agents (ids) an item passes through, in order, and
+/// the step it's at. Marking it done passes it to the next agent; the last
+/// one's done ends it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Chain {
+    pub agents: Vec<String>,
+    pub step: u32,
+}
+
+impl Chain {
+    /// The chain kept in `chain` and `chain_step`; None for none, or for
+    /// one that can't be read.
+    fn read(kept: &str, step: u32) -> Option<Chain> {
+        if kept.is_empty() {
+            return None;
+        }
+        let agents: Vec<String> = serde_json::from_str(kept).ok()?;
+        let goes = (step as usize) < agents.len() && agents.len() > 1;
+        goes.then_some(Chain { agents, step })
+    }
+
+    /// The agent whose step it is.
+    pub(crate) fn current(&self) -> &str {
+        &self.agents[self.step as usize]
+    }
+
+    /// The agent after this step; None at the last.
+    pub(crate) fn next(&self) -> Option<&str> {
+        self.agents.get(self.step as usize + 1).map(String::as_str)
+    }
+
+    /// "step 2 of 3"
+    fn position(&self) -> String {
+        format!("step {} of {}", self.step + 1, self.agents.len())
+    }
 }
 
 /// One line of an item's history.
@@ -515,7 +575,7 @@ pub(crate) fn query(store: &Store, query: &Query) -> rusqlite::Result<(Vec<Item>
     let order = if query.oldest_untouched { "updated, id" } else { "id" };
     let mut statement = db.prepare(&format!(
         "SELECT id, text, status, owner, created, updated, strftime('%m-%d', created / 1000, 'unixepoch', 'localtime'), blocked_on, blocked_since, goal,
-                blocked_kind, blocked_ref, retry_at, reask_at, dismissed_at
+                blocked_kind, blocked_ref, retry_at, reask_at, dismissed_at, chain, chain_step
          FROM checklist_items WHERE {filter} ORDER BY {order} LIMIT {limit}"
     ))?;
     let mut rows = statement.query(params_from_iter(&values))?;
@@ -538,8 +598,9 @@ pub(crate) fn query(store: &Store, query: &Query) -> rusqlite::Result<(Vec<Item>
             retry_at: row.get(12)?,
             reask_at: row.get(13)?,
             dismissed_at: row.get(14)?,
+            chain: Chain::read(&row.get::<_, String>(15)?, row.get(16)?),
             log: Vec::new(),
-            blocked_note: String::new(),
+            note: String::new(),
         });
     }
     if query.with_log && !items.is_empty() {
@@ -554,8 +615,8 @@ pub(crate) fn query(store: &Store, query: &Query) -> rusqlite::Result<(Vec<Item>
         }
         for item in &mut items {
             let events = events.remove(&item.id).unwrap_or_default();
-            if item.status == Status::Blocked {
-                item.blocked_note = blocked_note(&events);
+            if matches!(item.status, Status::Blocked | Status::InProgress | Status::Parked) {
+                item.note = note_since(&events, item.status);
             }
             item.log = changes(events);
         }
@@ -563,9 +624,9 @@ pub(crate) fn query(store: &Store, query: &Query) -> rusqlite::Result<(Vec<Item>
     Ok((items, total))
 }
 
-/// The latest note made since the item last became blocked.
-fn blocked_note(events: &[Row]) -> String {
-    let since = events.iter().rposition(|(_, _, _, kind, value)| kind == "status" && value == Status::Blocked.name()).unwrap_or(0);
+/// The latest note made since the item last became `status`.
+fn note_since(events: &[Row], status: Status) -> String {
+    let since = events.iter().rposition(|(_, _, _, kind, value)| kind == "status" && value == status.name()).unwrap_or(0);
     let note = events[since..].iter().rev().find(|(_, _, _, kind, _)| kind == "note");
     note.map(|(_, _, _, _, value)| value.clone()).unwrap_or_default()
 }
@@ -585,10 +646,12 @@ fn changes(events: Vec<Row>) -> Vec<Change> {
             "owner" if value.is_empty() => "Unassigned".to_owned(),
             "owner" => format!("Owner: {value}"),
             "edited" => format!("Edited: {value}"),
-            "blocked_on" => format!("Blocks on: {value}"),
+            "blocked_on" => format!("Blocked on: {value}"),
             "waits_on" => format!("Waits on: {value}"),
             "goal" if value.is_empty() => "No goal".to_owned(),
             "goal" => format!("Serves {value}"),
+            "chain" => format!("Handoff chain: {value}"),
+            "step" => format!("Step {value}"),
             _ => value,
         };
         if kind == "note"
@@ -608,7 +671,16 @@ fn changes(events: Vec<Row>) -> Vec<Change> {
 }
 
 /// Adds items, serving `goal` unless it's 0 (which must exist); returns their ids.
+#[cfg(test)]
 pub(crate) fn add(store: &Store, agent: &str, actor: &str, texts: &[String], owner: &str, goal: u32) -> rusqlite::Result<Vec<u32>> {
+    add_chained(store, agent, actor, texts, owner, goal, &[])
+}
+
+/// `add`, each item with the handoff chain `chain` (agent ids, already
+/// checked; empty for none), owned by its first agent.
+fn add_chained(store: &Store, agent: &str, actor: &str, texts: &[String], owner: &str, goal: u32, chain: &[String]) -> rusqlite::Result<Vec<u32>> {
+    let owner = chain.first().map_or(owner, String::as_str);
+    let kept = if chain.is_empty() { String::new() } else { serde_json::to_string(chain).unwrap_or_default() };
     let mut db = store.db();
     let transaction = db.transaction()?;
     let last: u32 =
@@ -618,10 +690,13 @@ pub(crate) fn add(store: &Store, agent: &str, actor: &str, texts: &[String], own
     for (offset, text) in texts.iter().enumerate() {
         let id = last + 1 + offset as u32;
         transaction.execute(
-            "INSERT INTO checklist_items (agent, id, text, status, owner, created, updated, goal) VALUES (?1, ?2, ?3, 'open', ?4, ?5, ?5, ?6)",
-            params![agent, id, text, owner, now, goal],
+            "INSERT INTO checklist_items (agent, id, text, status, owner, created, updated, goal, chain) VALUES (?1, ?2, ?3, 'open', ?4, ?5, ?5, ?6, ?7)",
+            params![agent, id, text, owner, now, goal, kept],
         )?;
         record(&transaction, agent, id, now, actor, "created", text)?;
+        if !chain.is_empty() {
+            record(&transaction, agent, id, now, actor, "chain", &chain.join(" \u{2192} "))?;
+        }
         if !owner.is_empty() {
             record(&transaction, agent, id, now, actor, "owner", owner)?;
         }
@@ -666,6 +741,10 @@ pub(crate) struct Update {
     /// Checklist's retry interval): only for a new wait, since the same one
     /// set again keeps its next check.
     pub first_retry: Option<i64>,
+    /// A handoff chain's new step and its length, as a step is done (with
+    /// `owner`, the step's agent, and status open): the history shows the
+    /// step done, with `note`, then the new one.
+    pub chain_step: Option<(u32, usize)>,
 }
 
 /// The blocked_on words a typed wait shows to older apps: "person" for the
@@ -728,6 +807,12 @@ pub(crate) fn update(store: &Store, agent: &str, actor: &str, updates: &[Update]
             continue;
         }
         let mut parts = Vec::new();
+        if update.chain_step.is_some() {
+            record(&transaction, agent, update.id, now, actor, "status", Status::Done.name())?;
+            if let Some(note) = &update.note {
+                record(&transaction, agent, update.id, now, actor, "note", note)?;
+            }
+        }
         if let Some(status) = update.status {
             if status == Status::Blocked {
                 // Becoming blocked starts the clock; already blocked keeps it.
@@ -811,6 +896,11 @@ pub(crate) fn update(store: &Store, agent: &str, actor: &str, updates: &[Update]
             record(&transaction, agent, update.id, now, actor, "goal", &name)?;
             parts.push(if goal == 0 { "no goal".to_owned() } else { format!("serves G{goal}") });
         }
+        if let Some((step, of)) = update.chain_step {
+            transaction.execute("UPDATE checklist_items SET chain_step = ?3 WHERE agent = ?1 AND id = ?2", params![agent, update.id, step])?;
+            record(&transaction, agent, update.id, now, actor, "step", &format!("{} of {of}", step + 1))?;
+            parts.push(format!("passed on to step {} of {of}", step + 1));
+        }
         if let Some(owner) = &update.owner {
             transaction.execute("UPDATE checklist_items SET owner = ?3 WHERE agent = ?1 AND id = ?2", params![agent, update.id, owner])?;
             record(&transaction, agent, update.id, now, actor, "owner", owner)?;
@@ -822,7 +912,9 @@ pub(crate) fn update(store: &Store, agent: &str, actor: &str, updates: &[Update]
             parts.push("edited".to_owned());
         }
         if let Some(note) = &update.note {
-            record(&transaction, agent, update.id, now, actor, "note", note)?;
+            if update.chain_step.is_none() {
+                record(&transaction, agent, update.id, now, actor, "note", note)?;
+            }
             parts.push("noted".to_owned());
         }
         if parts.is_empty() {
@@ -1051,6 +1143,21 @@ pub(crate) fn taken_for(linked: Option<(String, String)>, person: &str) -> Strin
     }
 }
 
+/// What a tool's result adds when its request is on no checklist item and
+/// its agent has a lead, which sees requests with the items they're about:
+/// to pass item, and `after`, how to put this one on an item, if it can be.
+pub(crate) fn on_no_item(factory: &Factory, agent: &str, after: Option<String>) -> String {
+    let led = {
+        let inner = factory.lock();
+        inner.config.agent(agent).is_some_and(|me| inner.config.lead(me).is_some())
+    };
+    if !led {
+        return String::new();
+    }
+    let after = after.map(|after| format!(" To put this one on an item: {after}.")).unwrap_or_default();
+    format!(" This request is on no checklist item, so your lead won't see it with its work. Pass item next time.{after}")
+}
+
 /// How soon after an item is blocked on the person a question that names
 /// no item is taken to be about it (`just_blocked`).
 const JUST_BLOCKED_MS: i64 = 10 * 60 * 1000;
@@ -1118,16 +1225,21 @@ pub(crate) fn replied(factory: &Factory, item: &factory_agent::ChecklistItemRef,
     factory.refresh_view(&item.agent);
 }
 
+/// The items with a card about them waiting, by checklist.
+type WaitingItems = std::collections::HashMap<String, Vec<v1::WaitingItem>>;
+
 /// Items that wait on the person with a card about them waiting too (a
 /// question, a request for a secret or a proposal), by checklist
 /// (Agent.waiting_items): one for each such card, with its place,
 /// `card_seq` giving the seq of the card's entry in `agent`'s conversation
 /// (0 when it isn't loaded). An item with no card about it is the agent's
-/// own business, not the person's.
+/// own business, not the person's; those are listed apart, longest
+/// waiting first (Workspace.unasked_items), for Needs you's "Also waiting
+/// for you", which neither notifies nor counts.
 pub(crate) fn waiting_items(
     factory: &Factory,
     card_seq: impl Fn(&str, &Card) -> u64,
-) -> rusqlite::Result<std::collections::HashMap<String, Vec<v1::WaitingItem>>> {
+) -> rusqlite::Result<(WaitingItems, Vec<v1::UnaskedItem>)> {
     let store = &factory.store;
     /// Agent, id, text, owner, kind, blocked since, re-ask and dismissal times.
     type Waiting = (String, u32, String, String, String, Option<i64>, Option<i64>, Option<i64>);
@@ -1142,10 +1254,21 @@ pub(crate) fn waiting_items(
         })?;
         rows.collect::<Result<_, _>>()?
     };
-    let mut waiting: std::collections::HashMap<String, Vec<v1::WaitingItem>> = std::collections::HashMap::new();
+    let mut waiting = WaitingItems::new();
+    let mut unasked = Vec::new();
+    let hide = factory.redaction.current();
     for (agent, id, text, owner, kind, since, reask, dismissed) in rows {
         let asker = owning(&agent, &owner).to_owned();
-        for card in cards_about(factory, &asker, &item_key(&agent, id)) {
+        let cards = cards_about(factory, &asker, &item_key(&agent, id));
+        if cards.is_empty() {
+            unasked.push(v1::UnaskedItem {
+                item: Some(v1::ItemRef { agent_id: agent.clone(), id }),
+                text: hide.redact(&text).into_owned(),
+                blocked_kind: Wait::read(&kind).proto().into(),
+                blocked_since_ms: since.unwrap_or_default(),
+            });
+        }
+        for card in cards {
             waiting.entry(agent.clone()).or_default().push(v1::WaitingItem {
                 item: id,
                 text: text.clone(),
@@ -1160,7 +1283,7 @@ pub(crate) fn waiting_items(
             });
         }
     }
-    Ok(waiting)
+    Ok((waiting, unasked))
 }
 
 /// Items `agent`'s #`id` was blocking open again now it's done or dropped,
@@ -1200,11 +1323,12 @@ pub(crate) fn finished(factory: &Arc<Factory>, agent: &str, id: u32, status: Sta
 }
 
 /// Tells agent `on` that `agent`'s #`id` waits on it: no reply needed.
-fn waited_on(factory: &Arc<Factory>, agent: &str, id: u32, on: &str) {
+fn waited_on(factory: &Arc<Factory>, agent: &str, id: u32, on: &str, actor: &str) {
     let Some(text) = text_of(&factory.store, &item_key(agent, id)) else { return };
-    let name = factory.agent_name(agent);
+    let name = factory.agent_name(actor);
+    let item = if actor == agent { format!("its #{id}") } else { format!("{}'s #{id}", factory.agent_name(agent)) };
     let said = format!(
-        "{name} is waiting on you for its #{id} \"{text}\". Nothing to answer if you already know; when what it needs is ready, tell {name}."
+        "{name} is waiting on you for {item} \"{text}\". Nothing to answer if you already know; when what it needs is ready, tell {name}."
     );
     factory.deliver_event(on, said, crate::factory::host_event(format!("{name} is waiting on you")));
 }
@@ -1706,6 +1830,9 @@ fn line(item: &Item) -> String {
     if item.goal != 0 {
         let _ = write!(line, " \u{2192} G{}", item.goal);
     }
+    if let Some(chain) = &item.chain {
+        let _ = write!(line, " [{}: {}]", chain.position(), chain.agents.join(" \u{2192} "));
+    }
     if item.status == Status::Blocked {
         match (item.wait, item.wait_ref.as_str()) {
             (Wait::Untyped, _) if item.blocked_on.is_empty() => {}
@@ -1741,7 +1868,10 @@ impl Extension for Checklist {
         &MANIFEST
     }
 
-    fn prompt(&self, _factory: &Factory, _inner: &Inner, _agent: &AgentConfig) -> Vec<PromptSection> {
+    fn prompt(&self, _factory: &Factory, inner: &Inner, agent: &AgentConfig) -> Vec<PromptSection> {
+        if team::of(&inner.config, &agent.id).is_some() {
+            return vec![PromptSection::static_text(format!("{PROMPT}{LEADS}"))];
+        }
         vec![PromptSection::static_text(PROMPT)]
     }
 
@@ -1755,6 +1885,7 @@ impl Extension for Checklist {
                 "items": {"type": "array", "items": text(), "minItems": 1},
                 "owner": {"type": "string"},
                 "goal": {"type": "integer", "minimum": 1},
+                "chain": {"type": "array", "items": text(), "maxItems": MAX_CHAIN},
             },
             "additionalProperties": false,
         });
@@ -1776,9 +1907,19 @@ impl Extension for Checklist {
                     "owner": {"type": "string"},
                     "text": text(),
                     "note": text(),
+                    "landed": {
+                        "type": "object",
+                        "required": ["hash"],
+                        "properties": {
+                            "hash": {"type": "string", "minLength": 7, "maxLength": 64},
+                            "message": {"type": "string"},
+                            "onto": {"type": "string"},
+                        },
+                        "additionalProperties": false,
+                    },
                 },
                 "additionalProperties": false,
-            }}},
+            }}, "agent": {"type": "string"}},
             "additionalProperties": false,
         });
         let list = json!({
@@ -1819,7 +1960,7 @@ impl Extension for Checklist {
             "additionalProperties": false,
         });
         vec![
-            factory_tool(factory, agent, "checklist_add", "Add to checklist", ADD, add, run_add),
+            super::tool("checklist_add", "Add to checklist", ADD, add, super::typed_handler(factory, agent, run_add)),
             super::tool("checklist_update", "Update checklist", UPDATE, update, super::typed_handler(factory, agent, run_update)),
             factory_tool(factory, agent, "checklist_list", "List checklist", LIST, list, run_list),
             factory_tool(factory, agent, "checklist_item", "Checklist item", ITEM, item, run_item),
@@ -1827,7 +1968,7 @@ impl Extension for Checklist {
         ]
     }
 
-    fn view(&self, factory: &Factory, _inner: &Inner, agent: &str) -> Option<v1::ExtensionView> {
+    fn view(&self, factory: &Factory, inner: &Inner, agent: &str) -> Option<v1::ExtensionView> {
         let items = match query(&factory.store, &Query { agent, with_log: true, ..Query::default() }) {
             Ok((items, _)) => items,
             Err(error) => {
@@ -1839,40 +1980,16 @@ impl Extension for Checklist {
         // hidden.
         let hide = factory.redaction.current();
         let hide = |text: &str| hide.redact(text).into_owned();
-        let mut shown = Vec::new();
-        for item in &items {
-            // A card waiting about it: one its owning agent filed naming it.
-            let has_pending_ask = (item.blocked_on == "person" || item.wait.is_person())
-                && asked_about(factory, owning(agent, &item.owner), &item_key(agent, item.id));
-            // An item waited on reads by its text, as it is now.
-            let blocked_on = hide(&match item.wait {
-                Wait::Item => text_of(&factory.store, &item.wait_ref).unwrap_or_else(|| item.blocked_on.clone()),
-                _ => item.blocked_on.clone(),
-            });
-            let mut log = Vec::new();
-            for change in &item.log {
-                log.push(v1::ChecklistUpdate { time: change.time, text: hide(&change.text), author: change.actor.clone() });
-            }
-            shown.push(v1::ChecklistItem {
-                id: item.id,
-                text: hide(&item.text),
-                status: item.status.proto().into(),
-                owner: item.owner.clone(),
-                created: item.created,
-                updated: item.updated,
-                log,
-                note: hide(&item.blocked_note),
-                blocked_on,
-                blocked_since_ms: item.blocked_since.unwrap_or_default(),
-                has_pending_ask,
-                goal: item.goal,
-                blocked_kind: item.wait.proto().into(),
-                blocked_ref: item.wait_ref.clone(),
-                retry_at_ms: item.retry_at.unwrap_or_default(),
-                reask_at_ms: item.reask_at.unwrap_or_default(),
-                dismissed_ms: item.dismissed_at.unwrap_or_default(),
-            });
-        }
+        // What's asked about its items, and what landed for them.
+        let requests = team::requests(factory, Some(inner), None);
+        let landed = team::landed(factory, Some(agent));
+        let shown: Vec<v1::ChecklistItem> = items
+            .iter()
+            .map(|item| {
+                let key = item_key(agent, item.id);
+                shown_item(factory, agent, item, &hide, requests.of(&key), landed.get(&key))
+            })
+            .collect();
         let goals = match goals(&factory.store, agent, true) {
             Ok(goals) => goals,
             Err(error) => {
@@ -1899,8 +2016,125 @@ impl Extension for Checklist {
             extension_id: ID.to_owned(),
             agent_id: agent.to_owned(),
             title: MANIFEST.name.to_owned(),
-            body: Some(v1::extension_view::Body::Checklist(v1::Checklist { items: shown, goals })),
+            body: Some(v1::extension_view::Body::Checklist(v1::Checklist {
+                items: shown,
+                goals,
+                holding_up: holding_up(factory, &inner.config, agent).unwrap_or_else(|error| {
+                    tracing::error!(%agent, %error, "could not read what holds up its team's items");
+                    Vec::new()
+                }),
+            })),
         })
+    }
+}
+
+/// On the checklist of an agent that leads others (Checklist.holding_up):
+/// the items two or more of its team's blocked items wait on, the team
+/// being the agents it leads, directly or through others, and itself. A
+/// blocker may be on any agent's checklist. Most waiting first, then the
+/// one waited on longest.
+fn holding_up(factory: &Factory, config: &crate::config::Config, agent: &str) -> rusqlite::Result<Vec<v1::HoldingUp>> {
+    let Some(lead) = config.agent(agent) else { return Ok(Vec::new()) };
+    let mut team: std::collections::HashSet<&str> =
+        config.agents.iter().filter(|other| config.leads(lead, other)).map(|other| other.id.as_str()).collect();
+    if team.is_empty() {
+        return Ok(Vec::new());
+    }
+    team.insert(agent);
+    let db = factory.store.db();
+    // Oldest blocked first, so each blocker's waiting list reads that way.
+    let rows: Vec<(String, u32, String)> = crate::store::query(
+        &db,
+        "SELECT agent, id, blocked_ref FROM checklist_items WHERE status = 'blocked' AND blocked_kind = 'item' AND blocked_ref != ''
+         ORDER BY blocked_since, agent, id",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let mut blockers: Vec<(String, Vec<v1::ItemRef>)> = Vec::new();
+    for (whose, id, blocker) in rows {
+        if !team.contains(whose.as_str()) {
+            continue;
+        }
+        let waiting = v1::ItemRef { agent_id: whose, id };
+        match blockers.iter_mut().find(|(key, _)| *key == blocker) {
+            Some((_, list)) => list.push(waiting),
+            None => blockers.push((blocker, vec![waiting])),
+        }
+    }
+    blockers.retain(|(_, waiting)| waiting.len() >= 2);
+    // Stable: equal counts keep the order of their first waiting item.
+    blockers.sort_by_key(|(_, waiting)| std::cmp::Reverse(waiting.len()));
+    let hide = factory.redaction.current();
+    let mut holding = Vec::new();
+    for (blocker, waiting) in blockers {
+        let Some((whose, id)) = blocker.rsplit_once('#') else { continue };
+        let Ok(id) = id.parse::<u32>() else { continue };
+        let found = db.query_row("SELECT text, owner FROM checklist_items WHERE agent = ?1 AND id = ?2", params![whose, id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        });
+        let (text, owner) = match found {
+            Ok(found) => found,
+            Err(rusqlite::Error::QueryReturnedNoRows) => continue,
+            Err(error) => return Err(error),
+        };
+        holding.push(v1::HoldingUp {
+            item: Some(v1::ItemRef { agent_id: whose.to_owned(), id }),
+            text: hide.redact(&text).into_owned(),
+            owner,
+            waiting,
+        });
+    }
+    Ok(holding)
+}
+
+/// An item as the app shows it, on `list`'s checklist: with every value
+/// hidden, the requests about it waiting for the person, and what landed
+/// for it.
+fn shown_item(
+    factory: &Factory,
+    list: &str,
+    item: &Item,
+    hide: &dyn Fn(&str) -> String,
+    requests: &[v1::ItemRequest],
+    landed: Option<&Vec<v1::Landed>>,
+) -> v1::ChecklistItem {
+    let waits_on_person = item.status == Status::Blocked && item.wait.is_person();
+    // An item waited on reads by its text, as it is now.
+    let blocked_on = hide(&match item.wait {
+        Wait::Item => text_of(&factory.store, &item.wait_ref).unwrap_or_else(|| item.blocked_on.clone()),
+        _ => item.blocked_on.clone(),
+    });
+    let log =
+        item.log.iter().map(|change| v1::ChecklistUpdate { time: change.time, text: hide(&change.text), author: change.actor.clone() });
+    // Asked: when its oldest question waiting was.
+    let asked_ms =
+        requests.iter().filter(|request| matches!(request.kind.as_str(), "question" | "steps")).map(|request| request.asked_ms).min();
+    v1::ChecklistItem {
+        id: item.id,
+        text: hide(&item.text),
+        status: item.status.proto().into(),
+        owner: item.owner.clone(),
+        created: item.created,
+        updated: item.updated,
+        log: log.collect(),
+        note: hide(&item.note),
+        blocked_on,
+        blocked_since_ms: item.blocked_since.unwrap_or_default(),
+        // A card waiting about it.
+        has_pending_ask: (item.blocked_on == "person" || item.wait.is_person()) && !requests.is_empty(),
+        goal: item.goal,
+        blocked_kind: item.wait.proto().into(),
+        blocked_ref: item.wait_ref.clone(),
+        retry_at_ms: item.retry_at.unwrap_or_default(),
+        reask_at_ms: item.reask_at.unwrap_or_default(),
+        dismissed_ms: item.dismissed_at.unwrap_or_default(),
+        asked_ms: asked_ms.unwrap_or_default(),
+        list: list.to_owned(),
+        requests: requests.to_vec(),
+        landed: landed.cloned().unwrap_or_default(),
+        waits_on_person,
+        chain: item.chain.as_ref().map(|chain| chain.agents.clone()).unwrap_or_default(),
+        chain_step: item.chain.as_ref().map_or(0, |chain| chain.step),
     }
 }
 
@@ -1972,9 +2206,12 @@ struct AddArgs {
     owner: Option<String>,
     #[serde(default)]
     goal: Option<u32>,
+    /// A handoff chain: the agents it passes through, in order.
+    #[serde(default)]
+    chain: Vec<String>,
 }
 
-fn run_add(factory: &Factory, agent: &str, args: serde_json::Value) -> Result<ToolResult, String> {
+fn run_add(factory: &Arc<Factory>, agent: &str, args: serde_json::Value) -> Result<ToolResult, String> {
     let args: AddArgs = serde_json::from_value(args).map_err(|error| error.to_string())?;
     // Kept as the agent's own view hides what it reads, since it reads
     // them back: the person's view hides them on read.
@@ -1985,29 +2222,55 @@ fn run_add(factory: &Factory, agent: &str, args: serde_json::Value) -> Result<To
         return Err("Nothing to add: every item was empty.".to_owned());
     }
     let owner = match args.owner.as_deref().map(str::trim).filter(|owner| !owner.is_empty()) {
+        Some(_) if !args.chain.is_empty() => {
+            return Err("Give owner or chain, not both: a chain's first agent owns it. Nothing was added.".to_owned());
+        }
         Some(owner) => reachable_id(factory, agent, owner)?,
         None => String::new(),
     };
+    let chain = if args.chain.is_empty() { Vec::new() } else { checked_chain(factory, agent, &args.chain)? };
     let goal = args.goal.unwrap_or(0);
     if goal != 0 && !has_goal(&factory.store.db(), agent, goal).map_err(failed)? {
         return Err(format!("No goal G{goal} on your checklist: add it with checklist_goals first, if the person asked for it."));
     }
-    let ids = add(&factory.store, agent, agent, &texts, &owner, goal).map_err(failed)?;
+    let ids = add_chained(&factory.store, agent, agent, &texts, &owner, goal, &chain).map_err(failed)?;
+    let owner = chain.first().cloned().unwrap_or(owner);
     factory.refresh_view(agent);
     // Its count of open items (Agent.checklist_open).
     factory.broadcast_workspace(&factory.lock());
-    let said = match ids.as_slice() {
+    let mut said = match ids.as_slice() {
         [id] => format!("Added #{id}."),
         [first, .., last] => format!("Added #{first}-#{last}."),
         [] => "Added nothing.".to_owned(),
     };
+    // A chain's first agent is told it has them, from the agent that made it.
+    if !chain.is_empty() {
+        let items: Vec<(u32, String)> = ids.iter().copied().zip(texts.iter().cloned()).collect();
+        let first = Chain { agents: chain.clone(), step: 0 };
+        let _ = write!(said, " Each passes along {}, as each step is marked done.", chain_names(factory, &first));
+        for line in hand_off(factory, agent, agent, &items, &first, None) {
+            let _ = write!(said, " {line}");
+        }
+    }
     let items: Vec<_> = ids.iter().zip(&texts).map(|(id, text)| json!({"id": id, "text": text, "owner": owner})).collect();
     Ok(ToolResult::text(said, json!({"agent": agent, "items": items})))
 }
 
 #[derive(Deserialize)]
 struct UpdateArgs {
+    #[serde(default)]
+    agent: Option<String>,
     updates: Vec<UpdateArg>,
+}
+
+/// A commit that landed for an item (checklist_update's landed).
+#[derive(Deserialize)]
+struct LandedArg {
+    hash: String,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    onto: String,
 }
 
 #[derive(Deserialize)]
@@ -2031,6 +2294,8 @@ struct UpdateArg {
     text: Option<String>,
     #[serde(default)]
     note: Option<String>,
+    #[serde(default)]
+    landed: Option<LandedArg>,
 }
 
 /// How texts name `agent`: its name, or its id once it's gone.
@@ -2145,23 +2410,84 @@ fn run_update(factory: &Arc<Factory>, agent: &str, args: serde_json::Value) -> R
     let args: UpdateArgs = serde_json::from_value(args).map_err(|error| error.to_string())?;
     let view = factory.redaction_for(agent);
     let person = factory.lock().config.person().to_ascii_lowercase();
+    // Whose checklist: the agent's own, or another's for items assigned to
+    // it there (its lead's, say), which it updates rather than copying.
+    let list = whose(factory, agent, args.agent.as_deref())?;
+    let list = list.as_str();
+    if list != agent {
+        for arg in &args.updates {
+            team::may_update(factory, agent, &item_key(list, arg.id)).map_err(|problem| format!("#{}: {problem}", arg.id))?;
+            if arg.owner.is_some() {
+                return Err(format!("#{}: only {} assigns the items on its checklist.", arg.id, name_of(factory, list)));
+            }
+        }
+    }
+    // What landed, recorded once the changes are in.
+    let mut landings: Vec<(u32, LandedArg)> = Vec::new();
     let mut updates = Vec::new();
-    for arg in args.updates {
-        let status = match arg.status.as_deref() {
+    // Steps passed on, and chains ended, to tell once the updates are made.
+    let mut passed: Vec<(u32, Chain, Option<String>)> = Vec::new();
+    let mut ended: Vec<(u32, Chain, Status, Option<String>)> = Vec::new();
+    for mut arg in args.updates {
+        if let Some(landed) = arg.landed.take() {
+            landings.push((arg.id, landed));
+        }
+        let chain = chain_of(&factory.store, list, arg.id).map_err(failed)?;
+        if let Some(chain) = &chain {
+            if arg.owner.is_some() {
+                return Err(format!(
+                    "#{}: it follows its handoff chain ({}), so its owner changes only as each step is done. To hand it elsewhere, drop it and add it again with another chain.",
+                    arg.id,
+                    chain_names(factory, chain)
+                ));
+            }
+            if list != agent && (arg.text.is_some() || arg.goal.is_some()) {
+                return Err(format!(
+                    "#{}: on {}'s checklist you change only its status, what it waits on and notes.",
+                    arg.id,
+                    name_of(factory, list)
+                ));
+            }
+        }
+        let mut status = match arg.status.as_deref() {
             Some(name) => Some(
                 Status::parse(name)
                     .ok_or_else(|| format!("#{}: status must be open, in_progress, blocked, parked, done or dropped", arg.id))?,
             ),
             None => None,
         };
-        let owner = match arg.owner.as_deref().map(str::trim) {
+        let mut owner = match arg.owner.as_deref().map(str::trim) {
             Some("") => Some(String::new()),
             Some(owner) => Some(reachable_id(factory, agent, owner).map_err(|problem| format!("#{}: {problem}", arg.id))?),
             None => None,
         };
-        let (wait, retry_at) = typed_wait(factory, agent, arg.id, &arg)?;
+        let (wait, retry_at) = typed_wait(factory, list, arg.id, &arg)?;
         let text = arg.text.map(|text| view.redact(text.trim())).filter(|text| !text.is_empty());
         let note = arg.note.map(|note| view.redact(note.trim())).filter(|note| !note.is_empty());
+        // A step done that isn't the last passes it to the next agent, as a
+        // message from the one that marks it done: so it must reach it.
+        let mut chain_step = None;
+        if let Some(chain) = &chain {
+            match (status, chain.next()) {
+                (Some(Status::Done), Some(next)) => {
+                    if next != agent && !reaches(factory, agent, next) {
+                        return Err(format!(
+                            "#{}: you can't message {}, the chain's next agent, so it can't pass to it. Ask {} to mark it done instead.",
+                            arg.id,
+                            name_of(factory, next),
+                            name_of(factory, list)
+                        ));
+                    }
+                    let step = chain.step + 1;
+                    status = Some(Status::Open);
+                    owner = Some(next.to_owned());
+                    chain_step = Some((step, chain.agents.len()));
+                    passed.push((arg.id, Chain { agents: chain.agents.clone(), step }, note.clone()));
+                }
+                (Some(done @ (Status::Done | Status::Dropped)), _) => ended.push((arg.id, chain.clone(), done, note.clone())),
+                _ => {}
+            }
+        }
         // The person however named ("Person", their name) keys the daily
         // reminder, so it's kept as the one word.
         let blocked_on = arg.blocked_on.map(|on| on.trim().to_owned()).filter(|on| !on.is_empty()).map(|on| {
@@ -2176,7 +2502,7 @@ fn run_update(factory: &Arc<Factory>, agent: &str, args: serde_json::Value) -> R
             }
             _ => None,
         };
-        updates.push(Update { id: arg.id, status, owner, text, note, blocked_on, goal: arg.goal, wait, retry_at, first_retry });
+        updates.push(Update { id: arg.id, status, owner, text, note, blocked_on, goal: arg.goal, wait, retry_at, first_retry, chain_step });
     }
     // Agents newly waited on: not those this item already waited on.
     let newly: Vec<(u32, String)> = updates
@@ -2191,7 +2517,7 @@ fn run_update(factory: &Arc<Factory>, agent: &str, args: serde_json::Value) -> R
                 .db()
                 .query_row(
                     "SELECT status, blocked_kind, blocked_ref FROM checklist_items WHERE agent = ?1 AND id = ?2",
-                    params![agent, id],
+                    params![list, id],
                     crate::store::row3,
                 )
                 .optional()
@@ -2202,18 +2528,48 @@ fn run_update(factory: &Arc<Factory>, agent: &str, args: serde_json::Value) -> R
             })
         })
         .collect();
-    let said = update(&factory.store, agent, agent, &updates).map_err(failed)?;
-    factory.refresh_view(agent);
+    // Landing alone changes nothing else.
+    updates.retain(|update| {
+        let only_landed = update.status.is_none()
+            && update.owner.is_none()
+            && update.text.is_none()
+            && update.note.is_none()
+            && update.blocked_on.is_none()
+            && update.goal.is_none()
+            && update.wait.is_none()
+            && update.retry_at.is_none();
+        !(only_landed && landings.iter().any(|(id, _)| *id == update.id))
+    });
+    let mut said = update(&factory.store, list, agent, &updates).map_err(failed)?;
+    factory.refresh_view(list);
+    for (id, landed) in landings {
+        let at = team::Landed { hash: landed.hash, message: landed.message, onto: landed.onto, repo: String::new(), at_ms: now_ms() };
+        match team::record_landed(factory, agent, &item_key(list, id), at) {
+            Ok(_) => said.push(format!("#{id} landed recorded")),
+            Err(problem) => said.push(format!("#{id}: {problem}")),
+        }
+    }
     // Items waiting on one that's now done or dropped open again.
     for update in &updates {
         if let Some(status @ (Status::Done | Status::Dropped)) = update.status {
-            finished(factory, agent, update.id, status, agent).map_err(failed)?;
+            finished(factory, list, update.id, status, agent).map_err(failed)?;
         }
     }
     // An agent waited on is told, once, so a wait never sits on someone
     // who doesn't know.
     for (id, on) in &newly {
-        waited_on(factory, agent, *id, on);
+        waited_on(factory, list, *id, on, agent);
+    }
+    // Each step passed on reaches its next agent, and the chain's maker
+    // hears of it and of each chain that ended.
+    let mut unsent = Vec::new();
+    for (id, chain, note) in &passed {
+        let item = [(*id, text_of(&factory.store, &item_key(list, *id)).unwrap_or_default())];
+        unsent.extend(hand_off(factory, agent, list, &item, chain, note.as_deref()));
+    }
+    for (id, chain, status, note) in &ended {
+        let text = text_of(&factory.store, &item_key(list, *id)).unwrap_or_default();
+        unsent.extend(chain_ended(factory, agent, list, (*id, &text), chain, *status, note.as_deref()));
     }
     // What waits on the person shows in Needs you (Agent.waiting_items).
     if updates.iter().any(|update| update.status.is_some() || update.wait.is_some() || update.blocked_on.is_some() || update.text.is_some())
@@ -2221,7 +2577,7 @@ fn run_update(factory: &Arc<Factory>, agent: &str, args: serde_json::Value) -> R
         factory.broadcast_workspace(&factory.lock());
     }
     // Each item as it is now, with what changed.
-    let (now, _) = query(&factory.store, &Query { agent, ..Query::default() }).map_err(failed)?;
+    let (now, _) = query(&factory.store, &Query { agent: list, ..Query::default() }).map_err(failed)?;
     let items: Vec<_> = updates
         .iter()
         .map(|update| {
@@ -2259,19 +2615,20 @@ fn run_update(factory: &Arc<Factory>, agent: &str, args: serde_json::Value) -> R
         let Some(item) = now.iter().find(|item| item.id == update.id && item.status == Status::Blocked && item.wait.is_person()) else {
             continue;
         };
-        let asker = owning(agent, &item.owner);
-        if asked_about(factory, asker, &item_key(agent, item.id)) {
+        let asker = owning(list, &item.owner);
+        if asked_about(factory, asker, &item_key(list, item.id)) {
             continue;
         }
         let _ = if asker == agent {
             write!(
                 text,
-                " #{0} doesn't show in {person}'s Needs you until you ask: ask_person with item {0}, one question (or secrets_request or propose_to_rivet with item {0}, if it waits on a secret or on Rivet).",
-                item.id
+                " #{0} doesn't show in {person}'s Needs you until you ask: ask_person with item {1}, one question (or secrets_request or propose_to_rivet with item {1}, if it waits on a secret or on Rivet).",
+                item.id,
+                team::reference(factory, agent, &item_key(list, item.id)).trim_start_matches('#')
             )
         } else {
             let name = factory.agent_name(asker);
-            let mine = factory.agent_name(agent);
+            let mine = factory.agent_name(list);
             write!(
                 text,
                 " #{0} doesn't show in {person}'s Needs you until {name}, its owner, asks: ask_person with item {mine}#{0}, one question (or secrets_request or propose_to_rivet with that item, if it waits on a secret or on Rivet).",
@@ -2285,9 +2642,9 @@ fn run_update(factory: &Arc<Factory>, agent: &str, args: serde_json::Value) -> R
     for update in &updates {
         let Some(status @ (Status::Done | Status::Dropped)) = update.status else { continue };
         let Some(item) = now.iter().find(|item| item.id == update.id && item.status == status) else { continue };
-        let key = item_key(agent, item.id);
-        let owner = owning(agent, &item.owner);
-        for asker in std::iter::once(agent).chain((owner != agent).then_some(owner)) {
+        let key = item_key(list, item.id);
+        let owner = owning(list, &item.owner);
+        for asker in std::iter::once(list).chain((owner != list).then_some(owner)) {
             let cards = cards_about(factory, asker, &key);
             if cards.is_empty() {
                 continue;
@@ -2312,7 +2669,146 @@ fn run_update(factory: &Arc<Factory>, agent: &str, args: serde_json::Value) -> R
             };
         }
     }
-    Ok(ToolResult::text(text, json!({"agent": agent, "items": items})))
+    for line in unsent {
+        let _ = write!(text, " {line}");
+    }
+    Ok(ToolResult::text(text, json!({"agent": list, "items": items})))
+}
+
+/// The handoff chain of `agent`'s #`id`, while it goes: None when it has
+/// none, it's gone, or it's done or dropped.
+fn chain_of(store: &Store, agent: &str, id: u32) -> rusqlite::Result<Option<Chain>> {
+    let row: Option<(String, u32, String)> = store
+        .db()
+        .query_row(
+            "SELECT chain, chain_step, status FROM checklist_items WHERE agent = ?1 AND id = ?2",
+            params![agent, id],
+            crate::store::row3,
+        )
+        .optional()?;
+    Ok(row.and_then(|(kept, step, status)| {
+        let going = !matches!(Status::parse(&status), Some(Status::Done | Status::Dropped));
+        Chain::read(&kept, step).filter(|_| going)
+    }))
+}
+
+/// Whether `from` can message `to`, as an item passed in a chain goes.
+fn reaches(factory: &Factory, from: &str, to: &str) -> bool {
+    let inner = factory.lock();
+    let config = &inner.config;
+    match (config.agent(from), config.agent(to)) {
+        (Some(from), Some(to)) => super::agents::can_message(config, from, to),
+        _ => false,
+    }
+}
+
+/// "Bo \u{2192} Fugo \u{2192} Abbacchio"
+fn chain_names(factory: &Factory, chain: &Chain) -> String {
+    chain.agents.iter().map(|id| name_of(factory, id)).collect::<Vec<_>>().join(" \u{2192} ")
+}
+
+/// The chain `names` asks for, as agent ids: 2 to MAX_CHAIN agents, none
+/// twice in a row, each one `agent` can hand an item to (`reachable_id`)
+/// with the Checklist on, so it can pass it on, and each able to message
+/// the next, as the item goes as its message.
+fn checked_chain(factory: &Factory, agent: &str, names: &[String]) -> Result<Vec<String>, String> {
+    if names.len() < 2 || names.len() > MAX_CHAIN {
+        return Err(format!("A chain passes through 2 to {MAX_CHAIN} agents; for one, give owner instead. Nothing was added."));
+    }
+    let ids = names.iter().map(|name| reachable_id(factory, agent, name)).collect::<Result<Vec<_>, _>>()?;
+    if let Some(pair) = ids.windows(2).find(|pair| pair[0] == pair[1]) {
+        return Err(format!("{} comes twice in a row in the chain: give each step once. Nothing was added.", name_of(factory, &pair[0])));
+    }
+    let inner = factory.lock();
+    let config = &inner.config;
+    for id in &ids {
+        let Some(step) = config.agent(id) else { return Err(format!("There's no agent \"{id}\".")) };
+        if !super::enabled(step, ID) {
+            return Err(format!(
+                "{} doesn't have the Checklist on, so it couldn't pass the item on: the person turns it on in its settings. Nothing was added.",
+                step.name
+            ));
+        }
+    }
+    for pair in ids.windows(2) {
+        if let (Some(from), Some(to)) = (config.agent(&pair[0]), config.agent(&pair[1]))
+            && !super::agents::can_message(config, from, to)
+        {
+            return Err(format!("{} can't message {}, so it couldn't pass the item on to it. Nothing was added.", from.name, to.name));
+        }
+    }
+    Ok(ids)
+}
+
+/// "#12 "Fix login"", or "#12 "Fix login" and #13 "Ship it"".
+fn items_named(items: &[(u32, String)]) -> String {
+    let named: Vec<String> = items.iter().map(|(id, text)| format!("#{id} \"{text}\"")).collect();
+    factory_agent::text::list_and(&named)
+}
+
+/// Gives `whose`'s `items`, at `chain`'s step, to that step's agent, as a
+/// message from `from` (the agent whose step was just done, or the one
+/// that made the chain) with its `note`; and copies the chain's maker,
+/// quietly, when `from` isn't it. What couldn't be sent, for the caller.
+fn hand_off(factory: &Arc<Factory>, from: &str, whose: &str, items: &[(u32, String)], chain: &Chain, note: Option<&str>) -> Vec<String> {
+    let to = chain.current();
+    let mut unsent = Vec::new();
+    let named = items_named(items);
+    let are = if items.len() == 1 { "is" } else { "are" };
+    if to != from {
+        let on = if to == whose { "on your checklist".to_owned() } else { format!("on {}'s checklist", name_of(factory, whose)) };
+        let mut text = format!("{named} {on} {are} yours now: {} of the handoff chain {}.", chain.position(), chain_names(factory, chain));
+        if let Some(note) = note {
+            let _ = write!(text, "\n\nMy note on my step: {note}");
+        }
+        let agent = if to == whose { String::new() } else { format!(", agent \"{}\"", name_of(factory, whose)) };
+        let _ = match chain.next() {
+            Some(next) => write!(
+                text,
+                "\n\nWhen your part is done, mark it done with a note for the next step (checklist_update{agent}): it passes to {}.",
+                name_of(factory, next)
+            ),
+            None => write!(text, "\n\nYours is the last step: marking it done (checklist_update{agent}) ends it."),
+        };
+        let said = super::agents::provenance::Said { intent: "handoff".to_owned(), ..Default::default() };
+        if let Err(why) = super::agents::send(factory, from, to, text, said) {
+            unsent.push(format!("{} wasn't told it has {named}: {why}", name_of(factory, to)));
+        }
+    }
+    if from != whose && to != whose {
+        let mut text = format!("{named}: I passed it on to {}, {} of {}.", name_of(factory, to), chain.position(), chain_names(factory, chain));
+        if let Some(note) = note {
+            let _ = write!(text, "\n\nMy note: {note}");
+        }
+        unsent.extend(copy_maker(factory, from, whose, text));
+    }
+    unsent
+}
+
+/// `whose`'s #`id` ended its chain (its last step done, or dropped), as
+/// `from` marked it: the chain's maker is copied, quietly, when `from`
+/// isn't it. What couldn't be sent.
+fn chain_ended(factory: &Arc<Factory>, from: &str, whose: &str, (id, text): (u32, &str), chain: &Chain, status: Status, note: Option<&str>) -> Vec<String> {
+    if from == whose {
+        return Vec::new();
+    }
+    let mut said = match status {
+        Status::Dropped => format!("#{id} \"{text}\": I dropped it at {} of {}.", chain.position(), chain_names(factory, chain)),
+        _ => format!("#{id} \"{text}\" is done: I finished the last step of {}.", chain_names(factory, chain)),
+    };
+    if let Some(note) = note {
+        let _ = write!(said, "\n\nMy note: {note}");
+    }
+    copy_maker(factory, from, whose, said)
+}
+
+/// The quiet copy to the chain's maker, as `from`'s message.
+fn copy_maker(factory: &Arc<Factory>, from: &str, whose: &str, text: String) -> Vec<String> {
+    let said = super::agents::provenance::Said { intent: "status".to_owned(), quiet: true, ..Default::default() };
+    match super::agents::send(factory, from, whose, text, said) {
+        Ok(_) => Vec::new(),
+        Err(why) => vec![format!("{} wasn't copied: {why}", name_of(factory, whose))],
+    }
 }
 
 /// Cards waiting for the person, as the agent reads them ("question 12 and
@@ -2368,6 +2864,19 @@ struct ListArgs {
 
 fn run_list(factory: &Factory, agent: &str, args: serde_json::Value) -> Result<ToolResult, String> {
     let args: ListArgs = serde_json::from_value(args).map_err(|error| error.to_string())?;
+    let given = |text: &Option<String>| text.as_deref().map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned);
+    if args.agent.as_deref().map(str::trim) == Some("team") {
+        if given(&args.day).is_some() {
+            return Err("With agent \"team\", narrow with status, owner or q; day is for one checklist.".to_owned());
+        }
+        let owner = match given(&args.owner) {
+            Some(owner) => Some(agent_id(factory, agent, &owner)?),
+            None => None,
+        };
+        let limit = args.limit.map(|limit| limit.clamp(1, MAX_LIMIT));
+        return team::list(factory, agent, given(&args.status).as_deref(), owner.as_deref(), given(&args.q).as_deref(), limit);
+    }
+    let own = args.agent.as_deref().is_none_or(|asked| asked.trim().is_empty());
     let whose = whose(factory, agent, args.agent.as_deref())?;
     let statuses = match args.status.as_deref().map(str::trim).filter(|status| !status.is_empty()) {
         None => Some(OUTSTANDING.to_vec()),
@@ -2410,7 +2919,15 @@ fn run_list(factory: &Factory, agent: &str, args: serde_json::Value) -> Result<T
         }
     }
     let goals_shown = lines.len();
-    let details = json!({"agent": whose, "shown": items.len(), "total": total, "goals": goals_shown});
+    // Its own list begins with what its leads assigned it on theirs.
+    let assigned = if own && !filtered { team::assigned(factory, agent) } else { Vec::new() };
+    let assigned_shown = assigned.len();
+    lines.splice(0..0, assigned);
+    let mut details = json!({"agent": whose, "shown": items.len(), "total": total, "goals": goals_shown});
+    // Items its leads assigned it, shown first, when there are any.
+    if assigned_shown > 0 {
+        details["assigned"] = json!(assigned_shown);
+    }
     if items.is_empty() {
         lines.push("No items match.".to_owned());
         return Ok(ToolResult::text(lines.join("\n"), details));
@@ -2676,7 +3193,7 @@ mod tests {
         // The history kept each turn.
         let (items, _) = query(&store, &Query { agent: "lead", with_log: true, ..Query::default() }).expect("query");
         let texts: Vec<&str> = items[0].log.iter().map(|change| change.text.as_str()).collect();
-        assert!(texts.contains(&"Blocks on: person") && texts.contains(&"Blocks on: the CI queue"), "{texts:?}");
+        assert!(texts.contains(&"Blocked on: person") && texts.contains(&"Blocked on: the CI queue"), "{texts:?}");
     }
 
     #[test]

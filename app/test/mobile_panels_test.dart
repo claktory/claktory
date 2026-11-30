@@ -1,10 +1,11 @@
 // Extension panels on an iPhone (research mobile.md §4, "Map and
-// secondary features"): each panel a sheet with its name and Close,
-// every control in it a finger's size and labelled for VoiceOver, its
-// text the phone's; the Mac's panels unchanged.
+// secondary features"): each panel a page of its own with Back and its
+// name, every control in it a finger's size and labelled for VoiceOver,
+// its text the phone's; the Mac's panels unchanged.
 import 'dart:ui' show Tristate;
 
 import 'package:factory_app/extensions.dart' show ExtensionPanel;
+import 'package:factory_app/mobile/header.dart' show PhoneHeader;
 import 'package:factory_app/phone.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:fixnum/fixnum.dart';
@@ -151,12 +152,15 @@ void main() {
   }) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
-    final harness = Harness(_workspace(open));
-    harness.backend.extensionView.apply(_views[open]!());
+    final harness = Harness(_workspace(''));
+    if (_views[open] case final view?) {
+      harness.backend.extensionView.apply(view());
+    }
     tester.view.padding = const FakeViewPadding(top: 59, bottom: 34);
     await harness.show(tester, size: size);
     await pumpFrames(tester);
     expect(find.byType(PhoneShell), findsOneWidget);
+    if (open.isNotEmpty) await openPhonePanel(tester, 'a1', open);
     return harness;
   }
 
@@ -322,11 +326,7 @@ void main() {
   testWidgets("⋯ lists the files, then what has something to show, then "
       'the rest behind Show more', (tester) async {
     final semantics = tester.ensureSemantics();
-    final harness = await phone(tester, 'tasks');
-    // The panel closed: the conversation in front.
-    await harness.backend.openPanel('a1', '');
-    harness.backend.workspace.apply(_workspace(''));
-    await pumpFrames(tester);
+    final harness = await phone(tester, '');
     await tester.tap(find.bySemanticsLabel(RegExp('^More options for ')));
     await pumpFrames(tester);
     expect(find.text("Builder's extensions"), findsOneWidget);
@@ -358,14 +358,8 @@ void main() {
     expect(find.text('Web'), findsOneWidget);
     await tester.tap(find.text('Memory'));
     await pumpFrames(tester);
-    expect(
-      harness.backend.sent
-          .where((m) => m.hasOpenPanel())
-          .last
-          .openPanel
-          .extensionId,
-      'memory',
-    );
+    expect(harness.last.viewPanel.extensionId, 'memory');
+    expect(find.byType(ExtensionPanel), findsOneWidget);
     semantics.dispose();
   });
 
@@ -405,25 +399,57 @@ void main() {
     );
   });
 
-  testWidgets("a panel's header: its name and Close, a finger's size", (
-    tester,
-  ) async {
+  testWidgets("a panel's page: Back, a finger's size, and its name over "
+      "the agent's; Back ends viewing it", (tester) async {
     final semantics = tester.ensureSemantics();
     final harness = await phone(tester, 'memory');
-    expect(find.text('Memory'), findsWidgets);
-    final close = find.bySemanticsLabel('Close Memory');
-    expect(tester.getSize(close).height, greaterThanOrEqualTo(44));
-    await tester.tap(close);
-    await pumpFrames(tester);
+    expect(harness.last.viewPanel.agentId, 'a1');
+    expect(harness.last.viewPanel.extensionId, 'memory');
+    final header = find.byType(PhoneHeader).last;
     expect(
-      harness.backend.sent
-          .where((m) => m.hasOpenPanel())
-          .last
-          .openPanel
-          .extensionId,
-      '',
+      find.descendant(of: header, matching: find.text('Memory')),
+      findsOneWidget,
     );
+    expect(
+      find.descendant(of: header, matching: find.textContaining('Builder')),
+      findsOneWidget,
+    );
+    final back = find.bySemanticsLabel('Back').last;
+    expect(tester.getSize(back).height, greaterThanOrEqualTo(44));
+    await tester.tap(back);
+    await pumpFrames(tester);
+    expect(find.byType(ExtensionPanel), findsNothing);
+    expect(harness.last.viewPanel.extensionId, isEmpty);
+    expect(harness.backend.sent.where((m) => m.hasOpenPanel()), isEmpty);
     semantics.dispose();
+  });
+
+  testWidgets("a panel's page goes when the agent's extension is turned "
+      'off', (tester) async {
+    final harness = await phone(tester, 'checklist');
+    expect(find.byType(ExtensionPanel), findsOneWidget);
+    final off = _workspace('');
+    off.agents.first.extensions
+            .firstWhere((extension) => extension.id == 'checklist')
+            .enabled =
+        false;
+    await harness.apply(tester, off);
+    await pumpFrames(tester);
+    expect(find.byType(ExtensionPanel), findsNothing);
+    expect(harness.last.viewPanel.extensionId, isEmpty);
+  });
+
+  testWidgets('a new connection is told again which panel this device '
+      'views', (tester) async {
+    final harness = await phone(tester, 'tasks');
+    final before = harness.backend.sent.where((m) => m.hasViewPanel()).length;
+    harness.backend.connected.value = false;
+    await pumpFrames(tester);
+    harness.backend.connected.value = true;
+    await pumpFrames(tester);
+    final views = harness.backend.sent.where((m) => m.hasViewPanel()).toList();
+    expect(views, hasLength(before + 1));
+    expect(views.last.viewPanel.extensionId, 'tasks');
   });
 
   testWidgets("the Mac's panels are as they were: Stop beside the task, at "

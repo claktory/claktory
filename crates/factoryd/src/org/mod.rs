@@ -1,8 +1,10 @@
 //! An organization's own Claktory: who may join it, and how a person's
 //! device enrolls (`org.enroll`) with Google's proof of who they are.
 
+pub mod bootstrap;
 pub mod door;
 pub mod enroll;
+pub mod history;
 pub(crate) mod members;
 pub mod oidc;
 
@@ -12,6 +14,8 @@ pub mod oidc;
 pub(crate) struct State {
     pub(crate) google: oidc::State,
     pub(crate) enrolling: tokio::sync::Mutex<()>,
+    /// One deployed member listed in the directory at a time.
+    pub(crate) deploying: std::sync::Mutex<()>,
     pub(crate) door: door::State,
 }
 

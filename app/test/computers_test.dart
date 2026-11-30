@@ -115,10 +115,19 @@ void main() {
       ..problem = ComputerProblem.COMPUTER_PROBLEM_OLDER_VERSION
       ..updatingTo = 'v0.1.32';
     expect(computerStateText(restarting), 'Updating to v0.1.32…');
+    // The sidebar's box says the same, and none of it in red: it isn't
+    // trouble.
+    expect(computerBoxSays(restarting), ComputerBox.updating);
     expect(
-      computerStateText(_buildBox()..updateCommand = 'curl … | sh'),
-      'Needs one line run there to update',
+      computerBoxSays(
+        _buildBox(state: ComputerState.COMPUTER_STATE_OFFLINE)
+          ..problem = ComputerProblem.COMPUTER_PROBLEM_OLDER_VERSION,
+      ),
+      ComputerBox.updating,
     );
+    final needsLine = _buildBox()..updateCommand = 'curl … | sh';
+    expect(computerStateText(needsLine), 'Needs one line run there to update');
+    expect(computerBoxState(needsLine), 'Needs updating');
     // Offline and older, needing its line: it isn't updating itself.
     expect(
       computerStateText(
@@ -130,6 +139,14 @@ void main() {
           ),
       ),
       'Offline since 14:02',
+    );
+    expect(
+      computerBoxSays(
+        _buildBox(state: ComputerState.COMPUTER_STATE_OFFLINE)
+          ..problem = ComputerProblem.COMPUTER_PROBLEM_OLDER_VERSION
+          ..updateCommand = 'curl … | sh',
+      ),
+      ComputerBox.offline,
     );
   });
 
@@ -501,6 +518,9 @@ void main() {
       find.text('ssh to matt@build-box ended with exit code 255.'),
       findsOneWidget,
     );
+    // Its state says it failed, not that it waits, over why.
+    expect(find.textContaining("Couldn't join over ssh"), findsWidgets);
+    expect(find.textContaining('Waiting for it to join'), findsNothing);
     await tester.tap(find.text('Join over ssh'));
     await settle(tester);
     expect(harness.backend.sent.single.joinComputerOverSsh.computerId, 'c1');

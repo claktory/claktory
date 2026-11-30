@@ -22,6 +22,7 @@ class _NoTunnels implements Tunnels {
     required String endpointId,
     required List<String> relays,
     List<String> addresses = const [],
+    String lookup = '',
   }) async => throw const TunnelOpenFailure('no network');
 
   @override

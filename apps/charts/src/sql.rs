@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 /// The names every query can use: the time range in milliseconds and in
 /// seconds, now, and a bucket that suits the range.
-pub const BUILTINS: [&str; 7] = ["from", "to", "from_s", "to_s", "now", "step", "step_s"];
+pub const BUILTINS: [&str; 8] = ["from", "to", "from_s", "to_s", "now", "step", "step_s", "seen"];
 
 /// The longest statement a panel or variable may have.
 pub const MAX_SQL: usize = 20_000;
@@ -175,6 +175,9 @@ pub fn builtins(from: i64, to: i64, now: i64) -> BTreeMap<String, Value> {
         ("now".to_owned(), json!(now)),
         ("step".to_owned(), json!(step * 1000)),
         ("step_s".to_owned(), json!(step)),
+        // A project's checklists' last-seen mark (`crate::model::seen`): 0
+        // until Mark as seen, and for every other source.
+        ("seen".to_owned(), json!(0)),
     ])
 }
 

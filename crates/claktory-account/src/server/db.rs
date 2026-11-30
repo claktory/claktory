@@ -289,11 +289,14 @@ CREATE TABLE IF NOT EXISTS authorizations (
     move_approval TEXT,
     source_claktory_id TEXT,
     source_key TEXT,
-    declined_by TEXT
+    declined_by TEXT,
+    web_action TEXT,
+    web_target TEXT
 );
 CREATE INDEX IF NOT EXISTS authorizations_by_account ON authorizations (account_id, started);
--- Requests ended by a decline or by two at once, with the address that
--- ended them (#546), kept as share releases are.
+-- Requests ended by a decline, by two at once or by the same computer
+-- asking again, with the address that ended them, kept as share releases
+-- are.
 CREATE TABLE IF NOT EXISTS authorization_log (
     account_id TEXT NOT NULL,
     request_id TEXT NOT NULL,
@@ -430,9 +433,17 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     if !vouched_by {
         tx.execute_batch("ALTER TABLE devices ADD COLUMN vouched_by TEXT")?;
     }
-    // A move's columns, and who declined: added in place, NULL for every
-    // request before.
-    for column in ["receive_relays TEXT", "move_approval TEXT", "source_claktory_id TEXT", "source_key TEXT", "declined_by TEXT"] {
+    // A move's columns, who declined, and what the account page asked:
+    // added in place, NULL for every request before.
+    for column in [
+        "receive_relays TEXT",
+        "move_approval TEXT",
+        "source_claktory_id TEXT",
+        "source_key TEXT",
+        "declined_by TEXT",
+        "web_action TEXT",
+        "web_target TEXT",
+    ] {
         let name = column.split(' ').next().unwrap_or(column);
         let have: bool =
             tx.query_row("SELECT COUNT(*) > 0 FROM pragma_table_info('authorizations') WHERE name = ?1", params![name], |row| row.get(0))?;
@@ -2158,10 +2169,15 @@ pub struct Authorization {
     pub source_key: Option<String>,
     /// The device that declined it (its account key).
     pub declined_by: Option<String>,
+    /// The account page's (kind "web"): what it asks, and what to (a
+    /// Claktory's id, a device's account key; none to delete the account).
+    pub web_action: Option<crate::protocol::WebAction>,
+    pub web_target: Option<String>,
 }
 
 const AUTHORIZATION: &str = "SELECT id, kind, account_id, email, claktory_id, name, backend_key, version, platform, ip, network, place,
-    started, expires, state, approver, decided, receive_relays, move_approval, source_claktory_id, source_key, declined_by
+    started, expires, state, approver, decided, receive_relays, move_approval, source_claktory_id, source_key, declined_by,
+    web_action, web_target
     FROM authorizations";
 
 fn authorization_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Authorization> {
@@ -2188,6 +2204,8 @@ fn authorization_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Authorization>
         source_claktory_id: row.get(19)?,
         source_key: row.get(20)?,
         declined_by: row.get(21)?,
+        web_action: row.get::<_, Option<String>>(22)?.as_deref().and_then(crate::protocol::WebAction::parse),
+        web_target: row.get(23)?,
     })
 }
 
@@ -2211,18 +2229,30 @@ pub fn ever_vouched(conn: &Connection, account_key: &str) -> rusqlite::Result<bo
 /// How a computer's request to join was taken.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Asked {
-    /// It waits for the person's approval.
-    Waiting,
+    /// It waits for the person's approval, in place of the requests the
+    /// same computer had waiting (their ids), which end as `replaced`.
+    Waiting { replaced: Vec<String> },
     /// Another was waiting for the account: both are cancelled, and both
     /// say why.
     TwoAtOnce,
 }
 
 /// Keeps a computer's request to join (its `id`, `started` and `expires`
-/// as given), one waiting per account: with another waiting, both end as
+/// as given), one waiting per account. One the same computer has waiting
+/// (the same kind, Claktory id and backend key, whose key signs its polls)
+/// is replaced by it; with another computer's waiting, both end as
 /// `two_at_once`.
 pub fn ask_to_join(conn: &mut Connection, asked: &Authorization) -> rusqlite::Result<Asked> {
     let tx = conn.transaction()?;
+    let replaced = query(
+        tx.prepare(
+            "UPDATE authorizations SET state = 'replaced', decided = ?2
+             WHERE account_id = ?1 AND state = 'waiting' AND expires > ?2 AND kind = ?3 AND claktory_id = ?4 AND backend_key = ?5
+             RETURNING id",
+        )?,
+        params![asked.account_id, asked.started, asked.kind, asked.claktory_id, asked.backend_key],
+        |row| row.get(0),
+    )?;
     let cancelled = tx.execute(
         "UPDATE authorizations SET state = 'two_at_once', decided = ?2 WHERE account_id = ?1 AND state = 'waiting' AND expires > ?2",
         params![asked.account_id, asked.started],
@@ -2230,7 +2260,8 @@ pub fn ask_to_join(conn: &mut Connection, asked: &Authorization) -> rusqlite::Re
     let state = if cancelled > 0 { "two_at_once" } else { "waiting" };
     tx.execute(
         "INSERT INTO authorizations (id, kind, account_id, email, claktory_id, name, backend_key, version, platform, ip, network, place,
-         started, expires, state, decided, receive_relays) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+         started, expires, state, decided, receive_relays, web_action, web_target)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         params![
             asked.id,
             asked.kind,
@@ -2249,10 +2280,12 @@ pub fn ask_to_join(conn: &mut Connection, asked: &Authorization) -> rusqlite::Re
             state,
             (cancelled > 0).then_some(asked.started),
             (!asked.receive_relays.is_empty()).then(|| serde_json::to_string(&asked.receive_relays).unwrap_or_default()),
+            asked.web_action.map(crate::protocol::WebAction::as_str),
+            asked.web_target,
         ],
     )?;
     tx.commit()?;
-    Ok(if cancelled > 0 { Asked::TwoAtOnce } else { Asked::Waiting })
+    Ok(if cancelled > 0 { Asked::TwoAtOnce } else { Asked::Waiting { replaced } })
 }
 
 pub fn authorization(conn: &Connection, id: &str) -> rusqlite::Result<Option<Authorization>> {
@@ -2278,13 +2311,14 @@ pub fn authorizations_shown(conn: &Connection, account_id: &str, kind: &str, now
     )
 }
 
-/// The account's requests to join (never a move) that stopped within
-/// `kept` seconds of `now`: answered, expired (marked so, or still waiting
-/// past its time) or ended by another asking at once; oldest first.
+/// The account's requests to join (never a move or the account page's)
+/// that stopped within `kept` seconds of `now`: answered, expired (marked
+/// so, or still waiting past its time) or ended by another asking at once;
+/// oldest first.
 pub fn authorizations_ended(conn: &Connection, account_id: &str, now: i64, kept: i64) -> rusqlite::Result<Vec<Authorization>> {
     query(
         conn.prepare(&format!(
-            "{AUTHORIZATION} WHERE account_id = ?1 AND kind <> 'move'
+            "{AUTHORIZATION} WHERE account_id = ?1 AND kind = 'claktory'
              AND ((state IN ('approved', 'spent', 'declined', 'expired', 'two_at_once') AND decided > ?2 - ?3)
                   OR (state = 'waiting' AND expires <= ?2 AND expires > ?2 - ?3))
              ORDER BY started, id"
@@ -2294,12 +2328,12 @@ pub fn authorizations_ended(conn: &Connection, account_id: &str, now: i64, kept:
     )
 }
 
-/// The account's request to join waiting at `now`, by id: never a move,
-/// which rings no bell.
+/// The account's request to join waiting at `now`, by id: never a move or
+/// the account page's, which ring no bell.
 pub fn authorizations_waiting(conn: &Connection, account_id: &str, now: i64) -> rusqlite::Result<Vec<String>> {
     query(
         conn.prepare(
-            "SELECT id FROM authorizations WHERE account_id = ?1 AND kind <> 'move' AND state = 'waiting' AND expires > ?2
+            "SELECT id FROM authorizations WHERE account_id = ?1 AND kind = 'claktory' AND state = 'waiting' AND expires > ?2
              ORDER BY started, id",
         )?,
         params![account_id, now],

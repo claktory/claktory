@@ -578,11 +578,10 @@ fn to_proto(redactor: &factory_agent::Redactor, monitor: &Monitor, now: i64) -> 
 pub(crate) fn refresh_view(factory: &Factory) {
     overview::signal(factory);
     let mut inner = factory.lock();
-    if inner.view.as_ref().is_none_or(|view| view.extension_id != ID) {
+    if !crate::panels::shows(&inner, ID) {
         return;
     }
-    let view = factory.current_view(&inner);
-    factory.set_view(&mut inner, view);
+    crate::panels::refresh(factory, &mut inner, &|_, key| key == ID);
 }
 
 impl Factory {
@@ -786,9 +785,6 @@ fn add_monitors(factory: &Arc<Factory>, asker: &str, wanted: Vec<AddOne>) -> Res
     let mut lines = Vec::new();
     let mut added = Vec::new();
     for (monitor, id) in new.iter().zip(&ids) {
-        // A prompt for another agent carries what its writer read, now as
-        // much as when it fires.
-        crate::errands::relayed(factory, &monitor.agent, asker);
         run::added(factory, &monitor.agent, *id);
         let whose = if monitor.agent == asker { String::new() } else { format!(" for {}", monitor.agent) };
         let first = match (&monitor.when, monitor.next_due) {

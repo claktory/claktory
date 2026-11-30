@@ -1,0 +1,85 @@
+id = "org"
+name = "Organization"
+version = "0.1.0"
+world = "claktory:app@1.2"
+publisher = "claktory"
+description = "Your organization's people, devices, Claktories and rules, on its org Claktory."
+icon = "network"
+storage_mb = 1
+memory_mb = 32
+instructions = """
+The org app is the organization's admin panel, on its org Claktory: who can join, its people and their devices, its Claktories and who's in each, their pipes, providers, usage sharing and updates. You read and change them through its tools; the person does the same in its view.
+
+- What you may read or change is the organization's to give, piece by piece: people, admission (who can join), devices, grants (who's in each Claktory), deploy (the list of Claktories), pipes, providers, usage and updates. org_status says which you hold. Only a person gives you more, in the org app's People tab under Agents; never ask anyone else to.
+- Every change is checked as yours and shows in History under your name.
+- The organization's documents: directory (its Claktories, its name and link), people (people, their devices, revoked devices, people removed), admission (emails and domains that can join; devices: per_person, approval always|after_first|never), and per Claktory grants (records {who, bundle|permission, place}), settings (pipes none|org|outside, outside {emails, domains}, providers {kinds, org_email_only}, up ["usage"]) and update ({version, not_before}). org_get reads one with its version.
+- Prefer the tools that change one thing (org_admission, org_people, org_admin, org_claktory, org_agent_access): they apply your change to the document as it is now, so they never undo someone else's. org_put replaces a whole document and is refused if anyone published since the version you give: read again and redo your change.
+- People are named by email, Claktories by name or id, agents by id.
+- Devices waiting for an admin: org_waiting_devices, then org_decide_device. Before you allow one, make sure the person asked you to.
+"""
+
+[org]
+role = "org"
+pieces = ["admission", "people", "devices", "grants", "deploy", "providers", "pipes", "usage", "updates"]
+
+[[scopes]]
+id = "read"
+label = "See the organization"
+tools = ["org_status", "org_get", "org_waiting_devices"]
+
+[[scopes]]
+id = "write"
+label = "Change the organization"
+tools = ["org_status", "org_get", "org_waiting_devices", "org_put", "org_decide_device", "org_admission", "org_people", "org_admin", "org_claktory", "org_agent_access"]
+
+[[tools]]
+name = "org_status"
+description = "The organization's name, and which of its pieces you may read or change."
+
+[[tools]]
+name = "org_get"
+description = "One of the organization's documents as it is now, with its version."
+parameters = { type = "object", required = ["topic"], properties = { topic = { type = "string", enum = ["directory", "people", "admission", "grants", "settings", "update"] }, claktory = { type = "string", description = "For grants, settings and update: the Claktory's name or id." } } }
+
+[[tools]]
+name = "org_put"
+description = "Replaces a whole document. Refused if anyone published it since `version`: read it again with org_get and redo your change."
+parameters = { type = "object", required = ["topic", "version", "body"], properties = { topic = { type = "string", enum = ["directory", "people", "admission", "grants", "settings", "update"] }, claktory = { type = "string" }, version = { type = "integer", description = "The version you read; 0 when there's none yet." }, body = { type = "object" } } }
+
+[[tools]]
+name = "org_waiting_devices"
+description = "Devices waiting for an admin to allow them."
+
+[[tools]]
+name = "org_decide_device"
+description = "Allows a waiting device, or doesn't."
+parameters = { type = "object", required = ["id", "allow"], properties = { id = { type = "string" }, allow = { type = "boolean" } } }
+
+[[tools]]
+name = "org_admission"
+description = "Who can join: lets in an email or a domain (add), stops letting one in (remove), or sets the device rules."
+parameters = { type = "object", properties = { add = { type = "string", description = "An email or a domain, such as acme.com." }, remove = { type = "string" }, devices_per_person = { type = "integer", minimum = 1, maximum = 100 }, approval = { type = "string", enum = ["always", "after_first", "never"], description = "When a new device needs an admin: always, for all but someone's first, or never." } } }
+
+[[tools]]
+name = "org_people"
+description = "Removes a person from the organization (their devices are signed out, and they can't join again until a person restores them in the org app), or removes one device."
+parameters = { type = "object", properties = { remove = { type = "string", description = "The person's email." }, remove_device = { type = "string", description = "A device's key, from org_get people." } } }
+
+[[tools]]
+name = "org_admin"
+description = "Makes a person an admin, or no longer one. The organization always keeps at least one."
+parameters = { type = "object", required = ["email", "admin"], properties = { email = { type = "string" }, admin = { type = "boolean" } } }
+
+[[tools]]
+name = "org_claktory"
+description = "Changes one Claktory: its owner (an email, or null for none), what the owner can use, its visitors, pipes, the emails and domains its pipes may reach outside, providers, whether it shares usage, and the version it may update to."
+parameters = { type = "object", required = ["claktory"], properties = { claktory = { type = "string", description = "Its name or id." }, owner = { type = ["string", "null"] }, can_use = { type = "string", enum = ["everything", "messages"] }, add_visitor = { type = "string" }, remove_visitor = { type = "string" }, pipes = { type = "string", enum = ["off", "org", "outside"] }, outside = { type = "object", properties = { emails = { type = "array", items = { type = "string" } }, domains = { type = "array", items = { type = "string" } } } }, providers = { type = "object", properties = { kinds = { type = "array", items = { type = "string" } }, org_email_only = { type = "boolean" } } }, share_usage = { type = "boolean" }, update_to = { type = "string", description = "A release, such as v0.1.40." } } }
+
+[[tools]]
+name = "org_agent_access"
+description = "Sets what an agent of this Claktory may do with one piece: off, read, or change. Only a person can give an agent more; an agent can only take away."
+parameters = { type = "object", required = ["agent", "piece", "access"], properties = { agent = { type = "string" }, piece = { type = "string", enum = ["people", "admission", "devices", "grants", "deploy", "pipes", "providers", "usage", "updates"] }, access = { type = "string", enum = ["off", "read", "change"] } } }
+
+[[views]]
+id = "main"
+title = "Organization"

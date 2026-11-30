@@ -15,6 +15,9 @@ crate-type = ["cdylib"]
 # Built against the 1.0 WIT (wit-1.0, frozen as released), without views:
 # an app built before 1.1, which must keep running.
 v1_0 = []
+# Built for 1.2 (world app-with-org): an app that holds a role in its
+# organization, and uses claktory:org.
+org = []
 
 [dependencies]
 wit-bindgen = "0.63"

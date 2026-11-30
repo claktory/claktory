@@ -1,6 +1,6 @@
 // A conversation opened from a page on a phone (a calendar entry's Open):
 // a page over that page, so Back returns to it, with an extension's
-// panel up over it when asked for; one conversation built at a time.
+// panel's page over it when asked for; one conversation built at a time.
 import 'package:factory_app/agent_view.dart';
 import 'package:factory_app/mobile/navigation.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
@@ -62,26 +62,32 @@ void main() {
     expect(routes.canPop, isFalse);
   });
 
-  testWidgets("with a panel, its sheet opens over the conversation's page, "
-      'not over the page under it', (tester) async {
+  testWidgets("with a panel, its page opens over the conversation's page: "
+      'Back goes to the conversation, then to the page under it', (
+    tester,
+  ) async {
     final harness = await showPhone(tester, workspace());
     await _pushCalendar(tester);
-    _routes(tester).pushConversation('mike', panel: 'checklist');
-    expect(
-      harness.backend.sent.where((m) => m.hasOpenPanel()).last.openPanel,
-      OpenPanel(agentId: 'mike', extensionId: 'checklist'),
-    );
-    await harness.apply(
-      tester,
-      workspace(openPanel: 'checklist')..selectedAgentId = 'mike',
-    );
+    final routes = _routes(tester);
+    routes.pushConversation('mike', panel: 'checklist');
+    await harness.apply(tester, workspace()..selectedAgentId = 'mike');
     await pumpFrames(tester);
+    expect(
+      harness.backend.sent.where((m) => m.hasViewPanel()).last.viewPanel,
+      ViewPanel(agentId: 'mike', extensionId: 'checklist'),
+    );
+    expect(harness.backend.sent.where((m) => m.hasOpenPanel()), isEmpty);
     expect(find.text('Checklist'), findsWidgets);
+    expect(find.text(_calendar), findsNothing);
+
+    routes.pop<void>();
+    await pumpFrames(tester);
+    expect(find.text('Checklist'), findsNothing);
+    expect(_shown(tester).agent.id, 'mike');
 
     _shown(tester).onBack!();
     await pumpFrames(tester);
     expect(find.text(_calendar), findsOneWidget);
-    expect(find.text('Checklist'), findsNothing);
   });
 
   testWidgets('another agent chosen elsewhere takes the page away', (

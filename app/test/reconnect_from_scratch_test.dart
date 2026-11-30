@@ -85,6 +85,7 @@ class _Tunnels implements Tunnels {
     required String endpointId,
     required List<String> relays,
     List<String> addresses = const [],
+    String lookup = '',
   }) {
     opens++;
     if (stuck.contains(opens)) return Completer<Tunnel>().future;

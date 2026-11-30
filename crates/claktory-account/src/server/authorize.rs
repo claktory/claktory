@@ -25,6 +25,8 @@ const STARTS_PER_EMAIL: u32 = 5;
 const STARTS_PER_IP: u32 = 10;
 /// Where an email's starts are counted, and over how many seconds.
 const STARTS_KEY: &str = "authorize-hour";
+/// Where the account page's requests are counted, as many an hour.
+const WEB_KEY: &str = "web-approval-hour";
 const STARTS_PERIOD: i64 = 3600;
 
 fn unauthorized() -> ApiError {
@@ -104,7 +106,64 @@ fn asked(
         source_claktory_id: None,
         source_key: None,
         declined_by: None,
+        web_action: None,
+        web_target: None,
     }
+}
+
+/// How the account page's request for a device's approval was taken.
+pub(super) enum AskedOnTheWeb {
+    /// It waits, by this id.
+    Waiting(String),
+    /// Another request was waiting for the account: both ended.
+    TwoAtOnce,
+}
+
+/// The account page asks the account's devices to approve `action` (on
+/// `target`, shown as `name`), for 10 minutes, one request at a time as a
+/// computer's is. Nothing is done until a device approves it (`decide`).
+pub(super) fn ask_on_the_web(
+    service: &Service,
+    call: &Call,
+    account: &db::Account,
+    action: WebAction,
+    target: Option<&str>,
+    name: &str,
+) -> Result<AskedOnTheWeb, ApiError> {
+    service.limit(&[(&db::email_key(WEB_KEY, &account.email), STARTS_PERIOD, STARTS_PER_EMAIL)])?;
+    let now = service.now();
+    let asked = db::Authorization {
+        id: b64(&random_32()[..16]),
+        kind: KIND_WEB.to_owned(),
+        account_id: account.id.clone(),
+        email: account.email.clone(),
+        claktory_id: String::new(),
+        name: clean_card_name(name),
+        // What the card's fingerprint is made from: this request alone.
+        backend_key: b64(&random_32()[..]),
+        version: String::new(),
+        platform: String::new(),
+        ip: call.ip.clone(),
+        network: service.network(&call.ip).unwrap_or_default(),
+        place: service.locate(&call.ip).and_then(|place| place.describe()).unwrap_or_default(),
+        started: now,
+        expires: now + AUTHORIZE_LIFETIME,
+        state: "waiting".to_owned(),
+        approver: None,
+        decided: None,
+        receive_relays: Vec::new(),
+        move_approval: None,
+        source_claktory_id: None,
+        source_key: None,
+        declined_by: None,
+        web_action: Some(action),
+        web_target: target.map(str::to_owned),
+    };
+    if keep(service, &asked)? == db::Asked::TwoAtOnce {
+        return Ok(AskedOnTheWeb::TwoAtOnce);
+    }
+    tracing::info!("the account page asks account {}'s devices to approve {}: request {}", account.id, action.as_str(), asked.id);
+    Ok(AskedOnTheWeb::Waiting(asked.id))
 }
 
 /// A move's destination: its receive key as an endpoint id (64 lowercase
@@ -119,13 +178,22 @@ fn relays(given: &[String]) -> Vec<String> {
     given.iter().filter(|relay| relay.starts_with("https://") && relay.len() <= 256).take(4).cloned().collect()
 }
 
-/// Keeps a request to join; a second one waiting for the account ends both,
-/// recorded with the address that asked second.
+/// Keeps a request to join, in place of one the same computer had waiting;
+/// another computer's waiting for the account ends both, recorded with the
+/// address that asked second.
 fn keep(service: &Service, asked: &db::Authorization) -> Result<db::Asked, ApiError> {
     let taken = db::ask_to_join(&mut service.db(), asked)?;
-    if taken == db::Asked::TwoAtOnce {
-        db::log_authorization(&service.db(), &asked.account_id, &asked.id, "two_at_once", &asked.ip, asked.started)?;
-        tracing::warn!("two computers asked to join account {} at once: neither joins", asked.account_id);
+    match &taken {
+        db::Asked::TwoAtOnce => {
+            db::log_authorization(&service.db(), &asked.account_id, &asked.id, "two_at_once", &asked.ip, asked.started)?;
+            tracing::warn!("two computers asked to join account {} at once: neither joins", asked.account_id);
+        }
+        db::Asked::Waiting { replaced } => {
+            for id in replaced {
+                db::log_authorization(&service.db(), &asked.account_id, id, "replaced", &asked.ip, asked.started)?;
+                tracing::info!("a computer asked again to join account {}: request {id} replaced by {}", asked.account_id, asked.id);
+            }
+        }
     }
     Ok(taken)
 }
@@ -228,7 +296,7 @@ pub(super) fn wait_for_approval(service: &Service, call: &Call, request: &db::Re
 /// `POST /v1/claktories/authorize/poll`.
 pub(super) fn poll(service: &Service, call: &Call) -> Result<Reply, ApiError> {
     let body: AuthorizePoll = call.json()?;
-    let asked = db::authorization(&service.db(), &body.request_id)?.ok_or_else(expired)?;
+    let asked = db::authorization(&service.db(), &body.request_id)?.filter(|asked| asked.kind != KIND_WEB).ok_or_else(expired)?;
     let key = verifying_key(&asked.backend_key).ok_or_else(unauthorized)?;
     signed_by(service, call, &key, unauthorized)?;
     service.verified(call, &asked.backend_key)?;
@@ -324,18 +392,21 @@ fn shown_to(device: &db::Device, asked: db::Authorization, now: i64) -> DeviceAu
         endpoint,
         answered_by: String::new(),
         answered_at: 0,
+        action: asked.web_action,
     }
 }
 
-/// `GET /v1/devices/authorizations`: computers asking to join, never a
-/// move. One answered lately is listed too, saying how and on which
+/// `GET /v1/devices/authorizations`: computers asking to join, and what
+/// the account page asks (kind "web"), never a move. One answered lately is listed too, saying how and on which
 /// device, with nothing that lets a device act on it.
 pub(super) fn list(service: &Service, call: &Call) -> Result<Reply, ApiError> {
     let device = devices::authenticate(service, call)?;
     let now = service.now();
     let conn = service.db();
     let mut authorizations = Vec::new();
-    for asked in db::authorizations_shown(&conn, &device.account_id, KIND_CLAKTORY, now)? {
+    let mut asked = db::authorizations_shown(&conn, &device.account_id, KIND_CLAKTORY, now)?;
+    asked.extend(db::authorizations_shown(&conn, &device.account_id, KIND_WEB, now)?);
+    for asked in asked {
         let answered = match asked.state.as_str() {
             "approved" | "spent" => Some(("approved", asked.approver.clone())),
             "declined" => Some(("declined", asked.declined_by.clone())),
@@ -454,7 +525,7 @@ pub(super) async fn decide(service: &Service, call: &Call, id: &str) -> Result<R
             return Err(expired());
         }
         db::log_authorization(&service.db(), &asked.account_id, &asked.id, "declined", &call.ip, now)?;
-        if asked.kind != KIND_MOVE {
+        if asked.kind == KIND_CLAKTORY {
             give_back_start(service, &asked)?;
         }
         tracing::info!("declined: a computer asking to join account {}", asked.account_id);
@@ -476,6 +547,14 @@ pub(super) async fn decide(service: &Service, call: &Call, id: &str) -> Result<R
     }
     if !db::decide_authorization(&service.db(), &asked.id, true, &device.account_key, service.now())? {
         return Err(expired());
+    }
+    if asked.kind == KIND_WEB {
+        if !db::spend_authorization(&service.db(), &asked.id)? {
+            return Err(expired());
+        }
+        tracing::info!("approved: what the account page asked of account {}, by one of its devices", asked.account_id);
+        super::web::carry_out(service, &asked).await?;
+        return Ok(Reply::json(&serde_json::json!({})));
     }
     tracing::info!("approved: a computer asking to join account {}, by one of its devices", asked.account_id);
     Ok(Reply::json(&serde_json::json!({})))

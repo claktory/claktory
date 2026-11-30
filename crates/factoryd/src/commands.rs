@@ -72,10 +72,6 @@ impl Factory {
             runtime.doing = None;
             // A fresh start: idle from now, whatever its last run did.
             self.reset_presence(id);
-            // It has read no pipe yet.
-            crate::pipes::agents::clear_taint(self, id);
-            // Nor anything from the web (errand_open's check).
-            crate::errands::clear_outside_read(self, id);
             // Its questions went with the old conversation.
             if let Err(error) = crate::extensions::ask::cleared(&self.store, id) {
                 tracing::warn!(agent = %id, %error, "could not dismiss its questions");
@@ -90,8 +86,16 @@ impl Factory {
             if let Err(error) = crate::computers::requests::cleared(&self.store, id) {
                 tracing::warn!(agent = %id, %error, "could not decline its computer requests");
             }
+            if let Err(error) = crate::update::requests::cleared(&self.store, id) {
+                tracing::warn!(agent = %id, %error, "could not decline its update requests");
+            }
+            if let Err(error) = crate::provider_requests::cleared(&self.store, id) {
+                tracing::warn!(agent = %id, %error, "could not decline its provider requests");
+            }
             self.broadcast_workspace(&inner);
         }
+        // Nor what it read of a pipe it left while limited to it.
+        crate::pipes::quarantine::cleared(self, id);
         // And the add-secret cards it opened, and what it was finding for
         // the person: the requests it held are theirs again.
         crate::vault::requests::forget_admin(self, id);
@@ -116,7 +120,7 @@ impl Factory {
             runtime.transcript = Some(transcript);
         }
         if inner.state.selected_agent.as_deref() == Some(id)
-            && let Some(transcript) = transcript_of(&inner, id)
+            && let Some(transcript) = transcript_of(self, &inner, id)
         {
             self.send_transcript(&inner, transcript);
         }

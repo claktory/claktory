@@ -219,6 +219,39 @@ has no hook for. `crates/claktory-relay` is the server built on it.
   `send_packets_dropped`.
 - `src/server/http_server.rs`: the relay service's clients ask its access
   control.
+- The fallback hook, for an operator serving its own HTTP API on the
+  relay's one HTTPS listener, with the relay's ACME, TLS and QUIC address
+  discovery: `server.rs`'s `Fallback` trait and `RelayConfig.fallback`
+  (None unless set; claktory-relay never sets it), passed through
+  `ServerBuilder::fallback` to `RelayService::with_fallback`
+  (`RelayService::new` is upstream's, without one). In
+  `RelayServiceWithNotify::call`, a request the relay has no route for
+  (after the relay endpoint, of any method, and the handlers) goes to the
+  fallback, with the connection's TCP peer from `handle_connection`, on the
+  main listener only, never the captive portal's or QUIC; without one, the
+  relay's 404 as before, so the service's future is boxed. Its response
+  gets the default headers it didn't set; a panic while it's made, or a
+  1xx or a 2xx to CONNECT (which would take the connection over), is a
+  500; a panic in its body drops that connection (`Guarded`). The
+  establish timeout still closes a connection that never becomes a relay
+  connection. `RelayConfig.establish_timeout` exists only in the crate's
+  tests, and `server/testing.rs` sets the new fields. Its tests:
+  `src/server/fallback_tests.rs`.
+- The accept loops, the relay's (`http_server.rs`) and the captive
+  portal's (`server.rs`): after an accept fails for a reason of the
+  listener's own (out of file descriptors or memory) they wait
+  `ACCEPT_BACKOFF` (100 ms) before accepting again, instead of spinning;
+  a connection gone before it was accepted is accepted past at once
+  (`after_accept_error`). `RelayConfig.max_connections` (None unless set)
+  caps the connections open at once that aren't relay connections yet,
+  the two listeners together, with one semaphore: each accept waits for a
+  free slot (`http_server::accept`), so one past the cap waits unaccepted
+  in the listener's backlog. A relay connection gives its slot back once
+  it's established (after authentication and access, beside
+  `on_establish`); any other, when it closes
+  (`RelayServiceWithNotify.slot`, through
+  `handle_connection_in`; `handle_connection` is upstream's, with none).
+  Its tests: `src/server/connection_cap_tests.rs`.
 - `src/main.rs` (the `iroh-relay` binary) is gone: `crates/claktory-relay`'s
   `main.rs` is that file, changed only where marked.
 - `Cargo.toml`: its binary, tests and dev-dependencies are gone, since they
@@ -231,7 +264,15 @@ has no hook for. `crates/claktory-relay` is the server built on it.
 **Its tests:** `cargo test -p claktory-relay`, among them a relay on this
 computer with iroh's own client: a phone reaches its signed-in Claktory and
 hears back, two others don't reach each other, and observing forwards and
-counts it.
+counts it; and its config has no fallback. The crate's own tests (the
+fallback hook's among them) need upstream's dev-dependencies, so they run
+outside the workspace: copy `vendor/iroh-relay` to DIR, put crates.io's
+iroh-relay 1.5.0 `Cargo.toml` there without its `[[bin]]` and `[[test]]`
+entries and with an empty `[workspace]`, copy the workspace's `Cargo.lock`
+in, then `cargo test --lib --features server,test-utils server::` in it.
+With tokio-util 0.7.20, `protos/handshake.rs`'s own tests don't compile
+(an ambiguous `Encoder`); leave that module out there with
+`#[cfg(any())]`.
 
 **To compare with upstream:**
 

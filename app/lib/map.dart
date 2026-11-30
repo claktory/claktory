@@ -28,6 +28,7 @@ import 'pipes.dart';
 import 'protocol/factory/v1/factory.pb.dart';
 import 'scope.dart';
 import 'selection.dart';
+import 'windows_caption.dart' show CaptionGap;
 
 /// The color of a [MapLayer]'s lines. Not agent colors, which say whose
 /// something is, and not signal, which marks selection: hues of their
@@ -505,18 +506,20 @@ class _MapViewState extends State<_Map> {
                   decoration: BoxDecoration(
                     border: Border(bottom: BorderSide(color: palette.hairline)),
                   ),
-                  child: Row(
-                    children: [
-                      Text(
-                        'Map',
-                        style: TextStyles.label.copyWith(
-                          color: palette.text,
-                          fontWeight: FontWeight.w600,
+                  child: CaptionGap(
+                    child: Row(
+                      children: [
+                        Text(
+                          'Map',
+                          style: TextStyles.label.copyWith(
+                            color: palette.text,
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
-                      ),
-                      const Spacer(),
-                      Button(label: 'Done', onPressed: close),
-                    ],
+                        const Spacer(),
+                        Button(label: 'Done', onPressed: close),
+                      ],
+                    ),
                   ),
                 ),
               ),

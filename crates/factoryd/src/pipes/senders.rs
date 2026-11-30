@@ -1,10 +1,12 @@
-//! Members that only send: an admin agent such as Rivet lets an
-//! agent send to a pipe the person approved without reading it, or stops it,
-//! with pipes_sender (`extensions::pipes`). The person chooses the same in
-//! the pipe's settings (UpdatePipe.send_only); an admin agent only adds an
-//! agent that isn't one of the pipe's to it this way, or takes one that only
-//! sends out, never touching members that read it. Each change it makes is
-//! kept in `pipe_member_changes` for Needs you's history.
+//! Members that only send: an admin agent such as Rivet asks the person,
+//! on the same card as adding agents, to let an agent send to a pipe they
+//! approved without reading it, or stops one at once, with pipes_sender
+//! (`extensions::pipes`). The person chooses the same in the pipe's
+//! settings (UpdatePipe.send_only); an admin agent only asks for an agent
+//! that isn't one of the pipe's yet, or takes one that only sends out,
+//! never touching members that read it. Each one it stops is kept in
+//! `pipe_member_changes` for Needs you's history; one let send shows there
+//! as the card the person approved.
 
 use std::sync::Arc;
 
@@ -80,11 +82,36 @@ pub(crate) fn between(db: &rusqlite::Connection, since: i64, before: i64, limit:
         .collect()
 }
 
-/// `by` (an admin agent, checked by its caller) lets `agent` only send to
-/// the pipe (`send`), or stops it: the pipe must be one the person
-/// approved and not closed. Only an agent that isn't one of the pipe's is
-/// added, and only one that only sends is taken out. What it says it did.
-pub(crate) fn set(factory: &Arc<Factory>, by: &str, pipe: &str, agent: &str, send: bool) -> Result<String, String> {
+/// Whether `agent` can join the pipe only sending, as an admin agent asks
+/// the person to let it (pipes_sender): the pipe must be one the person
+/// approved and not closed, and the agent not one of its agents yet. The
+/// pipe, and how it names the agent.
+pub(crate) fn can_join(factory: &Arc<Factory>, pipe: &str, agent: &str) -> Result<(Record, String), String> {
+    let record = open(factory, pipe)?;
+    let name = factory.lock().config.agent(agent).map(|agent| agent.name.clone()).ok_or_else(|| format!("There's no agent \"{agent}\"."))?;
+    let pipe_called = called(&record);
+    if record.sends_only(agent) {
+        return Err(format!("{name} already only sends to {pipe_called}."));
+    }
+    if record.members.iter().any(|id| id == agent) {
+        return Err(format!("{name} is already one of the agents of {pipe_called}, reading it: only the person changes that, in the pipe's settings."));
+    }
+    // Any agent but a curator, in the pipe's project or not.
+    checked_members_sending(factory, &record, &[agent.to_owned()], &[agent.to_owned()]).map_err(|error| refused(&error))?;
+    // One that reads another pipe uses no other.
+    let members = [agent.to_owned()];
+    let roles = super::sealed::Roles { members: &members, lead: "", bound: "" };
+    super::sealed::check(factory, pipe, &roles).map_err(|error| refused(&error))?;
+    // Joining would lift a limit kept after a pipe, which only the person
+    // does, in that pipe's settings.
+    if factory.pipes.quarantined(agent) {
+        return Err(format!("{name} is still limited after a pipe: only the person lets it go, in that pipe's settings."));
+    }
+    Ok((record, name))
+}
+
+/// The pipe, when it's one the person approved and not closed.
+fn open(factory: &Factory, pipe: &str) -> Result<Record, String> {
     let record = factory.pipes.get(pipe).ok_or_else(|| "That pipe is gone.".to_owned())?;
     if !record.approved || record.state == State::Closed || !record.granted() {
         return Err(format!(
@@ -92,39 +119,30 @@ pub(crate) fn set(factory: &Arc<Factory>, by: &str, pipe: &str, agent: &str, sen
             label(&record).trim_start_matches("pipe ")
         ));
     }
+    Ok(record)
+}
+
+/// `by` (an admin agent, checked by its caller) stops `agent` sending to
+/// the pipe, at once: a narrowing. Only an agent that only sends is taken
+/// out. What it says it did.
+pub(crate) fn stop(factory: &Arc<Factory>, by: &str, pipe: &str, agent: &str) -> Result<String, String> {
+    let record = open(factory, pipe)?;
     let (name, by_name) = {
         let inner = factory.lock();
         let name = inner.config.agent(agent).map(|agent| agent.name.clone()).ok_or_else(|| format!("There's no agent \"{agent}\"."))?;
         let by_name = inner.config.agent(by).map_or_else(|| by.to_owned(), |agent| agent.name.clone());
         (name, by_name)
     };
-    if send {
-        // Any agent but a curator, in the pipe's project or not.
-        checked_members_sending(factory, &record, &[agent.to_owned()], &[agent.to_owned()]).map_err(|error| refused(&error))?;
-        // One that reads another pipe uses no other.
-        let members = [agent.to_owned()];
-        let roles = super::sealed::Roles { members: &members, lead: "", bound: "" };
-        super::sealed::check(factory, pipe, &roles).map_err(|error| refused(&error))?;
-    }
     let pipe_called = called(&record);
     // Checked again as it changes, so nothing in between slips past.
     let changed = change(factory, pipe, |record| {
         let member = record.members.iter().any(|id| id == agent);
-        match (send, member, record.sends_only(agent)) {
-            (true, true, true) => Err(format!("{name} already only sends to {pipe_called}.")),
-            (true, true, false) => Err(format!(
-                "{name} is already one of the agents of {pipe_called}, reading it: only the person changes that, in the pipe's settings."
-            )),
-            (true, false, _) => {
-                record.members.push(agent.to_owned());
-                record.send_only.push(agent.to_owned());
-                Ok(())
-            }
-            (false, false, _) => Err(format!("{name} isn't one of the agents of {pipe_called}.")),
-            (false, true, false) => {
+        match (member, record.sends_only(agent)) {
+            (false, _) => Err(format!("{name} isn't one of the agents of {pipe_called}.")),
+            (true, false) => {
                 Err(format!("{name} reads {pipe_called}, so it doesn't only send: only the person takes it out, in the pipe's settings."))
             }
-            (false, true, true) => {
+            (true, true) => {
                 record.members.retain(|id| id != agent);
                 record.send_only.retain(|id| id != agent);
                 Ok(())
@@ -136,24 +154,18 @@ pub(crate) fn set(factory: &Arc<Factory>, by: &str, pipe: &str, agent: &str, sen
         Some(Err(error)) => return Err(error),
         Some(Ok(())) => {}
     }
-    let now = now_ms();
     if let Err(error) = factory.store.db().execute(
-        "INSERT INTO pipe_member_changes (pipe, agent, by, sends, at) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![pipe, agent, by, send, now],
+        "INSERT INTO pipe_member_changes (pipe, agent, by, sends, at) VALUES (?1, ?2, ?3, 0, ?4)",
+        params![pipe, agent, by, now_ms()],
     ) {
         tracing::error!(pipe, agent, %error, "could not keep a change of who sends to a pipe");
     }
-    line(factory, pipe, format!("{}.", sentence(&by_name, &name, agent == by, send)));
+    line(factory, pipe, format!("{}.", sentence(&by_name, &name, agent == by, false)));
     factory.broadcast_workspace(&factory.lock());
-    Ok(match (send, agent == by) {
-        (true, true) => format!(
-            "You now only send to {pipe_called}, with pipe_send (through extension_call until your conversation is next summarized or cleared): you can't read it, and you aren't told what the other side says. The person sees this in Needs you's history."
-        ),
-        (true, false) => format!(
-            "{name} now only sends to {pipe_called}: it can't read it, and isn't told what the other side says. It's told it can send. The person sees this in Needs you's history."
-        ),
-        (false, true) => format!("You no longer send to {pipe_called}. The person sees this in Needs you's history."),
-        (false, false) => format!("{name} no longer sends to {pipe_called}. The person sees this in Needs you's history."),
+    Ok(if agent == by {
+        format!("You no longer send to {pipe_called}. The person sees this in Needs you's history.")
+    } else {
+        format!("{name} no longer sends to {pipe_called}. The person sees this in Needs you's history.")
     })
 }
 

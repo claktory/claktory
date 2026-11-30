@@ -1,11 +1,15 @@
 #include "win32_window.h"
 
 #include <dwmapi.h>
+#include <windowsx.h>
 #include <cwchar>
+#include <optional>
 #include <flutter_windows.h>
 
 #include "flavor.h"
 #include "resource.h"
+#include "title_bar.h"
+#include "utils.h"
 #include "window_placement.h"
 
 namespace {
@@ -69,6 +73,9 @@ void EnableFullDpiSupportIfAvailable(HWND hwnd) {
   }
   FreeLibrary(user32_module);
 }
+
+// The view's own window procedure, before ViewProc took its place.
+WNDPROC g_view_proc = nullptr;
 
 }  // namespace
 
@@ -156,6 +163,13 @@ bool Win32Window::Create(const std::wstring& title,
   }
 
   UpdateTheme(window);
+  integrated_ = title_bar::Wanted();
+  if (integrated_) {
+    // Its client area worked out again, without Windows' own title bar.
+    SetWindowPos(window, nullptr, 0, 0, 0, 0,
+                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+                     SWP_NOACTIVATE);
+  }
 
   return OnCreate();
 }
@@ -190,6 +204,83 @@ Win32Window::MessageHandler(HWND hwnd,
                             UINT const message,
                             WPARAM const wparam,
                             LPARAM const lparam) noexcept {
+  if (integrated_) {
+    switch (message) {
+      case WM_NCCALCSIZE:
+        if (wparam) {
+          auto params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
+          RECT proposed = params->rgrc[0];
+          DefWindowProc(hwnd, message, wparam, lparam);
+          title_bar::FitClient(hwnd, params, proposed);
+          return 0;
+        }
+        break;
+      case WM_NCHITTEST: {
+        LRESULT hit = DefWindowProc(hwnd, message, wparam, lparam);
+        if (hit != HTCLIENT) return hit;
+        return title_bar::HitTestAnswer(
+            CaptionHitAt(POINT{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)}));
+      }
+      // The caption buttons are the app's to draw, so Windows doesn't draw
+      // its own over them: their hover, press and click are kept here and
+      // told to the app.
+      case WM_NCMOUSEMOVE: {
+        auto over = title_bar::ButtonOfAnswer(wparam);
+        if (!tracking_caption_) {
+          TRACKMOUSEEVENT track{sizeof(TRACKMOUSEEVENT),
+                                TME_LEAVE | TME_NONCLIENT, hwnd, 0};
+          tracking_caption_ = TrackMouseEvent(&track) != FALSE;
+        }
+        if (caption_pointer_.Move(over)) OnCaptionChanged();
+        // Windows' own handling goes on: Snap Layouts opens from it.
+        break;
+      }
+      case WM_NCMOUSELEAVE:
+        tracking_caption_ = false;
+        if (caption_pointer_.Leave()) OnCaptionChanged();
+        break;
+      case WM_NCLBUTTONDOWN:
+      case WM_NCLBUTTONDBLCLK:
+        if (auto over = title_bar::ButtonOfAnswer(wparam)) {
+          if (caption_pointer_.Press(over)) OnCaptionChanged();
+          return 0;
+        }
+        break;
+      case WM_NCLBUTTONUP:
+        if (auto over = title_bar::ButtonOfAnswer(wparam)) {
+          std::optional<claktory::CaptionButton> act =
+              caption_pointer_.Release(over);
+          OnCaptionChanged();
+          if (act) PressCaptionButton(*act);
+          return 0;
+        }
+        break;
+      case WM_NCRBUTTONDOWN:
+      case WM_NCRBUTTONUP:
+        if (title_bar::ButtonOfAnswer(wparam)) return 0;
+        break;
+      // Windows' own keyboard menu would leave the window in its menu mode
+      // after Esc, with no title bar to show it: keys go to a menu no one
+      // sees, and Minimize and Close asked for meanwhile are dropped. Alt+Space
+      // opens the same menu the band's right-click does, which Esc closes
+      // fully; Alt or F10 alone has no menu bar to go to.
+      case WM_SYSCOMMAND:
+        if ((wparam & 0xFFF0) == SC_KEYMENU) {
+          if (lparam == ' ') {
+            Log("window menu asked for from the keyboard");
+            RECT frame{};
+            ::GetWindowRect(hwnd, &frame);
+            UINT dpi = ::GetDpiForWindow(hwnd);
+            ShowSystemMenu(POINT{
+                frame.left + ::GetSystemMetricsForDpi(SM_CXFRAME, dpi),
+                frame.top + ::GetSystemMetricsForDpi(SM_CYCAPTION, dpi)});
+            return 0;
+          }
+          if (lparam == 0) return 0;
+        }
+        break;
+    }
+  }
   switch (message) {
     case WM_DESTROY:
       SaveWindowPlacement(hwnd);
@@ -256,10 +347,15 @@ Win32Window::MessageHandler(HWND hwnd,
         MoveWindow(child_content_, rect.left, rect.top, rect.right - rect.left,
                    rect.bottom - rect.top, TRUE);
       }
+      // Maximize shows as Restore, and back.
+      if (integrated_) OnCaptionChanged();
       return 0;
     }
 
     case WM_ACTIVATE:
+      active_ = LOWORD(wparam) != WA_INACTIVE;
+      // The caption buttons dim while another window is in front.
+      if (integrated_) OnCaptionChanged();
       if (child_content_ != nullptr) {
         SetFocus(child_content_);
       }
@@ -297,8 +393,81 @@ void Win32Window::SetChildContent(HWND content) {
 
   MoveWindow(content, frame.left, frame.top, frame.right - frame.left,
              frame.bottom - frame.top, true);
+  if (integrated_) {
+    g_view_proc = reinterpret_cast<WNDPROC>(SetWindowLongPtr(
+        content, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(ViewProc)));
+  }
 
   SetFocus(child_content_);
+}
+
+// static
+LRESULT CALLBACK Win32Window::ViewProc(HWND view, UINT message, WPARAM wparam,
+                                       LPARAM lparam) {
+  // With the title bar drawn in, the view lets the top edge and the caption
+  // buttons through to the window, which answers Windows for them.
+  if (message == WM_NCHITTEST) {
+    Win32Window* that = GetThisFromHandle(::GetParent(view));
+    if (that != nullptr &&
+        that->CaptionHitAt(POINT{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)}) !=
+            claktory::CaptionHit::kClient) {
+      return HTTRANSPARENT;
+    }
+  }
+  return ::CallWindowProc(g_view_proc, view, message, wparam, lparam);
+}
+
+claktory::CaptionHit Win32Window::CaptionHitAt(POINT screen) {
+  ::ScreenToClient(window_handle_, &screen);
+  RECT client = GetClientArea();
+  return claktory::HitInClient(screen.x, screen.y, client.right - client.left,
+                               title_bar::TopEdge(window_handle_),
+                               caption_buttons_);
+}
+
+void Win32Window::SetCaptionButtons(
+    std::optional<claktory::CaptionButtons> buttons) {
+  caption_buttons_ = buttons;
+}
+
+bool Win32Window::maximized() { return IsZoomed(window_handle_) != FALSE; }
+
+void Win32Window::ShowSystemMenu(POINT screen) {
+  HMENU menu = GetSystemMenu(window_handle_, FALSE);
+  if (menu == nullptr) return;
+  // As Windows sets it for its own title bar: what the window can do now.
+  bool zoomed = maximized();
+  auto enable = [menu](UINT command, bool on) {
+    EnableMenuItem(menu, command, MF_BYCOMMAND | (on ? MF_ENABLED : MF_GRAYED));
+  };
+  enable(SC_RESTORE, zoomed);
+  enable(SC_MOVE, !zoomed);
+  enable(SC_SIZE, !zoomed);
+  enable(SC_MINIMIZE, true);
+  enable(SC_MAXIMIZE, !zoomed);
+  enable(SC_CLOSE, true);
+  SetMenuDefaultItem(menu, zoomed ? SC_RESTORE : SC_MAXIMIZE, FALSE);
+  UINT chosen = static_cast<UINT>(TrackPopupMenu(
+      menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, screen.x, screen.y,
+      0, window_handle_, nullptr));
+  if (chosen != 0) {
+    PostMessage(window_handle_, WM_SYSCOMMAND, chosen, 0);
+  }
+}
+
+void Win32Window::PressCaptionButton(claktory::CaptionButton button) {
+  switch (button) {
+    case claktory::CaptionButton::kMinimize:
+      PostMessage(window_handle_, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+      break;
+    case claktory::CaptionButton::kMaximize:
+      PostMessage(window_handle_, WM_SYSCOMMAND,
+                  maximized() ? SC_RESTORE : SC_MAXIMIZE, 0);
+      break;
+    case claktory::CaptionButton::kClose:
+      PostMessage(window_handle_, WM_SYSCOMMAND, SC_CLOSE, 0);
+      break;
+  }
 }
 
 RECT Win32Window::GetClientArea() {

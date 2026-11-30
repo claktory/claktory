@@ -74,6 +74,10 @@ serve options:
   --review-only           a service for the store reviewers alone: every email
                           but a --review-account's is refused at sign-in
                           (403 review_only), so nobody else can use it
+  --web-approval          the account page's Delete account and Remove wait for
+                          approval on one of the account's devices, once it
+                          has one that may approve; turn on once the apps
+                          show these requests
 
 init-secrets writes new keys to FILE (never over one): back up its k_share and
 signing_key offline.
@@ -219,7 +223,7 @@ fn serve(args: &[String]) -> Result<(), String> {
             "--review-account",
             "--review-claktory-key",
         ],
-        &["--trust-proxy", "--review-only"],
+        &["--trust-proxy", "--review-only", "--web-approval"],
     )?;
     let db = PathBuf::from(options.required("--db")?);
     let secrets = Secrets::load(&PathBuf::from(options.required("--secrets")?))?;
@@ -266,6 +270,7 @@ fn serve(args: &[String]) -> Result<(), String> {
         tracing::info!("review accounts: {} on", config.review_accounts.len());
     }
     config.review_only = options.flag("--review-only");
+    config.web_approval = options.flag("--web-approval");
     if config.review_only {
         // Its accounts are the reviewers': none reads as Claktory's staff.
         if !config.vouched_claktory_emails.is_empty() {

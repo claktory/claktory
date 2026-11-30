@@ -89,6 +89,12 @@ script=$(cat <<PS
 New-Item -ItemType Directory -Force '$CHECK_ROOT\\tmp' | Out-Null
 \$env:TEMP = '$CHECK_ROOT\\tmp'; \$env:TMP = '$CHECK_ROOT\\tmp'
 \$env:Path = @('$CARGO_ROOT\\cargo\\bin', "\$env:ProgramFiles\\Git\\cmd", \$system, [Environment]::GetFolderPath('Windows')) -join ';'
+# Crates built from C sources with CMake (libopus for factoryd's audio):
+# Visual Studio's own, as the release build uses.
+\$vswhere = "\${env:ProgramFiles(x86)}\\Microsoft Visual Studio\\Installer\\vswhere.exe"
+\$vs = & \$vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+\$cmake = Join-Path \$vs 'Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\CMake\\bin\\cmake.exe'
+if (Test-Path \$cmake) { \$env:CMAKE = \$cmake }
 & "\$system\\tar.exe" -xmzf '$CHECK_ROOT\\in\\$STAMP.tar.gz' -C '$SRC'
 if (\$LASTEXITCODE -ne 0) { Write-Output 'the source did not unpack'; exit 1 }
 Remove-Item -Force '$CHECK_ROOT\\in\\$STAMP.tar.gz'

@@ -13,6 +13,8 @@
   const ERRAND = false;
 
   const ELEMENTS_LIMIT = 200;
+  // How many controls the page marks as none a read looks for (`clickables`).
+  const CLICKABLES_LIMIT = 100;
   // An errand's pictures: how many are listed, and the smallest side of one.
   const IMAGES_LISTED = 20;
   const IMAGE_SMALLEST = 48;
@@ -72,13 +74,42 @@
 
   function visible(el) {
     if (!(el instanceof Element)) return false;
-    if (el.closest('[aria-hidden=true],[hidden],[inert]')) return false;
+    if (el.closest('[hidden],[inert]')) return false;
     if (el.checkVisibility && !el.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})) return false;
     const r = el.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) return false;
     // Pushed off the page (left: -9999px and the like): not visible.
     const left = r.right + scrollX, top = r.bottom + scrollY;
-    return left > 0 && top > 0 && r.left + scrollX < document.documentElement.scrollWidth;
+    if (!(left > 0 && top > 0 && r.left + scrollX < document.documentElement.scrollWidth)) return false;
+    // Hidden from screen readers but drawn (a menu in the layer a dialog
+    // hides, say): visible where it's on top, as a person sees it, never
+    // where something covers it (the page behind the dialog).
+    return !el.closest('[aria-hidden=true]') || drawnOnTop(el, r);
+  }
+
+  // Whether `el` is in a part of the page hidden from screen readers alone:
+  // still drawn, unless it hides itself otherwise.
+  const unvoiced = (el) => !!el.closest('[aria-hidden=true]') && !el.closest('[hidden],[inert]');
+
+  // Whether nothing covers `el` (its box `r`) at its middle on the screen:
+  // what's there is it, inside it, or the box it's drawn in.
+  function drawnOnTop(el, r) {
+    if (!inViewport(r)) return false;
+    const x = Math.min(Math.max(r.left + r.width / 2, 0), innerWidth - 1), y = Math.min(Math.max(r.top + r.height / 2, 0), innerHeight - 1);
+    const top = fromPoint(x, y);
+    if (!top || top === document.body || top === document.documentElement) return false;
+    return inside(el, top) || inside(top, el);
+  }
+
+  // Hidden by visibility alone, an element still lays out what's in it,
+  // and each child may show again (visibility: visible), as a layer's
+  // host hides itself and shows the dialog in it: its children are judged
+  // one by one.
+  function seeThrough(el) {
+    if (el.closest('[hidden],[inert]')) return false;
+    const visibility = getComputedStyle(el).visibility;
+    if (visibility !== 'hidden' && visibility !== 'collapse') return false;
+    return !el.checkVisibility || el.checkVisibility({checkOpacity: true});
   }
 
   /** A wrapper with no box of its own that shows what's in it: display:
@@ -86,7 +117,7 @@
    *  show. Its children are judged one by one. One that clips them, or is
    *  hidden, hides them. */
   function boxless(el) {
-    if (el.closest('[aria-hidden=true],[hidden],[inert]')) return false;
+    if (el.closest('[hidden],[inert]')) return false;
     const style = getComputedStyle(el);
     // It has no box, so checkVisibility says no: what's in it is judged.
     if (style.display === 'contents') return true;
@@ -528,6 +559,37 @@
   // Fields that make an overlay the person's: sign-in, payment, a code.
   const personal = (root) => deepQuery('input,textarea,[contenteditable]', root.shadowRoot || root).some((field) => sensitive(field));
 
+  // A control the page marks as none, which a person still sees as one and
+  // clicks (a menu's item made of a plain box, say): the outermost box the
+  // mouse shows a pointer over, or one the keyboard reaches (tabindex 0 or
+  // more), with a name, inside no control the read lists and holding none
+  // that shows. At most CLICKABLES_LIMIT, until the read is `overdue`.
+  function clickables(overdue) {
+    const found = [];
+    const all = errand() ? deepQuery('*') : document.querySelectorAll('*');
+    let seen = 0;
+    for (const el of all) {
+      if (found.length >= CLICKABLES_LIMIT || (++seen % 500 === 0 && overdue())) break;
+      if (el === document.body || el === document.documentElement || el.matches(INTERACTIVE)) continue;
+      if (!(el.hasAttribute('tabindex') && el.tabIndex >= 0)) {
+        if (getComputedStyle(el).cursor !== 'pointer') continue;
+        const parent = parentOf(el);
+        if (parent && parent !== document.body && getComputedStyle(parent).cursor === 'pointer') continue;
+      }
+      if (!rawName(el).trim() || !visible(el) || listedAround(el)) continue;
+      if (Array.from(errand() ? deepQuery(INTERACTIVE, el) : el.querySelectorAll(INTERACTIVE)).some((inner) => visible(face(inner)) && listable(inner))) continue;
+      found.push(el);
+    }
+    return found;
+  }
+  // Whether the read lists `el` when it shows: a label only for a file input.
+  const listable = (el) => el.tagName !== 'LABEL' || fileLabel(el);
+  // Whether a control the read lists holds `el`.
+  function listedAround(el) {
+    for (let e = parentOf(el); e && e !== document.body; e = parentOf(e)) if (e.matches(INTERACTIVE) && listable(e)) return true;
+    return false;
+  }
+
   // The visible page, bounded: `limit` bytes of text at most, and the whole
   // answer within `budget` bytes of JSON. Interactive elements first (up to
   // 200, in half the budget), then the text in reading order, by walking the
@@ -558,14 +620,14 @@
     // An errand lists what covers the page first, then what's on screen,
     // then the rest: a cookie notice at a long page's end is never cut.
     const covering = errand() ? overlays() : [];
-    let candidates = document.querySelectorAll(INTERACTIVE);
+    let candidates = [...document.querySelectorAll(INTERACTIVE), ...clickables(overdue)];
     if (errand()) {
       const rank = (el) => {
         const over = covering.findIndex((o) => inside(o.root, el));
         if (over >= 0) return over;
         return inViewport(face(el).getBoundingClientRect()) ? 100 : 200;
       };
-      candidates = deepQuery(INTERACTIVE).map((el, at) => [rank(el), at, el]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map((entry) => entry[2]);
+      candidates = [...deepQuery(INTERACTIVE), ...clickables(overdue)].map((el, at) => [rank(el), at, el]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map((entry) => entry[2]);
     }
     for (const el of candidates) {
       if (elements.length && elements.length % 50 === 0 && overdue()) break;
@@ -662,11 +724,15 @@
           if (blocks.includes(node) || pastCutoff(node)) return NodeFilter.FILTER_REJECT;
           if (node.shadowRoot && !errand()) notes.open_shadow_roots++;
           else if (node instanceof HTMLElement && chrome.dom && chrome.dom.openOrClosedShadowRoot(node)) notes.closed_shadow_roots++;
-          if (!visible(node)) return boxless(node) ? NodeFilter.FILTER_SKIP : NodeFilter.FILTER_REJECT;
+          // Under a layer hidden from screen readers, what's drawn on top
+          // may be inside what's covered: it's looked for.
+          if (!visible(node)) return boxless(node) || unvoiced(node) || seeThrough(node) ? NodeFilter.FILTER_SKIP : NodeFilter.FILTER_REJECT;
           // What's typed into an editable region is a value: never read.
           if (node.isContentEditable && node.getAttribute('contenteditable') !== null) return NodeFilter.FILTER_REJECT;
           return NodeFilter.FILTER_SKIP;
         }
+        const parent = node.parentElement;
+        if (parent && (unvoiced(parent) || seeThrough(parent)) && !visible(parent)) return NodeFilter.FILTER_REJECT;
         return NodeFilter.FILTER_ACCEPT;
       },
     });
@@ -909,14 +975,35 @@
     const t = check(id);
     if (t.error) return t;
     const r = face(t.el).getBoundingClientRect();
-    const answer = {left: r.left, top: r.top, width: r.width, height: r.height, view_width: innerWidth, view_height: innerHeight};
+    const answer = {left: r.left, top: r.top, width: r.width, height: r.height, view_width: innerWidth, view_height: innerHeight, selects: selectsOnDrag(face(t.el))};
     if (fillable(t.el)) {
       t.kept.before = valueOf(t.el) || '';
       answer.field = t.el instanceof HTMLInputElement ? 'input' : t.el instanceof HTMLTextAreaElement ? 'textarea' : 'editable';
       answer.holds_text = t.kept.before !== '';
       answer.focused = focusedOn(t.el);
+      answer.prose = takesProse(t.el);
     } else if (t.el instanceof HTMLSelectElement) answer.field = 'select';
     return answer;
+  }
+
+  // Whether a field takes words someone writes, where a slip taken back
+  // leaves what was meant: never a field for a value (an email, a number,
+  // a code, a name the page fills in) or one that stops at a length.
+  function takesProse(el) {
+    if (el instanceof HTMLInputElement && el.type !== 'text' && el.type !== 'search') return false;
+    if ((el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) && el.maxLength >= 0) return false;
+    const autocomplete = (el.getAttribute('autocomplete') || '').trim().toLowerCase();
+    if (autocomplete !== '' && autocomplete !== 'on' && autocomplete !== 'off') return false;
+    const mode = (el.getAttribute('inputmode') || '').toLowerCase();
+    return mode === '' || mode === 'text' || mode === 'search';
+  }
+
+  // Whether a hand moving as it presses `el` would select its words (a
+  // label, a box of text), so a label wouldn't tick its box: never in a
+  // button, a link or a form control.
+  function selectsOnDrag(el) {
+    if (el.closest('button,a[href],input,textarea,select,[contenteditable]')) return false;
+    return getComputedStyle(el).userSelect !== 'none';
   }
 
   // The target is what's at (x, y), now: checked right before the press.
@@ -1018,7 +1105,7 @@
     const active = document.activeElement;
     const holdsBox = !!box && !!active && (active === box || active.contains(box));
     const onFocused = !!active && active !== document.body && active !== document.documentElement && !holdsBox && (active === top || active.contains(top));
-    return !!top && !top.closest(UNWHEELED) && !onFocused && (box ? scroller(top) === box : pageScrolls(top));
+    return !!top && !top.closest(UNWHEELED) && !onFocused && (box ? scrollerAt(top) === box : pageScrolls(top));
   }
 
   // A box that scrolls on its own, up and down.
@@ -1029,6 +1116,11 @@
   function scroller(el) {
     for (let e = parentOf(el); e && e !== document.body && e !== document.documentElement; e = parentOf(e)) if (scrollsItself(e)) return e;
     return null;
+  }
+  // The box a wheel over `el` turns: `el` itself when it scrolls (over its
+  // padding, or between what it holds), else the box around it.
+  function scrollerAt(el) {
+    return el !== document.body && el !== document.documentElement && el instanceof Element && scrollsItself(el) ? el : scroller(el);
   }
   const DIALOGS = '[role=dialog],[role=alertdialog],[aria-modal=true],dialog[open]';
   // What a person's wheel turns instead of the page: with a dialog open,
@@ -1041,7 +1133,7 @@
     for (let i = 1; i < 8; i++) {
       for (let j = 1; j < 8; j++) {
         const top = deepFromPoint(innerWidth * i / 8, innerHeight * j / 8);
-        const box = top && scroller(top);
+        const box = top && scrollerAt(top);
         if (box && (!dialog || box.closest(DIALOGS) || (box.matches && box.matches(DIALOGS)))) hits.set(box, (hits.get(box) || 0) + 1);
       }
     }
@@ -1088,13 +1180,15 @@
     return {by: Math.round(y - innerHeight / 2)};
   }
 
-  function wheelSpot(x, y) {
+  function wheelSpot(x, y, stay) {
     const box = turnsInstead();
     const where = box
       ? {scroll_y: Math.round(box.scrollTop), scroll_max: Math.max(0, Math.round(box.scrollHeight - box.clientHeight)), view_width: innerWidth, view_height: innerHeight}
       : {scroll_y: Math.round(scrollY), scroll_max: Math.max(0, Math.round(document.documentElement.scrollHeight - innerHeight)), view_width: innerWidth, view_height: innerHeight};
     const spot = spotIn(box, x, y);
     if (spot) return Object.assign(where, spot);
+    // Partway through a scroll: how far it got, with nowhere left to turn.
+    if (stay) return Object.assign(where, {nowhere: true});
     return {error: 'unsupported_target', why: 'nowhere on the page turns its own scroll without touching a field, a list or a frame: the person scrolls it'};
   }
 
@@ -1228,7 +1322,7 @@
     if (cmd.op === 'focused' && typeof cmd.target === 'string') return focused(cmd.target, cmd.frame === true);
     if (cmd.op === 'typed' && typeof cmd.target === 'string' && typeof cmd.text === 'string') return typed(cmd.target, cmd.text);
     if (cmd.op === 'choice' && typeof cmd.target === 'string' && typeof cmd.text === 'string') return listChoice(cmd.target, cmd.text);
-    if (cmd.op === 'wheel_spot') return wheelSpot(cmd.x, cmd.y);
+    if (cmd.op === 'wheel_spot') return wheelSpot(cmd.x, cmd.y, cmd.stay === true);
     if (cmd.op === 'clear_spot' && typeof cmd.target === 'string') return clearSpot(cmd.target);
     if (cmd.op === 'tab_link' && typeof cmd.target === 'string') {
       const found = known(cmd.target);

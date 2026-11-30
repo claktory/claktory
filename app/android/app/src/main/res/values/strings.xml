@@ -15,4 +15,11 @@
     <string name="channel_replies">Replies</string>
     <string name="channel_tests">Tests</string>
     <string name="channel_other">Other</string>
+    <!-- A sound file playing, in the media controls and on the lock screen
+         (SoundSession.kt), and its category in Android's Settings. -->
+    <string name="channel_sound">Sound files</string>
+    <string name="sound_play">Play</string>
+    <string name="sound_pause">Pause</string>
+    <string name="sound_back">Back 15 seconds</string>
+    <string name="sound_forward">Forward 15 seconds</string>
 </resources>

@@ -1122,6 +1122,7 @@ class _VoiceSettingsState extends State<VoiceSettings> with SettingRequests {
       children: [
         SettingRow(
           label: 'Speech model',
+          anchor: 'speech-model',
           top: true,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,

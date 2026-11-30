@@ -1,0 +1,17 @@
+id = "member"
+name = "Organization"
+version = "0.1.0"
+world = "claktory:app@1.2"
+publisher = "claktory"
+description = "What your organization set on this Claktory: who's in it, its pipes, providers, updates and what it shares."
+icon = "network"
+storage_mb = 1
+memory_mb = 16
+
+[org]
+role = "member"
+pieces = []
+
+[[views]]
+id = "main"
+title = "Organization"

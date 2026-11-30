@@ -717,12 +717,21 @@ impl Page {
     }
 
     /// Reads the page: at most `limit` bytes of its text, and its elements,
-    /// agreement checkboxes marked as the person's.
+    /// agreement checkboxes marked as the person's. A page with nothing
+    /// to read yet (a site's script draws it after it loads) is read again
+    /// as it draws, for up to `DRAWING`.
     pub(crate) async fn read(&self, limit: usize) -> Result<Answer, (String, String)> {
         let limit = limit.clamp(1, schema::TEXT_MAX);
-        let (context, document, _) = self.world().await.map_err(gone)?;
-        let json = self.ask(context, json!({"op": "read", "limit": limit, "budget": schema::RESULT_MAX - 1024})).await?;
-        let mut value: Value = serde_json::from_str(&json).map_err(|_| unreadable())?;
+        let began = Instant::now();
+        let (document, mut value) = loop {
+            let (context, document, _) = self.world().await.map_err(gone)?;
+            let json = self.ask(context, json!({"op": "read", "limit": limit, "budget": schema::RESULT_MAX - 1024})).await?;
+            let value: Value = serde_json::from_str(&json).map_err(|_| unreadable())?;
+            if value["unsupported_page"] != NOTHING_YET || began.elapsed() >= DRAWING {
+                break (document, value);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
         if value.get("error").is_none() {
             value["document"] = Value::String(document.clone());
         }
@@ -745,23 +754,27 @@ impl Page {
     pub(crate) async fn scroll(&self, hand: &mut Hand<'_>, direction: schema::Direction, pages: u8) -> Result<Answer, (String, String)> {
         let op = Op::Scroll { direction, pages: pages.clamp(1, 3) };
         let sign = if direction == schema::Direction::Up { -1.0 } else { 1.0 };
-        let mut spot = self.errand_op(json!({"op": "wheel_spot"})).await?;
+        let mut spot = self.wheel_start(hand).await?;
         let view = (number(&spot, "view_width")?, number(&spot, "view_height")?);
         let mut at = (number(&spot, "x")?, number(&spot, "y")?);
-        self.move_to(hand, at, view, 200.0).await?;
-        for (n, bout) in pace::bouts(hand.rng, view.1, pages.clamp(1, 3)).into_iter().enumerate() {
+        if *hand.pointer != Some(at) {
+            self.move_to(hand, at, view, 200.0).await?;
+        }
+        for (n, bout) in pace::bouts(hand.rng, pace::Wheel::HERE, view.1, pages.clamp(1, 3)).into_iter().enumerate() {
             if n > 0 {
-                let pause = pace::between_bouts(hand.rng);
+                let (pause, drift) = pace::between_bouts(hand.rng);
                 let end = Instant::now() + pause;
-                if let Some(shift) = pace::shift(hand.rng, pause) {
-                    hand.wait_until(Instant::now() + shift.after).await?;
-                    let from = pace::pixel(at, view);
-                    let to = pace::pixel((from.0 + shift.by.0, from.1 + shift.by.1), view);
-                    self.glide(hand, from, to, DRIFT_WIDTH, view, shift.took).await?;
-                    at = to;
+                if let Some(drift) = drift {
+                    hand.wait_until(Instant::now() + drift.after).await?;
+                    at = self.wander(hand, at, &drift.legs, view).await?;
                 }
                 hand.wait_until(end).await?;
-                spot = self.errand_op(json!({"op": "wheel_spot", "x": at.0, "y": at.1})).await?;
+                // Nowhere left to turn it (what the box shows now is all
+                // fields): the scroll ends where it got to.
+                spot = self.errand_op(json!({"op": "wheel_spot", "x": at.0, "y": at.1, "stay": true})).await?;
+                if spot["nowhere"] == true {
+                    break;
+                }
                 let now = (number(&spot, "x")?, number(&spot, "y")?);
                 if now != at {
                     self.move_to(hand, now, view, 200.0).await?;
@@ -773,18 +786,47 @@ impl Page {
                 break;
             }
             let mut next = Instant::now();
-            for gap in bout {
-                next += gap;
+            for notch in bout {
+                if let Some(by) = notch.nudge {
+                    hand.wait_until(next + notch.wait / 4).await?;
+                    let to = pace::place(pace::Pointer::HERE, (at.0 + by.0, at.1 + by.1), view);
+                    if (to.0 - at.0).hypot(to.1 - at.1) >= 1.0 {
+                        self.glide(hand, at, to, DRIFT_WIDTH, view, notch.wait / 2).await?;
+                        at = to;
+                    }
+                }
+                next += notch.wait;
                 hand.wait_until(next).await?;
-                let wheel = json!({"type": "mouseWheel", "x": at.0, "y": at.1, "deltaX": 0, "deltaY": sign * pace::NOTCH, "pointerType": "mouse"});
+                let wheel = json!({"type": "mouseWheel", "x": at.0, "y": at.1, "deltaX": 0, "deltaY": sign * notch.by, "pointerType": "mouse"});
                 self.call("Input.dispatchMouseEvent", wheel).await.map_err(gone)?;
             }
         }
-        let pause = pace::between_bouts(hand.rng);
+        let (pause, _) = pace::between_bouts(hand.rng);
         hand.wait_until(Instant::now() + pause).await?;
-        let spot = self.errand_op(json!({"op": "wheel_spot", "x": at.0, "y": at.1})).await?;
+        let spot = self.errand_op(json!({"op": "wheel_spot", "x": at.0, "y": at.1, "stay": true})).await?;
         let scrolled = json!({"scroll_y": number(&spot, "scroll_y")?});
         schema::answer(&op, &scrolled.to_string()).map_err(|_| unreadable())
+    }
+
+    /// Where a scroll starts: where the mouse is, when the wheel turns the
+    /// page there, as a hand already on it; else a place in the middle
+    /// third of the screen that turns it, a new one each time, so no spot
+    /// comes back scroll after scroll; else wherever the page turns.
+    async fn wheel_start(&self, hand: &mut Hand<'_>) -> Result<Value, (String, String)> {
+        let first = self.errand_op(json!({"op": "wheel_spot"})).await?;
+        let view = (number(&first, "view_width")?, number(&first, "view_height")?);
+        let mut tries: Vec<Point> = hand.pointer.iter().copied().collect();
+        for _ in 0..3 {
+            let middle = (view.0 * hand.rng.between(1.0 / 3.0, 2.0 / 3.0), view.1 * hand.rng.between(1.0 / 3.0, 2.0 / 3.0));
+            tries.push(pace::place(pace::Pointer::HERE, middle, view));
+        }
+        for at in tries {
+            let spot = self.errand_op(json!({"op": "wheel_spot", "x": at.0, "y": at.1})).await?;
+            if (number(&spot, "x")?, number(&spot, "y")?) == at {
+                return Ok(spot);
+            }
+        }
+        Ok(first)
     }
 
     /// Brings `target` of the page out from under what covers it (a sticky
@@ -796,8 +838,7 @@ impl Page {
         for _ in 0..2 {
             let clear = self.errand_op(json!({"op": "clear_spot", "target": target})).await?;
             let by = number(&clear, "by")?;
-            let notches = (by.abs() / pace::NOTCH).round() as u32;
-            if notches == 0 {
+            if by.abs() < pace::NEAR_ENOUGH {
                 return Ok(());
             }
             // In a box of its own (a dialog's form), the wheel turns over
@@ -810,15 +851,13 @@ impl Page {
             };
             self.move_to(hand, at, view, 200.0).await?;
             let mut next = Instant::now();
-            for n in 0..notches.min(64) {
-                if n > 0 {
-                    next += std::time::Duration::from_millis(u64::from(hand.rng.whole(25, 90)));
-                }
+            for notch in pace::spin_to(hand.rng, pace::Wheel::HERE, by.abs()) {
+                next += notch.wait;
                 hand.wait_until(next).await?;
-                let wheel = json!({"type": "mouseWheel", "x": at.0, "y": at.1, "deltaX": 0, "deltaY": by.signum() * pace::NOTCH, "pointerType": "mouse"});
+                let wheel = json!({"type": "mouseWheel", "x": at.0, "y": at.1, "deltaX": 0, "deltaY": by.signum() * notch.by, "pointerType": "mouse"});
                 self.call("Input.dispatchMouseEvent", wheel).await.map_err(gone)?;
             }
-            let pause = pace::between_bouts(hand.rng);
+            let (pause, _) = pace::between_bouts(hand.rng);
             hand.wait_until(Instant::now() + pause).await?;
         }
         Ok(())
@@ -1237,41 +1276,68 @@ impl Page {
             // Clicked into, as a person would, to take the keyboard.
             let at = self.point_in(hand, &spot, target).await?;
             self.press(hand, &spot, target, at).await?;
-            let pause = pace::hover(hand.rng);
+            let pause = pace::to_keys(hand.rng);
             hand.wait_until(Instant::now() + pause).await?;
             if self.focus_held(&place, target).await.is_err() {
                 return Err(("unsupported_target".to_owned(), "the field didn't take the keyboard when clicked: the person fills it".to_owned()));
             }
         }
-        let graphemes: Vec<&str> = text.graphemes(true).collect();
-        let of = graphemes.len();
+        let of = text.graphemes(true).count();
         let mut typist = pace::Typist::new(hand.person, hand.rng);
         let mut next = Instant::now();
         if aimed["holds_text"] == true {
             // Its text selected whole, to be typed over (or deleted).
             self.focus_held(&place, target).await?;
-            self.select_all().await.map_err(|error| failed_after(gone(error), 0, of))?;
             let held = pace::key_hold(hand.rng, hand.person);
-            next = Instant::now() + typist.gap(hand.rng, "", held);
-            if graphemes.is_empty() {
+            let lead = Duration::from_millis(u64::from(hand.rng.whole(25, 70)));
+            self.select_all(held, lead).await.map_err(|error| failed_after(gone(error), 0, of))?;
+            next = Instant::now() + typist.gap(hand.rng, "", None, held);
+            if of == 0 {
                 hand.wait_until(next).await?;
                 self.focus_held(&place, target).await?;
                 self.press_key("Backspace", "Backspace", 8, pace::key_hold(hand.rng, hand.person)).await.map_err(|error| failed_after(gone(error), 0, of))?;
             }
         }
-        for (done, grapheme) in graphemes.iter().enumerate() {
-            hand.wait_until(next).await.map_err(|failure| failed_after(failure, done, of))?;
-            self.focus_held(&place, target).await.map_err(|failure| failed_after(failure, done, of))?;
-            let held = pace::key_hold(hand.rng, hand.person);
-            let down = Instant::now();
-            let lead = Duration::from_millis(u64::from(hand.rng.whole(25, 70)));
-            let typed = if *grapheme == "\n" { self.line_break(held, lead).await } else { self.type_one(grapheme, held, lead).await };
-            if let Err(error) = typed {
-                let failure = ("outcome_unknown".to_owned(), format!("a key may not have gone through ({error})"));
+        let prose = aimed["prose"] == true && pace::reads_as_prose(text);
+        let strokes = pace::keystrokes(hand.rng, hand.person, &mut typist, text, prose);
+        let mut down: Vec<KeyDown> = Vec::new();
+        let mut done = 0;
+        let mut last: Option<Instant> = None;
+        for stroke in strokes {
+            if let Some(last) = last {
+                next = last + stroke.gap;
+            }
+            let (key, character) = match &stroke.press {
+                pace::Press::Char(c) if c == "\n" => (Some(keys::line_break()), c.as_str()),
+                pace::Press::Char(c) => (keys::stroke(c), c.as_str()),
+                pace::Press::Backspace => (Some(keys::backspace()), ""),
+            };
+            let rolls = key.as_ref().is_some_and(|key| key.rolls);
+            let unknown = |error: Error| failed_after(("outcome_unknown".to_owned(), format!("a key may not have gone through ({error})")), done, of);
+            self.let_go(&mut down, Some((next, rolls))).await.map_err(unknown)?;
+            let ready = match hand.wait_until(next).await {
+                Ok(()) => self.focus_held(&place, target).await,
+                Err(failure) => Err(failure),
+            };
+            if let Err(failure) = ready {
+                let _ = self.let_go(&mut down, None).await;
                 return Err(failed_after(failure, done, of));
             }
-            next = down + typist.gap(hand.rng, grapheme, held);
+            last = Some(Instant::now());
+            let lead = Duration::from_millis(u64::from(hand.rng.whole(25, 70)));
+            let pressed = match key {
+                Some(key) => self.key_down(key, lead, stroke.held).await.map(|key| down.push(key)),
+                None => self.call("Input.insertText", json!({"text": character})).await.map(drop),
+            };
+            if let Err(error) = pressed {
+                let _ = self.let_go(&mut down, None).await;
+                return Err(unknown(error));
+            }
+            done = if stroke.press == pace::Press::Backspace { done.saturating_sub(1) } else { (done + 1).min(of) };
         }
+        self.let_go(&mut down, None)
+            .await
+            .map_err(|error| failed_after(("outcome_unknown".to_owned(), format!("a key may not have gone through ({error})")), done, of))?;
         // The page reacts (a framework re-rendering, an editor's own
         // rules), then what the field holds is read back.
         tokio::time::sleep(Duration::from_millis(u64::from(hand.rng.whole(150, 400)))).await;
@@ -1288,7 +1354,7 @@ impl Page {
         let spot = self.spot(place, aimed).await?;
         let at = self.point_in(hand, &spot, target).await?;
         self.press(hand, &spot, target, at).await?;
-        let pause = pace::hover(hand.rng);
+        let pause = pace::to_keys(hand.rng);
         hand.wait_until(Instant::now() + pause).await?;
         if self.focus_held(place, target).await.is_err() {
             return Err(("unsupported_target".to_owned(), "the list didn't take the keyboard when clicked: the person picks it".to_owned()));
@@ -1304,7 +1370,7 @@ impl Page {
             if let Err(error) = self.type_one(grapheme, held, lead).await {
                 return Err(("outcome_unknown".to_owned(), format!("a key may not have gone through ({error})")));
             }
-            next = down + typist.gap(hand.rng, grapheme, held).min(TYPE_AHEAD_GAP);
+            next = down + typist.gap(hand.rng, grapheme, None, held).min(TYPE_AHEAD_GAP);
         }
         hand.wait_until(next).await?;
         self.focus_held(place, target).await?;
@@ -1345,28 +1411,28 @@ impl Page {
     /// its very middle when that isn't.
     pub(super) async fn point_in(&self, hand: &mut Hand<'_>, spot: &frames::Spot<'_>, target: &str) -> Result<Point, (String, String)> {
         let (rect, view) = (spot.rect, spot.view);
-        let aimed = pace::aim(hand.rng, rect, view);
+        let aimed = pace::aim(hand.rng, pace::Pointer::HERE, rect, view);
         if self.hits(spot, target, aimed).await.is_ok() {
             return Ok(aimed);
         }
-        let middle = pace::pixel((rect.0 + rect.2 / 2.0, rect.1 + rect.3 / 2.0), view);
+        let middle = pace::place(pace::Pointer::HERE, (rect.0 + rect.2 / 2.0, rect.1 + rect.3 / 2.0), view);
         self.hits(spot, target, middle).await?;
         Ok(middle)
     }
 
-    /// The mouse travels to `at`, rests, and presses there: right after
-    /// `target` is checked to be the element there, nothing awaited
+    /// The mouse travels to `at` and presses there as it arrives: right
+    /// after `target` is checked to be the element there, nothing awaited
     /// between (R11.3 #1). Held, then let go.
     pub(super) async fn press(&self, hand: &mut Hand<'_>, spot: &frames::Spot<'_>, target: &str, at: Point) -> Result<(), (String, String)> {
         self.move_to(hand, at, spot.view, spot.rect.2.min(spot.rect.3)).await?;
-        let pause = pace::hover(hand.rng);
+        let pause = pace::poise(hand.rng);
         hand.wait_until(Instant::now() + pause).await?;
         self.hits(spot, target, at).await?;
         let hold = pace::hold(hand.rng);
         if let Err(error) = self.mouse("mousePressed", at).await {
             return Err(("outcome_unknown".to_owned(), format!("the click didn't finish ({error})")));
         }
-        let at = self.held_down(hand, at, spot.view, hold).await;
+        let at = self.held_down(hand, at, (!spot.selects).then_some(spot.rect), spot.view, hold).await;
         if let Err(error) = self.mouse("mouseReleased", at).await {
             return Err(("outcome_unknown".to_owned(), format!("the click may have happened: read the page ({error})")));
         }
@@ -1378,9 +1444,9 @@ impl Page {
     /// first shows up somewhere inside.
     pub(super) async fn move_to(&self, hand: &mut Hand<'_>, to: Point, view: Point, width: f64) -> Result<(), (String, String)> {
         let from = match *hand.pointer {
-            Some(at) => pace::pixel(at, view),
+            Some(at) => pace::place(pace::Pointer::HERE, at, view),
             None => {
-                let start = pace::pixel((view.0 * hand.rng.between(0.2, 0.8), view.1 * hand.rng.between(0.2, 0.8)), view);
+                let start = pace::place(pace::Pointer::HERE, (view.0 * hand.rng.between(0.2, 0.8), view.1 * hand.rng.between(0.2, 0.8)), view);
                 (hand.still)()?;
                 self.mouse("mouseMoved", start).await.map_err(gone)?;
                 *hand.pointer = Some(start);
@@ -1401,7 +1467,7 @@ impl Page {
     async fn glide(&self, hand: &mut Hand<'_>, from: Point, to: Point, width: f64, view: Point, took: Duration) -> Result<(), (String, String)> {
         let mut next = Instant::now();
         let mut unanswered: VecDeque<Sent<'_>> = VecDeque::new();
-        for (point, gap) in pace::path(hand.rng, from, to, width, view, took) {
+        for (point, gap) in pace::path(hand.rng, pace::Pointer::HERE, from, to, width, view, took) {
             next += gap;
             if let Err(stopped) = hand.wait_until(next).await {
                 for moved in unanswered {
@@ -1442,14 +1508,26 @@ impl Page {
         hand.wait_until(Instant::now() + drift.after).await?;
         if !self.flagged().await
             && matches!(self.elsewhere().await, Ok(None))
-            && let Ok(_held) = lease(drift.took + DRIFT_SPARE)
+            && let Ok(_held) = lease(drift.lasts() + DRIFT_SPARE)
             && let Ok(view) = self.view().await
         {
-            let from = pace::pixel(from, view);
-            let to = (from.0 + drift.by.0, from.1 + drift.by.1);
-            self.glide(hand, from, to, DRIFT_WIDTH, view, drift.took).await?;
+            self.wander(hand, from, &drift.legs, view).await?;
         }
         hand.wait_until(until).await
+    }
+
+    /// The mouse moved from `from` along `legs` with no target, each turned
+    /// back where it would leave the `view`: where it ends.
+    async fn wander(&self, hand: &mut Hand<'_>, from: Point, legs: &[pace::Leg], view: Point) -> Result<Point, (String, String)> {
+        let mut at = pace::place(pace::Pointer::HERE, from, view);
+        for leg in legs {
+            hand.wait_until(Instant::now() + leg.rest).await?;
+            let by = pace::fit(at, leg.by, view);
+            let to = pace::place(pace::Pointer::HERE, (at.0 + by.0, at.1 + by.1), view);
+            self.glide(hand, at, to, DRIFT_WIDTH, view, leg.took).await?;
+            at = to;
+        }
+        Ok(at)
     }
 
     /// One mouse event at `at`: the left button goes down with a press,
@@ -1459,67 +1537,78 @@ impl Page {
         self.call("Input.dispatchMouseEvent", mouse_event(kind, at)).await
     }
 
-    /// The button held down at `at` for `hold`, the hand now and then
-    /// slipping a pixel or two meanwhile (`pace::slip`), inside the `view`:
-    /// where the button is let go.
-    pub(super) async fn held_down(&self, hand: &mut Hand<'_>, at: Point, view: Point, hold: Duration) -> Point {
-        let Some((after, by)) = pace::slip(hand.rng, hold) else {
-            tokio::time::sleep(hold).await;
-            return at;
-        };
-        tokio::time::sleep(after).await;
-        let slipped = pace::pixel((at.0 + by.0, at.1 + by.1), view);
-        let moved = json!({"type": "mouseMoved", "x": slipped.0, "y": slipped.1, "button": "left", "buttons": 1, "pointerType": "mouse"});
-        let at = if slipped != at && self.call("Input.dispatchMouseEvent", moved).await.is_ok() { slipped } else { at };
+    /// The button held down at `at` for `hold`, the hand mostly moving a
+    /// little meanwhile (`pace::wiggle`), inside `within` (the target's
+    /// box; none where a move would select its words, which keeps a label
+    /// from ticking its box) and the `view`: where the button is let go.
+    /// Each move goes out on time, as a glide's do; where Chrome didn't
+    /// take one, the button is let go where it last did.
+    pub(super) async fn held_down(&self, hand: &mut Hand<'_>, at: Point, within: Option<Rect>, view: Point, hold: Duration) -> Point {
+        let pressed = Instant::now();
+        let mut next = pressed;
+        let mut unanswered = Vec::new();
+        let moves = within.map(|within| pace::wiggle(hand.rng, pace::Pointer::HERE, hold, at, within, view)).unwrap_or_default();
+        for (wait, point) in moves {
+            next += wait;
+            tokio::time::sleep_until(next.into()).await;
+            let moved = json!({"type": "mouseMoved", "x": point.0, "y": point.1, "button": "left", "buttons": 1, "pointerType": "mouse"});
+            match self.cdp.send_within("Input.dispatchMouseEvent", moved, Some(&self.session), WAIT).await {
+                Ok(sent) => unanswered.push((point, sent)),
+                Err(_) => break,
+            }
+        }
+        let mut at = at;
+        for (point, sent) in unanswered {
+            if sent.answered().await.is_err() {
+                break;
+            }
+            at = point;
+        }
         *hand.pointer = Some(at);
-        tokio::time::sleep(hold.saturating_sub(after)).await;
+        tokio::time::sleep_until((pressed + hold).into()).await;
         at
     }
 
-    /// A new line in a text area or an editor: Shift+Enter, as a person
-    /// writes one without sending what's typed.
-    async fn line_break(&self, held: Duration, lead: Duration) -> Result<(), Error> {
-        let shift = |kind: &str, modifiers: u32| json!({"type": kind, "key": "Shift", "code": "ShiftLeft", "windowsVirtualKeyCode": 16, "modifiers": modifiers});
-        self.call("Input.dispatchKeyEvent", shift("rawKeyDown", 8)).await?;
-        tokio::time::sleep(lead).await;
-        let enter = json!({"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "text": "\r", "unmodifiedText": "\r", "modifiers": 8});
-        self.call("Input.dispatchKeyEvent", enter).await?;
-        tokio::time::sleep(held).await;
-        self.call("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "modifiers": 8})).await?;
-        self.call("Input.dispatchKeyEvent", shift("keyUp", 0)).await.map(drop)
+    /// Presses `stroke`, Shift `lead` before its key, and keeps it down
+    /// until `held` after its key went down, for [`Page::let_go`].
+    pub(super) async fn key_down(&self, stroke: keys::Stroke, lead: Duration, held: Duration) -> Result<KeyDown, Error> {
+        for (index, event) in stroke.downs.into_iter().enumerate() {
+            if index > 0 {
+                tokio::time::sleep(lead).await;
+            }
+            self.call("Input.dispatchKeyEvent", event).await?;
+        }
+        Ok(KeyDown { until: Instant::now() + held, ups: stroke.ups, rolls: stroke.rolls })
+    }
+
+    /// Lets go of the keys held down, each when its time comes: before the
+    /// next key goes down (`next`: when, and whether it may roll over the
+    /// keys still held), all of them unless they roll over, and then only
+    /// those due before it; with no next key, all of them.
+    pub(super) async fn let_go(&self, down: &mut Vec<KeyDown>, next: Option<(Instant, bool)>) -> Result<(), Error> {
+        down.sort_by_key(|key| key.until);
+        let rolled = next.filter(|(_, rolls)| *rolls && down.iter().all(|key| key.rolls)).map(|(at, _)| at);
+        while let Some(key) = down.first() {
+            if rolled.is_some_and(|at| key.until > at) {
+                break;
+            }
+            let key = down.remove(0);
+            tokio::time::sleep_until(key.until.into()).await;
+            for event in key.ups {
+                self.call("Input.dispatchKeyEvent", event).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Types `grapheme`: its key, held `held` (Shift first, `lead` before,
     /// for a capital or a symbol), or as text when no key types it.
-    ///
-    /// No key event carries `nativeVirtualKeyCode`, ever: it's the
-    /// platform's own key number, which Chrome reads as such, so a Windows
-    /// code sent on a Mac pressed other keys (Shift and C opened Chrome's
-    /// settings). Chrome derives the native key from `code` and the
-    /// Windows virtual key instead (Fugo 40712).
     pub(super) async fn type_one(&self, grapheme: &str, held: Duration, lead: Duration) -> Result<(), Error> {
-        let Some(key) = keys::key(grapheme) else {
+        let Some(stroke) = keys::stroke(grapheme) else {
             return self.call("Input.insertText", json!({"text": grapheme})).await.map(drop);
         };
-        let modifiers = if key.shift { SHIFT } else { 0 };
-        if key.shift {
-            let shift = json!({"type": "rawKeyDown", "key": "Shift", "code": "ShiftLeft", "windowsVirtualKeyCode": 16, "modifiers": SHIFT});
-            self.call("Input.dispatchKeyEvent", shift).await?;
-            tokio::time::sleep(lead).await;
-        }
-        let down = json!({
-            "type": "keyDown", "key": key.key, "code": key.code, "windowsVirtualKeyCode": key.vk,
-            "text": grapheme, "unmodifiedText": key.unshifted, "modifiers": modifiers,
-        });
-        self.call("Input.dispatchKeyEvent", down).await?;
-        tokio::time::sleep(held).await;
-        let up = json!({"type": "keyUp", "key": key.key, "code": key.code, "windowsVirtualKeyCode": key.vk, "modifiers": modifiers});
-        self.call("Input.dispatchKeyEvent", up).await?;
-        if key.shift {
-            let shift = json!({"type": "keyUp", "key": "Shift", "code": "ShiftLeft", "windowsVirtualKeyCode": 16, "modifiers": 0});
-            self.call("Input.dispatchKeyEvent", shift).await?;
-        }
-        Ok(())
+        let mut down = vec![self.key_down(stroke, lead, held).await?];
+        self.let_go(&mut down, None).await
     }
 
     /// A key that types nothing (Backspace), held `held`.
@@ -1530,30 +1619,27 @@ impl Page {
         self.call("Input.dispatchKeyEvent", event("keyUp")).await.map(drop)
     }
 
-    /// Ctrl+A in the field that has the keyboard: its whole text selected.
-    pub(super) async fn select_all(&self) -> Result<(), Error> {
-        let control = |kind: &str, modifiers: u32| {
-            json!({"type": kind, "key": "Control", "code": "ControlLeft", "windowsVirtualKeyCode": 17, "modifiers": modifiers})
-        };
-        let a = |kind: &str| {
-            let mut event = json!({"type": kind, "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": CONTROL});
-            if kind == "rawKeyDown" {
-                event["commands"] = json!([keys::SELECT_ALL]);
-            }
-            event
-        };
-        self.call("Input.dispatchKeyEvent", control("rawKeyDown", CONTROL)).await?;
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        self.call("Input.dispatchKeyEvent", a("rawKeyDown")).await?;
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        self.call("Input.dispatchKeyEvent", a("keyUp")).await?;
-        self.call("Input.dispatchKeyEvent", control("keyUp", 0)).await.map(drop)
+    /// Select-all in the field that has the keyboard (`keys::select_all`),
+    /// its key `lead` after the modifier and held `held`: its whole text
+    /// selected.
+    pub(super) async fn select_all(&self, held: Duration, lead: Duration) -> Result<(), Error> {
+        let mut down = vec![self.key_down(keys::select_all(), lead, held).await?];
+        self.let_go(&mut down, None).await
     }
 }
 
-/// CDP's modifier bits.
-const CONTROL: u32 = 2;
-const SHIFT: u32 = 8;
+/// What the reader says of a page with no text and no elements, not even
+/// a canvas: one that may not have drawn yet.
+const NOTHING_YET: &str = "nothing readable on this page";
+/// How long a read waits for a page with nothing to read to draw.
+const DRAWING: Duration = Duration::from_secs(6);
+
+/// A key the agent's typing holds down: let go at `until`.
+pub(super) struct KeyDown {
+    until: Instant,
+    ups: Vec<Value>,
+    rolls: bool,
+}
 
 /// The longest a fill may take, typed at the errand's pace: past it, it's
 /// refused rather than typed faster (R11.3 #7).
@@ -1942,16 +2028,62 @@ pub(crate) mod tests {
             <div style="display:contents"><h1>Sign in</h1><p>Wrong email or password.</p></div>
             <div style="height:0"><div style="position:absolute;top:200px">Keep me signed in</div></div>
             <div style="height:0;overflow:hidden"><p>Folded away</p></div>
-            <div aria-hidden="true" style="display:contents"><p>Not for anyone</p></div>
+            <div aria-hidden="true" style="display:contents"><p>Drawn for anyone</p></div>
+            <div aria-hidden="true"><p style="position:absolute;top:400px">Under the cover</p></div>
+            <div style="position:fixed;top:380px;left:0;width:100%;height:100px;background:#fff">Cover</div>
             <footer>Footer</footer>"#;
         let Some((_local, page, _profile)) = page_with(html).await else { return };
         let Ok(Answer::Page(read)) = page.read(4096).await else { panic!("a page") };
-        for shown in ["Sign in", "Wrong email or password.", "Keep me signed in", "Footer"] {
+        // Hidden from screen readers alone, text is read where it's drawn
+        // on top, as a person sees it, never where something covers it.
+        for shown in ["Sign in", "Wrong email or password.", "Keep me signed in", "Drawn for anyone", "Cover", "Footer"] {
             assert!(read.text.contains(shown), "{shown} in {:?}", read.text);
         }
-        for hidden in ["Folded away", "Not for anyone"] {
+        for hidden in ["Folded away", "Under the cover"] {
             assert!(!read.text.contains(hidden), "{hidden} in {:?}", read.text);
         }
+    }
+
+    /// A layer hidden by visibility, with its dialog shown again in it (as
+    /// Fluent UI draws a modal): the dialog's words and its clickable
+    /// cards are read, the layer's own words aren't.
+    #[tokio::test]
+    async fn a_dialog_shown_inside_a_layer_hidden_by_visibility_is_read() {
+        let html = r#"<!doctype html><body><p>Page behind</p>
+            <div style="visibility:hidden;position:fixed;inset:0"><span>Layer's own words</span>
+              <div role="dialog" style="visibility:visible;position:absolute;top:100px;left:100px;width:300px;background:#fff">
+                <div>Please sign in</div>
+                <div class="card" style="cursor:pointer" tabindex="-1" onclick="document.title = 'chose Microsoft'">Microsoft</div>
+              </div>
+            </div>"#;
+        let Some((_local, page, _profile)) = page_with(html).await else { return };
+        let Ok(Answer::Page(read)) = page.read(4096).await else { panic!("a page") };
+        for shown in ["Page behind", "Please sign in", "Microsoft"] {
+            assert!(read.text.contains(shown), "{shown} in {:?}", read.text);
+        }
+        assert!(!read.text.contains("Layer's own words"), "{:?}", read.text);
+        let card = element(&read, "Microsoft").reference.clone();
+        let mut hands = TestHand::new();
+        page.act(&mut hands.hand(), &Op::on_element(&read.document, 0, &card, None).unwrap()).await.unwrap();
+        assert_eq!(seen(&page, "document.title").await, "chose Microsoft");
+    }
+
+    /// A page its script draws after it loads is read once it shows; one
+    /// that never shows anything says so after a few seconds.
+    #[tokio::test]
+    async fn a_page_drawn_after_it_loads_is_read_once_it_shows() {
+        let html = r#"<!doctype html><body><div id=root></div><script>
+            setTimeout(() => { document.getElementById('root').innerHTML = '<h1>Drawn late</h1><button>Continue</button>'; }, 1500);
+            </script>"#;
+        let Some((_local, page, _profile)) = page_with(html).await else { return };
+        let Ok(Answer::Page(read)) = page.read(4096).await else { panic!("a page") };
+        assert!(read.text.contains("Drawn late"), "{read:?}");
+        element(&read, "Continue");
+        let Some((_local, empty, _profile)) = page_with("<!doctype html><body><div id=root></div>").await else { return };
+        let began = Instant::now();
+        let Ok(Answer::Page(nothing)) = empty.read(4096).await else { panic!("a page") };
+        assert_eq!(nothing.unsupported_page.as_deref(), Some(NOTHING_YET));
+        assert!(began.elapsed() >= DRAWING, "{:?}", began.elapsed());
     }
 
     /// Only a tab it may not drive: a new blank one, the other left alone.
@@ -2309,6 +2441,13 @@ pub(crate) mod tests {
         let Answer::Scrolled(scrolled) = scrolled else { panic!("scrolled") };
         assert!(scrolled.scroll_y > 50.0, "{scrolled:?}");
         assert_eq!(seen(&page, "document.getElementById('content').scrollTop > 50 && scrollY == 0").await, true);
+        // Over the box itself (its padding, between its fields) the wheel
+        // turns the box still, however far it's turned.
+        let over = seen(&page, "(() => { const c = document.getElementById('content'), r = c.getBoundingClientRect(); return [r.left + 8, r.top + 40, document.elementFromPoint(r.left + 8, r.top + 40) === c]; })()").await;
+        assert_eq!(over[2], true, "{over}");
+        let at = (over[0].as_f64().unwrap(), over[1].as_f64().unwrap());
+        let spot = page.errand_op(json!({"op": "wheel_spot", "x": at.0, "y": at.1, "stay": true})).await.unwrap();
+        assert_eq!((spot["x"].as_f64(), spot["y"].as_f64(), spot["scroll_y"].as_f64().unwrap() > 50.0), (Some(at.0), Some(at.1), true), "{spot}");
         page.call("Runtime.evaluate", json!({"expression": "document.getElementById('content').scrollTop = 0"})).await.unwrap();
 
         let Ok(Answer::Page(read)) = page.read(4096).await else { panic!("a page") };
@@ -2455,7 +2594,9 @@ pub(crate) mod tests {
         assert!(matches!(filled, Answer::Filled(schema::Filled { took: true, .. })), "{filled:?}");
         assert_eq!(seen(&page, "document.getElementById('name').value").await, "Copium Labs");
         let keys = seen(&page, "events.filter(e => e.kind == 'keydown' && e.field == 'name').map(e => e.key).join('')").await;
-        assert_eq!(keys, "ControlaShiftCopium ShiftLabs", "{keys}");
+        // Select-all as a person's on this computer: Command+A on a Mac.
+        let select = if cfg!(target_os = "macos") { "Meta" } else { "Control" };
+        assert_eq!(keys, format!("{select}aShiftCopium ShiftLabs"), "{keys}");
         assert_eq!(seen(&page, "events.every(e => e.trusted)").await, true);
         // Keys at a typist's pace, not at once.
         let span = seen(&page, "(() => { const k = events.filter(e => e.kind == 'keydown'); return k[k.length - 1].at - k[0].at; })()").await;
@@ -2469,10 +2610,21 @@ pub(crate) mod tests {
         assert!(moves.as_u64().unwrap() >= 10, "the mouse travelled: {moves}");
         let held = seen(&page, "(() => { const d = events.findLast(e => e.kind == 'mousedown'), u = events.findLast(e => e.kind == 'mouseup'); return u.at - d.at; })()").await;
         assert!((35.0..400.0).contains(&held.as_f64().unwrap()), "held {held}");
-        // As a mouse reports: its button pressed at half the range, whole pixels.
+        // As a mouse reports: its button pressed at half the range, in
+        // whole pixels on Linux and between them on a Mac.
         assert_eq!(seen(&page, "events.findLast(e => e.kind == 'pointerdown').pressure").await, 0.5);
-        let fractions = seen(&page, "events.filter(e => e.kind == 'pointermove' && (e.x % 1 || e.y % 1)).length").await;
-        assert_eq!(fractions, 0, "whole pixels");
+        // Pressed exactly where the mouse last reported, as a person's is.
+        let on_last = seen(
+            &page,
+            "(() => { const d = events.findLastIndex(e => e.kind == 'pointerdown'), m = events.slice(0, d).findLast(e => e.kind == 'pointermove'); return [events[d].x, events[d].y, m.x, m.y]; })()",
+        )
+        .await;
+        assert!(on_last[0] == on_last[2] && on_last[1] == on_last[3], "{on_last}");
+        let fractions = seen(&page, "events.filter(e => e.kind == 'pointermove' && (e.x % 1 || e.y % 1)).length").await.as_u64().unwrap();
+        match pace::Pointer::HERE {
+            pace::Pointer::Pixels => assert_eq!(fractions, 0, "whole pixels"),
+            pace::Pointer::Points => assert!(fractions * 10 >= moves.as_u64().unwrap() * 8, "between pixels: {fractions} of {moves}"),
+        }
 
         // Tab is never typed, nor Enter in a one-line field; in a text area
         // a line break is Shift+Enter, a new line that sends nothing.
@@ -2491,14 +2643,78 @@ pub(crate) mod tests {
         assert!(scrolled.scroll_y > 100.0, "{scrolled:?}");
         let wheels = seen(&page, "events.filter(e => e.kind == 'wheel' && e.trusted).length").await;
         assert!(wheels.as_u64().unwrap() >= 3, "{wheels}");
-        let notches = seen(&page, "[...new Set(events.filter(e => e.kind == 'wheel').map(e => e.delta))]").await;
-        assert_eq!(notches.as_array().map(|deltas| deltas.iter().map(Value::as_f64).collect()), Some(vec![Some(pace::NOTCH)]), "one notch a wheel event: {notches}");
-        // Between its bouts the hand on the wheel shifts a pixel or few.
+        let notches = seen(&page, "events.filter(e => e.kind == 'wheel').map(e => e.delta)").await;
+        let deltas: Vec<f64> = notches.as_array().unwrap().iter().map(|delta| delta.as_f64().unwrap()).collect();
+        match pace::Wheel::HERE {
+            pace::Wheel::Notches => assert!(deltas.iter().all(|delta| *delta == pace::NOTCH), "one notch a wheel event: {notches}"),
+            pace::Wheel::Accelerated => {
+                assert_eq!(deltas[0], 6554.0 / 65536.0 * 40.0, "a tenth of a line first: {notches}");
+                assert!(deltas.iter().any(|delta| *delta > 3.0 * deltas[0] && delta.fract() != 0.0), "then faster: {notches}");
+            }
+        }
+        // The hand on the wheel moves the mouse as it scrolls.
         seen(&page, "events.length = 0").await;
         page.scroll(&mut hands.hand(), schema::Direction::Down, 3).await.unwrap();
         let spots = seen(&page, "[...new Set(events.filter(e => e.kind == 'wheel').map(e => e.x + ',' + e.y))]").await;
-        let spots: Vec<(f64, f64)> = spots.as_array().unwrap().iter().map(|spot| spot.as_str().unwrap().split_once(',').map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap())).unwrap()).collect();
-        assert!(spots.len() > 1 && spots.iter().all(|at| (at.0 - spots[0].0).hypot(at.1 - spots[0].1) <= 18.0), "{spots:?}");
+        assert!(spots.as_array().unwrap().len() > 1, "{spots}");
+    }
+
+    /// A typist's next key often goes down before the last comes up, and
+    /// what the field holds in the end is exactly the text, slips and all.
+    #[tokio::test]
+    async fn keys_roll_over_as_a_typists_and_the_text_typed_is_exact() {
+        let html = format!(r#"{RECORDED}<label>About <textarea id=about></textarea></label>"#);
+        let Some((_local, page, _profile)) = page_with(&html).await else { return };
+        let mut hands = TestHand::new();
+        let Ok(Answer::Page(read)) = page.read(4096).await else { panic!("a page") };
+        let about = element(&read, "About").reference.clone();
+        let text = "then the rest went on to the north";
+        let filled = page.act(&mut hands.hand(), &Op::on_element(&read.document, 0, &about, Some(text)).unwrap()).await.unwrap();
+        assert!(matches!(filled, Answer::Filled(ref filled) if filled.done), "{filled:?}");
+        assert_eq!(seen(&page, "document.getElementById('about').value").await, text);
+        let rolled = seen(
+            &page,
+            "(() => { const held = new Set(); let rolled = 0; for (const e of events) { if (e.kind == 'keydown') { if (held.size) rolled++; held.add(e.key); } else if (e.kind == 'keyup') held.delete(e.key); } return [rolled, held.size]; })()",
+        )
+        .await;
+        assert!(rolled[0].as_u64().unwrap() >= 3, "rolled over {rolled}");
+        assert_eq!(rolled[1], 0, "every key let go: {rolled}");
+    }
+
+    /// A scroll starts where the mouse already is when the wheel turns the
+    /// page there, as a hand on it does, never from one fixed spot.
+    #[tokio::test]
+    async fn a_scroll_starts_where_the_mouse_is() {
+        let html = format!(r#"{RECORDED}<div style="height:4000px">Long</div>"#);
+        let Some((_local, page, _profile)) = page_with(&html).await else { return };
+        let mut hands = TestHand::new();
+        let view = page.view().await.unwrap();
+        for spot in [(0.8, 0.25), (0.2, 0.7)] {
+            let to = pace::place(pace::Pointer::HERE, (view.0 * spot.0, view.1 * spot.1), view);
+            page.move_to(&mut hands.hand(), to, view, 8.0).await.unwrap();
+            seen(&page, "events.length = 0").await;
+            page.scroll(&mut hands.hand(), schema::Direction::Down, 1).await.unwrap();
+            let first = seen(&page, "(() => { const w = events.find(e => e.kind == 'wheel'); return [w.x, w.y]; })()").await;
+            let first = (first[0].as_f64().unwrap(), first[1].as_f64().unwrap());
+            assert_eq!(first, (to.0.floor(), to.1.floor()), "the wheel turned where the mouse was, {to:?}");
+        }
+    }
+
+    /// A slip taken back is made only where words are written: never in a
+    /// field for a value, nor one that stops at a length.
+    #[tokio::test]
+    async fn only_a_field_for_words_takes_a_slip() {
+        let html = r#"<label>Post <textarea id=post></textarea></label><label>Search <input id=search type=search></label>
+            <label>Email <input id=email type=email></label><label>Code <input id=code autocomplete=one-time-code></label>
+            <label>Short <input id=short maxlength=20></label><label>Phone <input id=phone inputmode=tel></label>
+            <div id=note contenteditable=true aria-label="Note"></div>"#;
+        let Some((_local, page, _profile)) = page_with(html).await else { return };
+        let Ok(Answer::Page(read)) = page.read(4096).await else { panic!("a page") };
+        for (name, prose) in [("Post", true), ("Search", true), ("Note", true), ("Email", false), ("Code", false), ("Short", false), ("Phone", false)] {
+            let target = element(&read, name).reference.clone();
+            let aimed = page.errand_op(json!({"op": "aim", "target": target})).await.unwrap();
+            assert_eq!(aimed["prose"], prose, "{name}: {aimed}");
+        }
     }
 
     /// A mouse reports about every 8 ms however long Chrome takes to answer
@@ -2631,7 +2847,8 @@ pub(crate) mod tests {
     async fn a_reading_pause_now_and_then_drifts_the_mouse_from_where_it_is() {
         let Some((_local, page, _profile)) = page_with(RECORDED).await else { return };
         let left = Duration::from_millis(4500);
-        let seed = (0..).find(|seed| pace::drift(&mut pace::Rng::seeded(*seed), left).is_some()).unwrap();
+        let slow = |seed: u64| pace::drift(&mut pace::Rng::seeded(seed), left).is_some_and(|drift| drift.legs[0].took >= Duration::from_millis(400));
+        let seed = (0..).find(|seed| slow(*seed)).unwrap();
         let leased = std::cell::Cell::new(None);
         let moves = || seen(&page, "events.filter(e => e.kind == 'mousemove').length");
         let mut hands = TestHand { rng: pace::Rng::seeded(seed), ..TestHand::new() };
@@ -2650,7 +2867,7 @@ pub(crate) mod tests {
         assert!(moves().await.as_u64().unwrap() >= 5, "it drifted");
         assert!(leased.get().is_some_and(|until: Duration| until >= DRIFT_SPARE + Duration::from_millis(400)), "{:?}", leased.get());
         let end = hands.pointer.unwrap();
-        assert!((19.0..=121.0).contains(&(end.0 - start.0).hypot(end.1 - start.1)), "{end:?}");
+        assert!((end.0 - start.0).hypot(end.1 - start.1) <= 121.0, "{end:?}");
     }
 
     #[tokio::test]

@@ -10,10 +10,13 @@
 
 #include "device_channel.h"
 #include "engine_channel.h"
+#include "google_channel.h"
 #include "links_channel.h"
 #include "network_channel.h"
 #include "notifications_channel.h"
+#include "org_identities_channel.h"
 #include "presence.h"
+#include "secret_clipboard_channel.h"
 #include "setup_channel.h"
 #include "sight_channel.h"
 #include "win32_window.h"
@@ -33,6 +36,7 @@ class FlutterWindow : public Win32Window {
   // Win32Window:
   bool OnCreate() override;
   void OnDestroy() override;
+  void OnCaptionChanged() override;
   LRESULT MessageHandler(HWND window, UINT const message, WPARAM const wparam,
                          LPARAM const lparam) noexcept override;
 
@@ -59,6 +63,9 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<SetupChannel> setup_channel_;
   std::unique_ptr<EngineChannel> engine_channel_;
   std::unique_ptr<LinksChannel> links_channel_;
+  std::unique_ptr<SecretClipboardChannel> secret_clipboard_channel_;
+  std::unique_ptr<GoogleChannel> google_channel_;
+  std::unique_ptr<OrgIdentitiesChannel> org_identities_channel_;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

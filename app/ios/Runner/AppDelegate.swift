@@ -54,12 +54,18 @@ import UniformTypeIdentifiers
     // A website a friend shares over a pipe, opened in Safari's view over
     // the app, which keeps its forward up (ShareBrowser.swift, W6).
     ShareBrowser.register(with: messenger)
+    // Sign in with Google for an organization, Google's page in the
+    // system's sheet, as on the Mac (GoogleSignIn.swift).
+    GoogleSignIn.register(with: messenger)
     // Copying a secret, such as a device's add code, marked sensitive and
     // expiring (app/macos/Runner/SecretClipboard.swift).
     SecretClipboard.register(with: messenger)
     // The keys of end-to-end direct messages, in the app's own keychain
     // group (app/macos/Runner/DmKeys.swift).
     DmKeys.register(with: messenger)
+    // The organizations this device joined, each its own key, pass and
+    // places, in the same keychain way (app/macos/Runner/OrgIdentities.swift).
+    OrgIdentities.register(with: messenger)
     // A hardware keyboard coming and going (Capabilities.swift).
     KeyboardEvents.register(with: messenger)
     // An iPad window's controls kept clear of the app (Capabilities.swift).
@@ -780,10 +786,14 @@ final class WebAuth: NSObject, ASWebAuthenticationPresentationContextProviding {
 /// (the build's own scheme), a pairing code's own `factory://…`, which
 /// the Camera hands over when it reads a Claktory's QR code, and Claktory's
 /// pairing page, `https://claktory.com/pair#<the code's query>`, as a
-/// Universal Link (#352 P6; the Release app's applinks:claktory.com, the
-/// site's apple-app-site-association naming /pair only). Kept until the
-/// app listens on `factory/links`, then each as it comes. The app asks
-/// before connecting to anything a link names; a link alone does nothing.
+/// Universal Link (the Release app's applinks:claktory.com), and
+/// an organization's join link, `https://<org>.claktory.com/join`
+/// (applinks:*.claktory.com; the site's apple-app-site-association names
+/// /pair and /join only). Kept until the app listens on `factory/links`,
+/// then each as it comes. The app asks before connecting to anything a
+/// link names, and a join link only opens Join; a link alone does nothing.
+/// A web page handed over that isn't one of these goes to Safari, as does
+/// one the app turns away (`browse`).
 final class Links: NSObject, FlutterSceneLifeCycleDelegate {
   static let shared = Links()
 
@@ -805,6 +815,27 @@ final class Links: NSObject, FlutterSceneLifeCycleDelegate {
     return true
   }
 
+  /// Whether [url] could be an organization's join link: https, one label
+  /// before claktory.com, the path /join and nothing else (no user, port,
+  /// query or fragment). Which labels are an organization's is the app's
+  /// to say; one it turns away comes back through `browse`.
+  static func isJoinLink(_ url: URL) -> Bool {
+    let suffix = ".claktory.com"
+    guard url.scheme?.lowercased() == "https", let host = url.host?.lowercased(),
+      host.hasSuffix(suffix), url.path == "/join", url.user == nil,
+      url.password == nil, url.port == nil, url.query == nil, url.fragment == nil
+    else { return false }
+    let label = host.dropLast(suffix.count)
+    return !label.isEmpty && !label.contains(".")
+  }
+
+  /// A web page the app takes: the pairing page or a join link.
+  static func isOurPage(_ url: URL) -> Bool { isPairPage(url) || isJoinLink(url) }
+
+  /// Opens a web page in Safari. A Universal Link the app opens itself goes
+  /// to Safari, never back to the app.
+  var browser: (URL) -> Void = { UIApplication.shared.open($0) }
+
   private var channel: FlutterMethodChannel?
   private var listening = false
   private(set) var waiting: [String] = []
@@ -818,6 +849,14 @@ final class Links: NSObject, FlutterSceneLifeCycleDelegate {
         self.listening = true
         result(self.waiting)
         self.waiting = []
+      case "browse":
+        // A web page the app turned away: Safari, and only an https page.
+        if let link = call.arguments as? String, link.utf8.count <= Self.maxLength,
+          let url = URL(string: link), url.scheme?.lowercased() == "https"
+        {
+          self.browser(url)
+        }
+        result(nil)
       default:
         result(FlutterMethodNotImplemented)
       }
@@ -833,7 +872,7 @@ final class Links: NSObject, FlutterSceneLifeCycleDelegate {
     for url in urls {
       let link = url.absoluteString
       guard let scheme = url.scheme?.lowercased(),
-        Self.schemes.contains(scheme) || Self.isPairPage(url),
+        Self.schemes.contains(scheme) || Self.isOurPage(url),
         link.utf8.count <= Self.maxLength
       else { continue }
       took = true
@@ -853,20 +892,38 @@ final class Links: NSObject, FlutterSceneLifeCycleDelegate {
     options connectionOptions: UIScene.ConnectionOptions?
   ) -> Bool {
     let urls = connectionOptions?.urlContexts.map(\.url) ?? []
-    let pages = connectionOptions?.userActivities.compactMap(Self.page) ?? []
-    return open(urls + pages)
+    let activities = connectionOptions?.userActivities ?? []
+    let pages = activities.compactMap(Self.page)
+    let others = activities.compactMap(Self.otherPage)
+    others.forEach(browser)
+    return open(urls + pages) || !others.isEmpty
   }
 
   // A Universal Link while the app runs (or wakes from the background).
   func scene(_ scene: UIScene, continue userActivity: NSUserActivity) -> Bool {
+    if let other = Self.otherPage(userActivity) {
+      browser(other)
+      return true
+    }
     guard let page = Self.page(userActivity) else { return false }
     return open([page])
   }
 
-  /// The page a web-browsing activity opened: only Claktory's pairing page.
+  /// The page a web-browsing activity opened: only Claktory's pairing page
+  /// or an organization's join link.
   static func page(_ activity: NSUserActivity) -> URL? {
     guard activity.activityType == NSUserActivityTypeBrowsingWeb,
-      let url = activity.webpageURL, isPairPage(url)
+      let url = activity.webpageURL, isOurPage(url)
+    else { return nil }
+    return url
+  }
+
+  /// Any other https page a web-browsing activity handed over (one of the
+  /// site's that isn't the app's): for Safari.
+  static func otherPage(_ activity: NSUserActivity) -> URL? {
+    guard activity.activityType == NSUserActivityTypeBrowsingWeb,
+      let url = activity.webpageURL, url.scheme?.lowercased() == "https",
+      !isOurPage(url)
     else { return nil }
     return url
   }

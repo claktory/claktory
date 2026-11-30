@@ -511,6 +511,11 @@ fn digits_and_codes(seen: &[v1::Workspace]) -> Vec<String> {
         if workspace.login.as_ref().is_some_and(|login| !login.user_code.is_empty()) {
             found.push(format!("Workspace {at}: a provider sign-in's code"));
         }
+        if workspace.login.as_ref().is_some_and(|login| {
+            !login.url.is_empty() || !login.verification_url.is_empty() || !login.instructions.is_empty() || login.prompt.is_some()
+        }) {
+            found.push(format!("Workspace {at}: what finishes a provider sign-in"));
+        }
         for shape in codes_in(workspace) {
             found.push(format!("Workspace {at}: {shape}"));
         }
@@ -1280,8 +1285,8 @@ const SHAPED: &[(&str, How)] = &[
     ("Move.approval_key", How::Not("the public account key of the device that approved a move")),
     ("LoginFlow.user_code", How::Stripped),
     ("PipeInvitePreview.code", How::Not("the code the client itself sent ReadPipeInvite, given back")),
-    ("LoginFlow.url", How::Not("the provider's sign-in page")),
-    ("LoginFlow.verification_url", How::Not("the provider's page for the code, without it")),
+    ("LoginFlow.url", How::Stripped),
+    ("LoginFlow.verification_url", How::Stripped),
     ("Connector.setup_url", How::Not("a service's page to read")),
     ("Connector.token_url", How::Not("a service's page that makes a token, without one")),
     ("UsageResetAnswer.fallback_url", How::Not("a provider's page")),
@@ -1297,6 +1302,7 @@ const SHAPED: &[(&str, How)] = &[
     ("ClaktoryAccount.code_from", How::Not("the address the emailed code comes from")),
     ("Transcription.error_code", How::Not("why a recording wasn't transcribed, in a word")),
     ("PipeReport.refused_code", How::Not("why a report was refused, in a word")),
+    ("LinkClosed.code", How::Not("why a carried follow ended, in a word")),
     ("SecretRequest.secret_id", How::Not("a secret's id")),
     ("SecretRequest.secret_name", How::Not("a secret's name")),
     ("SecretRequest.given_secret_id", How::Not("a secret's id")),
@@ -1322,9 +1328,19 @@ const SHAPED: &[(&str, How)] = &[
     ("ComputerRequest.host_key_type", How::Not("the kind of a host's public ssh key, such as ssh-ed25519")),
     ("ComputerRequest.host_key_fingerprint", How::Not("the fingerprint of a host's public ssh key")),
     ("ComputerRequest.secret_names", How::Not("the names of the secrets an agent's commands would use on a computer, never their values")),
+    ("ProviderRequest.secret_name", How::Not("the name of the vault secret a provider's key is taken from, never its value")),
+    ("ProviderRequest.secret_variable", How::Not("the name of the variable of that secret the key is, never its value")),
+    (
+        "ProviderRequest.secret_notice",
+        How::Not("Claktory's sentence naming the provider, the secret, its variable and the agents given it, never its value"),
+    ),
     ("SignUpRecord.secret_id", How::Not("the id of the login an account made on a site was kept as, never its value")),
     ("SignUpRecord.secret_name", How::Not("the name of the login an account made on a site was kept as, never its value")),
     ("SecretInfo.same_value_as", How::Not("the ids of the other secrets holding one of a secret's values, never a value")),
+    ("AppOrigin.key", How::Not("the public key a GitHub release's app file is signed with")),
+    ("AppOrigin.key_fingerprint", How::Not("the fingerprint of that public key")),
+    ("AppOrigin.link", How::Not("the GitHub release's public page an app came from")),
+    ("BlockerGroup.key", How::Not("what checklist items wait on: an item's agent#12, an agent's id, or the words they wait on")),
 ];
 
 /// Whether a field's name is shaped like a code, a key, digits, a token or
@@ -1372,7 +1388,7 @@ fn every_code_shaped_field_an_agent_could_be_sent_is_accounted_for() {
                 }
             }
             How::Stripped => {
-                let checked = ["PendingDevice.number", "Pipe.digits", "Move.digits", "LoginFlow.user_code"];
+                let checked = ["PendingDevice.number", "Pipe.digits", "Move.digits", "LoginFlow.user_code", "LoginFlow.url", "LoginFlow.verification_url"];
                 if !checked.contains(field) {
                     wrong.push(format!("{field}: digits_and_codes doesn't look for it"));
                 }
@@ -2307,7 +2323,7 @@ async fn rivet_runs(client: &mut Client, view: &mut View) {
 /// admin can. Through extension_call, which runs any tool of the extensions
 /// the agent has on now, so a change since its context began counts.
 async fn gives(client: &mut Client, view: &mut View, agent: &str, to: &str) -> String {
-    let args = serde_json::json!({"tool": "secrets_grant", "args": {"secret": "Cloudflare", "agents": [to]}});
+    let args = serde_json::json!({"tool": "secrets_grant", "args": {"secret": "Cloudflare", "agents": [to], "why": "The person asked."}});
     crate::pipes::call(client, view, agent, "extension_call", &args.to_string()).await
 }
 
@@ -2647,6 +2663,9 @@ const UNGATED_PRODUCERS: &[(&str, usize)] = &[
     ("apps/mod.rs", 1),
     ("chats.rs", 1),
     ("command_cards.rs", 1),
+    // An agent's checkout on another computer detached from main to bring
+    // main there up to date: Claktory's own words.
+    ("computers/checkouts.rs", 1),
     // A computer request's outcome: Claktory's own words, with the person's
     // comment as theirs, and ssh's words cut of the join code.
     ("computers/requests.rs", 1),
@@ -2661,6 +2680,10 @@ const UNGATED_PRODUCERS: &[(&str, usize)] = &[
     // agent and its id; nothing from outside reaches the agent through it.
     ("extensions/agents/unreached.rs", 1),
     ("extensions/ask.rs", 9),
+    // Rivet stopping an agent's browser: Claktory's own fixed words, naming
+    // only the admin agent; Rivet's reason goes to History, never to the
+    // agent.
+    ("extensions/browsers.rs", 1),
     ("extensions/checklist.rs", 9),
     ("extensions/devices.rs", 1),
     ("extensions/monitors/run.rs", 2),
@@ -2682,9 +2705,16 @@ const UNGATED_PRODUCERS: &[(&str, usize)] = &[
     ("pipes/start.rs", 2),
     ("pipes/trust_card.rs", 1),
     ("proposals.rs", 1),
-    ("runner.rs", 1),
+    // Besides its own: why main on an agent's computer couldn't be brought
+    // up to date, Claktory's words with git's about the agent's checkout.
+    ("runner.rs", 2),
     ("runs.rs", 3),
     ("speech/voice.rs", 1),
+    // The landing queue's events: Claktory's own words, with a hold's
+    // reason fenced as its agent's when an agent set it.
+    ("trees/queue.rs", 3),
+    ("update/requests.rs", 1),
+    ("provider_requests/mod.rs", 1),
     ("upgrades.rs", 2),
     ("user_apps/dms/sends.rs", 2),
     ("user_apps/dms/watch.rs", 1),

@@ -13,6 +13,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'harness.dart';
+import 'pair_start.dart' show pastPairStart;
 
 /// The iPhones the app is checked on: their screens in points, and their
 /// safe areas (status bar or Dynamic Island, home indicator).
@@ -248,10 +249,7 @@ void main() {
         await harness.show(tester, size: phone.size);
         await pumpFrames(tester);
         expect(find.text('Connect to your Claktory'), findsOneWidget);
-        await tester.ensureVisible(find.text('Paste code instead'));
-        await pumpFrames(tester);
-        await tester.tap(find.text('Paste code instead'));
-        await pumpFrames(tester);
+        await pastPairStart(tester, paste: true);
         tester.view.viewInsets = FakeViewPadding(bottom: phone.keyboard);
         await pumpFrames(tester);
         // Scrolled to if need be (on its side), never under the keyboard.

@@ -359,8 +359,12 @@ pub(crate) async fn monitor(factory: Weak<Factory>) {
     }
 }
 
-/// SetKeepAwake: the person's answer, from the question or Settings.
+/// SetKeepAwake: the person's answer, from the question or Settings. Off
+/// where this computer can't be kept awake is already so: nothing to do.
 pub(crate) fn set(factory: &Arc<Factory>, on: bool) -> Result<(), RequestError> {
+    if !factory.keep_awake.machine.available && !on {
+        return Ok(());
+    }
     if !factory.keep_awake.machine.available {
         return Err(RequestError::Account(
             v1::ErrorCode::InvalidRequest,

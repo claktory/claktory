@@ -22,9 +22,11 @@
 //!   where the person granted it before, so those apps keep working.
 //! - **A file** (`file:<place>:<path>`), a CSV or TSV each the person (or
 //!   Rivet, on a card) chooses, as the table `rows` (`super::files`).
+//! - **A project's checklists** (`checklist:<project>`), each project the
+//!   person chooses: its agents' items, goals and their history, as three
+//!   tables made for the query alone, and nothing else (`super::board`).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -34,7 +36,7 @@ use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::types::ValueRef;
 use serde_json::{Value, json};
 
-use super::bundle::{ACTIVITY, AGENT_DATABASE, CONVERSATIONS, FACTORY_RECORDS, FILE, Manifest, SCHEDULE};
+use super::bundle::{ACTIVITY, AGENT_DATABASE, CHECKLIST, CONVERSATIONS, FACTORY_RECORDS, FILE, Manifest, SCHEDULE};
 use super::files;
 use super::{AppConfig, no_app};
 use crate::config::Config;
@@ -137,6 +139,9 @@ struct Allowed {
 const ACTIVITY_ALLOWED: Allowed = Allowed { main: &[ACTIVITY_READS], temp: &[] };
 const CONVERSATIONS_ALLOWED: Allowed = Allowed { main: &[CONVERSATIONS_READS], temp: &[] };
 const SCHEDULE_ALLOWED: Allowed = Allowed { main: &[ACTIVITY_READS, SCHEDULE_READS], temp: SCHEDULE_TABLES };
+/// A project's checklists: only the tables made for the query, nothing of
+/// factory.db itself.
+const CHECKLIST_ALLOWED: Allowed = Allowed { main: &[], temp: super::board::TABLES };
 
 /// An agent as Schedule's `agents` table has it.
 struct ScheduleAgent {
@@ -158,6 +163,8 @@ enum Reads {
     Agent(String),
     /// A file: its source id.
     File(String),
+    /// A project's checklists: the project's id.
+    Checklist(String),
 }
 
 /// A source the app can be given, as things are now.
@@ -174,7 +181,7 @@ impl Source {
         match self.reads {
             Reads::Activity => v1::AppDataKind::Activity,
             Reads::Conversations => v1::AppDataKind::Conversations,
-            Reads::Schedule => v1::AppDataKind::Unspecified,
+            Reads::Schedule | Reads::Checklist(_) => v1::AppDataKind::Unspecified,
             Reads::Records => v1::AppDataKind::FactoryRecords,
             Reads::Agent(_) => v1::AppDataKind::AgentDatabase,
             Reads::File(_) => v1::AppDataKind::File,
@@ -216,6 +223,7 @@ impl Source {
             Reads::Activity => Some(&ACTIVITY_ALLOWED),
             Reads::Conversations => Some(&CONVERSATIONS_ALLOWED),
             Reads::Schedule => Some(&SCHEDULE_ALLOWED),
+            Reads::Checklist(_) => Some(&CHECKLIST_ALLOWED),
             Reads::Records | Reads::Agent(_) | Reads::File(_) => None,
         }
     }
@@ -272,6 +280,26 @@ fn agent_source(config: &Config, agent: &str, reason: &str) -> Option<Source> {
     })
 }
 
+/// A project's checklists, saying where the app could send them.
+fn checklist_source(config: &Config, manifest: &Manifest, project: &str, reason: &str) -> Option<Source> {
+    let found = config.project(project)?;
+    let goes = if manifest.hosts.is_empty() {
+        format!("{} can't reach the internet, so they stay on this computer.", manifest.name)
+    } else {
+        format!("{} could send these checklist items to: {}.", manifest.name, manifest.hosts.join(", "))
+    };
+    Some(Source {
+        id: format!("{}{project}", super::board::PREFIX),
+        reads: Reads::Checklist(project.to_owned()),
+        label: format!("{}'s checklists", found.name),
+        holds: format!(
+            "The checklist items and goals of the agents in {}, with their words and history, the requests about them waiting for you and the commits that landed for them (secrets in them hidden). Nothing outside {}: what's elsewhere shows as not shared. {goes}",
+            found.name, found.name
+        ),
+        reason: reason.to_owned(),
+    })
+}
+
 fn file_source(config: &Config, id: &str, reason: &str) -> Source {
     Source {
         id: id.to_owned(),
@@ -297,6 +325,9 @@ fn sources(config: &Config, manifest: &Manifest, granted: &[String]) -> Vec<Sour
                 config.agents.iter().filter_map(|agent| agent_source(config, &agent.id, &data.reason)).collect()
             }
             AGENT_DATABASE => agent_source(config, &data.agent, &data.reason).into_iter().collect(),
+            CHECKLIST => {
+                config.projects.iter().filter_map(|project| checklist_source(config, manifest, &project.id, &data.reason)).collect()
+            }
             _ => Vec::new(),
         };
         for source in found {
@@ -382,6 +413,15 @@ pub(crate) fn requested(config: &Config, manifest: &Manifest) -> Vec<v1::AppData
             ACTIVITY => activity(&data.reason).info(false),
             CONVERSATIONS => conversations(&data.reason).info(false),
             SCHEDULE => schedule(&data.reason).info(false),
+            CHECKLIST => v1::AppDataSource {
+                id: format!("{}*", super::board::PREFIX),
+                label: "The checklists of projects you choose".to_owned(),
+                reason: data.reason.clone(),
+                holds: "Each project's agents' checklist items and goals, with their words and history, the requests about them waiting for you and what landed for them, for each project you choose."
+                    .to_owned(),
+                private: true,
+                ..Default::default()
+            },
             FILE => v1::AppDataSource {
                 id: format!("{}*", files::PREFIX),
                 kind: v1::AppDataKind::File.into(),
@@ -433,6 +473,7 @@ pub(crate) fn added(before: &Manifest, after: &Manifest) -> Vec<String> {
             (CONVERSATIONS, _) => "Ask to read your agents' conversations".to_owned(),
             (SCHEDULE, _) => "Ask to read your agents' schedule".to_owned(),
             (FILE, _) => "Ask to read files you choose".to_owned(),
+            (CHECKLIST, _) => "Ask to read the checklists of projects you choose".to_owned(),
             (_, "*") => "Ask to read agents' own databases".to_owned(),
             (_, agent) => format!("Ask to read the database of the agent \"{agent}\""),
         })
@@ -477,9 +518,9 @@ pub(crate) async fn query(factory: &Arc<Factory>, asked: wire::DataQuery) -> wir
         }
         source
     };
-    // A curator's database holds friends' words: an app could pass them to
-    // an agent untainted. The person reads it in
-    // the app instead.
+    // A curator's database holds other Claktories' reports, which it keeps
+    // contained: an app could pass them on. The person reads it in the app
+    // instead.
     if let Reads::Agent(agent) = &source.reads
         && factory.pipes.curator(agent)
     {
@@ -490,10 +531,11 @@ pub(crate) async fn query(factory: &Arc<Factory>, asked: wire::DataQuery) -> wir
     }
     let home = factory.home.clone();
     let agents = if source.reads == Reads::Schedule { schedule_agents(&factory.lock().config) } else { Vec::new() };
-    // What an agent's call reads of people's words goes back to it in the
-    // call's answer: the agent is marked as having read outside content.
-    let watch = !asked.caller.is_empty() && holds_others_words(&source.id);
-    let read_from = format!("what the {} app read from {}", manifest.name, source.label);
+    let scope = match &source.reads {
+        Reads::Checklist(project) => Some(super::board::Scope::of(factory, project)),
+        _ => None,
+    };
+    let redactor = factory.redaction.current();
     let ran = tokio::task::spawn_blocking(move || {
         let target = source.target();
         let db = sql::open_read_only(&home, &target).map_err(|why| (DataError::Failed, why))?;
@@ -503,55 +545,20 @@ pub(crate) async fn query(factory: &Arc<Factory>, asked: wire::DataQuery) -> wir
         if source.reads == Reads::Schedule {
             schedule_tables(&mut db, &agents).map_err(|error| (DataError::Failed, error.to_string()))?;
         }
+        if let Some(scope) = &scope {
+            super::board::tables(&mut db, scope).map_err(|error| (DataError::Failed, error.to_string()))?;
+        }
         if let Some(allowed) = source.allowed() {
             limit(&mut db, allowed).map_err(|error| (DataError::Failed, error.to_string()))?;
         }
-        let json = run(&db, &target, &asked.sql, &asked.params)?;
-        let words = watch && reads_words(&mut db, &source.reads, &asked.sql);
-        Ok((json, words, asked.caller))
+        run(&db, &redactor, &target, &asked.sql, &asked.params)
     })
     .await;
     match ran {
-        Ok(Ok((json, words, caller))) => {
-            if words {
-                crate::errands::read_outside(factory, &caller, &read_from);
-            }
-            wire::DataAnswer { json, ..Default::default() }
-        }
+        Ok(Ok(json)) => wire::DataAnswer { json, ..Default::default() },
         Ok(Err((error, message))) => answer(error, message),
         Err(_) => answer(DataError::Failed, "The query stopped."),
     }
-}
-
-/// The columns of Conversations' messages that hold what someone wrote.
-const MESSAGE_WORDS: &[&str] = &["summary", "text", "attachments"];
-
-/// Whether reading `column` of `table` from `reads` takes what people
-/// wrote: Conversations' messages' words, or any column of all of
-/// Claktory's records. A read of no column (`count(*)`) never does.
-fn words(reads: &Reads, table: &str, column: &str) -> bool {
-    match reads {
-        Reads::Conversations => table == "messages" && MESSAGE_WORDS.contains(&column),
-        Reads::Records => !column.is_empty(),
-        _ => false,
-    }
-}
-
-/// Whether `sql`, which just ran in `db`, read what people wrote from
-/// `reads` (`words`): SQLite says which columns it reads as it prepares
-/// it again, never running it. One it can't say counts as reading them.
-fn reads_words(db: &mut rusqlite::Connection, reads: &Reads, sql: &str) -> bool {
-    let found = Arc::new(AtomicBool::new(false));
-    let (seen, reads) = (found.clone(), reads.clone());
-    let watched = db.authorizer(Some(move |context: AuthContext<'_>| {
-        if let AuthAction::Read { table_name, column_name } = context.action
-            && words(&reads, table_name, column_name)
-        {
-            seen.store(true, Ordering::Relaxed);
-        }
-        Authorization::Allow
-    }));
-    watched.is_err() || db.prepare(sql).is_err() || found.load(Ordering::Relaxed)
 }
 
 /// A query of a file: walked, opened and read again now, as a table.
@@ -566,11 +573,12 @@ async fn query_file(factory: &Arc<Factory>, id: &str, asked: &wire::DataQuery) -
     };
     let home = factory.home.clone();
     let (sql, params) = (asked.sql.clone(), asked.params.clone());
+    let redactor = factory.redaction.current();
     let ran = tokio::task::spawn_blocking(move || {
         let shown = format!("{} in {words}", file.path);
         let bytes = files::read(&home, &folder, &file, &words).map_err(|why| (DataError::Failed, why))?;
-        let db = files::table(&bytes, &file, &shown).map_err(|why| (DataError::Failed, why))?;
-        run(&db, &Target::Own(String::new()), &sql, &params).map_err(|(error, message)| {
+        let db = files::table(&redactor, &bytes, &file, &shown).map_err(|why| (DataError::Failed, why))?;
+        run(&db, &redactor, &Target::Own(String::new()), &sql, &params).map_err(|(error, message)| {
             if message.starts_with("That isn't in this source") || message.contains("not authorized") {
                 (error, format!("A file has one table, {}: only reading it can be run.", files::TABLE))
             } else {
@@ -614,8 +622,9 @@ fn refused(error: &rusqlite::Error, target: &Target) -> (DataError, String) {
     (DataError::Invalid, sql::sql_error(error, target))
 }
 
-/// Runs one read-only statement: its rows as JSON.
-fn run(db: &rusqlite::Connection, target: &Target, text: &str, params: &str) -> Result<String, (DataError, String)> {
+/// Runs one read-only statement: its rows as JSON, the vault's values
+/// hidden in every cell before anything is cut.
+fn run(db: &rusqlite::Connection, redactor: &factory_agent::Redactor, target: &Target, text: &str, params: &str) -> Result<String, (DataError, String)> {
     if !matches!(first_word(text).as_str(), "select" | "with") {
         return Err((DataError::Invalid, "Only a SELECT (or WITH) statement can be run.".into()));
     }
@@ -638,7 +647,7 @@ fn run(db: &rusqlite::Connection, target: &Target, text: &str, params: &str) -> 
     let failed = |error: rusqlite::Error| (DataError::Failed, sql::sql_error(&error, target));
     let (mut out, mut bytes, mut more) = (Vec::new(), 0, false);
     while let Some(row) = rows.next().map_err(failed)? {
-        let cells: Vec<Value> = (0..width).map(|index| row.get_ref(index).map(cell).unwrap_or(Value::Null)).collect();
+        let cells: Vec<Value> = (0..width).map(|index| row.get_ref(index).map(|value| cell(redactor, value)).unwrap_or(Value::Null)).collect();
         let row = Value::Array(cells);
         let weight = row.to_string().len() + 1;
         if out.len() == MAX_ROWS || bytes + weight > MAX_BYTES {
@@ -728,13 +737,19 @@ fn allows(allowed: &Allowed, own: &[String], database: Option<&str>, action: &Au
     }
 }
 
-fn cell(value: ValueRef<'_>) -> Value {
+/// A cell as an app is given it, the vault's values hidden: a blob as
+/// base64, unless it holds one, when it's given as its text, hidden.
+fn cell(redactor: &factory_agent::Redactor, value: ValueRef<'_>) -> Value {
     match value {
         ValueRef::Null => Value::Null,
         ValueRef::Integer(integer) => json!(integer),
         ValueRef::Real(real) => serde_json::Number::from_f64(real).map_or(Value::Null, Value::Number),
-        ValueRef::Text(text) => Value::String(String::from_utf8_lossy(text).into_owned()),
-        ValueRef::Blob(blob) => Value::String(STANDARD.encode(blob)),
+        ValueRef::Text(text) => Value::String(redactor.redact(&String::from_utf8_lossy(text)).into_owned()),
+        ValueRef::Blob(blob) => {
+            let text = String::from_utf8_lossy(blob);
+            let hidden = redactor.redact(&text);
+            Value::String(if hidden == text { STANDARD.encode(blob) } else { hidden.into_owned() })
+        }
     }
 }
 
@@ -811,45 +826,17 @@ mod tests {
     }
 
     #[test]
-    fn what_people_wrote_is_told_from_counts_and_times() {
-        let read = |reads: Reads, sql: &str| {
-            let mut db = rusqlite::Connection::open_in_memory().unwrap();
-            db.execute_batch("CREATE TABLE messages (id INTEGER, created INTEGER, summary TEXT, text TEXT, attachments TEXT)").unwrap();
-            reads_words(&mut db, &reads, sql)
-        };
-        for sql in [
-            "SELECT text FROM messages",
-            "SELECT id FROM messages WHERE summary LIKE '%key%'",
-            "SELECT count(attachments) FROM messages",
-            "WITH m AS (SELECT Text AS t FROM messages) SELECT count(*) FROM m",
-            "SELECT * FROM messages",
-        ] {
-            assert!(read(Reads::Conversations, sql), "{sql}");
-            assert!(read(Reads::Records, sql), "{sql}");
-        }
-        for sql in ["SELECT count(*) FROM messages", "SELECT 1", "SELECT id, created FROM messages"] {
-            assert!(!read(Reads::Conversations, sql), "{sql}");
-        }
-        assert!(!read(Reads::Records, "SELECT count(*) FROM messages"));
-        assert!(read(Reads::Records, "SELECT created FROM messages"), "all of the records: any column");
-        assert!(read(Reads::Conversations, "SELECT nothing FROM nowhere"), "what can't be told counts");
-        for reads in [Reads::Activity, Reads::Schedule, Reads::Agent("lea".into())] {
-            assert!(!read(reads, "SELECT text FROM messages"));
-        }
-    }
-
-    #[test]
     fn one_read_only_statement_answers_its_rows_as_json() {
         let db = db();
         let target = Target::Own("lea".into());
         let answer: Value =
-            serde_json::from_str(&run(&db, &target, "-- per day\nSELECT day, n, cost, raw FROM runs WHERE n > ?1", "[2]").unwrap())
+            serde_json::from_str(&run(&db, &factory_agent::Redactor::default(), &target, "-- per day\nSELECT day, n, cost, raw FROM runs WHERE n > ?1", "[2]").unwrap())
                 .unwrap();
         assert_eq!(answer["columns"], json!(["day", "n", "cost", "raw"]));
         assert_eq!(answer["rows"], json!([["mon", 3, 1.5, "AP8="], ["tue", 4, null, null]]));
         assert_eq!(answer["more"], false);
         let with: Value =
-            serde_json::from_str(&run(&db, &target, "WITH d AS (SELECT day FROM runs) SELECT count(*) FROM d", "").unwrap()).unwrap();
+            serde_json::from_str(&run(&db, &factory_agent::Redactor::default(), &target, "WITH d AS (SELECT day FROM runs) SELECT count(*) FROM d", "").unwrap()).unwrap();
         assert_eq!(with["rows"], json!([[2]]));
 
         for (sql, params, why) in [
@@ -861,7 +848,7 @@ mod tests {
             ("SELECT ?1", "{\"a\": 1}", "params must be a list"),
             ("SELECT ?1", "[", "params must be a JSON list"),
         ] {
-            let (error, message) = run(&db, &target, sql, params).unwrap_err();
+            let (error, message) = run(&db, &factory_agent::Redactor::default(), &target, sql, params).unwrap_err();
             assert_eq!(error, DataError::Invalid, "{sql}");
             assert!(message.contains(why), "{sql}: {message}");
         }
@@ -890,7 +877,7 @@ mod tests {
         let mut db = records();
         limit(&mut db, &ACTIVITY_ALLOWED).unwrap();
         let target = Target::Factory;
-        let rows = |sql: &str| -> Value { serde_json::from_str::<Value>(&run(&db, &target, sql, "").unwrap()).unwrap()["rows"].clone() };
+        let rows = |sql: &str| -> Value { serde_json::from_str::<Value>(&run(&db, &factory_agent::Redactor::default(), &target, sql, "").unwrap()).unwrap()["rows"].clone() };
         assert_eq!(rows("SELECT agent, COUNT(*) FROM messages GROUP BY agent"), json!([["lea", 2]]));
         assert_eq!(rows("SELECT count(*) FROM messages"), json!([[2]]));
         assert_eq!(rows("SELECT r.agent FROM runs r JOIN messages m ON m.agent = r.agent WHERE m.id = 1"), json!([["lea"]]));
@@ -920,7 +907,7 @@ mod tests {
             "WITH c AS (SELECT 1 FROM memory_notes) SELECT count(*) FROM c",
             "WITH c AS (SELECT text FROM messages GROUP BY text) SELECT 1 FROM c UNION ALL SELECT 2 WHERE NOT EXISTS (SELECT 1 FROM c)",
         ] {
-            let (error, message) = run(&db, &target, sql, "").unwrap_err();
+            let (error, message) = run(&db, &factory_agent::Redactor::default(), &target, sql, "").unwrap_err();
             assert_eq!(error, DataError::Invalid, "{sql}");
             assert!(message.contains("isn't in this source"), "{sql}: {message}");
         }
@@ -931,10 +918,10 @@ mod tests {
         let mut db = records();
         limit(&mut db, &CONVERSATIONS_ALLOWED).unwrap();
         let target = Target::Factory;
-        let said: Value = serde_json::from_str(&run(&db, &target, "SELECT text FROM messages ORDER BY id", "").unwrap()).unwrap();
+        let said: Value = serde_json::from_str(&run(&db, &factory_agent::Redactor::default(), &target, "SELECT text FROM messages ORDER BY id", "").unwrap()).unwrap();
         assert_eq!(said["rows"], json!([["my bank password is hunter2"], ["hi"]]));
         for sql in ["SELECT agent FROM runs", "SELECT body FROM memory_notes"] {
-            assert_eq!(run(&db, &target, sql, "").unwrap_err().0, DataError::Invalid, "{sql}");
+            assert_eq!(run(&db, &factory_agent::Redactor::default(), &target, sql, "").unwrap_err().0, DataError::Invalid, "{sql}");
         }
     }
 
@@ -1025,7 +1012,7 @@ mod tests {
         schedule_tables(&mut db, &agents).unwrap();
         limit(&mut db, &SCHEDULE_ALLOWED).unwrap();
         let target = Target::Factory;
-        let rows = |sql: &str| -> Value { serde_json::from_str::<Value>(&run(&db, &target, sql, "").unwrap()).unwrap()["rows"].clone() };
+        let rows = |sql: &str| -> Value { serde_json::from_str::<Value>(&run(&db, &factory_agent::Redactor::default(), &target, sql, "").unwrap()).unwrap()["rows"].clone() };
         assert_eq!(rows("SELECT name, kind, next_due FROM monitors ORDER BY id"), json!([["Logs", "every", null], ["Disk", "check", null], ["Release", "at", null]]));
         assert_eq!(
             rows("SELECT agent, id, kind, spec FROM monitor_specs ORDER BY id"),
@@ -1052,11 +1039,11 @@ mod tests {
             "SELECT text FROM messages",
             "SELECT blocked_on FROM checklist_items",
         ] {
-            let (error, message) = run(&db, &target, sql, "").unwrap_err();
+            let (error, message) = run(&db, &factory_agent::Redactor::default(), &target, sql, "").unwrap_err();
             assert_eq!(error, DataError::Invalid, "{sql}");
             assert!(message.contains("isn't in this source"), "{sql}: {message}");
         }
-        assert_eq!(run(&db, &target, "DELETE FROM temp.agents", "").unwrap_err().0, DataError::Invalid);
+        assert_eq!(run(&db, &factory_agent::Redactor::default(), &target, "DELETE FROM temp.agents", "").unwrap_err().0, DataError::Invalid);
         drop(db);
         assert_eq!(std::fs::read(&path).unwrap(), before, "factory.db as it was");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1080,13 +1067,14 @@ mod tests {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         let target = Target::Factory;
         let many: Value = serde_json::from_str(
-            &run(&db, &target, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n LIMIT 10001) SELECT i FROM n", "").unwrap(),
+            &run(&db, &factory_agent::Redactor::default(), &target, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n LIMIT 10001) SELECT i FROM n", "").unwrap(),
         )
         .unwrap();
         assert_eq!((many["rows"].as_array().unwrap().len(), &many["more"]), (MAX_ROWS, &json!(true)));
         let big: Value = serde_json::from_str(
             &run(
                 &db,
+                &factory_agent::Redactor::default(),
                 &target,
                 "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n LIMIT 100) SELECT zeroblob(100000) FROM n",
                 "",

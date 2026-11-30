@@ -1,11 +1,11 @@
 // A move of this Claktory an agent started waits for the
 // person's own Confirm: besides floating over the window, it's in Needs
 // you, opening to the same card.
-import 'package:factory_app/highlights.dart' show HighlightStore;
 import 'package:factory_app/inbox.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/scope.dart';
-import 'package:factory_app/settings_shell.dart' show settingGlowKey;
+import 'package:factory_app/settings_shell.dart'
+    show SettingAnchor, SettingAnchors, SettingAnchorsState;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -73,7 +73,7 @@ void main() {
   });
 
   testWidgets('once under way, the opened item says so, with Follow it to '
-      "General's move, glowing (Settings spec §5)", (tester) async {
+      "General's move, marked (Settings spec §5)", (tester) async {
     final harness = Harness(_workspace()..highlights = true)
       ..backend.appliesLayouts = true;
     await harness.show(tester, size: const Size(1200, 900));
@@ -92,11 +92,6 @@ void main() {
     );
     await settle(tester);
     expect(_inNeedsYou(find.text('This move is under way.')), findsOneWidget);
-    final glowed = <String>{};
-    void seen() =>
-        glowed.addAll(harness.backend.highlights.glows.map((glow) => glow.key));
-    harness.backend.highlights.addListener(seen);
-    addTearDown(() => harness.backend.highlights.removeListener(seen));
     await tester.tap(_inNeedsYou(find.text('Follow it')));
     await settle(tester);
     // Settings takes the window (no agent to open it beside): General
@@ -105,7 +100,12 @@ void main() {
       find.byKey(const ValueKey('settings-section:general')),
       findsOneWidget,
     );
-    expect(glowed, contains(settingGlowKey('move')));
-    await tester.pump(HighlightStore.duration);
+    expect(
+      tester
+          .state<SettingAnchorsState>(find.byType(SettingAnchors).last)
+          .marked,
+      'move',
+    );
+    await tester.pump(SettingAnchor.markFor + SettingAnchor.fade);
   });
 }

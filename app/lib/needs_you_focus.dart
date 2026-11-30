@@ -58,6 +58,7 @@ import 'layout.dart' show viewerKindFor, viewerLeaf;
 import 'message_box.dart' show AgentMessageTarget, MessageBox, MessageTarget;
 import 'card_answer.dart';
 import 'card_files.dart' show CardAttachButton, CardDropArea, CardFileDrop;
+import 'needs_you_unasked.dart' show UnaskedFold;
 import 'needs_you_alerts.dart' show alertsOf, isUrgentAlert;
 import 'needs_you_entries.dart';
 import 'needs_you_history.dart'
@@ -97,6 +98,7 @@ import 'usage_wait.dart' show atWork;
 import 'visible_codes.dart' show proseCodes, visibleCodes;
 import 'voice_session.dart' show activeVoice;
 import 'waiting.dart' show NeedsYouMark;
+import 'windows_caption.dart' show CaptionGap;
 import 'zoom.dart' show ZoomScope;
 import 'ipad/workbench.dart' show keyboardOverWindow;
 
@@ -109,9 +111,20 @@ const focusChangeGuard = Duration(seconds: 1);
 /// a second click meant for the card before never answers it unseen.
 const focusArriveGuard = Duration(milliseconds: 500);
 
+/// How long the sitting's first card may still give way to the one the
+/// order puts first as the cards' times come in: too soon to be read.
+/// Past it, only a card not come yet (nothing to read) gives way.
+const focusSettleFor = Duration(seconds: 1);
+
 /// How long the first ⌘↩ on a card that runs something waits for the
 /// second (§5.6, Execute).
 const focusPressAgainWithin = Duration(seconds: 3);
+
+/// How long after the person answers a hand-off from Claktory's browser
+/// (a code, an agreement, a sign-in) the errand's next hand-off may still
+/// take the stage in place of the card moved on to: the site asking for
+/// another code, say, is the same piece of work.
+const focusHandoffFollows = Duration(minutes: 2);
 
 /// How long the receipt of an accepted answer shows (§5.3).
 const focusReceiptFor = Duration(seconds: 2);
@@ -241,6 +254,11 @@ class FocusSession extends ChangeNotifier {
   /// The card showing was asked for ([Backend.needsYouCard]): it stays
   /// while the order still settles around it.
   var _pinned = false;
+
+  /// The person touched or scrolled a card, or moved on from one
+  /// answered: the stage keeps its card even while the order still
+  /// settles.
+  var _stageHeld = false;
 
   final _outcomes = <String, FocusOutcome>{};
 
@@ -694,6 +712,8 @@ class FocusSession extends ChangeNotifier {
         answer.typed &&
         !answer.wantsText &&
         run != answer.onYes;
+    // A step's Done with more to do: the card comes back at the next one.
+    if (_stepsLeft(key) > 1) _stepping.add(key);
     await _send(key, run);
   }
 
@@ -798,15 +818,64 @@ class FocusSession extends ChangeNotifier {
         _current != key) {
       return;
     }
-    _saidNo.add(key);
     _resolvedHere.remove(key);
-    _replies[key] = false;
+    // Can't do this on a procedure's step: it waits for its agent to fix
+    // the step, as a reply waits for its answer, and the stage stays.
+    if (_stepsLeft(key) > 0) {
+      _couldnt[key] = "Couldn't do step ${_stepAt(key)}";
+      _replies[key] = true;
+    } else {
+      _saidNo.add(key);
+      _replies[key] = false;
+    }
     await _send(key, () => run(null));
   }
 
   /// The cards whose no went from here: their receipt says Dismissed, since
   /// the card held reads as it was before the answer (Zucchero row 650).
   final _saidNo = <String>{};
+
+  /// Cards whose procedure step went from here with more steps after it:
+  /// held by their Claktory for Undo, they're gone from what waits until
+  /// the answer goes, then come back at the next step, and the stage
+  /// waits for them rather than moving on.
+  final _stepping = <String>{};
+
+  /// What a Can't do this from here on a procedure's step reads, while
+  /// its agent fixes the step: "Couldn't do step 3".
+  final _couldnt = <String, String>{};
+
+  /// The errand whose hand-off the person just answered here, and when:
+  /// its next hand-off comes onto the stage in place of the card moved on
+  /// to, while they haven't touched or moved since.
+  ({String errand, DateTime at})? _handoff;
+
+  /// The steps of [key]'s procedure still to do; 0 for a card that isn't
+  /// one.
+  int _stepsLeft(String key) {
+    final item = _items[key];
+    final entry = item == null ? null : entries.entryOf(item);
+    if (entry == null || !entry.hasAskPerson()) return 0;
+    return entry.askPerson.steps
+        .where(
+          (step) =>
+              step.state == AskStepState.ASK_STEP_STATE_PENDING ||
+              step.state == AskStepState.ASK_STEP_STATE_UNSPECIFIED,
+        )
+        .length;
+  }
+
+  /// The number of the step [key]'s procedure is at, counting from 1.
+  int _stepAt(String key) {
+    final entry = entries.entryOf(_items[key]!);
+    final steps = entry?.askPerson.steps ?? const <AskStep>[];
+    final at = steps.indexWhere(
+      (step) =>
+          step.state == AskStepState.ASK_STEP_STATE_PENDING ||
+          step.state == AskStepState.ASK_STEP_STATE_UNSPECIFIED,
+    );
+    return at < 0 ? steps.length : at + 1;
+  }
 
   /// The cards Resolve closed from here: their receipt says Resolved, as
   /// [_saidNo]'s say Dismissed.
@@ -837,6 +906,7 @@ class FocusSession extends ChangeNotifier {
     if (!_disposed &&
         _waiting.contains(key) &&
         _outcomes[key]?.state == FocusOutcomeState.sending) {
+      _stepping.remove(key);
       _outcomes.remove(key);
       notifyListeners();
     }
@@ -985,6 +1055,7 @@ class FocusSession extends ChangeNotifier {
   /// Makes [key] the card on the stage.
   void select(String key) {
     if (!_items.containsKey(key)) return;
+    _handoff = null;
     if (key == _current) {
       record = null;
       return;
@@ -1003,6 +1074,7 @@ class FocusSession extends ChangeNotifier {
   void previous() => _step(-1);
 
   void _step(int by) {
+    _handoff = null;
     final waiting = this.waiting;
     if (waiting.isEmpty) {
       // On from the last card, answered or replied on: nothing left.
@@ -1037,6 +1109,7 @@ class FocusSession extends ChangeNotifier {
   /// Until then its row says "Sending…".
   void sending(String key) {
     if (!_items.containsKey(key)) return;
+    _handoff = null;
     _settled = true;
     _acted[key] = _now();
     if (_waiting.contains(key)) {
@@ -1052,7 +1125,17 @@ class FocusSession extends ChangeNotifier {
   /// The person pressed something in [key]'s card here (one of its own
   /// buttons): if it stops waiting soon after, it was their answer here.
   void touched(String key) {
-    if (_items.containsKey(key)) _acted[key] = _now();
+    if (!_items.containsKey(key)) return;
+    _acted[key] = _now();
+    _stageHeld = true;
+    _handoff = null;
+  }
+
+  /// The person scrolled the card on the stage: it stays there while the
+  /// order settles, as a touch keeps it.
+  void reading() {
+    _stageHeld = true;
+    _handoff = null;
   }
 
   /// The answer to [key] didn't go (refused, or the connection dropped):
@@ -1140,6 +1223,19 @@ class FocusSession extends ChangeNotifier {
     // Gone from what waits: answered (here or elsewhere), or taken back.
     for (final key in _waiting.difference(keys)) {
       final item = _items[key]!;
+      // A step answered with more to do, held for Undo (from here, or by
+      // its card's look while the hold is listed): not finished for the
+      // person, so nothing ends and the stage waits for the next step.
+      // Can't do this from here isn't one: it waits for its agent.
+      if (!_couldnt.containsKey(key) &&
+          (_stepping.contains(key) ||
+              (_stepsLeft(key) > 1 &&
+                  workspace.heldAnswers.any(
+                    (held) => heldAnswers(held, item),
+                  )))) {
+        _stepping.add(key);
+        continue;
+      }
       final acted = _acted[key];
       // Held by its Claktory for Undo, its card still reads as waiting:
       // worded as the answer sent says. An answer held for this device
@@ -1165,7 +1261,7 @@ class FocusSession extends ChangeNotifier {
       _outcomes[key] = FocusOutcome(
         FocusOutcomeState.ended,
         // The card held may still read as it was before the reply.
-        replied && !item.isAlert ? 'Replied' : ended,
+        replied && !item.isAlert ? _couldnt.remove(key) ?? 'Replied' : ended,
         here: here,
         replied: replied,
       );
@@ -1183,7 +1279,9 @@ class FocusSession extends ChangeNotifier {
           (answer.value?.keep ?? false) ||
           CommandRunsShown.of(backend).shows(key);
       if (key == _current && here && !keep && !replied) {
+        final errand = entries.entryOf(item)?.askPerson.handoff.errandId ?? '';
         _moveOn(key, keys);
+        if (errand.isNotEmpty) _handoff = (errand: errand, at: _now());
       }
     }
     // Its card come back as answered: how it ended, in its own words now,
@@ -1238,6 +1336,11 @@ class FocusSession extends ChangeNotifier {
     // rises to the top of its kind as one that came in, marked until it's
     // opened; the one showing stays put.
     for (final key in keys.difference(_waiting)) {
+      // At its next step: no longer on its way.
+      if (_stepping.remove(key) &&
+          _outcomes[key]?.state == FocusOutcomeState.sending) {
+        _outcomes.remove(key);
+      }
       if (_replied.contains(key) || (_outcomes[key]?.replied ?? false)) {
         _newAnswer.add(key);
       }
@@ -1265,6 +1368,7 @@ class FocusSession extends ChangeNotifier {
       final gone =
           !keys.contains(key) &&
           !_outcomes.containsKey(key) &&
+          !_stepping.contains(key) &&
           !(key == _current && key == _lookedAt);
       if (gone) {
         _items.remove(key);
@@ -1273,12 +1377,35 @@ class FocusSession extends ChangeNotifier {
       return gone;
     });
 
+    // The errand just answered hands the person its next step (another
+    // code): that, in place of the card moved on to.
+    if (_handoff case final handoff?) {
+      if (_now().difference(handoff.at) > focusHandoffFollows) {
+        _handoff = null;
+      } else if (waiting
+              .where(
+                (item) =>
+                    item.key != _current &&
+                    entries.entryOf(item)?.askPerson.handoff.errandId ==
+                        handoff.errand,
+              )
+              .firstOrNull
+          case final next?) {
+        _handoff = null;
+        _setCurrent(next.key);
+      }
+    }
+
     // Nothing showing yet, or nothing left before: the first that waits.
     // The order still settling as the cards come in: the first of what
     // waited when it began, never one that came in since.
     if (_current == null || !_items.containsKey(_current)) {
       _setCurrent(waiting.firstOrNull?.key);
-    } else if (!_settled && !_pinned && _waiting.contains(_current)) {
+    } else if (!_settled &&
+        !_pinned &&
+        !_stageHeld &&
+        _waiting.contains(_current) &&
+        !_readable(_items[_current]!)) {
       final first = waiting
           .where((item) => _initial!.contains(item.key))
           .firstOrNull;
@@ -1343,9 +1470,17 @@ class FocusSession extends ChangeNotifier {
     }
   }
 
+  /// Whether [item] on the stage may be being read: its card has come,
+  /// and the sitting's first moment ([focusSettleFor]) is past. Until
+  /// then the stage shows the first of the order as it settles.
+  bool _readable(NeedsYouItem item) =>
+      _now().difference(_startedAt) >= focusSettleFor &&
+      (!item.isEntry || entries.entryOf(item) != null);
+
   /// On from [key] to the next of [keys] waiting, after its place.
   void _moveOn(String key, Set<String> keys) {
     _waiting = keys;
+    _stageHeld = true;
     final place = _order.indexOf(key);
     final after = [
       for (final next in _order.skip(place + 1))
@@ -1451,7 +1586,11 @@ bool focusRepliedTo(Entry? entry) {
   if (entry == null) return false;
   if (entry.hasAskPerson()) {
     final ask = entry.askPerson;
-    return _closed(ask) && ask.replied && !ask.resolved;
+    // A step it couldn't do waits for its agent, as a reply does.
+    final stopped = ask.steps.any(
+      (step) => step.state == AskStepState.ASK_STEP_STATE_CANT,
+    );
+    return _closed(ask) && (ask.replied || stopped) && !ask.resolved;
   }
   if (entry.hasProposal()) return entry.proposal.replied;
   if (entry.hasSecretRequest()) return entry.secretRequest.replied;
@@ -1460,6 +1599,8 @@ bool focusRepliedTo(Entry? entry) {
   if (entry.hasAppGrant()) return entry.appGrant.replied;
   if (entry.hasAppAccess()) return entry.appAccess.replied;
   if (entry.hasComputerRequest()) return entry.computerRequest.replied;
+  if (entry.hasUpdateRequest()) return entry.updateRequest.replied;
+  if (entry.hasProviderRequest()) return entry.providerRequest.replied;
   return false;
 }
 
@@ -1896,6 +2037,13 @@ class FocusQueue extends StatelessWidget {
                 ? _QueueHistory(session: session, onPicked: onPicked)
                 : _QueueWaiting(session: session, onPicked: onPicked),
           ),
+          // Under the queue, folded: items that wait on the person with no
+          // request, which focus mode has no card for.
+          if (!session.history)
+            const Padding(
+              padding: EdgeInsets.fromLTRB(Space.s, 0, Space.s, Space.s),
+              child: UnaskedFold(compact: true),
+            ),
         ],
       ),
     );
@@ -3378,189 +3526,197 @@ class _StageHeader extends StatelessWidget {
               : agentColor(agent.color).withValues(alpha: 0.06),
           border: Border(bottom: BorderSide(color: palette.hairline)),
         ),
-        child: Row(
-          children: [
-            if (listToggle) ...[
-              // The list hidden, the header runs under the window's
-              // traffic lights, which don't zoom with the app.
-              if (!session.listShown &&
-                  defaultTargetPlatform == TargetPlatform.macOS)
-                SizedBox(
-                  width: 80 / (ZoomScope.of(context)?.level ?? 1) - Space.xl,
-                ),
-              _ListToggle(session: session, list: list),
-              const SizedBox(width: Space.m),
-            ],
-            if (agent != null) ...[
-              AgentCharacter(agent: agent, size: 32),
-              const SizedBox(width: Space.m),
-            ] else if (asking != null) ...[
-              // In the colors its row in the list has.
-              SizedBox.square(
-                dimension: 32,
-                child: Center(
-                  child: PortalGlyph(
-                    size: 24,
-                    color: session.isWaiting(item!.key)
-                        ? pipeColor
-                        : palette.textFaint,
+        child: CaptionGap(
+          child: Row(
+            children: [
+              if (listToggle) ...[
+                // The list hidden, the header runs under the window's
+                // traffic lights, which don't zoom with the app.
+                if (!session.listShown &&
+                    defaultTargetPlatform == TargetPlatform.macOS)
+                  SizedBox(
+                    width: 80 / (ZoomScope.of(context)?.level ?? 1) - Space.xl,
+                  ),
+                _ListToggle(session: session, list: list),
+                const SizedBox(width: Space.m),
+              ],
+              if (agent != null) ...[
+                AgentCharacter(agent: agent, size: 32),
+                const SizedBox(width: Space.m),
+              ] else if (asking != null) ...[
+                // In the colors its row in the list has.
+                SizedBox.square(
+                  dimension: 32,
+                  child: Center(
+                    child: PortalGlyph(
+                      size: 24,
+                      color: session.isWaiting(item!.key)
+                          ? pipeColor
+                          : palette.textFaint,
+                    ),
                   ),
                 ),
-              ),
-              const SizedBox(width: Space.m),
-            ],
-            // Who, and the actions beside it as words while they fit;
-            // narrower (an iPad's focused tier, a Mac at a large text
-            // size), the actions as glyphs, their words to VoiceOver.
-            Expanded(
-              child: LayoutBuilder(
-                builder: (context, box) {
-                  final go = item != null && focusGoesSomewhere(item);
-                  void goThere() =>
-                      leaveFocusModeForConversation(context, item!);
+                const SizedBox(width: Space.m),
+              ],
+              // Who, and the actions beside it as words while they fit;
+              // narrower (an iPad's focused tier, a Mac at a large text
+              // size), the actions as glyphs, their words to VoiceOver.
+              Expanded(
+                child: LayoutBuilder(
+                  builder: (context, box) {
+                    final go = item != null && focusGoesSomewhere(item);
+                    void goThere() =>
+                        leaveFocusModeForConversation(context, item!);
 
-                  final open = session.conversationOpen;
-                  final whose = agent == null
-                      ? 'conversation'
-                      : "${agent.name}'s conversation";
-                  final conversationTip =
-                      '${open ? 'Hide' : 'Show'} $whose · ⇧⌘C';
-                  final labels = [
-                    if (go) focusOpenLabel(item),
-                    if (showContextButton) 'Conversation',
-                  ];
-                  // ˄ ˅ always; "2 of 5" only while it fits too.
-                  final (at, of) = session.position;
-                  final stepping = steps && of > 0;
-                  final room =
-                      box.maxWidth -
-                      _buttonsWidth(context, labels) -
-                      // The Conversation toggle's glyph.
-                      0 -
-                      (stepping ? 2 * Metrics.of(context).target + Space.s : 0);
-                  final words = room >= _whoAtLeast;
-                  final count =
-                      stepping &&
-                      at > 0 &&
-                      room -
-                              Space.xs -
-                              _textWidth(context, '$at of $of', type.caption) >=
-                          _whoAtLeast;
-                  return Row(
-                    children: [
-                      if (item != null)
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              // Its agent's role quietly beside its name,
-                              // cut first (§3.10).
-                              Builder(
-                                builder: (context) {
-                                  final named = needsYouWho(
-                                    workspace,
-                                    item,
-                                    who,
-                                  );
-                                  return NameRoleLine(
-                                    name: named.name,
-                                    role: named.role.isNotEmpty
-                                        ? named.role
-                                        : otherSide,
-                                    after: [
-                                      if (named.after.isNotEmpty)
-                                        TextSpan(text: named.after),
-                                    ],
-                                    style: type.emphasis.copyWith(
-                                      color: palette.text,
-                                    ),
-                                    roleStyle: type.emphasis.copyWith(
-                                      color: palette.textMuted,
-                                      fontWeight: FontWeight.w400,
-                                    ),
-                                  );
-                                },
-                              ),
-                              if (project != null || pipe != null || time > 0)
-                                Ticking(
-                                  active: time > 0,
-                                  builder: (context, now) => Text(
-                                    [
-                                      if (project != null) project.name,
-                                      if (pipe != null) pipe.name,
-                                      if (time > 0)
-                                        'Waited ${formatAge(time, now).replaceFirst(' ago', '')}',
-                                    ].join(' · '),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: type.caption.copyWith(
-                                      color: palette.textFaint,
+                    final open = session.conversationOpen;
+                    final whose = agent == null
+                        ? 'conversation'
+                        : "${agent.name}'s conversation";
+                    final conversationTip =
+                        '${open ? 'Hide' : 'Show'} $whose · ⇧⌘C';
+                    final labels = [
+                      if (go) focusOpenLabel(item),
+                      if (showContextButton) 'Conversation',
+                    ];
+                    // ˄ ˅ always; "2 of 5" only while it fits too.
+                    final (at, of) = session.position;
+                    final stepping = steps && of > 0;
+                    final room =
+                        box.maxWidth -
+                        _buttonsWidth(context, labels) -
+                        // The Conversation toggle's glyph.
+                        0 -
+                        (stepping
+                            ? 2 * Metrics.of(context).target + Space.s
+                            : 0);
+                    final words = room >= _whoAtLeast;
+                    final count =
+                        stepping &&
+                        at > 0 &&
+                        room -
+                                Space.xs -
+                                _textWidth(
+                                  context,
+                                  '$at of $of',
+                                  type.caption,
+                                ) >=
+                            _whoAtLeast;
+                    return Row(
+                      children: [
+                        if (item != null)
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                // Its agent's role quietly beside its name,
+                                // cut first (§3.10).
+                                Builder(
+                                  builder: (context) {
+                                    final named = needsYouWho(
+                                      workspace,
+                                      item,
+                                      who,
+                                    );
+                                    return NameRoleLine(
+                                      name: named.name,
+                                      role: named.role.isNotEmpty
+                                          ? named.role
+                                          : otherSide,
+                                      after: [
+                                        if (named.after.isNotEmpty)
+                                          TextSpan(text: named.after),
+                                      ],
+                                      style: type.emphasis.copyWith(
+                                        color: palette.text,
+                                      ),
+                                      roleStyle: type.emphasis.copyWith(
+                                        color: palette.textMuted,
+                                        fontWeight: FontWeight.w400,
+                                      ),
+                                    );
+                                  },
+                                ),
+                                if (project != null || pipe != null || time > 0)
+                                  Ticking(
+                                    active: time > 0,
+                                    builder: (context, now) => Text(
+                                      [
+                                        if (project != null) project.name,
+                                        if (pipe != null) pipe.name,
+                                        if (time > 0)
+                                          'Waited ${formatAge(time, now).replaceFirst(' ago', '')}',
+                                      ].join(' · '),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: type.caption.copyWith(
+                                        color: palette.textFaint,
+                                      ),
                                     ),
                                   ),
-                                ),
-                            ],
-                          ),
-                        )
-                      else
-                        const Spacer(),
-                      const SizedBox(width: Space.s),
-                      if (stepping) ...[
-                        _Steps(session: session, count: count),
+                              ],
+                            ),
+                          )
+                        else
+                          const Spacer(),
                         const SizedBox(width: Space.s),
-                      ],
-                      if (go)
-                        words
-                            ? Button(
-                                label: focusOpenLabel(item),
-                                onPressed: goThere,
-                              )
-                            : GlyphButton(
-                                label: focusOpenLabel(item),
-                                active: false,
-                                onTap: goThere,
-                                glyph: (color) => ExtensionGlyph(
-                                  icon: 'message-square-text',
-                                  name: '',
-                                  color: color,
-                                ),
-                              ),
-                      if (showContextButton)
-                        focusTip(
-                          conversationTip,
+                        if (stepping) ...[
+                          _Steps(session: session, count: count),
+                          const SizedBox(width: Space.s),
+                        ],
+                        if (go)
                           words
-                              // On while it shows: it hides it.
-                              ? Semantics(
-                                  selected: open,
-                                  child: Button(
-                                    label: 'Conversation',
+                              ? Button(
+                                  label: focusOpenLabel(item),
+                                  onPressed: goThere,
+                                )
+                              : GlyphButton(
+                                  label: focusOpenLabel(item),
+                                  active: false,
+                                  onTap: goThere,
+                                  glyph: (color) => ExtensionGlyph(
+                                    icon: 'message-square-text',
+                                    name: '',
+                                    color: color,
+                                  ),
+                                ),
+                        if (showContextButton)
+                          focusTip(
+                            conversationTip,
+                            words
+                                // On while it shows: it hides it.
+                                ? Semantics(
                                     selected: open,
+                                    child: Button(
+                                      label: 'Conversation',
+                                      selected: open,
+                                      glyph: (color) => ExtensionGlyph(
+                                        icon: 'panel-right',
+                                        name: '',
+                                        color: color,
+                                      ),
+                                      onPressed: session.toggleConversationOpen,
+                                    ),
+                                  )
+                                : GlyphButton(
+                                    label: 'Conversation',
+                                    active: open,
+                                    onTap: session.toggleConversationOpen,
                                     glyph: (color) => ExtensionGlyph(
                                       icon: 'panel-right',
                                       name: '',
                                       color: color,
                                     ),
-                                    onPressed: session.toggleConversationOpen,
                                   ),
-                                )
-                              : GlyphButton(
-                                  label: 'Conversation',
-                                  active: open,
-                                  onTap: session.toggleConversationOpen,
-                                  glyph: (color) => ExtensionGlyph(
-                                    icon: 'panel-right',
-                                    name: '',
-                                    color: color,
-                                  ),
-                                ),
-                        ),
-                    ],
-                  );
-                },
+                          ),
+                      ],
+                    );
+                  },
+                ),
               ),
-            ),
-            ...trailing,
-          ],
+              ...trailing,
+            ],
+          ),
         ),
       ),
     );
@@ -3707,6 +3863,8 @@ class _HistoryStageState extends State<_HistoryStage> {
     NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_APP_GRANT,
     NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_APP_ACCESS,
     NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_COMPUTER_REQUEST,
+    NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_UPDATE_REQUEST,
+    NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_PROVIDER_REQUEST,
     NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_COMMAND,
   };
 
@@ -3770,45 +3928,47 @@ class _HistoryStageState extends State<_HistoryStage> {
                   : agentColor(agent.color).withValues(alpha: 0.06),
               border: Border(bottom: BorderSide(color: palette.hairline)),
             ),
-            child: Row(
-              children: [
-                if (agent != null) ...[
-                  AgentCharacter(agent: agent, size: 32),
-                  const SizedBox(width: Space.m),
-                ],
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        historyWho(workspace, record),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: type.emphasis.copyWith(color: palette.text),
-                      ),
-                      if (decided > 0)
-                        Ticking(
-                          active: true,
-                          builder: (context, now) => Text(
-                            focusHistoryWhen(record, formatAge(decided, now)),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: type.caption.copyWith(
-                              color: palette.textFaint,
+            child: CaptionGap(
+              child: Row(
+                children: [
+                  if (agent != null) ...[
+                    AgentCharacter(agent: agent, size: 32),
+                    const SizedBox(width: Space.m),
+                  ],
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          historyWho(workspace, record),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: type.emphasis.copyWith(color: palette.text),
+                        ),
+                        if (decided > 0)
+                          Ticking(
+                            active: true,
+                            builder: (context, now) => Text(
+                              focusHistoryWhen(record, formatAge(decided, now)),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: type.caption.copyWith(
+                                color: palette.textFaint,
+                              ),
                             ),
                           ),
-                        ),
-                    ],
+                      ],
+                    ),
                   ),
-                ),
-                const SizedBox(width: Space.s),
-                Button(
-                  label: where,
-                  onPressed: () => leaveFocusModeForRecord(context, record),
-                ),
-                ...widget.trailing,
-              ],
+                  const SizedBox(width: Space.s),
+                  Button(
+                    label: where,
+                    onPressed: () => leaveFocusModeForRecord(context, record),
+                  ),
+                  ...widget.trailing,
+                ],
+              ),
             ),
           ),
         ),
@@ -3935,7 +4095,14 @@ int reviewCommentsOf(
   int askedMs,
 ) {
   var count = 0;
-  for (final thread in backend.threads.of(path)?.threads ?? const <Thread>[]) {
+  final computer = fileComputer(
+    backend,
+    backend.workspace.agent(agentId)?.computerId ?? '',
+    path,
+  );
+  for (final thread
+      in backend.threads.of(path, computer: computer)?.threads ??
+          const <Thread>[]) {
     if (thread.agentId != agentId) continue;
     for (final comment in thread.comments) {
       if (comment.authorAgentId.isEmpty && comment.createdMs >= askedMs) {
@@ -4280,9 +4447,7 @@ class _ReviewRoomState extends State<_ReviewRoom> {
               child: FilesOn.agent(
                 AppScope.of(context).workspace.agent(widget.item.agentId),
                 // Under it, so the viewer reads where the agent works.
-                child: Builder(
-                  builder: (context) => viewerBody(context, leaf),
-                ),
+                child: Builder(builder: (context) => viewerBody(context, leaf)),
               ),
             ),
           ),
@@ -4696,6 +4861,8 @@ class _StageCard extends StatelessWidget {
       // and takes everything under the header; no card, no second bar.
       return Listener(
         onPointerDown: (_) => session.touched(item.key),
+        onPointerSignal: (_) => session.reading(),
+        onPointerPanZoomStart: (_) => session.reading(),
         child: AnswerDock(
           answer: session.answer,
           draft: null,
@@ -4722,6 +4889,8 @@ class _StageCard extends StatelessWidget {
     if (review != null) {
       return Listener(
         onPointerDown: (_) => session.touched(item.key),
+        onPointerSignal: (_) => session.reading(),
+        onPointerPanZoomStart: (_) => session.reading(),
         // Files dropped anywhere on the request go to its answer.
         child: CardDropArea(
           child: _ReviewRoom(
@@ -4737,6 +4906,8 @@ class _StageCard extends StatelessWidget {
     const column = BoxConstraints(maxWidth: focusStageMaxWidth);
     return Listener(
       onPointerDown: (_) => session.touched(item.key),
+      onPointerSignal: (_) => session.reading(),
+      onPointerPanZoomStart: (_) => session.reading(),
       // Files dropped anywhere on the request go to its answer.
       child: CardDropArea(
         child: Column(

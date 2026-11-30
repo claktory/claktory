@@ -49,21 +49,23 @@ pub fn account_id(token: &str) -> Option<String> {
 }
 
 /// Who the access token is: its user and ChatGPT account, and the email of
-/// its `https://api.openai.com/profile` claim.
+/// its `https://api.openai.com/profile` claim (or its own `email`), unless
+/// the token says that email isn't verified.
 pub fn identity(token: &str) -> crate::limits::Identity {
     let claims = token.split('.').nth(1).and_then(decode_base64_lenient).and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-    let email = claims
-        .as_ref()
-        .and_then(|claims| claims["https://api.openai.com/profile"]["email"].as_str().or_else(|| claims["email"].as_str()))
-        .unwrap_or_default()
-        .to_owned();
-    let user = auth_claim(token, "chatgpt_user_id").or_else(|| auth_claim(token, "user_id")).unwrap_or_else(|| email.clone());
+    let verified = |holder: &Value| holder.get("email_verified").is_none_or(|verified| verified == &Value::Bool(true));
+    let found = claims.as_ref().and_then(|claims| {
+        [&claims["https://api.openai.com/profile"], claims].into_iter().find_map(|holder| holder["email"].as_str().map(|email| (email, verified(holder))))
+    });
+    let shown = found.map(|(email, _)| email.to_owned()).unwrap_or_default();
+    let email = found.filter(|(_, verified)| *verified).map(|(email, _)| email.to_owned()).unwrap_or_default();
+    let user = auth_claim(token, "chatgpt_user_id").or_else(|| auth_claim(token, "user_id")).unwrap_or_else(|| shown.clone());
     let key = match account_id(token) {
         Some(account) if !user.is_empty() => format!("{user}/{account}"),
         Some(account) => account,
         None => user,
     };
-    crate::limits::Identity { key, label: email }
+    crate::limits::Identity { key, label: shown, email }
 }
 
 /// The ChatGPT plan ("plus", "pro", ...) in the access token's `chatgpt_plan_type` claim.
@@ -395,5 +397,26 @@ impl OAuthFlow for CodexOAuth {
             Credential::Oauth { access, .. } => Ok(RequestAuth { api_key: Some(access.clone()), ..RequestAuth::default() }),
             Credential::ApiKey { .. } => Err(account_id_error()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::Engine;
+
+    fn token(claims: serde_json::Value) -> String {
+        let encode = |value: &serde_json::Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string());
+        format!("{}.{}.sig", encode(&serde_json::json!({"alg": "none"})), encode(&claims))
+    }
+
+    #[test]
+    fn the_email_counts_only_while_the_token_doesnt_say_it_isnt_verified() {
+        let profile = |profile: serde_json::Value| super::identity(&token(serde_json::json!({"https://api.openai.com/profile": profile}))).email;
+        assert_eq!(profile(serde_json::json!({"email": "ana@urcompany.com", "email_verified": true})), "ana@urcompany.com");
+        assert_eq!(profile(serde_json::json!({"email": "ana@urcompany.com"})), "ana@urcompany.com");
+        assert_eq!(profile(serde_json::json!({"email": "ana@urcompany.com", "email_verified": false})), "");
+        assert_eq!(profile(serde_json::json!({"email": "ana@urcompany.com", "email_verified": "true"})), "", "only a true");
+        let own = super::identity(&token(serde_json::json!({"email": "ana@urcompany.com", "email_verified": false})));
+        assert_eq!((own.label.as_str(), own.email.as_str()), ("ana@urcompany.com", ""), "shown, but not counted");
     }
 }

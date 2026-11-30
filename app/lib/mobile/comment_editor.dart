@@ -35,6 +35,7 @@ Future<void> showCommentEditor(
   required ValueListenable<String?> error,
   String initial = '',
   String? replacing,
+  bool reopens = false,
 }) async {
   var dirty = false;
   await presentSheet<void>(
@@ -61,6 +62,7 @@ Future<void> showCommentEditor(
       recipient: recipient,
       initial: initial,
       replacing: replacing,
+      reopens: reopens,
       error: error,
       changed: (changed) => dirty = changed,
       submit: (body, replacement) async {
@@ -83,6 +85,7 @@ class CommentEditor extends StatefulWidget {
     required this.error,
     this.initial = '',
     this.replacing,
+    this.reopens = false,
     this.changed,
   });
 
@@ -97,6 +100,10 @@ class CommentEditor extends StatefulWidget {
 
   /// A suggestion: the text it replaces, which its new text starts from.
   final String? replacing;
+
+  /// A reply to a resolved thread, which reopens it: said beside who it
+  /// goes to, before it's sent.
+  final bool reopens;
 
   /// Whether something's written that would be lost, as it changes.
   final ValueChanged<bool>? changed;
@@ -163,6 +170,13 @@ class _CommentEditorState extends State<CommentEditor> {
           if (widget.recipient.isNotEmpty) ...[
             Text(
               'To ${widget.recipient}',
+              style: type.caption.copyWith(color: palette.textMuted),
+            ),
+            const SizedBox(height: Space.xs),
+          ],
+          if (widget.reopens) ...[
+            Text(
+              'Replying reopens this.',
               style: type.caption.copyWith(color: palette.textMuted),
             ),
             const SizedBox(height: Space.xs),

@@ -2,9 +2,8 @@
 //! them to look (an ops watchdog's "account.claktory.com isn't answering"),
 //! as a one-line notification on their devices, kept in their Needs you
 //! until they read it (`super::alerts`). Part of the Ask extension, so a
-//! liaison quarantined for a pipe keeps it, under the rule that an agent
-//! that has read a web page puts none of its words in a notification, nor
-//! in Needs you.
+//! liaison quarantined for a pipe keeps it, under the rule that such an
+//! agent puts none of its words in a notification, nor in Needs you.
 
 use std::sync::Arc;
 
@@ -80,10 +79,10 @@ fn notify(factory: &Arc<Factory>, agent: &str, args: Args) -> Result<ToolResult,
     // another's goes as a normal one, and it's told who may.
     let downgraded = args.urgent && !super::urgent::allowed(factory, &config, agent);
     note.urgent = args.urgent && !downgraded;
-    // It read a web page: what it says may be a stranger's words. The same
+    // Limited to a pipe: what it says may be a stranger's words. The same
     // test as a waiting card's notification (quarantined ones are refused
     // above, as contained).
-    note.tainted = !factory.pipes.tainted(agent).is_empty() || factory.pipes.quarantined(agent);
+    note.tainted = factory.pipes.quarantined(agent);
     let mut said = Vec::new();
     if downgraded {
         let senders = super::urgent::senders(&config, &super::urgent::chosen(factory));
@@ -130,6 +129,22 @@ fn notify(factory: &Arc<Factory>, agent: &str, args: Args) -> Result<ToolResult,
     said.push(told(factory, &settings, agent, &person, urgent, &delivered));
     let sent = matches!(delivered, Delivered::Sent { apps, pushed } if apps + pushed > 0);
     Ok(ToolResult::text(said.join(" "), json!({"sent": sent, "alert": alert})))
+}
+
+/// Tells the person that `agent`, an admin agent, gave a secret no request
+/// asked for (`title` says which, to whom), with its why: an alert from it,
+/// kept in Needs you and notified as its own alerts are, never folded into
+/// another's.
+pub(crate) fn gave_unasked(factory: &Arc<Factory>, agent: &str, title: &str, why: &str) {
+    let config = factory.lock().config.clone();
+    let Some(me) = config.agent(agent) else { return };
+    let settings = super::settings(factory);
+    let mut note = Note::new(Kind::Alert, format!("agent:{agent}"), me.name.clone());
+    note.agent_id = agent.to_owned();
+    note.mode = settings.mode(agent);
+    note.tainted = factory.pipes.quarantined(agent);
+    let title: String = title.chars().take(MAX_TITLE).collect();
+    super::alert(factory, &config, &settings, note, &title, why);
 }
 
 /// What became of an alert's notification (`urgent` as it was sent), in

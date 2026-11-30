@@ -20,8 +20,9 @@ use url::Url;
 
 use crate::{Failure, sandbox};
 
-const CLIENT: &str = "claktory-qa.apps.googleusercontent.com";
-const APPLE_CALLBACK: &str = "com.googleusercontent.apps.claktory-qa:/oauth2redirect";
+pub(crate) const CLIENT: &str = "claktory-qa.apps.googleusercontent.com";
+pub(crate) const APPLE_CALLBACK: &str = "com.googleusercontent.apps.claktory-qa:/oauth2redirect";
+const EPHEMERAL_CALLBACK: &str = "http://127.0.0.1:0/oauth2redirect";
 const CODE_TTL: Duration = Duration::from_secs(60);
 const TOKEN_TTL: u64 = 300;
 const MAX_CODES: usize = 64;
@@ -29,6 +30,7 @@ const MAX_CODES: usize = 64;
 type Fields = HashMap<String, String>;
 
 struct Pending {
+    redirect_uri: String,
     challenge: String,
     nonce: String,
     persona: Persona,
@@ -66,17 +68,26 @@ impl Persona {
 
 struct Issuer {
     url: String,
-    redirect: Url,
+    redirect: Callback,
     key: KeyPair,
     kid: String,
     pending: Mutex<HashMap<String, Pending>>,
 }
 
 impl Issuer {
-    fn new(url: String, redirect: Url) -> Result<Self, Failure> {
+    fn new(url: String, redirect: Callback) -> Result<Self, Failure> {
         let key = KeyPair::generate(KeySize::Rsa2048).map_err(|_| Failure::failed("could not make a QA OIDC signing key"))?;
         let kid = random_id().map_err(|_| Failure::failed("could not make a QA OIDC key ID"))?;
         Ok(Self { url, redirect, key, kid, pending: Mutex::default() })
+    }
+
+    fn keys(&self) -> Value {
+        let public = self.key.public_key();
+        json!({"keys": [{
+            "kid": self.kid, "kty": "RSA", "use": "sig", "alg": "RS256",
+            "n": URL_SAFE_NO_PAD.encode(public.modulus().big_endian_without_leading_zero()),
+            "e": URL_SAFE_NO_PAD.encode(public.exponent().big_endian_without_leading_zero()),
+        }]})
     }
 
     fn id_token(&self, nonce: &str, persona: Persona) -> Result<String, ()> {
@@ -101,10 +112,37 @@ fn random_id() -> Result<String, ()> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-fn callback(raw: &str) -> Result<Url, Failure> {
+enum Callback {
+    Exact(Url),
+    EphemeralLoopback,
+}
+
+impl Callback {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Exact(url) => url.as_str(),
+            Self::EphemeralLoopback => EPHEMERAL_CALLBACK,
+        }
+    }
+
+    fn accepts(&self, raw: &str) -> bool {
+        match self {
+            Self::Exact(url) => raw == url.as_str(),
+            Self::EphemeralLoopback => raw
+                .strip_prefix("http://127.0.0.1:")
+                .and_then(|rest| rest.strip_suffix("/oauth2redirect"))
+                .is_some_and(|port| port.parse::<u16>().is_ok_and(|n| n != 0 && n.to_string() == port)),
+        }
+    }
+}
+
+fn callback(raw: &str) -> Result<Callback, Failure> {
+    if raw == EPHEMERAL_CALLBACK {
+        return Ok(Callback::EphemeralLoopback);
+    }
     let redirect = Url::parse(raw).map_err(|_| Failure::usage("invalid OIDC callback URL"))?;
     if raw == APPLE_CALLBACK {
-        return Ok(redirect);
+        return Ok(Callback::Exact(redirect));
     }
     if redirect.scheme() != "http"
         || redirect.host_str() != Some("127.0.0.1")
@@ -119,35 +157,60 @@ fn callback(raw: &str) -> Result<Url, Failure> {
         )));
     }
     sandbox::check_port(redirect.port().ok_or_else(|| Failure::refused("QA OIDC needs an explicit callback port"))?)?;
-    Ok(redirect)
+    Ok(Callback::Exact(redirect))
 }
 
-pub async fn serve(port: u16, redirect: &str, lifetime: Duration) -> Result<(), Failure> {
+struct Service {
+    listener: TcpListener,
+    issuer: Arc<Issuer>,
+}
+
+impl Service {
+    async fn run(self) -> Result<(), Failure> {
+        let router = Router::new()
+            .route("/.well-known/openid-configuration", get(discovery))
+            .route("/jwks", get(jwks))
+            .route("/authorize", get(authorize))
+            .route("/token", post(token))
+            .layer(DefaultBodyLimit::max(4096))
+            .with_state(self.issuer);
+        axum::serve(self.listener, router).await.map_err(|err| Failure::failed(format!("serve QA OIDC: {err}")))
+    }
+}
+
+async fn bind(port: u16, redirect: &str) -> Result<Service, Failure> {
     if port != 0 {
         sandbox::check_port(port)?;
-    }
-    if !(Duration::from_secs(1)..=Duration::from_secs(900)).contains(&lifetime) {
-        return Err(Failure::usage("qa-oidc --secs must be between 1 and 900"));
     }
     let redirect = callback(redirect)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await.map_err(|err| Failure::failed(format!("bind QA OIDC: {err}")))?;
     let address = listener.local_addr().map_err(|err| Failure::failed(format!("QA OIDC address: {err}")))?;
     sandbox::check_port(address.port())?;
-    if redirect.port() == Some(address.port()) {
+    if matches!(&redirect, Callback::Exact(url) if url.port() == Some(address.port())) {
         return Err(Failure::refused("the QA OIDC callback needs its own port"));
     }
     let issuer = Arc::new(Issuer::new(format!("http://{address}"), redirect)?);
-    let router = Router::new()
-        .route("/.well-known/openid-configuration", get(discovery))
-        .route("/jwks", get(jwks))
-        .route("/authorize", get(authorize))
-        .route("/token", post(token))
-        .layer(DefaultBodyLimit::max(4096))
-        .with_state(issuer.clone());
+    Ok(Service { listener, issuer })
+}
+
+#[cfg(feature = "org-fixture")]
+pub(crate) async fn fixture(
+    redirect: &str,
+) -> Result<(String, Value, impl std::future::Future<Output = Result<(), Failure>> + use<>), Failure> {
+    let service = bind(0, redirect).await?;
+    Ok((service.issuer.url.clone(), service.issuer.keys(), service.run()))
+}
+
+pub async fn serve(port: u16, redirect: &str, lifetime: Duration) -> Result<(), Failure> {
+    if !(Duration::from_secs(1)..=Duration::from_secs(900)).contains(&lifetime) {
+        return Err(Failure::usage("qa-oidc --secs must be between 1 and 900"));
+    }
+    let service = bind(port, redirect).await?;
+    let issuer = &service.issuer;
     println!("{}", json!({"ok": true, "issuer": issuer.url, "client_id": CLIENT, "redirect_uri": issuer.redirect.as_str()}));
     std::io::stdout().flush().map_err(|err| Failure::failed(format!("write QA OIDC ready line: {err}")))?;
     tokio::select! {
-        result = axum::serve(listener, router) => result.map_err(|err| Failure::failed(format!("serve QA OIDC: {err}"))),
+        result = service.run() => result,
         _ = tokio::time::sleep(lifetime) => Ok(()),
     }
 }
@@ -164,12 +227,7 @@ async fn discovery(State(issuer): State<Arc<Issuer>>) -> Json<Value> {
 }
 
 async fn jwks(State(issuer): State<Arc<Issuer>>) -> Json<Value> {
-    let public = issuer.key.public_key();
-    Json(json!({"keys": [{
-        "kid": issuer.kid, "kty": "RSA", "use": "sig", "alg": "RS256",
-        "n": URL_SAFE_NO_PAD.encode(public.modulus().big_endian_without_leading_zero()),
-        "e": URL_SAFE_NO_PAD.encode(public.exponent().big_endian_without_leading_zero()),
-    }]}))
+    Json(issuer.keys())
 }
 
 fn error(status: StatusCode, code: &'static str) -> Response {
@@ -181,13 +239,14 @@ fn field<'a>(fields: &'a Fields, name: &str) -> &'a str {
 }
 
 async fn authorize(State(issuer): State<Arc<Issuer>>, Query(fields): Query<Fields>) -> Response {
+    let redirect_uri = field(&fields, "redirect_uri");
     let state = field(&fields, "state");
     let nonce = field(&fields, "nonce");
     let challenge = field(&fields, "code_challenge");
     let valid_challenge = challenge.len() == 43 && URL_SAFE_NO_PAD.decode(challenge).is_ok_and(|bytes| bytes.len() == 32);
     let persona = Persona::from_hint(fields.get("login_hint").map(String::as_str));
     if field(&fields, "client_id") != CLIENT
-        || field(&fields, "redirect_uri") != issuer.redirect.as_str()
+        || !issuer.redirect.accepts(redirect_uri)
         || field(&fields, "response_type") != "code"
         || !field(&fields, "scope").split_ascii_whitespace().any(|scope| scope == "openid")
         || field(&fields, "code_challenge_method") != "S256"
@@ -205,16 +264,25 @@ async fn authorize(State(issuer): State<Arc<Issuer>>, Query(fields): Query<Field
         if pending.len() >= MAX_CODES {
             return error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable");
         }
-        pending
-            .insert(code.clone(), Pending { challenge: challenge.to_owned(), nonce: nonce.to_owned(), persona, created: Instant::now() });
+        pending.insert(
+            code.clone(),
+            Pending {
+                redirect_uri: redirect_uri.to_owned(),
+                challenge: challenge.to_owned(),
+                nonce: nonce.to_owned(),
+                persona,
+                created: Instant::now(),
+            },
+        );
     }
-    let mut redirect = issuer.redirect.clone();
-    redirect.query_pairs_mut().append_pair("code", &code).append_pair("state", state);
+    let query = url::form_urlencoded::Serializer::new(String::new()).append_pair("code", &code).append_pair("state", state).finish();
+    let redirect = format!("{redirect_uri}?{query}");
     (StatusCode::FOUND, [(header::LOCATION, redirect.as_str()), (header::CACHE_CONTROL, "no-store")]).into_response()
 }
 
 async fn token(State(issuer): State<Arc<Issuer>>, Form(fields): Form<Fields>) -> Response {
-    if field(&fields, "grant_type") != "authorization_code" || field(&fields, "redirect_uri") != issuer.redirect.as_str() {
+    let redirect_uri = field(&fields, "redirect_uri");
+    if field(&fields, "grant_type") != "authorization_code" || !issuer.redirect.accepts(redirect_uri) {
         return error(StatusCode::BAD_REQUEST, "invalid_request");
     }
     if field(&fields, "client_id") != CLIENT {
@@ -229,7 +297,7 @@ async fn token(State(issuer): State<Arc<Issuer>>, Form(fields): Form<Fields>) ->
         let Ok(mut pending) = issuer.pending.lock() else { return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error") };
         pending.retain(|_, entry| entry.created.elapsed() < CODE_TTL);
         let code = field(&fields, "code");
-        if !pending.get(code).is_some_and(|entry| entry.challenge == challenge) {
+        if !pending.get(code).is_some_and(|entry| entry.redirect_uri == redirect_uri && entry.challenge == challenge) {
             return error(StatusCode::BAD_REQUEST, "invalid_grant");
         }
         pending.remove(code)
@@ -274,14 +342,18 @@ mod tests {
         ]))
     }
 
-    fn exchange(code: &str, verifier: &str) -> Form<Fields> {
+    fn exchange_at(code: &str, verifier: &str, redirect: &str) -> Form<Fields> {
         Form(fields(&[
             ("grant_type", "authorization_code"),
             ("client_id", CLIENT),
-            ("redirect_uri", REDIRECT),
+            ("redirect_uri", redirect),
             ("code", code),
             ("code_verifier", verifier),
         ]))
+    }
+
+    fn exchange(code: &str, verifier: &str) -> Form<Fields> {
+        exchange_at(code, verifier, REDIRECT)
     }
 
     #[test]
@@ -323,9 +395,53 @@ mod tests {
         assert_eq!(params["state"], "callback state + ?");
         let code = &params["code"];
         assert_eq!(token(State(issuer.clone()), exchange(code, VERIFIER)).await.status(), StatusCode::BAD_REQUEST);
-        let Form(mut form) = exchange(code, VERIFIER);
-        form.insert("redirect_uri".into(), CALLBACK.into());
-        assert_eq!(token(State(issuer), Form(form)).await.status(), StatusCode::OK);
+        assert_eq!(token(State(issuer), exchange_at(code, VERIFIER, CALLBACK)).await.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn ephemeral_loopback_rejects_other_origins_and_paths() {
+        let issuer = Arc::new(Issuer::new("http://127.0.0.1:19050".into(), callback(EPHEMERAL_CALLBACK).unwrap()).unwrap());
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(VERIFIER));
+        for redirect in [
+            EPHEMERAL_CALLBACK,
+            APPLE_CALLBACK,
+            REDIRECT,
+            "http://127.0.0.1/oauth2redirect",
+            "https://127.0.0.1:19051/oauth2redirect",
+            "http://localhost:19051/oauth2redirect",
+            "http://127.0.0.2:19051/oauth2redirect",
+            "http://user@127.0.0.1:19051/oauth2redirect",
+            "http://127.0.0.1:19051/oauth2redirect?state=existing",
+            "http://127.0.0.1:19051/oauth2redirect#fragment",
+            "http://127.0.0.1:65536/oauth2redirect",
+        ] {
+            let response = authorize(State(issuer.clone()), authorization(&challenge, redirect)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "accepted {redirect}");
+            assert!(!response.headers().contains_key(header::LOCATION));
+        }
+    }
+
+    #[tokio::test]
+    async fn ephemeral_loopback_code_can_only_be_redeemed_once_at_its_own_port() {
+        const FIRST: &str = "http://127.0.0.1:19051/oauth2redirect";
+        const SECOND: &str = "http://127.0.0.1:80/oauth2redirect";
+        let issuer = Arc::new(Issuer::new("http://127.0.0.1:19050".into(), callback(EPHEMERAL_CALLBACK).unwrap()).unwrap());
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(VERIFIER));
+        let mut codes = Vec::new();
+        for redirect in [FIRST, SECOND] {
+            let response = authorize(State(issuer.clone()), authorization(&challenge, redirect)).await;
+            assert_eq!(response.status(), StatusCode::FOUND);
+            let (location, query) = response.headers()[header::LOCATION].to_str().unwrap().split_once('?').unwrap();
+            assert_eq!(location, redirect);
+            let mut params: Fields = url::form_urlencoded::parse(query.as_bytes()).into_owned().collect();
+            assert_eq!(params["state"], "callback state + ?");
+            codes.push(params.remove("code").unwrap());
+        }
+        for (code, redirect, other) in [(&codes[0], FIRST, SECOND), (&codes[1], SECOND, FIRST)] {
+            assert_eq!(token(State(issuer.clone()), exchange_at(code, VERIFIER, other)).await.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(token(State(issuer.clone()), exchange_at(code, VERIFIER, redirect)).await.status(), StatusCode::OK);
+            assert_eq!(token(State(issuer.clone()), exchange_at(code, VERIFIER, redirect)).await.status(), StatusCode::BAD_REQUEST);
+        }
     }
 
     #[tokio::test]
@@ -343,9 +459,7 @@ mod tests {
         assert_eq!(params["state"], "callback state + ?");
         let code = &params["code"];
 
-        let Form(mut other_callback) = exchange(code, VERIFIER);
-        other_callback.insert("redirect_uri".into(), "http://127.0.0.1:19051/other".into());
-        let response = token(State(issuer.clone()), Form(other_callback)).await;
+        let response = token(State(issuer.clone()), exchange_at(code, VERIFIER, "http://127.0.0.1:19051/other")).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let response = token(State(issuer.clone()), exchange(code, &"b".repeat(43))).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);

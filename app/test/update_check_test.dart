@@ -107,6 +107,36 @@ void main() {
     expect(find.text(why), findsOneWidget);
   });
 
+  testWidgets('a check that finds a release leaves a narrow window on '
+      'General, where it was pressed', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final harness =
+        Harness(_workspace(UpdateCheckState.UPDATE_CHECK_STATE_NONE))
+          ..appVersion = 'v0.1.16';
+    harness.bundlePath = '/Applications/Factory.app';
+    await harness.show(tester, size: const Size(820, 700));
+    harness.page.value = AppPage.settings;
+    await settle(tester);
+    await tester.tap(find.text('General'));
+    await settle(tester);
+    await reveal(tester, find.text('Check for updates'));
+    await harness.apply(
+      tester,
+      _workspace(UpdateCheckState.UPDATE_CHECK_STATE_CHECKING),
+    );
+    await harness.apply(
+      tester,
+      _workspace(
+        UpdateCheckState.UPDATE_CHECK_STATE_READY,
+        version: 'v0.1.17',
+        latest: 'v0.1.17',
+      ),
+    );
+    await settle(tester);
+    expect(find.text('Check for updates'), findsOneWidget);
+  });
+
   testWidgets("ready, it's the banner's Update", (tester) async {
     final harness = await _mac(
       tester,
@@ -133,6 +163,24 @@ void main() {
     expect(harness.quits, 0);
     await tester.pump(updateCloseNotice);
     expect(harness.quits, 1);
+  });
+
+  testWidgets("a Claktory built from its source: its Mac app says it's "
+      'built there, not from claktory.com', (tester) async {
+    final snapshot = _workspace(
+      UpdateCheckState.UPDATE_CHECK_STATE_UP_TO_DATE,
+      version: 'v0.1.17',
+      latest: 'v0.1.17',
+    )..updateSource = UpdateSource.UPDATE_SOURCE_THIS_COMPUTER;
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final harness = Harness(snapshot)..appVersion = 'v0.1.17';
+    await harness.show(tester, size: const Size(1200, 1600));
+    harness.page.value = AppPage.settings;
+    await settle(tester);
+    await reveal(tester, find.text('Check for updates'));
+    expect(find.text('v0.1.17 · built on this Mac'), findsOneWidget);
+    expect(find.textContaining('claktory.com'), findsNothing);
   });
 
   testWidgets('after an app-only release, an app already on it is up to '

@@ -518,12 +518,16 @@ async fn serve_via<S: Stream>(stream: S, factory: Arc<Factory>, via: Via) -> Res
         account_key,
         authority,
         member_pass: member.as_ref().map(|(_, pass)| pass.clone()),
-        asker: asker_of(authority, member.map(|(member, _)| member.person)),
+        asker: asker_of(authority, member.as_ref().map(|(member, _)| member.person.clone())),
         workspace_patches,
         workspace_revision,
         held_transcript,
         files,
-        views: crate::apps::Viewer::new(&factory, &device.device.id),
+        views: crate::apps::Viewer::new(
+            &factory,
+            &device.device.id,
+            asker_of(authority, member.as_ref().map(|(member, _)| member.person.clone())),
+        ),
         browser: crate::browser::Port::new(&factory, &device.device.id),
         agent_browser: crate::browser_host::Port::new(&factory, &from, activity.clone()),
         // An agent's command never stands for the person using Claktory.
@@ -531,10 +535,12 @@ async fn serve_via<S: Stream>(stream: S, factory: Arc<Factory>, via: Via) -> Res
         presentation: crate::presentation::Port::new(&factory, &device.device.id),
         dictations: crate::speech::dictation::Port::new(),
         dms: crate::dm_device::Port::new(),
+        follows: crate::link::follows::Port::new(),
         history: crate::history::Watch::new(&factory),
         watch: crate::watch::Port::new(&factory),
         activity,
         activity_watch: crate::activity::Watch::new(&factory),
+        viewing: crate::panels::Viewing::new(&factory),
         diagnostics: crate::diagnostics::Source::device(&device.device.id, from, kind as i32, platform, app_version),
     };
     let (id, since) = (device.device.id.clone(), std::time::Instant::now());
@@ -651,6 +657,8 @@ struct Connection {
     dictations: crate::speech::dictation::Port,
     /// What its DmFollow pushes, for it alone (#451).
     dms: crate::dm_device::Port,
+    /// The follows it opened of other Claktories (LinkFollow).
+    follows: crate::link::follows::Port,
     /// What's new in History while it watches (WatchHistory, #458).
     history: crate::history::Watch,
     /// The conversation it watches without selecting it (WatchTranscript,
@@ -660,9 +668,20 @@ struct Connection {
     activity: crate::activity::Actor,
     /// What's new in Device activity while it watches.
     activity_watch: crate::activity::Watch,
+    /// The panel it shows as a page (ViewPanel).
+    viewing: crate::panels::Viewing,
 }
 
 impl Connection {
+    /// Who dismisses a notice about a device from here: the Windows app's
+    /// token only hides it from the Windows app (`remote::Dismisser`).
+    fn dismisser(&self) -> crate::remote::Dismisser {
+        match self.authority {
+            crate::authority::Authority::LocalUncontained => crate::remote::Dismisser::WindowsApp,
+            _ => crate::remote::Dismisser::Person,
+        }
+    }
+
     /// Who answers, for an answer handled now or held (`crate::held`).
     fn who(&self) -> crate::held::Who {
         crate::held::Who {
@@ -690,15 +709,17 @@ impl Connection {
     /// longer `use` this Claktory, nothing it opened goes on.
     fn end_watching(&mut self, factory: &Arc<Factory>) {
         self.files = crate::explorer::Watches::watch(factory);
-        self.views = crate::apps::Viewer::new(factory, &self.binding);
+        self.views = crate::apps::Viewer::new(factory, &self.binding, self.asker.clone());
         self.browser = crate::browser::Port::new(factory, &self.binding);
         self.agent_browser = crate::browser_host::Port::new(factory, &self.sent_from.device, self.activity.clone());
         self.presentation = crate::presentation::Port::new(factory, &self.binding);
         self.dictations = crate::speech::dictation::Port::new();
         self.dms = crate::dm_device::Port::new();
+        self.follows = crate::link::follows::Port::new();
         self.history = crate::history::Watch::new(factory);
         self.watch = crate::watch::Port::new(factory);
         self.activity_watch = crate::activity::Watch::new(factory);
+        self.viewing = crate::panels::Viewing::new(factory);
     }
 }
 
@@ -855,7 +876,13 @@ async fn session<S: Stream>(
                 // An answer to a request waits a moment for Undo, from the person.
                 // Only once its app said it offers Undo (SetAnswerHold).
                 let holding = match (&body, answer_hold) {
-                    (Some(request), Some(_)) if connection.authority != crate::authority::Authority::Tool => crate::held::holds(request),
+                    // Never one that carries a site's code or an app's secret.
+                    (Some(request), Some(_))
+                        if connection.authority != crate::authority::Authority::Tool
+                            && !crate::extensions::ask::carries_value(factory, request) =>
+                    {
+                        crate::held::holds_now(factory, request)
+                    }
                     _ => None,
                 };
                 let held_now = holding.is_some();
@@ -911,6 +938,7 @@ async fn session<S: Stream>(
             body = connection.presentation.next() => out(socket, sent, 0, body).await?,
             body = connection.dictations.next() => out(socket, sent, 0, body).await?,
             body = connection.dms.next() => out(socket, sent, 0, body).await?,
+            body = connection.follows.next() => out(socket, sent, 0, body).await?,
             body = connection.history.next() => out(socket, sent, 0, body).await?,
             body = connection.activity_watch.next() => out(socket, sent, 0, body).await?,
             frames = connection.watch.next(factory) => {
@@ -978,7 +1006,7 @@ async fn sync<S: Stream>(
     for explorer in snapshot.explorers {
         out(socket, sent, 0, Body::Explorer(explorer)).await?;
     }
-    if let Some(view) = snapshot.view {
+    for view in snapshot.views {
         out(socket, sent, 0, Body::ExtensionView(view)).await?;
     }
     if let Some(queued) = snapshot.queued {
@@ -1179,6 +1207,7 @@ fn handle<'a>(
         Some(Request::StopAgent(request)) => factory.stop_agent(&request.agent_id),
         Some(Request::DeleteAgent(request)) => return acked(move || async move { factory.delete_agent(&request.agent_id).await }),
         Some(Request::UpdateProject(request)) => return acked(move || async move { factory.update_project(&request).await }),
+        Some(Request::SetLandHold(request)) => return acked(move || async move { crate::trees::queue::set_hold(factory, &request).await }),
         Some(Request::DeleteProject(request)) => {
             return acked(move || async move {
                 let deleted = factory.delete_project(&request.project_id).await;
@@ -1255,6 +1284,25 @@ fn handle<'a>(
                 Err(why) => error(ErrorCode::InvalidRequest, why),
             });
         }
+        // As InstallUpdate: a remote device's app path means nothing here.
+        Some(Request::DecideUpdateRequest(request)) => {
+            let by = (connection.activity.device_name.clone(), connection.activity.device_id.clone());
+            return acked(move || async move {
+                let app_path = if remote { "" } else { request.app_path.as_str() };
+                crate::update::requests::decide(factory, &request, app_path, (&by.0, &by.1)).await
+            });
+        }
+        // An approved sign-in answers this device with what to start.
+        Some(Request::DecideProviderRequest(request)) => {
+            let by = (connection.activity.device_name.clone(), connection.activity.device_id.clone());
+            return boxed(move || async move {
+                match crate::provider_requests::decide(factory, &request, (&by.0, &by.1)).await {
+                    Ok(Some(start)) => Body::ProviderSignInStart(start),
+                    Ok(None) => Body::Ack(v1::Ack {}),
+                    Err(problem) => error(problem.code(), problem.to_string()),
+                }
+            });
+        }
         // A remote device's app is on another machine: its path means nothing here.
         Some(Request::InstallUpdate(request)) => {
             let by = (connection.activity.device_name.clone(), connection.activity.device_id.clone());
@@ -1272,11 +1320,17 @@ fn handle<'a>(
         Some(Request::OpenPanel(request)) => {
             return acked(move || async move { factory.open_panel(&request.agent_id, &request.extension_id).await });
         }
+        Some(Request::ViewPanel(request)) => {
+            return ready(acknowledge(connection.viewing.set(factory, &request.agent_id, &request.extension_id)));
+        }
         Some(Request::GetChecklist(request)) => {
             return ready(answer(crate::extensions::panel_of(factory, &request.agent_id, "checklist"), Body::ExtensionView));
         }
         Some(Request::ListTasks(request)) => {
             return ready(answer(crate::extensions::panel_of(factory, &request.agent_id, "tasks"), Body::ExtensionView));
+        }
+        Some(Request::GetTeamChecklist(request)) => {
+            return ready(answer(crate::extensions::checklist::team::get(factory, &request), Body::TeamChecklist));
         }
         Some(Request::ListDeviceActivity(request)) => {
             connection.activity_watch.set(&request);
@@ -1416,6 +1470,7 @@ fn handle<'a>(
         Some(
             Request::InstallLocalApp(_)
             | Request::SetAppRunning(_)
+            | Request::SetAppUpdates(_)
             | Request::UninstallApp(_)
             | Request::GrantApp(_)
             | Request::SubscribeApp(_)
@@ -1433,6 +1488,7 @@ fn handle<'a>(
             });
         }
         Some(Request::SetAppRunning(request)) => return acked(move || async move { factory.set_app_running(&request).await }),
+        Some(Request::SetAppUpdates(request)) => return acked(move || async move { factory.set_app_updates(&request).await }),
         Some(Request::UninstallApp(request)) => return acked(move || async move { factory.uninstall_app(&request).await }),
         Some(Request::GrantApp(request)) => return acked(move || async move { factory.grant_app(&request).await }),
         Some(Request::SubscribeApp(request)) => return acked(move || async move { factory.subscribe_app(&request).await }),
@@ -1440,7 +1496,7 @@ fn handle<'a>(
         Some(Request::GrantAppSource(request)) => return acked(move || async move { factory.grant_app_source(&request).await }),
         Some(Request::PinApp(request)) => factory.pin_app(&request),
         Some(Request::OpenAppView(request)) => return ready(factory.open_app_view(&connection.views, &request)),
-        Some(Request::AppViewAction(request)) => return ready(factory.app_view_action(&request)),
+        Some(Request::AppViewAction(request)) => return ready(factory.app_view_action(&connection.views, &request)),
         Some(Request::CloseAppView(request)) => return ready(factory.close_app_view(&connection.views, &request.surface_id)),
         Some(Request::ListNeedsYouHistory(request)) => {
             return boxed(move || async move {
@@ -1726,6 +1782,7 @@ fn handle<'a>(
         }
         Some(Request::DeleteInkLayer(request)) => factory.delete_ink_layer(&request),
         Some(Request::SetPresentation(request)) => crate::presentation::set(factory, &connection.binding, &request),
+        Some(Request::SetChecklistScope(request)) => crate::presentation::set_checklist_scope(factory, &connection.binding, &request),
         Some(Request::CreateSketch(request)) => {
             return boxed(move || async move { answer(crate::sketch::create(factory, request).await, Body::SketchCreated) });
         }
@@ -1799,7 +1856,7 @@ fn handle<'a>(
         // The person read alerts kept in Needs you, on this connection's own
         // device (Bruno 44235; rivet_reach: Person).
         Some(Request::ReadAlerts(request)) => {
-            crate::notify::alerts::read(factory, &request.ids, &connection.zoom_device, &connection.sent_from.device)
+            crate::notify::alerts::read(factory, &request.ids, &connection.zoom_device, &connection.sent_from.device, connection.dismisser())
         }
         // A sealed version's copy (rivet_reach: Person).
         Some(Request::DeleteSealedCopy(request)) => crate::seals::delete_copy(factory, &request),
@@ -1918,6 +1975,12 @@ fn handle<'a>(
             });
             Ok(())
         }
+        // Answered at once; the releases are looked at meanwhile.
+        Some(Request::AppsShown(_)) => {
+            let factory = factory.clone();
+            tokio::spawn(async move { crate::apps::link::check(&factory, true).await });
+            Ok(())
+        }
         Some(Request::AddModel(request)) => {
             return acked(move || async move {
                 crate::catalog::ensure(factory, &request.model, crate::catalog::Check::Always)
@@ -1993,6 +2056,18 @@ fn handle<'a>(
                 }
             });
         }
+        Some(Request::LinkFollow(request)) => {
+            return boxed(move || async move {
+                match crate::link::follows::follow(factory, &connection.endpoint_id, request, &connection.follows).await {
+                    Ok(()) => Body::Ack(v1::Ack {}),
+                    Err((code, message)) => error(code, message),
+                }
+            });
+        }
+        Some(Request::LinkUnfollow(request)) => {
+            crate::link::follows::unfollow(&connection.follows, &request);
+            Ok(())
+        }
         Some(Request::ResolveAgentPaths(request)) => {
             return boxed(move || async move {
                 match crate::agent_paths::resolve(factory, request).await {
@@ -2041,7 +2116,8 @@ fn handle<'a>(
             });
         }
         Some(Request::DismissAllowNotice(request)) => {
-            return acked(move || async move { factory.dismiss_allow_notice(&request.device_id).await });
+            let by = connection.dismisser();
+            return acked(move || async move { factory.dismiss_allow_notice(&request.device_id, by).await });
         }
         Some(Request::UnpairAccountKey(request)) => {
             return acked(move || async move {

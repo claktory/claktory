@@ -42,6 +42,9 @@ pub(crate) const WRITE_MOST: usize = 4_000_000;
 
 /// How long home waits for a read, and for anything else.
 const READ_WITHIN: Duration = Duration::from_secs(60);
+/// …and for a read that may make a sound file's waveform or copy, or a
+/// video's still, there.
+const SOUND_WITHIN: Duration = Duration::from_secs(12 * 60);
 const ASK_WITHIN: Duration = Duration::from_secs(15);
 
 /// The most rows of a checkout's listing taken from a worker.
@@ -75,6 +78,20 @@ pub(crate) struct FileRead {
     pub offset: u64,
     pub expected_sha256: String,
     pub unless_sha256: String,
+    /// A sound file's copy that plays everywhere, and its waveform
+    /// (ReadFile.playable and waveform); left out by homes from before them.
+    #[serde(default)]
+    pub playable: bool,
+    #[serde(default)]
+    pub waveform: bool,
+    /// A video's still, fitting this screen (ReadFile.still and
+    /// preview_width/height); left out by homes from before it.
+    #[serde(default)]
+    pub still: bool,
+    #[serde(default)]
+    pub preview_width: u32,
+    #[serde(default)]
+    pub preview_height: u32,
 }
 
 // Worker.
@@ -87,7 +104,7 @@ fn within(dir: &Path, real: &Path) -> bool {
 
 /// Opens `path` there for reading, only when what it opened is a plain
 /// file, linked once, in an agent's area.
-fn open(dir: &Path, path: &Path) -> Result<(File, Metadata), String> {
+pub(super) fn open(dir: &Path, path: &Path) -> Result<(File, Metadata), String> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -130,7 +147,7 @@ fn links(_: &Metadata) -> u64 {
 
 /// Where the open `file` really is.
 #[cfg(target_os = "macos")]
-fn real_path(file: &File) -> Option<PathBuf> {
+pub(super) fn real_path(file: &File) -> Option<PathBuf> {
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStringExt;
     let mut buffer = vec![0u8; libc::PATH_MAX as usize];
@@ -147,13 +164,13 @@ fn real_path(file: &File) -> Option<PathBuf> {
 
 /// Where the open `file` really is.
 #[cfg(target_os = "linux")]
-fn real_path(file: &File) -> Option<PathBuf> {
+pub(super) fn real_path(file: &File) -> Option<PathBuf> {
     use std::os::fd::AsRawFd;
     std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn real_path(_: &File) -> Option<PathBuf> {
+pub(super) fn real_path(_: &File) -> Option<PathBuf> {
     None
 }
 
@@ -231,7 +248,7 @@ pub(super) fn read(dir: &Path, request: &FileRead) -> v1::FileContent {
     {
         let Ok(start) = file.try_clone() else { return failed(format!("Can't read {}", named.display())) };
         let start = crate::extensions::viewer::read_open(start, &metadata, &named, 0, 1, None);
-        return v1::FileContent {
+        let mut unchanged = v1::FileContent {
             path: start.path,
             mime: start.mime,
             size: start.size,
@@ -241,9 +258,30 @@ pub(super) fn read(dir: &Path, request: &FileRead) -> v1::FileContent {
             error: start.error,
             ..v1::FileContent::default()
         };
+        if request.waveform && unchanged.error.is_empty() && crate::extensions::viewer::is_audio(&unchanged.mime) {
+            sound(&file, &metadata, &unchanged.clone(), |source| crate::previews::audio::add_waveform(dir, source, &mut unchanged));
+        }
+        return unchanged;
+    }
+    if request.still
+        && let Some(content) = still(dir, request, &file, &metadata, &named)
+    {
+        return content;
     }
     let Ok(reading) = file.try_clone() else { return failed(format!("Can't read {}", named.display())) };
     let mut content = crate::extensions::viewer::read_open(reading, &metadata, &named, request.offset, request.max_bytes, Some(&whole));
+    if (request.playable || request.waveform) && content.error.is_empty() && crate::extensions::viewer::is_audio(&content.mime) {
+        let ask = crate::previews::audio::Ask {
+            playable: request.playable,
+            waveform: request.waveform,
+            offset: request.offset,
+            max_bytes: request.max_bytes,
+        };
+        let original = content.clone();
+        let mut found = None;
+        sound(&file, &metadata, &original, |source| found = Some(crate::previews::audio::answer(dir, ask, source, &|| original.clone())));
+        content = found.unwrap_or(content);
+    }
     let expected = request.expected_sha256.trim();
     if content.error.is_empty() && content.sha256.is_empty() && !kept.is_empty() {
         content.sha256 = whole().unwrap_or_default();
@@ -255,6 +293,65 @@ pub(super) fn read(dir: &Path, request: &FileRead) -> v1::FileContent {
         }
     }
     content
+}
+
+/// A video's still there (FileRead.still), as `previews::video::still`
+/// makes one here, from the file opened and checked; None when it isn't a
+/// video, which reads as asked.
+fn still(dir: &Path, request: &FileRead, file: &File, metadata: &Metadata, named: &Path) -> Option<v1::FileContent> {
+    let start = crate::extensions::viewer::read_open(file.try_clone().ok()?, metadata, named, 0, 512, None);
+    // Its clone shares where it reads: back to the start for a read as
+    // asked.
+    std::io::Seek::rewind(&mut &*file).ok()?;
+    if !start.error.is_empty() || !crate::previews::video::is_video(&start.mime) {
+        return None;
+    }
+    let sha = whole_sha256(file, metadata).ok()?;
+    let expected = request.expected_sha256.trim();
+    if !expected.is_empty() && !sha.eq_ignore_ascii_case(expected) {
+        return Some(v1::FileContent { path: start.path, error: "changed".to_owned(), ..v1::FileContent::default() });
+    }
+    let open = || {
+        let mut again = file.try_clone()?;
+        std::io::Seek::seek(&mut again, std::io::SeekFrom::Start(0))?;
+        Ok(again)
+    };
+    let video = crate::previews::video::Video {
+        here: None,
+        open: &open,
+        path: &start.path,
+        sha: &sha,
+        mime: &start.mime,
+        size: metadata.len(),
+        modified_ms: start.modified_ms,
+        sha_now: &|| hashed(file).ok(),
+    };
+    Some(crate::previews::video::still(dir, &video, request.preview_width, request.preview_height))
+}
+
+/// A sound file there, read as `content` says, as `previews::audio` reads
+/// it: always from the file opened and checked, whatever its path is now.
+fn sound(file: &File, metadata: &Metadata, content: &v1::FileContent, with: impl FnOnce(&crate::previews::audio::Source)) {
+    let Ok(sha) = whole_sha256(file, metadata) else { return };
+    let mut first = vec![0; 512];
+    let Ok(read) = read_at(file, &mut first, 0) else { return };
+    first.truncate(read);
+    let open = || {
+        let mut again = file.try_clone()?;
+        std::io::Seek::seek(&mut again, std::io::SeekFrom::Start(0))?;
+        Ok(again)
+    };
+    let source = crate::previews::audio::Source {
+        open: &open,
+        path: &content.path,
+        sha: &sha,
+        mime: &content.mime,
+        size: metadata.len(),
+        modified_ms: content.modified_ms,
+        start: &first,
+        sha_now: &|| hashed(file).ok(),
+    };
+    with(&source);
 }
 
 /// ReadFile: the worker's answer, as its bytes, then the end of the stream.
@@ -503,7 +600,13 @@ async fn asked_there(factory: &Factory, computer: &str, request: &v1::ReadFile) 
         offset: request.offset,
         expected_sha256: request.expected_sha256.clone(),
         unless_sha256: request.unless_sha256.clone(),
+        playable: request.playable,
+        waveform: request.waveform,
+        still: request.still,
+        preview_width: request.preview_width,
+        preview_height: request.preview_height,
     };
+    let within = if request.playable || request.waveform || request.still { SOUND_WITHIN } else { READ_WITHIN };
     let read = async {
         let (mut send, mut receive) = connection.open_bi().await.map_err(|error| error.to_string())?;
         wire::write(&mut send, &wire::Request::ReadFile(Box::new(asked))).await?;
@@ -511,7 +614,7 @@ async fn asked_there(factory: &Factory, computer: &str, request: &v1::ReadFile) 
         let bytes = receive.read_to_end(DATA_MOST as usize + 1024 * 1024).await.map_err(|error| error.to_string())?;
         v1::FileContent::decode(bytes.as_slice()).map_err(|error| error.to_string())
     };
-    let content = match tokio::time::timeout(READ_WITHIN, read).await {
+    let content = match tokio::time::timeout(within, read).await {
         Ok(Ok(content)) => content,
         Ok(Err(_)) | Err(_) => return Err(format!("{name} didn't answer, so this file can't be read now.")),
     };
@@ -597,12 +700,30 @@ fn checked(hide: &factory_agent::secrets::Redactor, request: &v1::ReadFile, cont
     }
     let mime_ok = content.mime.len() <= 100 && content.mime.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"/.+-_;= ".contains(&byte));
     let mime = if mime_ok { content.mime } else { "application/octet-stream".to_owned() };
+    // A sound file's copy (ReadFile.playable): only an M4A or WAV; a
+    // video's still (ReadFile.still): only a JPEG, whole. Either's sha256
+    // is the original's, not its own.
+    let jpeg = mime == "image/jpeg" && content.data.starts_with(&[0xff, 0xd8]) && !content.truncated && content.offset == 0;
+    let preview = match v1::FilePreview::try_from(content.preview).unwrap_or_default() {
+        v1::FilePreview::Made if request.playable && matches!(mime.as_str(), "audio/mp4" | "audio/wav") && !content.unchanged => {
+            v1::FilePreview::Made
+        }
+        v1::FilePreview::Made if request.still && jpeg && !content.unchanged => v1::FilePreview::Made,
+        v1::FilePreview::Made => return None,
+        v1::FilePreview::Unavailable if request.playable => v1::FilePreview::Unavailable,
+        v1::FilePreview::Unavailable if request.still && content.data.is_empty() => v1::FilePreview::Unavailable,
+        _ => v1::FilePreview::None,
+    };
+    let copy = preview == v1::FilePreview::Made;
+    let still = copy && request.still && mime == "image/jpeg";
     if content.unchanged {
         if !content.data.is_empty() || !content.sha256.eq_ignore_ascii_case(request.unless_sha256.trim()) {
             return None;
         }
     } else {
-        let most = match (request.max_bytes, request.offset > 0 || content.truncated) {
+        let most = match (request.max_bytes, request.offset > 0 || content.truncated || copy) {
+            // A still comes whole, whatever max_bytes says.
+            _ if still => DATA_MOST,
             (0, true) => RANGE_MOST,
             (0, false) => DATA_MOST,
             (asked, ranged) => asked.min(if ranged { RANGE_MOST } else { DATA_MOST }),
@@ -610,11 +731,18 @@ fn checked(hide: &factory_agent::secrets::Redactor, request: &v1::ReadFile, cont
         if content.data.len() as u64 > most || content.data.len() as u64 > content.size {
             return None;
         }
-        let whole = !content.truncated && request.offset == 0;
+        // A video without a still has the video's sha256 and no data.
+        let no_still = request.still && preview == v1::FilePreview::Unavailable;
+        let whole = !content.truncated && request.offset == 0 && !copy && !no_still;
         if whole && !content.sha256.eq_ignore_ascii_case(&crate::encoding::hex(&Sha256::digest(&content.data))) {
             return None;
         }
+        if (copy || no_still) && !hex(&content.sha256) {
+            return None;
+        }
     }
+    let sound = request.playable || request.waveform;
+    let waveform = if request.waveform && content.waveform.len() <= 1000 { content.waveform } else { Vec::new() };
     Some(v1::FileContent {
         path,
         mime,
@@ -622,9 +750,17 @@ fn checked(hide: &factory_agent::secrets::Redactor, request: &v1::ReadFile, cont
         modified_ms: content.modified_ms,
         sha256: content.sha256.to_ascii_lowercase(),
         truncated: content.truncated,
-        offset: request.offset,
+        offset: if still { 0 } else { request.offset },
         unchanged: content.unchanged,
         data: content.data,
+        preview: preview.into(),
+        original_size: if copy { content.original_size } else { 0 },
+        pixel_width: if still { content.pixel_width } else { 0 },
+        pixel_height: if still { content.pixel_height } else { 0 },
+        original_pixel_width: if still { content.original_pixel_width } else { 0 },
+        original_pixel_height: if still { content.original_pixel_height } else { 0 },
+        duration_ms: if sound || still { content.duration_ms } else { 0 },
+        waveform,
         ..v1::FileContent::default()
     })
 }
@@ -934,5 +1070,88 @@ mod tests {
         assert_eq!(checked(&hide, &kept, v1::FileContent { unchanged: true, ..sent.clone() }), None, "unchanged, with bytes");
         let failed = v1::FileContent { error: "No such\u{202e} file\u{0007}".into(), ..v1::FileContent::default() };
         assert_eq!(checked(&hide, &asked, failed).expect("its error").error, "No such file");
+    }
+
+    /// A video's still (ReadFile.still) comes from a worker only as a whole
+    /// JPEG, whatever max_bytes said, with the video's version.
+    #[test]
+    fn home_takes_a_videos_still_from_a_worker_only_as_a_whole_jpeg() {
+        let hide = factory_agent::secrets::Redactor::new(&[]);
+        let asked = v1::ReadFile { path: "/w/clip.mp4".into(), max_bytes: 64, still: true, ..v1::ReadFile::default() };
+        let jpeg = [&[0xff, 0xd8, 0xff, 0xe0][..], &[7; 5000]].concat();
+        let sent = v1::FileContent {
+            path: "/w/clip.mp4".into(),
+            mime: "image/jpeg".into(),
+            size: jpeg.len() as u64,
+            data: jpeg.clone(),
+            sha256: "a".repeat(64),
+            preview: v1::FilePreview::Made.into(),
+            pixel_width: 320,
+            pixel_height: 180,
+            original_size: 9_000_000,
+            original_pixel_width: 1920,
+            original_pixel_height: 1080,
+            duration_ms: 2000,
+            ..v1::FileContent::default()
+        };
+        let taken = checked(&hide, &asked, sent.clone()).expect("the still");
+        assert_eq!((taken.preview(), taken.data.len(), taken.offset, taken.truncated), (v1::FilePreview::Made, 5004, 0, false));
+        assert_eq!((taken.pixel_width, taken.pixel_height, taken.original_pixel_width, taken.duration_ms), (320, 180, 1920, 2000));
+        let plain = v1::ReadFile { still: false, ..asked.clone() };
+        assert_eq!(checked(&hide, &plain, sent.clone()), None, "a preview no one asked for");
+        let png = v1::FileContent { mime: "image/png".into(), ..sent.clone() };
+        assert_eq!(checked(&hide, &asked, png), None, "not a JPEG");
+        let piece = v1::FileContent { truncated: true, ..sent.clone() };
+        assert_eq!(checked(&hide, &asked, piece), None, "not whole");
+        let none = v1::FileContent {
+            mime: "video/mp4".into(),
+            size: 9_000_000,
+            data: Vec::new(),
+            preview: v1::FilePreview::Unavailable.into(),
+            ..sent.clone()
+        };
+        let unavailable = checked(&hide, &asked, none).expect("there, without a still");
+        assert_eq!((unavailable.preview(), unavailable.size, unavailable.pixel_width), (v1::FilePreview::Unavailable, 9_000_000, 0));
+    }
+
+    /// A worker makes a video's still from the file it opened, when ffmpeg
+    /// is there.
+    #[cfg(unix)]
+    #[test]
+    fn the_worker_makes_a_videos_still() {
+        let Some(ffmpeg) = std::env::var_os("PATH")
+            .into_iter()
+            .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+            .map(|folder| folder.join("ffmpeg"))
+            .find(|path| path.is_file())
+        else {
+            eprintln!("no ffmpeg here: skipped");
+            return;
+        };
+        if std::env::var_os("FACTORY_VIDEO_PREVIEW").is_some() {
+            return;
+        }
+        let dir = worker();
+        let clip = dir.join("workspace/clip.mp4");
+        let made = std::process::Command::new(&ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=30", "-t", "1"])
+            .args(["-pix_fmt", "yuv420p", "-c:v", "libx264"])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let asked =
+            FileRead { path: clip.display().to_string(), max_bytes: 64, still: true, preview_width: 180, preview_height: 320, ..FileRead::default() };
+        let still = read(&dir, &asked);
+        assert_eq!((still.error.as_str(), still.preview(), still.mime.as_str()), ("", v1::FilePreview::Made, "image/jpeg"));
+        assert_eq!((still.pixel_width, still.pixel_height, still.original_pixel_width), (320, 180, 640));
+        assert_eq!(still.sha256, crate::encoding::hex(&Sha256::digest(std::fs::read(&clip).unwrap())), "the video's version");
+        let request = v1::ReadFile { path: asked.path.clone(), max_bytes: 64, still: true, ..v1::ReadFile::default() };
+        let hide = factory_agent::secrets::Redactor::new(&[]);
+        assert_eq!(checked(&hide, &request, still).map(|taken| taken.preview()), Some(v1::FilePreview::Made));
+        // Not a video: read as asked.
+        let notes = read(&dir, &FileRead { path: dir.join("workspace/notes.md").display().to_string(), ..asked });
+        assert_eq!((notes.preview(), notes.data.as_slice()), (v1::FilePreview::None, b"# Notes\n".as_slice()));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

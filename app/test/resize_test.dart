@@ -99,8 +99,9 @@ void main() {
     expect(width(), 220, reason: 'refused: the setting in effect');
   });
 
+  /// An older Claktory's panel, in its column at the window's right.
   Future<Harness> showPanel(WidgetTester tester, {Settings? settings}) async {
-    final snapshot = resourcesWorkspace();
+    final snapshot = resourcesWorkspace()..version = 'v0.1.32';
     if (settings != null) snapshot.settings = settings;
     final harness = Harness(snapshot);
     harness.backend.extensionView.apply(

@@ -11,6 +11,7 @@ import 'devices.dart' show thisDeviceKind;
 import 'identity.dart';
 import 'needs_you_focus.dart' show focusModeOf, setFocusMode;
 import 'scope.dart';
+import 'search_box.dart' show openSearch;
 import 'settings_view.dart' show SettingRow;
 
 /// Zooming the whole app, as a browser zooms a page: ⌘+ and ⌘− (Ctrl
@@ -193,6 +194,10 @@ class _AppZoomState extends State<AppZoom> {
         if (mounted) {
           AppScope.openSettingsAt(context, 'general', setting: 'version');
         }
+      // The View menu's Search… (⌘K): not over a dialog, as the key isn't.
+      case 'search':
+        if (!mounted || modalOpen) return;
+        openSearch(context);
       // The app menu's Settings… (⌘,): not over a dialog, as the key isn't.
       case 'openSettings':
         if (!mounted || modalOpen) return;

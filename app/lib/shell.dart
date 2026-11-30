@@ -36,9 +36,11 @@ import 'mobile/device.dart' show windowControls;
 import 'mobile/back.dart' show BackHandle, CallbackBackToken, PhoneBack;
 import 'mobile/presentation.dart' show SheetOverlay;
 import 'move.dart' show BackendMove, MoveGate;
+import 'org/join_view.dart' show OrgStep, orgOnly;
 import 'name_step.dart';
 import 'older_app.dart' show OlderAppPage, olderAppOf;
 import 'phone.dart';
+import 'panes.dart' show panelsArePanes;
 import 'pipes.dart';
 import 'controls.dart';
 import 'extensions.dart';
@@ -51,7 +53,10 @@ import 'ipad/workbench.dart'
 import 'protected_places.dart' show ProtectedPlacesAtLaunch;
 import 'protocol/factory/v1/factory.pb.dart';
 import 'rail.dart' show railWidth;
+import 'org_places.dart' show orgRefusalPage;
+import 'rooms/rooms_view.dart' show MessagesPage, messageAppOnlyFor;
 import 'scope.dart';
+import 'search_box.dart' show SearchKeys, SearchLayer;
 import 'settings_view.dart';
 import 'setup.dart';
 import 'needs_you_focus.dart' show FocusModeLayer;
@@ -177,7 +182,12 @@ class _ShellState extends State<Shell> {
       final mismatch = mismatchIn(context);
       // A Mac with no Claktory of its own connects to one first; an iPad
       // the phone's way, which scans and signs in too.
-      final question = asksToConnect(context)
+      // A device whose only place is an organization with nothing to
+      // open yet: its page, in place of connecting.
+      final only = orgOnly(context);
+      final question = only != null
+          ? OrgStep(identity: only)
+          : asksToConnect(context)
           ? defaultTargetPlatform == TargetPlatform.iOS &&
                     deviceIdiom(context) == Idiom.pad
                 ? const IPadPairStep()
@@ -200,10 +210,13 @@ class _ShellState extends State<Shell> {
           : null;
       final step = setupStep ?? question;
       // Over the questions the update banner stays in reach: they don't
-      // block updating.
+      // block updating. Not over a version step with its own Update.
       final laid = _layout(
         context,
-        bannerOnTop: setupStep == null && question != null,
+        bannerOnTop:
+            setupStep == null &&
+            question != null &&
+            !(question is VersionStep && VersionStep.updatesItself),
         covered: step != null,
       );
       // Focus mode over the window, which stays as it was under it;
@@ -211,15 +224,21 @@ class _ShellState extends State<Shell> {
       // width, so the sitting and its card live through a resize into
       // Slide Over or ⅓ Split View and back, where IPadFocus
       // shows the phone's one-card screen.
+      // Search's box over it all, focus mode too, where there's a sidebar;
+      // a phone's drawer has its own.
       final window = isPhoneLayout(context) && !_workbench(context)
           ? laid
-          : FocusModeLayer(
-              // An iPad's: laid out for its window (ipad/focus.dart).
-              focus: _workbench(context)
-                  ? (session, leave) =>
-                        IPadFocus(session: session, leave: leave)
-                  : null,
-              child: laid,
+          : SearchKeys(
+              child: SearchLayer(
+                child: FocusModeLayer(
+                  // An iPad's: laid out for its window (ipad/focus.dart).
+                  focus: _workbench(context)
+                      ? (session, leave) =>
+                            IPadFocus(session: session, leave: leave)
+                      : null,
+                  child: laid,
+                ),
+              ),
             );
       // What agents show the person opens here, unless a step covers it.
       if (step == null) return ScreenOpener(covered: false, child: window);
@@ -305,7 +324,12 @@ class _ShellState extends State<Shell> {
                         selectedChat(workspace) == null
                     ? store.selectedAgent
                     : null;
-                final panel = openPanelOf(workspace, agent);
+                // A Claktory that lays panels out as panes shows them
+                // there (panes.dart); an older one's open panel is the
+                // column.
+                final panel = panelsArePanes(workspace)
+                    ? null
+                    : openPanelOf(workspace, agent);
                 // The right side holds the open panel, if any. The
                 // conversation keeps at least this much room; in a narrower
                 // window the panel comes over it instead.
@@ -371,31 +395,28 @@ class _ShellState extends State<Shell> {
                 final strip =
                     bannerOnTop ||
                     (_workbench(context) && !workbenchSidebarPinned(context));
-                final content = offered || note
-                    ? Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          note
-                              ? const AppBehindNote()
-                              : !strip
-                              ? const SizedBox.shrink()
-                              : bannerOnTop
-                              ? const _LiftedBanner()
-                              : const UpdateBanner(),
-                          Expanded(
-                            child: behind(
-                              const DeviceBanners(
-                                child: ReplayJobBanner(child: _Content()),
-                              ),
-                            ),
-                          ),
-                        ],
-                      )
-                    : behind(
+                // Always the same shape, with or without the banner, so
+                // what's under it keeps its state (a narrow window's Settings
+                // its section) as a check finds an update.
+                final content = Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    note
+                        ? const AppBehindNote()
+                        : !offered || !strip
+                        ? const SizedBox.shrink()
+                        : bannerOnTop
+                        ? const _LiftedBanner()
+                        : const UpdateBanner(),
+                    Expanded(
+                      child: behind(
                         const DeviceBanners(
                           child: ReplayJobBanner(child: _Content()),
                         ),
-                      );
+                      ),
+                    ),
+                  ],
+                );
                 // An iPad's window wide enough for panes: the workbench
                 // (ipad/workbench.dart) lays out the same parts, finger-sized,
                 // and decides where the panel fits.
@@ -423,6 +444,7 @@ class _ShellState extends State<Shell> {
                         : null,
                     panelWidth: kept,
                     agent: agent,
+                    covered: covered,
                   );
                 }
                 // An on-screen keyboard (an Android tablet's) covers the
@@ -706,9 +728,12 @@ class _Content extends StatelessWidget {
             key: ValueKey('files/${backend.filesPage.value}'),
             projectId: backend.filesPage.value,
           ),
+          AppPage.messages => const MessagesPage(),
           AppPage.agent => null,
         };
         if (page != null) return _PageBack(child: page);
+        // Given only the message app: Groups is the whole app.
+        if (messageAppOnlyFor(backend)) return const MessagesPage();
         // Turned away: what was open can't be used any more, so it says
         // so instead.
         if (turnedAway(backend)) return const NoAgentView();
@@ -814,6 +839,7 @@ class NoAgentView extends StatelessWidget {
         // won't connect by trying, so it says so, as the drawer does, with
         // the way to another Claktory.
         if (turnedAway(backend)) {
+          if (orgRefusalPage(backend) case final page?) return page;
           // Signed out of the person's account (its sign-in lost to a
           // failing disk, say), it lets this device in
           // again once it's signed in: a new code would pair it twice. As

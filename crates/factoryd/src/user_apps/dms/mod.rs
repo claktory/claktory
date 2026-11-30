@@ -532,29 +532,6 @@ fn peer_of(factory: &Factory, conversation: &str) -> Option<(Peer, i64)> {
         .flatten()
 }
 
-/// What a direct-message taint ("dm:<conversation>") is called on the
-/// person's cards: "Direct messages with Ana · K7QF2M", the name the other
-/// person chose never without the tag they can't; "with a friend" when
-/// no tag is known (the person never sees ids).
-pub(crate) fn taint_name(factory: &Factory, conversation: &str) -> String {
-    format!("Direct messages {}", with_whom(factory, conversation))
-}
-
-/// The same in a sentence: "you've read direct messages with Ana · K7QF2M".
-pub(crate) fn read_words(factory: &Factory, conversation: &str) -> String {
-    format!("direct messages {}", with_whom(factory, conversation))
-}
-
-fn with_whom(factory: &Factory, conversation: &str) -> String {
-    let (name, tag) =
-        peer_of(factory, conversation).map(|(peer, _)| (one_line(&peer.name, 80), one_line(&peer.tag, 32))).unwrap_or_default();
-    match (name.is_empty(), tag.is_empty()) {
-        (false, false) => format!("with {name} · {tag}"),
-        (true, false) => format!("with {tag}"),
-        _ => "with a friend".to_owned(),
-    }
-}
-
 fn valid_id(text: &str) -> bool {
     crate::user_apps::valid_name(text, 64)
 }

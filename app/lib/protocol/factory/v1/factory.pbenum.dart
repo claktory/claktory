@@ -1473,6 +1473,166 @@ class ComputerRequestState extends $pb.ProtobufEnum {
   const ComputerRequestState._(super.value, super.name);
 }
 
+class UpdateRequestState extends $pb.ProtobufEnum {
+  static const UpdateRequestState UPDATE_REQUEST_STATE_UNSPECIFIED =
+      UpdateRequestState._(
+          0, _omitEnumNames ? '' : 'UPDATE_REQUEST_STATE_UNSPECIFIED');
+  static const UpdateRequestState UPDATE_REQUEST_STATE_PENDING =
+      UpdateRequestState._(
+          1, _omitEnumNames ? '' : 'UPDATE_REQUEST_STATE_PENDING');
+
+  /// Approved: the update is going in, and Claktory restarts for it.
+  static const UpdateRequestState UPDATE_REQUEST_STATE_APPROVED =
+      UpdateRequestState._(
+          2, _omitEnumNames ? '' : 'UPDATE_REQUEST_STATE_APPROVED');
+
+  /// The person declined it or replied, or cleared the conversation while
+  /// it waited.
+  static const UpdateRequestState UPDATE_REQUEST_STATE_DECLINED =
+      UpdateRequestState._(
+          3, _omitEnumNames ? '' : 'UPDATE_REQUEST_STATE_DECLINED');
+
+  /// Approved, but it couldn't be installed, or the new version didn't
+  /// start and Claktory went back to `from`: `error` says why.
+  static const UpdateRequestState UPDATE_REQUEST_STATE_FAILED =
+      UpdateRequestState._(
+          4, _omitEnumNames ? '' : 'UPDATE_REQUEST_STATE_FAILED');
+
+  /// Superseded: the asker asked again; the newer card is in the same
+  /// conversation.
+  static const UpdateRequestState UPDATE_REQUEST_STATE_REPLACED =
+      UpdateRequestState._(
+          5, _omitEnumNames ? '' : 'UPDATE_REQUEST_STATE_REPLACED');
+
+  /// Done: Claktory restarted on `to`, or, with `app_only`, the update
+  /// went in without a restart.
+  static const UpdateRequestState UPDATE_REQUEST_STATE_INSTALLED =
+      UpdateRequestState._(
+          6, _omitEnumNames ? '' : 'UPDATE_REQUEST_STATE_INSTALLED');
+
+  static const $core.List<UpdateRequestState> values = <UpdateRequestState>[
+    UPDATE_REQUEST_STATE_UNSPECIFIED,
+    UPDATE_REQUEST_STATE_PENDING,
+    UPDATE_REQUEST_STATE_APPROVED,
+    UPDATE_REQUEST_STATE_DECLINED,
+    UPDATE_REQUEST_STATE_FAILED,
+    UPDATE_REQUEST_STATE_REPLACED,
+    UPDATE_REQUEST_STATE_INSTALLED,
+  ];
+
+  static final $core.List<UpdateRequestState?> _byValue =
+      $pb.ProtobufEnum.$_initByValueList(values, 6);
+  static UpdateRequestState? valueOf($core.int value) =>
+      value < 0 || value >= _byValue.length ? null : _byValue[value];
+
+  const UpdateRequestState._(super.value, super.name);
+}
+
+class ProviderRequestKind extends $pb.ProtobufEnum {
+  static const ProviderRequestKind PROVIDER_REQUEST_KIND_UNSPECIFIED =
+      ProviderRequestKind._(
+          0, _omitEnumNames ? '' : 'PROVIDER_REQUEST_KIND_UNSPECIFIED');
+
+  /// Use one of an account's usage resets (models_use_reset).
+  static const ProviderRequestKind PROVIDER_REQUEST_KIND_USE_RESET =
+      ProviderRequestKind._(
+          1, _omitEnumNames ? '' : 'PROVIDER_REQUEST_KIND_USE_RESET');
+
+  /// Continue an agent waiting on its usage limit on a provider that bills
+  /// per use: an API key, credit, or a subscription's extra usage
+  /// (models_set).
+  static const ProviderRequestKind PROVIDER_REQUEST_KIND_CONTINUE_METERED =
+      ProviderRequestKind._(
+          2, _omitEnumNames ? '' : 'PROVIDER_REQUEST_KIND_CONTINUE_METERED');
+
+  /// Sign in to a provider (providers_sign_in).
+  static const ProviderRequestKind PROVIDER_REQUEST_KIND_SIGN_IN =
+      ProviderRequestKind._(
+          3, _omitEnumNames ? '' : 'PROVIDER_REQUEST_KIND_SIGN_IN');
+
+  /// Sign in again to an account the provider stopped taking
+  /// (Account.sign_in_again).
+  static const ProviderRequestKind PROVIDER_REQUEST_KIND_RECONNECT =
+      ProviderRequestKind._(
+          4, _omitEnumNames ? '' : 'PROVIDER_REQUEST_KIND_RECONNECT');
+
+  /// Remove an account (providers_remove).
+  static const ProviderRequestKind PROVIDER_REQUEST_KIND_REMOVE =
+      ProviderRequestKind._(
+          5, _omitEnumNames ? '' : 'PROVIDER_REQUEST_KIND_REMOVE');
+
+  static const $core.List<ProviderRequestKind> values = <ProviderRequestKind>[
+    PROVIDER_REQUEST_KIND_UNSPECIFIED,
+    PROVIDER_REQUEST_KIND_USE_RESET,
+    PROVIDER_REQUEST_KIND_CONTINUE_METERED,
+    PROVIDER_REQUEST_KIND_SIGN_IN,
+    PROVIDER_REQUEST_KIND_RECONNECT,
+    PROVIDER_REQUEST_KIND_REMOVE,
+  ];
+
+  static final $core.List<ProviderRequestKind?> _byValue =
+      $pb.ProtobufEnum.$_initByValueList(values, 5);
+  static ProviderRequestKind? valueOf($core.int value) =>
+      value < 0 || value >= _byValue.length ? null : _byValue[value];
+
+  const ProviderRequestKind._(super.value, super.name);
+}
+
+class ProviderRequestState extends $pb.ProtobufEnum {
+  static const ProviderRequestState PROVIDER_REQUEST_STATE_UNSPECIFIED =
+      ProviderRequestState._(
+          0, _omitEnumNames ? '' : 'PROVIDER_REQUEST_STATE_UNSPECIFIED');
+  static const ProviderRequestState PROVIDER_REQUEST_STATE_PENDING =
+      ProviderRequestState._(
+          1, _omitEnumNames ? '' : 'PROVIDER_REQUEST_STATE_PENDING');
+
+  /// Approved, and under way: a sign-in waits on the approving device
+  /// (ProviderSignInStart) until it ends.
+  static const ProviderRequestState PROVIDER_REQUEST_STATE_APPROVED =
+      ProviderRequestState._(
+          2, _omitEnumNames ? '' : 'PROVIDER_REQUEST_STATE_APPROVED');
+
+  /// The person declined it or replied, or cleared the conversation while
+  /// it waited.
+  static const ProviderRequestState PROVIDER_REQUEST_STATE_DECLINED =
+      ProviderRequestState._(
+          3, _omitEnumNames ? '' : 'PROVIDER_REQUEST_STATE_DECLINED');
+
+  /// Approved, but it couldn't be done, or the sign-in failed or was
+  /// cancelled: `error` says why.
+  static const ProviderRequestState PROVIDER_REQUEST_STATE_FAILED =
+      ProviderRequestState._(
+          4, _omitEnumNames ? '' : 'PROVIDER_REQUEST_STATE_FAILED');
+
+  /// Superseded: the asker asked again; the newer card is in the same
+  /// conversation.
+  static const ProviderRequestState PROVIDER_REQUEST_STATE_REPLACED =
+      ProviderRequestState._(
+          5, _omitEnumNames ? '' : 'PROVIDER_REQUEST_STATE_REPLACED');
+
+  /// Done: `outcome` says what came of it.
+  static const ProviderRequestState PROVIDER_REQUEST_STATE_DONE =
+      ProviderRequestState._(
+          6, _omitEnumNames ? '' : 'PROVIDER_REQUEST_STATE_DONE');
+
+  static const $core.List<ProviderRequestState> values = <ProviderRequestState>[
+    PROVIDER_REQUEST_STATE_UNSPECIFIED,
+    PROVIDER_REQUEST_STATE_PENDING,
+    PROVIDER_REQUEST_STATE_APPROVED,
+    PROVIDER_REQUEST_STATE_DECLINED,
+    PROVIDER_REQUEST_STATE_FAILED,
+    PROVIDER_REQUEST_STATE_REPLACED,
+    PROVIDER_REQUEST_STATE_DONE,
+  ];
+
+  static final $core.List<ProviderRequestState?> _byValue =
+      $pb.ProtobufEnum.$_initByValueList(values, 6);
+  static ProviderRequestState? valueOf($core.int value) =>
+      value < 0 || value >= _byValue.length ? null : _byValue[value];
+
+  const ProviderRequestState._(super.value, super.name);
+}
+
 class DevicePairingState extends $pb.ProtobufEnum {
   static const DevicePairingState DEVICE_PAIRING_STATE_UNSPECIFIED =
       DevicePairingState._(
@@ -2546,6 +2706,68 @@ class AppSetupKind extends $pb.ProtobufEnum {
   const AppSetupKind._(super.value, super.name);
 }
 
+/// How an app's key was checked (AppOrigin.key_match).
+class AppKeyMatch extends $pb.ProtobufEnum {
+  static const AppKeyMatch APP_KEY_MATCH_UNSPECIFIED =
+      AppKeyMatch._(0, _omitEnumNames ? '' : 'APP_KEY_MATCH_UNSPECIFIED');
+
+  /// The link named this key: "Matches the key in your link".
+  static const AppKeyMatch APP_KEY_MATCH_LINK =
+      AppKeyMatch._(1, _omitEnumNames ? '' : 'APP_KEY_MATCH_LINK');
+
+  /// The installed version has it: "Same key as installed".
+  static const AppKeyMatch APP_KEY_MATCH_INSTALLED =
+      AppKeyMatch._(2, _omitEnumNames ? '' : 'APP_KEY_MATCH_INSTALLED');
+
+  /// Neither: "Your link named no key: check this fingerprint with the
+  /// developer".
+  static const AppKeyMatch APP_KEY_MATCH_NONE =
+      AppKeyMatch._(3, _omitEnumNames ? '' : 'APP_KEY_MATCH_NONE');
+
+  static const $core.List<AppKeyMatch> values = <AppKeyMatch>[
+    APP_KEY_MATCH_UNSPECIFIED,
+    APP_KEY_MATCH_LINK,
+    APP_KEY_MATCH_INSTALLED,
+    APP_KEY_MATCH_NONE,
+  ];
+
+  static final $core.List<AppKeyMatch?> _byValue =
+      $pb.ProtobufEnum.$_initByValueList(values, 3);
+  static AppKeyMatch? valueOf($core.int value) =>
+      value < 0 || value >= _byValue.length ? null : _byValue[value];
+
+  const AppKeyMatch._(super.value, super.name);
+}
+
+/// What Claktory does with a newer release of an app from GitHub (#151).
+class AppUpdates extends $pb.ProtobufEnum {
+  static const AppUpdates APP_UPDATES_UNSPECIFIED =
+      AppUpdates._(0, _omitEnumNames ? '' : 'APP_UPDATES_UNSPECIFIED');
+
+  /// Offers it (AppInfo.update_available), for the person to install.
+  static const AppUpdates APP_UPDATES_ASK =
+      AppUpdates._(1, _omitEnumNames ? '' : 'APP_UPDATES_ASK');
+
+  /// Installs it by itself when it asks for nothing new (same key, same
+  /// repository, nothing in `added`); anything new still waits for the
+  /// person. Off unless the person turns it on, per app.
+  static const AppUpdates APP_UPDATES_NOTHING_NEW =
+      AppUpdates._(2, _omitEnumNames ? '' : 'APP_UPDATES_NOTHING_NEW');
+
+  static const $core.List<AppUpdates> values = <AppUpdates>[
+    APP_UPDATES_UNSPECIFIED,
+    APP_UPDATES_ASK,
+    APP_UPDATES_NOTHING_NEW,
+  ];
+
+  static final $core.List<AppUpdates?> _byValue =
+      $pb.ProtobufEnum.$_initByValueList(values, 2);
+  static AppUpdates? valueOf($core.int value) =>
+      value < 0 || value >= _byValue.length ? null : _byValue[value];
+
+  const AppUpdates._(super.value, super.name);
+}
+
 class PipeState extends $pb.ProtobufEnum {
   static const PipeState PIPE_STATE_UNSPECIFIED =
       PipeState._(0, _omitEnumNames ? '' : 'PIPE_STATE_UNSPECIFIED');
@@ -3543,6 +3765,28 @@ class NeedsYouRecordKind extends $pb.ProtobufEnum {
       NeedsYouRecordKind._(
           29, _omitEnumNames ? '' : 'NEEDS_YOU_RECORD_KIND_SIGN_UP');
 
+  /// An admin agent's request to install an update (updates_install),
+  /// decided: outcome APPROVED (and done, or going in), DENIED, REPLIED, or
+  /// FAILED (approved, but it couldn't be installed, or the new version
+  /// didn't start and Claktory went back). agent_id the agent that asked,
+  /// whose conversation shows the card at seq; title Claktory's sentence
+  /// ("Rivet asked to update Claktory to v0.1.33"); agent_reason its why;
+  /// answered_on the device it was decided on; update_request the card as
+  /// it ended.
+  static const NeedsYouRecordKind NEEDS_YOU_RECORD_KIND_UPDATE_REQUEST =
+      NeedsYouRecordKind._(
+          30, _omitEnumNames ? '' : 'NEEDS_YOU_RECORD_KIND_UPDATE_REQUEST');
+
+  /// An admin agent's ProviderRequest, decided: outcome APPROVED (and done,
+  /// or a sign-in under way), DENIED, REPLIED, or FAILED. agent_id the agent
+  /// that asked, whose conversation shows the card at seq; title Claktory's
+  /// sentence ("Rivet asked to use a 5-hour reset on ana@example.com");
+  /// agent_reason its why; answered_on the device it was decided on;
+  /// provider_request the card as it ended.
+  static const NeedsYouRecordKind NEEDS_YOU_RECORD_KIND_PROVIDER_REQUEST =
+      NeedsYouRecordKind._(
+          32, _omitEnumNames ? '' : 'NEEDS_YOU_RECORD_KIND_PROVIDER_REQUEST');
+
   static const $core.List<NeedsYouRecordKind> values = <NeedsYouRecordKind>[
     NEEDS_YOU_RECORD_KIND_UNSPECIFIED,
     NEEDS_YOU_RECORD_KIND_QUESTION,
@@ -3574,10 +3818,12 @@ class NeedsYouRecordKind extends $pb.ProtobufEnum {
     NEEDS_YOU_RECORD_KIND_SERVER_JOIN,
     NEEDS_YOU_RECORD_KIND_COMPUTER_REQUEST,
     NEEDS_YOU_RECORD_KIND_SIGN_UP,
+    NEEDS_YOU_RECORD_KIND_UPDATE_REQUEST,
+    NEEDS_YOU_RECORD_KIND_PROVIDER_REQUEST,
   ];
 
   static final $core.List<NeedsYouRecordKind?> _byValue =
-      $pb.ProtobufEnum.$_initByValueList(values, 29);
+      $pb.ProtobufEnum.$_initByValueList(values, 32);
   static NeedsYouRecordKind? valueOf($core.int value) =>
       value < 0 || value >= _byValue.length ? null : _byValue[value];
 
@@ -4515,6 +4761,30 @@ class SessionPath extends $pb.ProtobufEnum {
       value < 0 || value >= _byValue.length ? null : _byValue[value];
 
   const SessionPath._(super.value, super.name);
+}
+
+/// What a computer is for (Computer.role, AddComputer.role).
+class ComputerRole extends $pb.ProtobufEnum {
+  /// Read as a worker.
+  static const ComputerRole COMPUTER_ROLE_UNSPECIFIED =
+      ComputerRole._(0, _omitEnumNames ? '' : 'COMPUTER_ROLE_UNSPECIFIED');
+  static const ComputerRole COMPUTER_ROLE_WORKER =
+      ComputerRole._(1, _omitEnumNames ? '' : 'COMPUTER_ROLE_WORKER');
+  static const ComputerRole COMPUTER_ROLE_HOST =
+      ComputerRole._(2, _omitEnumNames ? '' : 'COMPUTER_ROLE_HOST');
+
+  static const $core.List<ComputerRole> values = <ComputerRole>[
+    COMPUTER_ROLE_UNSPECIFIED,
+    COMPUTER_ROLE_WORKER,
+    COMPUTER_ROLE_HOST,
+  ];
+
+  static final $core.List<ComputerRole?> _byValue =
+      $pb.ProtobufEnum.$_initByValueList(values, 2);
+  static ComputerRole? valueOf($core.int value) =>
+      value < 0 || value >= _byValue.length ? null : _byValue[value];
+
+  const ComputerRole._(super.value, super.name);
 }
 
 class ComputerState extends $pb.ProtobufEnum {

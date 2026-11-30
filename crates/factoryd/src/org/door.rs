@@ -12,18 +12,26 @@
 //! Only the org Claktory pushes, and only once its bootstrap gave it a
 //! door grant (`set_grant`). The door's `notices` are kept as text for the
 //! organization's admins, never read.
+//!
+//! Each push carries every admitted device's places, signed and sealed to
+//! it, for the door to serve at `v1/reach`: made as `org.status` makes
+//! them, and never older than the last pass issued to the device, so a
+//! pass issued sends them again. Places that change are signed later than
+//! before, so a device tells new ones from old. Pushes are at least
+//! `FLOOR` apart, so devices asking how they stand can't make the org
+//! Claktory push without end, and none goes while the organization's key
+//! is locked away, so the door keeps what it has.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use claktory_link::Key;
 use claktory_link::Place;
 use claktory_link::document::Scope;
-use ed25519_dalek::Signer as _;
+use claktory_link::door::{self, Lists};
 use rusqlite::OptionalExtension;
-use serde::{Deserialize, Serialize};
-use sha2::Digest as _;
+use serde::Deserialize;
 
 use crate::factory::Factory;
 use crate::feed::{self, Role};
@@ -51,20 +59,41 @@ const EVERY: Duration = Duration::from_secs(600);
 const MOST_BACK_OFF: Duration = Duration::from_secs(600);
 /// How long a push may take.
 const PATIENCE: Duration = Duration::from_secs(20);
-/// The most of the door's answer read: it's untrusted.
-const MOST_ANSWER: usize = 64 * 1024;
-/// The most notices kept from one answer, and the most characters of each.
-const MOST_NOTICES: usize = 20;
-const MOST_NOTICE_CHARS: usize = 1000;
+/// The least time from one push to the next.
+const FLOOR: Duration = Duration::from_secs(3);
 
-/// What a push's signature covers first, before its method, path, time and
-/// the body's SHA-256, each on a line of its own.
-const REQUEST_CONTEXT: &str = "claktory door request v1";
-
-/// What wakes the pusher.
+/// What wakes the pusher, and when each device's places are signed.
 #[derive(Debug, Default)]
 pub(crate) struct State {
     changed: Arc<tokio::sync::Notify>,
+    /// Each device's places as last signed this run, by key.
+    signed: std::sync::Mutex<BTreeMap<Key, Signed>>,
+}
+
+/// A device's places as last signed: when, and what they named.
+#[derive(Debug)]
+struct Signed {
+    at: i64,
+    places: Vec<door::Place>,
+}
+
+/// When `device`'s places, naming `places`, are signed now: no earlier
+/// than the pass issued to it at `pass`, if one was just issued, nor than
+/// the last time they were signed; and later than that when they changed
+/// since, so the same time never goes with other places. The first time
+/// this run, now.
+pub(crate) fn signed_at(factory: &Factory, device: &Key, places: &[door::Place], pass: Option<i64>) -> i64 {
+    let now = crate::transcript::now_ms() / 1000;
+    let mut signed = factory.org.door.signed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let last = signed.entry(*device).or_insert_with(|| Signed { at: now, places: places.to_vec() });
+    if last.places != places {
+        last.at = now.max(last.at + 1);
+        last.places = places.to_vec();
+    }
+    if let Some(pass) = pass {
+        last.at = last.at.max(pass);
+    }
+    last.at
 }
 
 /// A door grant (interface 06 §A), as a bootstrap file gives it.
@@ -102,6 +131,9 @@ pub enum DoorState {
     /// file, say): the door belongs to that key, and takes nothing from
     /// this Claktory until a new door grant. Since when (Unix seconds).
     Claimed { at: i64 },
+    /// The door's claim expired unused: nothing goes until a new door
+    /// grant. Since when (Unix seconds).
+    Expired { at: i64 },
 }
 
 /// Whether the door is set up, for Settings and the organization's app.
@@ -109,8 +141,45 @@ pub(crate) fn state(factory: &Factory) -> DoorState {
     let Some(row) = read(factory) else { return DoorState::None };
     match (row.claimed, row.accepted) {
         (Some(at), _) => DoorState::Claimed { at },
+        (None, _) if let Some(at) = row.expired => DoorState::Expired { at },
         (None, Some(accepted)) => DoorState::Open { accepted, notices: row.notices, at: row.notices_at },
         (None, None) => DoorState::Claiming,
+    }
+}
+
+/// The door's state as one word, for whoever set the org Claktory up to
+/// read from the outside (`door-state` in its home): `none` (not set up
+/// yet, or claiming), `claimed_ok`, `claimed_by_other` or `expired`.
+fn word(state: &DoorState) -> &'static str {
+    match state {
+        DoorState::None | DoorState::Claiming => "none",
+        DoorState::Open { .. } => "claimed_ok",
+        DoorState::Claimed { .. } => "claimed_by_other",
+        DoorState::Expired { .. } => "expired",
+    }
+}
+
+/// Writes the door's state into `door-state` in the home, whole and only
+/// this user's, when it isn't what it says already.
+fn say_state(factory: &Factory) {
+    let path = factory.home.root().join("door-state");
+    let word = word(&state(factory));
+    if std::fs::read_to_string(&path).is_ok_and(|said| said == word) {
+        return;
+    }
+    let fresh = path.with_file_name(format!(".door-state.{}", std::process::id()));
+    let _ = std::fs::remove_file(&fresh);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let written = options.open(&fresh).and_then(|mut file| {
+        std::io::Write::write_all(&mut file, word.as_bytes())?;
+        file.sync_all()
+    });
+    if let Err(error) = written.and_then(|()| std::fs::rename(&fresh, &path)) {
+        let _ = std::fs::remove_file(&fresh);
+        tracing::warn!(%error, "could not write the door's state");
     }
 }
 
@@ -140,11 +209,12 @@ pub(crate) fn set_grant(factory: &Arc<Factory>, grant: &Grant) -> Result<(), Str
         .db()
         .execute(
             "INSERT INTO org_door (one, door) VALUES (1, ?1)
-             ON CONFLICT (one) DO UPDATE SET door = excluded.door, accepted = NULL, claimed = NULL",
+             ON CONFLICT (one) DO UPDATE SET door = excluded.door, accepted = NULL, claimed = NULL, expired = NULL",
             [door.as_str()],
         )
         .map_err(|error| error.to_string())?;
     tracing::info!(door = %door, "the organization's door is set");
+    say_state(factory);
     changed(factory);
     Ok(())
 }
@@ -154,6 +224,13 @@ pub(crate) fn set_grant(factory: &Arc<Factory>, grant: &Grant) -> Result<(), Str
 #[doc(hidden)]
 pub fn set_grant_for_tests(factory: &Arc<Factory>, grant: serde_json::Value) -> Result<(), String> {
     set_grant(factory, &serde_json::from_value(grant).map_err(|error| error.to_string())?)
+}
+
+/// Tests: wakes the pusher, as a change to what's in force does.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn wake_for_tests(factory: &Factory) {
+    changed(factory);
 }
 
 /// Tests: `state`.
@@ -182,11 +259,12 @@ struct Row {
     notices: Vec<String>,
     notices_at: Option<i64>,
     claimed: Option<i64>,
+    expired: Option<i64>,
 }
 
 fn read(factory: &Factory) -> Option<Row> {
     let db = factory.store.db();
-    db.query_row("SELECT door, pushed, accepted, notices, notices_at, claimed FROM org_door", [], |row| {
+    db.query_row("SELECT door, pushed, accepted, notices, notices_at, claimed, expired FROM org_door", [], |row| {
         Ok(Row {
             door: row.get(0)?,
             pushed: row.get::<_, i64>(1)?.try_into().unwrap_or(0),
@@ -194,44 +272,12 @@ fn read(factory: &Factory) -> Option<Row> {
             notices: serde_json::from_str(&row.get::<_, String>(3)?).unwrap_or_default(),
             notices_at: row.get(4)?,
             claimed: row.get(5)?,
+            expired: row.get(6)?,
         })
     })
     .optional()
     .ok()
     .flatten()
-}
-
-/// Who may come in, as the door takes it: every field, every time.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-struct Lists {
-    endpoints: BTreeSet<String>,
-    enroll: Vec<String>,
-    admission: Admission,
-    outsiders: Outsiders,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-struct Admission {
-    emails: Vec<String>,
-    domains: Vec<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-struct Outsiders {
-    emails: Vec<String>,
-    domains: Vec<String>,
-    targets: Vec<String>,
-}
-
-#[derive(Serialize)]
-struct Push<'a> {
-    v: u32,
-    org: String,
-    version: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    claim: Option<&'a str>,
-    #[serde(flatten)]
-    lists: &'a Lists,
 }
 
 /// The lists now: None anywhere but the org Claktory.
@@ -241,25 +287,72 @@ fn lists(factory: &Factory) -> Option<Lists> {
     let mut endpoints: BTreeSet<String> = crate::link::admitted_endpoints(factory).iter().map(Key::hex).collect();
     endpoints.insert(here.hex());
     let documents = feed::documents(factory);
-    let admission = documents
+    let at_home = Scope::Place(Place::Claktory(here));
+    let mut admission = documents
         .iter()
-        .find(|document| document.topic == "admission" && document.scope == Scope::Place(Place::Claktory(here)))
+        .find(|document| document.topic == "admission" && document.scope == at_home)
         .and_then(|document| serde_json::from_value::<super::enroll::Admission>(document.body.clone()).ok())
-        .map(|admission| Admission { emails: admission.emails, domains: admission.domains })
+        .map(|admission| door::Admission { emails: admission.emails, domains: admission.domains })
         .unwrap_or_default();
-    Some(Lists { endpoints, enroll: vec![here.hex()], admission, outsiders: Outsiders::default() })
+    // Everyone `org.enroll` admits gets a ticket: the admins its grants
+    // name too, the first ones before they ever signed in.
+    let admins = documents
+        .iter()
+        .filter(|document| document.topic == "grants" && document.scope == at_home)
+        .filter_map(|document| serde_json::from_value::<feed::Grants>(document.body.clone()).ok())
+        .flat_map(|grants| grants.grants)
+        .filter_map(|record| record.grant())
+        .filter(|grant| grant.what == crate::grants::What::Bundle(crate::grants::Bundle::Admin))
+        .filter_map(|grant| match grant.who {
+            claktory_link::Principal::Person { subject, issuer: claktory_link::Issuer::Org(org) } if org == membership.org => Some(subject),
+            _ => None,
+        });
+    let emails: BTreeSet<String> = admission.emails.iter().map(|email| email.to_ascii_lowercase()).chain(admins).collect();
+    admission.emails = emails.into_iter().collect();
+    let places = signed_places(factory, &documents, membership.org)?;
+    // Waiting until an admin decides, and only while the organization
+    // neither lists nor revoked it.
+    let revoked: BTreeSet<String> = documents
+        .iter()
+        .find(|document| document.topic == "people" && document.scope == Scope::Everyone)
+        .and_then(|document| serde_json::from_value::<feed::People>(document.body.clone()).ok())
+        .map(|people| people.revoked_devices.into_iter().collect())
+        .unwrap_or_default();
+    let waiting =
+        feed::waiting_devices(factory).into_iter().filter(|device| !endpoints.contains(device) && !revoked.contains(device)).collect();
+    // Outsiders (pipes to the outside) aren't listed yet: none.
+    Some(Lists {
+        endpoints,
+        enroll: vec![here.hex()],
+        admission,
+        outsiders: Vec::new(),
+        outsider_targets: BTreeMap::new(),
+        places,
+        waiting,
+    })
 }
 
-/// The headers that sign a push of `body` to `path` at `time`.
-fn signature_headers(key: &ed25519_dalek::SigningKey, path: &str, time: i64, body: &[u8]) -> [(&'static str, String); 3] {
-    let digest: String = sha2::Sha256::digest(body).iter().map(|byte| format!("{byte:02x}")).collect();
-    let message = format!("{REQUEST_CONTEXT}\nPOST\n{path}\n{time}\n{digest}");
-    let signature = key.sign(message.as_bytes());
-    [
-        ("Claktory-Org", claktory_link::signed::public(key).b64()),
-        ("Claktory-Time", time.to_string()),
-        ("Claktory-Signature", claktory_lookup::signature_header(&signature.to_bytes())),
-    ]
+/// Every admitted device's signed places, by its endpoint: None while the
+/// organization's key is locked away.
+fn signed_places(factory: &Factory, documents: &[claktory_link::document::Document], org: Key) -> Option<BTreeMap<String, String>> {
+    let key = factory.vault.organization_key().ok()?;
+    let Some(people) = documents.iter().find(|document| document.topic == "people" && document.scope == Scope::Everyone) else {
+        return Some(BTreeMap::new());
+    };
+    let Ok(listed) = serde_json::from_value::<feed::People>(people.body.clone()) else { return Some(BTreeMap::new()) };
+    let mut places = BTreeMap::new();
+    for person in &listed.people {
+        for device in &person.devices {
+            if listed.revoked_devices.contains(&device.key) {
+                continue;
+            }
+            let Some(endpoint) = Key::from_hex(&device.key) else { continue };
+            let mut made = super::enroll::places_for(documents, org, &endpoint, &person.email, people.version);
+            made.iat = signed_at(factory, &endpoint, &made.places, None);
+            places.insert(device.key.clone(), made.sign(&key));
+        }
+    }
+    Some(places)
 }
 
 /// What a push came to.
@@ -270,38 +363,22 @@ enum Pushed {
     Stale(u64),
     /// The door's claim was used with another key: nothing more goes.
     Claimed,
+    /// The door's claim expired unused: nothing more goes.
+    Expired,
     /// Refused, or not reached: try again later.
     Failed(String),
 }
 
-#[derive(Deserialize)]
-struct Answer {
-    version: u64,
-    #[serde(default)]
-    notices: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct Refused {
-    error: String,
-}
-
-/// The door's answer, read up to `MOST_ANSWER`; None past it.
+/// The door's answer, read up to `door::MOST_ANSWER`; None past it.
 async fn answer_of(mut response: reqwest::Response) -> Option<Vec<u8>> {
     let mut read = Vec::new();
     while let Some(chunk) = response.chunk().await.ok()? {
-        if read.len() + chunk.len() > MOST_ANSWER {
+        if read.len() + chunk.len() > door::MOST_ANSWER {
             return None;
         }
         read.extend_from_slice(&chunk);
     }
     Some(read)
-}
-
-/// The notices kept from an answer: the first `MOST_NOTICES`, each cut to
-/// `MOST_NOTICE_CHARS` characters.
-fn kept_notices(notices: Vec<String>) -> Vec<String> {
-    notices.into_iter().take(MOST_NOTICES).map(|notice| notice.chars().take(MOST_NOTICE_CHARS).collect()).collect()
 }
 
 /// Pushes `lists` to the door once.
@@ -312,12 +389,17 @@ async fn push(factory: &Arc<Factory>, client: &reqwest::Client, lists: &Lists) -
         Ok(claim) => claim,
         Err(_) => return Pushed::Failed("the vault is locked".to_owned()),
     };
-    let Ok(url) = url::Url::parse(&row.door).and_then(|door| door.join("v1/lists")) else {
+    let Ok(url) = url::Url::parse(&row.door).and_then(|base| base.join(door::LISTS_PATH)) else {
         return Pushed::Failed("the door isn't a URL".to_owned());
     };
     let version = row.pushed.max(row.accepted.unwrap_or(0)).saturating_add(1);
     let org = claktory_link::signed::public(&key).b64();
-    let body = match serde_json::to_vec(&Push { v: 1, org, version, claim: claim.as_deref().map(String::as_str), lists }) {
+    let held = claim.is_some();
+    // Sealed afresh each push: the door keeps what it can't read.
+    let sealed =
+        lists.places.iter().filter_map(|(device, signed)| Some((device.clone(), door::seal(signed, &Key::from_hex(device)?)?))).collect();
+    let lists = Lists { places: sealed, ..lists.clone() };
+    let body = match serde_json::to_vec(&door::Push { v: 1, org, version, claim, lists }) {
         Ok(body) => zeroize::Zeroizing::new(body),
         Err(error) => return Pushed::Failed(error.to_string()),
     };
@@ -325,7 +407,8 @@ async fn push(factory: &Arc<Factory>, client: &reqwest::Client, lists: &Lists) -
         return Pushed::Failed(error.to_string());
     }
     let mut request = client.post(url.clone()).header("content-type", "application/json");
-    for (name, value) in signature_headers(&key, url.path(), crate::transcript::now_ms() / 1000, &body) {
+    let now = u64::try_from(crate::transcript::now_ms() / 1000).unwrap_or(0);
+    for (name, value) in door::sign_request(&key, "POST", url.path(), now, &body) {
         request = request.header(name, value);
     }
     let response = match request.body(body.to_vec()).send().await {
@@ -334,12 +417,19 @@ async fn push(factory: &Arc<Factory>, client: &reqwest::Client, lists: &Lists) -
     };
     let status = response.status().as_u16();
     let Some(read) = answer_of(response).await else { return Pushed::Failed(format!("the door's answer ({status}) was too long")) };
-    if status == 403 && serde_json::from_slice::<Refused>(&read).is_ok_and(|refused| refused.error == "claimed") {
-        return Pushed::Claimed;
+    if status == 403
+        && let Some(refused) = door::Refusal::parse(&read)
+    {
+        if refused.error == door::error::CLAIMED {
+            return Pushed::Claimed;
+        }
+        if refused.error == door::error::CLAIM_EXPIRED && held {
+            return Pushed::Expired;
+        }
     }
-    match (status, serde_json::from_slice::<Answer>(&read).ok()) {
+    match (status, door::ListsAnswer::parse(&read)) {
         (200, Some(answer)) => {
-            let notices = serde_json::to_string(&kept_notices(answer.notices)).unwrap_or_else(|_| "[]".to_owned());
+            let notices = serde_json::to_string(&answer.notices).unwrap_or_else(|_| "[]".to_owned());
             let taken = factory.store.db().execute(
                 "UPDATE org_door SET accepted = ?1, notices = ?2, notices_at = ?3",
                 rusqlite::params![i64::try_from(answer.version).unwrap_or(i64::MAX), notices, crate::transcript::now_ms() / 1000],
@@ -347,14 +437,16 @@ async fn push(factory: &Arc<Factory>, client: &reqwest::Client, lists: &Lists) -
             if let Err(error) = taken {
                 return Pushed::Failed(error.to_string());
             }
-            if claim.is_some() {
+            if held {
                 // The door has pinned the organization's key: it takes no
                 // claim again, and none is kept.
                 if let Err(error) = factory.vault.forget_door_claim() {
                     tracing::error!(%error, "could not forget the door's claim");
                 }
+                super::bootstrap::used(factory, super::bootstrap::Used::Claim);
                 tracing::info!("the door took the organization's claim");
             }
+            say_state(factory);
             Pushed::Taken
         }
         (409, Some(answer)) => Pushed::Stale(answer.version),
@@ -371,12 +463,32 @@ fn claimed(factory: &Factory) {
         return;
     }
     tracing::error!("the door's claim was used with another key: the door takes nothing from this Claktory");
+    say_state(factory);
+    tell_admins(
+        factory,
+        "Your organization's door was claimed with another key, so it doesn't take this Claktory's lists. Ask whoever provides your door for a new door grant.",
+    );
+}
+
+/// The door said its claim expired unused: kept, and the organization's
+/// admins told, once.
+fn expired(factory: &Factory) {
+    let now = crate::transcript::now_ms() / 1000;
+    let newly = factory.store.db().execute("UPDATE org_door SET expired = ?1 WHERE expired IS NULL", [now]).unwrap_or(0) > 0;
+    if !newly {
+        return;
+    }
+    tracing::error!("the door's claim expired unused: nothing goes to the door until a new door grant");
+    say_state(factory);
+    tell_admins(factory, "This starter file has expired: ask whoever provides your organization's door for a new one.");
+}
+
+fn tell_admins(factory: &Factory, what: &str) {
     let config = factory.lock().config.clone();
     let settings = crate::notify::settings(factory);
     let note = crate::notify::Note::new(factory_protocol::v1::NotifyKind::Alert, "host".to_owned(), config.claktory_name());
-    let what = "Your organization's door was claimed with another key, so it doesn't take this Claktory's lists. Ask whoever provides your door for a new door grant.";
     let (_, delivered) = crate::notify::alert(factory, &config, &settings, note, what, "");
-    tracing::info!(?delivered, "told the organization's admins the door was claimed with another key");
+    tracing::info!(?delivered, what, "told the organization's admins about the door");
 }
 
 /// Pushes the lists while this is the org Claktory with a door: after each
@@ -387,14 +499,23 @@ pub(crate) async fn monitor(factory: Weak<Factory>) {
     };
     let mut last: Option<Lists> = None;
     let mut back_off = Duration::from_secs(1);
+    let mut pushed: Option<tokio::time::Instant> = None;
     loop {
+        if let Some(pushed) = pushed {
+            tokio::time::sleep_until(pushed + FLOOR).await;
+        }
         let Some(strong) = factory.upgrade() else { return };
+        if feed::membership(&strong).is_some_and(|membership| membership.role == Role::Org) {
+            say_state(&strong);
+        }
         let wait = match (read(&strong), lists(&strong)) {
-            // Claimed with another key: the door takes nothing more from
-            // this one, so nothing goes until a new grant.
-            (Some(row), Some(now)) if row.claimed.is_none() => {
+            // Claimed with another key, or its claim expired: the door
+            // takes nothing more from this one, so nothing goes until a
+            // new grant.
+            (Some(row), Some(now)) if row.claimed.is_none() && row.expired.is_none() => {
                 let mut wait = EVERY;
                 if last.as_ref() != Some(&now) {
+                    pushed = Some(tokio::time::Instant::now());
                     let mut tries = 0;
                     loop {
                         match push(&strong, &client, &now).await {
@@ -418,6 +539,10 @@ pub(crate) async fn monitor(factory: Weak<Factory>) {
                             }
                             Pushed::Claimed => {
                                 claimed(&strong);
+                                break;
+                            }
+                            Pushed::Expired => {
+                                expired(&strong);
                                 break;
                             }
                             Pushed::Failed(why) => {

@@ -65,6 +65,10 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 
+/// The way to the code's field: from the first screen, then from the
+/// camera's screen when there's one.
+final _pasteWay = RegExp(r'^(Scan or paste a code|Paste code instead)$');
+
 const _marks = String.fromEnvironment(
   'MARKS_DIR',
   defaultValue: '/tmp/phone-camera',
@@ -188,8 +192,8 @@ void main() {
       if (!code.existsSync()) fail('not paired, and no $_marks/code');
       for (var i = 0; i < 25; i++) {
         if (shows(find.byType(EditableText))) break;
-        if (shows(find.text('Paste code instead'))) {
-          await tester.tap(find.text('Paste code instead'));
+        if (shows(find.textContaining(_pasteWay))) {
+          await tester.tap(find.textContaining(_pasteWay));
         }
         await hold(300);
       }

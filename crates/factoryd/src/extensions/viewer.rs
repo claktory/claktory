@@ -36,7 +36,7 @@ static MANIFEST: Manifest = Manifest {
     options: &[],
 };
 
-const SHOW: &str = "Show the person a file in the app, in a pane beside your conversation: text (code, Markdown, logs, CSV…), an image, a video (MP4 or QuickTime) or a PDF. Use it instead of opening apps such as Preview or a browser on this machine: the person may be using Claktory from another device. When you make a file for the person to read or use (a page, a report, a plan, a chart), show it as soon as it's written, without being asked: its name in your message opens nothing. It doesn't send them the file: a report or file they asked to be sent, shown or notified of goes as ask_person with review, which waits in their Needs you; show only adds it beside your conversation. path: absolute, or relative to your working folder. kind: \"text\", \"image\", \"video\" or \"pdf\", inferred when left out. A file already open isn't opened twice; showing it again counts as opening it now. The person sets how many panes can be open beside your conversation (Settings → Display): past that, show replaces the pane opened longest ago (never the one they expanded to fill the window), and its result says which. Returns at once.";
+const SHOW: &str = "Show the person a file in the app, in a pane beside your conversation: text (code, Markdown, logs, CSV…), an image, a video (MP4 or QuickTime), a sound file (MP3, M4A, WAV, FLAC, Ogg, Opus, AIFF) or a PDF. Use it instead of opening apps such as Preview or a browser on this machine: the person may be using Claktory from another device. When you make a file for the person to read or use (a page, a report, a plan, a chart), show it as soon as it's written, without being asked: its name in your message opens nothing. It doesn't send them the file: a report or file they asked to be sent, shown or notified of goes as ask_person with review, which waits in their Needs you; show only adds it beside your conversation. path: absolute, or relative to your working folder. kind: \"text\", \"image\", \"video\", \"audio\" or \"pdf\", inferred when left out. A file already open isn't opened twice; showing it again counts as opening it now. The person sets how many panes can be open beside your conversation (Settings → Display): past that, show replaces the pane opened longest ago (never the one they expanded to fill the window), and its result says which. Returns at once.";
 
 pub(crate) const SCHEMA: &str = "
 -- How each agent's main area is laid out (the Viewer extension): its
@@ -62,7 +62,8 @@ ALTER TABLE layouts ADD COLUMN opened TEXT;
 const TEXT_LIMIT: u64 = 2_000_000;
 /// …and images up to this much.
 const IMAGE_LIMIT: u64 = 20_000_000;
-/// Videos, and any file read from an offset, are read this much at a time…
+/// Videos, sound files, and any file read from an offset, are read this
+/// much at a time…
 const RANGE_LIMIT: u64 = 8 * 1024 * 1024;
 /// …from files up to this size, which are hashed whole for every range.
 const VIDEO_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
@@ -79,7 +80,9 @@ const _: () = assert!(crate::config::MAX_OPEN_PANES as usize == MAX_LEAVES - 1);
 const MAX_DEPTH: usize = 8;
 
 const CHAT: &str = "chat";
-const KINDS: [&str; 4] = ["text", "image", "video", "pdf"];
+/// An extension's panel as a pane (panels as windows): its key in `path`.
+pub(crate) const EXTENSION: &str = "extension";
+const KINDS: [&str; 5] = ["text", "image", "video", "audio", "pdf"];
 
 /// Agents' layouts, as kept in factory.db.
 #[derive(Default)]
@@ -210,6 +213,9 @@ fn sniff(start: &[u8], path: &Path) -> &'static str {
             return mime;
         }
     }
+    if let Some(mime) = sniff_sound(start, path) {
+        return mime;
+    }
     if !is_text(start) {
         return "application/octet-stream";
     }
@@ -239,6 +245,7 @@ fn sniff_movie(start: &[u8], path: &Path) -> Option<&'static str> {
     let by_extension = match extension.as_str() {
         "mov" | "qt" => Some("video/quicktime"),
         "mp4" | "m4v" => Some("video/mp4"),
+        "m4a" | "m4b" => Some("audio/mp4"),
         _ => None,
     };
     let first = start.get(4..8)?;
@@ -247,11 +254,59 @@ fn sniff_movie(start: &[u8], path: &Path) -> Option<&'static str> {
     }
     match start.get(8..12)? {
         b"qt  " => Some("video/quicktime"),
-        // Still images (HEIF, AVIF) and sound (M4A, audiobooks) in the same boxes.
+        // Still images (HEIF, AVIF) in the same boxes.
         b"heic" | b"heix" | b"heim" | b"heis" | b"hevc" | b"hevx" | b"hevm" | b"hevs" | b"mif1" | b"msf1" | b"avif" | b"avis" => None,
-        b"M4A " | b"M4B " | b"M4P " | b"F4A " | b"F4B " => None,
+        // Sound (M4A, audiobooks); a protected one (M4P) plays nowhere.
+        b"M4A " | b"M4B " | b"F4A " | b"F4B " => Some("audio/mp4"),
+        b"M4P " => None,
         _ => Some(by_extension.unwrap_or("video/mp4")),
     }
+}
+
+/// A sound file, from its first bytes (and its extension for MPEG audio
+/// without a tag, whose frames are too plain to tell by): MP3, ADTS AAC,
+/// WAV, AIFF, CAF, FLAC, or Ogg (Vorbis, Opus, FLAC or Speex; an Ogg
+/// video isn't one).
+fn sniff_sound(start: &[u8], path: &Path) -> Option<&'static str> {
+    let extension = path.extension().and_then(|extension| extension.to_str()).unwrap_or_default().to_ascii_lowercase();
+    let riff = |kind: &[u8]| start.len() >= 12 && &start[..4] == b"RIFF" && &start[8..12] == kind;
+    if riff(b"WAVE") || (start.len() >= 12 && &start[..4] == b"RF64" && &start[8..12] == b"WAVE") {
+        return Some("audio/wav");
+    }
+    if start.len() >= 12 && &start[..4] == b"FORM" && matches!(&start[8..12], b"AIFF" | b"AIFC") {
+        return Some("audio/aiff");
+    }
+    if start.starts_with(b"caff") {
+        return Some("audio/x-caf");
+    }
+    if start.starts_with(b"fLaC") {
+        return Some("audio/flac");
+    }
+    if start.starts_with(b"OggS") {
+        // The first page's first packet says what the stream is.
+        let segments = usize::from(*start.get(26)?);
+        let packet = start.get(27 + segments..)?;
+        return (!packet.starts_with(b"\x80theora")).then_some("audio/ogg");
+    }
+    if start.starts_with(b"ID3") {
+        return Some(if extension == "aac" { "audio/aac" } else { "audio/mpeg" });
+    }
+    // A frame's sync word: ADTS (AAC) has layer 0, MPEG audio 1 to 3.
+    let (first, second) = (*start.first()?, *start.get(1)?);
+    if first != 0xff || second & 0xe0 != 0xe0 {
+        return None;
+    }
+    match extension.as_str() {
+        "aac" | "adts" if second & 0xf6 == 0xf0 => Some("audio/aac"),
+        "mp3" | "mp2" | "mpga" if second & 0x06 != 0 && second & 0x18 != 0x08 => Some("audio/mpeg"),
+        _ => None,
+    }
+}
+
+/// Sound files the viewer plays (`previews::audio` makes a copy of those
+/// some players can't).
+pub(crate) fn is_audio(mime: &str) -> bool {
+    matches!(mime, "audio/mpeg" | "audio/aac" | "audio/mp4" | "audio/wav" | "audio/aiff" | "audio/x-caf" | "audio/flac" | "audio/ogg")
 }
 
 /// Videos the app plays (Apple's players don't play WebM).
@@ -374,7 +429,7 @@ pub(crate) fn read_open(
         return failed(content, format!("Can't read {}: {}", name.display(), plain(&error)));
     }
     let mime = sniff(&start, name);
-    let ranged = offset > 0 || is_video(mime) || is_pdf(mime);
+    let ranged = offset > 0 || is_video(mime) || is_audio(mime) || is_pdf(mime);
     if is_pdf(mime) && metadata.len() > PDF_LIMIT {
         let megabytes = metadata.len().div_ceil(1_000_000);
         return failed(content, format!("This PDF is too big to open here ({megabytes} MB)."));
@@ -382,6 +437,8 @@ pub(crate) fn read_open(
     if ranged && metadata.len() > VIDEO_LIMIT {
         let error = if is_video(mime) {
             format!("{} is too big to play. Claktory plays videos up to 2 GB.", name.display())
+        } else if is_audio(mime) {
+            format!("{} is too big to play. Claktory plays sound files up to 2 GB.", name.display())
         } else {
             format!("{} is too big to open here. Claktory opens files up to 2 GB.", name.display())
         };
@@ -530,6 +587,15 @@ pub(crate) fn validate(root: &v1::ViewNode) -> Result<(), String> {
     }
     walk(root, 0, &mut HashSet::new())?;
     let all = leaves(root);
+    let mut panels = HashSet::new();
+    for (id, leaf) in all.iter().filter(|(_, leaf)| leaf.kind == EXTENSION) {
+        if super::unit(&leaf.path).is_none() {
+            return Err(format!("The pane \"{id}\" shows no extension Claktory has (\"{}\").", leaf.path));
+        }
+        if !panels.insert(leaf.path.as_str()) {
+            return Err(format!("A layout has each extension's panel once; this one has \"{}\" twice.", leaf.path));
+        }
+    }
     let chats = all.iter().filter(|(_, leaf)| leaf.kind == CHAT).count();
     if chats != 1 {
         return Err(format!("A layout has the conversation (a \"chat\" pane) exactly once; this one has it {chats} times."));
@@ -583,7 +649,10 @@ fn store_layout(factory: &Factory, agent: &str, root: Option<v1::ViewNode>, focu
     crate::presentation::layout_changed(factory, agent);
     // The files shown are watched (`annotations::monitor`).
     factory.wake_loops();
-    factory.broadcast_workspace(&factory.lock());
+    let mut inner = factory.lock();
+    factory.broadcast_workspace(&inner);
+    // Its panel panes show what they show (`crate::panels`).
+    crate::panels::refresh(factory, &mut inner, &|_, _| false);
     Ok(())
 }
 
@@ -594,6 +663,15 @@ pub(crate) fn set_layout(factory: &Factory, agent: &str, root: Option<v1::ViewNo
     factory.known_agent(agent)?;
     if let Some(root) = &root {
         validate(root).map_err(RequestError::Layout)?;
+        let off: Vec<String> = {
+            let inner = factory.lock();
+            let config = inner.config.agent(agent);
+            panels(root).into_iter().filter(|key| !config.is_some_and(|config| super::enabled(config, key))).collect()
+        };
+        if let Some(key) = off.first() {
+            let name = super::unit(key).map_or(key.as_str(), |unit| unit.name());
+            return Err(RequestError::Layout(format!("{name} is off for this agent, so its panel can't be in its layout.")));
+        }
     }
     let has = |id: &str| root.as_ref().is_some_and(|root| leaves(root).iter().any(|(leaf, _)| *leaf == id));
     let focus = match focus.map(str::trim) {
@@ -660,7 +738,7 @@ fn oldest<'a>(root: &'a v1::ViewNode, opened: &HashMap<String, i64>, focus: &str
     leaves(root)
         .into_iter()
         .enumerate()
-        .filter(|(_, (id, leaf))| leaf.kind != CHAT && *id != focus)
+        .filter(|(_, (id, leaf))| leaf.kind != CHAT && leaf.kind != EXTENSION && *id != focus)
         .min_by_key(|(at, (id, _))| (opened.get(*id).copied().unwrap_or(0), *at))
         .map(|(_, pane)| pane)
 }
@@ -769,12 +847,17 @@ fn beside_chat(node: &mut v1::ViewNode, pane: &mut Option<v1::ViewNode>, fresh: 
 /// Opens `leaf` in `agent`'s layout as `show` does: the pane already
 /// showing the same (kind and path) is brought forward, or a new one goes
 /// beside the conversation, in place of the pane opened longest ago when
-/// the layout is full; it glows, so the person sees where. The pane's id,
-/// and what it took the place of.
+/// the layout is full; it glows, so the person sees where. A kind the
+/// person set to open filling the window (`display.open_filling_window`)
+/// is put in focus. The pane's id, and what it took the place of.
 pub(crate) fn place(factory: &Factory, agent: &str, leaf: v1::ViewLeaf) -> Result<(String, Option<v1::ViewLeaf>), String> {
-    let (person, most) = {
+    let (person, most, fills) = {
         let inner = factory.lock();
-        (inner.config.person().to_owned(), crate::config::open_panes(inner.state.max_open_panes) as usize)
+        (
+            inner.config.person().to_owned(),
+            crate::config::open_panes(inner.state.max_open_panes) as usize,
+            inner.config.display.fills(&leaf.kind, &leaf.app_id) == Some(true),
+        )
     };
     let (kind, path_text, computer) = (leaf.kind.clone(), leaf.path.clone(), leaf.computer_id.clone());
     let root = factory.viewer.layout(agent).unwrap_or_else(|| v1::ViewNode {
@@ -792,6 +875,9 @@ pub(crate) fn place(factory: &Factory, agent: &str, leaf: v1::ViewLeaf) -> Resul
         // layout gives up).
         Some(pane) => {
             reopened(factory, agent, &pane).map_err(|error| format!("Couldn't save the layout: {error}"))?;
+            if fills && factory.viewer.focus(agent) != pane {
+                store_layout(factory, agent, Some(root), &pane).map_err(|error| format!("Couldn't save the layout: {error}"))?;
+            }
             pane
         }
         None => {
@@ -803,7 +889,10 @@ pub(crate) fn place(factory: &Factory, agent: &str, leaf: v1::ViewLeaf) -> Resul
             // such as Settings), the new one takes the place, size and spot
             // of the pane opened longest ago, never the one in focus. A new
             // id, so no device carries its place in the old file over.
-            let panes = leaves(&root).iter().filter(|(_, leaf)| leaf.kind != CHAT).count();
+            // Panels don't count, and are never given up; they do take
+            // room from the panes a layout holds.
+            let panes = leaves(&root).iter().filter(|(_, leaf)| leaf.kind != CHAT && leaf.kind != EXTENSION).count();
+            let most = most.min((MAX_LEAVES - 1).saturating_sub(panels(&root).len()));
             let root = if panes >= most {
                 let opened = factory.viewer.lock().get(agent).map(|kept| kept.opened.clone()).unwrap_or_default();
                 let Some((old, leaf)) = oldest(&root, &opened, &focus).map(|(old, leaf)| (old.to_owned(), leaf.clone())) else {
@@ -819,7 +908,8 @@ pub(crate) fn place(factory: &Factory, agent: &str, leaf: v1::ViewLeaf) -> Resul
                 add_pane(root, node)
             };
             validate(&root).map_err(|why| format!("The layout couldn't take it: {why}"))?;
-            store_layout(factory, agent, Some(root), &focus).map_err(|error| format!("Couldn't save the layout: {error}"))?;
+            let focus = if fills { &id } else { &focus };
+            store_layout(factory, agent, Some(root), focus).map_err(|error| format!("Couldn't save the layout: {error}"))?;
             id
         }
     };
@@ -836,14 +926,19 @@ pub(crate) fn place(factory: &Factory, agent: &str, leaf: v1::ViewLeaf) -> Resul
 /// `node` without its panes of `kind`: a split left with one pane is that
 /// pane, and one with none is gone.
 fn without_kind(node: v1::ViewNode, kind: &str) -> Option<v1::ViewNode> {
+    without(node, &|leaf| leaf.kind == kind)
+}
+
+/// `node` without the panes `gone` picks, as `without_kind`.
+fn without(node: v1::ViewNode, gone: &dyn Fn(&v1::ViewLeaf) -> bool) -> Option<v1::ViewNode> {
     match node.node {
-        Some(Node::Leaf(leaf)) if leaf.kind == kind => None,
+        Some(Node::Leaf(leaf)) if gone(&leaf) => None,
         Some(Node::Split(split)) => {
             let weighted = split.weights.len() == split.children.len();
             let mut children = Vec::new();
             let mut weights = Vec::new();
             for (at, child) in split.children.into_iter().enumerate() {
-                if let Some(child) = without_kind(child, kind) {
+                if let Some(child) = without(child, gone) {
                     children.push(child);
                     if weighted {
                         weights.push(split.weights[at]);
@@ -871,6 +966,108 @@ pub(crate) fn close_kind(factory: &Factory, agent: &str, kind: &str) -> Result<b
     let focus = if root.as_ref().is_some_and(|root| leaves(root).iter().any(|(id, _)| *id == focus)) { focus } else { String::new() };
     store_layout(factory, agent, root, &focus)?;
     Ok(true)
+}
+
+/// The extensions whose panels are panes of `root`, in layout order.
+fn panels(root: &v1::ViewNode) -> Vec<String> {
+    leaves(root).into_iter().filter(|(_, leaf)| leaf.kind == EXTENSION).map(|(_, leaf)| leaf.path.clone()).collect()
+}
+
+/// The extensions whose panels are panes of `agent`'s layout, in layout
+/// order (the first is what older apps read as its open panel).
+pub(crate) fn panels_of(factory: &Factory, agent: &str) -> Vec<String> {
+    factory.viewer.lock().get(agent).map(|kept| panels(&kept.root)).unwrap_or_default()
+}
+
+/// Opens the panel of extension `key` as a pane of `agent`'s layout: in
+/// place of its first panel pane when it has one (an app from before
+/// panels as windows had one panel, and a phone shows one), else right of
+/// the conversation with a third of its room. Already open, it stays as
+/// it is. The caller checks the agent has the extension on.
+pub(crate) fn open_panel(factory: &Factory, agent: &str, key: &str) -> Result<(), RequestError> {
+    let mut root = factory.viewer.layout(agent).unwrap_or_else(|| v1::ViewNode {
+        id: CHAT.to_owned(),
+        node: Some(Node::Leaf(v1::ViewLeaf { kind: CHAT.to_owned(), ..Default::default() })),
+    });
+    if panels(&root).iter().any(|open| open == key) {
+        return Ok(());
+    }
+    // A new id, so no device carries what it showed in the old one over.
+    let pane = v1::ViewNode {
+        id: new_id(&root, "panel"),
+        node: Some(Node::Leaf(v1::ViewLeaf { kind: EXTENSION.to_owned(), path: key.to_owned(), ..Default::default() })),
+    };
+    let first = leaves(&root).into_iter().find(|(_, leaf)| leaf.kind == EXTENSION).map(|(id, _)| id.to_owned());
+    let mut focus = factory.viewer.focus(agent);
+    match first {
+        Some(first) => {
+            replace(&mut root, &first, &pane);
+            if focus == first {
+                focus.clone_from(&pane.id);
+            }
+        }
+        None => {
+            let chat = leaves(&root).into_iter().find(|(_, leaf)| leaf.kind == CHAT).map(|(id, _)| id.to_owned()).unwrap_or_default();
+            let beside = find(&root, &chat).cloned().unwrap_or_default();
+            let split = v1::ViewNode {
+                id: new_id(&root, "split"),
+                node: Some(Node::Split(v1::ViewSplit {
+                    axis: v1::ViewAxis::Row.into(),
+                    children: vec![beside, pane],
+                    weights: vec![2.0, 1.0],
+                })),
+            };
+            replace(&mut root, &chat, &split);
+        }
+    }
+    validate(&root).map_err(RequestError::Layout)?;
+    store_layout(factory, agent, Some(root), &focus)
+}
+
+/// Closes the panel of extension `key` in `agent`'s layout; whether it
+/// was open.
+pub(crate) fn close_panel(factory: &Factory, agent: &str, key: &str) -> Result<bool, RequestError> {
+    let Some(root) = factory.viewer.layout(agent) else { return Ok(false) };
+    if !panels(&root).iter().any(|open| open == key) {
+        return Ok(false);
+    }
+    let focus = factory.viewer.focus(agent);
+    let root = without(root, &|leaf| leaf.kind == EXTENSION && leaf.path == key);
+    let focus = if root.as_ref().is_some_and(|root| leaves(root).iter().any(|(id, _)| *id == focus)) { focus } else { String::new() };
+    store_layout(factory, agent, root, &focus)?;
+    Ok(true)
+}
+
+/// Every layout's panel panes whose extension its agent no longer has on
+/// close, as turning an extension off does; turned on again, they stay
+/// closed.
+pub(crate) fn close_panels_turned_off(factory: &Factory) {
+    let gone: Vec<(String, String)> = {
+        let layouts = factory.viewer.lock();
+        let open: Vec<(String, String)> =
+            layouts.iter().flat_map(|(agent, kept)| panels(&kept.root).into_iter().map(move |key| (agent.clone(), key))).collect();
+        drop(layouts);
+        let inner = factory.lock();
+        // A deleted agent's layout goes with it, not here.
+        let off = |agent: &str, key: &str| inner.config.agent(agent).is_some_and(|config| !super::enabled(config, key));
+        open.into_iter().filter(|(agent, key)| off(agent, key)).collect()
+    };
+    for (agent, key) in gone {
+        if let Err(error) = close_panel(factory, &agent, &key) {
+            tracing::error!(%agent, %key, %error, "could not close the panel of an extension turned off");
+        }
+    }
+}
+
+/// The node `id` within `node`.
+fn find<'a>(node: &'a v1::ViewNode, id: &str) -> Option<&'a v1::ViewNode> {
+    if node.id == id {
+        return Some(node);
+    }
+    match &node.node {
+        Some(Node::Split(split)) => split.children.iter().find_map(|child| find(child, id)),
+        _ => None,
+    }
 }
 
 #[derive(Deserialize)]
@@ -925,13 +1122,14 @@ fn show(factory: &Factory, agent: &str, args: Value) -> Result<ToolResult, Strin
     }
     let kind = match args.kind.as_deref().map(str::trim).filter(|kind| !kind.is_empty()) {
         Some(kind) if KINDS.contains(&kind) => kind,
-        Some(kind) => return Err(format!("kind is \"text\", \"image\", \"video\" or \"pdf\", or left out; got \"{kind}\".")),
+        Some(kind) => return Err(format!("kind is \"text\", \"image\", \"video\", \"audio\" or \"pdf\", or left out; got \"{kind}\".")),
         None if is_image(&content.mime) => "image",
         None if is_video(&content.mime) => "video",
+        None if is_audio(&content.mime) => "audio",
         None if is_pdf(&content.mime) => "pdf",
         None if is_text(&content.data) => "text",
         None => {
-            return Err(format!("{} isn't text, an image, a video or a PDF the app can show ({}).", path.display(), content.mime));
+            return Err(format!("{} isn't text, an image, a video, a sound file or a PDF the app can show ({}).", path.display(), content.mime));
         }
     };
     let path_text = path.display().to_string();
@@ -940,7 +1138,7 @@ fn show(factory: &Factory, agent: &str, args: Value) -> Result<ToolResult, Strin
     let leaf = v1::ViewLeaf { kind: kind.to_owned(), path: path_text.clone(), title, computer_id, ..Default::default() };
     let (pane, replaced) = place(factory, agent, leaf)?;
     // A phone that opens it gets its preview without waiting for it.
-    if there.is_none() && (kind == "image" || kind == "video" || kind == "pdf") {
+    if there.is_none() && matches!(kind, "image" | "video" | "audio" | "pdf") {
         crate::previews::ahead(factory.home.root(), &path);
     }
     let mut details = json!({"path": path_text, "kind": kind, "pane": pane, "agent": agent});
@@ -1144,9 +1342,37 @@ mod tests {
         assert_eq!(sniff(b"\0\0\0\x08wide\0\0\0\x10mdat", &at("old.MOV")), "video/quicktime");
         assert_eq!(sniff(b"\0\0\0\x08wide\0\0\0\x10mdat", &at("old.bin")), "application/octet-stream");
         assert_eq!(sniff(&movie(b"heic"), &at("photo.heic")), "application/octet-stream", "HEIF images aren't videos");
-        assert_eq!(sniff(&movie(b"M4A "), &at("song.m4a")), "application/octet-stream");
+        assert_eq!(sniff(&movie(b"M4A "), &at("song.m4a")), "audio/mp4");
+        assert_eq!(sniff(&movie(b"isom"), &at("song.m4a")), "audio/mp4", "an unknown brand goes by the extension");
+        assert_eq!(sniff(&movie(b"M4P "), &at("song.m4p")), "application/octet-stream", "protected: plays nowhere");
         assert_eq!(sniff(b"\x1a\x45\xdf\xa3\x01\0\0\0", &at("a.webm")), "video/webm");
         assert!(is_video("video/mp4") && is_video("video/quicktime") && !is_video("video/webm"));
+    }
+
+    #[test]
+    fn sound_files_are_sniffed_by_their_first_bytes() {
+        let at = |name: &str| PathBuf::from(format!("/sounds/{name}"));
+        let ogg = |packet: &[u8]| [b"OggS\0\x02".as_slice(), &[0; 20], &[1, 19], packet].concat();
+        let cases: [(&[u8], &str, &str); 14] = [
+            (b"RIFF\x24\0\0\0WAVEfmt ", "a.wav", "audio/wav"),
+            (b"FORM\0\0\0\x20AIFFCOMM", "a.aiff", "audio/aiff"),
+            (b"caff\0\x01\0\0desc", "a.caf", "audio/x-caf"),
+            (b"fLaC\0\0\0\x22", "no-extension", "audio/flac"),
+            (&ogg(b"OpusHead\x01\x02"), "voice.ogg", "audio/ogg"),
+            (&ogg(b"\x01vorbis\0\0"), "song.oga", "audio/ogg"),
+            (&ogg(b"\x80theora\x03"), "clip.ogv", "application/octet-stream"),
+            (b"ID3\x04\0\0\0\0\0\x10", "song.bin", "audio/mpeg"),
+            (b"ID3\x04\0\0\0\0\0\x10", "song.aac", "audio/aac"),
+            (b"\xff\xfb\x90\x64\0\0", "song.mp3", "audio/mpeg"),
+            (b"\xff\xfb\x90\x64\0\0", "song.bin", "application/octet-stream"),
+            (b"\xff\xf1\x50\x80\x02\x1f", "speech.aac", "audio/aac"),
+            (b"\xff\xf1\x50\x80\x02\x1f", "speech.mp3", "application/octet-stream"),
+            (b"\xff\xd8\xff\xe0\0\x10JFIF", "photo.mp3", "image/jpeg"),
+        ];
+        for (bytes, name, mime) in cases {
+            assert_eq!(sniff(bytes, &at(name)), mime, "{name}");
+        }
+        assert!(is_audio("audio/ogg") && is_audio("audio/mp4") && !is_audio("video/mp4") && !is_audio("audio/x-ms-wma"));
     }
 
     #[test]

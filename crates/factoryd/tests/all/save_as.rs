@@ -152,7 +152,7 @@ async fn an_agent_saves_a_key_it_makes_and_only_the_vault_ever_holds_it() {
 
 #[tokio::test]
 async fn what_can_refuse_a_save_is_checked_before_the_command_runs() {
-    let (dir, factory, mut client, mut view) = setup().await;
+    let (dir, _factory, mut client, mut view) = setup().await;
     add(&mut client, &mut view, "Shop", "SHOP_PASSWORD", "hunter2-hunter2-0", &["https://shop.example"]).await;
     let ran = dir.join("site/ran");
     let command = format!("touch ran; {MAKE}");
@@ -172,13 +172,6 @@ async fn what_can_refuse_a_save_is_checked_before_the_command_runs() {
         assert!(said.contains(expected), "{args}\n{said}");
         assert!(!ran.exists(), "{args}: it ran");
     }
-
-    // An agent that read what came from outside saves nothing.
-    factoryd::pipes::taint_for_test(&factory, "builder", "browser:https://example.com");
-    let said = call(&mut client, &mut view, "builder", "bash", &save(&command, &[], "Play deploy key", json!({}))).await;
-    assert!(said.starts_with("You've read what came from outside this Claktory"), "{said}");
-    assert!(!ran.exists(), "it ran");
-    assert_eq!(secrets(&view).len(), 2, "nothing saved");
 }
 
 #[tokio::test]
@@ -227,6 +220,39 @@ async fn an_agent_saves_at_most_5_secrets_an_hour() {
     let said = call(&mut client, &mut view, "builder", "bash", &save("touch ran; printf made-key-6-0000", &[], "Key 6", json!({}))).await;
     assert!(said.starts_with("You've tried to save 5 secrets in the last hour, the most there can be"), "{said}");
     assert!(!dir.join("site/ran").exists(), "it ran");
+}
+
+/// A try that can't be counted is refused as Claktory's fault, never as the
+/// agent's limit, and the command doesn't run.
+#[tokio::test]
+async fn a_try_that_cant_be_counted_is_refused_in_words_of_its_own() {
+    let dir = temp_dir();
+    let (_dir, _factory, mut client, mut view) = setup_in(&dir).await;
+    let db = rusqlite::Connection::open(crate::common::home(&dir).db_path()).expect("factory.db");
+    db.execute_batch("DROP TABLE secrets_save_tries").expect("dropped");
+    let said = call(&mut client, &mut view, "builder", "bash", &save("touch ran; printf made-key-0000", &[], "Key", json!({}))).await;
+    assert!(said.starts_with("Claktory couldn't count your recent tries to save a secret, so it can't save one now."), "{said}");
+    assert!(!dir.join("site/ran").exists(), "it ran");
+}
+
+/// A database that ran save_as's first migration before it counted tries in
+/// a table of their own (v0.1.31) gets the table: saves go through, and
+/// each try is counted.
+#[tokio::test]
+async fn a_database_from_before_tries_were_counted_gets_their_table() {
+    let dir = temp_dir();
+    let db_path = crate::common::home(&dir).db_path();
+    factoryd::old_database_for_tests(&db_path, "secrets_save_tries");
+    let (_dir, _factory, mut client, mut view) = setup_in(&dir).await;
+    for n in 1..=2 {
+        let command = format!("printf 'made-key-%s-0000' {n}");
+        let said = call(&mut client, &mut view, "builder", "bash", &save(&command, &[], &format!("Key {n}"), json!({}))).await;
+        assert!(said.starts_with("Saved the command's output"), "{said}");
+    }
+    let db = rusqlite::Connection::open(&db_path).expect("factory.db");
+    let tries: i64 =
+        db.query_row("SELECT COUNT(*) FROM secrets_save_tries WHERE agent = 'builder'", [], |row| row.get(0)).expect("counted");
+    assert_eq!(tries, 2);
 }
 
 #[tokio::test]

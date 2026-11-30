@@ -92,6 +92,7 @@ class _NotificationSettingsViewState extends State<NotificationSettingsView>
         ),
         SettingRow(
           label: 'Notify me when',
+          anchor: 'notify-when',
           top: true,
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -148,6 +149,7 @@ class _NotificationSettingsViewState extends State<NotificationSettingsView>
           ),
         SettingRow(
           label: 'Show in notifications',
+          anchor: 'notify-show',
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -180,6 +182,7 @@ class _NotificationSettingsViewState extends State<NotificationSettingsView>
         ),
         SettingRow(
           label: 'Quiet hours',
+          anchor: 'quiet-hours',
           top: true,
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -796,6 +799,7 @@ class _ThisDeviceNotificationsState extends State<ThisDeviceNotifications>
     final test = Button(label: 'Send a test notification', onPressed: _test);
     return SettingRow(
       label: none ? 'This $thisDeviceKind' : device?.name ?? 'Test',
+      anchor: 'notify-test',
       top: true,
       child: Column(
         mainAxisSize: MainAxisSize.min,

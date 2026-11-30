@@ -1872,6 +1872,11 @@ async fn account_authorize_says_why_it_ended_with_its_own_code_and_what_to_do() 
 /// The Windows app on this computer: a Hello on the loopback port with the
 /// app's token, held to what Claktory on Windows may do.
 async fn windows_app(addr: std::net::SocketAddr, factory: &factoryd::Factory) -> Client {
+    windows_app_view(addr, factory).await.0
+}
+
+/// `windows_app`, with the Workspace it was sent.
+async fn windows_app_view(addr: std::net::SocketAddr, factory: &factoryd::Factory) -> (Client, View) {
     const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     factory.set_app_token_for_test(TOKEN);
     let mut app = Client::open(addr).await;
@@ -1879,8 +1884,47 @@ async fn windows_app(addr: std::net::SocketAddr, factory: &factoryd::Factory) ->
         v1::Hello { protocol_version: PROTOCOL_VERSION, client_version: "windows test".into(), token: TOKEN.into(), ..Default::default() };
     app.send(v1::ClientMessage { id: 1, body: Some(Request::Hello(hello)) }).await;
     let Some(Body::Welcome(_)) = app.receive().await.body else { panic!("expected welcome") };
-    let Some(Body::Workspace(_)) = app.receive().await.body else { panic!("expected the workspace") };
-    app
+    let Some(Body::Workspace(workspace)) = app.receive().await.body else { panic!("expected the workspace") };
+    (app, View { workspace: *workspace, ..View::default() })
+}
+
+/// The Windows app's token is readable by any program of the person's on
+/// Windows, so a device's alert read there leaves the Windows app's Needs
+/// you only: the person's other devices keep it until one of them reads it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_alert_read_on_the_windows_app_still_waits_on_the_persons_other_devices() {
+    let dir = temp_dir();
+    let instance = Instance::start(&dir).await;
+    let (addr, factory, mut client, mut view, local) = signed_in_at(&dir, &instance).await;
+    let (mut app, mut app_view) = windows_app_view(addr, &factory).await;
+
+    let (token, tablet_made) = factoryd::remote::pair(&home(&dir), "Tablet").expect("paired");
+    let tablet = new_device().await;
+    let (mut tablet_app, answer) = knock(&local, &tablet, &token, "").await;
+    assert!(matches!(answer, Body::PairingPending(_)), "{answer:?}");
+    factoryd::remote::approve(&home(&dir), &tablet_made.id).expect("allowed");
+    let answer = tablet_app.receive().await.body.expect("an answer");
+    welcomed(&mut tablet_app, answer).await;
+    let about = |view: &View| view.workspace.alerts.iter().find(|alert| alert.device_id == tablet_made.id).cloned();
+    view.follow(&mut client, |view| about(view).is_some()).await;
+    app_view.follow(&mut app, |view| about(view).is_some()).await;
+    let alert = about(&view).expect("told");
+    let read = v1::ReadAlerts { ids: vec![alert.id.clone()] };
+
+    // Read on the Windows app: gone there, still waiting on this Mac.
+    apply_request(&mut app, &mut app_view, Request::ReadAlerts(read.clone())).await;
+    app_view.follow(&mut app, |view| about(view).is_none()).await;
+    assert_eq!(app_view.workspace.alerts_unread, 0, "{:?}", app_view.workspace.alerts);
+    view.follow(&mut client, |view| about(view).is_some_and(|alert| alert.read_on_windows)).await;
+    assert_eq!(view.workspace.alerts_unread, 1);
+    // Reading it again there changes nothing.
+    apply_request(&mut app, &mut app_view, Request::ReadAlerts(read.clone())).await;
+    assert!(about(&app_view).is_none() && about(&view).is_some());
+
+    // Read on the Mac: gone everywhere, and in History as read there.
+    apply_request(&mut client, &mut view, Request::ReadAlerts(read)).await;
+    view.follow(&mut client, |view| about(view).is_none()).await;
+    assert_eq!(view.workspace.alerts_unread, 0);
 }
 
 const ONLY_THE_SAME_ACCOUNT: &str =

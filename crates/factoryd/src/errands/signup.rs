@@ -17,6 +17,7 @@ use serde_json::Value;
 use super::{Field, Form, LoginField, Seen, Settled, Typing, log, login_fields, refused, said, settle, type_fields};
 use crate::errands::reader::Page;
 use crate::factory::Factory;
+use crate::vault::requests::{MOST_CARDLESS_SIGNUPS, MakeRefused};
 use crate::vault::sites::Fillable;
 
 /// The tool that makes an account (the Browser extension's).
@@ -152,6 +153,23 @@ pub(crate) async fn sign_up(
                 ),
                 Value::Null,
             )),
+            SecretLoginOutcome::Refused if made_without_card(factory, agent, &card.id) => {
+                // The site turned the last try down: the same login takes a
+                // new email or username, or a new password, at once.
+                let name = asked.name.as_deref().map(str::trim).filter(|name| !name.is_empty()).unwrap_or(&card.signup_username);
+                let email = asks_email(&fields, &Typing { page, top: &top, origin: &origin }, name).await?;
+                if let Some(why) = person_needed(factory, agent, name, email) {
+                    return Err(format!("{why}: make it again with a username, or with an email {the_person} gave you."));
+                }
+                let signup = crate::vault::asks::Signup { username: name.to_owned(), email };
+                let rules = asked.rules.clone().unwrap_or_default();
+                let again = crate::vault::requests::make_signup(factory, agent, &origin, &asked.reason, signup, &rules).map_err(|refused| match refused {
+                    MakeRefused::Cap => format!("Claktory made {MOST_CARDLESS_SIGNUPS} accounts for you today without asking"),
+                    MakeRefused::Refused(why) => why,
+                })?;
+                let login = factory.vault.login_for(agent, &origin)?.ok_or_else(|| format!("Your login for {site} isn't in the vault any more."))?;
+                send(factory, agent, page, hand, (&top, &origin), &fields, &login, &again.id, document, agree.as_deref()).await
+            }
             _ => {
                 let card_id = card.id.clone();
                 send(factory, agent, page, hand, (&top, &origin), &fields, &login, &card_id, document, agree.as_deref()).await
@@ -166,28 +184,120 @@ pub(crate) async fn sign_up(
             Value::Null,
         )),
         (_, None) => {
-            let Some(name) = asked.name.as_deref().map(str::trim).filter(|name| !name.is_empty()) else {
-                return Err("name: the email or username to make the account with, which the person approves.".to_owned());
+            let theirs = signup_email(factory);
+            let Some(name) = asked.name.as_deref().map(str::trim).filter(|name| !name.is_empty()).or(Some(theirs.as_str()).filter(|theirs| !theirs.is_empty()))
+            else {
+                return Err(format!("name: the email or username to make the account with; {the_person} has no email for sign-ups to use instead."));
             };
-            let email = match fields.iter().find(|field| field.field == Field::Username) {
-                Some(field) => {
-                    Typing { page, top: &top, origin: &origin }.on(&field.object, EMAIL_FIELD, Vec::new()).await.map_err(said)? == true
-                }
-                None => looks_like_an_email(name),
-            };
+            let email = asks_email(&fields, &Typing { page, top: &top, origin: &origin }, name).await?;
             let signup = crate::vault::asks::Signup { username: name.to_owned(), email };
+            let rules = asked.rules.clone().unwrap_or_default();
+            let why = match person_needed(factory, agent, name, email) {
+                Some(why) => why,
+                None => match crate::vault::requests::make_signup(factory, agent, &origin, &asked.reason, signup.clone(), &rules) {
+                    Ok(made) => {
+                        let login =
+                            factory.vault.login_for(agent, &origin)?.ok_or_else(|| format!("Your login for {site} isn't in the vault any more."))?;
+                        let (said, details) =
+                            send(factory, agent, page, hand, (&top, &origin), &fields, &login, &made.id, document, agree.as_deref()).await?;
+                        return Ok((
+                            format!(
+                                "The vault made your login for {site} as {}, with no request to {the_person}, who sees the account in their History afterwards. {said}",
+                                made.signup_username
+                            ),
+                            details,
+                        ));
+                    }
+                    Err(MakeRefused::Cap) => format!("Claktory made {MOST_CARDLESS_SIGNUPS} accounts for you today without asking"),
+                    Err(MakeRefused::Refused(why)) => why,
+                },
+            };
             let (request, _) = factory
                 .vault
                 .ask_signup(agent, &factory.agent_name(agent), &origin, &asked.reason, signup, &asked.rules.clone().unwrap_or_default())
                 .map_err(|error| error.to_string())?;
             factory.vault_changed();
             let said = format!(
-                "Asked {the_person} to make your account on {site} as {}: they may change the email or username. Once they approve, the vault makes the password and saves it as your login for {site}; you're told, and then you call {SIGN_UP_TOOL} again on this form. You never see the password: Claktory types it.",
+                "{why}, so Claktory asked {the_person} to make your account on {site} as {}: they may change the email or username. Once they approve, the vault makes the password and saves it as your login for {site}; you're told, and then you call {SIGN_UP_TOOL} again on this form. You never see the password: Claktory types it.",
                 request.signup_username
             );
             Ok((said, crate::vault::asks::details(&request)))
         }
     }
+}
+
+/// Whether the account's name is an email address: the page's field asks
+/// for one, or, with no field named, the name has an address's shape.
+async fn asks_email(fields: &[LoginField], typing: &Typing<'_>, name: &str) -> Result<bool, String> {
+    Ok(match fields.iter().find(|field| field.field == Field::Username) {
+        Some(field) => typing.on(&field.object, EMAIL_FIELD, Vec::new()).await.map_err(said)? == true,
+        None => looks_like_an_email(name),
+    })
+}
+
+/// Why the person makes this account's choice on a card rather than
+/// Claktory making it at once, None when they needn't: an email address
+/// that didn't come from the person: neither their email for
+/// sign-ups (their Claktory account's when they chose none) nor one they
+/// wrote to the agent themselves. Where an account's password can be
+/// reset to is who owns it, so a page never chooses it; a username that
+/// isn't an email recovers nothing.
+fn person_needed(factory: &Arc<Factory>, agent: &str, name: &str, email: bool) -> Option<String> {
+    if !email && !looks_like_an_email(name) {
+        return None;
+    }
+    let theirs = signup_email(factory);
+    if !theirs.is_empty() && theirs.eq_ignore_ascii_case(name) {
+        return None;
+    }
+    let person = factory.lock().config.person().to_owned();
+    if persons_words(factory, agent).iter().any(|words| says_address(words, name)) {
+        return None;
+    }
+    Some(format!("{name} isn't {person}'s email for sign-ups or one they wrote to you"))
+}
+
+/// The person's email for sign-ups: the one they chose, else their
+/// Claktory account's; empty when there's neither.
+fn signup_email(factory: &Arc<Factory>) -> String {
+    let (chosen, account) = {
+        let inner = factory.lock();
+        (inner.config.signup_email(""), inner.config.account.clone())
+    };
+    if !chosen.is_empty() {
+        return chosen;
+    }
+    factory.account.signed_in_as(&account).map(|(_, email, _)| email.trim().to_owned()).unwrap_or_default()
+}
+
+/// What the person wrote to `agent` themselves, in its conversation as
+/// loaded: their messages from a device (never one Claktory delivered for
+/// them, such as an approved proposal), what they typed and said.
+fn persons_words(factory: &Arc<Factory>, agent: &str) -> Vec<String> {
+    let inner = factory.lock();
+    let Some(transcript) = inner.agents.get(agent).and_then(|runtime| runtime.transcript.as_ref()) else { return Vec::new() };
+    transcript
+        .in_memory()
+        .filter_map(|entry| match &entry.kind {
+            Some(factory_protocol::v1::entry::Kind::User(user)) if user.sent_from.is_some() => {
+                Some(if user.typed.is_empty() { user.text.clone() } else { format!("{}\n{}", user.typed, user.heard) })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether `words` hold `address` whole, case aside.
+fn says_address(words: &str, address: &str) -> bool {
+    words
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`' | '*'))
+        .map(|token| token.trim_end_matches(['.', ':', '!', '?']))
+        .any(|token| token.eq_ignore_ascii_case(address))
+}
+
+/// Whether request `id` is a signup Claktory made `agent` without a card.
+fn made_without_card(factory: &Arc<Factory>, agent: &str, id: &str) -> bool {
+    factory.vault.cardless_signups(Some(agent)).is_ok_and(|made| made.iter().any(|(request, _)| request.id == id))
 }
 
 /// An address someone@somewhere.tld, as far as its shape says.
@@ -245,7 +355,7 @@ async fn send(
         Some(target) => {
             let words = tick(page, hand, &typing, document, target).await?;
             log::write(
-                &factory.store,
+                factory,
                 &log::Entry { agreement: true, ..entry(format!("Agreement ticked on {origin}"), String::new(), words) },
             );
             true
@@ -261,7 +371,7 @@ async fn send(
         .map(|url| format!("{}{}", url.origin().ascii_serialization(), super::super::fence::path_of(&url)))
         .unwrap_or_default();
     let agreed = if ticked { " Claktory ticked the terms box you named, as the signup accepts the site's terms." } else { "" };
-    let logged = |outcome: String| log::write(&factory.store, &entry(format!("Signed up with {}", login.name), outcome, String::new()));
+    let logged = |outcome: String| log::write(factory, &entry(format!("Signed up with {}", login.name), outcome, String::new()));
     let told = match seen {
         Seen::Settled(Settled::SignedIn) => {
             outcome(SecretLoginOutcome::SignedIn);
@@ -378,6 +488,15 @@ mod tests {
         ] {
             assert!(agreement_refusal(words).is_some(), "{words}");
         }
+    }
+
+    #[test]
+    fn an_address_the_person_wrote_counts_only_whole() {
+        assert!(says_address("Use Ana@Mail.example for it.", "ana@mail.example"));
+        assert!(says_address("sign up as (ana@mail.example), please", "ana@mail.example"));
+        assert!(!says_address("use ana@mail.example.org", "ana@mail.example"));
+        assert!(!says_address("xana@mail.example", "ana@mail.example"));
+        assert!(!says_address("ana at mail.example", "ana@mail.example"));
     }
 
     #[test]

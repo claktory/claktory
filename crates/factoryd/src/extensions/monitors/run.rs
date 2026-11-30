@@ -339,8 +339,6 @@ fn trigger(factory: &Arc<Factory>, monitor: &mut Monitor, trigger: Trigger, now:
         pipe_seqs: Vec::new(),
         provenance: None,
     };
-    // Another agent's prompt carries what that agent read.
-    crate::errands::relayed(factory, &monitor.agent, &monitor.created_by);
     let origin = crate::activity::origin::of_monitor(factory, &monitor.agent, monitor.id);
     factory.deliver_event_from(&monitor.agent, text, event, origin);
     monitor.last_fired = Some(now);
@@ -514,22 +512,15 @@ fn secrets_dir(factory: &Factory, monitor: &Monitor) -> PathBuf {
 }
 
 /// Why a check with secrets can't run for its agent now, though nothing
-/// is wrong with the check itself: it has read a web page (or what a pipe
-/// brought), so each of its commands with a secret needs the person's
-/// approval, which a check would go around (the files its command runs can
-/// have been changed since); or it's contained (a pipe's liaison, a
+/// is wrong with the check itself: it's contained (a pipe's liaison, a
 /// curator), which has no secrets. Refused while it's set; held, not
 /// failed, while it runs, until that ends.
 pub(crate) enum Hold {
-    Read(String),
     Contained,
 }
 
 pub(super) fn hold(factory: &Factory, agent: &str) -> Option<Hold> {
-    if factory.pipes.contained(agent) {
-        return Some(Hold::Contained);
-    }
-    (!factory.pipes.tainted(agent).is_empty()).then(|| Hold::Read(crate::pipes::agents::what_was_read(factory, agent)))
+    factory.pipes.contained(agent).then_some(Hold::Contained)
 }
 
 /// The vault's secrets a check names, for its agent; or why it can't have
@@ -539,11 +530,6 @@ pub(super) fn hold(factory: &Factory, agent: &str) -> Option<Hold> {
 pub(super) fn resolve_secrets(factory: &Factory, agent: &str, names: &[String]) -> Result<Vec<SecretVariable>, String> {
     let person = factory.lock().config.person().to_owned();
     match hold(factory, agent) {
-        Some(Hold::Read(what)) => {
-            return Err(format!(
-                "You've read {what}, so each command with a secret needs {person}'s approval, and nobody is there to give it when a check runs. Until your conversation is cleared, use secrets with bash, which asks."
-            ));
-        }
         Some(Hold::Contained) => {
             return Err("You're limited to a pipe's work (a liaison or a curator), so you have no secrets, and neither can your checks.".to_owned());
         }
@@ -770,7 +756,6 @@ fn checked(factory: &Arc<Factory>, agent: &str, id: u32, run: CheckRun) -> rusql
             save(&factory.store, &monitor, now, "", None, true)?;
             if !held {
                 let until = match hold {
-                    Hold::Read(what) => format!("you've read {what}, so it doesn't run with its secrets until your conversation is cleared"),
                     Hold::Contained => {
                         let person = factory.lock().config.person().to_owned();
                         format!("you're limited to a pipe's work, so it doesn't run with its secrets until {person} lifts that")

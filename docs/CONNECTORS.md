@@ -350,8 +350,10 @@ secrets).
   marks the connection NEEDS_RECONNECT, and commands asking for its exports
   are told why. When a renewal brings new values and the recipe's meta
   changed (a new minted token), the old one is removed at the service.
-- Redaction keeps hiding every value it knows (every_variable), now also
-  exports' renewed values. A connection's own tokens are hidden too.
+- Redaction keeps hiding every value it knows (every_variable). A connection's
+  own tokens are hidden too, and the values exports and connections had
+  before a renewal, refresh, delete or disconnect for 30 days, sealed in
+  the vault (`vault::retired`), so they stay hidden after a restart.
 
 ## Recipes (Rust, Sam's), behind the core's trait (mine)
 

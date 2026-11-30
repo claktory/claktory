@@ -151,6 +151,163 @@ void main() {
     expect(session.position, (1, 4));
   });
 
+  for (final (from, seq) in [
+    ('another agent', 'mista'),
+    ('the same agent', 'june'),
+  ]) {
+    for (final how in [
+      'moving on',
+      'answering',
+      'pressing its buttons',
+      'picking it',
+    ]) {
+      test('on card 7 of 8 (reached by $how), a new card from $from joins '
+          'the queue and the card shown stays', () async {
+        for (var i = 1; i <= 4; i++) {
+          backend.entriesById['june/$i'] = _ask(i, 100 - i * 10);
+          backend.entriesById['mista/${i + 10}'] = _ask(i + 10, 95 - i * 10);
+        }
+        final juneSeqs = [1, 2, 3, 4];
+        final mistaSeqs = [11, 12, 13, 14];
+        final session = await start(_waiting(june: juneSeqs, mista: mistaSeqs));
+        expect(session.items, hasLength(8));
+        final order = keys(session);
+        switch (how) {
+          case 'moving on':
+            for (var i = 0; i < 6; i++) {
+              session.next();
+            }
+          case 'picking it':
+            session.select(order[6]);
+          default:
+            // The first six answered here, one after the other.
+            final june = [...juneSeqs];
+            final mista = [...mistaSeqs];
+            for (final key in order.take(6)) {
+              how == 'answering' ? session.sending(key) : session.touched(key);
+              final seq = int.parse(key.split('/').last);
+              june.remove(seq);
+              mista.remove(seq);
+              backend.workspace.apply(_waiting(june: june, mista: mista));
+              await pumpEventQueue();
+            }
+            juneSeqs
+              ..clear()
+              ..addAll(june);
+            mistaSeqs
+              ..clear()
+              ..addAll(mista);
+        }
+        final shown = session.current?.key;
+        expect(shown, order[6]);
+        final newSeq = seq == 'mista' ? 20 : 9;
+        backend.entriesById['$seq/$newSeq'] = _ask(newSeq, 0);
+        backend.workspace.apply(
+          _waiting(
+            june: [...juneSeqs, if (seq == 'june') newSeq],
+            mista: [...mistaSeqs, if (seq == 'mista') newSeq],
+          ),
+        );
+        await pumpEventQueue();
+        expect(session.current?.key, shown);
+        expect(keys(session), contains('agent:$seq/$newSeq'));
+      });
+    }
+  }
+
+  for (final how in ['pressing its buttons', 'answering']) {
+    test('on card 7 of 8 (reached by $how), card 8 changed by its agent '
+        'rises in the queue, and the card shown stays', () async {
+      for (var i = 1; i <= 8; i++) {
+        backend.entriesById['june/$i'] = _ask(i, 100 - i * 10);
+      }
+      final waiting = [for (var i = 1; i <= 8; i++) i];
+      final session = await start(_waiting(june: waiting));
+      final order = keys(session);
+      for (final key in order.take(6)) {
+        how == 'answering' ? session.sending(key) : session.touched(key);
+        waiting.remove(int.parse(key.split('/').last));
+        backend.workspace.apply(_waiting(june: waiting));
+        await pumpEventQueue();
+      }
+      final shown = session.current!;
+      expect(shown.key, order[6]);
+      expect(session.position, (1, 2));
+      final last = session.items.last;
+      backend.entriesById['june/${last.seq}'] = _ask(last.seq, 80)
+        ..askPerson.updatedMs = Int64(_base.millisecondsSinceEpoch);
+      NeedsYouEntries.of(backend).fetch(last);
+      await pumpEventQueue();
+      backend.workspace.apply(_waiting(june: waiting));
+      await pumpEventQueue();
+      if (how == 'pressing its buttons') {
+        // Nothing moved by a key or the queue: the order still follows
+        // the cards' times.
+        expect(keys(session).first, last.key, reason: 'risen to the top');
+      }
+      expect(session.current?.key, shown.key);
+    });
+  }
+
+  test('on the first card, untouched, while the order still settles (a '
+      "card's time not in yet): one coming in and one rising leave the card "
+      'shown where it is', () async {
+    backend.entriesById
+      ..remove('june/1')
+      ..['june/2'] = _ask(2, 60)
+      ..['june/3'] = _ask(3, 50);
+    final session = await start(_waiting(june: [1, 2, 3]));
+    final shown = session.current!;
+    expect(shown.key, 'agent:june/3');
+    // Read past the sitting's first moment.
+    now = now.add(focusSettleFor);
+    // Its time comes, the newest: it goes to the top.
+    backend.entriesById['june/1'] = _ask(1, 1);
+    NeedsYouEntries.of(backend)
+        .fetch(session.items.firstWhere((item) => item.key == 'agent:june/1'));
+    await pumpEventQueue();
+    // A new one comes in.
+    backend.entriesById['june/9'] = _ask(9, 0);
+    backend.workspace.apply(_waiting(june: [1, 2, 3, 9]));
+    await pumpEventQueue();
+    expect(keys(session).take(2), ['agent:june/9', 'agent:june/1']);
+    expect(session.current?.key, shown.key);
+  });
+
+  test('scrolled in the sitting\'s first moment, the card shown stays as '
+      'the order settles round it', () async {
+    backend.entriesById.remove('june/1');
+    final session = await start(_waiting(june: [1, 2]));
+    final shown = session.current!;
+    expect(shown.key, 'agent:june/2');
+    session.reading();
+    backend.entriesById['june/1'] = _ask(1, 1);
+    NeedsYouEntries.of(backend)
+        .fetch(session.items.firstWhere((item) => item.key == 'agent:june/1'));
+    await pumpEventQueue();
+    expect(keys(session).first, 'agent:june/1');
+    expect(session.current?.key, shown.key);
+  });
+
+  test('on the first card, untouched, another changed by its agent rises '
+      'in the queue, and the card shown stays', () async {
+    for (var i = 1; i <= 3; i++) {
+      backend.entriesById['june/$i'] = _ask(i, 100 - i * 10);
+    }
+    final session = await start(_waiting(june: [1, 2, 3]));
+    final shown = session.current!;
+    expect(shown.key, 'agent:june/3');
+    now = now.add(focusSettleFor);
+    backend.entriesById['june/1'] = _ask(1, 90)
+      ..askPerson.updatedMs = Int64(_base.millisecondsSinceEpoch);
+    NeedsYouEntries.of(backend).fetch(session.items.last);
+    await pumpEventQueue();
+    backend.workspace.apply(_waiting(june: [1, 2, 3]));
+    await pumpEventQueue();
+    expect(keys(session).first, 'agent:june/1', reason: 'risen to the top');
+    expect(session.current?.key, shown.key);
+  });
+
   test('J and K go through what waits, round', () async {
     final session = await start(_waiting(june: [1, 2], mista: [7]));
     expect(session.current?.key, 'agent:mista/7');
@@ -498,6 +655,37 @@ void main() {
     );
   });
 
+  for (final moved in [false, true]) {
+    test(
+      'a code from Claktory\'s browser answered here: the errand\'s next '
+      'hand-off (another code) takes the stage in place of the card moved '
+      'on to${moved ? ', unless the person touched that card since' : ''}',
+      () async {
+        Entry handoff(int seq) => _ask(seq, 1)
+          ..askPerson.handoff = ErrandHandoff(
+            errandId: 'e1',
+            kind: ErrandHandoffKind.ERRAND_HANDOFF_KIND_CODE,
+            seq: Int64(seq),
+          )
+          ..askPerson.code = true;
+        backend.entriesById['mista/7'] = handoff(7);
+        final session = await start(_waiting(june: [1, 2], mista: [7]));
+        expect(session.current?.key, 'agent:mista/7');
+        session.touched('agent:mista/7');
+        await backend.answerAsk('mista', 7, text: '123456');
+        backend.workspace.apply(_waiting(june: [1, 2]));
+        await pumpEventQueue();
+        expect(session.current?.key, 'agent:june/1');
+        if (moved) session.touched('agent:june/1');
+        // The site asks for another code.
+        backend.entriesById['mista/8'] = handoff(8);
+        backend.workspace.apply(_waiting(june: [1, 2], mista: [8]));
+        await pumpEventQueue();
+        expect(session.current?.key, moved ? 'agent:june/1' : 'agent:mista/8');
+      },
+    );
+  }
+
   for (final heldFirst in [true, false]) {
     test('answered from its conversation\'s card on this device, held: it '
         'ended here, with Undo (${heldFirst ? 'the hold said first' : 'the '
@@ -733,6 +921,50 @@ void main() {
     Finder onStage(String text) =>
         find.descendant(of: find.byType(FocusStage), matching: find.text(text));
 
+    for (final from in ['mista', 'june']) {
+      testWidgets(
+        'on card 7 of 8, a new card from ${from == 'june' ? 'the same agent' : 'another agent'} joins the queue; the stage keeps its card',
+        (tester) async {
+          tester.view.physicalSize = const Size(1440, 900);
+          tester.view.devicePixelRatio = 1;
+          addTearDown(tester.view.reset);
+          final june = [1, 2, 3, 4];
+          final mista = [11, 12, 13, 14];
+          final harness = Harness(_waiting(june: june, mista: mista));
+          for (final seq in [...june, ...mista]) {
+            harness.backend.entriesById['${seq > 10 ? 'mista' : 'june'}/$seq'] =
+                _ask(seq, 100 - seq * 3);
+          }
+          await harness.show(tester);
+          await settle(tester);
+          await focusKey(tester);
+          final session = focusSessionOf(harness.backend)!;
+          for (var i = 0; i < 6; i++) {
+            await tester.sendKeyEvent(LogicalKeyboardKey.keyJ);
+            await settle(tester);
+          }
+          final shown = session.current!;
+          expect(session.position, (7, 8));
+          final title = 'Question ${shown.seq}';
+          expect(onStage(title), findsOneWidget);
+          final seq = from == 'june' ? 9 : 20;
+          harness.backend.entriesById['$from/$seq'] = _ask(seq, 0);
+          harness.backend.workspace.apply(
+            _waiting(
+              june: [...june, if (from == 'june') seq],
+              mista: [...mista, if (from == 'mista') seq],
+            ),
+          );
+          await settle(tester);
+          await tester.pump(const Duration(seconds: 2));
+          await settle(tester);
+          expect(session.current?.key, shown.key);
+          expect(onStage(title), findsOneWidget);
+          expect(session.items, hasLength(9));
+        },
+      );
+    }
+
     testWidgets("a pipe's own item: the stage's head is the pipe's, its "
         'portal and the other side beside its name', (tester) async {
       tester.view.physicalSize = const Size(1440, 900);
@@ -825,6 +1057,196 @@ void main() {
       expect((done.seq.toInt(), done.step, done.dismiss), (7, 1, false));
       expect(done.text, 'Found it under General');
     });
+
+    for (final held in [true, false]) {
+      testWidgets('a procedure stays on the stage through its steps, each Done '
+          'showing the next, and moves on only after the last '
+          '(${held ? 'each Done held for Undo' : 'each Done going at once'})', (
+        tester,
+      ) async {
+        final harness = await show(tester);
+        final backend = harness.backend;
+        const texts = [
+          'Open the Play Console',
+          'Make the app',
+          'Upload the bundle',
+        ];
+        Entry at(int done) => _ask(7, 5)
+          ..askPerson.steps.addAll([
+            for (var i = 0; i < texts.length; i++)
+              AskStep(
+                text: texts[i],
+                state: i < done
+                    ? AskStepState.ASK_STEP_STATE_DONE
+                    : AskStepState.ASK_STEP_STATE_PENDING,
+              ),
+          ]);
+        Workspace now({bool mista = true, bool listed = false}) =>
+            _waiting(june: [1, 2], mista: [if (mista) 7])
+              ..projects.add(Project(id: 'p1', name: 'Factory'))
+              ..agents.first.projectId = 'p1'
+              ..heldAnswers.addAll([
+                if (listed)
+                  HeldAnswer(
+                    id: 'h1',
+                    request: 'AnswerAsk',
+                    agentId: 'mista',
+                    seq: Int64(7),
+                  ),
+              ]);
+        backend.entriesById['mista/7'] = at(0);
+        await focusKey(tester);
+        final session = focusSessionOf(backend)!;
+        expect(session.current?.key, 'agent:mista/7');
+        expect(onStage(texts[0]), findsOneWidget);
+        if (held) {
+          backend.heldAs = (message) => message.hasAnswerAsk()
+              ? AnswerHeld(
+                  id: 'h1',
+                  deliverAtMs: Int64(
+                    DateTime.now()
+                        .add(const Duration(seconds: 6))
+                        .millisecondsSinceEpoch,
+                  ),
+                )
+              : null;
+          backend.onSend = (message) {
+            if (message.hasAnswerAsk()) {
+              backend.workspace.apply(now(mista: false, listed: true));
+            }
+          };
+        }
+        final dock = find.byKey(const ValueKey('focus-dock'));
+        for (var done = 0; done < texts.length; done++) {
+          await tester.pump(focusChangeGuard);
+          await tester.tap(
+            find.descendant(of: dock, matching: find.text('Done')),
+          );
+          await settle(tester);
+          final answer = backend.sent
+              .lastWhere((m) => m.hasAnswerAsk())
+              .answerAsk;
+          expect(
+            backend.sent.where((m) => m.hasAnswerAsk()).length,
+            done + 1,
+            reason: 'Done on step ${done + 1} sent',
+          );
+          expect(answer.step, done);
+          if (done == texts.length - 1) break;
+          expect(
+            session.current?.key,
+            'agent:mista/7',
+            reason: 'still on its card after step ${done + 1}',
+          );
+          // The answer goes: the card is back, at its next step.
+          backend.entriesById['mista/7'] = at(done + 1);
+          backend.workspace.apply(now());
+          NeedsYouEntries.of(backend).fetch(session.current!);
+          await settle(tester);
+          expect(session.current?.key, 'agent:mista/7');
+          expect(onStage(texts[done + 1]), findsOneWidget);
+        }
+        // The last step done: the card is finished, and the stage moves on.
+        backend.onSend = null;
+        backend.entriesById['mista/7'] = at(texts.length)
+          ..askPerson.state = AskPersonState.ASK_PERSON_STATE_ANSWERED;
+        backend.workspace.apply(now(mista: false));
+        await settle(tester);
+        expect(session.current?.key, isNot('agent:mista/7'));
+        // The last hold runs out.
+        await tester.pump(const Duration(seconds: 7));
+      });
+    }
+
+    for (final held in [true, false]) {
+      testWidgets("Can't do this on a step keeps the card on the stage, its "
+          "row reading which step couldn't be done, through its delivery, "
+          'until the person moves on '
+          '(${held ? 'held for Undo' : 'going at once'})', (tester) async {
+        final harness = await show(tester);
+        final backend = harness.backend;
+        Entry stoppedAt(AskStepState second) =>
+            _ask(7, 5)
+              ..askPerson.steps.addAll([
+                AskStep(
+                  text: 'Open the Play Console',
+                  state: AskStepState.ASK_STEP_STATE_DONE,
+                ),
+                AskStep(text: 'Make the app', state: second),
+                AskStep(text: 'Upload the bundle'),
+              ]);
+        Workspace without({bool listed = false}) => _waiting(june: [1, 2])
+          ..projects.add(Project(id: 'p1', name: 'Factory'))
+          ..agents.first.projectId = 'p1'
+          ..heldAnswers.addAll([
+            if (listed)
+              HeldAnswer(
+                id: 'h1',
+                request: 'AnswerAsk',
+                agentId: 'mista',
+                seq: Int64(7),
+              ),
+          ]);
+        backend.entriesById['mista/7'] = stoppedAt(
+          AskStepState.ASK_STEP_STATE_PENDING,
+        );
+        await focusKey(tester);
+        final session = focusSessionOf(backend)!;
+        expect(session.current?.key, 'agent:mista/7');
+        if (held) {
+          backend.heldAs = (message) => message.hasAnswerAsk()
+              ? AnswerHeld(
+                  id: 'h1',
+                  deliverAtMs: Int64(
+                    DateTime.now()
+                        .add(const Duration(seconds: 6))
+                        .millisecondsSinceEpoch,
+                  ),
+                )
+              : null;
+          backend.onSend = (message) {
+            if (message.hasAnswerAsk()) {
+              backend.workspace.apply(without(listed: true));
+            }
+          };
+        }
+        final dock = find.byKey(const ValueKey('focus-dock'));
+        await tester.enterText(
+          find.descendant(of: dock, matching: find.byType(EditableText)),
+          'No Make app button',
+        );
+        await tester.pump(focusChangeGuard);
+        await tester.tap(
+          find.descendant(of: dock, matching: find.text("Can't do this")),
+        );
+        await settle(tester);
+        final stopped = backend.sent
+            .lastWhere((m) => m.hasAnswerAsk())
+            .answerAsk;
+        expect((stopped.step, stopped.dismiss), (1, true));
+        // Stopped there, it waits for Mista, out of what waits for the
+        // person.
+        backend.onSend = null;
+        backend.workspace.apply(without(listed: held));
+        await settle(tester);
+        expect(session.current?.key, 'agent:mista/7');
+        expect(session.outcomeOf('agent:mista/7')?.words, "Couldn't do step 2");
+        // Delivered: the card closed at the step, for Mista to fix.
+        backend.entriesById['mista/7'] = stoppedAt(
+          AskStepState.ASK_STEP_STATE_CANT,
+        )..askPerson.state = AskPersonState.ASK_PERSON_STATE_DISMISSED;
+        NeedsYouEntries.of(backend).fetch(session.itemOf('agent:mista/7')!);
+        backend.workspace.apply(without());
+        await settle(tester);
+        await tester.pump(const Duration(seconds: 7));
+        await settle(tester);
+        expect(session.current?.key, 'agent:mista/7');
+        expect(session.outcomeOf('agent:mista/7')?.words, "Couldn't do step 2");
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyJ);
+        await settle(tester);
+        expect(session.current?.key, isNot('agent:mista/7'));
+      });
+    }
 
     testWidgets('⌘⇧N: the queue and the oldest card, and back', (tester) async {
       await show(tester);

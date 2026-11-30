@@ -10,7 +10,7 @@ import 'package:factory_app/claktory_problem.dart';
 import 'package:factory_app/connect_step.dart' show ConnectStep;
 import 'package:factory_app/connection.dart' show Connection;
 import 'package:factory_app/connections.dart' show thisMacName;
-import 'package:factory_app/controls.dart' show Button, Toggle;
+import 'package:factory_app/controls.dart' show Button, Field, Toggle;
 import 'package:factory_app/errands/browser_agent.dart' show browserExtension;
 import 'package:factory_app/forms.dart' show AgentSettingsForm;
 import 'package:factory_app/devices.dart';
@@ -153,6 +153,10 @@ void _nothingPersonOnly(Harness harness) {
 /// Every button's label showing.
 Iterable<String> _buttons(WidgetTester tester) =>
     tester.widgetList<Button>(find.byType(Button)).map((b) => b.label);
+
+/// Continue's action, null while it's dimmed.
+VoidCallback? _continue(WidgetTester tester) =>
+    tester.widget<Button>(find.widgetWithText(Button, 'Continue')).onPressed;
 
 /// What the surfaces would show or take, none of which Windows may.
 void _noneShown(WidgetTester tester) {
@@ -332,9 +336,44 @@ void main() {
     expect(find.text('Add a Claktory with a code'), findsNothing);
     expect(find.text('Add a Claktory'), findsOneWidget);
 
-    // The first run's Connect to your Claktory too.
+    // An organization joins from its link, which takes no code either.
+    await tester.tap(find.text('Join an organization'));
+    await tester.pump();
+    expect(find.text('Join an organization'), findsOneWidget);
+    _noneShown(tester);
+    await tester.enterText(find.byType(EditableText), _code);
+    await tester.pump();
+    expect(find.text(addClaktoryElsewhereText), findsOneWidget);
+    expect(_continue(tester), isNull);
+    await tester.enterText(find.byType(EditableText), 'https://join.acme.com');
+    await tester.pump();
+    expect(find.text(addClaktoryElsewhereText), findsNothing);
+    expect(_continue(tester), isNotNull);
+    // As the placeholder shows it, without https://.
+    await tester.enterText(find.byType(EditableText), 'acme.claktory.com');
+    await tester.pump();
+    expect(_continue(tester), isNotNull);
+
+    // The first run's Connect to your Claktory too, which opens the same
+    // link form in its own card, as the first launch's rows do, Cancel
+    // back.
     await _pump(tester, TargetPlatform.windows, const ConnectStep());
     _noneShown(tester);
+    await tester.tap(find.text('Join an organization'));
+    await tester.pump();
+    expect(
+      find.descendant(
+        of: find.byType(ConnectStep),
+        matching: find.widgetWithText(Field, 'Link'),
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('Connect to your Claktory'), findsNothing);
+    _noneShown(tester);
+    await tester.tap(find.text('Cancel'));
+    await tester.pump();
+    expect(find.text('Connect to your Claktory'), findsOneWidget);
+    expect(find.widgetWithText(Field, 'Link'), findsNothing);
   });
 
   _windows('a claktory://add link is refused unread, saying where it is done', (

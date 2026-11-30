@@ -144,3 +144,49 @@ async fn a_reply_runs_nothing_and_the_card_keeps_it() {
     let kept: String = db.query_row("SELECT comment FROM decision_notes WHERE kind = 'secret_use'", [], |row| row.get(0)).expect("kept");
     assert_eq!(kept, "Deploy to staging first.");
 }
+
+/// What Bo reads hides a weak value that asks each time only once the
+/// person allowed a use of it and it ran: before, hiding it would tell Bo
+/// which of its guesses is the value. The person's app hides it all along.
+#[tokio::test]
+async fn a_weak_value_that_asks_each_time_is_hidden_from_its_agent_only_once_a_use_ran() {
+    let dir = temp_dir();
+    let (addr, _factory) = start(&dir).await;
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    apply_request(&mut client, &mut view, create_project("Site", &dir.join("site"))).await;
+    apply_request(&mut client, &mut view, create_agent("site", "Bo", "")).await;
+    let secret = v1::CreateSecret {
+        name: "PIN".into(),
+        description: "The door.".into(),
+        entries: vec![v1::SecretEntry { variable: "PIN".into(), value: "73914".into(), file: false }],
+        ask_each_time: true,
+        sites: Vec::new(),
+    };
+    apply_request(&mut client, &mut view, client_message::Body::CreateSecret(secret)).await;
+    let id = view.workspace.vault.clone().expect("vault").secrets[0].id.clone();
+    let grant = v1::GrantSecret { id, agent_id: "bo".into(), proof: None, fill_only: false };
+    apply_request(&mut client, &mut view, client_message::Body::GrantSecret(grant)).await;
+    let read = || {
+        let segment = factoryd::transcript::segment_file_for_test(&dir.join("home/agents/bo"), 1).expect("segment");
+        std::fs::read_to_string(segment).expect("segment")
+    };
+
+    // Worked out by the command, so the person's message (hidden with
+    // every value) doesn't hold the value.
+    let guesses = r#"{"command": "echo $((73913)) $((73913+1)) $((73913+2))"}"#;
+    let shown = call(&mut client, &mut view, "bo", "bash", guesses).await;
+    assert!(shown.contains("73913 [secret PIN/PIN] 73915"), "the app shows it: {shown}");
+    let kept = read();
+    assert!(kept.contains("73913 73914 73915") && !kept.contains("[secret PIN"), "Bo's view hides it: {kept}");
+
+    let command = r#"{"command": "echo ran", "secrets": ["PIN"]}"#;
+    assert!(call(&mut client, &mut view, "bo", "bash", command).await.starts_with("Not run"));
+    let (seq, _) = approvals(&view).pop().expect("a card");
+    allow(&mut client, &mut view, seq).await;
+    assert!(call(&mut client, &mut view, "bo", "bash", command).await.starts_with("ran"));
+    let again = r#"{"command": "echo $((73912)) $((73912+2)) $((73912+4))"}"#;
+    call(&mut client, &mut view, "bo", "bash", again).await;
+    let kept = read();
+    assert!(kept.contains("73912 [secret PIN/PIN] 73916") && !kept.contains("73912 73914"), "Bo holds it now: {kept}");
+}

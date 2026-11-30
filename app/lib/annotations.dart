@@ -10,6 +10,7 @@ import 'package:flutter/widgets.dart';
 
 import 'avatar.dart';
 import 'backend.dart';
+import 'characters/character.dart' show AgentCharacter;
 import 'card_answer.dart' show insteadLine;
 import 'controls.dart';
 import 'decision.dart';
@@ -34,25 +35,30 @@ import 'viewers/registry.dart' show HeaderTextButton;
 // selection gets a popover at it to comment from; a comment goes to its
 // agent as soon as it's written.
 
-/// Every thread on each file the backend has told this device about.
+/// Every thread on each file the backend has told this device about, by
+/// the computer it's on and its path there.
 class ThreadStore extends ChangeNotifier {
-  final _lists = <String, ThreadList>{};
+  final _lists = <(String, String), ThreadList>{};
 
-  /// [path]'s threads, and the file's version they're anchored to; null
-  /// until the backend has sent them.
-  ThreadList? of(String path) => _lists[path];
+  /// [path]'s threads on [computer] (empty: this Claktory's own), and the
+  /// file's version they're anchored to; null until the backend has sent
+  /// them.
+  ThreadList? of(String path, {String computer = ''}) =>
+      _lists[(computer, path)];
 
   void apply(ThreadList list) {
-    _lists[list.path] = list;
+    _lists[(list.computerId, list.path)] = list;
     notifyListeners();
   }
 
   /// One thread, new or changed (the answer to creating one).
   void put(Thread thread) {
-    final list = _lists[thread.path];
+    final key = (thread.computerId, thread.path);
+    final list = _lists[key];
     if (list == null) {
-      _lists[thread.path] = ThreadList(
+      _lists[key] = ThreadList(
         path: thread.path,
+        computerId: thread.computerId,
         versionSha256: thread.versionSha256,
         threads: [thread],
       );
@@ -385,13 +391,20 @@ bool hasDraft(Thread thread) => thread.comments.any((c) => c.draft);
 /// a region ([yOfRegion]) and how to scroll to one ([reveal],
 /// [revealRegion]), and calls [relayout] when what it shows moves.
 class CommentsController extends ChangeNotifier {
-  CommentsController({required this.backend, required this.path}) {
+  CommentsController({
+    required this.backend,
+    required this.path,
+    this.computerId = '',
+  }) {
     backend.threads.addListener(_threadsChanged);
     backend.connected.addListener(_reconnected);
   }
 
   final Backend backend;
   final String path;
+
+  /// The computer [path] is on; empty for this Claktory's own.
+  final String computerId;
 
   /// "markdown" while the Markdown shows formatted, "image" for an image,
   /// else "text".
@@ -586,7 +599,9 @@ class CommentsController extends ChangeNotifier {
   /// Asks for the threads again (first shown, after a reconnect).
   void refresh() {
     if (!_shown || !backend.connected.value) return;
-    backend.listThreads(path).catchError((Object error) {});
+    backend
+        .listThreads(path, computerId: computerId)
+        .catchError((Object error) {});
   }
 
   void _reconnected() {
@@ -622,7 +637,8 @@ class CommentsController extends ChangeNotifier {
   }
 
   /// Every thread on the file, as the backend last sent them.
-  List<Thread> get all => backend.threads.of(path)?.threads ?? const [];
+  List<Thread> get all =>
+      backend.threads.of(path, computer: computerId)?.threads ?? const [];
 
   /// The threads to show: open ones, and resolved ones when asked.
   List<Thread> get shown => [
@@ -642,7 +658,7 @@ class CommentsController extends ChangeNotifier {
       .length;
 
   void _locate() {
-    final list = backend.threads.of(path);
+    final list = backend.threads.of(path, computer: computerId);
     if (_kind == 'video') {
       // A moment stays where it was made, on any version of the video.
       located = {};
@@ -768,6 +784,22 @@ class CommentsController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Comments marked seen from here, each said once.
+  final _seen = <String>{};
+
+  /// The person has seen [ids] (an agent's new replies): no device shows
+  /// them as new any more.
+  void see(Iterable<String> ids) {
+    final fresh = [
+      for (final id in ids)
+        if (_seen.add(id)) id,
+    ];
+    if (fresh.isEmpty) return;
+    backend.seeThreadComments(fresh).catchError((Object _) {
+      _seen.removeAll(fresh);
+    });
+  }
+
   void openSheet(bool open) {
     if (sheetOpen == open) return;
     sheetOpen = open;
@@ -811,6 +843,7 @@ class CommentsController extends ChangeNotifier {
           CreateThread(
             agentId: defaultAgent,
             path: path,
+            computerId: computerId,
             kind: mark.kind,
             versionSha256: _version,
             selectors: mark.selectors,
@@ -874,7 +907,7 @@ class CommentsController extends ChangeNotifier {
   }
 
   Future<void> send(String agentId) =>
-      _run(() => backend.sendComments(agentId, path));
+      _run(() => backend.sendComments(agentId, path, computerId: computerId));
 
   /// Anchors a detached thread to the selection instead.
   Future<void> reattach(Thread thread) async {
@@ -1960,6 +1993,12 @@ class _ThreadCard extends StatelessWidget {
     // picked, it's all there.
     Widget dimmed(Widget child) =>
         resolved && !focused ? Opacity(opacity: 0.6, child: child) : child;
+    // Resolved and not picked, it folds to what it was on and one line.
+    final folded = resolved && !focused;
+    final fresh = [
+      for (final comment in thread.comments)
+        if (comment.unseen && comment.body.isNotEmpty) comment.id,
+    ];
     final content = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -1981,12 +2020,23 @@ class _ThreadCard extends StatelessWidget {
                     style: faint,
                   ),
                 ),
-                if (decision == SuggestionDecision.SUGGESTION_DECISION_ACCEPTED)
+                if (fresh.isNotEmpty) ...[
+                  const SizedBox(width: Space.xs),
+                  Text(
+                    newRepliesLabel(fresh.length),
+                    style: TextStyles.caption.copyWith(
+                      color: palette.signal,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ] else if (decision ==
+                    SuggestionDecision.SUGGESTION_DECISION_ACCEPTED)
                   Text('Accepted', style: faint)
                 else if (decision ==
                     SuggestionDecision.SUGGESTION_DECISION_REJECTED)
                   Text('Rejected', style: faint)
-                else if (resolved)
+                // Said by its own line once it's known who resolved it.
+                else if (resolved && !folded && thread.resolvedMs == 0)
                   Text('Resolved', style: faint),
               ],
             ),
@@ -2035,31 +2085,49 @@ class _ThreadCard extends StatelessWidget {
           dimmed(
             Text(
               [?lines, '“${quote.trim()}”'].join(' · '),
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
+              // Picked, all of it.
+              maxLines: focused ? null : 2,
+              overflow: focused ? null : TextOverflow.ellipsis,
               style: caption.copyWith(fontStyle: FontStyle.italic),
             ),
           ),
-        // A suggestion's own comment may be empty: it only carries
-        // the draft.
-        for (final comment in thread.comments)
-          if (comment.body.isNotEmpty || controller.editing == comment.id) ...[
-            const SizedBox(height: Space.s),
-            if (controller.editing == comment.id && !isPhoneLayout(context))
-              _Composer(
-                controller: controller,
-                initial: comment.body,
-                agentName: agent?.name ?? '',
-                canSendNow: false,
-              )
-            else
-              _Comment(
-                controller: controller,
-                thread: thread,
-                comment: comment,
-                now: now,
-              ),
-          ],
+        if (folded) ...[
+          const SizedBox(height: Space.s),
+          _ChangeLine(text: foldedLine(backend, thread), dimmed: true),
+        ] else
+          for (final moment in threadMoments(
+            thread,
+            editing: controller.editing,
+          ))
+            ...switch (moment) {
+              ThreadCommentMoment(:final comment) => [
+                const SizedBox(height: Space.s),
+                if (controller.editing == comment.id && !isPhoneLayout(context))
+                  _Composer(
+                    controller: controller,
+                    initial: comment.body,
+                    agentName: agent?.name ?? '',
+                    canSendNow: false,
+                  )
+                else
+                  _Comment(
+                    controller: controller,
+                    thread: thread,
+                    comment: comment,
+                    now: now,
+                  ),
+              ],
+              ThreadChangeMoment() => [
+                const SizedBox(height: Space.s),
+                Container(height: 1, color: palette.hairline),
+                const SizedBox(height: Space.s),
+                _ChangeLine(text: changeLine(backend, moment, now)),
+                if (moment.note case final note?) ...[
+                  const SizedBox(height: 2),
+                  Markdown(cardMarkdown(note.body), color: palette.text),
+                ],
+              ],
+            },
         if (suggestion != null && undecided) ...[
           const SizedBox(height: Space.s),
           _Decide(controller: controller, thread: thread),
@@ -2070,6 +2138,7 @@ class _ThreadCard extends StatelessWidget {
             controller: controller,
             agentName: agent?.name ?? '',
             placeholder: 'Reply',
+            reopens: resolved,
           ),
         ] else if (focused) ...[
           const SizedBox(height: Space.s),
@@ -2104,6 +2173,20 @@ class _ThreadCard extends StatelessWidget {
         ],
       ],
     );
+    return _SeesNew(
+      controller: controller,
+      ids: fresh,
+      focused: focused,
+      child: _card(context, palette, focused, content),
+    );
+  }
+
+  Widget _card(
+    BuildContext context,
+    Palette palette,
+    bool focused,
+    Widget content,
+  ) {
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: () => controller.focus(focused ? null : thread.id),
@@ -2141,6 +2224,235 @@ class _ThreadCard extends StatelessWidget {
       ),
     );
   }
+}
+
+/// What a thread's card shows in order: its comments, and where it was
+/// resolved or reopened.
+sealed class ThreadMoment {
+  const ThreadMoment();
+}
+
+class ThreadCommentMoment extends ThreadMoment {
+  const ThreadCommentMoment(this.comment);
+
+  final ThreadComment comment;
+}
+
+/// Resolved by [by] (an agent's id, "" for the person), with its [note]
+/// when one came with it; or, [reopened], reopened by the person.
+class ThreadChangeMoment extends ThreadMoment {
+  const ThreadChangeMoment({
+    required this.ms,
+    this.by = '',
+    this.note,
+    this.reopened = false,
+  });
+
+  final int ms;
+  final String by;
+  final ThreadComment? note;
+  final bool reopened;
+}
+
+/// [thread]'s comments in order (those with words, or [editing]), each
+/// resolve note as the line saying who resolved it, and a line where it
+/// was resolved without one, or last reopened.
+List<ThreadMoment> threadMoments(Thread thread, {String? editing}) {
+  final moments = <ThreadMoment>[
+    for (final comment in thread.comments)
+      if (comment.resolves && comment.body.isNotEmpty)
+        ThreadChangeMoment(
+          ms: comment.createdMs.toInt(),
+          by: comment.authorAgentId,
+          note: comment,
+        )
+      else if (comment.body.isNotEmpty || editing == comment.id)
+        ThreadCommentMoment(comment),
+  ];
+  void insert(ThreadChangeMoment change) {
+    var at = moments.length;
+    while (at > 0 && _momentMs(moments[at - 1]) > change.ms) {
+      at--;
+    }
+    moments.insert(at, change);
+  }
+
+  final resolvedMs = thread.resolvedMs.toInt();
+  if (thread.status == ThreadStatus.THREAD_STATUS_RESOLVED && resolvedMs > 0) {
+    // Its note is made as it's resolved: a line of its own only without.
+    final noted = thread.comments.any(
+      (comment) =>
+          comment.resolves &&
+          (comment.createdMs.toInt() - resolvedMs).abs() < 5000,
+    );
+    if (!noted) {
+      insert(ThreadChangeMoment(ms: resolvedMs, by: thread.resolvedBy));
+    }
+  }
+  final reopenedMs = thread.reopenedMs.toInt();
+  if (thread.status != ThreadStatus.THREAD_STATUS_RESOLVED && reopenedMs > 0) {
+    insert(ThreadChangeMoment(ms: reopenedMs, reopened: true));
+  }
+  return moments;
+}
+
+int _momentMs(ThreadMoment moment) => switch (moment) {
+  ThreadCommentMoment(:final comment) => comment.createdMs.toInt(),
+  ThreadChangeMoment(:final ms) => ms,
+};
+
+/// "Bruno resolved this · 2 h ago", "You resolved this · just now", "You
+/// reopened this · 5 min ago".
+String changeLine(Backend backend, ThreadChangeMoment change, DateTime now) {
+  final who = change.reopened || change.by.isEmpty
+      ? 'You'
+      : _agentName(backend, change.by);
+  final what = change.reopened ? 'reopened' : 'resolved';
+  return '$who $what this · ${formatAge(change.ms, now)}';
+}
+
+/// A folded resolved thread's line: "Resolved by Bruno · 2 replies",
+/// "Resolved by you · 1 reply", "Resolved by Bruno"; "Resolved" when it
+/// was resolved before Claktory kept who.
+String foldedLine(Backend backend, Thread thread) {
+  final said = thread.comments.where((comment) => comment.body.isNotEmpty);
+  final replies = math.max(0, said.length - 1);
+  final by = thread.resolvedMs == 0
+      ? 'Resolved'
+      : thread.resolvedBy.isEmpty
+      ? 'Resolved by you'
+      : 'Resolved by ${_agentName(backend, thread.resolvedBy)}';
+  return switch (replies) {
+    0 => by,
+    1 => '$by · 1 reply',
+    _ => '$by · $replies replies',
+  };
+}
+
+/// "New reply", "2 new replies".
+String newRepliesLabel(int count) =>
+    count == 1 ? 'New reply' : '$count new replies';
+
+/// A check and a line saying how a thread changed.
+class _ChangeLine extends StatelessWidget {
+  const _ChangeLine({required this.text, this.dimmed = false});
+
+  final String text;
+  final bool dimmed;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final line = Unselectable(
+      child: Row(
+        children: [
+          ExtensionGlyph(
+            icon: 'check',
+            name: '',
+            color: palette.textMuted,
+            size: 12,
+          ),
+          const SizedBox(width: Space.xs + 2),
+          Expanded(
+            child: Text(
+              text,
+              style: TextStyles.caption.copyWith(color: palette.textMuted),
+            ),
+          ),
+        ],
+      ),
+    );
+    return dimmed ? Opacity(opacity: 0.6, child: line) : line;
+  }
+}
+
+/// Marks a card's new replies seen once it's picked, or has been on
+/// screen for 2 s.
+class _SeesNew extends StatefulWidget {
+  const _SeesNew({
+    required this.controller,
+    required this.ids,
+    required this.focused,
+    required this.child,
+  });
+
+  final CommentsController controller;
+  final List<String> ids;
+  final bool focused;
+  final Widget child;
+
+  @override
+  State<_SeesNew> createState() => _SeesNewState();
+}
+
+class _SeesNewState extends State<_SeesNew> {
+  static const _look = Duration(milliseconds: 500);
+  static const _enough = Duration(seconds: 2);
+
+  Timer? _timer;
+  var _shown = Duration.zero;
+
+  @override
+  void initState() {
+    super.initState();
+    _check();
+  }
+
+  @override
+  void didUpdateWidget(_SeesNew old) {
+    super.didUpdateWidget(old);
+    _check();
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  void _check() {
+    if (widget.ids.isEmpty) {
+      _timer?.cancel();
+      _timer = null;
+      _shown = Duration.zero;
+      return;
+    }
+    if (widget.focused) {
+      widget.controller.see(widget.ids);
+      return;
+    }
+    _timer ??= Timer.periodic(_look, (_) {
+      if (!mounted) return;
+      _shown = _onScreen() ? _shown + _look : Duration.zero;
+      if (_shown < _enough) return;
+      _timer?.cancel();
+      _timer = null;
+      widget.controller.see(widget.ids);
+    });
+  }
+
+  /// Whether any of it shows: inside every clip above it (the margin, a
+  /// list that scrolls, the window).
+  bool _onScreen() {
+    final box = context.findRenderObject();
+    if (box is! RenderBox || !box.attached || !box.hasSize) return false;
+    var rect = Offset.zero & box.size;
+    RenderObject child = box;
+    var parent = box.parent;
+    while (parent != null) {
+      rect = MatrixUtils.transformRect(child.getTransformTo(parent), rect);
+      if (parent.describeApproximatePaintClip(child) case final clip?) {
+        rect = rect.intersect(clip);
+      }
+      if (rect.width <= 0 || rect.height <= 0) return false;
+      child = parent;
+      parent = parent.parent;
+    }
+    return true;
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }
 
 /// A suggested change: the text as it was, struck through, and what
@@ -2364,6 +2676,10 @@ class _Comment extends StatelessWidget {
               if (mine) ...[
                 const PersonAvatar(size: 16),
                 const SizedBox(width: Space.xs + 2),
+              ] else if (_agent(controller.backend, comment.authorAgentId)
+                  case final agent?) ...[
+                AgentCharacter(agent: agent, size: 16),
+                const SizedBox(width: Space.xs + 2),
               ],
               Flexible(
                 child: Text(
@@ -2434,7 +2750,7 @@ class _TextAction extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
-    final phone = isPhoneLayout(context);
+    final touch = touchFirst(context);
     final text = Pressable(
       onTap: onTap,
       builder: (context, hovered) {
@@ -2443,8 +2759,8 @@ class _TextAction extends StatelessWidget {
           style: TypeScale.of(context).caption
               .copyWith(color: hovered ? palette.text : palette.textMuted),
         );
-        // A finger's size on a phone.
-        return phone
+        // A finger's size on a touch screen, at every text size.
+        return touch
             ? ConstrainedBox(
                 constraints: const BoxConstraints(
                   minWidth: Touch.target,
@@ -2775,12 +3091,16 @@ class _Composer extends StatefulWidget {
     this.placeholder = 'Comment',
     this.canSendNow = true,
     this.replacement,
+    this.reopens = false,
   });
 
   final CommentsController controller;
   final String agentName;
   final String initial;
   final String placeholder;
+
+  /// A reply on a resolved thread, which reopens it: its caption says so.
+  final bool reopens;
 
   /// False while editing a comment: an edit is only saved.
   final bool canSendNow;
@@ -2910,7 +3230,9 @@ class _ComposerState extends State<_Composer> {
             if (widget.canSendNow && widget.agentName.isNotEmpty) ...[
               const SizedBox(height: Space.xs),
               Text(
-                '↩ sends to ${widget.agentName} · ⇧↩ starts a new line',
+                widget.reopens
+                    ? 'Replying reopens this. ↩ sends to ${widget.agentName}'
+                    : '↩ sends to ${widget.agentName} · ⇧↩ starts a new line',
                 textAlign: TextAlign.right,
                 style: TextStyles.caption.copyWith(color: palette.textFaint),
               ),
@@ -3029,14 +3351,19 @@ class _PhoneCommentsButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
+    // Agents' replies the person hasn't seen on any device.
+    final unseen = [
+      for (final thread in controller.shown)
+        for (final comment in thread.comments)
+          if (comment.unseen) comment,
+    ].length;
     return Semantics(
       container: true,
       button: true,
-      label: switch (count) {
-        0 => 'Comments',
-        1 => '1 comment',
-        _ => '$count comments',
-      },
+      label: [
+        if (count == 0) 'Comments' else commentsTitle(count),
+        if (unseen > 0) '$unseen new',
+      ].join(', '),
       onTap: () => controller.openSheet(true),
       excludeSemantics: true,
       child: Pressable(
@@ -3062,12 +3389,16 @@ class _PhoneCommentsButton extends StatelessWidget {
                   if (count > 0) ...[
                     const SizedBox(width: Space.xs),
                     Text(
-                      '$count',
+                      unseen > 0 ? '$count · $unseen new' : '$count',
                       style: TypeScale.of(context).secondary.copyWith(
                         color: palette.text,
                         fontFeatures: const [FontFeature.tabularFigures()],
                       ),
                     ),
+                  ],
+                  if (unseen > 0) ...[
+                    const SizedBox(width: Space.xs),
+                    Dot(color: palette.signal),
                   ],
                 ],
               ),
@@ -3180,6 +3511,7 @@ class _PhoneCommentsState extends State<_PhoneComments> {
     var recipient = '';
     var initial = '';
     String? replacing;
+    var reopens = false;
     if (editing != null) {
       final thread = comments.all
           .where((t) => t.comments.any((c) => c.id == editing))
@@ -3192,6 +3524,7 @@ class _PhoneCommentsState extends State<_PhoneComments> {
       kind = CommentEditing.reply;
       quote = thread == null ? const SizedBox.shrink() : _quoteOf(thread);
       recipient = _agentName(backend, thread?.agentId ?? '');
+      reopens = thread?.status == ThreadStatus.THREAD_STATUS_RESOLVED;
     } else {
       final suggest = comments.suggesting && mark is Passage;
       kind = suggest ? CommentEditing.suggest : CommentEditing.comment;
@@ -3215,6 +3548,7 @@ class _PhoneCommentsState extends State<_PhoneComments> {
       recipient: recipient,
       initial: initial,
       replacing: replacing,
+      reopens: reopens,
       error: comments.failure,
       submit: (body, replacement) => comments.submit(
         body,
@@ -3234,13 +3568,19 @@ class _PhoneCommentsState extends State<_PhoneComments> {
 
   Future<void> _list() async {
     _listing = true;
+    final title = ValueNotifier(commentsTitle(_comments.shown.length));
+    void retitle() => title.value = commentsTitle(_comments.shown.length);
+    _comments.addListener(retitle);
     await presentSheet<void>(
       context,
-      title: 'Comments',
+      liveTitle: title,
+      titleAction: _ResolvedToggle(controller: _comments),
       tall: _comments.shown.length > 1,
       padded: false,
       builder: (context, close) => _PhoneThreadList(controller: _comments),
     );
+    _comments.removeListener(retitle);
+    title.dispose();
     _listing = false;
     if (!mounted) return;
     if (_comments.sheetOpen) _comments.openSheet(false);
@@ -3282,6 +3622,62 @@ class _PhoneCommentsState extends State<_PhoneComments> {
   Widget build(BuildContext context) => const SizedBox.shrink();
 }
 
+/// The phone sheet's title: how many comments ("3 comments", "1 comment").
+String commentsTitle(int count) => switch (count) {
+  0 => 'Comments',
+  1 => '1 comment',
+  _ => '$count comments',
+};
+
+/// In the phone sheet's title row, while some are resolved: "Show 2
+/// resolved" or "Hide resolved", a finger tall.
+class _ResolvedToggle extends StatelessWidget {
+  const _ResolvedToggle({required this.controller});
+
+  final CommentsController controller;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: controller,
+    builder: (context, _) {
+      final resolved = controller.resolvedCount;
+      if (resolved == 0) return const SizedBox.shrink();
+      final palette = Palette.of(context);
+      final label = controller.showResolved
+          ? 'Hide resolved'
+          : 'Show $resolved resolved';
+      return Semantics(
+        container: true,
+        button: true,
+        label: label,
+        onTap: controller.toggleResolved,
+        excludeSemantics: true,
+        child: Pressable(
+          onTap: controller.toggleResolved,
+          builder: (context, pressed) => ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: Touch.target),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: Space.s),
+              child: Center(
+                widthFactor: 1,
+                child: MediaQuery.withClampedTextScaling(
+                  maxScaleFactor: 2,
+                  child: Text(
+                    label,
+                    style: TypeScale.of(context).secondary.copyWith(
+                      color: pressed ? palette.textMuted : palette.text,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    },
+  );
+}
+
 /// A phone's list of the comments on a file, in a sheet: each thread in
 /// reading order (a tap opens what can be done with it), whether resolved
 /// ones show, and Send for comments kept to send.
@@ -3298,7 +3694,6 @@ class _PhoneThreadList extends StatelessWidget {
       listenable: controller,
       builder: (context, _) {
         final threads = controller.inOrder(controller.shown);
-        final resolved = controller.resolvedCount;
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -3336,15 +3731,6 @@ class _PhoneThreadList extends StatelessWidget {
                     _ThreadCard(controller: controller, thread: thread),
                     const SizedBox(height: Space.s),
                   ],
-                  if (resolved > 0)
-                    Center(
-                      child: Button(
-                        label: controller.showResolved
-                            ? 'Hide resolved'
-                            : 'Show $resolved resolved',
-                        onPressed: controller.toggleResolved,
-                      ),
-                    ),
                 ],
               ),
             ),

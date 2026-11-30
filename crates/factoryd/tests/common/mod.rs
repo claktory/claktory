@@ -164,6 +164,12 @@ fn homes() -> std::sync::MutexGuard<'static, std::collections::HashMap<SocketAdd
     HOMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Where a Factory the test started listens.
+pub fn addr_of(factory: &Factory) -> SocketAddr {
+    let root = factory.home().root().to_path_buf();
+    homes().iter().find(|(_, home)| home.root() == root).map(|(addr, _)| *addr).expect("a Factory the test started")
+}
+
 /// Says that the Factory at `addr` keeps its files in `home`, for one the
 /// test runs as a process of its own.
 pub fn serves(addr: SocketAddr, home: Home) {
@@ -936,6 +942,10 @@ pub fn describe(entries: &[v1::Entry]) -> Vec<String> {
             }
             Some(Kind::AppAccess(proposal)) => format!("app access {} ({:?}): {}", proposal.id, proposal.state(), proposal.app_id),
             Some(Kind::ComputerRequest(request)) => format!("computer request {} ({:?}, {:?})", request.id, request.kind(), request.state()),
+            Some(Kind::UpdateRequest(request)) => format!("update request {} (to {}, {:?})", request.id, request.to, request.state()),
+            Some(Kind::ProviderRequest(request)) => {
+                format!("provider request {} ({:?}, {}, {:?})", request.id, request.kind(), request.provider_id, request.state())
+            }
             None => "empty".into(),
         });
     }
@@ -1081,4 +1091,61 @@ pub async fn apply_request(client: &mut Client, view: &mut View, body: client_me
         view.take(event);
     }
     reply.body
+}
+
+/// What Claktory's own code logs, at every level, in every test of this
+/// binary, for tests that check a value never reaches the log. Set once, as
+/// the binary's global subscriber (a scoped one misses what other tests'
+/// threads first logged); it keeps only what each test asked for: the
+/// lines holding one of the words given here (any case).
+pub fn logged(words: &[&str]) -> &'static Logged {
+    static LOGGED: std::sync::OnceLock<Logged> = std::sync::OnceLock::new();
+    let logged = LOGGED.get_or_init(|| {
+        let logged = Logged::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new("warn,factoryd=trace,factory_agent=trace"))
+            .with_ansi(false)
+            .with_writer(logged.clone())
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).expect("no other subscriber");
+        logged
+    });
+    logged.words.lock().expect("lock").extend(words.iter().map(|word| word.to_lowercase()));
+    logged
+}
+
+/// The log lines kept (`logged`).
+#[derive(Clone, Default)]
+pub struct Logged {
+    words: Arc<std::sync::Mutex<Vec<String>>>,
+    kept: Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+impl Logged {
+    /// What was kept so far.
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.kept.lock().expect("lock")).into_owned()
+    }
+}
+
+impl std::io::Write for Logged {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let line = String::from_utf8_lossy(bytes).to_lowercase();
+        if self.words.lock().expect("lock").iter().any(|word| line.contains(word.as_str())) {
+            self.kept.lock().expect("lock").extend_from_slice(bytes);
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logged {
+    type Writer = Logged;
+
+    fn make_writer(&'a self) -> Logged {
+        self.clone()
+    }
 }

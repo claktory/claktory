@@ -9,6 +9,7 @@ import 'package:factory_app/mobile/platform_policy.dart';
 import 'package:factory_app/settings_view.dart';
 import 'package:factory_app/shell.dart';
 import 'package:factory_app/usage_view.dart';
+import 'package:fixnum/fixnum.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -38,6 +39,63 @@ Future<Object?> _gesture(String method) => sendNativeMethod(
 
 void main() {
   setUpAll(loadGeist);
+
+  testWidgets(
+    'a pane arriving during predictive Back does not take the gesture',
+    (tester) async {
+      PhonePlatformPolicy.debugAndroidPolicy = true;
+      addTearDown(() => PhonePlatformPolicy.debugAndroidPolicy = false);
+      final harness = Harness(
+        snapshot(
+          layout: split('side', row, [
+            leaf('chat', 'chat'),
+            leaf('usage', 'usage'),
+          ]),
+        ),
+      );
+      harness.backend.appliesLayouts = true;
+      await harness.show(
+        tester,
+        size: const Size(1600, 900),
+        home: const AndroidWindowBackHost(window: 'tablet', child: Shell()),
+      );
+      await pumpFrames(tester);
+      expect(find.byType(UsageView), findsOneWidget);
+      expect(find.byType(SettingsView), findsNothing);
+      expect(await _gesture('startBackGesture'), isTrue);
+
+      final settings = leaf('settings', 'settings')..leaf.openedMs = Int64(1);
+      await harness.apply(
+        tester,
+        snapshot(
+          layout: split('side', row, [
+            leaf('chat', 'chat'),
+            leaf('usage', 'usage'),
+            settings,
+          ]),
+        ),
+      );
+      await pumpFrames(tester);
+      expect(find.byType(UsageView), findsOneWidget);
+      expect(find.byType(SettingsView), findsOneWidget);
+      final before = harness.backend.sent
+          .where((request) => request.hasSetLayout())
+          .length;
+      await _gesture('commitBackGesture');
+      await pumpFrames(tester);
+      expect(find.byType(UsageView), findsOneWidget);
+      expect(find.byType(SettingsView), findsOneWidget);
+      expect(
+        harness.backend.sent.where((request) => request.hasSetLayout()),
+        hasLength(before),
+      );
+
+      await _button();
+      await pumpFrames(tester);
+      expect(find.byType(SettingsView), findsNothing);
+      expect(find.byType(UsageView), findsOneWidget);
+    },
+  );
 
   testWidgets('tablet Back: keyboard, dialog, newest side pane, then system; '
       'cancel preserves panes and the unsent draft', (tester) async {

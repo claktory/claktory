@@ -69,6 +69,13 @@ class Drafts extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Puts the cursor in the message box keyed [key] (an agent's id, or a
+  /// chat's `chat:<id>`), its draft as it is: once its conversation shows.
+  void focusBox(String key) {
+    _focusFor = key;
+    notifyListeners();
+  }
+
   /// The agent whose message box should take the focus, once.
   String? _focusFor;
 

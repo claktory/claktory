@@ -22,7 +22,6 @@ import 'controls.dart';
 import 'conversation_versions.dart' show showVersions;
 import 'devices.dart' show thisDeviceKind;
 import 'explorer.dart';
-import 'extensions.dart';
 import 'forms.dart' show FittedHeading;
 import 'identity.dart';
 import 'ipad/camera_kept.dart' show CameraKeptBand;
@@ -38,11 +37,13 @@ import 'mobile/viewer_chrome.dart' show ViewerScreen;
 import 'mobile/back.dart'
     show BackHandle, CallbackBackToken, PageTarget, PhoneBack;
 import 'mobile/drawer.dart';
+import 'mobile/scroll_foot.dart' show ScrollAboveFoot;
 import 'mobile/extension_list.dart';
 import 'mobile/header.dart';
 import 'mobile/local_network.dart' show connectNewClaktory;
 import 'mobile/metrics.dart' show PhoneType, TypeScale, withoutInsets;
 import 'app_dock.dart' show handAppOver, takeHandedOverApp;
+import 'mobile/panel_page.dart' show panelRoute;
 import 'mobile/navigation.dart';
 import 'mobile/page_find.dart';
 import 'mobile/device_permissions.dart' show CameraPermission;
@@ -52,6 +53,7 @@ import 'mobile/permission.dart'
         PermissionContent,
         PermissionFlow,
         PermissionWayOut,
+        coverPermissionHost,
         registerPermissionHost;
 import 'mobile/platform_policy.dart';
 import 'mobile/needs_you_phone.dart' show PhoneNeedsYou;
@@ -62,9 +64,14 @@ import 'mobile/share.dart' show globalRectOf, shareText;
 import 'mobile/push.dart' show PushRegistrar;
 import 'mobile/answer_undo.dart' show PhoneAnswerUndo;
 import 'mobile/move_undo.dart' show PhoneMoveUndo;
-import 'mobile/presentation.dart'
-    show PhoneSheetHost, SheetOverlay, presentSheet;
+import 'mobile/presentation.dart' show SheetOverlay, presentSheet;
 import 'pairing.dart';
+import 'mobile/org_join.dart' show PhoneOrgJoin, linkFailureText;
+import 'org/join_words.dart' show breakingAtDots;
+import 'org/enroll.dart' show Enrollment, LinkFailure, lookUpOrg, orgLinkFrom;
+import 'org/identity.dart' show LinkAnswer, OrgIdentity, OrgState;
+import 'org/identities.dart' show OrgIdentities;
+import 'org/join_view.dart' show OrgWaitingPage, deviceEnrollment;
 import 'pinned_agents.dart' show togglePin;
 import 'pasted_code.dart';
 import 'app_views/app_view.dart' show ChromeNamesApp;
@@ -76,6 +83,7 @@ import 'rail.dart'
     show ClaktoriesBackStrip, ClaktoriesScope, confirmRemoveClaktory;
 import 'scanner.dart';
 import 'screens.dart' show ScreenOpener;
+import 'rooms/rooms_view.dart' show MessagesPage, messageAppOnlyFor, roomsOf;
 import 'scope.dart';
 import 'settings_view.dart';
 import 'shell.dart' show NoAgentView, turnedAway;
@@ -195,10 +203,6 @@ class _PhoneScreensState extends State<_PhoneScreens> implements PhonePages {
   /// The drawer opened by itself once, for a Claktory with nothing chosen.
   var _offered = false;
 
-  /// Whose extension's panel shows, so dismissing it closes that one even
-  /// as it goes down.
-  String? _panelAgent;
-
   /// Stops this screen being where a permission asked for away from any
   /// screen shows (notifications after the first pairing).
   late final VoidCallback _unhostPermissions;
@@ -207,6 +211,7 @@ class _PhoneScreensState extends State<_PhoneScreens> implements PhonePages {
   void initState() {
     super.initState();
     _unhostPermissions = registerPermissionHost(context);
+    coverPermissionHost(context, covered: widget.covered);
     _phoneScreensUp++;
     // An app's view open as the wide layout went (app_dock.dart): a page
     // here, over what the window shows.
@@ -214,6 +219,15 @@ class _PhoneScreensState extends State<_PhoneScreens> implements PhonePages {
       final leaf = takeHandedOverApp(AppScope.of(context));
       if (leaf != null) showApp(leaf);
     });
+  }
+
+  @override
+  void didUpdateWidget(_PhoneScreens old) {
+    super.didUpdateWidget(old);
+    if (old.covered != widget.covered) {
+      // After the frame: an ask that waited shows over what's uncovered.
+      _soon(() => coverPermissionHost(context, covered: widget.covered));
+    }
   }
 
   @override
@@ -343,6 +357,7 @@ class _PhoneScreensState extends State<_PhoneScreens> implements PhonePages {
       AppPage.files => FilesPage(
         projectId: AppScope.of(context).filesPage.value,
       ),
+      AppPage.messages => const MessagesPage(),
       AppPage.agent => const SizedBox.shrink(),
     },
   );
@@ -761,9 +776,11 @@ class _PhoneScreensState extends State<_PhoneScreens> implements PhonePages {
         workspace.selectedChatId.isNotEmpty) {
       fireAndLog(backend.selectAgent(agentId));
     }
-    if (panel.isNotEmpty) fireAndLog(backend.openPanel(agentId, panel));
     // Nothing to go back to: it's the conversation itself.
-    if (_stack.isEmpty) return true;
+    if (_stack.isEmpty) {
+      if (panel.isNotEmpty) push(panelRoute(agentId, panel));
+      return true;
+    }
     // Chosen once: the page goes when another agent is (elsewhere too).
     var chosen = false;
     bool alive() {
@@ -772,7 +789,12 @@ class _PhoneScreensState extends State<_PhoneScreens> implements PhonePages {
       return now || !chosen;
     }
 
-    final gone = _stack.where((entry) => entry.conversation).toList();
+    // A panel's page goes with the conversation it was over.
+    final gone = _stack
+        .where(
+          (entry) => entry.conversation || entry.id.startsWith('route:panel:'),
+        )
+        .toList();
     setState(() {
       _stack.removeWhere(gone.contains);
       _stack.add(
@@ -794,6 +816,7 @@ class _PhoneScreensState extends State<_PhoneScreens> implements PhonePages {
     for (final entry in gone) {
       _gone(entry);
     }
+    if (panel.isNotEmpty) push(panelRoute(agentId, panel));
     return true;
   }
 
@@ -1128,11 +1151,6 @@ class _PhoneScreensState extends State<_PhoneScreens> implements PhonePages {
           });
         }
         if (agent != null) _takeUpFocus(agent);
-        // The panel's sheet is the conversation's: over it alone.
-        final panel = _stack.isEmpty || _stack.last.conversation
-            ? openPanelOf(workspace, agent)
-            : null;
-        if (agent != null && panel != null) _panelAgent = agent.id;
         final policy = PhonePlatformPolicy.of(context);
         final screens = Stack(
           fit: StackFit.expand,
@@ -1179,24 +1197,6 @@ class _PhoneScreensState extends State<_PhoneScreens> implements PhonePages {
             ),
             const PhoneMoveUndo(),
             const PhoneAnswerUndo(),
-            // The open extension's panel, in a sheet: dragged down, the
-            // dimmed screen tapped or Esc closes it on the backend.
-            PhoneSheetHost(
-              onDismiss: () {
-                final shown = _panelAgent;
-                if (shown != null) {
-                  fireAndLog(backend.openPanel(shown, ''));
-                }
-              },
-              child: agent != null && panel != null
-                  ? ExtensionPanel(
-                      key: ValueKey('${panel.id}/${agent.id}'),
-                      extension: panel,
-                      agent: agent,
-                      width: double.infinity,
-                    )
-                  : null,
-            ),
           ],
         );
         // What the account needs from the person (a device to allow, this
@@ -1266,6 +1266,12 @@ class _Root extends StatelessWidget {
           ),
         );
         if (turnedAway(backend)) return noAgent();
+        // Given only the message app: Groups is the whole app.
+        if (messageAppOnlyFor(backend) && roomsOf(backend) != null) {
+          return _Screen(
+            child: MessagesPage(rooms: roomsOf(backend), onMenu: onMenu),
+          );
+        }
         // One of the person's chats, as the conversation.
         final chat = selectedChat(workspace);
         if (chat != null) {
@@ -1569,6 +1575,25 @@ class _FilesScreen extends StatelessWidget {
 /// A viewer pushed over the conversation, or over a project's Files: a bar
 /// with a back button, its title, its controls and, for a pane of the
 /// agent's layout, its × ([onClose]); then the viewer.
+/// What an app's view shows, kept above the keyboard: it runs to the
+/// screen's foot, so the keyboard's whole height comes off it, and a field
+/// near its end scrolls into sight as it takes focus.
+class _AboveKeyboard extends StatelessWidget {
+  const _AboveKeyboard(this.child);
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+    child: MediaQuery.removeViewInsets(
+      context: context,
+      removeBottom: true,
+      child: child,
+    ),
+  );
+}
+
 class _ViewerScreen extends StatelessWidget {
   const _ViewerScreen({
     required this.leaf,
@@ -1620,7 +1645,7 @@ class _ViewerScreen extends StatelessWidget {
               // The page's header names the app: the view goes without its
               // own "From" line.
               final body = leaf.kind == appKind
-                  ? ChromeNamesApp(child: AppPane(leaf: leaf))
+                  ? ChromeNamesApp(child: _AboveKeyboard(AppPane(leaf: leaf)))
                   : viewerBody(context, leaf);
               if (agentId == null || leaf.path.isEmpty) return body;
               return PhoneReviewBar(
@@ -1665,16 +1690,48 @@ class _BackButton extends StatelessWidget {
   );
 }
 
+/// How this phone enrolls in an organization and asks it how it stands,
+/// wherever its pages show: Join's and the waiting page's. A test puts one
+/// of its own in its place.
+Future<Enrollment> Function(OrgIdentities identities) phoneOrgEnrollment =
+    deviceEnrollment;
+
 /// A phone with nothing paired: the camera scanning the pairing code the
 /// Mac shows, or pasting it instead. Only through the private tunnel: a
 /// code without the backend's key, from a Claktory before it, is turned
 /// down.
 class PairScreen extends StatefulWidget {
-  const PairScreen({super.key, this.code = false});
+  const PairScreen({
+    super.key,
+    this.code = false,
+    this.join,
+    this.orgLookUp = lookUpOrg,
+    this.orgEnrollment,
+  });
 
   /// Open at "Use a code instead": where a new code is the way back (a
   /// Claktory that no longer allows this phone: Use a new code, §4).
   final bool code;
+
+  /// Open at Join for this organization's link, as a tapped link does
+  /// ([PairScreen.openJoin]); Back goes to the screen it would have
+  /// opened at.
+  final Uri? join;
+
+  /// The first-run screen, when this device has no Claktory yet, opened at
+  /// Join for [link] (a newer link replacing one already open there).
+  /// False when it isn't showing.
+  static bool openJoin(Uri link) {
+    final state = pairScreenKey.currentState;
+    if (state is! _PairScreenState || !state.mounted) return false;
+    state._openJoin(link);
+    return true;
+  }
+
+  /// How an organization's link is looked up, and how this phone enrolls
+  /// in it: Join's, and its waiting page's ([PhoneOrgJoin]).
+  final Future<LinkAnswer> Function(Uri link) orgLookUp;
+  final Future<Enrollment> Function(OrgIdentities identities)? orgEnrollment;
 
   @override
   State<PairScreen> createState() => _PairScreenState();
@@ -1692,6 +1749,79 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
 
   /// The person chose to paste the code instead.
   var _pasting = false;
+
+  /// An organization's link, pasted or scanned: Join, in place of the
+  /// field ([PhoneOrgJoin]).
+  Uri? _joining;
+
+  /// What the camera read, when [_joining]'s link was scanned rather than
+  /// pasted.
+  String? _joinScanned;
+
+  /// Joined, and waiting for the organization to allow this phone.
+  OrgIdentity? _waitingFor;
+
+  /// The link last pasted that didn't answer, and why.
+  (String, LinkFailure)? _linkFailed;
+
+  /// Join an organization's own form: its Link field, pushed over the
+  /// first screen ([_linkFormPage]).
+  var _linkForm = false;
+  final _link = TextEditingController();
+
+  /// The link last given there that didn't answer, and why.
+  (String, LinkFailure)? _linkFormFailed;
+
+  /// [_joining]'s link came from the link form or a tapped link: one that
+  /// doesn't answer goes back to the form, saying why.
+  var _joinFromForm = false;
+
+  /// What the form's field said when its link was asked, while it's
+  /// looked up there.
+  String? _formLookingUp;
+
+  /// What [_joining]'s link answered, when the form looked it up.
+  LinkAnswer? _joinAnswer;
+
+  void _openJoin(Uri link) {
+    if (!mounted) return;
+    setState(() {
+      _waitingFor = null;
+      _joining = link;
+      _joinScanned = null;
+      _joinFromForm = true;
+      _joinAnswer = null;
+      _formLookingUp = null;
+      _link.text = link.toString();
+      _linkFormFailed = null;
+    });
+  }
+
+  void _openLinkForm() => setState(() => _linkForm = true);
+
+  void _leaveLinkForm() {
+    if (!mounted) return;
+    setState(() {
+      _linkForm = false;
+      _linkFormFailed = null;
+      _formLookingUp = null;
+    });
+  }
+
+  /// [text] as an organization's link, when it's no code of Claktory's.
+  static Uri? _orgLink(String text) =>
+      pastedPairingCode(text) == null && otherCode(text) == null
+      ? orgLinkFrom(text)
+      : null;
+
+  /// Back from Join, or the waiting page, to the field.
+  void _leaveJoin() {
+    if (!mounted) return;
+    setState(() {
+      _joining = null;
+      _waitingFor = null;
+    });
+  }
 
   /// Connecting through the account (sign in, pick one of "Your
   /// Claktories") rather than with a code: at first when this phone is
@@ -1724,6 +1854,7 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
       _pasting = false;
       _withAccount = null;
       _scanError = null;
+      _formLookingUp = null;
     });
   }
 
@@ -1736,7 +1867,17 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
     final back = policy.touch && !policy.drawerEdgeSwipe
         ? PhoneBack.maybeOf(context)
         : null;
-    if (back != null && _backToStart) {
+    if (back != null && (_joining != null || _waitingFor != null)) {
+      _backHandle?.release();
+      _backHandle = back.registerNavigation(
+        CallbackBackToken(onBack: _leaveJoin),
+      );
+    } else if (back != null && _linkForm) {
+      _backHandle?.release();
+      _backHandle = back.registerNavigation(
+        CallbackBackToken(onBack: _leaveLinkForm),
+      );
+    } else if (back != null && _backToStart) {
       _backHandle ??= back.registerNavigation(
         CallbackBackToken(onBack: _toStart),
       );
@@ -1751,13 +1892,48 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) => _check());
+    if (widget.join case final link?) {
+      _joining = link;
+      _joinFromForm = true;
+      _link.text = link.toString();
+    }
+  }
+
+  OrgIdentities? _orgs;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final connections = AppScope.scope(context).connections;
+    final orgs = connections.orgs;
+    if (identical(orgs, _orgs)) return;
+    _orgs?.removeListener(_orgsChanged);
+    _orgs = orgs..addListener(_orgsChanged);
+    // A phone whose only Claktories are an organization's that hasn't let
+    // it in yet opens where it was left: that organization's waiting page.
+    if (connections.saved.isEmpty && connections.orgPlaces.isEmpty) {
+      _waitingFor ??= orgs.all
+          .where((identity) => identity.state == OrgState.waiting)
+          .firstOrNull;
+    }
+  }
+
+  /// The organization waited for removed from this phone: back to the
+  /// field.
+  void _orgsChanged() {
+    final waiting = _waitingFor;
+    if (mounted && waiting != null && _orgs?.of(waiting.org) == null) {
+      _leaveJoin();
+    }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _orgs?.removeListener(_orgsChanged);
     _backHandle?.release();
     _code.dispose();
+    _link.dispose();
     super.dispose();
   }
 
@@ -1822,6 +1998,16 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
     // The camera keeps reading while the question is up, and the code the
     // person just turned down stays in view: neither asks again.
     if (_confirming || text == _declined) return;
+    if (_orgLink(text) case final link? when _joining == null) {
+      setState(() {
+        _scanError = null;
+        _joining = link;
+        _joinScanned = text;
+        _joinFromForm = false;
+        _joinAnswer = null;
+      });
+      return;
+    }
     final problem = pairingProblem(text, scanned: true);
     if (problem != null) {
       setState(() => _scanError = problem);
@@ -1858,8 +2044,96 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
     }
   }
 
+  /// Join, or the waiting page after it, with Back to the field.
+  Widget _join(BuildContext context) {
+    final waiting = _waitingFor;
+    final link = _joining;
+    WidgetsBinding.instance.addPostFrameCallback((_) => _syncBack());
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // The nav bar: Back, and on the waiting page the organization that
+        // has to let this phone in.
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: Space.s),
+          child: Row(
+            children: [
+              _BackButton(onBack: _leaveJoin),
+              Expanded(
+                child: waiting == null
+                    ? const SizedBox.shrink()
+                    // It stops growing where other pushed pages' titles
+                    // do.
+                    : MediaQuery.withClampedTextScaling(
+                        maxScaleFactor: phoneTitleTextScale,
+                        child: Semantics(
+                          header: true,
+                          child: Text(
+                            breakingAtDots(waiting.answer.shownName),
+                            textAlign: TextAlign.center,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TypeScale.of(context).label.copyWith(
+                              color: Palette.of(context).text,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+              ),
+              // As wide as Back, so the title sits in the middle.
+              const SizedBox(width: 44),
+            ],
+          ),
+        ),
+        Expanded(
+          child: waiting != null
+              ? OrgWaitingPage(
+                  key: ValueKey('org-waiting:${waiting.org}'),
+                  identity: waiting,
+                  enrollment: widget.orgEnrollment ?? phoneOrgEnrollment,
+                )
+              : PhoneOrgJoin(
+                  key: ValueKey(link),
+                  link: link!,
+                  answer: _joinAnswer,
+                  back: (failure) => setState(() {
+                    _joining = null;
+                    if (failure == null) return;
+                    // Said where it came from: under the field, or over
+                    // the camera.
+                    if (_joinFromForm) {
+                      _linkForm = true;
+                      _linkFormFailed = (_link.text.trim(), failure);
+                    } else if (_joinScanned case final scanned?) {
+                      _scanError = linkFailureText(link, failure);
+                      // The camera still sees it: not looked up again.
+                      _declined = scanned;
+                    } else {
+                      _linkFailed = (_code.text.trim(), failure);
+                    }
+                  }),
+                  joined: (identity) => setState(() {
+                    _joining = null;
+                    // In: its Claktories show where the organization opens
+                    // ([OrgIdentities.opened]); waiting: this page says so.
+                    _waitingFor = identity.state == OrgState.waiting
+                        ? identity
+                        : null;
+                  }),
+                  close: _leaveJoin,
+                  lookUp: widget.orgLookUp,
+                  enrollment: widget.orgEnrollment ?? phoneOrgEnrollment,
+                ),
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (_joining != null || _waitingFor != null) return _join(context);
+    if (_linkForm) return _linkFormPage(context);
     final palette = Palette.of(context);
     final access = _access;
     // Your account first, a code second: signed in,
@@ -1880,8 +2154,10 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
     if (start) {
       body = _start(
         context,
-        // One this phone can't use (none, or restricted): pasting only.
+        // One this phone can't use (none, or restricted), or not known
+        // to be there: pasting only.
         camera:
+            access != null &&
             access != CameraAccess.unavailable &&
             access != CameraAccess.restricted,
       );
@@ -1943,63 +2219,60 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
         !_pasteOnly &&
         access == CameraAccess.granted &&
         _cameraKept != null) {
-      return Padding(
-        key: const ValueKey('camera-kept'),
-        padding: const EdgeInsets.all(Space.xl),
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 420),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (_backToStart)
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: _BackButton(onBack: _toStart),
-                  ),
-                Flexible(
-                  child: ScrollsWithFade(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        FittedHeading(
-                          'Connect to your Claktory',
-                          style: TypeScale.of(context).title
-                              .copyWith(color: palette.text),
-                        ),
-                        const SizedBox(height: Space.s),
-                        Text(
-                          _scanWhere,
-                          style: TypeScale.of(context).body
-                              .copyWith(color: palette.textMuted),
-                        ),
-                      ],
+      return _withBack(
+        Padding(
+          key: const ValueKey('camera-kept'),
+          padding: const EdgeInsets.all(Space.xl),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 420),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Flexible(
+                    child: ScrollsWithFade(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          FittedHeading(
+                            'Connect to your Claktory',
+                            style: TypeScale.of(context).title
+                                .copyWith(color: palette.text),
+                          ),
+                          const SizedBox(height: Space.s),
+                          Text(
+                            _scanWhere,
+                            style: TypeScale.of(context).body
+                                .copyWith(color: palette.textMuted),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
-                ),
-                // Why the camera's away stays in sight with the way on;
-                // the words above scroll first.
-                const SizedBox(height: Space.xl),
-                // Twice the words' share when both must give way.
-                Flexible(flex: 2, child: body),
-                const SizedBox(height: Space.l),
-                Button(
-                  label: 'Paste code instead',
-                  primary: true,
-                  onPressed: () => setState(() {
-                    _pasting = true;
-                    // The camera says again whether it's kept, when it's
-                    // back.
-                    _cameraKept = null;
-                  }),
-                ),
-                _Link(
-                  'Sign in with your email instead',
-                  onTap: () => setState(() => _withAccount = true),
-                ),
-              ],
+                  // Why the camera's away stays in sight with the way on;
+                  // the words above scroll first.
+                  const SizedBox(height: Space.xl),
+                  // Twice the words' share when both must give way.
+                  Flexible(flex: 2, child: body),
+                  const SizedBox(height: Space.l),
+                  Button(
+                    label: 'Paste code instead',
+                    primary: true,
+                    onPressed: () => setState(() {
+                      _pasting = true;
+                      // The camera says again whether it's kept, when it's
+                      // back.
+                      _cameraKept = null;
+                    }),
+                  ),
+                  _Link(
+                    'Sign in with your email instead',
+                    onTap: () => setState(() => _withAccount = true),
+                  ),
+                ],
+              ),
             ),
           ),
         ),
@@ -2008,113 +2281,128 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
     // The camera's own screen fills the height: its words in the middle,
     // Continue at the foot, under the thumb (area 5a, P7).
     if (explains) {
-      return Padding(
-        key: ValueKey(screen),
-        padding: const EdgeInsets.all(Space.xl),
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 420),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (_backToStart)
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: _BackButton(onBack: _toStart),
+      return _withBack(
+        Padding(
+          key: ValueKey(screen),
+          padding: const EdgeInsets.all(Space.xl),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 420),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Expanded(child: body),
+                  const SizedBox(height: Space.s),
+                  _Link(
+                    'Sign in with your email instead',
+                    onTap: () => setState(() => _withAccount = true),
                   ),
-                Expanded(child: body),
-                const SizedBox(height: Space.s),
-                _Link(
-                  'Sign in with your email instead',
-                  onTap: () => setState(() => _withAccount = true),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
       );
     }
-    return Center(
-      child: SingleChildScrollView(
-        key: ValueKey(screen),
-        padding: const EdgeInsets.all(Space.xl),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 420),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              // Back to the first screen's choices, where a finger and
-              // the eye expect it.
-              if (_backToStart)
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: _BackButton(onBack: _toStart),
-                ),
-              // Wraps between words, never inside one: at the largest text
-              // size in a 320-point window (Slide Over) it's drawn just
-              // small enough for "Claktory" to fit.
-              if (!explains)
-                FittedHeading(
-                  'Connect to your Claktory',
-                  style: TypeScale.of(context).title
-                      .copyWith(color: palette.text),
-                ),
-              if (start) ...[
-                const SizedBox(height: Space.s),
-                Text(
-                  'Claktory runs on a Mac or a Linux server (or Windows, in '
-                  'preview). Set it up there, then connect this '
-                  '$thisDeviceKind to it.',
-                  style: TypeScale.of(context).body
-                      .copyWith(color: palette.textMuted),
-                ),
-              ] else if (!withAccount && !explains) ...[
-                const SizedBox(height: Space.s),
-                Text(
-                  _pasteOnly || _pasting
-                      ? 'Paste the code for this $thisDeviceKind. Find it in Settings → '
-                            "Devices → Add a device on a device that's "
-                            'already connected, or where you set up your '
-                            'Claktory.'
-                      : _scanWhere,
-                  style: TypeScale.of(context).body
-                      .copyWith(color: palette.textMuted),
-                ),
-              ],
-              SizedBox(height: explains ? Space.l : Space.xl),
-              body,
-              if (!withAccount && !start)
-                _Link(
-                  'Sign in with your email instead',
-                  onTap: () => setState(() => _withAccount = true),
-                ),
-              // An Android phone pushes can't reach (no Google Play
-              // services, a build without Firebase): what its people need
-              // to know first. Every other phone gets notifications.
-              if (defaultTargetPlatform == TargetPlatform.android)
-                ValueListenableBuilder<String?>(
-                  valueListenable:
-                      PushRegistrar.current?.permissionNow ??
-                      const AlwaysStoppedAnimation<String?>('unavailable'),
-                  builder: (context, permission, _) =>
-                      permission != 'unavailable'
-                      ? const SizedBox.shrink()
-                      : Padding(
-                          padding: const EdgeInsets.only(top: Space.l),
-                          child: Text(
-                            "This $thisDeviceKind can't get notifications "
-                            'without Google Play services. Keep Claktory '
-                            'open to see what your agents need.',
-                            style: TypeScale.of(context).caption
-                                .copyWith(color: palette.textMuted),
+    return _withBack(
+      Center(
+        child: SingleChildScrollView(
+          key: ValueKey(screen),
+          padding: const EdgeInsets.all(Space.xl),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                // Wraps between words, never inside one: at the largest text
+                // size in a 320-point window (Slide Over) it's drawn just
+                // small enough for "Claktory" to fit.
+                if (!explains)
+                  FittedHeading(
+                    'Connect to your Claktory',
+                    style: TypeScale.of(context).title
+                        .copyWith(color: palette.text),
+                  ),
+                if (start) ...[
+                  const SizedBox(height: Space.s),
+                  Text(
+                    'Claktory runs on a Mac or a Linux server (or Windows, in '
+                    'preview). Set it up there, then connect this '
+                    '$thisDeviceKind to it.',
+                    style: TypeScale.of(context).body
+                        .copyWith(color: palette.textMuted),
+                  ),
+                ] else if (!withAccount && !explains) ...[
+                  const SizedBox(height: Space.s),
+                  Text(
+                    _pasteOnly || _pasting
+                        ? 'Paste the code for this $thisDeviceKind. Find it in Settings → '
+                              "Devices → Add a device on a device that's "
+                              'already connected, or where you set up your '
+                              'Claktory.'
+                        : _scanWhere,
+                    style: TypeScale.of(context).body
+                        .copyWith(color: palette.textMuted),
+                  ),
+                ],
+                SizedBox(height: explains ? Space.l : Space.xl),
+                body,
+                if (!withAccount && !start)
+                  _Link(
+                    'Sign in with your email instead',
+                    onTap: () => setState(() => _withAccount = true),
+                  ),
+                // An Android phone pushes can't reach (no Google Play
+                // services, a build without Firebase): what its people need
+                // to know first. Every other phone gets notifications.
+                if (defaultTargetPlatform == TargetPlatform.android)
+                  ValueListenableBuilder<String?>(
+                    valueListenable:
+                        PushRegistrar.current?.permissionNow ??
+                        const AlwaysStoppedAnimation<String?>('unavailable'),
+                    builder: (context, permission, _) =>
+                        permission != 'unavailable'
+                        ? const SizedBox.shrink()
+                        : Padding(
+                            padding: const EdgeInsets.only(top: Space.l),
+                            child: Text(
+                              "This $thisDeviceKind can't get notifications "
+                              'without Google Play services. Keep Claktory '
+                              'open to see what your agents need.',
+                              style: TypeScale.of(context).caption
+                                  .copyWith(color: palette.textMuted),
+                            ),
                           ),
-                        ),
-                ),
-            ],
+                  ),
+              ],
+            ),
           ),
         ),
       ),
+    );
+  }
+
+  /// Back to the first screen's choices, pinned at the top where a finger
+  /// and the eye expect it, as a navigation bar's, however the screen's
+  /// own words sit below it.
+  Widget _withBack(Widget screen) {
+    if (!_backToStart) return screen;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsetsDirectional.only(
+            start: Space.s,
+            top: Space.xs,
+          ),
+          child: Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: _BackButton(onBack: _toStart),
+          ),
+        ),
+        Expanded(child: screen),
+      ],
     );
   }
 
@@ -2270,11 +2558,299 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
           primary: true,
           onPressed: () => choose(account: true),
         ),
-        const SizedBox(height: Space.m),
-        if (camera) _Link('Scan code instead', onTap: choose),
-        _Link('Paste code instead', onTap: () => choose(paste: true)),
+        const SizedBox(height: Space.s),
+        // A company or team's link: its own form, the code ways folded
+        // into one quiet link under it.
+        Button(
+          label: 'Join an organization',
+          filled: true,
+          onPressed: _openLinkForm,
+        ),
+        const SizedBox(height: Space.s),
+        _Link(
+          'Scan or paste a code',
+          onTap: camera ? choose : () => choose(paste: true),
+        ),
       ],
     );
+  }
+
+  /// Join an organization: the link the person's company or team gave
+  /// them, the field ready for it with Paste beside it (copying it from
+  /// Mail and coming back is the usual way), and Continue at the foot,
+  /// above the keyboard. The link is looked up in place, under the field,
+  /// so a typo is fixed where it is. A Claktory's code works here too.
+  Widget _linkFormPage(BuildContext context) {
+    WidgetsBinding.instance.addPostFrameCallback((_) => _syncBack());
+    final palette = Palette.of(context);
+    final type = TypeScale.of(context);
+    return ListenableBuilder(
+      listenable: _link,
+      builder: (context, _) {
+        final given = _link.text.trim();
+        final orgLink = _orgLink(given);
+        final target = orgLink == null ? pastedPairingCode(given) : null;
+        final failed = switch (_linkFormFailed) {
+          (final text, final failure) when text == given => failure,
+          _ => null,
+        };
+        final lookingUp = orgLink != null && _formLookingUp == given;
+        final unreachable = orgLink != null && (failed?.unreachable ?? false);
+        final joins =
+            orgLink != null && !lookingUp && (failed == null || unreachable);
+        final codeProblem = target == null ? null : pairingProblem(given);
+        final connects = target != null && codeProblem == null;
+        final error = given.isEmpty || lookingUp
+            ? null
+            : target != null
+            ? codeProblem
+            : orgLink != null
+            ? (failed == null ? null : linkFailureText(orgLink, failed))
+            : otherCode(given) != null
+            ? pairingProblem(given)
+            // Still typing its first word: nothing to say yet.
+            : !given.contains('.')
+            ? null
+            : "That's not an organization's link.";
+        void go() {
+          if (connects) {
+            unawaited(_connect(target));
+          } else if (joins) {
+            unawaited(_lookUpInPlace(orgLink, given, form: true));
+          }
+        }
+
+        final paste = _Link('Paste', onTap: _pasteLink);
+        final field = TextField(
+          controller: _link,
+          placeholder: 'acme.claktory.com',
+          semanticsLabel: 'Link',
+          autofocus: true,
+          autocorrect: false,
+          textCapitalization: TextCapitalization.none,
+          onSubmitted: (_) => go(),
+        );
+        final top = Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            FittedHeading(
+              'Join an organization',
+              style: type.title.copyWith(color: palette.text),
+            ),
+            const SizedBox(height: Space.l),
+            Field(
+              label: 'Link',
+              note: 'Paste the link your organization gave you.',
+              // Paste under the field once the text is too large for both
+              // in one row.
+              child: largeText(context)
+                  ? Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [field, paste],
+                    )
+                  : Row(
+                      children: [
+                        Expanded(child: field),
+                        const SizedBox(width: Space.m),
+                        paste,
+                      ],
+                    ),
+            ),
+            if (lookingUp)
+              _LookingUp(breakingAtDots('Looking up ${orgLink.host}…'))
+            else if (error != null)
+              Semantics(
+                liveRegion: true,
+                child: Text(
+                  error,
+                  style: type.caption.copyWith(color: palette.danger),
+                ),
+              ),
+          ],
+        );
+        // Dimmed while the link is looked up.
+        final continueButton = Button(
+          label: unreachable ? 'Try again' : 'Continue',
+          primary: true,
+          onPressed: connects || joins ? go : null,
+        );
+        final instead = Center(
+          child: _Link(
+            'Sign in with your email instead',
+            onTap: () => setState(() {
+              _linkForm = false;
+              _linkFormFailed = null;
+              _formLookingUp = null;
+              _chose = true;
+              _withAccount = true;
+            }),
+          ),
+        );
+        final actions = Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            continueButton,
+            const SizedBox(height: Space.xs),
+            instead,
+          ],
+        );
+        final back = Padding(
+          padding: const EdgeInsets.symmetric(horizontal: Space.s),
+          child: Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: _BackButton(onBack: _leaveLinkForm),
+          ),
+        );
+        final phone = isPhoneLayout(context);
+        final sides = phone ? Space.xl : Space.l;
+        // At the largest sizes nothing is pinned: the field, Continue and
+        // the way out scroll as one, in that order, so the keyboard
+        // leaves room for what has focus and nothing runs under a foot.
+        if (largeText(context)) {
+          final column = SingleChildScrollView(
+            padding: EdgeInsets.fromLTRB(sides, Space.m, sides, Space.l),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                top,
+                const SizedBox(height: Space.s),
+                actions,
+              ],
+            ),
+          );
+          return phone
+              ? Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    back,
+                    Expanded(child: column),
+                  ],
+                )
+              : Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 460),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        back,
+                        Flexible(child: column),
+                      ],
+                    ),
+                  ),
+                );
+        }
+        final foot = Padding(
+          padding: EdgeInsets.fromLTRB(sides, Space.s, sides, Space.m),
+          child: actions,
+        );
+        // Wider than a phone (an iPad before it has a Claktory): a column
+        // a dialog's width in the window's middle, Continue under the field.
+        if (!phone) {
+          return Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 460),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  back,
+                  Flexible(
+                    child: SingleChildScrollView(
+                      padding: EdgeInsets.fromLTRB(
+                        sides,
+                        Space.m,
+                        sides,
+                        Space.m,
+                      ),
+                      child: top,
+                    ),
+                  ),
+                  foot,
+                ],
+              ),
+            ),
+          );
+        }
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            back,
+            Expanded(
+              child: ScrollAboveFoot(
+                padding: EdgeInsets.fromLTRB(sides, Space.m, sides, Space.m),
+                top: top,
+                foot: foot,
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  /// Looks [link] up in place, under the field that said [given]: the
+  /// link form's ([form]) or the code field's. Its answer opens Join; a
+  /// failure says why under that field. Dropped when the field changed
+  /// meanwhile, or its screen was left.
+  Future<void> _lookUpInPlace(
+    Uri link,
+    String given, {
+    required bool form,
+  }) async {
+    final field = form ? _link : _code;
+    setState(() {
+      _formLookingUp = given;
+      if (form) {
+        _linkFormFailed = null;
+      } else {
+        _linkFailed = null;
+      }
+    });
+    // Still on its screen: the link form, or the code field's.
+    bool shown() => form
+        ? _linkForm
+        : !_linkForm && (_pasting || _pasteOnly) && _withAccount != true;
+    bool current() =>
+        mounted &&
+        shown() &&
+        _joining == null &&
+        _formLookingUp == given &&
+        field.text.trim() == given;
+    // Dropped: the field may ask again.
+    void drop() {
+      if (mounted && _formLookingUp == given) {
+        setState(() => _formLookingUp = null);
+      }
+    }
+
+    try {
+      final answer = await widget.orgLookUp(link);
+      if (!current()) return drop();
+      setState(() {
+        _formLookingUp = null;
+        _joining = link;
+        _joinAnswer = answer;
+        _joinScanned = null;
+        _joinFromForm = form;
+      });
+    } on LinkFailure catch (failure) {
+      if (!current()) return drop();
+      setState(() {
+        _formLookingUp = null;
+        if (form) {
+          _linkFormFailed = (given, failure);
+        } else {
+          _linkFailed = (given, failure);
+        }
+      });
+    }
+  }
+
+  Future<void> _pasteLink() async {
+    final pasted = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = pasted?.text?.trim() ?? '';
+    if (text.isNotEmpty && mounted) _link.text = text;
   }
 
   Widget _pasteForm(BuildContext context, {required bool noCamera}) {
@@ -2283,10 +2859,28 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
       listenable: _code,
       builder: (context, _) {
         final pasted = _code.text.trim();
-        final error = pasted.isEmpty ? null : pairingProblem(pasted);
+        final orgLink = _orgLink(pasted);
+        final failed = switch (_linkFailed) {
+          (final text, final failure) when text == pasted => failure,
+          _ => null,
+        };
+        final lookingUp =
+            orgLink != null && !_linkForm && _formLookingUp == pasted;
+        final unreachable = orgLink != null && (failed?.unreachable ?? false);
+        final error = pasted.isEmpty || lookingUp
+            ? null
+            : orgLink != null
+            ? (failed == null ? null : linkFailureText(orgLink, failed))
+            : pairingProblem(pasted);
         final target = error == null ? pastedPairingCode(pasted) : null;
+        final joins =
+            orgLink != null && !lookingUp && (failed == null || unreachable);
         void connect() {
-          if (target != null) unawaited(_connect(target));
+          if (target != null) {
+            unawaited(_connect(target));
+          } else if (joins) {
+            unawaited(_lookUpInPlace(orgLink, pasted, form: false));
+          }
         }
 
         return Column(
@@ -2294,13 +2888,16 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
           children: [
             TextField(
               controller: _code,
-              placeholder: 'Paste code',
+              placeholder: 'Paste code or link',
               // A code, not words: nothing to correct or capitalize.
               autocorrect: false,
               textCapitalization: TextCapitalization.none,
               onSubmitted: (_) => connect(),
             ),
-            if (error != null) ...[
+            if (lookingUp) ...[
+              const SizedBox(height: Space.s),
+              _LookingUp(breakingAtDots('Looking up ${orgLink.host}…')),
+            ] else if (error != null) ...[
               const SizedBox(height: Space.s),
               Text(
                 error,
@@ -2312,9 +2909,9 @@ class _PairScreenState extends State<PairScreen> with WidgetsBindingObserver {
             // Never side by side on a phone: Connect full width, then
             // Paste a link under it.
             Button(
-              label: 'Connect',
+              label: unreachable ? 'Try again' : 'Connect',
               primary: true,
-              onPressed: target != null ? connect : null,
+              onPressed: target != null || joins ? connect : null,
             ),
             const SizedBox(height: Space.s),
             _Link('Paste', onTap: _paste),
@@ -2392,6 +2989,46 @@ String? pairingProblem(String code, {bool scanned = false}) {
 
 /// A small text action, in caption: "Paste code instead". Tall enough
 /// for a finger.
+/// A link being looked up, under the field: its words over the soft band
+/// that says something works.
+class _LookingUp extends StatelessWidget {
+  const _LookingUp(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    return Align(
+      alignment: AlignmentDirectional.centerStart,
+      child: Semantics(
+        liveRegion: true,
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: WorkingWave(
+                color: palette.textFaint,
+                radius: Radii.control,
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(
+                horizontal: Space.s,
+                vertical: Space.xs,
+              ),
+              child: Text(
+                text,
+                style: TypeScale.of(context).caption
+                    .copyWith(color: palette.textMuted),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _Link extends StatelessWidget {
   const _Link(this.label, {required this.onTap});
 

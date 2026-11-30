@@ -55,6 +55,7 @@ void main() {
       agent: _wren(),
       showPanes: () {},
       openSettings: () {},
+      search: () {},
     );
     final fixture = _fixture('set_commands.json');
     expect(fixture['method'], 'setCommands');
@@ -117,6 +118,7 @@ void main() {
         focus: focus,
         agent: null,
         openSettings: () {},
+        search: () {},
       ),
     );
     final commands = encoded['commands']! as List;

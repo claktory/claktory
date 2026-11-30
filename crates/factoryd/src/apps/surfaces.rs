@@ -10,6 +10,12 @@
 //! connections showing it (`Viewer`). Surfaces live in memory: a restart
 //! of factoryd makes new ones when devices open their views again.
 //!
+//! A view of an app that holds a role in its organization belongs to one
+//! person besides: factoryd sets whose it is from the connection that
+//! opens it, goes on showing it only to connections asking as that person,
+//! and closes it once that person's grants change. Two people opening the
+//! same page get a surface each, so neither sees what the other may read.
+//!
 //! A surface opens when the app runs (OPENING until its createSurface,
 //! then OPEN), waits while it doesn't (STOPPED, opened again when it runs
 //! again), and ends when the app sends something invalid or can't open it
@@ -27,7 +33,10 @@ use tokio::sync::mpsc;
 
 use super::a2ui::{Applied, CATALOG, Content};
 use super::host::Host;
+use super::org::{self, Driver};
 use crate::factory::Factory;
+use crate::grants::Asker;
+use claktory_link::Principal;
 
 /// How long a surface nobody shows waits before it's closed.
 const CLOSE_GRACE: Duration = Duration::from_secs(10);
@@ -104,6 +113,16 @@ struct Surface {
     unseen: Option<Instant>,
     /// The messages in the current second: when it began, and how many.
     window: (Instant, u32),
+    /// Whose it is, for an app that holds a role; None for any other app's.
+    owner: Option<Owner>,
+}
+
+/// The person a role app's surface belongs to, and the grants they held
+/// when it opened: once those change, it closes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Owner {
+    who: Principal,
+    grants: Vec<crate::grants::Grant>,
 }
 
 impl Surface {
@@ -177,13 +196,24 @@ impl ViewerForTest {
     pub fn open(&self, factory: &Arc<Factory>, request: &v1::OpenAppView) -> Body {
         factory.open_app_view(&self.0, request)
     }
+
+    pub fn act(&self, factory: &Arc<Factory>, request: &v1::AppViewAction) -> Body {
+        factory.app_view_action(&self.0, request)
+    }
 }
 
 impl Factory {
     /// Tests: views opened as a connection from `device` would.
     #[doc(hidden)]
     pub fn app_viewer_for_test(self: &Arc<Self>, device: &str) -> ViewerForTest {
-        ViewerForTest(Viewer::new(self, device))
+        ViewerForTest(Viewer::new(self, device, Some(Asker::Owner)))
+    }
+
+    /// Tests: as `app_viewer_for_test`, a device of `person`'s in the
+    /// organization.
+    #[doc(hidden)]
+    pub fn app_viewer_of_for_test(self: &Arc<Self>, device: &str, person: Principal) -> ViewerForTest {
+        ViewerForTest(Viewer::new(self, device, Some(Asker::Person(person))))
     }
 
     /// How long a view nobody shows waits before the app hears it's
@@ -199,19 +229,22 @@ pub(crate) struct Viewer {
     id: u64,
     /// The device the connection is from: a paired device's id, or "local".
     device: String,
+    /// Who asks on it; None for an agent's command, which drives nothing.
+    asker: Option<Asker>,
     factory: Weak<Factory>,
     receiver: tokio::sync::Mutex<mpsc::Receiver<Body>>,
 }
 
 impl Viewer {
-    /// For a connection from `device` (empty: this computer's, "local").
-    pub(crate) fn new(factory: &Arc<Factory>, device: &str) -> Viewer {
+    /// For a connection from `device` (empty: this computer's, "local"),
+    /// asking as `asker`.
+    pub(crate) fn new(factory: &Arc<Factory>, device: &str, asker: Option<Asker>) -> Viewer {
         let surfaces = &factory.apps.surfaces;
         let id = surfaces.next_viewer.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = mpsc::channel(VIEWER_QUEUE);
         surfaces.lock().viewers.insert(id, Slot { sender, stale: BTreeSet::new() });
         let device = if device.is_empty() { crate::remote::LOCAL_DEVICE.to_owned() } else { device.to_owned() };
-        Viewer { id, device, factory: Arc::downgrade(factory), receiver: tokio::sync::Mutex::new(receiver) }
+        Viewer { id, device, asker, factory: Arc::downgrade(factory), receiver: tokio::sync::Mutex::new(receiver) }
     }
 
     /// The next message for this connection: a change, or a fresh snapshot
@@ -286,6 +319,11 @@ async fn close_unseen(factory: Weak<Factory>, surfaces: Vec<String>) {
 }
 
 /// The app's host, when the app runs now.
+pub(crate) fn host_of(factory: &Factory, app: &str) -> Option<Arc<Host>> {
+    running(factory, app)
+}
+
+/// The app's host, when the app runs now.
 fn running(factory: &Factory, app: &str) -> Option<Arc<Host>> {
     let state = factory.apps.state();
     let running = state.apps.get(app).is_some_and(|runtime| runtime.running);
@@ -313,18 +351,33 @@ fn tell_closed(factory: &Arc<Factory>, app: &str, surface: &str) {
     });
 }
 
-/// Asks the app to open the surface, as its `epoch`'th opening.
+/// Asks the app to open the surface, as its `epoch`'th opening: a role
+/// app's driven by the person it belongs to, for reads only.
 fn open_in_app(factory: &Arc<Factory>, host: Arc<Host>, surface: &Surface) {
+    let driven = surface.owner.as_ref().map(|owner| {
+        org::drive(
+            factory,
+            Driver {
+                app: surface.app.clone(),
+                who: owner.who.clone(),
+                reads_only: true,
+                surface: Some(surface.id.clone()),
+                device: None,
+            },
+        )
+    });
     let ask = wire::ViewOpen {
         app_id: surface.app.clone(),
         view: surface.view.clone(),
         params: surface.app_params.clone(),
         surface: surface.id.clone(),
+        driven: driven.as_ref().map_or(0, |driven| driven.token),
     };
     let (weak, epoch) = (Arc::downgrade(factory), surface.epoch);
     tokio::spawn(async move {
         let (app, id) = (ask.app_id.clone(), ask.surface.clone());
         let answer = super::done_of(host.ask(HostBody::ViewOpen(ask), super::CALL_DEADLINE).await);
+        drop(driven);
         let Some(factory) = weak.upgrade() else { return };
         let name = name(&factory, &app);
         let tell = {
@@ -496,10 +549,22 @@ impl Factory {
             });
         }
         let (device, app_params) = device_of(&params, &device_key(self), &manifest.id);
+        // A role app's surface is the person's who opens it.
+        let owner = match &manifest.org {
+            None => None,
+            Some(_) => match viewer.asker.as_ref().and_then(|asker| crate::grants::principal_of(self, asker)) {
+                Some(who) => Some(Owner { grants: crate::grants::held_by(self, &who), who }),
+                None => {
+                    let (code, why) = crate::grants::not_granted();
+                    return error(code, why);
+                }
+            },
+        };
         let host = running(self, &manifest.id);
         let mut registry = self.apps.surfaces.lock();
-        let found =
-            registry.surfaces.values().find(|surface| surface.app == manifest.id && surface.view == spec.id && surface.params == params);
+        let found = registry.surfaces.values().find(|surface| {
+            surface.app == manifest.id && surface.view == spec.id && surface.params == params && surface.owner == owner
+        });
         let id = match found {
             Some(surface) => surface.id.clone(),
             None => {
@@ -526,6 +591,7 @@ impl Factory {
                     epoch: 1,
                     unseen: None,
                     window: (Instant::now(), 0),
+                    owner,
                 };
                 if let Some(host) = host {
                     open_in_app(self, host, &surface);
@@ -541,7 +607,11 @@ impl Factory {
         let surface = registry.surfaces.get_mut(&id).expect("just found or made");
         surface.viewers.insert(viewer.id);
         surface.unseen = None;
-        Body::AppSurface(surface.info())
+        let info = surface.info();
+        drop(registry);
+        // Its checklists' changes are watched while it's open (Work Board).
+        super::board::watch(self);
+        Body::AppSurface(info)
     }
 
     /// CloseAppView: this connection no longer shows the surface.
@@ -568,29 +638,88 @@ impl Factory {
         Body::Ack(v1::Ack {})
     }
 
-    /// AppViewAction: checked against the surface, then handed to the app.
-    pub(crate) fn app_view_action(self: &Arc<Self>, request: &v1::AppViewAction) -> Body {
-        let app = {
+    /// AppViewAction: checked against the surface, then handed to the app;
+    /// a role app's, only from the person it belongs to, who drives it.
+    pub(crate) fn app_view_action(self: &Arc<Self>, viewer: &Viewer, request: &v1::AppViewAction) -> Body {
+        let gone = || error(v1::ErrorCode::NotFound, "That view isn't open now. Open it again.");
+        let (app, owner) = {
             let registry = self.apps.surfaces.lock();
             let Some(surface) = registry.surfaces.get(&request.surface_id).filter(|surface| surface.state == State::Open) else {
-                return error(v1::ErrorCode::NotFound, "That view isn't open now. Open it again.");
+                return gone();
             };
             if let Err(invalid) = surface.content.check_renderer(&surface.id, &request.message) {
                 return error(v1::ErrorCode::InvalidRequest, invalid.to_string());
             }
-            surface.app.clone()
+            // Actions named with `$` are Claktory's own (`super::board::CHANGED`):
+            // no device sends one.
+            if host_only(&request.message) {
+                return error(v1::ErrorCode::InvalidRequest, "Only Claktory can do that.");
+            }
+            (surface.app.clone(), surface.owner.clone())
+        };
+        let driven = match owner {
+            None => None,
+            Some(owner) => {
+                let asking = viewer.asker.as_ref().and_then(|asker| crate::grants::principal_of(self, asker));
+                if asking.as_ref() != Some(&owner.who) {
+                    return gone();
+                }
+                let device = Some((viewer.device.clone(), String::new()));
+                let driver = Driver { app: app.clone(), who: owner.who, reads_only: false, surface: None, device };
+                Some(org::drive(self, driver))
+            }
         };
         let Some(host) = running(self, &app) else {
             return error(v1::ErrorCode::NotFound, not_running(&name(self, &app)));
         };
-        let action = wire::ViewAction { app_id: app, surface: request.surface_id.clone(), message: request.message.clone() };
+        let action = wire::ViewAction {
+            app_id: app,
+            surface: request.surface_id.clone(),
+            message: request.message.clone(),
+            driven: driven.as_ref().map_or(0, |driven| driven.token),
+        };
         tokio::spawn(async move {
-            if let Err(problem) = super::done_of(host.ask(HostBody::ViewAction(action), super::CALL_DEADLINE).await) {
+            let answer = super::done_of(host.ask(HostBody::ViewAction(action), super::CALL_DEADLINE).await);
+            drop(driven);
+            if let Err(problem) = answer {
                 tracing::info!(%problem, "an app didn't take a view's action");
             }
         });
         Body::Ack(v1::Ack {})
     }
+}
+
+/// Whether a renderer message is an action only Claktory sends: its name
+/// starts with `$`.
+fn host_only(message: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(message)
+        .ok()
+        .and_then(|message| message.get("action").and_then(|action| action.get("name")).and_then(|name| name.as_str()).map(str::to_owned))
+        .is_some_and(|name| name.trim_start().starts_with('$'))
+}
+
+/// The surfaces open or opening now that someone shows: (surface, app).
+pub(crate) fn open_of(factory: &Factory) -> Vec<(String, String)> {
+    let registry = factory.apps.surfaces.lock();
+    registry
+        .surfaces
+        .values()
+        .filter(|surface| matches!(surface.state, State::Open | State::Opening) && !surface.viewers.is_empty())
+        .map(|surface| (surface.id.clone(), surface.app.clone()))
+        .collect()
+}
+
+/// Hands the app's open surface a message of Claktory's own, as a view
+/// action (`super::board::CHANGED`); one no longer open gets nothing.
+pub(crate) fn notify(factory: &Arc<Factory>, app: &str, surface: &str, message: &str) {
+    let open = factory.apps.surfaces.lock().surfaces.get(surface).is_some_and(|found| found.app == app && found.state == State::Open);
+    let Some(host) = running(factory, app).filter(|_| open) else { return };
+    let action = wire::ViewAction { app_id: app.to_owned(), surface: surface.to_owned(), message: message.to_owned(), driven: 0 };
+    tokio::spawn(async move {
+        if let Err(problem) = super::done_of(host.ask(HostBody::ViewAction(action), super::CALL_DEADLINE).await) {
+            tracing::info!(%problem, "an app didn't take Claktory's notice");
+        }
+    });
 }
 
 // ---- From the app and the apps' lifecycle ----
@@ -603,6 +732,21 @@ pub(crate) fn push(factory: &Arc<Factory>, pushed: &wire::PushView) -> Result<()
     let Some(surface) = registry.surfaces.get_mut(&pushed.surface).filter(|surface| surface.app == pushed.app_id && surface.live()) else {
         return Err(format!("The surface \"{}\" isn't open.", pushed.surface));
     };
+    // In a call someone drives, only their own surfaces: a document that
+    // changed, the one it changed for alone. A surface that's one person's
+    // takes nothing from a call no one drives (start, a timer, a view
+    // closing), so nothing kept for one person reaches another's.
+    let driver = org::driver(factory, pushed.driven).filter(|driver| driver.app == pushed.app_id);
+    let theirs = match &driver {
+        Some(driver) => match &driver.surface {
+            Some(only) => *only == surface.id,
+            None => surface.owner.as_ref().is_none_or(|owner| owner.who == driver.who),
+        },
+        None => surface.owner.is_none(),
+    };
+    if !theirs {
+        return Err(format!("The surface \"{}\" isn't open for whoever this is for.", pushed.surface));
+    }
     let now = Instant::now();
     if now.duration_since(surface.window.0) >= Duration::from_secs(1) {
         surface.window = (now, 0);
@@ -712,6 +856,55 @@ pub(crate) fn app_uninstalled(factory: &Factory, app: &str) {
     let name = name(factory, app);
     for id in ids {
         registry.end(&id, State::Closed, format!("The {name} app was uninstalled."));
+    }
+}
+
+/// The app whose surface `surface` is.
+pub(crate) fn app_of(factory: &Factory, surface: &str) -> Option<String> {
+    factory.apps.surfaces.lock().surfaces.get(surface).map(|surface| surface.app.clone())
+}
+
+/// The open surfaces of apps that hold a role, someone showing them: their
+/// app, id and whose they are.
+pub(crate) fn owned(factory: &Factory) -> Vec<(String, String, Principal)> {
+    let registry = factory.apps.surfaces.lock();
+    registry
+        .surfaces
+        .values()
+        .filter(|surface| surface.state == State::Open && !surface.viewers.is_empty())
+        .filter_map(|surface| Some((surface.app.clone(), surface.id.clone(), surface.owner.as_ref()?.who.clone())))
+        .collect()
+}
+
+/// Closes each role app's surface whose person's grants changed since it
+/// opened, whenever the grants in force change: it's opened again under
+/// the grants they hold now.
+pub(crate) async fn follow_grants(factory: Weak<Factory>) {
+    let Some(mut changed) = factory.upgrade().map(|factory| crate::grants::watch(&factory)) else { return };
+    while changed.changed().await.is_ok() {
+        let Some(factory) = factory.upgrade() else { return };
+        let owned: Vec<(String, Principal, Vec<crate::grants::Grant>)> = {
+            let registry = factory.apps.surfaces.lock();
+            registry
+                .surfaces
+                .values()
+                .filter_map(|surface| surface.owner.as_ref().map(|owner| (surface.id.clone(), owner.who.clone(), owner.grants.clone())))
+                .collect()
+        };
+        for (id, who, grants) in owned {
+            if crate::grants::held_by(&factory, &who) == grants {
+                continue;
+            }
+            let ended = {
+                let mut registry = factory.apps.surfaces.lock();
+                let app = registry.surfaces.get(&id).map(|surface| surface.app.clone());
+                let live = registry.end(&id, State::Closed, "What you have access to changed. Open this again.".to_owned());
+                app.filter(|_| live)
+            };
+            if let Some(app) = ended {
+                tell_closed(&factory, &app, &id);
+            }
+        }
     }
 }
 

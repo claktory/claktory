@@ -977,9 +977,11 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
+ "hpke-rs",
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -987,6 +989,7 @@ name = "claktory-lookup"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "claktory-link",
  "iroh",
  "iroh-dns",
  "n0-future",
@@ -1029,6 +1032,9 @@ dependencies = [
  "aws-lc-rs",
  "axum",
  "base64 0.23.1",
+ "claktory-link",
+ "claktory-lookup",
+ "ed25519-dalek",
  "factory-agent",
  "factory-protocol",
  "factoryd",
@@ -1041,11 +1047,14 @@ dependencies = [
  "prost-reflect",
  "protox",
  "regex",
+ "reqwest 0.12.28",
  "serde_json",
  "sha2 0.11.1",
+ "tempfile",
  "tokio",
  "tokio-tungstenite",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2225,6 +2234,8 @@ dependencies = [
  "sha2 0.11.1",
  "similar",
  "ssh-key",
+ "symphonia",
+ "symphonia-adapter-libopus",
  "sysinfo",
  "tar",
  "thiserror 2.0.21",
@@ -5100,6 +5111,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
+name = "opusic-sys"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c7b752cb64088a92cecccb3de3a6f23db8c237faa3ed2191f3ba4479af91532"
+dependencies = [
+ "cmake",
+ "pkg-config",
+]
+
+[[package]]
 name = "ordered-float"
 version = "2.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7184,6 +7205,7 @@ dependencies = [
  "symphonia-bundle-mp3",
  "symphonia-codec-aac",
  "symphonia-codec-adpcm",
+ "symphonia-codec-alac",
  "symphonia-codec-pcm",
  "symphonia-codec-vorbis",
  "symphonia-core",
@@ -7192,6 +7214,17 @@ dependencies = [
  "symphonia-format-ogg",
  "symphonia-format-riff",
  "symphonia-metadata",
+]
+
+[[package]]
+name = "symphonia-adapter-libopus"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6febe6f88f9a9483db7e5b72a2dad916d8f8eb588d18905a39c861319fc7fa1"
+dependencies = [
+ "log",
+ "opusic-sys",
+ "symphonia-core",
 ]
 
 [[package]]
@@ -7236,6 +7269,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "445932ecb0c59362fde9c082dd63a75380650c5077fdb8b80b8cac850442a74c"
 dependencies = [
  "log",
+ "symphonia-core",
+]
+
+[[package]]
+name = "symphonia-codec-alac"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "920a78f96f3cf62932d0c497959c0cc2100ef36b03c7ca1417b260f432a482d8"
+dependencies = [
+ "log",
+ "symphonia-common",
  "symphonia-core",
 ]
 
@@ -9284,6 +9328,7 @@ version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 dependencies = [
+ "serde",
  "zeroize_derive",
 ]
 

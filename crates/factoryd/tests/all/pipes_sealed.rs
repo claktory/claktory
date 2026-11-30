@@ -88,7 +88,7 @@ async fn a_pipes_liaison_is_refused_on_another_pipe_whoever_asks() {
     assert_eq!(pipe_of(&view, &launch).member_ids, ["bo"]);
 
     // Rivet letting it only send: refused, saying why.
-    let said = call(&mut client, &mut view, "rivet", "pipes_sender", r#"{"pipe": "Launch", "agent": "Freya", "send": true}"#).await;
+    let said = call(&mut client, &mut view, "rivet", "pipes_sender", r#"{"pipe": "Launch", "agent": "Freya", "send": true, "reason": "Notes."}"#).await;
     assert!(said.contains(HELD), "{said}");
     assert_eq!(pipe_of(&view, &launch).member_ids, ["bo"]);
 

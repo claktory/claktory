@@ -203,7 +203,10 @@ class Gate:
         self.adb("shell", "am force-stop " + PACKAGE)
         self.adb("shell", "pm clear " + PACKAGE)  # Fresh disposable dev fixture only; never during Doze.
         self.adb("shell", "am start -n " + PACKAGE + "/com.claktory.app.MainActivity")
-        self.ui(tap="Paste code instead")
+        self.ui(tap="Scan or paste a code")
+        # A phone with a camera opens on it, or on why it's asked for.
+        if self.ui_gate.matches(self.tree(), "Paste code instead"):
+            self.ui(tap="Paste code instead")
         # Canonical ASCII code: same token/endpoint/relay/hints, synthetic
         # display name only, avoiding adb's percent-escape interpretation.
         self.type(self.ui_gate.safe_code(pairing["code"], endpoint, False))

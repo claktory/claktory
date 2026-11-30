@@ -1,8 +1,9 @@
-//! The chart family of Claktory's A2UI catalog: Chart, Stat, Table, Map and
-//! Calendar, the kinds of value only they take (a query's answer, series, a
-//! spark, a Stat's color, a Table's columns, a Calendar's zone and tools),
-//! their rules across properties, and what a Calendar's rows open
-//! (`open_cells`). `a2ui.rs` checks everything else and asks here for these.
+//! The chart family of Claktory's A2UI catalog: Chart, Stat, Table, Map,
+//! Calendar and Groups, the kinds of value only they take (a query's answer,
+//! series, a spark, a Stat's color, a Table's columns, a Calendar's zone and
+//! tools, Groups' sections), their rules across properties, and what a
+//! Calendar's or a Groups panel's rows open (`open_cells`). `a2ui.rs`
+//! checks everything else and asks here for these.
 
 use std::collections::BTreeMap;
 
@@ -22,6 +23,10 @@ const MAX_THRESHOLDS: usize = 10;
 const MAX_TOOLS: usize = 8;
 /// A time zone's offset from UTC, in minutes: UTC-14:00 to UTC+14:00.
 const MAX_ZONE_MINUTES: i64 = 840;
+/// A Groups panel's most sections, and the most characters a section's
+/// title has.
+const MAX_GROUPS: usize = 12;
+const MAX_GROUP_TITLE: usize = 40;
 
 /// The charts' palette by name: the renderer gives each the
 /// theme's shade; "text" is the text's own color. Never a value.
@@ -72,6 +77,9 @@ pub(super) enum Kind {
     MacZone,
     /// A list of at most `MAX_TOOLS` components' ids.
     Tools,
+    /// A Groups panel's sections in order: [{value, title?}], 1 to
+    /// `MAX_GROUPS`, each value a string or a number, none empty or twice.
+    Groups,
 }
 
 const TIME_MAX: u64 = 8_640_000_000_000_000;
@@ -184,6 +192,27 @@ pub(super) fn catalog(component: &str) -> Option<Props> {
             ("action", super::Kind::Action, false),
             ("height", super::Kind::Chart(Kind::Range(240.0, 2000.0)), false),
         ],
+        // Records as cards in sections by `groupBy`'s value (a work board's
+        // statuses, a bugs table's severities), the rest each a column's
+        // name: a card's title, detail, badge and its tone (muted, signal or
+        // danger), and what it opens (`link`, as a Calendar row's `open`).
+        // Rows with one `nestBy` value go under one head card, titled and
+        // opened by `nestTitle` and `nestLink`.
+        "Groups" => &[
+            ("data", TABLE, true),
+            ("groupBy", Text, true),
+            ("groups", super::Kind::Chart(Kind::Groups), false),
+            ("title", Text, false),
+            ("detail", Text, false),
+            ("badge", Text, false),
+            ("badgeTone", Text, false),
+            ("link", Text, false),
+            ("nestBy", Text, false),
+            ("nestTitle", Text, false),
+            ("nestLink", Text, false),
+            ("label", DynString, false),
+            ("height", super::Kind::Chart(Kind::Range(120.0, 2000.0)), false),
+        ],
         _ => return None,
     })
 }
@@ -193,7 +222,7 @@ pub(super) fn catalog(component: &str) -> Option<Props> {
 /// Charts app may set for a newer catalog than this one, after a roll-back
 /// say. What's left out never reaches a device; known keys are still checked.
 pub(super) fn lenient(component: &str) -> bool {
-    matches!(component, "Chart" | "Stat" | "Row" | "Map" | "Table" | "Calendar")
+    matches!(component, "Chart" | "Stat" | "Row" | "Map" | "Table" | "Calendar" | "Groups")
 }
 
 /// Rules across a component's properties, once each property is checked on
@@ -324,6 +353,39 @@ pub(super) fn check(kind: Kind, value: &Value, at: &str) -> Result<(), Invalid> 
                 Some(_) => Err(invalid(format!("{at}/name"), "a zone's name is a line of at most 64 characters")),
             }
         }
+        Kind::Groups => {
+            let wrong = || invalid(at, format!("groups are a list of 1 to {MAX_GROUPS} {{value, title?}}"));
+            let Value::Array(groups) = value else { return Err(wrong()) };
+            if groups.is_empty() || groups.len() > MAX_GROUPS {
+                return Err(wrong());
+            }
+            let mut seen = Vec::new();
+            for (index, group) in groups.iter().enumerate() {
+                let here = format!("{at}/{index}");
+                let Value::Object(group) = group else { return Err(invalid(&here, "a group is {value, title?}")) };
+                only(group, &here, &["value", "title"])?;
+                let value = match group.get("value") {
+                    Some(Value::String(text)) if !text.trim().is_empty() => text.trim().to_owned(),
+                    Some(Value::Number(number)) => number.to_string(),
+                    _ => return Err(invalid(format!("{here}/value"), "a group's value is a string or a number")),
+                };
+                if seen.contains(&value) {
+                    return Err(invalid(format!("{here}/value"), format!("the group {value} is listed twice")));
+                }
+                seen.push(value);
+                match group.get("title") {
+                    None => {}
+                    Some(Value::String(title)) if title.chars().count() <= MAX_GROUP_TITLE && !title.chars().any(char::is_control) => {}
+                    Some(_) => {
+                        return Err(invalid(
+                            format!("{here}/title"),
+                            format!("a group's title is a line of at most {MAX_GROUP_TITLE} characters"),
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
         Kind::Tools => match value {
             Value::Array(ids) if ids.len() <= MAX_TOOLS => {
                 ids.iter().enumerate().try_for_each(|(index, id)| super::check(super::Kind::Id, id, &format!("{at}/{index}")))
@@ -333,17 +395,23 @@ pub(super) fn check(kind: Kind, value: &Value, at: &str) -> Result<(), Invalid> 
     }
 }
 
-/// Checks what every Calendar's rows open, wherever the rows are (in the
-/// component, or in `data` where it's bound): each `open` cell is null,
-/// "agent:<id>", "item:<agent>:<n>", "monitor:<agent>:m<n>" (or a bare
-/// <n>) or "task:<agent>:<task id>", ids being letters, digits, _ and -
-/// up to 64; anything else refuses the message. A cell naming an agent
-/// that's gone stays as it is, so a device can say the agent was deleted.
+/// Checks what every Calendar's and Groups panel's rows open, wherever the
+/// rows are (in the component, or in `data` where it's bound): a Calendar's
+/// `open` column, a Groups panel's columns its `link` and `nestLink` name.
+/// Each such cell is null, "agent:<id>", "item:<agent>:<n>",
+/// "monitor:<agent>:m<n>" (or a bare <n>) or "task:<agent>:<task id>", ids
+/// being letters, digits, _ and - up to 64; anything else refuses the
+/// message. A cell naming an agent that's gone stays as it is, so a device
+/// can say the agent was deleted.
 pub(super) fn open_cells(components: &BTreeMap<String, Value>, data: &Value) -> Result<(), Invalid> {
     for (id, component) in components {
-        if component.get("component").and_then(Value::as_str) != Some("Calendar") {
-            continue;
-        }
+        let name = component.get("component").and_then(Value::as_str);
+        let opening: Vec<&str> = match name {
+            Some("Calendar") => vec!["open"],
+            Some("Groups") => ["link", "nestLink"].iter().filter_map(|key| component.get(*key).and_then(Value::as_str)).collect(),
+            _ => continue,
+        };
+        let name = name.expect("matched");
         let table = match component.pointer("/data/@path").and_then(Value::as_str) {
             Some(path) => data.pointer(path),
             None => component.get("data"),
@@ -351,24 +419,26 @@ pub(super) fn open_cells(components: &BTreeMap<String, Value>, data: &Value) -> 
         let Some(Value::Object(table)) = table else { continue };
         let Some(columns) = table.get("columns").and_then(Value::as_array) else { continue };
         if let Some(twice) = columns.iter().enumerate().find_map(|(at, name)| columns[..at].contains(name).then_some(name)) {
-            return Err(invalid("", format!("Calendar \"{id}\"'s rows name the column {twice} twice")));
+            return Err(invalid("", format!("{name} \"{id}\"'s rows name the column {twice} twice")));
         }
-        let Some(open) = columns.iter().position(|name| name == "open") else { continue };
         let Some(Value::Array(rows)) = table.get("rows") else { continue };
-        for (index, row) in rows.iter().enumerate() {
-            let Some(cell) = row.as_array().and_then(|cells| cells.get(open)) else { continue };
-            let shaped = match cell {
-                Value::Null => true,
-                Value::String(target) => open_agent(target).is_some(),
-                _ => false,
-            };
-            if !shaped {
-                return Err(invalid(
-                    "",
-                    format!(
-                        "Calendar \"{id}\"'s row {index} opens {cell}, which isn't agent:<id>, item:<agent>:<n>, monitor:<agent>:m<n> or task:<agent>:<task id>"
-                    ),
-                ));
+        for column in opening {
+            let Some(open) = columns.iter().position(|name| name == column) else { continue };
+            for (index, row) in rows.iter().enumerate() {
+                let Some(cell) = row.as_array().and_then(|cells| cells.get(open)) else { continue };
+                let shaped = match cell {
+                    Value::Null => true,
+                    Value::String(target) => open_agent(target).is_some(),
+                    _ => false,
+                };
+                if !shaped {
+                    return Err(invalid(
+                        "",
+                        format!(
+                            "{name} \"{id}\"'s row {index} opens {cell}, which isn't agent:<id>, item:<agent>:<n>, monitor:<agent>:m<n> or task:<agent>:<task id>"
+                        ),
+                    ));
+                }
             }
         }
     }
@@ -724,6 +794,80 @@ mod tests {
             assert!(error.contains("twice"), "{wrong}: {error}");
             assert_eq!(content.snapshot(S), before);
         }
+    }
+
+    /// A Groups panel: its sections and columns, and what its cards open
+    /// checked as a Calendar row's, in `link` and `nestLink`'s columns.
+    #[test]
+    fn a_groups_panel_takes_its_sections_and_columns_and_opens_only_known_places() {
+        let mut content = created();
+        let bugs = json!({"columns": ["title", "severity", "owner", "open", "under", "under_open"], "rows": [
+            ["Crash on start", "critical", "lea", "item:lea:12", "", null],
+            ["Typo", 3, "bo", null, "qa", "item:qa:4"],
+        ]});
+        let good = json!({"version": "1.0", "updateComponents": {"surfaceId": S, "components": [
+            {"id": "board", "component": "Groups", "data": {"@path": "/bugs"}, "groupBy": "severity",
+             "groups": [{"value": "critical", "title": "Critical"}, {"value": 3, "title": "Low"}, {"value": "high"}],
+             "title": "title", "detail": "owner", "badge": "owner", "badgeTone": "tone", "link": "open",
+             "nestBy": "under", "nestTitle": "under", "nestLink": "under_open", "label": {"@path": "/label"}, "height": 2000},
+            {"id": "plain", "component": "Groups", "data": bugs, "groupBy": "owner"},
+        ]}});
+        assert!(matches!(apply(&mut content, good), Ok(Applied::Changed(_))));
+        let component = |component: Value| json!({"version": "1.0", "updateComponents": {"surfaceId": S, "components": [component]}});
+        let groups = |extra: Value| {
+            let mut groups = json!({"id": "g", "component": "Groups", "data": bugs, "groupBy": "severity"});
+            groups.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            component(groups)
+        };
+        for (wrong, why) in [
+            (component(json!({"id": "g", "component": "Groups", "data": bugs})), "Groups needs groupBy"),
+            (component(json!({"id": "g", "component": "Groups", "groupBy": "x"})), "Groups needs data"),
+            (groups(json!({"groupBy": {"@path": "/by"}})), "this is a string"),
+            (groups(json!({"groups": []})), "1 to 12"),
+            (groups(json!({"groups": (0..13).map(|n| json!({"value": n})).collect::<Vec<_>>()})), "1 to 12"),
+            (groups(json!({"groups": [{"value": "a"}, {"value": " a "}]})), "listed twice"),
+            (groups(json!({"groups": [{"value": ""}]})), "a string or a number"),
+            (groups(json!({"groups": [{"value": true}]})), "a string or a number"),
+            (groups(json!({"groups": [{"value": "a", "title": "x".repeat(41)}]})), "at most 40 characters"),
+            (groups(json!({"groups": [{"value": "a", "title": "a\nb"}]})), "at most 40 characters"),
+            (groups(json!({"groups": [{"value": "a", "color": "red"}]})), "isn't allowed here"),
+            (groups(json!({"groups": {"@path": "/g"}})), "1 to 12"),
+            (groups(json!({"link": 3})), "this is a string"),
+            (groups(json!({"height": 119})), "from 120 to 2000"),
+            (groups(json!({"@open": "x"})), "has no property \"@open\""),
+        ] {
+            let before = content.snapshot(S);
+            let error = apply(&mut content, wrong.clone()).unwrap_err();
+            assert!(error.contains(why), "{wrong}: {error}");
+            assert_eq!(content.snapshot(S), before, "{wrong} changed nothing");
+        }
+        // A newer catalog's settings on Groups are left out, as on a Chart.
+        let Ok(Applied::Changed(sent)) = apply(&mut content, groups(json!({"swimlanes": true}))) else { panic!("applied") };
+        assert!(!sent.contains("swimlanes"));
+
+        // What a card or a head card opens: the four shapes, bound or
+        // literal, in the columns link and nestLink name; others unchecked.
+        let rows = |open: Value, under: Value| json!({"columns": ["title", "s", "open", "under_open", "note"], "rows": [["a", "x", open, under, "https://example.com"]]});
+        let board = |data: Value| {
+            component(json!({"id": "g", "component": "Groups", "data": data, "groupBy": "s", "link": "open", "nestLink": "under_open"}))
+        };
+        assert!(apply(&mut content, board(rows(json!("item:gone:4"), json!("task:lea:task-1")))).is_ok());
+        for (open, under) in
+            [(json!("https://example.com"), json!(null)), (json!(null), json!("file:/etc/passwd")), (json!(4), json!(null))]
+        {
+            let before = content.snapshot(S);
+            let error = apply(&mut content, board(rows(open.clone(), under.clone()))).unwrap_err();
+            assert!(error.contains("Groups \"g\"'s row 0 opens") && error.contains("isn't agent:<id>"), "{open} {under}: {error}");
+            assert_eq!(content.snapshot(S), before);
+        }
+        let mut model = super::super::Content::default();
+        let create = json!({"version": "1.0", "createSurface": {"surfaceId": S, "components": [
+            {"id": "root", "component": "Groups", "data": {"@path": "/rows"}, "groupBy": "s", "link": "open"},
+        ], "dataModel": {"rows": rows(json!("agent:lea"), json!("anything"))}}});
+        assert_eq!(model.apply(S, &create.to_string()), Ok(Applied::Created), "nestLink unnamed: under_open is plain words");
+        let update =
+            json!({"version": "1.0", "updateDataModel": {"surfaceId": S, "path": "/rows", "value": rows(json!("item:lea"), json!(null))}});
+        assert!(model.apply(S, &update.to_string()).unwrap_err().to_string().contains("Groups \"root\"'s row 0 opens"));
     }
 
     #[test]

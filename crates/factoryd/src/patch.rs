@@ -1173,7 +1173,7 @@ mod tests {
         let entry = |kind: v1::entry::Kind| -> Bytes {
             let entry = v1::Entry { seq: 7, kind: Some(kind), ..Default::default() };
             let update = v1::EntryUpdate { agent_id: "sam".into(), entry: Some(entry) };
-            ServerMessage { body: Some(Body::Entry(update)), ..Default::default() }.encode_to_vec().into()
+            ServerMessage { body: Some(Body::Entry(Box::new(update))), ..Default::default() }.encode_to_vec().into()
         };
         let reply = entry(v1::entry::Kind::Assistant(v1::AssistantText::default()));
         assert_eq!(sent.frames_at(reply.clone(), at(200)), vec![reply]);
@@ -1198,7 +1198,7 @@ mod tests {
             chat_id: "c".into(),
             entry: Some(v1::Entry { kind: Some(v1::entry::Kind::User(v1::UserText::default())), ..Default::default() }),
         };
-        let chat: Bytes = ServerMessage { body: Some(Body::ChatEntry(chat)), ..Default::default() }.encode_to_vec().into();
+        let chat: Bytes = ServerMessage { body: Some(Body::ChatEntry(Box::new(chat))), ..Default::default() }.encode_to_vec().into();
         assert_eq!(sent.frames_at(chat, at(600)).len(), 2);
     }
 
@@ -1236,7 +1236,7 @@ mod tests {
         // Anything else too, but a Workspace goes its own way.
         assert_eq!(deltas.offer(frame(&workspace()), at(170)), [None, Some(frame(&workspace()))]);
         let entry: Bytes =
-            ServerMessage { body: Some(Body::Entry(v1::EntryUpdate::default())), ..Default::default() }.encode_to_vec().into();
+            ServerMessage { body: Some(Body::Entry(Box::default())), ..Default::default() }.encode_to_vec().into();
         let [held, now] = deltas.offer(entry.clone(), at(180));
         assert_eq!((text(&held.unwrap()), now), ((6, "Next".into(), "r6".into()), Some(entry)));
         // A while after the last: at once again.

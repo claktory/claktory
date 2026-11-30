@@ -9,6 +9,7 @@ import 'package:factory_app/pipes.dart' show PipeView;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/scope.dart';
 import 'package:factory_app/settings_view.dart';
+import 'package:factory_app/mobile/drawer_search.dart' show PhoneSearchResults;
 import 'package:factory_app/sidebar.dart';
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter/foundation.dart';
@@ -203,17 +204,17 @@ void main() {
     await tester.enterText(search.first, 'coord');
     await pumpFrames(tester);
     expect(find.byType(Sidebar), findsNothing);
-    expect(find.byType(SidebarSearch), findsOneWidget);
+    expect(find.byType(PhoneSearchResults), findsOneWidget);
     expect(
       find.descendant(
-        of: find.byType(SidebarSearch),
+        of: find.byType(PhoneSearchResults),
         matching: find.text('Mike'),
       ),
       findsOneWidget,
     );
     expect(
       find.descendant(
-        of: find.byType(SidebarSearch),
+        of: find.byType(PhoneSearchResults),
         matching: find.text('Rivet'),
       ),
       findsNothing,

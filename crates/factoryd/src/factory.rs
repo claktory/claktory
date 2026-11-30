@@ -232,6 +232,10 @@ pub enum RequestError {
     /// (`crate::computers`).
     #[error("{0}")]
     Computer(String),
+    /// What the organization this Claktory belongs to doesn't allow here,
+    /// and why (`crate::feed::settings`).
+    #[error("{0}")]
+    Organization(String),
 }
 
 impl RequestError {
@@ -294,7 +298,8 @@ impl RequestError {
             | RequestError::TooLong { .. }
             | RequestError::Find(_)
             | RequestError::Wait(_)
-            | RequestError::Computer(_) => v1::ErrorCode::InvalidRequest,
+            | RequestError::Computer(_)
+            | RequestError::Organization(_) => v1::ErrorCode::InvalidRequest,
             RequestError::Unreachable(_) => v1::ErrorCode::Unreachable,
             RequestError::Account(code, _) => *code,
             RequestError::Io(_) | RequestError::Json(_) | RequestError::Db(_) | RequestError::Transcript(_) | RequestError::Provider(_) => {
@@ -360,7 +365,8 @@ pub struct Snapshot {
     /// The explorers of the projects whose files are open, the focused
     /// project's last.
     pub explorers: Vec<v1::Explorer>,
-    pub view: Option<v1::ExtensionView>,
+    /// What each panel shown shows (`crate::panels`).
+    pub views: Vec<v1::ExtensionView>,
     pub queued: Option<v1::QueuedMessages>,
     /// The chat shown, if one: its conversation and queue.
     pub chat: Option<(v1::ChatTranscript, v1::ChatQueuedMessages)>,
@@ -431,6 +437,9 @@ pub struct Factory {
     /// The least a wait for such a provider lasts, doubling with each in a
     /// row (`crate::waits`); tests make it shorter.
     pub(crate) provider_wait_ms: std::sync::atomic::AtomicU64,
+    /// Bumped when any checklist, or a request about an item, changes
+    /// (Workspace.checklists_revision): the app reads a team's again.
+    checklists_revision: std::sync::atomic::AtomicU64,
     /// The accounts a usage reset is being used on now (`crate::usage`).
     pub(crate) resetting: Mutex<std::collections::HashSet<crate::usage::AccountKey>>,
     /// The Monitors extension's scheduler.
@@ -534,6 +543,8 @@ pub struct Factory {
     /// The revisions of the conversation shown, to resume it on reconnect
     /// (#413).
     pub(crate) transcript_log: crate::transcript::resume::Log,
+    /// What the person's app is sent of models' text as it streams.
+    pub(crate) person_streams: crate::transcript::person::Streams,
     /// Keeping the Mac awake while agents work (P1).
     pub(crate) keep_awake: crate::keep_awake::KeepAwake,
     /// Since when Claktory's own requests have waited (`crate::since`).
@@ -612,8 +623,11 @@ pub(crate) struct Inner {
     /// The explorers of the projects whose files are open, by project id,
     /// as last sent.
     pub(crate) explorers: BTreeMap<String, v1::Explorer>,
-    /// The open extension panel's view as last sent.
-    pub(crate) view: Option<v1::ExtensionView>,
+    /// What each panel shown shows, as last sent (`crate::panels`).
+    pub(crate) views: Vec<v1::ExtensionView>,
+    /// The panels devices view as pages (ViewPanel): by connection, its
+    /// agent and extension.
+    pub(crate) viewing: Vec<(u64, String, String)>,
     /// Background tasks being stopped, by (agent, task): who stopped them
     /// (see `extensions::tasks`).
     pub(crate) stopping: HashMap<(String, String), String>,
@@ -738,6 +752,7 @@ pub(crate) struct Runtime {
     pub(crate) abort: Option<AbortHandle>,
     /// The run in progress in the store.
     pub(crate) run: Option<i64>,
+    pub(crate) cross_reads: crate::computers::route::ReadTraffic,
     /// Messages handed to the agent that its saved conversation doesn't hold
     /// yet, oldest first, with their run. They count as delivered once saved,
     /// so a Factory that stops before then gives them to the agent again.
@@ -877,6 +892,26 @@ impl Factory {
     }
 
     pub async fn open(home: Home, models: Arc<dyn Models>) -> Result<Arc<Factory>, OpenError> {
+        Self::open_with(
+            home,
+            models,
+            #[cfg(feature = "test-hooks")]
+            false,
+        )
+        .await
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn open_with_loopback_tunnel_for_tests(home: Home, models: Arc<dyn Models>) -> Result<Arc<Factory>, OpenError> {
+        Self::open_with(home, models, true).await
+    }
+
+    async fn open_with(
+        home: Home,
+        models: Arc<dyn Models>,
+        #[cfg(feature = "test-hooks")] remote_loopback_only: bool,
+    ) -> Result<Arc<Factory>, OpenError> {
         tokio::fs::create_dir_all(home.workspace()).await?;
         // Only this user may open the home, and the loopback port wants the
         // tool token from the first client on.
@@ -975,7 +1010,8 @@ impl Factory {
             update_restart: None,
             last_update,
             explorers: BTreeMap::new(),
-            view: None,
+            views: Vec::new(),
+            viewing: Vec::new(),
             stopping: HashMap::new(),
             model_why: HashMap::new(),
             agents: HashMap::new(),
@@ -984,11 +1020,15 @@ impl Factory {
         let presences = crate::characters::presences(&store.db())?;
         let viewer = crate::extensions::viewer::State::load(&store);
         let web = crate::extensions::web::State::new(&home);
-        let remote = crate::remote::State::new(&home);
+        let remote = crate::remote::State::new(
+            &home,
+            #[cfg(feature = "test-hooks")]
+            remote_loopback_only,
+        );
         let key_color = crate::remote::key_color(&home);
         let key_seed = crate::remote::key_seed(&home);
         let vault = crate::vault::Vault::open_or_make(home.root().join("vault"));
-        let (hidden, partial) = hidden(&vault, Vec::new()).unwrap_or_else(|error| {
+        let (hidden, partial) = hidden(&vault, crate::vault::signins::hidden(&vault, &home.auth_path())).unwrap_or_else(|error| {
             tracing::error!(%error, "could not read the vault's values to hide them");
             (Vec::new(), true)
         });
@@ -1029,6 +1069,7 @@ impl Factory {
             network_give_up_ms: std::sync::atomic::AtomicI64::new(crate::waits::NETWORK_GIVE_UP_MS),
             provider_give_up_ms: std::sync::atomic::AtomicI64::new(crate::waits::PROVIDER_GIVE_UP_MS),
             provider_wait_ms: std::sync::atomic::AtomicU64::new(crate::waits::PROVIDER_LEAST_MS),
+            checklists_revision: std::sync::atomic::AtomicU64::new(1),
             resetting: Mutex::default(),
             monitors: crate::extensions::monitors::State::default(),
             web,
@@ -1074,6 +1115,7 @@ impl Factory {
             usage_switches,
             resumes: Arc::default(),
             transcript_log: crate::transcript::resume::Log::default(),
+            person_streams: crate::transcript::person::Streams::default(),
             keep_awake,
             since,
             command_runs: crate::command_cards::Runs::default(),
@@ -1117,15 +1159,18 @@ impl Factory {
         factory.watch_trial();
         factory.note_update_done();
         factory.refresh_explorer().await;
-        {
-            let mut inner = factory.lock();
-            inner.view = factory.current_view(&inner);
-        }
+        // Panels kept open before panels as windows become panes, once.
+        crate::panels::migrate(&factory);
+        crate::panels::refresh_all(&factory, &mut factory.lock());
         if let Err(error) = factory.resume() {
             tracing::error!(%error, "could not resume what agents were doing");
         }
         // Commands a card ran when Claktory last stopped: stopped, never run again.
         crate::command_cards::recover(&factory);
+        // An update an agent asked for: its asker hears how it went.
+        crate::update::requests::after_start(&factory);
+        // A provider request approved when Claktory stopped: its asker hears.
+        crate::provider_requests::after_start(&factory);
         crate::errands::retire_browser_control(&factory).await;
         crate::errands::recover(&factory);
         // Each agent browses in its own Claktory's browser, once it's on here.
@@ -1162,6 +1207,7 @@ impl Factory {
         tokio::spawn(crate::onboarding::recovery_key_day(Arc::downgrade(&factory)));
         tokio::spawn(crate::extensions::resources::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::extensions::tree::caches::monitor(Arc::downgrade(&factory)));
+        tokio::spawn(crate::trees::queue::resume(Arc::downgrade(&factory)));
         tokio::spawn(crate::idle::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::vault::requests::monitor(Arc::downgrade(&factory)));
         tokio::spawn(crate::user_apps::dms::watch::monitor(Arc::downgrade(&factory)));
@@ -1335,7 +1381,7 @@ impl Factory {
                 None => (None, String::new()),
                 Some(id) => match self.resumed(&inner, id, held) {
                     Some((resumed, revision)) => (Some(resumed), revision),
-                    None => match transcript_of(&inner, id) {
+                    None => match transcript_of(self, &inner, id) {
                         Some(page) => (Some(page), self.transcript_log.now(id)),
                         // An unreadable transcript mustn't keep clients out; show why it's missing.
                         None => (Some(unreadable(id, problem.as_ref())), String::new()),
@@ -1348,7 +1394,7 @@ impl Factory {
                 transcript,
                 transcript_revision,
                 explorers: self.explorers(&inner),
-                view: inner.view.clone(),
+                views: inner.views.clone(),
                 // A client starts out with nothing queued.
                 queued: self.queued_of(&inner).filter(|queued| !queued.messages.is_empty()),
                 chat: crate::chats::shown(self, &inner),
@@ -1399,6 +1445,8 @@ impl Factory {
                     folders: Vec::new(),
                     archived: false,
                     brief: String::new(),
+                    land_check: String::new(),
+                    land_check_minutes: 0,
                     other: Default::default(),
                 });
                 Ok(path)
@@ -1416,7 +1464,7 @@ impl Factory {
     /// sets its brief. UpdateProject: `before` moves it in the sidebar's
     /// order, before that project, or last with "".
     pub async fn update_project(&self, request: &v1::UpdateProject) -> Result<(), RequestError> {
-        let v1::UpdateProject { project_id: id, name, archived, before_id: before, brief } = request;
+        let v1::UpdateProject { project_id: id, name, archived, before_id: before, brief, land_check, land_check_minutes } = request;
         self.edit_config(|config| {
             if config.project(id).is_none() {
                 return Err(RequestError::UnknownProject(id.to_owned()));
@@ -1435,6 +1483,12 @@ impl Factory {
             }
             if let Some(brief) = brief {
                 project.brief = brief.trim().to_owned();
+            }
+            if let Some(check) = land_check {
+                project.land_check = check.trim().to_owned();
+            }
+            if let Some(minutes) = land_check_minutes {
+                project.land_check_minutes = *minutes;
             }
             Ok(())
         })
@@ -1610,10 +1664,13 @@ impl Factory {
         crate::presentation::forget_agent(self, id)?;
         crate::pipes::start::forget(&self.store, id)?;
         crate::pipes::curator::forget(self, id)?;
+        crate::pipes::quarantine::forget(self, id);
         crate::extensions::agents::provenance::forget(&self.store, id)?;
         crate::user_apps::forget(self, id)?;
         crate::apps::access::forget(&self.store, id)?;
         crate::computers::requests::forget(&self.store, id)?;
+        crate::update::requests::forget(&self.store, id)?;
+        crate::provider_requests::forget(&self.store, id)?;
         crate::answered_on::forget(&self.store, id)?;
         self.watches.gone(&crate::watch::agent_key(id));
         self.usage_switches.forget(&self.store, id);
@@ -1688,6 +1745,7 @@ impl Factory {
             resource_alerts_to_admins,
             resource_alert_agents,
             signup_email,
+            open_filling_window,
         } = request;
         // The sidebar's sections, folded or open: the workspace's UI state
         // (#249), not settings, so a fold alone leaves config.json alone.
@@ -1740,7 +1798,8 @@ impl Factory {
             && default_fallback_model.is_none()
             && resource_alerts_to_admins.is_none()
             && resource_alert_agents.is_none()
-            && signup_email.is_none();
+            && signup_email.is_none()
+            && open_filling_window.is_none();
         if only_folds {
             return Ok(());
         }
@@ -1806,6 +1865,13 @@ impl Factory {
                     }
                 }
                 config.resources.alert_agents = ids;
+            }
+            // How each kind of window opens: the whole map, or none of it.
+            if let Some(chosen) = open_filling_window {
+                if let Some(kind) = chosen.kinds.keys().find(|kind| !crate::config::window_kind(kind)) {
+                    return Err(RequestError::Layout(crate::config::not_a_window_kind(kind)));
+                }
+                config.display.open_filling_window = chosen.kinds.into_iter().collect();
             }
             if let Some(name) = user_name {
                 let name = name.trim();
@@ -2108,11 +2174,10 @@ impl Factory {
         crate::chats::leave(self, &mut inner);
         // Opening the agent is seeing what it did.
         inner.state.unseen.remove(id);
-        let view = self.current_view(&inner);
-        self.set_view(&mut inner, view);
+        crate::panels::refresh_all(self, &mut inner);
         // Workspace first: clients learn the selection, then receive its transcript.
         self.broadcast_workspace(&inner);
-        if let Some(transcript) = transcript_of(&inner, id) {
+        if let Some(transcript) = transcript_of(self, &inner, id) {
             self.send_transcript(&inner, transcript);
         }
         self.store.save_state(&inner.state)?;
@@ -2240,11 +2305,6 @@ impl Factory {
     }
 
     fn deliver_queued(self: &Arc<Self>, id: &str, queued: Queued) -> bool {
-        // Outside words, or a sender's that read them: no errand from it
-        // until it starts afresh (row 1721).
-        if let Some(event) = &queued.event {
-            crate::errands::heard(self, id, event);
-        }
         let mut inner = self.lock();
         let from = queued.event.as_ref().map(|event| event.from.clone()).unwrap_or_default();
         if inner.config.agent(id).is_none() && !crate::chats::kept(self, id) {
@@ -2398,6 +2458,12 @@ impl Factory {
         if let Err(error) = crate::computers::requests::restore(&self.store, id, &mut transcript) {
             tracing::error!(agent = %id, %error, "could not read its computer requests; decided ones show as waiting");
         }
+        if let Err(error) = crate::update::requests::restore(&self.store, id, &mut transcript) {
+            tracing::error!(agent = %id, %error, "could not read its update requests; decided ones show as waiting");
+        }
+        if let Err(error) = crate::provider_requests::restore(&self.store, id, &mut transcript) {
+            tracing::error!(agent = %id, %error, "could not read its provider requests; decided ones show as waiting");
+        }
         match self.vault.requests_of(id) {
             Ok(requests) => {
                 for request in requests {
@@ -2485,6 +2551,8 @@ impl Factory {
             || crate::user_apps::pending_of(&self.store, id)
             || crate::apps::access::pending_of(&self.store, id)
             || crate::computers::requests::pending_of(&self.store, id)
+            || crate::update::requests::pending_of(&self.store, id)
+            || crate::provider_requests::pending_of(&self.store, id)
     }
 
     /// Changes the config in memory and on disk, or changes nothing.
@@ -2515,6 +2583,8 @@ impl Factory {
             self.broadcast_workspace(&inner);
             (result, text)
         };
+        // Panels of extensions turned off leave their layouts.
+        crate::extensions::viewer::close_panels_turned_off(self);
         write_atomic(&self.home.config_path(), text.as_bytes()).await?;
         Ok(result)
     }
@@ -2611,6 +2681,9 @@ impl Factory {
             }
         }
         self.broadcast_workspace(&inner);
+        drop(inner);
+        // Panels of extensions turned off leave their layouts.
+        crate::extensions::viewer::close_panels_turned_off(self);
     }
 
     /// Writes `config` with the colors it was given over `read`, the file it
@@ -2633,8 +2706,7 @@ impl Factory {
 
     /// Re-reads which providers are signed in and so which models are available.
     pub(crate) async fn refresh_models(&self) {
-        let models = self.models.list().await;
-        let providers = self.models.providers().await;
+        let (models, providers) = crate::feed::settings::hold_back(self, self.models.list().await, self.models.providers().await);
         let mut inner = self.lock();
         if models != inner.models || providers != inner.providers {
             // Usage and plan belong to a sign-in; a new one's are read afresh, now.
@@ -2759,9 +2831,8 @@ impl Factory {
         {
             tracing::error!(%error, "could not forget removed agents' sidebar marks");
         }
-        // An extension may have been turned on or off for the selected agent.
-        let view = self.current_view(inner);
-        self.set_view(inner, view);
+        // An extension may have been turned on or off for an agent shown.
+        crate::panels::refresh_all(self, inner);
     }
 
     /// Removes the own checkouts of agents that were deleted or turned the
@@ -2780,35 +2851,15 @@ impl Factory {
         }
     }
 
-    /// The selected agent's open panel's content.
-    pub(crate) fn current_view(&self, inner: &Inner) -> Option<v1::ExtensionView> {
-        let agent = inner.state.selected_agent.as_deref()?;
-        crate::extensions::view(self, inner, agent, open_panel(inner, agent)?)
-    }
-
-    /// Sends the open panel's content to clients if it changed.
-    pub(crate) fn set_view(&self, inner: &mut Inner, view: Option<v1::ExtensionView>) {
-        let panel = |view: &Option<v1::ExtensionView>| view.as_ref().map(|view| view.extension_id.clone());
-        if panel(&view) != panel(&inner.view) {
-            // Another panel: what follows it wakes (the Tasks panel's output).
-            self.wake_loops();
-        }
-        if view != inner.view {
-            if let Some(view) = &view {
-                self.send(Body::ExtensionView(view.clone()));
-            }
-            inner.view = view;
-        }
-    }
-
-    /// An extension's data for the agent changed: its open panel shows it.
+    /// An extension's data for the agent changed: its panels shown show it.
+    /// So do the checklists shown, whose lead's reads what holds up its
+    /// team's items (Checklist.holding_up).
     pub(crate) fn refresh_view(&self, agent: &str) {
-        let mut inner = self.lock();
-        if inner.state.selected_agent.as_deref() != Some(agent) {
-            return;
-        }
-        let view = self.current_view(&inner);
-        self.set_view(&mut inner, view);
+        let checklist = crate::extensions::checklist::ID;
+        crate::panels::refresh(self, &mut self.lock(), &|shown, key| shown == agent || key == checklist);
+        // A team's checklist may show it: the app hears of it.
+        self.checklists_revision.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.broadcast_workspace(&self.lock());
     }
 
     /// Moves an agent (and the agents nested under it) in the sidebar; see `arrange::arrange`.
@@ -3041,29 +3092,11 @@ impl Factory {
         Ok(())
     }
 
-    /// Opens an extension's panel beside an agent (empty: the selected one), or closes it.
+    /// OpenPanel, from an app before panels as windows: an extension's
+    /// panel as a pane of the agent's layout (empty: the selected agent),
+    /// or its first panel closed (`panels::open_for_older_app`).
     pub async fn open_panel(&self, agent: &str, extension: &str) -> Result<(), RequestError> {
-        if !extension.is_empty() && crate::extensions::unit(extension).is_none() {
-            return Err(RequestError::UnknownExtension(extension.to_owned()));
-        }
-        let mut inner = self.lock();
-        let agent = match agent {
-            "" => inner.state.selected_agent.clone().ok_or(RequestError::Empty("agent_id"))?,
-            agent => agent.to_owned(),
-        };
-        if inner.config.agent(&agent).is_none() {
-            return Err(RequestError::UnknownAgent(agent));
-        }
-        if extension.is_empty() {
-            inner.state.open_panels.remove(&agent);
-        } else {
-            inner.state.open_panels.insert(agent, extension.to_owned());
-        }
-        self.broadcast_workspace(&inner);
-        let view = self.current_view(&inner);
-        self.set_view(&mut inner, view);
-        self.store.save_state(&inner.state)?;
-        Ok(())
+        crate::panels::open_for_older_app(self, agent, extension)
     }
 
     /// Sends the workspace, and the selected agent's queue if it changed:
@@ -3097,6 +3130,7 @@ impl Factory {
 
     /// Sends a transcript change to clients if the agent is the selected one.
     pub(crate) fn send_change(&self, inner: &Inner, agent_id: &str, change: Change) {
+        let change = self.person_streams.change(self, agent_id, change);
         if crate::chats::is_chat(agent_id) {
             return crate::chats::send_change(self, agent_id, change);
         }
@@ -3112,7 +3146,7 @@ impl Factory {
         if self.watches.watched(&key) {
             let agent_id = agent_id.to_owned();
             let body = match &change {
-                Change::Entry(entry) => Body::Entry(v1::EntryUpdate { agent_id, entry: Some(entry.clone()) }),
+                Change::Entry(entry) => Body::Entry(Box::new(v1::EntryUpdate { agent_id, entry: Some(entry.clone()) })),
                 Change::Delta { seq, text } => Body::Delta(v1::EntryDelta { agent_id, seq: *seq, text: text.clone() }),
             };
             self.watches.send(&key, body);
@@ -3122,7 +3156,7 @@ impl Factory {
         }
         let agent_id = agent_id.to_owned();
         let body = match change {
-            Change::Entry(entry) => Body::Entry(v1::EntryUpdate { agent_id, entry: Some(entry) }),
+            Change::Entry(entry) => Body::Entry(Box::new(v1::EntryUpdate { agent_id, entry: Some(entry) })),
             Change::Delta { seq, text } => Body::Delta(v1::EntryDelta { agent_id, seq, text }),
         };
         self.send_revised(body, revision);
@@ -3166,6 +3200,7 @@ impl Factory {
 
     fn workspace(&self, inner: &Inner) -> v1::Workspace {
         let mut projects = Vec::new();
+        let mut land_queues = crate::trees::queue::views(self, &inner.config);
         for project in &inner.config.projects {
             let folders = project
                 .folders
@@ -3187,6 +3222,9 @@ impl Factory {
                 collapsed: inner.state.collapsed_projects.contains(&project.id),
                 brief: project.brief.clone(),
                 group_id: inner.config.project_group_of(&project.id).map(|group| group.id.clone()).unwrap_or_default(),
+                land_check: project.land_check.clone(),
+                land_check_minutes: project.land_check_minutes,
+                land_queues: land_queues.remove(&project.id).unwrap_or_default(),
             });
         }
         let mut agents = Vec::new();
@@ -3199,7 +3237,7 @@ impl Factory {
             let transcript = inner.agents.get(agent).and_then(|runtime| runtime.transcript.as_ref());
             transcript.and_then(|transcript| crate::extensions::checklist::seq_of(transcript, card)).unwrap_or_default()
         };
-        let mut waiting_items = crate::extensions::checklist::waiting_items(self, card_seq).unwrap_or_else(|error| {
+        let (mut waiting_items, unasked_items) = crate::extensions::checklist::waiting_items(self, card_seq).unwrap_or_else(|error| {
             tracing::error!(%error, "could not read the checklist items waiting on the person");
             Default::default()
         });
@@ -3246,7 +3284,7 @@ impl Factory {
                 placeholder: agent.placeholder.clone(),
                 folder: String::new(),
                 folder_id: inner.config.agent_folder(agent).map(|folder| folder.id.clone()).unwrap_or_default(),
-                open_panel: open_panel(inner, &agent.id).unwrap_or_default().to_owned(),
+                open_panel: crate::panels::first(self, inner, &agent.id),
                 avatar_shape: character.shape,
                 // Faces are gone: every agent has the same eyes.
                 avatar_face: String::new(),
@@ -3280,7 +3318,7 @@ impl Factory {
                 lead_id: inner.config.lead(agent).map(|lead| lead.id.clone()).unwrap_or_default(),
                 usage_wait: runtime.and_then(|runtime| runtime.usage_wait.as_ref()).map(|wait| wait.text.clone()).unwrap_or_default(),
                 usage_wait_until_ms: runtime.and_then(|runtime| runtime.usage_wait.as_ref()).map_or(0, |wait| wait.until_ms),
-                tainted_by_pipes: self.pipes.tainted(&agent.id),
+                tainted_by_pipes: Vec::new(),
                 quarantined: self.pipes.quarantined(&agent.id),
                 contained: self.pipes.errand_agent(&agent.id),
                 pipe_id: self.pipes.bound_pipe(&agent.id),
@@ -3396,7 +3434,7 @@ impl Factory {
             update_check: Some(inner.update_check.clone()),
             update_restart: inner.update_restart.clone(),
             last_update: inner.last_update.as_ref().map(crate::update::Record::view),
-            update_source: crate::update::source().into(),
+            update_source: crate::update::source(self).into(),
             keep_awake: Some(self.keep_awake.view(&config.claktory_name())),
             backend_service: Some(self.service.view()),
             agent_browser,
@@ -3408,7 +3446,7 @@ impl Factory {
             usage_auto_continue: self.usage_switches.auto_continue(),
             next_agent_color: inner.config.next_color().to_owned(),
             extensions: crate::extensions::catalog(),
-            open_panel: inner.state.selected_agent.as_deref().and_then(|agent| open_panel(inner, agent)).unwrap_or_default().to_owned(),
+            open_panel: inner.state.selected_agent.as_deref().map(|agent| crate::panels::first(self, inner, agent)).unwrap_or_default(),
             highlights: config.highlights,
             attribution: config.attribution,
             device_activity: true,
@@ -3416,6 +3454,10 @@ impl Factory {
             computers: self.computers.view(self),
             held_answers: crate::held::view(self),
             project_groups: crate::project_groups::view(inner),
+            unasked_items,
+            checklists_revision: self.checklists_revision.load(std::sync::atomic::Ordering::Relaxed),
+            rooms: crate::rooms::view(self, config),
+            org: self.feed.org_here(),
             selected_agent_id: inner.state.selected_agent.clone().unwrap_or_default(),
             config_error: inner.config_error.clone().unwrap_or_default(),
             providers: inner
@@ -3477,6 +3519,7 @@ impl Factory {
                 panel_width: config.display.panel_width,
                 zoom: config.display.zoom.iter().map(|(device, zoom)| (device.clone(), *zoom)).collect(),
                 file_cache: config.display.file_cache.clone(),
+                open_filling_window: config.display.open_filling_window.clone(),
                 focus_mode: self.focus_mode.devices(self),
                 focus_layouts: self.focus_layout.settings(self),
                 pinned_agents: config.pinned_agents.clone(),
@@ -3505,13 +3548,6 @@ impl Factory {
         self.since.stamp(&self.store, &mut workspace, crate::transcript::now_ms());
         workspace
     }
-}
-
-/// The extension whose panel is open beside the agent, if the agent has it on.
-fn open_panel<'a>(inner: &'a Inner, agent: &str) -> Option<&'a str> {
-    let extension = inner.state.open_panels.get(agent)?;
-    let config = inner.config.agent(agent)?;
-    crate::extensions::enabled(config, extension).then_some(extension.as_str())
 }
 
 /// A folder path from a request: None when empty, else absolute.
@@ -3594,9 +3630,9 @@ pub(crate) fn queued_for(inner: &Inner, id: &str) -> v1::QueuedMessages {
     v1::QueuedMessages { agent_id: id.to_owned(), messages }
 }
 
-pub(crate) fn transcript_of(inner: &Inner, id: &str) -> Option<v1::Transcript> {
+pub(crate) fn transcript_of(factory: &Factory, inner: &Inner, id: &str) -> Option<v1::Transcript> {
     let transcript = inner.agents.get(id)?.transcript.as_ref()?;
-    let (entries, has_earlier) = transcript.recent();
+    let (entries, has_earlier) = crate::transcript::person::recent(factory, transcript);
     Some(v1::Transcript { agent_id: id.to_owned(), entries, has_earlier, ..Default::default() })
 }
 
@@ -3863,7 +3899,6 @@ impl Factory {
         }
     }
 
-    /// What `agent` reads is hidden with: its view (`views`).
     /// What hides the person's words to `agent`: every value, as in all
     /// their words, a value two secrets share named after the one `agent`
     /// was given, never one it wasn't.
@@ -3872,19 +3907,56 @@ impl Factory {
     }
 
     pub(crate) fn redaction_for(&self, agent: &str) -> factory_agent::Redaction {
-        self.views.of(agent, || self.vault.given(agent))
+        self.views.of(agent, || self.in_view(agent))
     }
 
-    pub(crate) fn vault_changed(&self) {
+    /// The secrets whose weak values `agent`'s view hides: those it was
+    /// given, and those that ask the person each time once a use of one
+    /// the person allowed has run, while it keeps the grant (granted again,
+    /// it waits for a new use). Never a secret it doesn't hold, which
+    /// hiding would show to be the value of one of its guesses, nor a
+    /// website's login, which Claktory types for it.
+    pub(crate) fn in_view(&self, agent: &str) -> std::collections::BTreeSet<String> {
+        let mut names = self.vault.given(agent);
+        let asking = self.vault.asking_grants(agent);
+        if asking.is_empty() {
+            return names;
+        }
+        let made = crate::pipes::agents::uses_made(self, agent);
+        for (name, granted) in asking {
+            if made
+                .iter()
+                .any(|(secrets, decided)| *decided >= granted && secrets.iter().any(|secret| secret.trim().eq_ignore_ascii_case(&name)))
+            {
+                names.insert(name);
+            }
+        }
+        names
+    }
+
+    /// `agent`'s view again, once what it holds changed.
+    pub(crate) fn renew_view(&self, agent: &str) {
+        self.views.renew(agent, &self.in_view(agent));
+    }
+
+    /// What's hidden follows the vault, the connections' tokens and the
+    /// provider sign-ins as they are now.
+    pub(crate) fn hidden_changed(&self) {
+        let mut more = self.broker.hidden(&self.vault);
+        more.extend(crate::vault::signins::hidden(&self.vault, &self.home.auth_path()));
         // One that can't be read keeps what's hidden now, rather than
         // hiding nothing until the next change.
-        match hidden(&self.vault, self.broker.hidden(&self.vault)) {
+        match hidden(&self.vault, more) {
             Ok((hidden, partial)) => {
                 self.redaction.set(redactor(&hidden, partial));
-                self.views.set(&hidden, partial, |agent| self.vault.given(agent));
+                self.views.set(&hidden, partial, |agent| self.in_view(agent));
             }
             Err(error) => tracing::error!(%error, "could not read the vault's values to hide them; what was hidden stays hidden"),
         }
+    }
+
+    pub(crate) fn vault_changed(&self) {
+        self.hidden_changed();
         crate::rehide::vault_changed(self);
         self.vault_moved.notify_one();
         // A secret added or gone may fit a waiting request now, or no more.

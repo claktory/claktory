@@ -108,8 +108,8 @@ fn lines(
     change: Change,
     name: &dyn Fn(&str) -> String,
 ) -> Vec<String> {
-    let db = factory.store.db();
     let redactor = factory.redaction_for(id).current();
+    let db = factory.store.db();
     let quote = |text: &str| quote(&redactor, text);
     let mut lines = Vec::new();
 

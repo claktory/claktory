@@ -17,12 +17,29 @@ use serde::{Deserialize, Serialize};
 
 use crate::factory::Factory;
 
+pub(crate) mod apps;
+
 /// The tools whose result can be such a card.
-pub(crate) const TOOLS: [&str; 8] =
-    [AUTO_CONTINUE_TOOL, UNINSTALL_TOOL, PIPE_TOOL, GROUP_TOOL, SHARE_TOOL, SHARES_TOOL, REPORTS_TOOL, READER_TOOL];
+pub(crate) const TOOLS: [&str; 13] = [
+    AUTO_CONTINUE_TOOL,
+    UNINSTALL_TOOL,
+    PIPE_TOOL,
+    SENDER_TOOL,
+    GROUP_TOOL,
+    SHARE_TOOL,
+    SHARES_TOOL,
+    REPORTS_TOOL,
+    READER_TOOL,
+    crate::extensions::app_grants::INSTALL_TOOL,
+    crate::extensions::app_grants::UNDO_TOOL,
+    crate::extensions::app_grants::SECRET_TOOL,
+    crate::extensions::browsers::CHANGE_TOOL,
+];
 pub(crate) const AUTO_CONTINUE_TOOL: &str = "models_auto_continue";
 pub(crate) const UNINSTALL_TOOL: &str = "apps_uninstall";
 pub(crate) const PIPE_TOOL: &str = "pipes_settings";
+/// Letting an agent only send to a pipe, on the same card as adding agents.
+pub(crate) const SENDER_TOOL: &str = "pipes_sender";
 pub(crate) const GROUP_TOOL: &str = "pipes_group";
 pub(crate) const SHARE_TOOL: &str = "pipes_share";
 /// Websites shared over pipes, both ways (#502): its `show` asks on a card.
@@ -41,6 +58,14 @@ pub(crate) enum Action {
     AutoContinue { on: bool },
     /// Uninstalls an app, keeping its stored data or not.
     UninstallApp { app: String, keep_data: bool },
+    /// Installs or updates an app, exactly as its card showed (B22: `apps`).
+    InstallApp(Box<apps::Install>),
+    /// Undoes a change to what an app reads or who uses it, as the
+    /// person's Undo does (B22).
+    UndoAppChange { change: i64 },
+    /// Gives an app one of its secrets: a vault secret, or one the person
+    /// types on the card (B22).
+    AppSecret(Box<apps::Secret>),
     /// Changes a pipe.
     Pipe(Box<PipeChange>),
     /// Moves a pipe into a group that shares websites, which it then gets
@@ -105,6 +130,134 @@ pub(crate) enum Action {
     /// Turns on an agent's browser (`crate::errands::turn_on`): only the
     /// person's Approve, from their own device.
     Browser(crate::errands::turn_on::Whose),
+    /// Changes Claktory's browser as the person's request would
+    /// (`crate::extensions::browsers`): only their Approve, from their own
+    /// device, and only while things are as the card showed them.
+    BrowserSettings(Box<crate::extensions::browsers::Asked>),
+}
+
+/// What approving a card stands for, which decides who may approve it
+/// (`crate::authority`): the approval takes the class of the request it
+/// stands for, so no program that's refused that request can make the
+/// same change through a card.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Underlying {
+    /// The app's own request for the same change.
+    Request(Box<v1::client_message::Body>),
+    /// What a program on this computer, acting as the person, could do
+    /// itself: run a command here, or answer a browser handoff here.
+    Here(Here),
+    /// What only the person does, from a paired device or Claktory's own
+    /// app: a command run on another computer, or a vault secret given to
+    /// an app.
+    Person,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Here {
+    Command,
+    Handoff,
+}
+
+/// What approving a card would make, read from the card as Claktory keeps
+/// it, never from the answer.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Approves {
+    /// Nothing: a question, a review or a procedure's step.
+    Answer,
+    Card(Underlying),
+    /// A change this version can't read: approved by no one but the person.
+    Unreadable,
+}
+
+impl Approves {
+    /// A card as `asks` keeps it: its action and whose conversation it
+    /// clears.
+    pub(crate) fn of(action: &str, clears: &str) -> Approves {
+        if !clears.is_empty() {
+            let clear = v1::RunCommand { agent_id: clears.to_owned(), name: "clear".to_owned(), ..Default::default() };
+            return Approves::Card(Underlying::Request(Box::new(v1::client_message::Body::RunCommand(clear))));
+        }
+        if action.is_empty() {
+            return Approves::Answer;
+        }
+        match serde_json::from_str::<Action>(action) {
+            Ok(action) => Approves::Card(action.underlying()),
+            Err(_) => Approves::Unreadable,
+        }
+    }
+}
+
+/// Turning `whose` browser on, as the app asks for it.
+fn browser_on(whose: &crate::errands::turn_on::Whose) -> Underlying {
+    let change = v1::ExtensionChange { id: crate::extensions::browser::ID.to_owned(), enabled: Some(true), ..Default::default() };
+    let update = v1::UpdateAgent { agent_id: whose.agent.clone(), extension: Some(change), ..Default::default() };
+    Underlying::Request(Box::new(v1::client_message::Body::UpdateAgent(update)))
+}
+
+impl Action {
+    /// The request approving it stands for (`Underlying`).
+    pub(crate) fn underlying(&self) -> Underlying {
+        use v1::client_message::Body;
+        let request = |body: Body| Underlying::Request(Box::new(body));
+        match self {
+            Action::AutoContinue { on } => request(Body::SetUsageAutoContinue(v1::SetUsageAutoContinue { on: *on })),
+            Action::UninstallApp { app, keep_data } => request(Body::UninstallApp(v1::UninstallApp { id: app.clone(), keep_data: *keep_data })),
+            Action::InstallApp(install) => request(Body::InstallLocalApp(v1::InstallLocalApp {
+                path: install.path.clone(),
+                approve: true,
+                sha256: install.sha256.clone(),
+                bundled: install.bundled.clone(),
+                ..Default::default()
+            })),
+            Action::UndoAppChange { change } => {
+                request(Body::UndoAppAccessChange(v1::UndoAppAccessChange { change_id: change.to_string() }))
+            }
+            // A vault secret given to the app releases it: GrantSecret, which
+            // needs the vault's proof that a card's approval never carries,
+            // so it's the person's alone. One typed on
+            // the card is the app's own setting, as Marketplace → Apps sets it.
+            Action::AppSecret(secret) => match &secret.vault {
+                Some(_) => Underlying::Person,
+                None => request(Body::SetAppSecret(v1::SetAppSecret {
+                    app_id: secret.app.clone(),
+                    name: secret.name.clone(),
+                    ..Default::default()
+                })),
+            },
+            Action::Pipe(change) => request(Body::UpdatePipe(v1::UpdatePipe { pipe_id: change.pipe.clone(), ..Default::default() })),
+            Action::GroupPipe { pipe, group, .. } => {
+                request(Body::SetPipeGroup(v1::SetPipeGroup { pipe_id: pipe.clone(), group_id: group.clone() }))
+            }
+            Action::Share { pipe, port, name, .. } => request(Body::SharePipeWebsite(v1::SharePipeWebsite {
+                port: u32::from(*port),
+                name: name.clone(),
+                pipe_ids: vec![pipe.clone()],
+                ..Default::default()
+            })),
+            Action::ShowShare { share, .. } => request(Body::HidePipeShare(v1::HidePipeShare { share_id: share.clone(), hidden: false })),
+            Action::ReleaseReader { agent, fresh } => {
+                request(Body::SetReportReader(v1::SetReportReader { agent_id: agent.clone(), reads: false, fresh: *fresh }))
+            }
+            Action::DecideReports { pipe, send, .. } => {
+                request(Body::DecidePipeReports(v1::DecidePipeReports { pipe_id: pipe.clone(), send: *send }))
+            }
+            Action::ApprovePipe(approval) => {
+                request(Body::ApprovePipe(v1::ApprovePipe { pipe_id: approval.pipe.clone(), approve: true, ..Default::default() }))
+            }
+            Action::TrustPipe(trust) => {
+                request(Body::AcceptPipeIdentity(v1::AcceptPipeIdentity { pipe_id: trust.pipe.clone(), ..Default::default() }))
+            }
+            Action::Execute(command) => match (&command.browser, &command.computer) {
+                (Some(whose), _) => browser_on(whose),
+                (None, Some(_)) => Underlying::Person,
+                (None, None) => Underlying::Here(Here::Command),
+            },
+            Action::Handoff { .. } | Action::BrowserSignOut { .. } => Underlying::Here(Here::Handoff),
+            Action::Browser(whose) => browser_on(whose),
+            Action::BrowserSettings(asked) => request(asked.change.underlying()),
+        }
+    }
 }
 
 /// Approving a pipe's card without its choices.
@@ -465,6 +618,9 @@ pub(crate) struct PipeChange {
     /// Agents that become the pipe's, and those that stop being.
     pub add: Vec<String>,
     pub remove: Vec<String>,
+    /// Agents that become the pipe's only sending to it, never reading it
+    /// (pipes_sender): they keep their own tools, so they aren't quarantined.
+    pub send_only: Vec<String>,
     /// Agents that can no longer run commands on this computer, and those
     /// that can. One added can't unless it's in `commands`.
     pub quarantine: Vec<String>,
@@ -495,6 +651,9 @@ pub(crate) struct PipeChange {
     pub spend_cap_was: f64,
     /// Deletes the pipe, closed already (#471 G8).
     pub delete: bool,
+    /// With `delete`: the agents it limits that no other pipe does, which
+    /// deleting it lets go, as they were when it was asked.
+    pub lets_go: Vec<String>,
     /// The person's websites it stops sharing with the pipe, by share id:
     /// their names when it was asked (#471 G4). Always a narrowing.
     pub stop_sharing: std::collections::BTreeMap<String, String>,
@@ -536,6 +695,9 @@ impl PipeChange {
         if !self.add.is_empty() {
             wider.push(format!("add {}", names(&self.add, name)));
         }
+        if !self.send_only.is_empty() {
+            wider.push(format!("let {} send to it without reading it", names(&self.send_only, name)));
+        }
         if !self.commands.is_empty() {
             wider.push(format!("let {} run commands on this computer", names(&self.commands, name)));
         }
@@ -572,6 +734,9 @@ impl PipeChange {
         }
         if self.delete {
             wider.push("delete it".to_owned());
+        }
+        if !self.lets_go.is_empty() {
+            wider.push(format!("let {} go: no longer limited by it", names(&self.lets_go, name)));
         }
         if self.review_outgoing == Some(false) && record.review {
             wider.push("turn Review outgoing off".to_owned());
@@ -619,6 +784,9 @@ impl PipeChange {
         }
         if !self.add.is_empty() {
             said.push(format!("{} {} to {}", verb("add", "added"), self.names(&self.add, name), it()));
+        }
+        if !self.send_only.is_empty() {
+            said.push(format!("let {} send to {} without reading it", self.names(&self.send_only, name), it()));
         }
         if !self.remove.is_empty() {
             said.push(format!("{} {} out of {}", verb("take", "took"), self.names(&self.remove, name), it()));
@@ -686,6 +854,15 @@ impl PipeChange {
         }
         if self.delete {
             said.push(format!("{} {}", verb("delete", "deleted"), it()));
+        }
+        if !self.lets_go.is_empty() {
+            let who = self.names(&self.lets_go, name);
+            said.push(if done {
+                format!("let {who} go, no longer limited by it")
+            } else {
+                let (are, get) = if self.lets_go.len() == 1 { ("it's", "gets its") } else { ("they're", "get their") };
+                format!("let {who} go, so {are} no longer limited by it and {get} tools back")
+            });
         }
         said
     }
@@ -793,7 +970,7 @@ fn ask_saying(
     let said = format!(
         "{before}Asked {person}: they see a request to approve or dismiss it, and only their approval makes the change. You'll be told which in an event. Its id is {id}: if it stops applying before they answer in the request (they answer it in your chat, say), take it back with ask_withdraw."
     );
-    let mut details = serde_json::json!({
+    let details = serde_json::json!({
         "ask": id,
         "title": title,
         "body": body,
@@ -801,10 +978,6 @@ fn ask_saying(
         "action_description": description,
         "action_reason": reason,
     });
-    let routes = crate::pipes::agents::routes(factory, asker);
-    if !routes.is_empty() {
-        details["taint"] = crate::pipes::agents::routes_json(&routes);
-    }
     Ok(factory_agent::ToolResult::text(said, details))
 }
 
@@ -899,6 +1072,15 @@ pub(crate) fn check(factory: &Factory, action: &str) -> Result<(), String> {
                 Err("That app isn't installed any more, so there's nothing to uninstall: dismiss this request.".to_owned())
             }
         }
+        // Read and reviewed again when it's made (`apps::apply_install`).
+        Action::InstallApp(install) => {
+            if install.digest != install.bound() || apps::installed_sha(factory, &install.id) != install.installed {
+                return Err("The app was installed, updated or uninstalled after this was asked, so nothing was done. Dismiss this request, and ask Rivet for a new one.".to_owned());
+            }
+            Ok(())
+        }
+        Action::UndoAppChange { change } => apps::check_undo(factory, change).map(|_| ()),
+        Action::AppSecret(secret) => apps::check_secret(factory, &secret),
         Action::GroupPipe { pipe, group, shares, .. } => {
             let record = factory.pipes.get(&pipe).ok_or_else(|| "That pipe is gone: dismiss this request.".to_owned())?;
             if record.state == crate::pipes::State::Closed {
@@ -917,6 +1099,10 @@ pub(crate) fn check(factory: &Factory, action: &str) -> Result<(), String> {
                 if record.state != crate::pipes::State::Closed {
                     return Err("That pipe isn't closed now: dismiss this request.".to_owned());
                 }
+                // Only the agents it said it lets go.
+                if crate::pipes::quarantine::freed_by_deleting(factory, &record) != change.lets_go {
+                    return Err("The agents this pipe limits changed since this request was asked: dismiss it, and ask again.".to_owned());
+                }
             } else if record.state == crate::pipes::State::Closed {
                 return Err("That pipe is closed now: dismiss this request.".to_owned());
             }
@@ -926,7 +1112,8 @@ pub(crate) fn check(factory: &Factory, action: &str) -> Result<(), String> {
             change.paused_as_asked(&record)?;
             change.still_as_asked(factory, &record)?;
             let inner = factory.lock();
-            let gone = change.add.iter().chain(&change.commands).chain(&change.lead).find(|id| inner.config.agent(id).is_none());
+            let gone =
+                change.add.iter().chain(&change.send_only).chain(&change.commands).chain(&change.lead).find(|id| inner.config.agent(id).is_none());
             match gone {
                 Some(id) => Err(format!(
                     "{} is no longer in this Claktory, so this change can't be made: dismiss this request.",
@@ -998,6 +1185,15 @@ pub(crate) fn check(factory: &Factory, action: &str) -> Result<(), String> {
         },
         Action::BrowserSignOut { .. } => Err(crate::errands::code::sign_out_gone()),
         Action::Browser(whose) => crate::errands::turn_on::check(factory, &whose),
+        Action::BrowserSettings(asked) => crate::extensions::browsers::check(factory, &asked),
+    }
+}
+
+/// The person dismissed the card (or it was cleared): what it kept for
+/// approval goes.
+pub(crate) fn dismissed(factory: &Factory, action: &str) {
+    if let Ok(Action::InstallApp(install)) = parse(action) {
+        apps::dismissed_install(factory, &install);
     }
 }
 
@@ -1021,6 +1217,10 @@ pub(crate) async fn apply(factory: &Arc<Factory>, action: &str) -> Result<String
                 format!("{name} is uninstalled, with what it stored.")
             })
         }
+        Action::InstallApp(install) => apps::apply_install(factory, &install).await,
+        Action::UndoAppChange { change } => apps::apply_undo(factory, change).await,
+        // A typed secret is saved as it's answered (`crate::extensions::ask`).
+        Action::AppSecret(secret) => apps::apply_bind(factory, &secret).await,
         Action::Pipe(change) => apply_pipe(factory, &change, None).await,
         Action::GroupPipe { pipe, group, .. } => {
             let moved = crate::pipes::groups::set(factory, &pipe, &group).map_err(|error| error.to_string())?;
@@ -1101,6 +1301,7 @@ pub(crate) async fn apply(factory: &Arc<Factory>, action: &str) -> Result<String
         Action::Handoff { .. } => Err("A handoff is answered in its request.".to_owned()),
         Action::BrowserSignOut { .. } => Err(crate::errands::code::sign_out_gone()),
         Action::Browser(whose) => crate::errands::turn_on::turn_on(factory, &whose).await,
+        Action::BrowserSettings(asked) => crate::extensions::browsers::apply(factory, &asked).await,
     }
 }
 
@@ -1123,17 +1324,22 @@ pub(crate) async fn apply_pipe(factory: &Arc<Factory>, change: &PipeChange, by: 
     // write theirs.
     let settings_only = PipeChange { pause: false, resume: false, close: false, stop_sharing: Default::default(), ..change.clone() };
     let said = listed(&settings_only.describe(Tense::Done, "this pipe", &named));
-    let members_change = !change.add.is_empty() || !change.remove.is_empty();
+    let members_change = !change.add.is_empty() || !change.remove.is_empty() || !change.send_only.is_empty();
     let commands_change = members_change || !change.quarantine.is_empty() || !change.commands.is_empty();
     let mut request = v1::UpdatePipe { pipe_id: record.id.clone(), ..Default::default() };
     if members_change {
         let mut members: Vec<String> = record.members.iter().filter(|id| !change.remove.contains(id)).cloned().collect();
-        for id in &change.add {
+        for id in change.add.iter().chain(&change.send_only) {
             if !members.contains(id) {
                 members.push(id.clone());
             }
         }
         request.members = Some(v1::PipeMembers { agent_ids: members });
+    }
+    if !change.send_only.is_empty() {
+        let mut sending = record.send_only.clone();
+        sending.extend(change.send_only.iter().filter(|id| !record.send_only.contains(id)).cloned());
+        request.send_only = Some(v1::PipeMembers { agent_ids: sending });
     }
     if commands_change {
         let members = request.members.as_ref().map_or_else(|| record.members.clone(), |members| members.agent_ids.clone());
@@ -1168,7 +1374,8 @@ pub(crate) async fn apply_pipe(factory: &Arc<Factory>, change: &PipeChange, by: 
         || request.lead_id.is_some()
         || request.limits.is_some()
         || request.review_outgoing.is_some()
-        || request.review_incoming.is_some();
+        || request.review_incoming.is_some()
+        || request.send_only.is_some();
     if settings {
         crate::pipes::update(factory, &request).map_err(error)?;
     }
@@ -1196,6 +1403,9 @@ pub(crate) async fn apply_pipe(factory: &Arc<Factory>, change: &PipeChange, by: 
         }
         for id in change.add.iter().filter(|id| !record.members.contains(id)) {
             crate::pipes::line(factory, &record.id, format!("{} joined the pipe.", named(id)));
+        }
+        for id in change.send_only.iter().filter(|id| !record.members.contains(id)) {
+            crate::pipes::line(factory, &record.id, format!("{} joined the pipe, only sending to it.", named(id)));
         }
         for id in change.remove.iter().filter(|id| record.members.contains(id)) {
             crate::pipes::line(factory, &record.id, format!("{} left the pipe.", named(id)));
@@ -1237,6 +1447,10 @@ pub(crate) async fn apply_pipe(factory: &Arc<Factory>, change: &PipeChange, by: 
     }
     if change.delete {
         crate::pipes::set_pipe_state_by(factory, &state(v1::PipeAction::Delete), by).map_err(error)?;
+        let person = factory.person_capitalized();
+        for id in &change.lets_go {
+            crate::pipes::quarantine::released(factory, id, &record, &person);
+        }
     }
     factory.broadcast_workspace(&factory.lock());
     Ok(format!("{done}."))

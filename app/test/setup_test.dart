@@ -2,6 +2,11 @@ import 'dart:async';
 
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart'
     show BackendService, BackendServiceState;
+import 'package:factory_app/claktory_problem.dart' show showAddClaktory;
+import 'package:factory_app/controls.dart' show Button;
+import 'package:factory_app/devices.dart' show FactoryChooser;
+import 'package:factory_app/name_step.dart' show StepCard;
+import 'package:factory_app/org/join_view.dart' show OrgJoin;
 import 'package:factory_app/scope.dart';
 import 'package:factory_app/setup.dart';
 import 'package:factory_app/shell.dart';
@@ -52,7 +57,9 @@ class FakeSetupChannel implements SetupChannel {
   Future<InstallResult> install(List<String> arguments) async {
     final key = arguments.join(' ');
     runs.add(key);
-    if (key == 'install') await hold?.future;
+    if (key == 'install' || key == 'install --consent=yes') {
+      await hold?.future;
+    }
     return results[key] ?? const InstallResult(result: 'failed');
   }
 
@@ -733,6 +740,83 @@ void main() {
       await tester.pump();
     });
 
+    testWidgets('the first launch offers three equal ways in: set up here, '
+        'join an organization (its link in the card, Cancel back), or a '
+        'Claktory on another computer', (tester) async {
+      final channel = FakeSetupChannel(
+        results: {
+          'install --check': const InstallResult(result: 'not_installed'),
+          'install': const InstallResult(result: 'installed'),
+        },
+      );
+      var elsewhere = 0;
+      final (_, _, setup) = await show(
+        tester,
+        channel,
+        elsewhere: () => elsewhere++,
+      );
+      expect(setup.stage, SetupStage.choosing);
+      expect(find.text('How will you use Claktory?'), findsOneWidget);
+      final rows = find.byType(SetupChoice);
+      expect(
+        [for (final row in tester.widgetList<SetupChoice>(rows)) row.title],
+        [
+          'Set up on this Mac',
+          'Join an organization',
+          'Use a Claktory on another computer',
+        ],
+      );
+      // None is the default.
+      expect(
+        find.descendant(
+          of: find.byType(StepCard),
+          matching: find.byType(Button),
+        ),
+        findsNothing,
+      );
+
+      await tester.tap(find.text('Join an organization'));
+      await tester.pump();
+      expect(find.byType(SetupChoice), findsNothing);
+      expect(find.text('Paste the link your organization gave you.'), findsOne);
+      expect(find.text('Sign in with your email instead'), findsOneWidget);
+      await tester.tap(find.text('Cancel'));
+      await tester.pump();
+      expect(find.byType(SetupChoice), findsNWidgets(3));
+      expect(setup.stage, SetupStage.choosing);
+      expect(elsewhere, 0);
+
+      await tester.tap(find.text('Use a Claktory on another computer'));
+      await tester.pump();
+      expect(elsewhere, 1);
+      expect(setup.stage, SetupStage.done);
+    });
+
+    testWidgets("an organization's join link opened meanwhile opens Join in "
+        'the card, looking the link up, not a dialog over it', (tester) async {
+      final channel = FakeSetupChannel(
+        results: {
+          'install --check': const InstallResult(result: 'not_installed'),
+        },
+      );
+      final (_, _, setup) = await show(tester, channel, elsewhere: () {});
+      expect(setup.stage, SetupStage.choosing);
+      final link = Uri.parse('https://acme.claktory.com/join');
+      showAddClaktory(tester.element(find.byType(SetupStep)), join: link);
+      await tester.pump();
+      expect(find.byType(SetupChoice), findsNothing);
+      expect(
+        find.descendant(
+          of: find.byType(StepCard),
+          matching: find.byType(FactoryChooser),
+        ),
+        findsOneWidget,
+      );
+      expect(find.byType(FactoryChooser), findsOneWidget);
+      expect(tester.widget<OrgJoin>(find.byType(OrgJoin)).link, link);
+      await tester.pump(const Duration(seconds: 30));
+    });
+
     testWidgets('setting up, then a failure with its reason and details', (
       tester,
     ) async {
@@ -836,13 +920,43 @@ void main() {
       expect(channel.runs.last, 'install --start');
     });
 
-    test('this computer is this PC on Windows, this Mac elsewhere', () {
+    testWidgets('on Windows, Set up on this PC says agents start at sign-in, '
+        'and sets up so', (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final channel = FakeSetupChannel(
+        results: {
+          'install --check': const InstallResult(result: 'not_installed'),
+          'install --consent=yes': const InstallResult(result: 'installed'),
+        },
+      )..hold = Completer();
+      final (_, _, setup) = await show(tester, channel, elsewhere: () {});
+      expect(setup.stage, SetupStage.choosing);
+      await tester.tap(find.text('Set up on this PC'));
+      await tester.pump();
+      expect(find.text('Setting up Claktory…'), findsOneWidget);
+      expect(
+        find.text(
+          'Your agents start when you sign in to Windows. You can change '
+          'this in Settings → General.',
+        ),
+        findsOneWidget,
+      );
+      channel.hold!.complete();
+      await tester.pump();
+      await tester.pump();
+      expect(channel.runs, ['install --check', 'install --consent=yes']);
+    });
+
+    test('this computer is this PC on Windows, this computer on Linux, '
+        'this Mac elsewhere', () {
       for (final platform in TargetPlatform.values) {
         debugDefaultTargetPlatformOverride = platform;
-        expect(
-          thisComputer,
-          platform == TargetPlatform.windows ? 'this PC' : 'this Mac',
-        );
+        expect(thisComputer, switch (platform) {
+          TargetPlatform.windows => 'this PC',
+          TargetPlatform.linux => 'this computer',
+          _ => 'this Mac',
+        });
       }
       debugDefaultTargetPlatformOverride = null;
     });

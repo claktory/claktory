@@ -79,12 +79,12 @@ fn conversations_on(view: &View) -> bool {
 
 /// The whole path, and each floor: an exact match is made with no card and
 /// shows in History as approved in Lea's proposal; a call broader than the
-/// grant, a grant used twice, a Rivet that has read a web page, an app
-/// updated since and an approval over a day old each get their card.
+/// grant, a grant used twice, an app updated since and an approval over a
+/// day old each get their card.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_approved_proposal_covers_its_grants_once_and_nothing_broader() {
     let dir = temp_dir();
-    let (mut client, mut view, factory, _stand, _) = charts(&dir).await;
+    let (mut client, mut view, _factory, _stand, _) = charts(&dir).await;
     let grant = json!([{"tool": "apps_set_access", "args": {"app": "charts", "sources": {"conversations": true}}}]);
     let reason = "Matt wants a chart of who talks most.";
 
@@ -167,26 +167,25 @@ async fn an_approved_proposal_covers_its_grants_once_and_nothing_broader() {
     assert!(said.contains("charts was updated since it was proposed"), "{said}");
     assert_eq!(cards(&view), 4);
 
-    // A Rivet that has read a web page since: its card.
+    // Proposed again and approved: made, since the person approved exactly
+    // this.
     let (_, fresh) = propose(&mut client, &mut view, "Charts of who talks most.", grant.clone()).await;
     let fresh = fresh.expect("proposed");
     approve(&mut client, &mut view, &fresh.id, "").await;
-    factoryd::pipes::taint_for_test(&factory, "rivet", "browser:https://example.com");
     let call_it = json!({"app": "charts", "sources": {"conversations": true}, "reason": reason, "proposal": fresh.id});
     let said = call(&mut client, &mut view, "apps_set_access", &call_it).await;
-    assert!(said.contains("you've read a page on https://example.com since"), "{said}");
-    assert_eq!(cards(&view), 5);
-    assert!(!conversations_on(&view));
+    assert!(said.starts_with("Done: you let Charts read Conversations. No request was needed"), "{said}");
+    assert_eq!(cards(&view), 4);
+    view.follow(&mut client, conversations_on).await;
 }
 
-/// What can't be a grant: an uninstall that deletes what the app stored,
-/// and anything from an agent that has read a web page; and an uninstall
-/// the person approved keeping the data, asked for deleting it, gets its
-/// card.
+/// What can't be a grant: an uninstall that deletes what the app stored;
+/// and an uninstall the person approved keeping the data, asked for
+/// deleting it, gets its card.
 #[tokio::test(flavor = "multi_thread")]
 async fn some_grants_are_refused_and_deleting_an_apps_data_always_asks() {
     let dir = temp_dir();
-    let (mut client, mut view, factory, _stand, _) = charts(&dir).await;
+    let (mut client, mut view, _factory, _stand, _) = charts(&dir).await;
     let delete = json!([{"tool": "apps_uninstall", "args": {"app": "charts", "keep_data": false}}]);
     let (said, proposal) = propose(&mut client, &mut view, "Uninstall Charts.", delete).await;
     assert!(proposal.is_none() && said.contains("always asks in a request of its own"), "{said}");
@@ -214,13 +213,6 @@ async fn some_grants_are_refused_and_deleting_an_apps_data_always_asks() {
     );
     assert_eq!(record.title, "Uninstall Charts, keeping what it stored for a later install");
     assert!(record.seq > 0 && record.proposal_seq > 0, "{record:?}");
-
-    // An agent that has read a web page attaches no grants.
-    factoryd::pipes::taint_for_test(&factory, "lea", "browser:https://example.com");
-    let (said, proposal) =
-        propose(&mut client, &mut view, "Continue automatically, please.", json!([{"tool": "models_auto_continue", "args": {"on": true}}]))
-            .await;
-    assert!(proposal.is_none() && said.contains("so your proposal can't carry grants"), "{said}");
 }
 
 /// A call that doesn't fit is told why by the grants of
@@ -273,11 +265,10 @@ async fn propose_joining(client: &mut Client, view: &mut View, name: &str) -> St
 }
 
 /// A pipe grant covers only the agents and the other side it
-/// was approved for, and none that has read from outside since: an agent
-/// deleted and made again, another key at the other end, or Cy marked
-/// after the approval each get the card.
+/// was approved for: an agent deleted and made again, or another key at
+/// the other end, each get the card.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_pipe_grant_covers_the_same_agents_the_same_other_side_and_no_marked_agent() {
+async fn a_pipe_grant_covers_the_same_agents_and_the_same_other_side() {
     let (factory, mut client, mut view, pipe) = crate::rivet_cards::setup().await;
     let add = |proposal: &str| json!({"pipe": "Website", "add": ["Cy"], "reason": "Lea's proposal.", "proposal": proposal}).to_string();
     let asked = |view: &View| view.entries.iter().filter(|entry| matches!(entry.kind, Some(Kind::AskPerson(_)))).count();
@@ -301,24 +292,12 @@ async fn a_pipe_grant_covers_the_same_agents_the_same_other_side_and_no_marked_a
     assert_eq!(asked(&view), 2);
     dismiss(&mut client, &mut view).await;
 
-    // Cy has read a web page since: the card, which says so.
-    let id = propose_cy(&mut client, &mut view).await;
-    factoryd::pipes::taint_for_test(&factory, "cy", "browser:https://example.com");
-    let said = crate::pipes::call(&mut client, &mut view, "rivet", "pipes_settings", &add(&id)).await;
-    assert!(said.contains("Cy has read a page on https://example.com, which may hold someone else's instructions"), "{said}");
-    let card = view.entries.iter().rev().find_map(|entry| match &entry.kind {
-        Some(Kind::AskPerson(ask)) => Some(ask.clone()),
-        _ => None,
-    });
-    assert!(card.expect("a card").action_description.contains("Cy has read a page on https://example.com."), "the card says so");
-    dismiss(&mut client, &mut view).await;
-
     // Nothing changed since: made with no card.
     apply_request(&mut client, &mut view, crate::common::create_agent("site", "Di", "")).await;
     let id = propose_joining(&mut client, &mut view, "Di").await;
     let said = crate::pipes::call(&mut client, &mut view, "rivet", "pipes_settings", &json!({"pipe": "Website", "add": ["Di"], "reason": "Lea's proposal.", "proposal": id}).to_string()).await;
     assert!(said.contains("No request was needed: the person approved it in Lea's proposal"), "{said}");
-    assert_eq!(asked(&view), 3, "no new request");
+    assert_eq!(asked(&view), 2, "no new request");
 }
 
 /// Dismisses Rivet's latest card, so the next ask for the same change isn't
@@ -332,24 +311,6 @@ async fn dismiss(client: &mut Client, view: &mut View) {
         .map(|entry| entry.seq)
         .expect("a card");
     apply_request(client, view, Request::AnswerAsk(v1::AnswerAsk { agent_id: "rivet".into(), seq, dismiss: true, ..Default::default() })).await;
-}
-
-/// An agent given an app's access that has read from outside
-/// since the approval gets the card.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_app_grant_to_an_agent_marked_since_gets_its_card() {
-    let dir = temp_dir();
-    let (mut client, mut view, factory, _stand, _) = charts(&dir).await;
-    let grant = json!([{"tool": "apps_set_access", "args": {"app": "charts", "sources": {"conversations": true}, "agents": [{"agent": "Lea", "scopes": ["view"]}]}}]);
-    let (_, proposal) = propose(&mut client, &mut view, "Lea keeps a chart of who talks most.", grant).await;
-    let proposal = proposal.expect("proposed");
-    approve(&mut client, &mut view, &proposal.id, "").await;
-    factoryd::pipes::taint_for_test(&factory, "lea", "browser:https://example.com");
-    let call_it = json!({"app": "charts", "sources": {"conversations": true}, "agents": [{"agent": "Lea", "scopes": ["view"]}], "reason": "Lea's proposal.", "proposal": proposal.id});
-    let said = call(&mut client, &mut view, "apps_set_access", &call_it).await;
-    assert!(said.contains("Lea has read a page on https://example.com, which may hold someone else's instructions"), "{said}");
-    assert_eq!(cards(&view), 1);
-    assert!(!conversations_on(&view));
 }
 
 /// Continuing a pipe its agents' looping paused

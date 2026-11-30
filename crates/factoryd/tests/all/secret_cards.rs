@@ -260,3 +260,56 @@ async fn a_reply_to_a_request_gives_nothing_and_tells_the_agent_the_persons_word
     );
     assert!(view.workspace.vault.clone().unwrap_or_default().secrets.is_empty(), "nothing was added or given");
 }
+
+/// Giving a secret on a request's card is held for Undo like any answer:
+/// the card leaves Needs you at once and its held answer names it, so the
+/// app shows Undo in its place rather than the card waiting to be clicked
+/// again, which a second click would only be told it was already.
+#[tokio::test]
+async fn a_held_secret_given_on_a_card_takes_the_card_out_of_needs_you_at_once() {
+    let (_dir, mut client, mut view) = setup().await;
+    let secret = v1::CreateSecret {
+        name: "GitHub".into(),
+        entries: vec![v1::SecretEntry { variable: "GITHUB_TOKEN".into(), value: "ghp_test_value_000000".into(), file: false }],
+        ..Default::default()
+    };
+    apply_request(&mut client, &mut view, Request::CreateSecret(secret)).await;
+    call(&mut client, &mut view, "bo", "secrets_request", &asking("https://github.com/settings/tokens/new?scopes=repo")).await;
+    let request = latest(&view);
+    let seq = view
+        .entries
+        .iter()
+        .rev()
+        .find(|entry| matches!(&entry.kind, Some(Kind::SecretRequest(shown)) if shown.id == request.id))
+        .expect("the card")
+        .seq;
+    view.follow(&mut client, |view| view.agent("bo").waiting_seqs.contains(&seq)).await;
+
+    apply_request(&mut client, &mut view, Request::SetAnswerHold(v1::SetAnswerHold { hold_ms: 1_500 })).await;
+    let give = v1::DecideSecretRequest {
+        agent_id: "bo".into(),
+        request_id: request.id.clone(),
+        approve: true,
+        secret_id: request.fitting_secret_id.clone(),
+        revision: Some(request.revision),
+        ..Default::default()
+    };
+    let held = apply_request(&mut client, &mut view, Request::DecideSecretRequest(give.clone())).await;
+    assert!(matches!(held, Body::AnswerHeld(_)), "{held:?}");
+    let listed = view.workspace.held_answers.clone();
+    assert_eq!(
+        listed.iter().map(|held| (held.request.as_str(), held.agent_id.as_str(), held.seq)).collect::<Vec<_>>(),
+        [("DecideSecretRequest", "bo", seq)],
+        "named by its card, as the app matches it to Needs you"
+    );
+    assert!(!view.agent("bo").waiting_seqs.contains(&seq), "{:?}", view.agent("bo").waiting_seqs);
+    assert_eq!(shown(&view, &request.id).state(), v1::SecretRequestState::Pending, "not given yet");
+    let again = apply_request(&mut client, &mut view, Request::DecideSecretRequest(give)).await;
+    assert!(matches!(&again, Body::Error(error) if error.message.contains("You answered this already")), "{again:?}");
+
+    view.follow(&mut client, |view| {
+        view.workspace.held_answers.is_empty() && shown(view, &request.id).state() == v1::SecretRequestState::Granted
+    })
+    .await;
+    view.follow(&mut client, |view| !view.agent("bo").waiting_seqs.contains(&seq)).await;
+}

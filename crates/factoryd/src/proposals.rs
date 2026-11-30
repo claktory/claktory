@@ -247,17 +247,14 @@ fn propose(
     } else {
         crate::extensions::checklist::item_for(factory, agent, item).map_err(|problem| format!("item: {problem}. Nothing was proposed."))?
     };
-    // Read a pipe: the card says so, and where from.
-    let routes = crate::pipes::agents::routes(factory, agent);
-    let taint = (!routes.is_empty()).then(|| crate::pipes::agents::routes_json(&routes));
     let (id, (review_payload, review_digest)) = {
         let couldnt = |error: rusqlite::Error| format!("Couldn't record the proposal: {error}");
         let mut db = factory.store.db();
         let transaction = db.transaction().map_err(couldnt)?;
         transaction
             .execute(
-                "INSERT INTO proposals (agent, text, created, state, comment, taint, title) VALUES (?1, ?2, ?3, 'pending', '', ?4, ?5)",
-                params![agent, text, now_ms(), taint.as_ref().map(serde_json::Value::to_string), title],
+                "INSERT INTO proposals (agent, text, created, state, comment, title) VALUES (?1, ?2, ?3, 'pending', '', ?4)",
+                params![agent, text, now_ms(), title],
             )
             .map_err(couldnt)?;
         let id = transaction.last_insert_rowid();
@@ -283,12 +280,15 @@ fn propose(
             " Its id is {id}: if it stops applying before they decide in the request (they settle it in your chat, say), take it back with proposal_withdraw, or change it with proposal_update if what you propose changes."
         )
     };
-    let said =
-        format!("Proposed; {person} will approve or dismiss it.{take_back}{}", crate::extensions::checklist::taken_for(linked, &person));
+    let on_item = if !item.is_empty() {
+        crate::extensions::checklist::taken_for(linked, &person)
+    } else if crate::chats::kept(factory, agent) {
+        String::new()
+    } else {
+        crate::extensions::checklist::on_no_item(factory, agent, None)
+    };
+    let said = format!("Proposed; {person} will approve or dismiss it.{take_back}{on_item}");
     let mut details = json!({"proposal": id, "title": title, "text": text});
-    if let Some(taint) = taint {
-        details["taint"] = taint;
-    }
     if !resolved.is_empty() {
         details["grants"] = crate::proposal_grants::details(&resolved);
     }
@@ -686,11 +686,7 @@ pub(crate) fn decide(
         Ok(())
     };
     match &admitted {
-        // What the proposer read from outside comes with its words: what it
-        // had read when it wrote them, and since.
-        Some((admitted, person)) => {
-            factory.deliver_admitted(admitted, person, by.cloned(), self::read_before(&row).as_deref(), |transaction| claim(transaction))?
-        }
+        Some((admitted, person)) => factory.deliver_admitted(admitted, person, by.cloned(), |transaction| claim(transaction))?,
         None => claim(&factory.store.db())?,
     }
     (row.state, row.comment, row.decided, row.replied) = (state.to_owned(), comment.to_owned(), Some(decided), reply);
@@ -744,14 +740,6 @@ fn reviewed(row: &Row, grants: &[crate::proposal_grants::ForReview]) -> crate::d
         }],
         effects: grants.iter().map(|grant| grant.effect.clone()).collect(),
     }
-}
-
-/// What the proposal's agent had read from outside when it wrote it, as
-/// its card says: what the admin agent reading its words takes on too.
-fn read_before(row: &Row) -> Option<String> {
-    let routes = row.taint.as_deref().and_then(|taint| serde_json::from_str(taint).ok())?;
-    let names: Vec<String> = crate::pipes::agents::routes_from_json(&routes).into_iter().map(|route| route.pipe_name).collect();
-    (!names.is_empty()).then(|| format!("a proposal written after its agent read {}", names.join(", ")))
 }
 
 /// What the person is told when the gate refuses their approval.
@@ -953,11 +941,6 @@ fn update(factory: &Arc<Factory>, agent: &str, args: UpdateArgs) -> Result<ToolR
     let rivet_id = rivet(&factory.lock().config).map(|rivet| rivet.id.clone()).unwrap_or_default();
     let resolved =
         crate::proposal_grants::resolve_all(factory, agent, &rivet_id, &asked).map_err(|why| format!("{why} Nothing was changed."))?;
-    // Read a pipe or a web page since it proposed: the card says so now.
-    let routes = crate::pipes::agents::routes(factory, agent);
-    if !routes.is_empty() {
-        proposal.taint = Some(crate::pipes::agents::routes_json(&routes).to_string());
-    }
     let now = now_ms();
     // Kept only if the person didn't decide it, nor the agent change it,
     // meanwhile; its new revision and its grants together, so no reading

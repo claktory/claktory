@@ -582,6 +582,25 @@ pub(crate) async fn continue_on(
     Ok(())
 }
 
+/// Continues an agent waiting on its usage limit on `model` at `effort`,
+/// as the person approved an agent's request for
+/// (`crate::provider_requests`). On another provider it's kept as a switch,
+/// as ContinueOnAlternative's is, so it goes back by itself once its own
+/// provider has room again.
+pub(crate) async fn continue_with(factory: &Arc<Factory>, id: &str, model: &str, effort: &str, why: &str) -> Result<(), RequestError> {
+    let before = model_and_effort(factory, &factory.lock(), id).map(|(model, effort)| Before { model, effort });
+    let Some(before) = before else { return Err(RequestError::UnknownAgent(id.to_owned())) };
+    let kept = factory.usage_switches.kept().get(id).cloned();
+    let (before, hold_until) = kept.map_or((before, 0), |kept| (kept.before, kept.hold_until));
+    run_on(factory, id, model, effort, why).await?;
+    if provider_of(&before.model) != provider_of(model) {
+        factory.usage_switches.set(&factory.store, id, before, hold_until);
+    }
+    factory.broadcast_workspace(&factory.lock());
+    factory.capacity_changed();
+    Ok(())
+}
+
 /// SwitchBack.
 pub(crate) async fn switch_back(
     factory: &Arc<Factory>,

@@ -38,11 +38,11 @@ use Reach::{Config, Person, Tool, View};
 const SIGN_IN: &str = "the person's own accounts: only they sign in or out";
 const VAULT: &str = "only the person adds secret values or sets the vault's protections";
 const CARD: &str = "the person's answer to a request or a question";
-const BROWSER_HOURS: &str = "when agents may act in their browsers: a limit on agents no agent sets";
+
 const VOICE: &str = "the person's own words";
 const DRAWING: &str = "the person's own drawing";
 const CHAT: &str = "chats are the person's, and agents can't see them";
-const BROWSER: &str = "Claktory's browser (its live view, turns, errands' log, who's contained for errands, and its time zone and languages) is the person's own: never a tool's or a pipe's (Fugo, #435)";
+const BROWSER: &str = "Claktory's browser's live view, turns, input, opening and setting up are the person's own: never a tool's or a pipe's";
 const CODES: &str = "a site's recovery codes are the person's alone: shown only on their device, never to an agent, a tool or a pipe (Fugo, #435 W8b)";
 const DEVICE_SIGNS: &str = "a device's request to another Claktory is signed with the device's own key, which no agent holds";
 const ALERTS: &str = "reading an alert is the person's: an agent never clears one from their Needs you (Bruno 44235)";
@@ -62,6 +62,7 @@ pub(crate) fn reach(body: &Body) -> Vec<Reach> {
         Body::Hello(_) => vec![View],
         // Projects, agents and folders: the settings file.
         Body::CreateProject(_) | Body::UpdateProject(_) | Body::DeleteProject(_) => vec![Config(&["projects"])],
+        Body::SetLandHold(_) => vec![Tool(&["tree_hold"])],
         Body::CreateAgent(_) | Body::DeleteAgent(_) | Body::ArrangeAgent(_) | Body::RestoreArrangement(_) => {
             vec![Config(&["agents"])]
         }
@@ -87,31 +88,32 @@ pub(crate) fn reach(body: &Body) -> Vec<Reach> {
         | Body::AgentBrowserInput(_)
         | Body::TakeOverAgentBrowser(_)
         | Body::HandBackAgentBrowser(_)
-        | Body::StopAgentBrowser(_)
         | Body::OpenAgentBrowser(_)
-        | Body::DeleteAgentBrowserData(_)
-        | Body::SetAgentBrowserLocale(_)
-        | Body::SignOutAgentBrowserAccount(_)
-        | Body::ListTimeZones(_)
         | Body::WatchAgentTab(_)
         | Body::AgentTabFrameAck(_)
         | Body::AgentTabInput(_)
         | Body::SetUpMacBrowser(_)
         | Body::CancelMacBrowserSetup(_)
-        | Body::RemoveMacBrowser(_)
-        | Body::TestMacBrowserAgain(_)
         | Body::DismissMacBrowserOffer(_) => vec![Person(BROWSER)],
+        // On a card the person approves, typed and bound to what it showed.
+        Body::SetBrowserHours(_)
+        | Body::SetAgentBrowserLocale(_)
+        | Body::SignOutAgentBrowserAccount(_)
+        | Body::DeleteAgentBrowserData(_)
+        | Body::RemoveMacBrowser(_) => vec![Tool(&[crate::extensions::browsers::CHANGE_TOOL])],
+        Body::StopAgentBrowser(_) => vec![Tool(&[crate::extensions::browsers::STOP_TOOL])],
+        Body::TestMacBrowserAgain(_) => vec![Tool(&[crate::extensions::browsers::TEST_TOOL])],
+        // Page text: fenced, hidden, and read as the sites it came from.
+        Body::ListErrandLog(_) => vec![Tool(&[crate::extensions::browsers::LOG_TOOL])],
+        Body::ListTimeZones(_) => vec![View],
         // A site's recovery codes from an errand (#435 W8b, Fugo 42966):
         // only the person sees or keeps them.
         Body::ShowRecoveryCodes(_) | Body::KeepRecoveryCodes(_) => vec![Person(CODES)],
-        // Page text (Fugo 36686): never read untainted through View.
-        Body::ListErrandLog(_) => vec![Person(BROWSER)],
-        Body::SetBrowserHours(_) => vec![Person(BROWSER_HOURS)],
         // Refused for everyone since browser-simple (agents open their own
         // browser, and none is contained for it): kept for older apps.
         Body::OpenErrand(_) | Body::SetAgentContained(_) => vec![Person(BROWSER)],
         Body::ShuffleAvatar(_) => vec![Config(&["user.avatar.seed", "user.avatar.choice"])],
-        Body::LinkRequest(_) => vec![Person(DEVICE_SIGNS)],
+        Body::LinkRequest(_) | Body::LinkFollow(_) | Body::LinkUnfollow(_) => vec![Person(DEVICE_SIGNS)],
         Body::SetRemoteAccess(_) => vec![Config(&["remote.relays"])],
         // What a connection shows, reads and transfers.
         Body::SelectAgent(_)
@@ -135,11 +137,14 @@ pub(crate) fn reach(body: &Body) -> Vec<Reach> {
         | Body::SetLayout(_)
         | Body::PaneOpened(_)
         | Body::SetPresentation(_)
+        | Body::SetChecklistScope(_)
         | Body::WatchFiles(_)
         | Body::FetchApp(_)
         | Body::ListFolders(_)
         | Body::ReadFile(_)
         | Body::GetChecklist(_)
+        | Body::GetTeamChecklist(_)
+        | Body::ViewPanel(_)
         | Body::ListTasks(_)
         | Body::LoadEntries(_)
         | Body::ListThreads(_)
@@ -225,11 +230,12 @@ pub(crate) fn reach(body: &Body) -> Vec<Reach> {
         Body::MoveAccount(_) => vec![Tool(&[crate::extensions::models::ORDER_TOOL])],
         // A pipe: only who sends has a tool so far.
         Body::UpdatePipe(request) => update_pipe(request),
+        // On a card the person approves (`crate::provider_requests`): the
+        // sign-in itself, its questions included, stays on their device.
+        Body::StartLogin(_) | Body::CancelLogin(_) => vec![Tool(&[crate::provider_requests::SIGN_IN_TOOL])],
+        Body::SignOut(_) => vec![Tool(&[crate::provider_requests::REMOVE_TOOL])],
         // Only the person, on purpose.
-        Body::StartLogin(_)
-        | Body::AnswerLogin(_)
-        | Body::CancelLogin(_)
-        | Body::SignOut(_)
+        Body::AnswerLogin(_)
         | Body::UpdateAccount(_)
         | Body::AccountSignIn(_)
         | Body::AccountVerify(_)
@@ -258,8 +264,11 @@ pub(crate) fn reach(body: &Body) -> Vec<Reach> {
         | Body::RevealSecret(_)
         | Body::SetSecretAskEachTime(_)
         | Body::SetSecretSites(_)
-        | Body::SetAppSecret(_)
         | Body::SecretRequestDone(_) => vec![Person(VAULT)],
+        // An app's secret, on a card the person approves (B22): its value
+        // only ever comes from the person's own field on the card, or is a
+        // vault secret given to the app, never copied; never from an agent.
+        Body::SetAppSecret(_) => vec![Tool(&["apps_set_secret"])],
         Body::DecideProposal(_)
         | Body::AnswerAsk(_)
         | Body::UndoAnswer(_)
@@ -269,7 +278,8 @@ pub(crate) fn reach(body: &Body) -> Vec<Reach> {
         | Body::DecideAppGrant(_)
         | Body::DecideAppAccess(_)
         | Body::DecideComputerRequest(_)
-        | Body::UndoAppAccessChange(_)
+        | Body::DecideUpdateRequest(_)
+        | Body::DecideProviderRequest(_)
         | Body::UndoModelChange(_)
         | Body::DecideSuggestion(_)
         | Body::ApprovePipe(_)
@@ -326,12 +336,17 @@ pub(crate) fn reach(body: &Body) -> Vec<Reach> {
         | Body::DeleteChat(_)
         | Body::RenameChat(_)
         | Body::SetChatModel(_) => vec![Person(CHAT)],
-        Body::InstallUpdate(_) => vec![Person("the person chooses when Claktory updates")],
-        Body::InstallLocalApp(_) => vec![Person("installing an app is the person's review of what it may do")],
+        // On a card the person approves (`crate::update::requests`).
+        Body::InstallUpdate(_) => vec![Tool(&["updates_install"])],
+        // Installing or updating an app, and undoing a change to one's
+        // access: on a card the person approves (B22), bound to what it shows.
+        Body::InstallLocalApp(_) => vec![Tool(&["apps_install"])],
+        Body::UndoAppAccessChange(_) => vec![Tool(&["apps_undo"])],
         Body::SetLidClosed(_) => vec![Person("only this Mac's own app keeps it working with the lid closed")],
         Body::FreezeMove(_) | Body::DeleteMovedCopy(_) => vec![Person("the move's own screens, on the computers it moves between")],
         Body::BrowserStop(_) | Body::ClearBrowserLog(_) => vec![Person("browser control is the person's")],
-        Body::UseUsageReset(_) => vec![Person("it spends one of a subscription's resets")],
+        // On a card the person approves (`crate::provider_requests`).
+        Body::UseUsageReset(_) => vec![Tool(&[crate::provider_requests::RESET_TOOL])],
         Body::SendTestNotification(_) => vec![Person("it tests the person's own devices")],
         // The settings kept in factory.db: the Settings extension's tool (#422).
         Body::SetDiagnostics(_) | Body::SetKeepAwake(_) | Body::InstallSpeechModel(_) | Body::RemoveSpeechModel(_) | Body::PinApp(_) => {
@@ -340,11 +355,14 @@ pub(crate) fn reach(body: &Body) -> Vec<Reach> {
         // Ghiaccio's (#423 items 8-12).
         Body::StopAgent(_) => vec![Tool(&["agents_stop"])],
         Body::SetAppRunning(_) => vec![Tool(&["apps_set_running"])],
+        // Updating without asking widens whom the person trusts.
+        Body::SetAppUpdates(_) => vec![Person("whether an app updates itself without asking is the person's choice")],
         Body::CheckForUpdates(_) => vec![Tool(&["updates_check"])],
         Body::RefreshModels(_) => vec![Tool(&["models_refresh"])],
         // Reads what's stale when the person looks (friend bug #41): what
         // they see, which models_refresh reads for Rivet.
         Body::ProvidersShown(_) => vec![View],
+        Body::AppsShown(_) => vec![View],
         Body::DeleteBranch(_) => vec![Tool(&["conversation_delete"])],
         Body::TryAgainNow(_) => vec![Tool(&["models_try_now"])],
         // Restarting Claktory under its background service (friend bug #24).
@@ -443,6 +461,7 @@ fn update_settings(request: &v1::UpdateSettings) -> Vec<Reach> {
         resource_alerts_to_admins: _,
         resource_alert_agents: _,
         signup_email: _,
+        open_filling_window: _,
     } = request;
     vec![
         Config(&[
@@ -460,6 +479,7 @@ fn update_settings(request: &v1::UpdateSettings) -> Vec<Reach> {
             "resources.alert_agents",
             "display.sidebar_width",
             "display.panel_width",
+            "display.open_filling_window",
             "user.name",
             "user.signup_email",
             "compaction.idle",
@@ -493,9 +513,13 @@ fn update_pipe(request: &v1::UpdatePipe) -> Vec<Reach> {
         quarantined: _,
         review_incoming: _,
         send_only: _,
+        lift_ids: _,
     } = request;
     // Its name, what it's for and its instructions on a card (#471 G2).
-    vec![Tool(&["pipes_sender", "pipes_settings"])]
+    vec![
+        Tool(&["pipes_sender", "pipes_settings"]),
+        Person("letting go an agent still limited after it left a pipe is the person's: it read the pipe while limited to it"),
+    ]
 }
 
 #[cfg(test)]

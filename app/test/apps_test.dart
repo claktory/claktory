@@ -999,4 +999,264 @@ void main() {
       expect(find.text('Add a file…'), findsNothing);
     });
   });
+
+  group('from GitHub', () {
+    AppOrigin origin({AppKeyMatch match = AppKeyMatch.APP_KEY_MATCH_NONE}) =>
+        AppOrigin(
+          repository: 'harbor/tides',
+          tag: 'v1.0.0',
+          publishedMs: Int64(DateTime(2025, 11, 17, 12).millisecondsSinceEpoch),
+          immutable: true,
+          keyFingerprint: 'ab12 cd34 ef56 7890',
+          key: 'TUNvd0tleUJhc2U2NA==',
+          keyMatch: match,
+          link: 'https://github.com/harbor/tides/releases/tag/v1.0.0',
+          saysBy: 'Harbor Labs',
+        );
+
+    AppInfo tides({
+      AppUpdates updates = AppUpdates.APP_UPDATES_ASK,
+      String update = '',
+    }) => AppInfo(
+      id: 'tides',
+      name: 'Tides',
+      version: '1.0.0',
+      publisher: 'Harbor Labs',
+      tier: AppTier.APP_TIER_COMMUNITY,
+      state: AppState.APP_STATE_RUNNING,
+      origin: origin(match: AppKeyMatch.APP_KEY_MATCH_UNSPECIFIED)
+        ..movedFrom = 'harbor/old-tides',
+      updates: updates,
+      updateAvailable: update,
+    );
+
+    testWidgets('opening the Apps tab has Claktory look for newer releases', (
+      tester,
+    ) async {
+      final harness = Harness(_workspace());
+      await _show(tester, harness, const AppsList());
+      expect(_sent(harness, (m) => m.hasAppsShown()), hasLength(1));
+    });
+
+    testWidgets('Install from a link… reviews the release, with where it '
+        'comes from and its key, then installs the file reviewed', (
+      tester,
+    ) async {
+      final harness = Harness(_workspace(apps: []));
+      harness.backend.appPermissions = AppPermissions(
+        sha256: 'ff00',
+        id: 'tides',
+        name: 'Tides',
+        version: '1.0.0',
+        publisher: 'Harbor Labs',
+        tier: AppTier.APP_TIER_COMMUNITY,
+        hosts: ['api.tides.example'],
+        origin: origin(),
+      );
+      await _show(tester, harness, const AppsList());
+      await tester.tap(find.text('Install from a link…'));
+      await pumpFrames(tester);
+      expect(find.text('Install from a link'), findsOneWidget);
+      await tester.enterText(
+        find.byType(EditableText),
+        ' https://github.com/harbor/tides ',
+      );
+      await tester.pump();
+      await tester.tap(find.text('Continue'));
+      await pumpFrames(tester);
+      final review = _sent(
+        harness,
+        (m) => m.hasInstallLocalApp(),
+      ).single.installLocalApp;
+      expect(
+        (review.link, review.approve, review.content.isEmpty),
+        ('https://github.com/harbor/tides', false, true),
+      );
+      expect(find.text('Install Tides?'), findsOneWidget);
+      expect(
+        find.text('From GitHub: harbor/tides', findRichText: true),
+        findsOneWidget,
+      );
+      expect(
+        find.text('Release v1.0.0 · Published Mon 17 Nov 2025'),
+        findsOneWidget,
+      );
+      expect(
+        find.text("Locked release · Can't be changed after it was published"),
+        findsOneWidget,
+      );
+      expect(find.text("Says it's by Harbor Labs"), findsOneWidget);
+      // Who made it is said once, as the app's own words.
+      expect(find.textContaining('Community app'), findsNothing);
+      expect(find.text('Key ab12 cd34 ef56 7890'), findsOneWidget);
+      expect(
+        find.text(
+          'Your link named no key: check this fingerprint with the '
+          'developer',
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('TUNvd0tleUJhc2U2NA=='), findsNothing);
+      await tester.tap(find.text('Show full key'));
+      await pumpFrames(tester);
+      expect(find.text('TUNvd0tleUJhc2U2NA=='), findsOneWidget);
+      await tester.tap(find.text('Install'));
+      await pumpFrames(tester);
+      final install = _sent(
+        harness,
+        (m) => m.hasInstallLocalApp(),
+      ).last.installLocalApp;
+      expect(
+        (install.link, install.approve, install.sha256),
+        ('https://github.com/harbor/tides', true, 'ff00'),
+      );
+      expect(find.text('Install Tides?'), findsNothing);
+    });
+
+    testWidgets("a link Claktory can't use says why as it reads, the link "
+        'kept to correct', (tester) async {
+      final harness = Harness(_workspace(apps: []))
+        ..backend.refuse =
+            'Paste a link to a GitHub repository or one of its releases.';
+      await _show(tester, harness, const AppsList());
+      await tester.tap(find.text('Install from a link…'));
+      await pumpFrames(tester);
+      await tester.enterText(find.byType(EditableText), 'github.com/x');
+      await tester.pump();
+      await tester.tap(find.text('Continue'));
+      await pumpFrames(tester);
+      expect(
+        find.text(
+          'Paste a link to a GitHub repository or one of its releases.',
+        ),
+        findsOneWidget,
+      );
+      expect(
+        tester.widget<EditableText>(find.byType(EditableText)).controller.text,
+        'github.com/x',
+      );
+    });
+
+    testWidgets('a key the link named, or the installed one had, says so', (
+      tester,
+    ) async {
+      for (final (match, line) in [
+        (AppKeyMatch.APP_KEY_MATCH_LINK, 'Matches the key in your link'),
+        (AppKeyMatch.APP_KEY_MATCH_INSTALLED, 'Same key as installed'),
+      ]) {
+        await tester.pumpWidget(const SizedBox());
+        final harness = Harness(_workspace(apps: []));
+        await _show(
+          tester,
+          harness,
+          AppReview(
+            permissions: AppPermissions(
+              name: 'Tides',
+              version: '1.0.0',
+              origin: origin(match: match),
+            ),
+          ),
+        );
+        expect(find.text(line), findsOneWidget);
+        expect(find.textContaining('named no key'), findsNothing);
+      }
+    });
+
+    testWidgets('an installed one says where it comes from and offers '
+        "Updates itself, off until it's turned on", (tester) async {
+      final harness = Harness(_workspace(apps: [tides()]));
+      await _show(tester, harness, const AppsList());
+      await tester.tap(_labeled('Tides'));
+      await pumpFrames(tester);
+      expect(
+        find.text('From GitHub: harbor/tides', findRichText: true),
+        findsOneWidget,
+      );
+      expect(
+        find.text('Moved from harbor/old-tides to harbor/tides'),
+        findsOneWidget,
+      );
+      // Its key was checked when it was installed: no line about a link.
+      expect(find.textContaining('your link'), findsNothing);
+      final toggle = find.byWidgetPredicate(
+        (w) => w is Toggle && w.label == 'Updates itself',
+      );
+      expect(tester.widget<Toggle>(toggle).value, isFalse);
+      await tester.tap(toggle);
+      await pumpFrames(tester);
+      final set = _sent(harness, (m) => m.hasSetAppUpdates()).single;
+      expect(
+        (set.setAppUpdates.appId, set.setAppUpdates.updates),
+        ('tides', AppUpdates.APP_UPDATES_NOTHING_NEW),
+      );
+    });
+
+    testWidgets('turned on, the switch turns it back to asking', (
+      tester,
+    ) async {
+      final harness = Harness(
+        _workspace(apps: [tides(updates: AppUpdates.APP_UPDATES_NOTHING_NEW)]),
+      );
+      await _show(tester, harness, const AppsList());
+      await tester.tap(_labeled('Tides'));
+      await pumpFrames(tester);
+      await tester.tap(
+        find.byWidgetPredicate(
+          (w) => w is Toggle && w.label == 'Updates itself',
+        ),
+      );
+      await pumpFrames(tester);
+      expect(
+        _sent(
+          harness,
+          (m) => m.hasSetAppUpdates(),
+        ).single.setAppUpdates.updates,
+        AppUpdates.APP_UPDATES_ASK,
+      );
+    });
+
+    testWidgets('an app not from GitHub has no Updates itself', (tester) async {
+      final harness = Harness(_workspace());
+      await _show(tester, harness, const AppsList());
+      await tester.tap(_labeled('Telegram'));
+      await pumpFrames(tester);
+      expect(find.text('Updates itself'), findsNothing);
+      expect(find.textContaining('From GitHub'), findsNothing);
+    });
+
+    testWidgets('a newer release offers Update to, reviewed from its link', (
+      tester,
+    ) async {
+      final harness = Harness(_workspace(apps: [tides(update: '1.1.0')]));
+      harness.backend.appPermissions = AppPermissions(
+        sha256: 'ee11',
+        id: 'tides',
+        name: 'Tides',
+        version: '1.1.0',
+        installedVersion: '1.0.0',
+        origin: origin(match: AppKeyMatch.APP_KEY_MATCH_INSTALLED),
+      );
+      await _show(tester, harness, const AppsList());
+      expect(find.text('v1.0.0 installed'), findsOneWidget);
+      await tester.tap(find.text('Update to v1.1.0'));
+      await pumpFrames(tester);
+      final review = _sent(
+        harness,
+        (m) => m.hasInstallLocalApp(),
+      ).single.installLocalApp;
+      expect(
+        (review.link, review.approve),
+        ('https://github.com/harbor/tides/releases/tag/v1.0.0', false),
+      );
+      expect(find.text('Update Tides to v1.1.0?'), findsOneWidget);
+      expect(find.text('Same key as installed'), findsOneWidget);
+      await tester.tap(find.text('Update'));
+      await pumpFrames(tester);
+      final install = _sent(
+        harness,
+        (m) => m.hasInstallLocalApp(),
+      ).last.installLocalApp;
+      expect((install.approve, install.sha256), (true, 'ee11'));
+    });
+  });
 }

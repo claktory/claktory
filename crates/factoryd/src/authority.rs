@@ -145,9 +145,12 @@ pub(crate) fn strip_workspace(workspace: &mut v1::Workspace) {
 }
 
 /// `strip_workspace` for a connection with `authority`: the Windows app's
-/// (LocalUncontained) keeps a model provider's sign-in code, since it may
-/// sign in to one (StartLogin) and the code only finishes a sign-in whose
-/// tokens go to this Claktory; so does a device of the organization's.
+/// (LocalUncontained) keeps a model provider's sign-in flow, since it may
+/// sign in to one (StartLogin) and the flow only finishes a sign-in whose
+/// tokens go to this Claktory; so does a device of the organization's. Any
+/// other keeps only that a flow is under way: its address, code and
+/// question would let someone finish it with their own provider account,
+/// signing this Claktory in as them.
 pub(crate) fn strip_workspace_for(workspace: &mut v1::Workspace, authority: Authority) {
     for pipe in &mut workspace.pipes {
         pipe.digits.clear();
@@ -161,6 +164,10 @@ pub(crate) fn strip_workspace_for(workspace: &mut v1::Workspace, authority: Auth
         && !matches!(authority, Authority::LocalUncontained | Authority::Member)
     {
         login.user_code.clear();
+        login.url.clear();
+        login.verification_url.clear();
+        login.instructions.clear();
+        login.prompt = None;
     }
     if let Some(account) = &mut workspace.account {
         account.authorizations_waiting.clear();
@@ -169,6 +176,17 @@ pub(crate) fn strip_workspace_for(workspace: &mut v1::Workspace, authority: Auth
         for device in &mut remote.pending_devices {
             device.number.clear();
         }
+        if authority == Authority::LocalUncontained {
+            remote.allow_notices.retain(|notice| !notice.dismissed_on_windows);
+        }
+    }
+    // What the Windows app dismissed about a device leaves its Needs you
+    // only: the person's other devices still have it (`remote::Dismisser`).
+    if authority == Authority::LocalUncontained {
+        let before = workspace.alerts.len();
+        workspace.alerts.retain(|alert| !alert.read_on_windows);
+        let gone = u32::try_from(before - workspace.alerts.len()).unwrap_or(u32::MAX);
+        workspace.alerts_unread = workspace.alerts_unread.saturating_sub(gone);
     }
     // Only the person takes an answer back; the test person too.
     if authority != Authority::TestPerson {
@@ -203,10 +221,11 @@ pub enum Class {
     /// The Windows app's token unless it approves (or answers) a proposal
     /// whose grants change a pipe's settings, which only the person may.
     LocalUnlessPipeGrant,
-    /// The Windows app's token unless it approves a card that turns an
-    /// agent's browser on (`crate::errands::turn_on`), which only the
-    /// person may.
-    LocalUnlessBrowserCard,
+    /// Approving a card: as the request the card stands for
+    /// (`crate::card_actions::Underlying`), so the Windows app's token
+    /// approves only what it could ask for itself. Dismissing or replying
+    /// changes nothing, and is Local.
+    LocalByCard,
     /// Only the person: a paired device, or Claktory's own Mac app. The
     /// boundary set (§9): devices, the tunnel, approving a computer's
     /// sign-in or a move, the account, the recovery key and codes, moves,
@@ -248,8 +267,16 @@ pub fn class(body: &Body) -> Class {
         | Body::DeleteAgent(_)
         | Body::DeleteProject(_)
         | Body::UpdateProject(_)
+        | Body::SetLandHold(_)
         | Body::RestoreSettings(_)
         | Body::InstallUpdate(_)
+        // Approving an agent's update request does what InstallUpdate does,
+        // so it takes InstallUpdate's class.
+        | Body::DecideUpdateRequest(_)
+        // Approving an agent's request about a provider does what using a
+        // reset, continuing on another provider, signing in or out (and,
+        // with a vault key, giving a secret) does: all of this class.
+        | Body::DecideProviderRequest(_)
         | Body::FocusProject(_)
         | Body::ExpandFolder(_)
         | Body::ShowAllFiles(_)
@@ -320,6 +347,7 @@ pub fn class(body: &Body) -> Class {
         | Body::LoadUsage(_)
         | Body::InstallLocalApp(_)
         | Body::SetAppRunning(_)
+        | Body::SetAppUpdates(_)
         | Body::UninstallApp(_)
         | Body::GrantApp(_)
         | Body::SubscribeApp(_)
@@ -369,6 +397,7 @@ pub fn class(body: &Body) -> Class {
         | Body::SaveInkLayer(_)
         | Body::DeleteInkLayer(_)
         | Body::SetPresentation(_)
+        | Body::SetChecklistScope(_)
         | Body::CreateSketch(_)
         | Body::CheckForUpdates(_)
         | Body::SetDiagnostics(_)
@@ -390,6 +419,8 @@ pub fn class(body: &Body) -> Class {
         | Body::ListMonitors(_)
         | Body::ListMonitorHistory(_)
         | Body::GetChecklist(_)
+        | Body::GetTeamChecklist(_)
+        | Body::ViewPanel(_)
         | Body::ListTasks(_)
         | Body::CreatePipeGroup(_)
         | Body::RenamePipeGroup(_)
@@ -442,6 +473,7 @@ pub fn class(body: &Body) -> Class {
         | Body::SetSecretSites(_)
         | Body::SignOutAgentBrowserAccount(_)
         | Body::ProvidersShown(_)
+        | Body::AppsShown(_)
         | Body::ReadAlerts(_)
         | Body::CheckProtectedPlaces(_)
         | Body::DismissProtectedPlace(_)
@@ -524,9 +556,9 @@ pub fn class(body: &Body) -> Class {
         }
         // A device's own signed request to another Claktory: only a
         // device, through the tunnel, has a key to sign it with.
-        Body::LinkRequest(_) => Class::Person,
+        Body::LinkRequest(_) | Body::LinkFollow(_) | Body::LinkUnfollow(_) => Class::Person,
         Body::DecideProposal(_) => Class::LocalUnlessPipeGrant,
-        Body::AnswerAsk(_) => Class::LocalUnlessBrowserCard,
+        Body::AnswerAsk(_) => Class::LocalByCard,
     }
 }
 
@@ -542,11 +574,22 @@ pub(crate) fn local_may(factory: &crate::Factory, body: &Body) -> bool {
             }
             _ => true,
         },
-        Class::LocalUnlessBrowserCard => match body {
-            Body::AnswerAsk(answer) => !crate::errands::turn_on::answer_turns_browser_on(factory, answer),
+        Class::LocalByCard => match body {
+            Body::AnswerAsk(answer) => crate::extensions::ask::approving(factory, answer).iter().all(|card| local_may_approve(card, |body| local_may(factory, body))),
             _ => true,
         },
         Class::Person => false,
+    }
+}
+
+/// Whether the Windows app's token may approve a card that makes this,
+/// given whether it may send a request (`may`).
+fn local_may_approve(card: &crate::card_actions::Approves, may: impl Fn(&Body) -> bool) -> bool {
+    use crate::card_actions::{Approves, Underlying};
+    match card {
+        Approves::Answer | Approves::Card(Underlying::Here(_)) => true,
+        Approves::Card(Underlying::Request(body)) => !matches!(**body, Body::AnswerAsk(_)) && may(body),
+        Approves::Card(Underlying::Person) | Approves::Unreadable => false,
     }
 }
 
@@ -571,6 +614,7 @@ const PIPES: &str = "A test person can't approve a change to a pipe.";
 const PLANS: &str = "A test person can't change how Claktory uses your plans.";
 const BROWSER_CONTROL: &str = "A test person can't stand in for the app's browser control.";
 const SIGN_INS: &str = "A test person can't change your model sign-ins.";
+const PROVIDERS: &str = "A test person can't approve an agent's request about your model providers.";
 const OFF_THE_COMPUTER: &str = "A test person can't send anything off this computer.";
 const THE_COMPUTER: &str = "A test person can't change how this computer runs Claktory.";
 const BROWSER_HOURS: &str = "A test person can't change browser hours.";
@@ -596,7 +640,7 @@ fn test_person_rule(body: &Body) -> TestPersonRule {
     match class(body) {
         Class::Person | Class::LocalSignIn | Class::LocalAlerted => return Refused(BOUNDARY),
         Class::LocalUnlessPipeGrant => return UnlessPipeGrant,
-        Class::Tool | Class::Local | Class::LocalUnlessBrowserCard => {}
+        Class::Tool | Class::Local | Class::LocalByCard => {}
     }
     match body {
         Body::RevealSecret(_)
@@ -614,6 +658,7 @@ fn test_person_rule(body: &Body) -> TestPersonRule {
             Refused(BROWSER_CONTROL)
         }
         Body::UseUsageReset(_) | Body::SetUsageAutoContinue(_) => Refused(PLANS),
+        Body::DecideProviderRequest(decision) if decision.approve && !decision.reply => Refused(PROVIDERS),
         Body::StartLogin(_)
         | Body::AnswerLogin(_)
         | Body::CancelLogin(_)
@@ -629,25 +674,20 @@ fn test_person_rule(body: &Body) -> TestPersonRule {
     }
 }
 
-/// Whether the test person may approve a card that makes `action` when
-/// approved (none: a question, a review, a procedure's step).
-fn test_person_may_approve(action: Option<&crate::card_actions::Action>) -> Result<(), &'static str> {
-    use crate::card_actions::Action;
-    match action {
-        None | Some(Action::UninstallApp { .. } | Action::Browser(_)) => Ok(()),
-        Some(Action::Execute(_)) => Err(COMMANDS),
-        Some(Action::Handoff { .. } | Action::BrowserSignOut { .. }) => Err(HANDOFFS),
-        Some(Action::AutoContinue { .. }) => Err(PLANS),
-        Some(
-            Action::Pipe(_)
-            | Action::GroupPipe { .. }
-            | Action::Share { .. }
-            | Action::ShowShare { .. }
-            | Action::ReleaseReader { .. }
-            | Action::DecideReports { .. }
-            | Action::ApprovePipe(_)
-            | Action::TrustPipe(_),
-        ) => Err(PIPES),
+/// Whether the test person may approve a card that makes this: what it may
+/// send itself of the request it stands for.
+fn test_person_may_approve(card: &crate::card_actions::Approves) -> Result<(), &'static str> {
+    use crate::card_actions::{Approves, Here, Underlying};
+    match card {
+        Approves::Answer => Ok(()),
+        Approves::Card(Underlying::Request(body)) if !matches!(**body, Body::AnswerAsk(_)) => match test_person_rule(body) {
+            TestPersonRule::May => Ok(()),
+            TestPersonRule::Refused(why) => Err(why),
+            TestPersonRule::UnlessPipeGrant | TestPersonRule::ByCard => Err(BOUNDARY),
+        },
+        Approves::Card(Underlying::Here(Here::Command)) => Err(COMMANDS),
+        Approves::Card(Underlying::Here(Here::Handoff)) => Err(HANDOFFS),
+        Approves::Card(Underlying::Request(_) | Underlying::Person) | Approves::Unreadable => Err(BOUNDARY),
     }
 }
 
@@ -679,9 +719,7 @@ pub(crate) async fn test_person_may(factory: &std::sync::Arc<crate::Factory>, bo
             _ => Ok(()),
         },
         TestPersonRule::ByCard => match body {
-            Body::AnswerAsk(answer) => {
-                test_person_may_approve(crate::extensions::ask::action_of(factory, &answer.agent_id, answer.seq).await.as_ref())
-            }
+            Body::AnswerAsk(answer) => crate::extensions::ask::approving(factory, answer).iter().try_for_each(test_person_may_approve),
             _ => Ok(()),
         },
     }
@@ -1276,11 +1314,22 @@ mod tests {
     use super::*;
 
     /// The Windows app and an organization's device see a model provider's
-    /// sign-in code, a tool and the test person don't; none sees the rest.
+    /// sign-in flow, a tool and the test person only that it's under way;
+    /// none sees the rest.
     #[test]
     fn only_the_windows_app_and_an_organizations_device_see_a_providers_sign_in_code() {
+        let flow = v1::LoginFlow {
+            provider_id: "anthropic".into(),
+            url: "https://claude.ai/oauth/authorize?code_challenge=x".into(),
+            instructions: "Open https://claude.ai/oauth/authorize?code_challenge=x".into(),
+            user_code: "AB12-CD34".into(),
+            verification_url: "https://github.com/login/device".into(),
+            prompt: Some(v1::LoginPrompt { kind: v1::LoginPromptKind::Code.into(), ..Default::default() }),
+            progress: "Waiting for the browser".into(),
+            ..Default::default()
+        };
         let workspace = v1::Workspace {
-            login: Some(v1::LoginFlow { user_code: "AB12-CD34".into(), ..Default::default() }),
+            login: Some(flow.clone()),
             pipes: vec![v1::Pipe { digits: "1234".into(), ..Default::default() }],
             account: Some(v1::ClaktoryAccount { authorizations_waiting: vec![Default::default()], ..Default::default() }),
             ..Default::default()
@@ -1301,6 +1350,41 @@ mod tests {
         let mut tools = workspace.clone();
         strip_workspace(&mut tools);
         assert_eq!(tools.login.map(|login| login.user_code).unwrap_or_default(), "");
+        // Nothing of the flow that finishes it, only that it's under way.
+        let under_way = v1::LoginFlow { provider_id: "anthropic".into(), progress: "Waiting for the browser".into(), ..Default::default() };
+        for authority in [Authority::Tool, Authority::TestPerson] {
+            let mut workspace = workspace.clone();
+            strip_workspace_for(&mut workspace, authority);
+            assert_eq!(workspace.login.as_ref(), Some(&under_way), "{authority:?}");
+        }
+        for authority in [Authority::LocalUncontained, Authority::Member] {
+            let mut workspace = workspace.clone();
+            strip_workspace_for(&mut workspace, authority);
+            assert_eq!(workspace.login.as_ref(), Some(&flow), "{authority:?}");
+        }
+    }
+
+    /// What the Windows app dismissed about a device is left out of its own
+    /// Workspace only.
+    #[test]
+    fn a_device_notice_dismissed_on_windows_leaves_only_the_windows_apps_workspace() {
+        let alert = |id: &str, read_on_windows| v1::Alert { id: id.into(), device_id: "tablet".into(), read_on_windows, ..Default::default() };
+        let notice = |id: &str, dismissed_on_windows| v1::AllowNotice { device_id: id.into(), dismissed_on_windows, ..Default::default() };
+        let workspace = v1::Workspace {
+            alerts: vec![alert("a1", true), alert("a2", false)],
+            alerts_unread: 2,
+            remote: Some(v1::RemoteAccess { allow_notices: vec![notice("tablet", true), notice("phone", false)], ..Default::default() }),
+            ..Default::default()
+        };
+        let seen = |authority| {
+            let mut workspace = workspace.clone();
+            strip_workspace_for(&mut workspace, authority);
+            let alerts: Vec<String> = workspace.alerts.iter().map(|alert| alert.id.clone()).collect();
+            let notices: Vec<String> = workspace.remote.map(|remote| remote.allow_notices.into_iter().map(|notice| notice.device_id).collect()).unwrap_or_default();
+            (alerts, workspace.alerts_unread, notices)
+        };
+        assert_eq!(seen(Authority::LocalUncontained), (vec!["a2".to_owned()], 1, vec!["phone".to_owned()]));
+        assert_eq!(seen(Authority::Person), (vec!["a1".to_owned(), "a2".to_owned()], 2, vec!["tablet".to_owned(), "phone".to_owned()]));
     }
 
     #[test]
@@ -1356,7 +1440,7 @@ mod tests {
             assert_eq!(class(&body), Class::LocalAlerted, "{body:?}");
         }
         assert_eq!(class(&Body::DecideProposal(v1::DecideProposal::default())), Class::LocalUnlessPipeGrant);
-        assert_eq!(class(&Body::AnswerAsk(v1::AnswerAsk::default())), Class::LocalUnlessBrowserCard);
+        assert_eq!(class(&Body::AnswerAsk(v1::AnswerAsk::default())), Class::LocalByCard);
         let person = [
             Body::DecidePipeMessage(v1::DecidePipeMessage::default()),
             Body::ConfirmDevice(v1::ConfirmDevice::default()),
@@ -1505,7 +1589,7 @@ mod tests {
             match class(body) {
                 Class::Person | Class::LocalSignIn | Class::LocalAlerted => assert_eq!(rule, Refused(BOUNDARY), "{body:?}"),
                 Class::LocalUnlessPipeGrant => assert_eq!(rule, UnlessPipeGrant, "{body:?}"),
-                Class::Tool | Class::Local | Class::LocalUnlessBrowserCard => may += usize::from(rule == May),
+                Class::Tool | Class::Local | Class::LocalByCard => may += usize::from(rule == May),
             }
         }
         assert!(may > 150, "{may} allowed");
@@ -1558,14 +1642,99 @@ mod tests {
         assert_eq!(test_person_rule(&Body::AnswerAsk(v1::AnswerAsk::default())), ByCard);
     }
 
+    /// An app's install, as its card keeps it.
+    fn app_install() -> crate::card_actions::apps::Install {
+        serde_json::from_value(serde_json::json!({
+            "path": "/tmp/weather.clapp", "bundled": "", "sha256": "ab", "id": "weather", "version": "1.0.0",
+            "installed": "", "card": "", "digest": "",
+        }))
+        .expect("an install")
+    }
+
+    /// An app's secret: from the vault, or typed on its card.
+    fn app_secret(vault: bool) -> crate::card_actions::apps::Secret {
+        let vault = vault.then(|| serde_json::json!({"id": "s1", "name": "Weather key"}));
+        serde_json::from_value(serde_json::json!({"app": "weather", "name": "api_key", "sha256": "ab", "hosts": [], "vault": vault}))
+            .expect("a secret")
+    }
+
+    /// Every card, approved by the Windows app's token and by the test
+    /// person: each gets what the request it stands for gets, so neither
+    /// approves on a card what it can't ask for itself.
     #[test]
-    fn the_test_person_approves_a_question_or_an_app_removal_and_no_other_change() {
-        use crate::card_actions::Action;
-        assert_eq!(test_person_may_approve(None), Ok(()));
-        assert_eq!(test_person_may_approve(Some(&Action::UninstallApp { app: "charts".into(), keep_data: true })), Ok(()));
-        assert_eq!(test_person_may_approve(Some(&Action::AutoContinue { on: true })), Err(PLANS));
-        let reader = Action::ReleaseReader { agent: "builder".into(), fresh: false };
-        assert_eq!(test_person_may_approve(Some(&reader)), Err(PIPES));
+    fn a_cards_approval_is_held_to_the_request_it_stands_for() {
+        use crate::card_actions::{Action, Approves, PipeChange};
+        use crate::errands::turn_on::Whose;
+        use crate::extensions::browsers::{Asked, Change};
+        let whose = || Whose { agent: "builder".into(), incarnation: "1".into() };
+        let settings = |change: Change| {
+            Approves::Card(Action::BrowserSettings(Box::new(Asked { change, before: String::new(), incarnation: String::new() })).underlying())
+        };
+        let command = |browser: Option<Whose>, computer: Option<String>| crate::command_cards::Command {
+            command: "ls".into(),
+            cwd: "/tmp".into(),
+            machine: String::new(),
+            timeout_seconds: 60,
+            warnings: Vec::new(),
+            browser,
+            computer,
+        };
+        // The Windows app's token sends what `local_may` allows; for these
+        // requests that's their class alone.
+        let windows = |body: &Body| matches!(class(body), Class::Tool | Class::Local | Class::LocalSignIn | Class::LocalAlerted);
+        let cards: Vec<(Approves, bool, Result<(), &str>)> = vec![
+            (Approves::Answer, true, Ok(())),
+            (Approves::Unreadable, false, Err(BOUNDARY)),
+            (Approves::of("{\"kind\": \"from_a_newer_version\"}", ""), false, Err(BOUNDARY)),
+            (Approves::of("", "builder"), true, Ok(())),
+            (Approves::Card(Action::AutoContinue { on: true }.underlying()), true, Err(PLANS)),
+            (Approves::Card(Action::UninstallApp { app: "charts".into(), keep_data: true }.underlying()), true, Ok(())),
+            (Approves::Card(Action::Pipe(Box::new(PipeChange { pipe: "p".into(), ..Default::default() })).underlying()), false, Err(BOUNDARY)),
+            (
+                Approves::Card(Action::GroupPipe { pipe: "p".into(), group: "g".into(), websites: Vec::new(), shares: Vec::new() }.underlying()),
+                true,
+                Ok(()),
+            ),
+            (
+                Approves::Card(
+                    Action::Share { pipe: "p".into(), port: 3000, name: "site".into(), listener: None, again: None, hours: Some(1) }.underlying(),
+                ),
+                false,
+                Err(BOUNDARY),
+            ),
+            (Approves::Card(Action::ShowShare { pipe: "p".into(), share: "s".into(), key: "k".into() }.underlying()), true, Ok(())),
+            (Approves::Card(Action::ReleaseReader { agent: "builder".into(), fresh: false }.underlying()), false, Err(BOUNDARY)),
+            (
+                Approves::Card(Action::DecideReports { pipe: "p".into(), send: true, recipient: "r".into(), waiting: vec![1] }.underlying()),
+                false,
+                Err(BOUNDARY),
+            ),
+            (Approves::Card(Action::ApprovePipe(Box::default()).underlying()), false, Err(BOUNDARY)),
+            (Approves::Card(Action::TrustPipe(Default::default()).underlying()), false, Err(BOUNDARY)),
+            (Approves::Card(Action::Execute(Box::new(command(None, None))).underlying()), true, Err(COMMANDS)),
+            (Approves::Card(Action::Execute(Box::new(command(Some(whose()), None))).underlying()), false, Err(BOUNDARY)),
+            (Approves::Card(Action::Execute(Box::new(command(None, Some("build-box".into())))).underlying()), false, Err(BOUNDARY)),
+            (Approves::Card(Action::Handoff { handoff: Box::default() }.underlying()), true, Err(HANDOFFS)),
+            (
+                Approves::Card(Action::BrowserSignOut { provider: "google".into(), secret: "s".into(), errand: "e".into() }.underlying()),
+                true,
+                Err(HANDOFFS),
+            ),
+            (Approves::Card(Action::Browser(whose()).underlying()), false, Err(BOUNDARY)),
+            (Approves::Card(Action::InstallApp(Box::new(app_install())).underlying()), true, Ok(())),
+            (Approves::Card(Action::UndoAppChange { change: 7 }.underlying()), true, Ok(())),
+            (Approves::Card(Action::AppSecret(Box::new(app_secret(true))).underlying()), false, Err(BOUNDARY)),
+            (Approves::Card(Action::AppSecret(Box::new(app_secret(false))).underlying()), true, Err(SECRETS)),
+            (settings(Change::Hours { agent: "builder".into(), hours: Some((540, 1080)), use_default: false }), true, Err(BROWSER_HOURS)),
+            (settings(Change::Locale { time_zone: Some("Europe/Rome".into()), languages: None }), true, Ok(())),
+            (settings(Change::SignOut { agent: "builder".into(), site: "https://shop.example".into() }), true, Err(HANDOFFS)),
+            (settings(Change::DeleteData { agent: "builder".into() }), true, Ok(())),
+            (settings(Change::RemoveMac), false, Err(BOUNDARY)),
+        ];
+        for (card, windows_may, test_person) in &cards {
+            assert_eq!(local_may_approve(card, windows), *windows_may, "the Windows app's token, {card:?}");
+            assert_eq!(test_person_may_approve(card), *test_person, "the test person, {card:?}");
+        }
     }
 
     #[test]

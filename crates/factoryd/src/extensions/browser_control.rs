@@ -247,13 +247,6 @@ async fn command(factory: &Arc<Factory>, agent: &str, session: &str, op: Op) -> 
         }
         Ok(answer) => {
             let origin = factory.browser_origin(session);
-            // A page's words are a stranger's: the agent that read them is
-            // tainted, as by a pipe, before it sees them (Fugo's point 6). A
-            // fill's answer can carry what the field shows, and a navigation's
-            // where the page went.
-            if matches!(answer, schema::Answer::Page(_) | schema::Answer::Filled(_) | schema::Answer::Navigated(_)) {
-                crate::pipes::agents::taint(factory, agent, &crate::pipes::agents::Kind::Browser(&origin).key());
-            }
             Ok(ToolResult::text(schema::fenced(&origin, &answer), json!({"session_id": session})))
         }
         Err((error, why)) => Err(failure(&error, &why)),

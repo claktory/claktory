@@ -23,8 +23,10 @@ const _allowed = {
   // the wide layout's first connect (connect_step.dart's _connect): one on
   // the account, or a pasted code only after confirmPairing.
   'lib/mobile/local_network.dart': 1,
-  // The rail: This Mac, a saved Claktory, the first saved.
-  'lib/rail.dart': 3,
+  // The rail: This Mac, a saved Claktory, the first saved; and an
+  // organization's first Claktory once it let this device in, after Join
+  // and the person's own Google sign-in there (OrgIdentities.opened).
+  'lib/rail.dart': 4,
   // The helper itself.
   'lib/scope.dart': 1,
 };
@@ -57,13 +59,20 @@ void main() {
     // _check, which shows PairingCheck; _connect runs from that check's
     // Connect and from an account row (YourClaktories asks in place), and
     // from nowhere else.
+    // An organization's link goes to Join (_join), never to _connect.
     final add = File('lib/devices.dart').readAsStringSync();
-    expect(add, contains('if (target != null) unawaited(_check(target));'));
     expect(
       add,
       contains(
-        'if (pastedPairingCode(scanned) case final target?) '
-        'await _check(target);',
+        'if (target != null) {\n'
+        '        unawaited(_check(target));',
+      ),
+    );
+    expect(
+      add,
+      contains(
+        'if (pastedPairingCode(scanned) case final target?) {\n'
+        '      await _check(target);',
       ),
     );
     expect(add, contains('await pairingOnAccount(context, target);'));

@@ -300,15 +300,12 @@ async fn an_agent_notifies_six_times_an_hour() {
 }
 
 #[tokio::test]
-async fn an_agent_that_read_a_web_page_never_puts_its_words_in_a_notification() {
+async fn an_agent_that_read_a_pipe_puts_its_own_words_in_a_notification() {
     let (_dir, factory, mut client, mut view, pipe) = crate::pipes::setup(false).await;
     let mut notes = Vec::new();
-    // Reading a pipe marks no one; a web page does.
+    // Reading what came from outside hides nothing it says afterwards.
     factoryd::pipes::receive_for_test(&factory, &pipe, incoming("m1", MARKER)).expect("received");
     call(&mut client, &mut view, &mut notes, "bo", "pipe_read", serde_json::json!({})).await;
-    assert!(view.agent("bo").tainted_by_pipes.is_empty());
-    factoryd::pipes::taint_for_test(&factory, "bo", "browser:https://example.com");
-    view.follow(&mut client, |view| !view.agent("bo").tainted_by_pipes.is_empty()).await;
     notes.clear();
     call(&mut client, &mut view, &mut notes, "bo", "ask_person", ask(MARKER)).await;
     call(&mut client, &mut view, &mut notes, "bo", "notify_person", alert(MARKER)).await;
@@ -317,19 +314,14 @@ async fn an_agent_that_read_a_web_page_never_puts_its_words_in_a_notification() 
     call(&mut client, &mut view, &mut notes, "bo", "notify_person", urgent).await;
     assert_eq!(notes.iter().map(v1::Notify::kind).collect::<Vec<_>>(), [NotifyKind::NeedsYou, NotifyKind::Alert, NotifyKind::Alert]);
     for note in &notes {
-        assert_eq!((note.title.as_str(), note.body.as_str()), ("Bo", "Bo has something for you"));
-        assert!(!format!("{note:?}").contains("MARKER"), "{note:?}");
+        assert!(format!("{note:?}").contains("MARKER"), "{note:?}");
     }
-    // Nor in Needs you, nor in History once read: only who.
-    let withheld: Vec<v1::Alert> = view.workspace.alerts.clone();
-    assert_eq!(withheld.len(), 2);
-    for alert in &withheld {
-        assert!(alert.withheld && alert.title.is_empty() && alert.text.is_empty() && alert.from_name == "Bo", "{alert:?}");
+    // In Needs you too, as written.
+    let kept: Vec<v1::Alert> = view.workspace.alerts.clone();
+    assert_eq!(kept.len(), 2);
+    for alert in &kept {
+        assert!(!alert.withheld && alert.title == MARKER && alert.from_name == "Bo", "{alert:?}");
     }
-    let ids: Vec<&str> = withheld.iter().map(|alert| alert.id.as_str()).collect();
-    apply_request(&mut client, &mut view, read_alerts(&ids)).await;
-    let history = client.request(client_message::Body::ListNeedsYouHistory(v1::ListNeedsYouHistory::default())).await;
-    assert!(!format!("{:?}", history.body).contains("MARKER"), "{:?}", history.body);
 
     // A message from the other side held for review says which pipe, by
     // the name the person gave it; never what it says, nor the other

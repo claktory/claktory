@@ -92,15 +92,42 @@ class FakeAudio implements AudioOutput {
   @override
   Stream<AudioPosition> get events => _events.stream;
 
-  @override
-  Future<void> play(String path, {Duration from = Duration.zero}) async =>
-      played.add(path);
+  /// What each play was asked to play as, and named.
+  final asked = <({AudioKind kind, String title, String subtitle})>[];
+
+  /// What prepare answers, by path; a path missing can't be played.
+  final lengths = <String, Duration>{};
+  final seeks = <Duration>[];
+  var pauses = 0;
 
   @override
-  Future<void> pause() async {}
+  Future<void> play(
+    String path, {
+    Duration from = Duration.zero,
+    AudioKind kind = AudioKind.voice,
+    String title = '',
+    String subtitle = '',
+  }) async {
+    played.add(path);
+    asked.add((kind: kind, title: title, subtitle: subtitle));
+  }
 
   @override
-  Future<void> seek(Duration position) async {}
+  Future<Duration> prepare(String path) async =>
+      lengths[path] ??
+      (throw PlatformException(
+        code: 'failed',
+        message: "This file can't be played.",
+      ));
+
+  @override
+  Future<void> pause() async => pauses++;
+
+  @override
+  Future<void> seek(Duration position) async => seeks.add(position);
+
+  @override
+  Future<void> rate(double rate) async {}
 
   @override
   Future<void> stop() async {}

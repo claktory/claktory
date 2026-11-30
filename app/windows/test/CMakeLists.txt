@@ -9,6 +9,7 @@ project(claktory_core_test LANGUAGES CXX)
 set(RUNNER "${CMAKE_CURRENT_SOURCE_DIR}/../runner")
 add_executable(core_test
   "core_test.cpp"
+  "${RUNNER}/core/caption.cpp"
   "${RUNNER}/core/connection_store.cpp"
   "${RUNNER}/core/json.cpp"
   "${RUNNER}/core/window_geometry.cpp"
@@ -16,6 +17,8 @@ add_executable(core_test
   "${RUNNER}/core/launcher_plan.cpp"
   "${RUNNER}/core/links.cpp"
   "${RUNNER}/core/media.cpp"
+  "${RUNNER}/core/google_auth.cpp"
+  "${RUNNER}/core/org_identities.cpp"
 )
 target_compile_features(core_test PRIVATE cxx_std_17)
 target_include_directories(core_test PRIVATE "${RUNNER}")

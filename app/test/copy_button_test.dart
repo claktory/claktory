@@ -169,6 +169,32 @@ void main() {
     await tester.pump(const Duration(seconds: 2));
   });
 
+  testWidgets('on an iPad at large text the glyph grows with the words, up '
+      'to twice, its lit square around it, inside the finger-sized target; '
+      "an iPhone's square stays as it is", (tester) async {
+    tester.platformDispatcher.textScaleFactorTestValue = 2.35;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    for (final idiom in [Idiom.pad, Idiom.phone]) {
+      debugDeviceCapabilities = DeviceCapabilities(idiom: idiom);
+      addTearDown(() => debugDeviceCapabilities = null);
+      await _show(
+        tester,
+        const CodeBlock('ls'),
+        platform: TargetPlatform.iOS,
+        size: idiom == Idiom.pad ? const Size(820, 1180) : const Size(393, 852),
+      );
+      final glyph = tester.widget<ExtensionGlyph>(
+        find.descendant(of: _button, matching: find.byType(ExtensionGlyph)),
+      );
+      expect(glyph.size, 28, reason: '$idiom');
+      expect(tester.getSize(_button), const Size(44, 44), reason: '$idiom');
+      final square = tester.getSize(
+        find.descendant(of: _button, matching: find.byType(AnimatedContainer)),
+      );
+      expect(square.width, idiom == Idiom.pad ? 36 : 28, reason: '$idiom');
+    }
+  });
+
   for (final (version, capsule) in [('16', false), ('12', true)]) {
     testWidgets('on Android $version, the version the phone itself gives '
         "decides: ${capsule ? '"Copied" too' : 'the check alone'}", (

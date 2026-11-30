@@ -485,7 +485,7 @@ pub(crate) async fn use_new(factory: &Arc<Factory>, device: &str, device_name: &
     record(factory, "You chose to use your account's new recovery key here", waiting.seen_ms);
     // Its alert is done with: read, on the device that chose.
     if !waiting.alert_id.is_empty() {
-        crate::notify::alerts::read(factory, std::slice::from_ref(&waiting.alert_id), device, device_name)?;
+        crate::notify::alerts::read(factory, std::slice::from_ref(&waiting.alert_id), device, device_name, crate::remote::Dismisser::Person)?;
     }
     factory.vault_changed();
     changed(factory);

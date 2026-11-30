@@ -13,6 +13,8 @@ import 'identity.dart';
 import 'mobile/metrics.dart';
 import 'mobile/platform_policy.dart';
 import 'markdown.dart';
+import 'message_time.dart' show dayLine;
+import 'mobile/input.dart' show InputKind;
 import 'protocol/factory/v1/factory.pb.dart';
 import 'resources.dart' show formatBytes;
 import 'scope.dart';
@@ -53,9 +55,21 @@ Future<List<int>?> Function()? appFilePicker;
 /// The Marketplace's Apps tab: the apps installed, Claktory's own first,
 /// each with whether it runs, its setup, the agents it's given to and the
 /// events they hear; Claktory's own not installed yet; and installing one
-/// from a file.
-class AppsList extends StatelessWidget {
+/// from a file or a link. Opened, Claktory looks for newer releases of the
+/// apps from GitHub.
+class AppsList extends StatefulWidget {
   const AppsList({super.key});
+
+  @override
+  State<AppsList> createState() => _AppsListState();
+}
+
+class _AppsListState extends State<AppsList> {
+  @override
+  void initState() {
+    super.initState();
+    fireAndLog(AppScope.of(context).appsShown());
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -112,12 +126,22 @@ class AppsList extends StatelessWidget {
                   ),
             ],
             const SizedBox(height: Space.s),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: Button(
-                label: 'Install from a file…',
-                onPressed: () => installAppFromFile(context),
-              ),
+            Wrap(
+              spacing: Space.s,
+              runSpacing: Space.xs,
+              children: [
+                Button(
+                  label: 'Install from a file…',
+                  onPressed: () => installAppFromFile(context),
+                ),
+                Button(
+                  label: 'Install from a link…',
+                  onPressed: () => showModal(
+                    context,
+                    (context, close) => AppLinkForm(close: close),
+                  ),
+                ),
+              ],
             ),
             const SizedBox(height: Space.l),
             Text(
@@ -221,6 +245,8 @@ class AppInstallForm extends StatefulWidget {
     super.key,
     this.content = const [],
     this.bundled = '',
+    this.link = '',
+    this.permissions,
     required this.close,
   });
 
@@ -230,6 +256,14 @@ class AppInstallForm extends StatefulWidget {
   /// The id of one of Claktory's own apps this release ships
   /// (Workspace.bundled_apps), checked as any file is.
   final String bundled;
+
+  /// A GitHub release (InstallLocalApp.link): installing it installs the
+  /// file Claktory downloaded for the review, never a new download.
+  final String link;
+
+  /// The review already made (the link's form made it), so it isn't asked
+  /// again.
+  final AppPermissions? permissions;
   final VoidCallback close;
 
   @override
@@ -237,20 +271,23 @@ class AppInstallForm extends StatefulWidget {
 }
 
 class _AppInstallFormState extends State<AppInstallForm> {
-  AppPermissions? _permissions;
+  late AppPermissions? _permissions = widget.permissions;
   String? _error;
   var _busy = false;
 
   @override
   void initState() {
     super.initState();
-    _review();
+    if (_permissions == null) _review();
   }
 
   Future<void> _review() async {
     try {
-      final permissions = await AppScope.of(context)
-          .installLocalApp(widget.content, bundled: widget.bundled);
+      final permissions = await AppScope.of(context).installLocalApp(
+        widget.content,
+        bundled: widget.bundled,
+        link: widget.link,
+      );
       if (mounted) setState(() => _permissions = permissions);
     } on RequestFailure catch (failure) {
       if (mounted) setState(() => _error = failure.message);
@@ -270,6 +307,7 @@ class _AppInstallFormState extends State<AppInstallForm> {
         approve: true,
         sha256: permissions.sha256,
         bundled: widget.bundled,
+        link: widget.link,
       );
       widget.close();
     } on RequestFailure catch (failure) {
@@ -292,7 +330,11 @@ class _AppInstallFormState extends State<AppInstallForm> {
         fields: [
           if (_error == null)
             Text(
-              widget.bundled.isEmpty ? 'Reading the file…' : 'Checking it…',
+              widget.link.isNotEmpty
+                  ? 'Downloading it…'
+                  : widget.bundled.isEmpty
+                  ? 'Reading the file…'
+                  : 'Checking it…',
               style: TypeScale.of(context).body
                   .copyWith(color: palette.textMuted),
             ),
@@ -305,26 +347,69 @@ class _AppInstallFormState extends State<AppInstallForm> {
       );
     }
     final update = permissions.installedVersion.isNotEmpty;
-    final caption = TypeScale.of(context).caption
-        .copyWith(color: palette.textFaint);
     return FormFrame(
       title: update
           ? 'Update ${permissions.name} to v${permissions.version}?'
           : 'Install ${permissions.name}?',
       body: permissions.description.isEmpty ? null : permissions.description,
       fields: [
+        AppReview(permissions: permissions),
+        const SizedBox(height: Space.l),
+      ],
+      error: _error,
+      submitLabel: _busy
+          ? (update ? 'Updating…' : 'Installing…')
+          : (update ? 'Update' : 'Install'),
+      onSubmit: _busy ? null : _install,
+      onCancel: widget.close,
+    );
+  }
+}
+
+/// What an app can reach and do, from Claktory's review of its file: in
+/// Install's form, and on a request to install it ([source]: where it
+/// comes from, in Claktory's words).
+class AppReview extends StatelessWidget {
+  const AppReview({super.key, required this.permissions, this.source = ''});
+
+  final AppPermissions permissions;
+  final String source;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final update = permissions.installedVersion.isNotEmpty;
+    final caption = TypeScale.of(context).caption
+        .copyWith(color: palette.textFaint);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
         Text(
           [
             if (!update) 'v${permissions.version}',
-            // Claktory's own says so once, in the tier's line.
-            if (permissions.publisher.isNotEmpty &&
-                permissions.tier != AppTier.APP_TIER_CLAKTORY)
-              publisherLine(permissions.tier, permissions.publisher),
-            tierLine(permissions.tier, permissions.publisherKey),
+            // From GitHub, who made it and its key are the origin's lines.
+            if (!permissions.hasOrigin()) ...[
+              // Claktory's own says so once, in the tier's line.
+              if (permissions.publisher.isNotEmpty &&
+                  permissions.tier != AppTier.APP_TIER_CLAKTORY)
+                publisherLine(permissions.tier, permissions.publisher),
+              tierLine(permissions.tier, permissions.publisherKey),
+            ],
           ].join(' · '),
           style: TypeScale.of(context).caption
               .copyWith(color: palette.textMuted),
         ),
+        if (source.isNotEmpty)
+          Text(
+            'From ${proseCodes(source)}',
+            style: TypeScale.of(context).caption
+                .copyWith(color: palette.textMuted),
+          ),
+        if (permissions.hasOrigin()) ...[
+          const SizedBox(height: Space.s),
+          AppOriginLines(origin: permissions.origin),
+        ],
         if (_unreviewed(permissions.tier)) ...[
           const SizedBox(height: Space.s),
           _Warning(
@@ -409,16 +494,193 @@ class _AppInstallFormState extends State<AppInstallForm> {
           style: caption,
         ),
         Text('SHA-256 ${permissions.sha256}', style: caption),
-        const SizedBox(height: Space.l),
       ],
-      error: _error,
-      submitLabel: _busy
-          ? (update ? 'Updating…' : 'Installing…')
-          : (update ? 'Update' : 'Install'),
-      onSubmit: _busy ? null : _install,
-      onCancel: widget.close,
     );
   }
+}
+
+/// Install from a link…: a GitHub repository or one of its releases.
+/// Continue has Claktory download its app file and check it, then shows
+/// what it can reach, as Install from a file… does; Claktory's refusal
+/// shows as it reads, the link kept to correct.
+class AppLinkForm extends StatefulWidget {
+  const AppLinkForm({super.key, required this.close});
+
+  final VoidCallback close;
+
+  @override
+  State<AppLinkForm> createState() => _AppLinkFormState();
+}
+
+class _AppLinkFormState extends State<AppLinkForm> {
+  final _link = TextEditingController();
+  String? _error;
+  var _busy = false;
+  AppPermissions? _permissions;
+
+  @override
+  void dispose() {
+    _link.dispose();
+    super.dispose();
+  }
+
+  Future<void> _look() async {
+    final link = _link.text.trim();
+    if (_busy || link.isEmpty) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final permissions = await AppScope.of(context)
+          .installLocalApp(const [], link: link);
+      if (mounted) setState(() => _permissions = permissions);
+    } on RequestFailure catch (failure) {
+      if (mounted) setState(() => _error = failure.message);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_permissions case final permissions?) {
+      return AppInstallForm(
+        link: _link.text.trim(),
+        permissions: permissions,
+        close: widget.close,
+      );
+    }
+    return ListenableBuilder(
+      listenable: _link,
+      builder: (context, _) => FormFrame(
+        title: 'Install from a link',
+        fields: [
+          Field(
+            label: 'Link',
+            note:
+                'A GitHub repository or one of its releases. Claktory '
+                'downloads its app and shows you what it can reach before '
+                'anything is installed.',
+            child: TextField(
+              controller: _link,
+              kind: InputKind.url,
+              placeholder: 'https://github.com/owner/app',
+              autofocus: true,
+              onSubmitted: (_) => _look(),
+            ),
+          ),
+        ],
+        error: _error,
+        submitLabel: _busy ? 'Downloading…' : 'Continue',
+        onSubmit: _busy || _link.text.trim().isEmpty ? null : _look,
+        onCancel: widget.close,
+      ),
+    );
+  }
+}
+
+/// Where an app from a GitHub release comes from: its repository (and the
+/// one it moved from), the release and when it was published, who it says
+/// made it, and its key, with how it was checked on a review and the
+/// whole key on request. All of it but the key's fingerprint is GitHub's
+/// or the app's own words, shown as plain text.
+class AppOriginLines extends StatefulWidget {
+  const AppOriginLines({super.key, required this.origin});
+
+  final AppOrigin origin;
+
+  @override
+  State<AppOriginLines> createState() => _AppOriginLinesState();
+}
+
+class _AppOriginLinesState extends State<AppOriginLines> {
+  var _keyShown = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final type = TypeScale.of(context);
+    final origin = widget.origin;
+    final caption = type.caption.copyWith(color: palette.textMuted);
+    final mono = caption.copyWith(fontFamily: TextStyles.mono);
+    final release = [
+      if (origin.tag.isNotEmpty) 'Release ${proseCodes(origin.tag)}',
+      if (origin.publishedMs > 0)
+        publishedLine(origin.publishedMs.toInt(), DateTime.now()),
+    ];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text.rich(
+          TextSpan(
+            children: [
+              const TextSpan(text: 'From GitHub: '),
+              TextSpan(
+                text: proseCodes(origin.repository),
+                style: const TextStyle(fontFamily: TextStyles.mono),
+              ),
+            ],
+          ),
+          style: type.body.copyWith(color: palette.text),
+        ),
+        if (origin.movedFrom.isNotEmpty)
+          Text(
+            'Moved from ${proseCodes(origin.movedFrom)} to '
+            '${proseCodes(origin.repository)}',
+            style: caption,
+          ),
+        if (release.isNotEmpty) Text(release.join(' · '), style: caption),
+        if (origin.immutable)
+          Text(
+            "Locked release · Can't be changed after it was published",
+            style: caption,
+          ),
+        if (origin.saysBy.isNotEmpty)
+          Text("Says it's by ${proseCodes(origin.saysBy)}", style: caption),
+        if (origin.keyFingerprint.isNotEmpty) ...[
+          const SizedBox(height: Space.xs),
+          Text('Key ${origin.keyFingerprint}', style: mono),
+          switch (origin.keyMatch) {
+            AppKeyMatch.APP_KEY_MATCH_LINK => Text(
+              'Matches the key in your link',
+              style: caption,
+            ),
+            AppKeyMatch.APP_KEY_MATCH_INSTALLED => Text(
+              'Same key as installed',
+              style: caption,
+            ),
+            AppKeyMatch.APP_KEY_MATCH_NONE => Padding(
+              padding: const EdgeInsets.only(top: Space.xs),
+              child: _Warning(
+                'Your link named no key: check this fingerprint with the '
+                'developer',
+              ),
+            ),
+            _ => const SizedBox.shrink(),
+          },
+          if (origin.key.isNotEmpty) ...[
+            if (_keyShown) Text(origin.key, style: mono),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Button(
+                label: _keyShown ? 'Hide full key' : 'Show full key',
+                onPressed: () => setState(() => _keyShown = !_keyShown),
+              ),
+            ),
+          ],
+        ],
+      ],
+    );
+  }
+}
+
+/// When a release was published: "Published today", "Published Monday",
+/// "Published Mon 17 Nov".
+String publishedLine(int ms, DateTime now) {
+  final day = dayLine(ms, now);
+  return 'Published ${day == 'Today' || day == 'Yesterday' ? day.toLowerCase() : day}';
 }
 
 bool _unreviewed(AppTier tier) =>
@@ -670,7 +932,9 @@ class _AppRowState extends State<AppRow> {
                 // the person.
                 if (!_open)
                   for (final item in missing) _SetupLine(app: app, item: item),
-                if (app.views.isNotEmpty || widget.update != null)
+                if (app.views.isNotEmpty ||
+                    widget.update != null ||
+                    app.updateAvailable.isNotEmpty)
                   Padding(
                     padding: const EdgeInsets.only(top: Space.xs),
                     // Open, for an app with views; which version it's on,
@@ -699,6 +963,24 @@ class _AppRowState extends State<AppRow> {
                           ),
                           Text(
                             'v${update.installedVersion} installed',
+                            style: TypeScale.of(context).caption
+                                .copyWith(color: palette.textFaint),
+                          ),
+                        ] else if (app.updateAvailable.isNotEmpty) ...[
+                          // A newer GitHub release: reviewed as any link is.
+                          Button(
+                            label: 'Update to v${app.updateAvailable}',
+                            primary: true,
+                            onPressed: () => showModal(
+                              context,
+                              (context, close) => AppInstallForm(
+                                link: app.origin.link,
+                                close: close,
+                              ),
+                            ),
+                          ),
+                          Text(
+                            'v${app.version} installed',
                             style: TypeScale.of(context).caption
                                 .copyWith(color: palette.textFaint),
                           ),
@@ -843,14 +1125,36 @@ class _AppRowState extends State<AppRow> {
           Text('It can reach', style: _heading(context, palette)),
           _Lines(app.hosts, mono: true),
         ],
+        if (app.hasOrigin()) ...[
+          const SizedBox(height: Space.m),
+          AppOriginLines(origin: app.origin),
+          const SizedBox(height: Space.s),
+          _SwitchLine(
+            label: 'Updates itself',
+            about:
+                'Installs a newer release by itself when it asks for '
+                'nothing new. Others wait for you.',
+            value: app.updates == AppUpdates.APP_UPDATES_NOTHING_NEW,
+            onChanged: (on) => _run(
+              () => backend.setAppUpdates(
+                app.id,
+                on
+                    ? AppUpdates.APP_UPDATES_NOTHING_NEW
+                    : AppUpdates.APP_UPDATES_ASK,
+              ),
+            ),
+          ),
+        ],
         const SizedBox(height: Space.m),
         Text(
           [
             'Version ${app.version}',
-            if (app.publisher.isNotEmpty &&
-                app.tier != AppTier.APP_TIER_CLAKTORY)
-              publisherLine(app.tier, app.publisher),
-            tierLine(app.tier, app.publisherKey),
+            if (!app.hasOrigin()) ...[
+              if (app.publisher.isNotEmpty &&
+                  app.tier != AppTier.APP_TIER_CLAKTORY)
+                publisherLine(app.tier, app.publisher),
+              tierLine(app.tier, app.publisherKey),
+            ],
             if (app.bundled) 'Comes with Claktory',
             if (app.installedMs > 0)
               'Installed ${formatAge(app.installedMs.toInt(), DateTime.now())}',

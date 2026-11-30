@@ -179,8 +179,7 @@ async fn a_trust_card_is_void_once_the_change_moves_on_and_its_comment_goes_to_t
     presents(&factory, &pipe, "e1", "eve@example.com", 6);
     view.follow(&mut client, |view| change(view, &pipe) == v1::PipeIdentityChange::AccountChanged).await;
 
-    // Only an admin agent that hasn't read from outside.
-    pipes::taint_for_test(&factory, "rivet", "browser:https://example.com");
-    let tainted = call(&mut client, &mut view, "rivet", "pipes_trust", &args).await;
-    assert!(tainted.starts_with("Not while you've read"), "{tainted}");
+    // It asks on a card again.
+    let asked = call(&mut client, &mut view, "rivet", "pipes_trust", &args).await;
+    assert!(asked.starts_with("Asked Matt"), "{asked}");
 }

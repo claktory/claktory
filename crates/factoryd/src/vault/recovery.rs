@@ -126,6 +126,13 @@ impl Vault {
         Ok(Some((generation, text)))
     }
 
+    pub(crate) fn recovery_key_unconfirmed(&self) -> bool {
+        Self::recovery_unconfirmed(&self.lock()).unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read whether the recovery key was confirmed");
+            false
+        })
+    }
+
     /// Whether the vault, open, holds a recovery key of its own the person
     /// hasn't confirmed (VaultState.recovery_key_unconfirmed); covered by the
     /// account's, nothing is asked. False while locked.

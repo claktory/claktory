@@ -1,6 +1,5 @@
 import 'package:flutter/widgets.dart';
 
-import '../backend.dart';
 import '../controls.dart';
 import '../errands/browser_agent.dart' show browserOpen;
 import '../errands/tab_screens.dart' show pushBrowserWatch;
@@ -14,6 +13,7 @@ import '../protocol/factory/v1/factory.pb.dart';
 import '../scope.dart';
 import 'metrics.dart';
 import 'navigation.dart' show PhoneRoutes;
+import 'panel_page.dart';
 
 /// What a phone's ⋯ beside an agent's name lists (research mobile.md §4):
 /// the files beside its conversation, then its extensions with something
@@ -43,7 +43,7 @@ class PhoneExtensionList extends StatefulWidget {
   /// Opens the conversation's find: Search heads the list when it can.
   final VoidCallback? onSearch;
 
-  /// An extension was chosen: its panel opens, so the list closes.
+  /// An extension was chosen: its panel's page opens, so the list closes.
   final VoidCallback chosen;
 
   /// Runs after this sheet closes, on the phone's stable owner context.
@@ -101,13 +101,16 @@ class _PhoneExtensionListState extends State<PhoneExtensionList> {
         // the phone's own screens here, and so are a project's Files.
         if (pane.leaf.kind != chatKind &&
             pane.leaf.kind != filesKind &&
+            pane.leaf.kind != extensionKind &&
             pane.leaf.kind != browserKind &&
             pageOfKind(pane.leaf.kind) == null)
           pane,
     ]);
+    // A page of this device's own: the agent's layout stays as it is.
     void open(Extension extension) {
+      final routes = PhoneRoutes.of(context);
       widget.chosen();
-      fireAndLog(backend.openPanel(agent.id, extension.id));
+      routes?.push(panelRoute(agent.id, extension.id));
     }
 
     Widget extensionRow(Extension extension) => _Row(

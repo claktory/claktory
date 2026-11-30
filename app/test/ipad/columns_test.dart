@@ -318,5 +318,64 @@ void main() {
       expect(compactRoutes(paper, 'chat'), ['chat']);
       expect(compactRoutes(paper, 'gone'), ['chat']);
     });
+
+    test("a panel's pane focused on a wider window isn't pushed", () {
+      final checklist = split('root', row, [
+        leaf('chat', chatKind),
+        ViewNode(
+          id: 'list',
+          leaf: ViewLeaf(kind: extensionKind, path: 'checklist'),
+        ),
+      ]);
+      expect(compactRoutes(checklist, 'list'), ['chat']);
+    });
+  });
+
+  group('a panel as a pane', () {
+    final checklist = split(
+      'root',
+      row,
+      [
+        leaf('chat', chatKind),
+        ViewNode(
+          id: 'list',
+          leaf: ViewLeaf(kind: extensionKind, path: 'checklist'),
+        ),
+      ],
+      const [0.67, 0.33],
+    );
+
+    for (final (name, window, text, shown) in [
+      ('13-inch landscape', const Size(1366, 1024), 1.0, true),
+      ('11-inch landscape', const Size(1194, 834), 1.0, true),
+      ('11-inch portrait', const Size(834, 1194), 1.0, false),
+      (
+        '13-inch landscape, the largest text',
+        const Size(1366, 1024),
+        3.0,
+        false,
+      ),
+    ]) {
+      test('$name: beside the conversation when both fit, else under '
+          'Panes', () {
+        final tier = tierFor(
+          idiom: Idiom.pad,
+          window: window,
+          textFactor: text,
+        );
+        final room = Size(contentWidth(tier, window.width), window.height);
+        final projection = project(
+          checklist,
+          tier: tier,
+          room: room,
+          textFactor: text,
+        );
+        expect(projection.hidden, shown ? isEmpty : ['list']);
+        if (shown) {
+          final at = widths(projection.shown!, room.width);
+          expect(at['list'], greaterThanOrEqualTo(280));
+        }
+      });
+    }
   });
 }

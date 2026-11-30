@@ -439,20 +439,14 @@ async fn a_computer_joined_over_ssh_shows_where_ssh_goes_and_trusts_a_new_key_on
         assert_eq!(cards(&view), before);
     }
 
-    // Having read a web page: never to a host whose key isn't known; to
-    // one that is, with the warning first, naming the computer.
-    factoryd::errands::read_outside_for_test(&factory, "rivet", "a web page");
+    // A host whose key is new is asked for as any other, the card showing
+    // its key as new for the person to check, with no warning.
     resolves(&capture, "new.local", &known, &identity);
     shows(&capture, "new.local", KEY_A);
-    let refused = call(&mut client, &mut view, "rivet", "computers_add", json!({"name": "New", "ssh": "new.local", "reason": "x"})).await;
-    assert!(refused.contains("won't ask to join a computer whose ssh key it doesn't know"), "{refused}");
-    assert_eq!(cards(&view), before);
-    resolves(&capture, "build2.local", &known, &identity);
-    shows(&capture, "build2.local", KEY_A);
-    let asked = call(&mut client, &mut view, "rivet", "computers_add", json!({"name": "Two", "ssh": "me@build2.local", "reason": "x"})).await;
+    let asked = call(&mut client, &mut view, "rivet", "computers_add", json!({"name": "New", "ssh": "new.local", "reason": "x"})).await;
     assert!(asked.starts_with("Asked"), "{asked}");
-    let (_, warned) = card(&view).expect("the card");
-    assert_eq!(warned.host_key(), v1::ComputerHostKey::Known);
-    assert_eq!(warned.warning, "Rivet read a web page before asking. Check that Two is your computer.");
+    let (_, shown) = card(&view).expect("the card");
+    assert_eq!(shown.host_key(), v1::ComputerHostKey::New);
+    assert_eq!(shown.warning, "");
     assert_eq!(std::fs::read_to_string(&known).expect("theirs"), persons);
 }

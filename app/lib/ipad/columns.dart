@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 import 'dart:ui' show Size;
 
+import '../extensions.dart' show panelMinWidth;
 import '../layout.dart';
 import '../panes.dart' show PaneView, pageOfKind;
 import '../protocol/factory/v1/factory.pb.dart';
@@ -138,10 +139,14 @@ double contentWidth(
 
 bool _isChat(ViewNode node) => node.hasLeaf() && node.leaf.kind == chatKind;
 
+bool _isPanel(ViewNode node) =>
+    node.hasLeaf() && node.leaf.kind == extensionKind;
+
 /// The narrowest [leaf] is shown, at [textFactor].
 double leafMinWidth(ViewNode leaf, double textFactor) {
   final kind = leaf.leaf.kind;
   if (kind == filesKind) return WorkbenchGeometry.filesColumn * textFactor;
+  if (kind == extensionKind) return panelMinWidth * textFactor;
   if (kind == chatKind || pageOfKind(kind) != null || kind == 'text') {
     return WorkbenchGeometry.textColumn * textFactor;
   }
@@ -389,12 +394,15 @@ ViewNode resizeBack(
 /// The phone's routes for [root] in the compact tier, bottom first: the
 /// conversation, and the focused leaf pushed over it when that's a viewer,
 /// a page or Files. Moving between compact and wider windows keeps the
-/// person on what they were reading.
+/// person on what they were reading. A panel's pane isn't pushed: there a
+/// panel opens from ⋯ as the phone's own page, which the layout doesn't
+/// hold.
 List<String> compactRoutes(ViewNode root, String? focused) {
+  final all = leaves(root);
   final focus = focusIn(root, focused);
-  final chat = leaves(root)
-      .firstWhere(_isChat, orElse: () => leaves(root).first);
-  return [chat.id, if (focus != chat.id) focus];
+  final chat = all.firstWhere(_isChat, orElse: () => all.first);
+  final pushed = all.any((leaf) => leaf.id == focus && !_isPanel(leaf));
+  return [chat.id, if (focus != chat.id && pushed) focus];
 }
 
 /// A [Projection] as the panes lay it out (PaneLayout's [PaneView]): its

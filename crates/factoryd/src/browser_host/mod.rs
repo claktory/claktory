@@ -252,6 +252,9 @@ struct Inner {
     viewer: Option<Viewer>,
     /// The screen's size now.
     screen: (u16, u16),
+    /// Its size outside the person's turn: `DESKTOP`, inside the work area
+    /// of the person's display when Chrome shows pages that.
+    desktop: (u16, u16),
     /// The frame sent to the viewer and not acked yet: its seq.
     in_flight: Option<u32>,
     /// The page shown, as Claktory read it.
@@ -290,9 +293,10 @@ struct Inner {
     /// The folder the runner's driven Chrome downloads into (R9), as its
     /// Ready said; None without downloads.
     download_dir: Option<String>,
-    /// Its profile has no Safe Browsing lists yet, as the runner said:
-    /// sign-ins and payments wait for them (`Handle::lists_missing`).
-    lists_missing: bool,
+    /// Since when its profile has had no Safe Browsing lists, as the
+    /// runner said: sign-ins and payments wait for them
+    /// (`Handle::lists_missing`).
+    lists_missing: Option<Instant>,
     /// The downloads being read over channel 5, by GUID.
     reads: downloads::Reads,
     /// The errand's input lease (R11.3 #5), while one is held: its id and
@@ -332,6 +336,7 @@ impl Default for Inner {
             data_deleted: false,
             viewer: None,
             screen: DESKTOP,
+            desktop: DESKTOP,
             in_flight: None,
             origin: String::new(),
             title: String::new(),
@@ -350,7 +355,7 @@ impl Default for Inner {
             page_read: 0,
             release: Vec::new(),
             download_dir: None,
-            lists_missing: false,
+            lists_missing: None,
             reads: downloads::Reads::new(),
             lease: None,
             next_lease: 0,
@@ -612,8 +617,8 @@ fn account_home() -> Option<std::path::PathBuf> {
 
 /// Starts the runner (state STARTING), Chrome in `mode` at `url`.
 /// Starts it in `mode`, its pages in `locale`'s time zone and languages
-/// (`locale::for_start`), once this computer has the memory for another
-/// Chrome (`memory::room`).
+/// (`locale::for_start`) and on `screen`, the person's display (`display`),
+/// once this computer has the memory for another Chrome (`memory::room`).
 fn start(
     factory: &Arc<Factory>,
     one: &Arc<One>,
@@ -621,6 +626,7 @@ fn start(
     mode: Mode,
     url: Option<String>,
     locale: (Option<String>, Vec<String>),
+    screen: Option<wire::Screen>,
 ) -> Result<(), RequestError> {
     if let Some(setup) = setup::problem(factory) {
         return Err(refused(setup.problem));
@@ -644,14 +650,47 @@ fn start(
     if !one.agent.is_empty() {
         profiles::add(factory.home().root(), &one.agent).map_err(|error| refused(format!("Claktory couldn't note its browser: {error}")))?;
     }
+    inner.desktop = desktop_on(screen.as_ref());
     spawn(factory, one, inner)?;
     set_state(one, inner, State::Starting);
     let (time_zone, languages) = locale;
     let profile = profile(factory.home().root(), &one.agent);
-    let start = Control::Start { profile, mode, url, width: DESKTOP.0, height: DESKTOP.1, time_zone, languages };
+    let start = Control::Start { profile, mode, url, width: inner.desktop.0, height: inner.desktop.1, time_zone, languages, screen };
     inner.asked = Some(mode);
     control(inner, &start);
     Ok(())
+}
+
+/// The person's main display, which a Mac's headless Chrome shows pages
+/// as its screen (`browser_runner::screen`): none on Linux, whose screen
+/// is the window's own, or for the stand-in.
+#[cfg(target_os = "macos")]
+fn display(factory: &Arc<Factory>) -> Option<wire::Screen> {
+    if standin_here(factory.home().root()) {
+        return None;
+    }
+    #[cfg(debug_assertions)]
+    if let Some(program) = UNCONTAINED_PROGRAM.get() {
+        return crate::browser_runner::screen::current(program);
+    }
+    crate::browser_runner::screen::current(&std::env::current_exe().ok()?)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn display(_factory: &Arc<Factory>) -> Option<wire::Screen> {
+    None
+}
+
+/// The window's size outside the person's turn: `DESKTOP`, made to fit the
+/// work area of the display Chrome shows pages, as a window on it does.
+fn desktop_on(screen: Option<&wire::Screen>) -> (u16, u16) {
+    match screen {
+        Some(screen) => {
+            let (width, height) = screen.work_area();
+            (DESKTOP.0.min(width), DESKTOP.1.min(height))
+        }
+        None => DESKTOP,
+    }
 }
 
 /// Starts a runner, with nothing up in it yet.
@@ -673,7 +712,7 @@ fn spawn(factory: &Arc<Factory>, one: &Arc<One>, inner: &mut Inner) -> Result<()
     inner.lease = None;
     inner.runner = Some(io.to);
     inner.quit = Some(io.quit.drop_guard());
-    inner.screen = DESKTOP;
+    inner.screen = inner.desktop;
     tokio::spawn(read(Arc::downgrade(factory), one.clone(), inner.generation, io.from));
     Ok(())
 }
@@ -847,7 +886,7 @@ fn reported(factory: &Arc<Factory>, one: &Arc<One>, report: Report) {
         let mut inner = one.inner();
         match report {
             Report::Ready { wire: version, chrome, mode, download_dir, safe_browsing, .. } => {
-                inner.lists_missing = safe_browsing == Some(false);
+                inner.lists_missing = if safe_browsing == Some(false) { inner.lists_missing.or_else(|| Some(Instant::now())) } else { None };
                 // Only a plain absolute folder (the errand hands it to
                 // Chrome, inside the runner's fence).
                 inner.download_dir =
@@ -870,7 +909,7 @@ fn reported(factory: &Arc<Factory>, one: &Arc<One>, report: Report) {
                 // Back from the person's turn: what they signed in to.
                 sites::read_sites(&mut inner);
             }
-            Report::SafeBrowsingReady => inner.lists_missing = false,
+            Report::SafeBrowsingReady => inner.lists_missing = None,
             Report::Resized { width, height } => inner.screen = (width.clamp(1, 4096), height.clamp(1, 4096)),
             Report::ChromeExited { .. } => stop = true,
             Report::DataDeleted => {
@@ -1134,7 +1173,7 @@ fn after_turn_change(inner: &Inner) {
         Some(viewer) if turn && viewer.shape.0 > 0 && viewer.shape.1 > 0 => {
             (viewer.shape.0.clamp(240, 2048) as u16, viewer.shape.1.clamp(240, 4096) as u16)
         }
-        _ => DESKTOP,
+        _ => inner.desktop,
     };
     if inner.screen != wanted {
         control(inner, &Control::Resize { width: wanted.0, height: wanted.1 });
@@ -1413,22 +1452,9 @@ impl Port {
         Ok(())
     }
 
-    /// StopAgentBrowser: `agent`'s browser (every one when empty) closes,
-    /// its browsing ends, and its profile is kept. STOPPING until the
-    /// runner has ended (its agent told the person stopped it), then OFF.
+    /// StopAgentBrowser, from this connection (`stop`).
     pub(crate) fn stop(&self, agent: &str) -> Result<(), RequestError> {
-        let factory = self.factory()?;
-        let host = &factory.agent_browser;
-        let open: Vec<Arc<One>> =
-            host.all().into_iter().filter(|one| (agent.is_empty() || one.agent == agent) && one.inner().runner.is_some()).collect();
-        if open.is_empty() {
-            return Err(refused("Claktory's browser isn't open."));
-        }
-        for one in &open {
-            stop_now(&factory, one);
-        }
-        changed(&factory);
-        Ok(())
+        stop(&self.factory()?, agent)
     }
 
     /// OpenAgentBrowser: the person's own, with no agent in it.
@@ -1437,6 +1463,7 @@ impl Port {
         live_view(&factory)?;
         let url = view::web_address(&request.url).map_err(refused)?;
         let browser = locale::offer(&factory, &request.device_time_zone, &request.device_languages);
+        let screen = display(&factory);
         let one = factory.agent_browser.one("");
         {
             let mut inner = one.inner();
@@ -1445,7 +1472,7 @@ impl Port {
             }
             match inner.state {
                 State::Off | State::Unavailable => {
-                    start(&factory, &one, &mut inner, Mode::Undriven, url, locale::for_start(&browser))?;
+                    start(&factory, &one, &mut inner, Mode::Undriven, url, locale::for_start(&browser), screen)?;
                 }
                 State::Warm => {
                     ask_mode(&mut inner, Mode::Undriven, url);
@@ -1481,31 +1508,51 @@ impl Port {
         tab_view::input(&factory, self.id, request)
     }
 
-    /// DeleteAgentBrowserData: everything `agent`'s browser keeps, gone
-    /// (every browser's when empty: the person's own and each agent's,
-    /// running or not).
+    /// DeleteAgentBrowserData, from this connection (`delete_data`).
     pub(crate) fn delete_data(&self, agent: &str) -> Result<(), RequestError> {
-        let factory = self.factory()?;
-        let host = &factory.agent_browser;
-        let mut agents: Vec<String> = if agent.is_empty() {
-            let mut all: Vec<String> = host.browsers().keys().cloned().collect();
-            all.extend(profiles::list(factory.home().root()));
-            all.push(String::new());
-            all
-        } else {
-            vec![agent.to_owned()]
-        };
-        agents.sort();
-        agents.dedup();
-        let mut failed = None;
-        for agent in agents {
-            if let Err(why) = delete(&factory, &host.one(&agent)) {
-                failed.get_or_insert(why);
-            }
-        }
-        changed(&factory);
-        failed.map_or(Ok(()), |why| Err(refused(why)))
+        delete_data(&self.factory()?, agent)
     }
+}
+
+/// StopAgentBrowser: `agent`'s browser (every open one when empty)
+/// closes, its browsing ends, and its profile is kept. STOPPING until the
+/// runner has ended, then OFF.
+pub(crate) fn stop(factory: &Arc<Factory>, agent: &str) -> Result<(), RequestError> {
+    let host = &factory.agent_browser;
+    let open: Vec<Arc<One>> = host.all().into_iter().filter(|one| (agent.is_empty() || one.agent == agent) && one.inner().runner.is_some()).collect();
+    if open.is_empty() {
+        return Err(refused("Claktory's browser isn't open."));
+    }
+    for one in &open {
+        stop_now(factory, one);
+    }
+    changed(factory);
+    Ok(())
+}
+
+/// DeleteAgentBrowserData: everything `agent`'s browser keeps, gone (every
+/// browser's when empty: the person's own and each agent's, running or
+/// not).
+pub(crate) fn delete_data(factory: &Arc<Factory>, agent: &str) -> Result<(), RequestError> {
+    let host = &factory.agent_browser;
+    let mut agents: Vec<String> = if agent.is_empty() {
+        let mut all: Vec<String> = host.browsers().keys().cloned().collect();
+        all.extend(profiles::list(factory.home().root()));
+        all.push(String::new());
+        all
+    } else {
+        vec![agent.to_owned()]
+    };
+    agents.sort();
+    agents.dedup();
+    let mut failed = None;
+    for agent in agents {
+        if let Err(why) = delete(factory, &host.one(&agent)) {
+            failed.get_or_insert(why);
+        }
+    }
+    changed(factory);
+    failed.map_or(Ok(()), |why| Err(refused(why)))
 }
 
 /// Closes `one` now (Stop): its browsing ends, and Chrome quits as the
@@ -1645,11 +1692,11 @@ impl Handle {
         Handle { factory: Arc::downgrade(factory), one: factory.agent_browser.one("") }
     }
 
-    /// Whether its profile has no Safe Browsing lists yet (a new profile
-    /// with no seed here): until Chrome has fetched them, nothing it opens
-    /// is checked, so sign-ins and payments wait.
-    pub(crate) fn lists_missing(&self) -> bool {
-        self.one.inner().lists_missing
+    /// How long its profile has been without Safe Browsing lists (a new
+    /// profile with no seed here), if it is: until Chrome has fetched them,
+    /// nothing it opens is checked, so sign-ins and payments wait.
+    pub(crate) fn lists_missing(&self) -> Option<Duration> {
+        self.one.inner().lists_missing.map(|since| since.elapsed())
     }
 
     /// The sites its profile holds cookies for, as origins, sorted: what
@@ -1671,6 +1718,7 @@ impl Handle {
     pub(crate) fn begin(&self, errand: &str, url: Option<String>) -> Result<(), String> {
         let factory = self.factory()?;
         let locale = locale::for_start(&factory.lock().config.browser);
+        let screen = display(&factory);
         {
             let mut inner = self.one.inner();
             if !inner.errand.is_empty() && inner.errand != errand {
@@ -1682,7 +1730,7 @@ impl Handle {
                 }
                 State::Off | State::Unavailable => {
                     inner.errand = errand.to_owned();
-                    if let Err(error) = start(&factory, &self.one, &mut inner, Mode::Driven, url, locale) {
+                    if let Err(error) = start(&factory, &self.one, &mut inner, Mode::Driven, url, locale, screen) {
                         inner.errand.clear();
                         return Err(error.to_string());
                     }
@@ -2565,6 +2613,13 @@ pub fn sites_read_for_test(home: &Path, agent: &str, sites: &[String]) {
     kept::read_now(home, agent, Some(sites));
 }
 
+/// Tests: `agent`'s browser signed in to `sites`, as its runner last said.
+#[doc(hidden)]
+pub fn signed_in_for_test(factory: &Arc<Factory>, agent: &str, sites: &[&str]) {
+    factory.agent_browser.one(agent).inner().sites = sites.iter().map(|site| (*site).to_owned()).collect();
+    changed(factory);
+}
+
 #[doc(hidden)]
 pub fn profiles_for_test(factory: &Arc<Factory>) -> Vec<String> {
     profiles::list(factory.home().root())
@@ -2611,8 +2666,31 @@ pub fn signing_out_for_test(factory: &Arc<Factory>, provider: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{dev_home, home_id, on_by};
+    use super::{DESKTOP, desktop_on, dev_home, home_id, on_by, wire};
     use std::path::Path;
+
+    /// The window keeps its desktop size on a display with room for it,
+    /// and fits the work area of one without: never larger than the screen
+    /// pages are shown.
+    #[test]
+    fn the_window_fits_the_work_area_of_the_persons_display() {
+        let display = |width: u16, height: u16, work_top: u16, work_bottom: u16| wire::Screen {
+            width,
+            height,
+            scale: 2,
+            work_top,
+            work_left: 0,
+            work_bottom,
+            work_right: 0,
+            color_depth: 24,
+            p3: true,
+            internal: true,
+        };
+        assert_eq!(desktop_on(None), DESKTOP);
+        assert_eq!(desktop_on(Some(&display(3840, 1600, 30, 0))), DESKTOP);
+        assert_eq!(desktop_on(Some(&display(1512, 982, 37, 75))), (1512, 870));
+        assert_eq!(desktop_on(Some(&display(1920, 1080, 25, 0))), (1920, 1055));
+    }
 
     /// Each Claktory home has its own browser id, the same each
     /// time; only this user's own ~/.factory-dev is the dev one.

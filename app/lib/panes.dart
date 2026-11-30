@@ -10,6 +10,7 @@ import 'characters/character.dart';
 import 'controls.dart';
 import 'errands/tab_screens.dart' show BrowserWatch;
 import 'explorer.dart' show FilesPane;
+import 'extension_pane.dart' show ExtensionPane;
 import 'highlights.dart';
 import 'history/export_job.dart' show ReplayJobBanner;
 import 'identity.dart';
@@ -22,6 +23,7 @@ import 'selection.dart' show Unselectable;
 import 'pane_chrome.dart';
 import 'map.dart';
 import 'monitors_overview.dart' show MonitorsOverview;
+import 'open_filling_window.dart' show leafFillsWindow;
 import 'open_place.dart' show OpenPlace, openTarget, whyGone;
 import 'mobile/back.dart'
     show BackHandle, CallbackBackToken, PhoneBack, PhoneBackScope;
@@ -31,6 +33,7 @@ import 'mobile/metrics.dart';
 import 'needs_you_focus.dart' show behindFocusMode;
 import 'settings_view.dart';
 import 'viewers/registry.dart';
+import 'windows_caption.dart' show CaptionGap;
 import 'zoom.dart' show ZoomScope;
 import 'inbox.dart' show InboxView;
 import 'ipad/columns.dart' show textFactorOf;
@@ -271,6 +274,163 @@ ViewNode withApp(ViewNode root, AppInfo app, [String view = '', PaneFit? fit]) {
   );
 }
 
+/// A panel's pane is never narrower than the panel's column was.
+const extensionPaneMinWidth = 280.0;
+
+/// The pane showing [extensionId]'s panel in [root], or null.
+ViewNode? extensionPane(ViewNode root, String extensionId) {
+  for (final leaf in leaves(root)) {
+    if (leaf.leaf.kind == extensionKind && leaf.leaf.path == extensionId) {
+      return leaf;
+    }
+  }
+  return null;
+}
+
+/// [root] with [extensionId]'s panel as a pane: under the panels already
+/// open, in their column, so the conversation keeps its room; with none,
+/// right of the conversation with a third of its share. To make room the
+/// panes opened longest ago give way, panels last.
+({ViewNode root, String paneId}) withExtension(
+  ViewNode root,
+  String extensionId, {
+  PaneFit? fit,
+}) {
+  final pane = ViewNode(
+    id: newPaneId('panel'),
+    leaf: ViewLeaf(kind: extensionKind, path: extensionId),
+  );
+  var tree = root;
+  if (leaves(tree).length >= maxPanes) {
+    final oldest = givingWay(tree);
+    if (oldest != null) tree = close(tree, oldest.id) ?? tree;
+  }
+  final panel = leaves(tree)
+      .where((leaf) => leaf.leaf.kind == extensionKind)
+      .lastOrNull;
+  return (
+    root: panel == null
+        ? _besideChat(tree, pane, share: 1 / 3, fit: fit)
+        : below(tree, pane, panel.id),
+    paneId: pane.id,
+  );
+}
+
+/// Whether [workspace]'s Claktory lays an agent's panels out as panes of
+/// its layout: from v0.1.33 on, and any build that isn't numbered. One
+/// before keeps one open panel per agent (Agent.open_panel), shown in a
+/// column of its own.
+bool panelsArePanes(Workspace workspace) {
+  final numbered = RegExp(r'^v(\d+)\.(\d+)\.(\d+)')
+      .firstMatch(workspace.version);
+  if (numbered == null) return true;
+  final [major, minor, patch] = [
+    for (final group in [1, 2, 3]) int.parse(numbered.group(group)!),
+  ];
+  return major > 0 || minor > 1 || (minor == 1 && patch >= 33);
+}
+
+/// Whether [agent]'s panel for [extensionId] is open: as a pane of its
+/// layout, or an older Claktory's column.
+bool panelOpen(Workspace workspace, Agent agent, String extensionId) =>
+    panelsArePanes(workspace)
+    ? extensionPane(layoutOf(agent), extensionId) != null
+    : agent.openPanel == extensionId;
+
+/// The panes of the agent shown last that its window leaves out (an
+/// iPad's narrower windows), as last laid out for a backend.
+final _hiddenPanes = Expando<({String agentId, Set<String> ids})>(
+  'hidden panes',
+);
+
+/// Whether pane [paneId] of [agent] is in sight: no other pane expanded
+/// over the window, and not among those an iPad's window leaves out.
+bool paneInView(Backend backend, Agent agent, String paneId) {
+  final expanded = agent.layoutFocus;
+  if (expanded.isNotEmpty &&
+      expanded != paneId &&
+      find(layoutOf(agent), expanded) != null) {
+    return false;
+  }
+  final hidden = _hiddenPanes[backend];
+  return hidden == null ||
+      hidden.agentId != agent.id ||
+      !hidden.ids.contains(paneId);
+}
+
+/// Brings [agent]'s pane [paneId] into sight, putting back a pane expanded
+/// over it, and glows it once. One an iPad's window leaves out is pointed
+/// at, which brings it forward even with highlights off, along with what
+/// was pointed at in it (a task, an item).
+void _bringIntoView(Backend backend, Agent agent, String paneId) {
+  final expanded = agent.layoutFocus;
+  if (expanded.isNotEmpty && expanded != paneId) {
+    fireAndLog(backend.setLayout(agent.id, layoutOf(agent), focus: ''));
+  }
+  final key = 'pane:${agent.id}:$paneId';
+  final hidden = _hiddenPanes[backend];
+  if (hidden != null &&
+      hidden.agentId == agent.id &&
+      hidden.ids.contains(paneId)) {
+    final now = DateTime.now();
+    final pointed = backend.highlights.pointedAt.value;
+    final just = pointed != null && now.difference(pointed.at).inSeconds < 1;
+    backend.highlights.pointedAt.value = (
+      keys: [key, if (just) ...pointed.keys],
+      at: now,
+    );
+  }
+  backend.highlights.glow(key, [agentColor(agent.color)]);
+}
+
+/// Shows [agent]'s panel for [extensionId]: brought into sight when it's
+/// open, else opened beside the conversation ([withExtension]); in a
+/// window too narrow for it there, it takes the conversation's place,
+/// expanded with the way back. Never closes it. An older Claktory opens
+/// its column.
+Future<void> showPanel(Backend backend, Agent agent, String extensionId) {
+  if (!panelsArePanes(backend.workspace.workspace)) {
+    return backend.openPanel(agent.id, extensionId);
+  }
+  final root = layoutOf(agent);
+  final shown = extensionPane(root, extensionId);
+  if (shown != null) {
+    _bringIntoView(backend, agent, shown.id);
+    return Future.value();
+  }
+  final fit = paneFitOf(backend);
+  final opened = withExtension(root, extensionId, fit: fit);
+  return backend.setLayout(
+    agent.id,
+    opened.root,
+    focus: fitsBesideChat(fit, extensionPaneMinWidth) ? null : opened.paneId,
+  );
+}
+
+/// The header's panel buttons and ⋯'s panel rows: [agent]'s panel for
+/// [extensionId] closes when it's in sight, else shows ([showPanel]).
+void togglePanel(Backend backend, Agent agent, String extensionId) {
+  final workspace = backend.workspace.workspace;
+  if (!panelsArePanes(workspace)) {
+    fireAndLog(
+      backend.openPanel(
+        agent.id,
+        agent.openPanel == extensionId ? '' : extensionId,
+      ),
+    );
+    return;
+  }
+  final root = layoutOf(agent);
+  final shown = extensionPane(root, extensionId);
+  if (shown == null || !paneInView(backend, agent, shown.id)) {
+    fireAndLog(showPanel(backend, agent, extensionId));
+    return;
+  }
+  final closed = close(root, shown.id);
+  if (closed == null) return;
+  fireAndLog(backend.setLayout(agent.id, isChatOnly(closed) ? null : closed));
+}
+
 /// [root] with [pane] right of the conversation, taking [share] of the
 /// conversation's share in a row. When it won't fit beside the
 /// conversation and the others in [fit], the oldest panes give way
@@ -285,9 +445,8 @@ ViewNode _besideChat(
 }) {
   var tree = root;
   if (leaves(tree).length >= maxPanes) {
-    final oldest = leaves(tree)
-        .firstWhere((leaf) => leaf.leaf.kind != chatKind);
-    tree = close(tree, oldest.id) ?? tree;
+    final oldest = givingWay(tree);
+    if (oldest != null) tree = close(tree, oldest.id) ?? tree;
   }
   // Too narrow for it even alone: the others stay.
   if (fit != null && fit.chatLeast + 1 + minExtent(pane, true) > fit.room) {
@@ -298,9 +457,7 @@ ViewNode _besideChat(
     if (minExtent(placed, true, chatLeast: fit.chatLeast) <= fit.room) {
       return placed;
     }
-    final oldest = leaves(tree)
-        .where((leaf) => leaf.leaf.kind != chatKind)
-        .firstOrNull;
+    final oldest = givingWay(tree);
     if (oldest == null) return placed;
     tree = close(tree, oldest.id) ?? tree;
   }
@@ -438,6 +595,12 @@ class _PaneLayoutState extends State<PaneLayout> {
   PhoneBack? _back;
   BackHandle? _backHandle;
 
+  /// What the held Back does: collapse the expanded [leaf], or close the
+  /// newest pane [leaf], of [agent]. A pane arriving during a predictive
+  /// Back registers a new hold, so the gesture under way does nothing
+  /// rather than closing the newcomer.
+  ({String agent, String leaf, bool collapse})? _backAction;
+
   /// The leaves as they appeared here, oldest first: between panes opened
   /// at the same time ([_newest]), the later is the newer. Those there when
   /// the agent was shown count in the layout's order.
@@ -445,6 +608,10 @@ class _PaneLayoutState extends State<PaneLayout> {
 
   /// The conversation's least width at this text size.
   double _chatLeast = chatMinWidth;
+
+  /// The leaves' ids as the last build laid them out, for this agent: null
+  /// before its first, so the panes it has as it's shown count as there.
+  Set<String>? _lastIds;
 
   @override
   void didChangeDependencies() {
@@ -459,21 +626,32 @@ class _PaneLayoutState extends State<PaneLayout> {
     _back = back;
   }
 
-  /// Holds the window's Back while [expanded], else lets go of it.
-  void _holdBack(bool expanded) {
-    if (expanded == (_backHandle != null)) return;
-    if (!expanded) {
-      _backHandle!.release();
-      _backHandle = null;
-      return;
-    }
+  /// Holds the window's Back for [leaf] (to collapse it when [collapse],
+  /// else to close it), or lets go of it when null.
+  void _holdBack(String? leaf, {bool collapse = false}) {
+    final action = leaf == null
+        ? null
+        : (agent: widget.agent.id, leaf: leaf, collapse: collapse);
+    if (action == _backAction && _backHandle != null) return;
+    _backHandle?.release();
+    _backHandle = null;
+    _backAction = action;
+    if (action == null) return;
     _backHandle = _back?.registerNavigation(
       CallbackBackToken(
         onBack: () {
-          if (!mounted) return;
-          if (_expanded != null) return _expand(null);
-          final newest = _newest(_full);
-          if (newest != null) _change(close(_full, newest));
+          if (!mounted ||
+              _backAction != action ||
+              widget.agent.id != action.agent) {
+            return;
+          }
+          final full = _full;
+          if (action.collapse) {
+            if (_expandedIn(full) == action.leaf) _goBack();
+          } else if (_expandedIn(full) == null &&
+              leaves(full).any((leaf) => leaf.id == action.leaf)) {
+            _change(close(full, action.leaf));
+          }
         },
       ),
     );
@@ -497,6 +675,32 @@ class _PaneLayoutState extends State<PaneLayout> {
       }
     }
     return newest?.id;
+  }
+
+  /// A pane opened since the last build expands to fill the window when its
+  /// kind opens so (Settings → Display), however it was opened, unless a
+  /// pane is expanded already. One moved or split keeps its id, so it
+  /// never does. Through the backend's layout, so every device agrees.
+  void _fillOpened(ViewNode full) {
+    final all = leaves(full);
+    final last = _lastIds;
+    _lastIds = {for (final leaf in all) leaf.id};
+    if (last == null || _expandedIn(full) != null) return;
+    final settings = AppScope.of(context).workspace.workspace.settings;
+    final opened = [
+      for (final leaf in all)
+        if (!last.contains(leaf.id) &&
+            leaf.leaf.kind != chatKind &&
+            leafFillsWindow(settings, leaf.leaf))
+          leaf.id,
+    ];
+    if (opened.isEmpty) return;
+    final id = opened.last;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _expandedIn(_full) != null) return;
+      if (leaves(_full).every((leaf) => leaf.id != id)) return;
+      _expand(id);
+    });
   }
 
   /// Notes the leaves of [full] that are new here, as the newest.
@@ -528,6 +732,7 @@ class _PaneLayoutState extends State<PaneLayout> {
     super.didUpdateWidget(old);
     if (old.agent.id != widget.agent.id) {
       _seen.clear();
+      _lastIds = null;
       _sent = null;
       _dragged = null;
       _sentFocus = null;
@@ -563,6 +768,46 @@ class _PaneLayoutState extends State<PaneLayout> {
     );
   }
 
+  /// Back from the expanded pane: it goes back beside the conversation,
+  /// or closes where the window is too narrow for it there, as it opened
+  /// expanded for that.
+  void _goBack() {
+    final full = _full;
+    final id = _expandedIn(full);
+    final pane = leaves(full).where((leaf) => leaf.id == id).firstOrNull;
+    final backend = AppScope.of(context);
+    if (pane == null ||
+        pane.leaf.kind == chatKind ||
+        fitsBesideChat(
+          paneFitOf(backend),
+          minExtent(pane, true, chatLeast: _chatLeast),
+        )) {
+      _expand(null);
+      return;
+    }
+    final closed = close(full, pane.id);
+    if (closed == null) return;
+    setState(() {
+      _sentFocus = '';
+      _sent = closed;
+    });
+    fireAndLog(
+      backend
+          .setLayout(
+            widget.agent.id,
+            isChatOnly(closed) ? null : closed,
+            focus: '',
+          )
+          .whenComplete(() {
+            if (!mounted) return;
+            setState(() {
+              if (_sentFocus == '') _sentFocus = null;
+              if (_sent == closed) _sent = null;
+            });
+          }),
+    );
+  }
+
   void _change(ViewNode? root) {
     _dragged = null;
     if (root == null) {
@@ -586,10 +831,11 @@ class _PaneLayoutState extends State<PaneLayout> {
     _chatLeast = chatLeastOf(context);
     final projection = PaneProjection.maybeOf(context);
     _see(full);
+    _fillOpened(full);
     if (isChatOnly(full)) {
       _keys.clear();
       _expanded = null;
-      _holdBack(false);
+      _holdBack(null);
       if (projection != null) return chat;
       return LayoutBuilder(
         builder: (context, constraints) {
@@ -606,7 +852,10 @@ class _PaneLayoutState extends State<PaneLayout> {
     _keys.removeWhere((id, _) => !ids.contains(id));
     _focus = projection?.focus;
     final expanded = _expanded = _expandedIn(full);
-    _holdBack(expanded != null || (_panesTakeBack && projection == null));
+    _holdBack(
+      expanded ?? (_panesTakeBack && projection == null ? _newest(full) : null),
+      collapse: expanded != null,
+    );
     if (expanded == null) _before = null;
     final before = expanded == null ? null : (_before ??= ids);
     // Under a pane expanded over it, VoiceOver reads only the pane: the
@@ -625,6 +874,7 @@ class _PaneLayoutState extends State<PaneLayout> {
               ? LayoutBuilder(
                   builder: (context, constraints) {
                     _room(constraints.maxWidth);
+                    _hiddenPanes[AppScope.of(context)] = null;
                     return _laid(full, null, _dragged ?? full, chat);
                   },
                 )
@@ -633,6 +883,10 @@ class _PaneLayoutState extends State<PaneLayout> {
                     // Asked every time: what fits follows the room and
                     // the focus.
                     final view = projection.project(full, constraints.biggest);
+                    _hiddenPanes[AppScope.of(context)] = (
+                      agentId: widget.agent.id,
+                      ids: view.hidden.toSet(),
+                    );
                     return _laid(full, view, _dragged ?? view.shown, chat);
                   },
                 ),
@@ -656,7 +910,7 @@ class _PaneLayoutState extends State<PaneLayout> {
           for (final leaf in leaves(full))
             if (!before!.contains(leaf.id)) leaf.leaf,
         ],
-        onBack: () => _expand(null),
+        onBack: _goBack,
         child: _pane(
           full,
           null,
@@ -850,6 +1104,10 @@ class _PaneLayoutState extends State<PaneLayout> {
                 paneId: node.id,
               ),
               _ when leaf.kind == appKind => AppPane(leaf: leaf),
+              _ when leaf.kind == extensionKind => ExtensionPane(
+                leaf: leaf,
+                agentId: agent.id,
+              ),
               // Its page fits the pane: no scroll around it.
               _ when leaf.kind == browserKind => InPane(
                 child: BrowserWatch(agentId: agent.id),
@@ -981,41 +1239,46 @@ class _ExpandedPaneState extends State<ExpandedPane> {
           color: palette.sidebar,
           border: Border(bottom: BorderSide(color: palette.hairline)),
         ),
-        child: Row(
-          children: [
-            Flexible(
-              child: BandChip(
-                label: 'Back to ${widget.agent.name}',
-                onTap: widget.onBack,
-                leading: (color) => Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    ExtensionGlyph(
-                      icon: 'arrow-left',
-                      name: 'Back',
-                      color: color,
-                      size: 14,
-                    ),
-                    const SizedBox(width: Space.xs + 2),
-                    AgentCharacter(agent: widget.agent, size: 20),
-                  ],
-                ),
-              ),
-            ),
-            const Spacer(),
-            if (widget.opened.isNotEmpty)
+        child: CaptionGap(
+          child: Row(
+            // What's left over goes between them: the chips at the band's ends.
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
               Flexible(
                 child: BandChip(
-                  label: widget.opened.length == 1
-                      ? '${widget.agent.name} opened '
-                            '${paneTitle(widget.opened.single, AppScope.of(context).workspace.workspace)}'
-                      : '${widget.agent.name} opened '
-                            '${widget.opened.length} more',
+                  label: 'Back to ${widget.agent.name}',
                   onTap: widget.onBack,
-                  leading: (_) => const Dot(color: signal, size: 7),
+                  leading: (color) => Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      ExtensionGlyph(
+                        icon: 'arrow-left',
+                        name: 'Back',
+                        color: color,
+                        size: 14,
+                      ),
+                      const SizedBox(width: Space.xs + 2),
+                      AgentCharacter(agent: widget.agent, size: 20),
+                    ],
+                  ),
                 ),
               ),
-          ],
+              if (widget.opened.isNotEmpty) ...[
+                const SizedBox(width: Space.s),
+                Flexible(
+                  child: BandChip(
+                    label: widget.opened.length == 1
+                        ? '${widget.agent.name} opened '
+                              '${paneTitle(widget.opened.single, AppScope.of(context).workspace.workspace)}'
+                        : '${widget.agent.name} opened '
+                              '${widget.opened.length} more',
+                    onTap: widget.onBack,
+                    leading: (_) => const Dot(color: signal, size: 7),
+                  ),
+                ),
+              ],
+            ],
+          ),
         ),
       ),
     );
@@ -1310,6 +1573,8 @@ double minExtent(ViewNode node, bool row, {double chatLeast = chatMinWidth}) {
       ? chatLeast
       : pageOfKind(node.leaf.kind) != null
       ? pagePaneMinWidth
+      : node.leaf.kind == extensionKind
+      ? extensionPaneMinWidth
       : paneMinWidth;
   if (!node.hasSplit()) return own;
   final split = node.split;
@@ -1446,7 +1711,8 @@ class _PaneState extends State<Pane> {
       List<Widget> pinned = const [],
     }) => PaneHeader(
       drag: PaneDrag(agent.id, node.id),
-      glyph: (color) => paneGlyph(agent, node.leaf, color),
+      glyph: (color) =>
+          paneGlyph(agent, node.leaf, color, backend.workspace.workspace),
       title: node.leaf.kind == browserKind
           ? "${agent.name}'s browser"
           : paneTitle(node.leaf, backend.workspace.workspace),
@@ -1696,6 +1962,9 @@ String paneTitle(ViewLeaf leaf, [Workspace? workspace]) {
   if (leaf.kind == filesKind) return 'Files';
   if (leaf.kind == appKind) return appViewTitle(leaf, workspace);
   if (leaf.kind == browserKind) return 'Browser';
+  if (leaf.kind == extensionKind) {
+    return _extensionOf(leaf, workspace)?.name ?? leaf.path;
+  }
   return switch (pageOfKind(leaf.kind)) {
     AppPage.settings => 'Settings',
     AppPage.marketplace => 'Marketplace',
@@ -1708,9 +1977,30 @@ String paneTitle(ViewLeaf leaf, [Workspace? workspace]) {
   };
 }
 
-/// A pane's 14px glyph: the agent for the conversation, else its viewer's.
-Widget paneGlyph(Agent agent, ViewLeaf leaf, Color color) {
+/// The extension whose panel [leaf] shows, from [workspace]'s catalog.
+Extension? _extensionOf(ViewLeaf leaf, Workspace? workspace) => workspace
+    ?.extensions
+    .where((extension) => extension.id == leaf.path)
+    .firstOrNull;
+
+/// A pane's 14px glyph: the agent for the conversation, else its viewer's;
+/// a panel's is its extension's, from [workspace].
+Widget paneGlyph(
+  Agent agent,
+  ViewLeaf leaf,
+  Color color, [
+  Workspace? workspace,
+]) {
   if (leaf.kind == chatKind) return AgentCharacter(agent: agent, size: 14);
+  if (leaf.kind == extensionKind) {
+    final extension = _extensionOf(leaf, workspace);
+    return ExtensionGlyph(
+      icon: extension?.icon ?? '',
+      name: extension?.name ?? leaf.path,
+      color: color,
+      size: 14,
+    );
+  }
   if (leaf.kind == filesKind) return FolderGlyph(color: color);
   if (leaf.kind == appKind) return _AppGlyph(appId: leaf.appId, color: color);
   if (leaf.kind == browserKind) {

@@ -45,6 +45,19 @@ pub fn sign(label: &[u8], bytes: &[u8], key: &SigningKey) -> [u8; 64] {
     key.sign(&[label, bytes].concat()).to_bytes()
 }
 
+/// A `Claktory-Signature` header's value, the door's and the lookup's
+/// alike: the signature's 64 bytes in base64url without padding, as every
+/// b64 in Claktory's interfaces.
+pub fn signature_header(signature: &[u8; 64]) -> String {
+    B64.encode(signature)
+}
+
+/// The 64 bytes a `Claktory-Signature` header holds; None for anything
+/// else, base64 of another kind included.
+pub fn signature_of_header(value: &str) -> Option<[u8; 64]> {
+    B64.decode(value).ok()?.try_into().ok()
+}
+
 /// The public half of `key`.
 pub fn public(key: &SigningKey) -> Key {
     Key(key.verifying_key().to_bytes())

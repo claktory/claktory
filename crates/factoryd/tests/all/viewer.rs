@@ -228,7 +228,7 @@ async fn an_agent_shows_the_person_a_file_once() {
     apply_request(&mut client, &mut view, show(r#"{"path":"blob.bin"}"#)).await;
     view.follow(&mut client, |view| idle(view, "builder")).await;
     let refused = said(&view).expect("said");
-    assert!(refused.contains("isn't text, an image, a video or a PDF the app can show"), "{refused}");
+    assert!(refused.contains("isn't text, an image, a video, a sound file or a PDF the app can show"), "{refused}");
     apply_request(&mut client, &mut view, show(r#"{"path":"missing.md"}"#)).await;
     view.follow(&mut client, |view| idle(view, "builder")).await;
     assert!(said(&view).expect("said").starts_with("No such file: "));

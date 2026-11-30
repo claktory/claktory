@@ -53,6 +53,8 @@ fn deciding(request: &Request) -> bool {
             | Request::DecideAppGrant(_)
             | Request::DecideAppAccess(_)
             | Request::DecideComputerRequest(_)
+            | Request::DecideUpdateRequest(_)
+            | Request::DecideProviderRequest(_)
             | Request::DismissConnectProposal(_)
             | Request::StartConnect(_)
             | Request::FinishConnect(_)

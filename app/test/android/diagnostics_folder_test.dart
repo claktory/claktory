@@ -111,6 +111,14 @@ void main() {
           '${dev ? 'Claktory Dev' : 'Claktory'}/diagnostics',
         );
       }
+      expect(
+        diagnosticsFolderFor(
+          operatingSystem: 'windows',
+          temporary: Directory('/unused'),
+          appFolder: r'C:\Users\ana\AppData\Local\Claktory\app',
+        )?.path,
+        r'C:\Users\ana\AppData\Local\Claktory\app\diagnostics',
+      );
       for (final system in ['linux', 'windows', 'fuchsia']) {
         expect(
           diagnosticsFolderFor(

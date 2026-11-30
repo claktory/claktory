@@ -1,5 +1,6 @@
 import 'package:factory_app/agent_view.dart';
 import 'package:factory_app/extensions.dart';
+import 'package:factory_app/mobile/header.dart' show PhoneHeader;
 import 'package:factory_app/phone.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/scanner.dart';
@@ -77,30 +78,38 @@ void main() {
     );
   });
 
-  testWidgets('panels open as sheets from the "…" list', (tester) async {
+  testWidgets('a panel opens as a page of its own from the "…" list, the '
+      "agent's layout untouched; Back ends it", (tester) async {
     final harness = await showPhone(
       tester,
-      workspace()..selectedAgentId = 'mike',
+      workspace(openPanel: 'checklist')..selectedAgentId = 'mike',
     );
+    // Open in the layout on a Mac: nothing of it over the phone's
+    // conversation.
+    expect(find.byType(ExtensionPanel), findsNothing);
     await tester.tap(find.bySemanticsLabel(RegExp('^More options for ')));
     await pumpFrames(tester);
     expect(find.text("Mike's extensions"), findsOneWidget);
     await tester.tap(find.text('Checklist'));
     await pumpFrames(tester);
-    expect(harness.last.openPanel.extensionId, 'checklist');
     expect(find.text("Mike's extensions"), findsNothing);
-
-    // The backend has it open: a sheet as wide as the screen.
-    await harness.apply(
-      tester,
-      workspace(openPanel: 'checklist')..selectedAgentId = 'mike',
+    expect(harness.last.viewPanel.agentId, 'mike');
+    expect(harness.last.viewPanel.extensionId, 'checklist');
+    expect(harness.backend.sent.where((m) => m.hasOpenPanel()), isEmpty);
+    expect(harness.backend.sent.where((m) => m.hasSetLayout()), isEmpty);
+    expect(tester.getSize(find.byType(ExtensionPanel)).width, phone.width);
+    expect(
+      find.descendant(
+        of: find.byType(PhoneHeader),
+        matching: find.text('Checklist'),
+      ),
+      findsOneWidget,
     );
+    await tester.tap(find.bySemanticsLabel('Back'));
     await pumpFrames(tester);
-    expect(tester.getSize(find.byType(ExtensionPanel)).width, phone.width - 2);
-    // A tap above it closes it: the dimmed sliver over a tall sheet.
-    await tester.tapAt(const Offset(195, 3));
-    await pumpFrames(tester);
-    expect(harness.last.openPanel.extensionId, '');
+    expect(find.byType(ExtensionPanel), findsNothing);
+    expect(harness.last.viewPanel.agentId, 'mike');
+    expect(harness.last.viewPanel.extensionId, isEmpty);
   });
 
   testWidgets('the message box sits above the keyboard', (tester) async {
@@ -174,8 +183,7 @@ void main() {
     await harness.show(tester, size: phone);
     await pumpFrames(tester);
     expect(harness.camera.asked, 0, reason: 'not before the person asks');
-    await tester.tap(find.text('Scan code instead'));
-    await pumpFrames(tester);
+    await pastPairStart(tester);
     // Why first (area 5a, P7); Continue asks.
     expect(harness.camera.asked, 0);
     await tester.tap(find.text('Continue'));
@@ -184,7 +192,7 @@ void main() {
     expect(find.byKey(const ValueKey('camera')), findsOneWidget);
     expect(find.byType(EditableText), findsNothing, reason: 'no paste box');
 
-    harness.camera.scan('https://example.com');
+    harness.camera.scan('a note, not a code');
     await tester.pump();
     expect(find.textContaining("That's not a Claktory code"), findsOneWidget);
     harness.camera.scan(
@@ -262,8 +270,7 @@ void main() {
     await harness.show(tester, size: phone);
     await pumpFrames(tester);
     expect(harness.camera.asked, 0, reason: 'already allowed');
-    await tester.tap(find.text('Paste code instead'));
-    await pumpFrames(tester);
+    await pastPairStart(tester, paste: true);
     expect(find.byKey(const ValueKey('camera')), findsNothing);
     await tester.enterText(find.byType(EditableText), _code);
     await tester.pump();
@@ -280,8 +287,7 @@ void main() {
     harness.camera.state = CameraAccess.undetermined;
     await harness.show(tester, size: phone);
     await pumpFrames(tester);
-    await tester.tap(find.text('Scan code instead'));
-    await pumpFrames(tester);
+    await pastPairStart(tester);
     expect(find.text('Scan the code'), findsOneWidget);
     expect(
       find.text(
@@ -311,8 +317,7 @@ void main() {
       ..granting = false;
     await harness.show(tester, size: phone);
     await pumpFrames(tester);
-    await tester.tap(find.text('Scan code instead'));
-    await pumpFrames(tester);
+    await pastPairStart(tester);
     // Why first (area 5a, P7): nothing asked until Continue.
     expect(find.text('Scan the code'), findsOneWidget);
     expect(harness.camera.asked, 0);
@@ -343,8 +348,7 @@ void main() {
     harness.camera.state = CameraAccess.denied;
     await harness.show(tester, size: phone);
     await pumpFrames(tester);
-    await tester.tap(find.text('Paste code instead'));
-    await pumpFrames(tester);
+    await pastPairStart(tester, paste: true);
     expect(find.text('Open Settings'), findsNothing);
     await tester.tap(find.text('Scan code instead'));
     await pumpFrames(tester);
@@ -367,8 +371,7 @@ void main() {
     harness.camera.state = CameraAccess.restricted;
     await harness.show(tester, size: phone);
     await pumpFrames(tester);
-    await tester.tap(find.text('Paste code instead'));
-    await pumpFrames(tester);
+    await pastPairStart(tester, paste: true);
     expect(find.text('Scan code instead'), findsNothing);
   });
 

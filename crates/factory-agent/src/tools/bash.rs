@@ -606,6 +606,10 @@ struct Output<'a> {
     update: Update<'a>,
     stdout: StreamRedactor,
     stderr: StreamRedactor,
+    /// The output reached `OUTPUT_BYTES`: what came after went unread, so
+    /// what a stream still holds may be the start of a value and never
+    /// shows.
+    cut: bool,
 }
 
 impl Output<'_> {
@@ -629,7 +633,17 @@ impl Output<'_> {
             let text = decoder.write(&bytes[..remaining.min(bytes.len())]);
             self.consume(&text, stream, false);
         }
-        self.output_bytes > OUTPUT_BYTES
+        self.cut |= self.output_bytes > OUTPUT_BYTES;
+        self.cut
+    }
+
+    /// The stream ended: what it holds shows, unless the output was cut
+    /// at its limit before.
+    fn end(&mut self, decoder: &mut Utf8Decoder, stream: &str) {
+        if !self.cut {
+            let rest = decoder.end();
+            self.consume(&rest, stream, true);
+        }
     }
 }
 
@@ -821,6 +835,7 @@ async fn run_saving(
     let mut kept = Zeroizing::new(Vec::with_capacity(SAVE_MOST + 1));
     let mut printed = 0usize;
     let mut said = Vec::new();
+    let mut said_cut = false;
     let (mut out_buf, mut err_buf) = (Zeroizing::new(vec![0u8; 65_536]), vec![0u8; 65_536]);
     let timer = sleep(Duration::from_secs_f64(foreground_timeout(args.timeout)));
     tokio::pin!(timer);
@@ -864,6 +879,7 @@ async fn run_saving(
                     Ok(n) if n > 0 => {
                         let room = OUTPUT_BYTES.saturating_sub(said.len());
                         said.extend_from_slice(&err_buf[..n.min(room)]);
+                        said_cut |= n > room;
                         if n > room || printed + said.len() > OUTPUT_BYTES {
                             halt("output limit exceeded", &mut stopped, &mut kill_timer, &mut kill_armed);
                         }
@@ -912,12 +928,11 @@ async fn run_saving(
         let bytes = kept.len();
         (save.store)(found.agent.clone(), save_as.clone(), injected.names.clone(), kept).await.map(|record| (record, bytes))
     };
-    let said = String::from_utf8_lossy(&said);
     let said = match &hidden {
-        Some(hidden) => injected.redactor.with(std::slice::from_ref(hidden)).redact(&said),
-        None => injected.redactor.redact(&said),
+        Some(hidden) => stderr_shown(&injected.redactor.with(std::slice::from_ref(hidden)), &said, said_cut),
+        None => stderr_shown(&injected.redactor, &said, said_cut),
     };
-    let said = utf16_tail(&said, MAX_OUTPUT);
+    let said = said.as_str();
     let guarded = guard.said();
     let mut text = match &saved {
         Ok((_, bytes)) => format!(
@@ -1243,6 +1258,15 @@ async fn run_logged(
     ))
 }
 
+/// The end of what a command saving its output said on stderr, hidden
+/// whole before it's cut; `cut`: it was cut at `OUTPUT_BYTES`, maybe
+/// inside a value, so it loses its end as a text cut for good does.
+fn stderr_shown(redactor: &Redactor, said: &[u8], cut: bool) -> String {
+    let said = String::from_utf8_lossy(said);
+    let said = if cut { redactor.cut_end(&said).0 } else { said.into_owned() };
+    redactor.quote_end(&said, crate::secrets::Length::Utf16(MAX_OUTPUT)).text
+}
+
 /// Why a foreground command moved to the background.
 enum Moved {
     /// It ran past its timeout, in seconds.
@@ -1450,6 +1474,7 @@ async fn collect(
         update,
         stdout: StreamRedactor::new(redactor.clone()),
         stderr: StreamRedactor::new(redactor.clone()),
+        cut: false,
     };
     let (mut out_decoder, mut err_decoder) = (Utf8Decoder::default(), Utf8Decoder::default());
     let (mut out_buf, mut err_buf) = (vec![0u8; 65_536], vec![0u8; 65_536]);
@@ -1478,8 +1503,7 @@ async fn collect(
                         }
                     }
                     _ => {
-                        let rest = out_decoder.end();
-                        output.consume(&rest, "stdout", true);
+                        output.end(&mut out_decoder, "stdout");
                         stdout = None;
                     }
                 }
@@ -1492,8 +1516,7 @@ async fn collect(
                         }
                     }
                     _ => {
-                        let rest = err_decoder.end();
-                        output.consume(&rest, "stderr", true);
+                        output.end(&mut err_decoder, "stderr");
                         stderr = None;
                     }
                 }
@@ -1532,6 +1555,58 @@ mod tests {
 
     fn variable(name: &str, value: String) -> SecretVariable {
         SecretVariable { secret: name.into(), variable: name.into(), value: Zeroizing::new(value), file: false, public: false, binary: false }
+    }
+
+    /// Output cut at `OUTPUT_BYTES` inside a value never shows the piece
+    /// before the cut, which the stream was holding, when it ends.
+    #[test]
+    fn output_cut_at_its_limit_inside_a_value_shows_no_piece_of_it() {
+        let value = "QZ81first-of-it-m4RXsecond-of-it".to_owned();
+        let redactor = Arc::new(Redactor::new(&[variable("KEY", value.clone())]));
+        for inside in [1, 6, value.len() - 1] {
+            let shown = parking_lot::Mutex::new(String::new());
+            let update = |result: ToolResult| {
+                for part in result.content {
+                    if let crate::types::ToolResultPart::Text { text } = part {
+                        shown.lock().push_str(&text);
+                    }
+                }
+            };
+            let mut output = Output {
+                tail: String::new(),
+                characters: 0,
+                output_bytes: 0,
+                stopped: None,
+                update: &update,
+                stdout: StreamRedactor::new(redactor.clone()),
+                stderr: StreamRedactor::new(redactor.clone()),
+                cut: false,
+            };
+            let mut decoder = Utf8Decoder::default();
+            let filler = format!("{}\n", "x".repeat(OUTPUT_BYTES - inside - 1));
+            assert!(!output.chunk(&mut decoder, filler.as_bytes(), "stdout"));
+            assert!(output.chunk(&mut decoder, format!("{value} and on").as_bytes(), "stdout"));
+            output.end(&mut decoder, "stdout");
+            let shown = shown.into_inner();
+            assert!(shown == filler, "{inside}: {:?}", &shown[filler.len().min(shown.len()) - 4..]);
+        }
+    }
+
+    /// What a command saving its output said on stderr shows no piece of
+    /// a value where it was cut at its limit, nor where its end is taken.
+    #[test]
+    fn stderr_of_a_saved_command_shows_no_piece_of_a_value_where_it_is_cut() {
+        let value = "QZ81first-of-it-m4RXsecond-of-it".to_owned();
+        let redactor = Redactor::new(&[variable("KEY", value.clone())]);
+        for inside in 1..value.len() {
+            let said = format!("{}\n{}", "x".repeat(100), &value[..inside]);
+            let shown = stderr_shown(&redactor, said.as_bytes(), true);
+            assert!(!shown.contains(&value[..inside.min(4)]), "{inside}: {shown:?}");
+            let said = format!("{value}{}", "y".repeat(MAX_OUTPUT - inside));
+            let shown = stderr_shown(&redactor, said.as_bytes(), false);
+            let whole = shown.starts_with("[secret KEY/KEY]y") || shown.starts_with('y');
+            assert!(whole && !shown.contains(&value[value.len() - 4..]), "{inside}: {:?}", &shown[..20]);
+        }
     }
 
     /// Long values hidden as short labels shrink what was read, so the

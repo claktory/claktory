@@ -131,12 +131,22 @@ pub(crate) struct SignIns {
     /// `auth.json` keeps a full copy, for a backend the supervisor may go
     /// back to; until `settle` finds none can, it does.
     mirror: AtomicBool,
+    /// Told each time they're saved, so what's hidden follows them
+    /// (`monitor`).
+    saved: Arc<tokio::sync::Notify>,
 }
 
 impl SignIns {
     /// The backing of the sign-ins in `auth` (`auth.json`), in `home`'s vault.
     pub(crate) fn new(factory: Weak<Factory>, home: &Home, auth: PathBuf) -> SignIns {
-        SignIns { factory, auth, dir: home.root().join("vault"), previous: home.previous_backend(), mirror: AtomicBool::new(true) }
+        SignIns {
+            factory,
+            auth,
+            dir: home.root().join("vault"),
+            previous: home.previous_backend(),
+            mirror: AtomicBool::new(true),
+            saved: Arc::default(),
+        }
     }
 
     /// Whether the sign-ins moved into the vault (their outline is there).
@@ -193,24 +203,9 @@ impl SignIns {
         }
         self.mirror.store(!safe, Ordering::Relaxed);
     }
-}
 
-impl CredentialBacking for SignIns {
-    fn load(&self) -> Result<Loaded, Error> {
-        let Some(factory) = self.factory.upgrade().filter(|factory| factory.vault.exists() && self.moved()) else {
-            return Ok(Loaded { all: read_document(&self.auth)?, locked: None });
-        };
-        match factory.vault.sign_ins() {
-            Ok(kept) => Ok(Loaded { all: parse(kept)?, locked: None }),
-            // What's known of them, and the sign-ins made meanwhile.
-            Err(VaultError::Locked) => {
-                Ok(Loaded { all: read_document(&self.auth)?, locked: Some(read_document(&self.dir.join(OUTLINE))?) })
-            }
-            Err(error) => Err(vault_error(error)),
-        }
-    }
-
-    fn save(&self, all: &Map<String, Value>, locked: bool) -> Result<(), Error> {
+    /// Keeps `all` (`CredentialBacking::save`).
+    fn write(&self, all: &Map<String, Value>, locked: bool) -> Result<(), Error> {
         let open = self.open().filter(|_| self.moved());
         let Some(factory) = open.filter(|_| !locked) else {
             // Loaded from the vault, which can't be written now: never
@@ -240,6 +235,30 @@ impl CredentialBacking for SignIns {
             self.note_taken()?;
         }
         Ok(())
+    }
+}
+
+impl CredentialBacking for SignIns {
+    fn load(&self) -> Result<Loaded, Error> {
+        let Some(factory) = self.factory.upgrade().filter(|factory| factory.vault.exists() && self.moved()) else {
+            return Ok(Loaded { all: read_document(&self.auth)?, locked: None });
+        };
+        match factory.vault.sign_ins() {
+            Ok(kept) => Ok(Loaded { all: parse(kept)?, locked: None }),
+            // What's known of them, and the sign-ins made meanwhile.
+            Err(VaultError::Locked) => {
+                Ok(Loaded { all: read_document(&self.auth)?, locked: Some(read_document(&self.dir.join(OUTLINE))?) })
+            }
+            Err(error) => Err(vault_error(error)),
+        }
+    }
+
+    fn save(&self, all: &Map<String, Value>, locked: bool) -> Result<(), Error> {
+        let saved = self.write(all, locked);
+        if saved.is_ok() {
+            self.saved.notify_one();
+        }
+        saved
     }
 
     fn take_in(&self) -> Result<bool, Error> {
@@ -280,6 +299,7 @@ const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
 /// those made meanwhile taken in, and requests waiting for them sent again.
 /// First notes whether `auth.json` still keeps a copy (`SignIns::settle`).
 pub(crate) async fn monitor(factory: Weak<Factory>, sign_ins: Arc<SignIns>) {
+    let saved = sign_ins.saved.clone();
     if let Err(error) = tokio::task::spawn_blocking(move || sign_ins.settle()).await {
         tracing::warn!(%error, "could not tell which backends read the sign-ins from the vault");
     }
@@ -289,7 +309,10 @@ pub(crate) async fn monitor(factory: Weak<Factory>, sign_ins: Arc<SignIns>) {
         let open = strong.vault.exists() && strong.vault.is_open();
         if open && !was_open {
             match strong.models.take_in_sign_ins().await {
-                Ok(true) => strong.refresh_models().await,
+                Ok(true) => {
+                    strong.hidden_changed();
+                    strong.refresh_models().await;
+                }
                 Ok(false) => {}
                 Err(error) => tracing::error!(%error, "could not move the sign-ins into the vault"),
             }
@@ -302,8 +325,54 @@ pub(crate) async fn monitor(factory: Weak<Factory>, sign_ins: Arc<SignIns>) {
         was_open = open;
         let changed = strong.vault_moved.clone();
         drop(strong);
-        let _ = tokio::time::timeout(LOOK_AGAIN, changed.notified()).await;
+        tokio::select! {
+            _ = tokio::time::timeout(LOOK_AGAIN, changed.notified()) => {}
+            // A sign-in made, refreshed or signed out: what's hidden follows.
+            () = saved.notified() => {
+                if let Some(strong) = factory.upgrade() {
+                    strong.hidden_changed();
+                }
+            }
+        }
     }
+}
+
+/// The provider sign-ins' keys and tokens, as values to hide: those kept
+/// in the vault while it's open, and `auth.json`'s. Each is named after its
+/// provider ("[secret Anthropic sign-in/API key]").
+pub(crate) fn hidden(vault: &Vault, auth: &Path) -> Vec<factory_agent::SecretVariable> {
+    let mut documents = Vec::new();
+    if vault.is_open() {
+        match vault.sign_ins() {
+            Ok(kept) => documents.push(parse(kept)),
+            Err(error) => tracing::warn!(%error, "could not read the sign-ins kept in the vault to hide them"),
+        }
+    }
+    documents.push(read_document(auth));
+    let mut hidden: Vec<factory_agent::SecretVariable> = Vec::new();
+    for document in documents {
+        let all = match document {
+            Ok(all) => all,
+            Err(error) => {
+                tracing::warn!(%error, "could not read the sign-ins to hide them");
+                continue;
+            }
+        };
+        for (provider, what, value) in factory_agent::credentials::secret_values(&all) {
+            if hidden.iter().any(|known| known.value == value) {
+                continue;
+            }
+            hidden.push(factory_agent::SecretVariable {
+                secret: format!("{} sign-in", factory_agent::providers::listing::name(&provider)),
+                variable: what.to_owned(),
+                value,
+                file: false,
+                public: false,
+                binary: false,
+            });
+        }
+    }
+    hidden
 }
 
 /// Why the vault is locked, for VaultState.locked_why: the Claktory

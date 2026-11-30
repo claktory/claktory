@@ -28,6 +28,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::home::Home;
 
+pub(crate) mod queue;
+
 /// The folder all checkouts are in.
 pub(crate) fn trees_dir(home: &Home) -> PathBuf {
     home.root().join("trees")
@@ -445,10 +447,13 @@ fn raw_entries(raw: &str) -> impl Iterator<Item = (&str, &str, &str)> {
     })
 }
 
-/// Lands the checkout's branch: fast-forwards the main checkout's branch to
-/// it, in the main checkout, or the branch `onto` (`land_onto`). Says what
-/// happened, or why it can't. A branch that would put files back to
-/// versions main had before is refused unless `allow_rewinds` (`rewinds`).
+/// Lands the checkout's branch as it is: fast-forwards the main checkout's
+/// branch to it, in the main checkout, or the branch `onto` (`land_onto`).
+/// Says what happened, or why it can't. A branch that would put files back
+/// to versions main had before is refused unless `allow_rewinds`
+/// (`rewinds`). Agents land through the queue (`queue::land`), which
+/// rebases first.
+#[cfg(test)]
 pub(crate) fn land(checkout: &Checkout, onto: Option<&str>, allow_rewinds: bool) -> Result<String, String> {
     if !checkout.exists() {
         return Err("You have no checkout of your own yet.".to_owned());
@@ -558,6 +563,81 @@ fn fast_forward(
     advance()?;
     let s = if count == "1" { "" } else { "s" };
     Ok(format!("Landed {count} commit{s} on {branch} in {}: {}..{}.", repo.display(), short(before), short(tip)))
+}
+
+/// Why a checkout wasn't rebased.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) enum Unrebased {
+    /// It has changes to files git tracks that aren't committed: some of them.
+    Changes(Vec<String>),
+    /// These files conflicted, and the rebase was undone.
+    Conflicts(Vec<String>),
+    /// A rebase or merge is under way in it already.
+    Busy,
+    Failed(String),
+}
+
+impl Unrebased {
+    /// Why not, for the agent: `onto` as it rebases onto it.
+    pub(crate) fn words(&self, onto: &str) -> String {
+        let list = |paths: &[String]| paths.join(", ");
+        match self {
+            Unrebased::Changes(paths) => format!(
+                "your checkout has changes not committed ({}), so Claktory didn't rebase it onto {onto}. Commit them or put them aside, then land again.",
+                list(paths)
+            ),
+            Unrebased::Conflicts(paths) => format!(
+                "rebasing onto {onto} had conflicts in {}. Rebase yourself (git rebase {onto}), resolve them, test, and land again.",
+                list(paths)
+            ),
+            Unrebased::Busy => "your checkout is in the middle of a rebase or merge. Finish or abort it, then land again.".to_owned(),
+            Unrebased::Failed(said) => format!("rebasing onto {onto} failed: {said}"),
+        }
+    }
+}
+
+/// Rebases the checkout at `tree` (its HEAD) onto `onto`, which its
+/// repository holds, unless HEAD has it already: whether it rebased. A
+/// rebase that conflicts is undone, and nothing else in the checkout
+/// changes; one with changes not committed isn't tried.
+pub(crate) fn rebase(tree: &Path, onto: &str) -> Result<bool, Unrebased> {
+    if git(tree, &["merge-base", "--is-ancestor", onto, "HEAD"]).is_ok() {
+        return Ok(false);
+    }
+    let under_way = ["rebase-merge", "rebase-apply", "MERGE_HEAD"].iter().any(|name| git_path(tree, name).is_ok_and(|path| path.exists()));
+    if under_way {
+        return Err(Unrebased::Busy);
+    }
+    let changed = git(tree, &["status", "--porcelain", "--untracked-files=no"]).map_err(Unrebased::Failed)?;
+    if !changed.is_empty() {
+        return Err(Unrebased::Changes(changed.lines().take(10).map(|line| line.get(3..).unwrap_or(line).to_owned()).collect()));
+    }
+    let mut command = git_command(tree);
+    command.args(["rebase", "-q", onto]).env("GIT_TERMINAL_PROMPT", "0").env("GIT_EDITOR", "true");
+    // Commits rewritten need a committer; one the person set stays theirs.
+    if git(tree, &["config", "user.email"]).is_err() {
+        command.env("GIT_COMMITTER_NAME", "Claktory").env("GIT_COMMITTER_EMAIL", "claktory@localhost");
+    }
+    let output = command.output().map_err(|error| Unrebased::Failed(format!("Can't run git: {error}")))?;
+    if output.status.success() {
+        return Ok(true);
+    }
+    let conflicts: Vec<String> =
+        git(tree, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default().lines().take(20).map(str::to_owned).collect();
+    let _ = git(tree, &["rebase", "--abort"]);
+    if conflicts.is_empty() {
+        Err(Unrebased::Failed(String::from_utf8_lossy(&output.stderr).trim().to_owned()))
+    } else {
+        Err(Unrebased::Conflicts(conflicts))
+    }
+}
+
+/// Undoes a rebase left under way in the checkout at `tree` (one Claktory
+/// started when it stopped).
+pub(crate) fn abort_rebase(tree: &Path) {
+    if ["rebase-merge", "rebase-apply"].iter().any(|name| git_path(tree, name).is_ok_and(|path| path.exists())) {
+        let _ = git(tree, &["rebase", "--abort"]);
+    }
 }
 
 fn short(sha: &str) -> &str {

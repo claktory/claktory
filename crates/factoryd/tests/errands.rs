@@ -39,6 +39,13 @@ async fn call(
     tool: &str,
     args: serde_json::Value,
 ) -> (String, Option<(u64, v1::AskPerson)>) {
+    call_written(client, view, agent, tool, &args.to_string()).await
+}
+
+/// `call`, with its arguments as the person's message has them: an
+/// address written `\u0040` is one the person never wrote, as a model
+/// could take one from a page.
+async fn call_written(client: &mut Client, view: &mut View, agent: &str, tool: &str, args: &str) -> (String, Option<(u64, v1::AskPerson)>) {
     let before = view.entries.len();
     apply_request(client, view, send_message(agent, &format!("call {tool} {args}"))).await;
     view.follow(client, |view| view.entries.len() >= before + 3 && idle(view, agent)).await;
@@ -128,12 +135,6 @@ fn browser(agent: &str, on: bool) -> client_message::Body {
 /// Whether `agent`'s Browser extension is on, as the app shows it.
 fn browsing(view: &View, agent: &str) -> bool {
     view.agent(agent).extensions.iter().any(|extension| extension.id == "browser" && extension.enabled)
-}
-
-/// What `agent` read from outside, as Claktory marks it.
-fn read_outside(dir: &std::path::Path, agent: &str) -> Option<String> {
-    let db = rusqlite::Connection::open(dir.join("home/factory.db")).expect("db");
-    db.query_row("SELECT what FROM errand_outside_read WHERE agent = ?1", [agent], |row| row.get(0)).ok()
 }
 
 /// Needs you's History, newest first.
@@ -275,8 +276,7 @@ async fn an_agent_opens_reads_acts_and_closes_its_own_browser_and_opens_it_again
     assert_eq!((first.agent_id.as_str(), first.state()), ("runner", ErrandState::Running));
     let (said, _) = call(&mut client, &mut view, "runner", "browser_read", json!({})).await;
     assert!(said.contains("Organization") && said.contains("a stranger's words"), "{said}");
-    assert!(read_outside(&dir, "runner").is_some(), "reading a page marks it");
-    assert!(view.agent("runner").tainted_by_pipes.is_empty(), "not pipes' taint: its secrets don't start asking");
+    assert!(view.agent("runner").tainted_by_pipes.is_empty(), "reading a page marks no one");
     let (document, name) = reference(&said, "Name");
     let (_, next) = reference(&said, "Next");
     let fill = json!({"op": "fill", "document": document, "target": name, "text": "Copium Labs"});
@@ -560,6 +560,11 @@ async fn on_a_page_chrome_warned_about_the_agent_only_goes_elsewhere() {
     assert!(card.is_none() && said.contains(waits), "{said}");
     let (said, _) = call(&mut client, &mut view, "runner", "browser_read", json!({})).await;
     assert!(said.contains("Organization"), "{said}");
+    // Past the minutes Chrome takes, the wait says what to do: open the
+    // browser again, from Claktory's own copy, or tell the person.
+    factoryd::errands::lists_missing_since_for_test(&factory, Some(std::time::Duration::from_secs(11 * 60)));
+    let (said, card) = call(&mut client, &mut view, "runner", "browser_sign_in", json!({"document": document, "password": name})).await;
+    assert!(card.is_none() && said.contains("still hasn't got Safe Browsing's lists for this profile after 11 minutes") && said.contains("browser_close"), "{said}");
     factoryd::errands::lists_missing_for_test(&factory, false);
 
     let (said, _) = call(&mut client, &mut view, "runner", "browser_open", json!({"url": "https://unsafe.example.org/"})).await;
@@ -686,6 +691,76 @@ async fn an_agent_attaches_a_file_through_a_button_that_opens_the_file_chooser()
     let (document, target) = reference(&said, "Does nothing");
     let (said, _) = call(&mut client, &mut view, "runner", "browser_upload", json!({"document": document, "target": target, "path": "logo.png"})).await;
     assert!(said.contains("clicking it opened no file chooser, so nothing was attached"), "{said}");
+}
+
+/// A dialog's menu as sites draw it: one item in the layer the dialog
+/// hides from screen readers, drawn on top of it; one a plain list item
+/// the mouse shows a pointer over; one a box the keyboard reaches. Each
+/// makes a hidden file input when clicked and opens it. Behind the
+/// dialog, a link it covers.
+const MENU: &str = r#"<!doctype html><title>Page</title>
+    <div id=app aria-hidden=true>
+      <a href="/behind" style="position:absolute;top:300px;left:300px">Behind the dialog</a>
+      <div style="position:fixed;top:220px;left:40px;z-index:10;background:#fff;padding:8px">
+        <div role=menuitem onclick="pick()">Add cover image</div>
+      </div>
+    </div>
+    <div role=dialog aria-modal=true style="position:fixed;inset:0;background:rgba(0,0,0,.3);z-index:5">
+      <button aria-expanded=true>Edit background</button>
+      <ul style="list-style:none"><li style="cursor:pointer" onclick="pick()"><span>Add a logo</span></li></ul>
+      <div tabindex=0 onclick="pick()">Create a slideshow</div>
+      <p>Banner</p>
+    </div>
+    <script>
+      function pick() {
+        const field = document.createElement('input');
+        field.type = 'file';
+        field.hidden = true;
+        field.onchange = () => { document.title = 'chose ' + field.files[0].name; };
+        document.body.append(field);
+        field.click();
+      }
+    </script>"#;
+
+/// What a person sees as a menu's item and clicks is the agent's to
+/// click and upload through, however the page marks it (or doesn't):
+/// what's on top in a layer hidden from screen readers, a plain item with
+/// a pointer, a box the keyboard reaches. What the dialog covers isn't
+/// offered or read.
+#[tokio::test]
+async fn an_agent_uploads_through_a_menu_item_however_the_page_marks_it() {
+    let dir = temp_dir();
+    let (addr, factory) = start(&dir).await;
+    if !factoryd::errands::local_chrome_for_test(&factory, &dir.join("profile")) {
+        eprintln!("no Chrome here: skipped");
+        return;
+    }
+    factoryd::errands::serve_for_test("https://social.example.org/page", Some(MENU));
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    runner_with_browser(&mut client, &mut view, &dir).await;
+    std::fs::create_dir_all(dir.join("site")).expect("its folder");
+    std::fs::write(dir.join("site/cover.jpg"), b"jpeg").expect("a file");
+    select(&mut client, &mut view, "runner").await;
+    call(&mut client, &mut view, "runner", "browser_open", json!({"url": "https://social.example.org/page"})).await;
+    let (said, _) = call(&mut client, &mut view, "runner", "browser_read", json!({})).await;
+    assert!(said.contains("Banner") && said.contains("Add cover image"), "{said}");
+    assert!(!said.contains("Behind the dialog"), "what the dialog covers is neither offered nor read: {said}");
+    for item in ["Add cover image", "Add a logo", "Create a slideshow"] {
+        let (said, _) = call(&mut client, &mut view, "runner", "browser_read", json!({})).await;
+        let (document, target) = reference(&said, item);
+        let (said, _) = call(&mut client, &mut view, "runner", "browser_upload", json!({"document": document, "target": target, "path": "cover.jpg"})).await;
+        assert!(said.starts_with("Clicked it and gave the file chooser it opened on example.org cover.jpg ("), "{item}: {said}");
+        let (said, _) = call(&mut client, &mut view, "runner", "browser_read", json!({})).await;
+        assert!(said.contains("chose cover.jpg"), "{item}: {said}");
+        call(&mut client, &mut view, "runner", "browser_open", json!({"url": "https://social.example.org/page"})).await;
+    }
+    let (said, _) = call(&mut client, &mut view, "runner", "browser_read", json!({})).await;
+    let json = said.lines().find(|line| line.starts_with('{')).expect("the page");
+    let page: serde_json::Value = serde_json::from_str(json).expect("its JSON");
+    let names: Vec<&str> = page["elements"].as_array().unwrap().iter().map(|element| element["name"].as_str().unwrap()).collect();
+    assert_eq!(names.iter().filter(|name| name.contains("Add a logo")).count(), 1, "the item, not also its text inside: {names:?}");
+    assert!(!names.iter().any(|name| name.contains("Banner")), "text that isn't clickable isn't offered: {names:?}");
 }
 
 /// A button that opens the file chooser and starts a download the page
@@ -2818,8 +2893,13 @@ async fn an_agent_makes_an_account_with_one_approval_and_signs_in_to_it_without_
     let mut asking = fields.clone();
     asking["name"] = json!("runner@mail.example");
     asking["reason"] = json!("To keep the team's orders.");
-    let (said, _) = call(&mut client, &mut view, "runner", "browser_sign_up", asking).await;
-    assert!(said.starts_with("Asked") && said.contains("join.example as runner@mail.example"), "{said}");
+    let written = asking.to_string().replace('@', "\\u0040");
+    let (said, _) = call_written(&mut client, &mut view, "runner", "browser_sign_up", &written).await;
+    assert!(
+        said.contains("runner@mail.example isn't the person's email for sign-ups")
+            && said.contains("so Claktory asked the person to make your account on join.example as runner@mail.example"),
+        "{said}"
+    );
     let request = factoryd::vault::logins::login_request_for_test(&factory, "runner", "https://join.example").expect("the signup's request");
     assert!(request.signup && request.signup_email && request.password.is_some(), "{request:?}");
     assert_eq!((request.state(), request.signup_username.as_str()), (v1::SecretRequestState::Pending, "runner@mail.example"));
@@ -2930,6 +3010,77 @@ async fn an_agent_makes_an_account_with_one_approval_and_signs_in_to_it_without_
     let (document, code) = reference(&said, "Code");
     let (said, _) = call(&mut client, &mut view, "runner", "browser_act", json!({"op": "fill", "document": document, "target": code, "text": "482913"})).await;
     assert!(said.contains("sensitive_action"), "{said}");
+}
+
+/// An account with the person's email for sign-ups, or one they wrote to
+/// the agent themselves, is made at once, with no request, and History
+/// shows it with its login; an email that came from anywhere else, or an
+/// agent that read a stranger's words, asks the person first.
+#[tokio::test]
+async fn an_agent_makes_an_account_with_the_persons_email_at_once_and_history_shows_it() {
+    use client_message::Body as Request;
+    let dir = temp_dir();
+    let (addr, factory) = start(&dir).await;
+    if !factoryd::errands::local_chrome_for_test(&factory, &dir.join("profile")) {
+        eprintln!("no Chrome here: skipped");
+        return;
+    }
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    runner_with_browser(&mut client, &mut view, &dir).await;
+    let theirs = v1::UpdateSettings { signup_email: Some("matt@mail.example".into()), ..Default::default() };
+    apply_request(&mut client, &mut view, Request::UpdateSettings(theirs)).await;
+    factoryd::errands::open_browser_for_test(&factory, "runner").expect("its browser");
+    select(&mut client, &mut view, "runner").await;
+    for site in ["join", "two", "three", "four"] {
+        factoryd::errands::serve_for_test(&format!("https://{site}.example/signup"), Some(JOIN));
+        factoryd::errands::serve_for_test(&format!("https://{site}.example/verify"), Some(VERIFY));
+    }
+    let form = async |client: &mut Client, view: &mut View, site: &str| {
+        call(client, view, "runner", "browser_open", json!({"url": format!("https://{site}.example/signup")})).await;
+        let (said, _) = call(client, view, "runner", "browser_read", json!({})).await;
+        let (document, email) = reference(&said, "Email");
+        let (_, password) = reference(&said, "Password");
+        let (_, confirm) = reference(&said, "Confirm");
+        let (_, terms) = reference(&said, "I agree to the Terms");
+        json!({"document": document, "username": email, "password": password, "confirm": confirm, "agree": terms, "reason": "For the team's orders."})
+    };
+    let request = |site: &str| factoryd::vault::logins::login_request_for_test(&factory, "runner", &format!("https://{site}.example"));
+
+    // No name: the person's email for sign-ups, made and sent at once.
+    let fields = form(&mut client, &mut view, "join").await;
+    let (said, card) = call(&mut client, &mut view, "runner", "browser_sign_up", fields).await;
+    assert!(said.starts_with("The vault made your login for join.example as matt@mail.example, with no request") && card.is_none(), "{said}");
+    assert!(said.contains("ticked the terms box") && said.contains("code next"), "{said}");
+    let made = request("join").expect("its request");
+    assert_eq!((made.state(), made.signup_username.as_str()), (v1::SecretRequestState::Granted, "matt@mail.example"));
+    assert!(!view.entries.iter().any(|entry| matches!(&entry.kind, Some(Kind::SecretRequest(_)))), "no card");
+
+    // History shows it, with the login to remove.
+    let Body::NeedsYouHistory(history) = apply_request(&mut client, &mut view, Request::ListNeedsYouHistory(v1::ListNeedsYouHistory::default())).await
+    else {
+        panic!("history")
+    };
+    let record = history.records.iter().find(|record| record.kind() == v1::NeedsYouRecordKind::SignUp).expect("the account in History");
+    assert_eq!(record.title, "Runner made an account on join.example as matt@mail.example");
+    assert_eq!((record.outcome(), record.agent_id.as_str(), record.agent_reason.as_str()), (v1::NeedsYouOutcome::Changed, "runner", "For the team's orders."));
+    let account = record.sign_up.clone().expect("the account");
+    assert_eq!((account.site.as_str(), account.origin.as_str(), account.identity.as_str()), ("join.example", "https://join.example", "matt@mail.example"));
+    assert_eq!(account.secret_name, "Join login");
+    assert_eq!(account.secret_id, made.given_secret_id);
+
+    // An address the person never wrote: they're asked.
+    let mut fields = form(&mut client, &mut view, "two").await;
+    fields["name"] = json!("ana@two.example");
+    let (said, _) = call_written(&mut client, &mut view, "runner", "browser_sign_up", &fields.to_string().replace('@', "\\u0040")).await;
+    assert!(said.contains("isn't the person's email for sign-ups or one they wrote to you, so Claktory asked"), "{said}");
+    assert_eq!(request("two").expect("its request").state(), v1::SecretRequestState::Pending);
+
+    // One the person wrote: at once.
+    let mut fields = form(&mut client, &mut view, "three").await;
+    fields["name"] = json!("ana@three.example");
+    let (said, _) = call(&mut client, &mut view, "runner", "browser_sign_up", fields).await;
+    assert!(said.starts_with("The vault made your login for three.example as ana@three.example"), "{said}");
 }
 
 /// Where browser_read cuts a page's text (its `limit`), a secret's value

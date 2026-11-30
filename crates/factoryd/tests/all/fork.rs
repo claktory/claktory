@@ -456,19 +456,6 @@ async fn rivet_takes_an_agents_conversation_back_with_its_reason() {
     let bare = serde_json::json!({"agent": "builder", "branch": aside[0].id, "reason": " "});
     let (refused, _) = call(&mut client, &mut view, "rivet", "conversation_delete", bare).await;
     assert_eq!(refused, "Give reason: why this version can go, in a short line the person reads in History. Nothing was deleted.");
-
-    // Never after reading a web page.
-    factoryd::pipes::taint_for_test(&factory, "rivet", "browser:https://example.com");
-    select(&mut client, &mut view, "rivet").await;
-    let (refused, _) = call(&mut client, &mut view, "rivet", "conversation_points", serde_json::json!({"agent": "builder"})).await;
-    assert!(
-        refused.starts_with("You've read a page on https://example.com, so you can't look at or change other agents' conversations"),
-        "{refused}"
-    );
-    // A delete says where the person deletes a version instead.
-    let delete = serde_json::json!({"agent": "builder", "branch": "b1", "reason": "Gone."});
-    let (refused, _) = call(&mut client, &mut view, "rivet", "conversation_delete", delete).await;
-    assert!(refused.ends_with("The person can delete a version with Delete… in the agent's Other versions. Nothing was deleted."), "{refused}");
 }
 
 /// A teammate's message queued while the agent works

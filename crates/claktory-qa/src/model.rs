@@ -262,6 +262,10 @@ struct Model {
 pub async fn serve(port: u16, script: PathBuf, log: PathBuf, claude: Option<PathBuf>) -> Result<(), Failure> {
     let listener =
         TcpListener::bind(("127.0.0.1", port)).await.map_err(|error| Failure::failed(format!("Can't listen on {port}: {error}")))?;
+    serve_on(listener, script, log, claude).await
+}
+
+pub(crate) async fn serve_on(listener: TcpListener, script: PathBuf, log: PathBuf, claude: Option<PathBuf>) -> Result<(), Failure> {
     let model = Arc::new(Model { script, log, claude, used: Mutex::default(), count: Mutex::new(0) });
     loop {
         let Ok((stream, _)) = listener.accept().await else { continue };

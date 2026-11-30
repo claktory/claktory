@@ -13,10 +13,30 @@ const chatKind = 'chat';
 /// The kind of a project's Files pane; its path is the project's id.
 const filesKind = 'files';
 
+/// The kind of an extension's panel as a pane; its path is the extension's
+/// id or instance key (`checklist`, `memory:factory`).
+const extensionKind = 'extension';
+
 /// Whether [node] is a file's viewer: not the conversation, a page
-/// (Settings…, which have no path) or a project's Files.
+/// (Settings…, which have no path), a project's Files or a panel.
 bool _isViewer(ViewNode node) =>
-    !_isChat(node) && node.leaf.kind != filesKind && node.leaf.path.isNotEmpty;
+    !_isChat(node) &&
+    node.leaf.kind != filesKind &&
+    node.leaf.kind != extensionKind &&
+    node.leaf.path.isNotEmpty;
+
+/// The pane in [root] that gives way when room is needed: the one opened
+/// longest ago other than the conversation and [keep], a panel only when
+/// nothing else can (the person opened it on purpose). Null when only the
+/// conversation and [keep] are left.
+ViewNode? givingWay(ViewNode root, {String? keep}) {
+  final others = [
+    for (final leaf in leaves(root))
+      if (!_isChat(leaf) && leaf.id != keep) leaf,
+  ];
+  return others.where((leaf) => leaf.leaf.kind != extensionKind).firstOrNull ??
+      others.firstOrNull;
+}
 
 /// At most this many panes (the backend refuses more).
 const maxPanes = 12;
@@ -249,9 +269,8 @@ ViewNode resize(ViewNode root, String id, List<double> shares) {
     final pane = viewerLeaf(path);
     var tree = root;
     if (leaves(tree).length >= maxPanes) {
-      final oldest = leaves(tree)
-          .firstWhere((leaf) => !_isChat(leaf) && leaf.id != beside);
-      tree = close(tree, oldest.id) ?? tree;
+      final oldest = givingWay(tree, keep: beside);
+      if (oldest != null) tree = close(tree, oldest.id) ?? tree;
     }
     // In a row, right of the Files, taking half the room of the widest
     // pane there (the conversation, usually) so the Files keep theirs.
@@ -288,9 +307,8 @@ ViewNode resize(ViewNode root, String id, List<double> shares) {
   final pane = viewerLeaf(path);
   var tree = root;
   if (leaves(tree).length >= maxPanes) {
-    final oldest = leaves(tree)
-        .firstWhere((leaf) => !_isChat(leaf) && leaf.id != beside);
-    tree = close(tree, oldest.id) ?? tree;
+    final oldest = givingWay(tree, keep: beside);
+    if (oldest != null) tree = close(tree, oldest.id) ?? tree;
   }
   if (isChatOnly(tree)) {
     return (
@@ -303,9 +321,12 @@ ViewNode resize(ViewNode root, String id, List<double> shares) {
   }
   // Below the last viewer, so viewers stack beside the conversation.
   // From a Files pane, below the last file's viewer rather than a page.
+  // Never in the panels' column: right of the conversation instead.
   final last = leaves(tree).lastWhere(
-    beside != null ? _isViewer : (leaf) => !_isChat(leaf),
-    orElse: () => leaves(tree).last,
+    beside != null
+        ? _isViewer
+        : (leaf) => !_isChat(leaf) && leaf.leaf.kind != extensionKind,
+    orElse: () => leaves(tree).firstWhere(_isChat),
   );
   if (_isChat(last)) {
     return (
@@ -313,9 +334,15 @@ ViewNode resize(ViewNode root, String id, List<double> shares) {
       paneId: pane.id,
     );
   }
-  final parent = _parentOf(tree, last.id);
+  return (root: below(tree, pane, last.id), paneId: pane.id);
+}
+
+/// [root] with [pane] under the pane [id]: one more in the column holding
+/// it, all sharing the column equally; else the two share its place, one
+/// over the other. Unchanged when [id] is gone.
+ViewNode below(ViewNode root, ViewNode pane, String id) {
+  final parent = _parentOf(root, id);
   if (parent != null && parent.split.axis == ViewAxis.VIEW_AXIS_COLUMN) {
-    // One more in the column, all sharing it equally.
     ViewNode append(ViewNode node) {
       if (!node.hasSplit()) return node;
       final children = [for (final child in node.split.children) append(child)];
@@ -325,9 +352,9 @@ ViewNode resize(ViewNode root, String id, List<double> shares) {
       return _split(node.id, node.split.axis, [...children, pane], const []);
     }
 
-    return (root: append(tree), paneId: pane.id);
+    return append(root);
   }
-  return (root: insert(tree, pane, last.id, DropEdge.bottom)!, paneId: pane.id);
+  return insert(root, pane, id, DropEdge.bottom) ?? root;
 }
 
 /// The split holding the pane [id], or null at the top.

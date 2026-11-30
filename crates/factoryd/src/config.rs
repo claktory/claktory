@@ -170,6 +170,10 @@ pub struct Config {
     /// written when changed.
     #[serde(default, skip_serializing_if = "OrgConfig::is_default")]
     pub org: OrgConfig,
+    /// The organization's rooms this Claktory hosts (`crate::rooms`). Only
+    /// written when changed.
+    #[serde(default, skip_serializing_if = "RoomsConfig::is_default")]
+    pub rooms: RoomsConfig,
     /// The apps installed (`crate::apps`). Only written once there's one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub apps: Vec<crate::apps::AppConfig>,
@@ -271,6 +275,25 @@ pub struct OrgConfig {
 impl OrgConfig {
     fn is_default(&self) -> bool {
         *self == OrgConfig::default()
+    }
+}
+
+/// Hosting the organization's rooms: off (the default), the room methods
+/// answer as if they didn't exist. The organization's chat Claktory turns it
+/// on when it's set up.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoomsConfig {
+    pub host: bool,
+    /// Settings this version doesn't know, kept and written back as they
+    /// were (`Unknown`).
+    #[serde(flatten)]
+    pub other: Unknown,
+}
+
+impl RoomsConfig {
+    fn is_default(&self) -> bool {
+        *self == RoomsConfig::default()
     }
 }
 
@@ -397,6 +420,11 @@ pub struct DisplayConfig {
     /// `FILE_CACHE_MAX`; the default (`FILE_CACHE_DEFAULT`) isn't written.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub file_cache: BTreeMap<String, u64>,
+    /// How each kind of window opens by default, by kind (`window_kind`):
+    /// true fills the window, false opens it as a pane beside the
+    /// conversation. A kind left out opens as it always has.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub open_filling_window: BTreeMap<String, bool>,
     /// Settings this version doesn't know, kept and written back as they
     /// were (`Unknown`).
     #[serde(flatten)]
@@ -412,6 +440,23 @@ pub const FILE_CACHE_DEFAULT: u64 = 1_000_000_000;
 /// …and the least and most it can be set to: 100 MB to 100 GB.
 pub const FILE_CACHE_MIN: u64 = 100_000_000;
 pub const FILE_CACHE_MAX: u64 = 100_000_000_000;
+
+/// The kinds of window `display.open_filling_window` names, besides one
+/// app's views ("app:<app id>"): the viewer's files, every app's views,
+/// the app's own pages, a project's Files and an agent's browser, watched.
+pub const WINDOW_KINDS: [&str; 14] =
+    ["text", "image", "video", "pdf", "app", "settings", "marketplace", "changelog", "map", "usage", "inbox", "monitors", "files", "browser"];
+
+/// Whether `kind` is a kind of window (`WINDOW_KINDS`, or "app:" and an
+/// app's id, installed or not yet).
+pub fn window_kind(kind: &str) -> bool {
+    WINDOW_KINDS.contains(&kind) || kind.strip_prefix("app:").is_some_and(|id| !id.trim().is_empty())
+}
+
+/// Why `kind` isn't one, as the app and agents read it.
+pub fn not_a_window_kind(kind: &str) -> String {
+    format!("\"{kind}\" isn't a kind of window Claktory opens.")
+}
 
 /// Panes `show` keeps open besides the conversation, until the person
 /// changes it…
@@ -446,7 +491,18 @@ impl DisplayConfig {
                 return Err(Invalid::BadDisplay(format!("file_cache.{device} must be from {FILE_CACHE_MIN} to {FILE_CACHE_MAX} bytes")));
             }
         }
+        if let Some(kind) = self.open_filling_window.keys().find(|kind| !window_kind(kind)) {
+            return Err(Invalid::BadDisplay(format!("open_filling_window: {}", not_a_window_kind(kind))));
+        }
         Ok(())
+    }
+
+    /// Whether a window of `kind` opens filling the window, as set; None
+    /// when it opens as it always has. One app's setting comes before every
+    /// app's.
+    pub fn fills(&self, kind: &str, app_id: &str) -> Option<bool> {
+        let own = (kind == "app" && !app_id.is_empty()).then(|| format!("app:{app_id}"));
+        own.and_then(|own| self.open_filling_window.get(&own)).or_else(|| self.open_filling_window.get(kind)).copied()
     }
 }
 
@@ -618,6 +674,15 @@ pub struct ProjectConfig {
     /// nothing.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub brief: String,
+    /// A command the landing queue runs in an agent's checkout once it's
+    /// rebased, before its branch lands; it lands only if it passes. Empty
+    /// runs none (`trees::queue`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub land_check: String,
+    /// The check's time limit in minutes; 0 for the default
+    /// (`trees::queue::CHECK_MINUTES`).
+    #[serde(default, skip_serializing_if = "is_zero_count")]
+    pub land_check_minutes: u32,
     /// Settings this version doesn't know, kept and written back as they
     /// were (`Unknown`).
     #[serde(flatten)]
@@ -863,6 +928,7 @@ impl Default for Config {
             prompt_cache: BTreeMap::new(),
             account: AccountConfig::default(),
             org: OrgConfig::default(),
+            rooms: RoomsConfig::default(),
             apps: Vec::new(),
             browser: BrowserConfig::default(),
             default_fallback_model: String::new(),
@@ -1918,6 +1984,22 @@ mod tests {
         // This release offers no choice for OpenAI yet; it reads one.
         assert!(cache_ttl_offered("openai").is_empty());
         assert_eq!(cache_ttl_offered("anthropic"), [CacheTtl::FiveMinutes, CacheTtl::OneHour]);
+    }
+
+    /// How windows open, as the settings file says: one app's setting
+    /// comes before every app's, and a kind that isn't one is an error in
+    /// the file, naming it.
+    #[test]
+    fn windows_open_as_the_settings_file_says_and_an_unknown_kind_is_an_error() {
+        let root = Path::new("/tmp/claktory-home");
+        let text = r#"{"display": {"open_filling_window": {"app": true, "app:charts": false, "pdf": true}}}"#;
+        let config = Config::parse(text, root).expect("it reads");
+        assert_eq!(config.display.fills("app", "charts"), Some(false));
+        assert_eq!(config.display.fills("app", "notes"), Some(true));
+        assert_eq!(config.display.fills("pdf", ""), Some(true));
+        assert_eq!(config.display.fills("text", ""), None);
+        let wrong = Config::parse(r#"{"display": {"open_filling_window": {"chat": true}}}"#, root).expect_err("the conversation isn't one");
+        assert!(wrong.to_string().contains("\"chat\" isn't a kind of window Claktory opens."), "{wrong}");
     }
 
     /// A newer Claktory's settings, read after the supervisor went back to

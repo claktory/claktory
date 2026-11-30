@@ -8,11 +8,11 @@ use factory_protocol::apps::frame::Body;
 use factory_protocol::apps::{ViewAction, ViewClosed, ViewOpen};
 
 fn open(app: &str, view: &str, params: &str, surface: &str) -> Body {
-    Body::ViewOpen(ViewOpen { app_id: app.into(), view: view.into(), params: params.into(), surface: surface.into() })
+    Body::ViewOpen(ViewOpen { app_id: app.into(), view: view.into(), params: params.into(), surface: surface.into(), driven: 0 })
 }
 
 fn action(app: &str, surface: &str, message: &str) -> Body {
-    Body::ViewAction(ViewAction { app_id: app.into(), surface: surface.into(), message: message.into() })
+    Body::ViewAction(ViewAction { app_id: app.into(), surface: surface.into(), message: message.into(), driven: 0 })
 }
 
 fn closed(app: &str, surface: &str) -> Body {

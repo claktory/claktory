@@ -11,8 +11,10 @@
 //! and runs the new one once (`factoryd worker --trial`), which connects to
 //! home and ends. Only once that worked does it point `bin/` at the new
 //! release and stop, for its service to start it again on the new one. A
-//! release that fails is kept from being tried again (`REFUSED`), home is
-//! told why, and the worker carries on as it was.
+//! release that fails its checks or its trial is kept from being tried
+//! again (`REFUSED`), home is told why, and the worker carries on as it
+//! was; one its channel doesn't have yet (home updated before it was
+//! published) is looked for again, at every connection and every `RETRY`.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -70,14 +72,29 @@ pub(crate) fn refuse(dir: &Path, version: &str, why: &str) {
     }
 }
 
+/// How often a worker looks again for a release home named that its
+/// channel didn't have yet, while it stays connected.
+pub(crate) const RETRY: Duration = Duration::from_secs(60 * 60);
+
+/// Why a release wasn't fetched.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Unfetched {
+    /// Not on the channel yet (home updated before it was published), or
+    /// out of reach for now: looked for again later, never refused.
+    Later(String),
+    /// The release, or this worker's folder, is wrong: refused.
+    Refused(String),
+}
+
 /// Fetches `version` into `<dir>/releases/<version>`, checked: its folder.
-pub(crate) async fn fetch(dir: &Path, version: &str, running: &str, source: Source) -> Result<PathBuf, String> {
+pub(crate) async fn fetch(dir: &Path, version: &str, running: &str, source: Source) -> Result<PathBuf, Unfetched> {
+    use Unfetched::{Later, Refused};
     if !plain(version) || running == "dev" || !newer(version, running) {
-        return Err(format!("{version} isn't newer than this worker's {running}."));
+        return Err(Refused(format!("{version} isn't newer than this worker's {running}.")));
     }
     for part in [dir.join("releases"), dir.join("bin")] {
         if std::fs::symlink_metadata(&part).is_ok_and(|metadata| !metadata.is_dir()) {
-            return Err(format!("{} isn't a folder, so the worker won't update there.", part.display()));
+            return Err(Refused(format!("{} isn't a folder, so the worker won't update there.", part.display())));
         }
     }
     let home = Home::new(dir.to_path_buf());
@@ -85,7 +102,12 @@ pub(crate) async fn fetch(dir: &Path, version: &str, running: &str, source: Sour
     if let Some(keys) = source.keys {
         channel = channel.signed_by(keys);
     }
-    let unusable = |error: crate::channel::ChannelError| format!("Claktory {version} couldn't be fetched: {error}");
+    // Only a release found wrong is refused; a channel that can't be read
+    // now, or isn't signed yet, may be mid-publish.
+    let unusable = |error: crate::channel::ChannelError| {
+        let why = format!("Claktory {version} couldn't be fetched: {error}");
+        if matches!(error, crate::channel::ChannelError::Rejected { .. }) { Refused(why) } else { Later(why) }
+    };
     // Fetched before, by a worker that stopped before using it: fetched
     // and checked again, never taken as it lies.
     let latest = dir.join("releases").join("latest");
@@ -94,19 +116,38 @@ pub(crate) async fn fetch(dir: &Path, version: &str, running: &str, source: Sour
     }
     let (manifest, tarball) = match channel.find().await.map_err(unusable)? {
         Found::Newer(manifest, tarball) if manifest.version == version => (manifest, tarball),
-        Found::Newer(manifest, _) => return Err(format!("The channel offers {}, not {version}.", manifest.version)),
-        Found::UpToDate => return Err(format!("The channel doesn't offer {version}.")),
-        Found::Skipped { why, .. } => return Err(format!("Claktory {version} can't run here: {why}.")),
+        Found::Newer(manifest, _) => return Err(Later(format!("The channel offers {}, not {version}.", manifest.version))),
+        Found::UpToDate => return Err(Later(format!("The channel doesn't offer {version}."))),
+        Found::Skipped { why, .. } => return Err(Refused(format!("Claktory {version} can't run here: {why}."))),
     };
     match channel.fetch(&manifest, &tarball).await.map_err(unusable)? {
         Checked::Downloaded(got) if got == version => {}
-        _ => return Err(format!("Claktory {version} couldn't be fetched.")),
+        _ => return Err(Later(format!("Claktory {version} couldn't be fetched."))),
     }
     let release = dir.join("releases").join(version);
     if !release.join("factoryd").is_file() || !release.join("tools").is_dir() {
-        return Err(format!("Claktory {version} has no worker in it."));
+        return Err(Refused(format!("Claktory {version} has no worker in it.")));
     }
     Ok(release)
+}
+
+/// Fetches `version` as `fetch` does, looking again every `every` while
+/// it isn't there yet: its folder, or why it's refused.
+pub(crate) async fn fetch_when_there(
+    dir: &Path,
+    version: &str,
+    running: &str,
+    source: impl Fn() -> Result<Source, String>,
+    every: Duration,
+) -> Result<PathBuf, String> {
+    loop {
+        match fetch(dir, version, running, source()?).await {
+            Ok(release) => return Ok(release),
+            Err(Unfetched::Refused(why)) => return Err(why),
+            Err(Unfetched::Later(why)) => tracing::info!(%version, %why, "home's release isn't there yet: looking again later"),
+        }
+        tokio::time::sleep(every).await;
+    }
 }
 
 /// Runs the new worker in `release` once (`factoryd worker --trial`): Ok
@@ -259,23 +300,24 @@ mod tests {
 
         // Another key's signature, or a manifest changed by one byte: refused.
         let other = SigningKey::from_bytes(&[8; 32]);
-        let refused = fetch(&worker, "v0.1.40", "v0.1.39", source(&url, &other)).await.unwrap_err();
-        assert!(refused.contains("signature"), "{refused}");
+        // Nothing of it is used, and it's looked for again: it may be mid-publish.
+        let unsigned = fetch(&worker, "v0.1.40", "v0.1.39", source(&url, &other)).await.unwrap_err();
+        assert!(matches!(&unsigned, Unfetched::Later(why) if why.contains("signature")), "{unsigned:?}");
         let manifest = channel.join("latest.json");
         let text = std::fs::read_to_string(&manifest).unwrap();
         std::fs::write(&manifest, text.replacen("v0.1.40", "v0.1.41", 1)).unwrap();
-        let refused = fetch(&worker, "v0.1.41", "v0.1.39", source(&url, &key)).await.unwrap_err();
-        assert!(refused.contains("signature"), "{refused}");
+        let changed = fetch(&worker, "v0.1.41", "v0.1.39", source(&url, &key)).await.unwrap_err();
+        assert!(matches!(&changed, Unfetched::Later(why) if why.contains("signature")), "{changed:?}");
         std::fs::write(&manifest, &text).unwrap();
 
         // The version home named, and no other.
-        let refused = fetch(&worker, "v0.1.42", "v0.1.39", source(&url, &key)).await.unwrap_err();
-        assert!(refused.contains("offers v0.1.40, not v0.1.42"), "{refused}");
+        let other = fetch(&worker, "v0.1.42", "v0.1.39", source(&url, &key)).await.unwrap_err();
+        assert_eq!(other, Unfetched::Later("The channel offers v0.1.40, not v0.1.42.".to_owned()));
 
         // A tarball that isn't the manifest's: refused, nothing kept.
         let wrong = publish(&channel, "v0.1.40", "#!/bin/sh\nexit 0\n", &key, Some(&"0".repeat(64)));
         let refused = fetch(&worker, "v0.1.40", "v0.1.39", source(&wrong, &key)).await.unwrap_err();
-        assert!(refused.contains("SHA-256"), "{refused}");
+        assert!(matches!(&refused, Unfetched::Refused(why) if why.contains("SHA-256")), "{refused:?}");
         assert!(!worker.join("releases/v0.1.40").exists());
 
         // As it says: kept in its own release folder.
@@ -288,7 +330,40 @@ mod tests {
         std::fs::remove_dir_all(worker.join("releases")).unwrap();
         std::os::unix::fs::symlink(&channel, worker.join("releases")).unwrap();
         let refused = fetch(&worker, "v0.1.40", "v0.1.39", source(&url, &key)).await.unwrap_err();
-        assert!(refused.contains("isn't a folder"), "{refused}");
+        assert!(matches!(&refused, Unfetched::Refused(why) if why.contains("isn't a folder")), "{refused:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_release_home_names_before_its_channel_has_it_is_fetched_once_it_is_there() {
+        let dir = folder("later");
+        let (channel, worker) = (dir.join("channel"), dir.join("worker"));
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let url = format!("file://{}", channel.join("latest.json").display());
+
+        // Home is on v0.1.40 before it's published: the worker waits for it,
+        // without refusing it.
+        let looking = {
+            let (worker, url, key) = (worker.clone(), url.clone(), key.clone());
+            tokio::spawn(async move {
+                fetch_when_there(&worker, "v0.1.40", "v0.1.39", || Ok(source(&url, &key)), Duration::from_millis(50)).await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!looking.is_finished(), "it gave up on a release that isn't published yet");
+        assert_eq!(refused(&worker), None);
+        assert!(wanted(&worker, "v0.1.40", "v0.1.39"));
+
+        // Published: it's fetched, with no restart.
+        publish(&channel, "v0.1.40", "#!/bin/sh\nexit 0\n", &key, None);
+        let release = tokio::time::timeout(Duration::from_secs(30), looking).await.expect("fetched in time").expect("ran");
+        assert_eq!(release, Ok(worker.join("releases/v0.1.40")));
+
+        // A release found wrong ends the wait at once, to be refused.
+        let wrong = publish(&channel, "v0.1.41", "#!/bin/sh\nexit 0\n", &key, Some(&"0".repeat(64)));
+        let refused =
+            fetch_when_there(&worker, "v0.1.41", "v0.1.40", || Ok(source(&wrong, &key)), Duration::from_secs(3600)).await.unwrap_err();
+        assert!(refused.contains("SHA-256"), "{refused}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

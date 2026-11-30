@@ -140,6 +140,9 @@ message ClientMessage {
     // review (to the asker only); approved, installed.
     InstallLocalApp install_local_app = 100;
     SetAppRunning set_app_running = 101;
+    SetAppUpdates set_app_updates = 317;
+    // The person opened Marketplace → Apps (#151).
+    AppsShown apps_shown = 318;
     UninstallApp uninstall_app = 102;
     // Gives an agent scopes of an app, or takes them back.
     GrantApp grant_app = 103;
@@ -563,8 +566,22 @@ message ClientMessage {
     JoinComputerOverSsh join_computer_over_ssh = 307;
     // The person's decision on an agent's ComputerRequest. Person only.
     DecideComputerRequest decide_computer_request = 308;
+    // The person's decision on an admin agent's UpdateRequest: approving it
+    // does what Update does on this device. As InstallUpdate, the Windows
+    // app may send it.
+    DecideUpdateRequest decide_update_request = 315;
+    // The person's decision on an admin agent's ProviderRequest: approving
+    // it does what the card shows, as the request it stands for would.
+    DecideProviderRequest decide_provider_request = 320;
     // The person has seen these comments (ThreadComment.unseen): Ack.
     SeeThreadComments see_thread_comments = 309;
+    // A phone's panel page: the extension panel this device shows as a page,
+    // not in the layout. Answered with Ack.
+    ViewPanel view_panel = 321;
+    // Team status (card 666): a lead's team's checklist, and whether this
+    // device shows it.
+    GetTeamChecklist get_team_checklist = 322;
+    SetChecklistScope set_checklist_scope = 323;
     // The browser on the Mac itself (MacBrowser): the person's only, from
     // their devices. Each answered with Ack, or Error saying why in words
     // to show; the Workspace with its new state goes first.
@@ -592,6 +609,9 @@ message ClientMessage {
     SetProjectGroup set_project_group = 295;
     SetProjectGroupCollapsed set_project_group_collapsed = 296;
     MoveProjectGroup move_project_group = 297;
+    // Holds or lifts landing on a branch of the project's repositories
+    // (the landing queue: Project.land_queues). Answered with Ack.
+    SetLandHold set_land_hold = 310;
 
     // Organizations: 400–499.
 
@@ -599,6 +619,15 @@ message ClientMessage {
     // device, for its own Claktory to carry. Answered to the asker only with
     // LinkResponse, or Error when it can't be carried.
     LinkRequest link_request = 400;
+    // A follow of another Claktory of the organization (room.follow),
+    // signed by this device, for its own Claktory to carry: acked once
+    // it's open; then each frame the target sends comes as LinkFrame, and
+    // LinkClosed when it ends. Refused with Error as LinkRequest is, and
+    // RATE_LIMITED past 4 follows open on one device.
+    LinkFollow link_follow = 402;
+    // Ends a follow this connection opened (LinkFollow.follow). Acked, also
+    // when it had already ended.
+    LinkUnfollow link_unfollow = 403;
   }
 }
 
@@ -742,6 +771,51 @@ message LinkResponse {
   bytes frame = 1;
 }
 
+// Through the tunnel only, like LinkRequest. The follow is open until
+// LinkClosed, LinkUnfollow, or the connection ends (which ends all its
+// follows).
+message LinkFollow {
+  // The app's own number for it, unique among its open follows on this
+  // connection; LinkFrame and LinkClosed carry it.
+  uint64 follow = 1;
+  // The target Claktory's endpoint id, 64 hex characters, as the frame
+  // names it.
+  string target = 2;
+  // The request, signed by this device (claktory-link/1).
+  bytes frame = 3;
+}
+
+message LinkUnfollow {
+  uint64 follow = 1;
+}
+
+// One response frame of a follow, signed by the target Claktory, exactly
+// as it came, to the connection that opened it only. Each answers the
+// follow's request; the first is its opening answer (a refusal ends it),
+// and frame n's body is sealed for n when the request named a seal.
+message LinkFrame {
+  uint64 follow = 1;
+  bytes frame = 2;
+}
+
+// A follow ended: code "" when the target ended it, "unreachable" when the
+// target couldn't be reached or the connection to it broke, "bad_answer"
+// when it sent something that isn't a frame. Not sent after LinkUnfollow.
+message LinkClosed {
+  uint64 follow = 1;
+  string code = 2;
+}
+
+// Where this person's rooms are (Workspace.rooms).
+message Rooms {
+  // The endpoint id (64 hex characters) of the Claktory that hosts them:
+  // on a Claktory in an organization, the organization's chat Claktory;
+  // empty where there's none. Room requests go there, carried.
+  string host = 1;
+  // The push relay that host pushes through; empty until it pushes.
+  string push_relay = 2;
+}
+
 // Reads each place (ProtectedPlace.root; others are skipped) now, and keeps
 // what it found: the app's one-time sheet for places never checked sends
 // those on Continue (macOS asks the person then), and coming back to the
@@ -825,6 +899,11 @@ message Alert {
   // person's other devices can. Opening the alert opens Settings → Device
   // activity for that device, where Remove… is. Empty for every other alert.
   string device_id = 11;
+  // A device's alert marked read on the Windows app, whose token any
+  // program of the person's on Windows can read: it's left out of the
+  // Windows app's Workspace only, and waits on the person's other devices
+  // until one of them reads it.
+  bool read_on_windows = 12;
 }
 
 // A new group at the end of the project's (Workspace.pipe_groups).
@@ -1228,11 +1307,21 @@ message ServerMessage {
     PlacementProgress placement_progress = 109;
     // The reply to an answer held for Undo (SetAnswerHold).
     AnswerHeld answer_held = 106;
+    // DecideProviderRequest's answer to the device that approved a sign-in
+    // an agent asked for, to it only: start it there as Settings →
+    // Providers would (StartLogin).
+    ProviderSignInStart provider_sign_in_start = 110;
+    // GetTeamChecklist's answer, to the asker only.
+    TeamChecklist team_checklist = 111;
 
     // Organizations: 200–299.
 
     // The answer to LinkRequest, to the asker only.
     LinkResponse link_response = 200;
+    // A follow's frame (LinkFollow), to the connection that opened it.
+    LinkFrame link_frame = 201;
+    // A follow ended (LinkFollow), to the connection that opened it.
+    LinkClosed link_closed = 202;
   }
   // Resuming the Workspace on reconnect (#378), only to an app whose Hello
   // has workspace_patches. On a message carrying a Workspace or a
@@ -1459,7 +1548,9 @@ message ApproveDevice {
 }
 
 // Takes a device's Allow off Needs you (RemoteAccess.allow_notices) on every
-// device (#527 S3). Answered with Ack, also when it's gone already.
+// device (#527 S3); from the Windows app, off its own Needs you only
+// (AllowNotice.dismissed_on_windows). Answered with Ack, also when it's gone
+// already.
 message DismissAllowNotice {
   string device_id = 1;
 }
@@ -1807,6 +1898,9 @@ message AllowNotice {
   string allowed_by_device_id = 4;
   string allowed_by_name = 5;
   int64 allowed_ms = 6;
+  // Dismissed on the Windows app: left out of its Workspace only, still in
+  // Needs you on the person's other devices until one of them dismisses it.
+  bool dismissed_on_windows = 7;
 }
 
 // ---- Requests (client → server). Each is answered with `ack` or `error`. ----
@@ -2112,6 +2206,27 @@ message UpdateProject {
   // Sets the project's brief (Project.brief), trimmed; "" removes it. Unset
   // leaves it as it is.
   optional string brief = 5;
+  // Sets the project's check (Project.land_check), trimmed; "" removes it.
+  // Unset leaves it as it is.
+  optional string land_check = 6;
+  // Sets the check's time limit in minutes (Project.land_check_minutes); 0
+  // for the default, 20. Unset leaves it as it is.
+  optional uint32 land_check_minutes = 7;
+}
+
+// The person holds landing on `target` in the repositories the project's
+// folders are in (the main checkout's branch of each when empty), with
+// `reason`: its line lands only the agents (ids or names) or branches in
+// `allow` until the hold is lifted. `off` lifts it instead, and the rest is
+// ignored. Queued agents are told when a hold starts and ends.
+// INVALID_REQUEST when the project's folders aren't in a git repository, or
+// a hold has no reason.
+message SetLandHold {
+  string project_id = 1;
+  string target = 2;
+  string reason = 3;
+  repeated string allow = 4;
+  bool off = 5;
 }
 
 // Changes Factory-wide settings. Unset fields stay as they are. An empty
@@ -2126,9 +2241,10 @@ message UpdateSettings {
   optional uint32 disk_free_gb = 5;
   optional uint32 disk_free_percent = 6;
   optional uint32 cpu_percent = 7;
-  // The sidebar's and the right panel's widths (see Settings); 0 for the
-  // app's default. Negative or not finite is refused.
+  // The sidebar's width (see Settings); 0 for the app's default. Negative
+  // or not finite is refused.
   optional double sidebar_width = 8;
+  // Retired (see Settings.panel_width): kept for older apps.
   optional double panel_width = 9;
   // The build caches' budget (see Settings); 0 never trims them. Negative
   // is refused.
@@ -2185,6 +2301,15 @@ message UpdateSettings {
   // Settings.build_cache_floor_gb; 0 never clears build caches. Negative is
   // refused.
   optional double build_cache_floor_gb = 41;
+  // Replaces Settings.open_filling_window whole; an empty map puts every
+  // kind back to how it opens by default. A kind Claktory doesn't know is
+  // refused (INVALID_REQUEST, naming it), and nothing changes.
+  optional OpenFillingWindow open_filling_window = 40;
+}
+
+// How kinds of window open by default (Settings.open_filling_window).
+message OpenFillingWindow {
+  map<string, bool> kinds = 1;
 }
 
 // Replaces a settings file that has an error (`Workspace.config_error`) with
@@ -2641,6 +2766,45 @@ message ReadFile {
   // from its agents' folders, without seals or previews. Empty: this
   // Claktory's computer. While it's offline, `error` says so.
   string computer_id = 10;
+  // A sound file (mime "audio/…"), to play: one every Claktory app's player
+  // plays. MP3, AAC (ADTS, or in an M4A) and 8- or 16-bit PCM WAVs come as
+  // they are (FileContent.preview NONE). Others (Ogg Vorbis or Opus, FLAC,
+  // AIFF, CAF, other WAVs) come as a copy, FILE_PREVIEW_MADE: AAC in an M4A
+  // ("audio/mp4") where Claktory has an encoder (macOS's afconvert, else
+  // ffmpeg), else a 16-bit WAV ("audio/wav"); read a range at a time from
+  // offset 0, as the original would be, with expected_sha256 naming the
+  // original's version. Made on the first read of a version (which waits
+  // for it: seconds for a song, a minute or two for hours), then kept;
+  // `show` makes it ahead. When none can be made here (a sound file over 3
+  // hours, or one Claktory can't decode), the original comes, marked
+  // FILE_PREVIEW_UNAVAILABLE. Set on every range of the play read; Share
+  // and Download read the original, without it. A file on another computer
+  // gets its copy there. Ignored for files that aren't sound.
+  bool playable = 11;
+  // A sound file: its length and waveform (FileContent.duration_ms and
+  // waveform), with whatever else the read asked (max_bytes 1 for just
+  // them). Made on the first ask of a version, which waits for it (well
+  // under a second for a song, a few seconds for an hour), then kept; also
+  // with FileContent.unchanged. None when Claktory can't decode the file
+  // (duration_ms 0, waveform empty), and the read is as asked. Ignored for
+  // files that aren't sound.
+  bool waveform = 12;
+  // A video (MP4, QuickTime, M4V), as a Markdown file embedding it shows
+  // it: FileContent.data is a JPEG of its picture 0.1 s in (its first frame
+  // in a shorter clip), upright, sized to fit preview_width/height as an
+  // image's preview is (1080 x 1920 when they're 0), whole in one answer
+  // whatever max_bytes and offset say (offset 0, not truncated), mime
+  // "image/jpeg", preview FILE_PREVIEW_MADE, pixel_width/height its size,
+  // original_pixel_width/height the video's picture as it shows (0 when
+  // unknown), original_size the video's size, duration_ms its length when
+  // known, sha256 and modified_ms the video's. Made on the first ask of a
+  // version (about a second), then kept; `show` makes it ahead. When it
+  // can't be made here (no maker, as Linux without ffmpeg, or a damaged
+  // video): FILE_PREVIEW_UNAVAILABLE, with the video's path, mime, size,
+  // modified_ms and sha256 and no data. A file on another computer gets
+  // its still there. Ignored for files that aren't videos, which read as
+  // asked.
+  bool still = 13;
 }
 
 message FileContent {
@@ -2649,6 +2813,8 @@ message FileContent {
   // Sniffed from its content and extension: "text/plain", "text/markdown",
   // "application/json", "image/png", "image/jpeg", "image/gif",
   // "image/webp", "video/mp4", "video/quicktime", "video/webm",
+  // "audio/mpeg", "audio/aac", "audio/mp4", "audio/wav", "audio/aiff",
+  // "audio/x-caf", "audio/flac", "audio/ogg" (Vorbis or Opus),
   // "application/pdf", "application/octet-stream"…
   string mime = 2;
   // The whole file's size in bytes.
@@ -2702,6 +2868,16 @@ message FileContent {
   // it has none. FileSeals.path is the file's canonical path, the one
   // ServerMessage.file_seals names it by.
   FileSeals seals = 17;
+  // A sound file read with ReadFile.waveform or playable, or a video's
+  // still (ReadFile.still): how long it plays, in ms; 0 when Claktory can't
+  // decode it.
+  uint64 duration_ms = 19;
+  // A sound file read with ReadFile.waveform: its loudness, up to 1000
+  // levels from 0 to 255 (divide by 255 for 0 to 1), each an equal slice
+  // of its length, the loudest moment (RMS of 10 ms) in that slice; the
+  // loudest slice is 255, and silence all 0. Empty when Claktory can't
+  // decode it.
+  bytes waveform = 20;
 }
 
 // A seal on a file (the Seal extension): an agent recorded the file's
@@ -2888,12 +3064,20 @@ enum ViewAxis {
 
 message ViewLeaf {
   // "chat" (the conversation, which every layout has once and can't be
-  // closed), "text", "image", "video" or "pdf" (read whole with ReadFile's
-  // ranges and expected_sha256); more kinds will come (documents,
-  // dashboards, extension panels). An app that doesn't know a kind shows
-  // that it can't show it here.
+  // closed), "text", "image", "video", "audio" or "pdf" (read whole with
+  // ReadFile's ranges and expected_sha256), "app", or "extension": an
+  // extension's panel as a pane (panels as windows), its content arriving
+  // as ExtensionView; more kinds will come (documents, dashboards). An app
+  // that doesn't know a kind shows that it can't show it here.
   string kind = 1;
-  // The file it shows, absolute; empty for "chat".
+  // The file it shows, absolute; empty for "chat". For "extension", the
+  // extension's id or instance key ("checklist", "memory:factory"). Such a
+  // pane exists only while its agent has that extension on: SetLayout
+  // refuses one it doesn't have, at most one per extension, and turning the
+  // extension off removes its pane (turned on again, it stays closed).
+  // Extension panes don't count toward Settings → Display's limit on the
+  // panes `show` keeps open, and `show` never closes one; they count toward
+  // the 12 panes a layout holds.
   string path = 2;
   // What its tab or header says: the file's name, unless set otherwise.
   // For kind "app", the view's title, which apps that can't show app views
@@ -2916,12 +3100,26 @@ message ViewLeaf {
   string computer_id = 8;
 }
 
-// Opens an extension's panel beside an agent (`Agent.open_panel`); an empty id
-// closes it. Each agent keeps its own.
+// Before panels as windows: opens an extension's panel beside an agent; an
+// empty id closes it. Now it opens that agent's "extension" pane (ViewLeaf)
+// in place of its first panel pane, as an older app had one panel, or
+// right of the conversation with a third of its room when it has none; an
+// empty id closes its first panel pane. Refused for an extension the agent
+// has off. Kept for older apps; new ones set the layout.
 message OpenPanel {
   string extension_id = 1;
   // The agent; empty for the selected one.
   string agent_id = 2;
+}
+
+// The panel a phone shows as a page (panels as windows): its ExtensionView
+// is sent while the page is open, without the panel joining the agent's
+// layout on any device. One per connection: a new one replaces it, an
+// empty extension_id ends it, and so does the connection closing. The
+// agent must have the extension on; it's refused otherwise.
+message ViewPanel {
+  string agent_id = 1;
+  string extension_id = 2;
 }
 
 // ---- Comments ----
@@ -3548,7 +3746,7 @@ message Workspace {
   // Every extension Factory has, whether or not any agent uses it.
   repeated Extension extensions = 15;
   // The selected agent's `Agent.open_panel`, for older apps; empty when no
-  // agent is selected or its panel is closed.
+  // agent is selected or it has no panel pane.
   string open_panel = 16;
   // The person wants highlights shown (see Highlight). Factory sends them
   // either way; when this is off, the app doesn't show them.
@@ -3735,6 +3933,22 @@ message Workspace {
   // Where this Claktory's updates come from; UNSPECIFIED from older
   // backends.
   UpdateSource update_source = 65;
+  // Needs you's "Also waiting for you": every agent's checklist items that
+  // wait on the person with no request about them, longest waiting first.
+  repeated UnaskedItem unasked_items = 67;
+  // Goes up whenever a checklist, or what its items show (requests,
+  // landings), may have changed: while a TeamChecklist shows, ask again.
+  uint64 checklists_revision = 68;
+
+  // Organizations: 100–199.
+
+  // This Claktory in its organization, as the connected person sees it.
+  // Unset on a Claktory in no organization.
+  OrgHere org = 100;
+
+  // Where this person's rooms are; unset where there are none. Sent only
+  // to a connection holding message_app or use.
+  Rooms rooms = 102;
 }
 
 // An update's restart under way (Workspace.update_restart).
@@ -3761,6 +3975,10 @@ message UpdateRecord {
   // it hasn't yet.
   int64 started_ms = 5;
   int64 done_ms = 6;
+  // The agent that asked for it (UpdateRequest), approved on `by`: "Rivet
+  // asked, Matt approved on Matt's iPhone". Empty when the person started
+  // it themselves.
+  string asker_id = 7;
 }
 
 enum UpdateSource {
@@ -3776,6 +3994,32 @@ enum UpdateSource {
   UPDATE_SOURCE_ENVIRONMENT = 3;
   // Its organization (Workspace.org's name): "Updates come from Acme".
   UPDATE_SOURCE_ORGANIZATION = 4;
+}
+
+// A Claktory in an organization, for the person connected (Workspace.org).
+message OrgHere {
+  // The organization's name, from its directory; "" until it names one.
+  string org_name = 1;
+  // The bundles the connected person holds on this Claktory, from grants on
+  // it or a place under it, never the organization's own: "owner",
+  // "visitor", "admin", "message_app_only". Empty when their grants are
+  // single permissions.
+  repeated string bundles = 2;
+  // The settings the organization holds here, which no one changes on this
+  // Claktory: "pipes" (with who's outside), "providers.kinds" and
+  // "providers.org_email_only" while its settings set them; "updates",
+  // "devices", "relays", "lookup" and "containment" always.
+  repeated string managed = 3;
+  // Whom pipes here may join, as the organization's settings say: "none"
+  // (no pipes) or "org" (only the organization's own Claktories; its
+  // "outside" is enforced as "org" until pipes with people outside it are
+  // built). "" when its settings don't set pipes, and then "pipes" isn't
+  // in `managed`.
+  string pipes = 4;
+  // The display name, from the organization's people list, of this
+  // Claktory's owner (the one person given "owner" on it). "" when it has
+  // none, when the connected person is its owner, or when no name is known.
+  string owner_name = 5;
 }
 
 // A place macOS protects (Workspace.protected_places). macOS has no way to
@@ -4215,6 +4459,13 @@ message RefreshModels {
 // it each time one of them opens; asking often costs nothing.
 message ProvidersShown {}
 
+// The person opened Marketplace → Apps (#151): Claktory looks at the GitHub
+// releases of the apps installed from one, unless it looked in the last 5
+// minutes, and AppInfo.update_available shows what it finds as it comes.
+// Answered with Ack at once, before anything is read. Send it each time
+// Apps opens; GitHub isn't asked again for an answer that hasn't changed.
+message AppsShown {}
+
 // Adds a model its provider's list doesn't have, by its id, once the
 // provider says this sign-in has it and an agent can run on it (friend bug
 // #14). Kept across restarts, and listed with Model.added. Answered with Ack
@@ -4515,10 +4766,11 @@ message AgentExtension {
   map<string, OptionValue> options = 3;
 }
 
-// What an extension's panel shows for an agent. Sent when the selected agent
-// has the extension in `Workspace.open_panel` enabled, and again whenever it
-// changes; a client shows it only while it matches the open panel and the
-// selected agent.
+// What an extension's panel shows for an agent. Sent for every "extension"
+// pane in the selected agent's layout, and for every panel a device views
+// as a page (ViewPanel), when it appears and again whenever it changes; a
+// new connection gets them all. A client keeps the latest by (agent_id,
+// extension_id) and shows each where it has that panel.
 message ExtensionView {
   string extension_id = 1;
   string agent_id = 2;
@@ -4666,6 +4918,45 @@ message Checklist {
   // The person's goals: outcomes they declared, which items can serve
   // (ChecklistItem.goal). Oldest first, every status.
   repeated Goal goals = 2;
+  // On the checklist of an agent that leads others ("Holding up several
+  // items"): each item that two or more blocked items of its team (the
+  // agents it leads, directly or through others, and itself) wait on
+  // (BLOCKED_KIND_ITEM, by exact blocked_ref), most waiting first. The
+  // blocker itself may be on any agent's checklist. Empty for an agent
+  // that leads no one, or when no item holds up two.
+  repeated HoldingUp holding_up = 3;
+}
+
+// An item that several blocked items wait on (Checklist.holding_up).
+message HoldingUp {
+  // The blocker: whose checklist it's on, its id there, its words and who
+  // is on it (ChecklistItem.owner; empty when unassigned).
+  ItemRef item = 1;
+  string text = 2;
+  string owner = 3;
+  // The items waiting on it, oldest blocked first.
+  repeated ItemRef waiting = 4;
+}
+
+// A checklist item anywhere: the agent whose checklist it's on, and its id
+// there ("June's #2").
+message ItemRef {
+  string agent_id = 1;
+  uint32 id = 2;
+}
+
+// A checklist item that waits on the person with no request about it
+// (Workspace.unasked_items): blocked on the person's decision or action,
+// with no question tied to it waiting (never asked, or answered or
+// dismissed with the item still blocked). It doesn't notify or count.
+message UnaskedItem {
+  ItemRef item = 1;
+  string text = 2;
+  // PERSON_DECISION or PERSON_ACTION.
+  BlockedKind blocked_kind = 3;
+  // When it became blocked, ms since 1970; 0 for items from before that
+  // was kept.
+  int64 blocked_since_ms = 4;
 }
 
 // A goal on an agent's checklist: an outcome the person wants, in their
@@ -4697,7 +4988,8 @@ message ChecklistItem {
   // What happened to it, oldest first.
   repeated ChecklistUpdate log = 7;
   // While it's blocked: the latest note made since it last became blocked
-  // (what it waits on), the note's own text. Empty otherwise.
+  // (what it waits on). In progress or parked: the latest note made since
+  // it last became so. The note's own text; empty otherwise, or without one.
   string note = 8;
   // While it's blocked: what it waits on — "person" when it waits on the
   // person, else a few words naming the blocker. Empty otherwise, and on
@@ -4732,6 +5024,153 @@ message ChecklistItem {
   int64 reask_at_ms = 16;
   // When the person last dismissed a question about it, ms; 0 if never.
   int64 dismissed_ms = 17;
+  // While a question about it (ask_person's item) waits for the person:
+  // when it was asked, ms since 1970 ("asked you 2 h ago"); 0 otherwise.
+  int64 asked_ms = 20;
+  // Team status (card 666). Whose checklist it's on, by agent id ("Bruno's").
+  string list = 21;
+  // The requests about it waiting for the person (its questions, requests
+  // for secrets and proposals filed with its item), oldest asked first.
+  repeated ItemRequest requests = 22;
+  // The commits that landed for it (tree_land's item, checklist_update's
+  // landed), newest first: a row's chip shows the first.
+  repeated Landed landed = 23;
+  // Blocked on the person's decision or action. With no requests, its
+  // owner (or, unassigned, its list's agent) hasn't asked them yet.
+  bool waits_on_person = 24;
+  // A handoff chain: the agent ids it passes through, in order, each
+  // marking it done passing it to the next; empty for an item with none.
+  // owner is chain[chain_step] while it's still going.
+  repeated string chain = 18;
+  // The step it's at, 0 for the first agent in chain.
+  uint32 chain_step = 19;
+}
+
+// A request waiting for the person about a checklist item
+// (ChecklistItem.requests), or about none (TeamChecklist.unlinked).
+message ItemRequest {
+  // "question", "steps" (a procedure), "secret" or "proposal".
+  string kind = 1;
+  // Its number: the question's or proposal's id, the secret request's id.
+  string id = 2;
+  // The agent that asked, by id.
+  string asker = 3;
+  string title = 4;
+  // When it was asked, ms since 1970.
+  int64 asked_ms = 5;
+  // A procedure's steps done and in all; both 0 for any other kind.
+  uint32 steps_done = 6;
+  uint32 steps_total = 7;
+  // Its card's seq in the asker's conversation, for Answer to open it as
+  // Needs you does; 0 when that conversation isn't loaded.
+  uint64 seq = 8;
+}
+
+// A commit that landed for a checklist item.
+message Landed {
+  // The full hash; show its first 7 characters.
+  string hash = 1;
+  // Its subject line.
+  string message = 2;
+  // When it landed, ms since 1970.
+  int64 at_ms = 3;
+  // The agent that landed it, by id.
+  string by = 4;
+  // The branch it landed on ("main"); empty when not said.
+  string onto = 5;
+}
+
+// The checklist of a lead's whole team: the agents it leads, directly or
+// through others, and itself (card 666). Answered with TeamChecklist, or
+// refused for an agent that leads no one. Without `band`, each band's first
+// page; with one ("waiting", "in_progress", "blocked", "open", "parked",
+// "done"), that band from `offset` (items; groups for "blocked"), at most
+// `limit` (0 for the default: 20 items, 10 groups). With band "blocked"
+// and `group` (a BlockerGroup's key), that group's items from offset.
+// `q` (words in an item's text) and `owner` (an agent id) narrow every
+// band, the counts too.
+message GetTeamChecklist {
+  string agent_id = 1;
+  string band = 2;
+  uint32 offset = 3;
+  uint32 limit = 4;
+  string q = 5;
+  string owner = 6;
+  string group = 7;
+}
+
+// What GetTeamChecklist asked for. Not pushed: ask again when
+// Workspace.checklists_revision changes while it shows.
+message TeamChecklist {
+  // The lead.
+  string agent_id = 1;
+  // How many agents the team has, the lead included.
+  uint32 agents = 2;
+  TeamCounts counts = 3;
+  // Items blocked on the person: those asked about, the oldest asked
+  // first, then those no one has asked about yet, the oldest blocked first.
+  repeated ChecklistItem waiting = 4;
+  // In progress, the latest change first.
+  repeated ChecklistItem in_progress = 5;
+  // Blocked on anything but the person, grouped by what they wait on, the
+  // group holding up the most first, then the oldest.
+  repeated BlockerGroup blocked = 6;
+  // Open and parked, oldest first; done, the latest done first.
+  repeated ChecklistItem open = 7;
+  repeated ChecklistItem parked = 8;
+  repeated ChecklistItem done = 9;
+  // The team's requests waiting for the person that are about no item,
+  // oldest first (all of them, whatever the band).
+  repeated ItemRequest unlinked = 10;
+  // As asked.
+  string band = 11;
+  uint32 offset = 12;
+}
+
+// How many of the team's items are in each band (TeamChecklist.counts).
+message TeamCounts {
+  uint32 waiting = 1;
+  uint32 in_progress = 2;
+  uint32 blocked = 3;
+  uint32 open = 4;
+  uint32 parked = 5;
+  // Done since local midnight, and in the last 7 days.
+  uint32 done_today = 6;
+  uint32 done_week = 7;
+  // How many groups Blocked has.
+  uint32 blocker_groups = 8;
+  // How many requests are about no item.
+  uint32 unlinked = 9;
+}
+
+// Items blocked on the same thing (TeamChecklist.blocked): the same rule
+// as Checklist.holding_up.
+message BlockerGroup {
+  BlockedKind kind = 1;
+  // Its key, for GetTeamChecklist.group: "agent#12" for an item, an agent
+  // id for an agent, and for anything else "words:" and 16 hex digits that
+  // tell the words apart without holding them (the words are in `text`,
+  // with any value from the vault hidden).
+  string key = 2;
+  // What it waits on: the item's words, the agent's name, or the words.
+  string text = 3;
+  // An item's owner and status; empty and UNSPECIFIED otherwise.
+  string owner = 4;
+  ChecklistStatus status = 5;
+  // An outside wait's next check, the soonest of its items', ms; 0 if none.
+  int64 retry_at_ms = 6;
+  // How many of the team's items it holds up.
+  uint32 holding = 7;
+  // The first of them (5 unless paged with `group`), oldest blocked first.
+  repeated ChecklistItem items = 8;
+}
+
+// Whether this device shows an agent's checklist as its whole team's
+// (Presentation.checklist_team); answered with Ack. Team is refused for an
+// agent that leads no one.
+message SetChecklistScope {
+  string agent_id = 1;
+  bool team = 2;
 }
 
 // What a blocked checklist item waits on (#279).
@@ -5026,11 +5465,12 @@ message Settings {
   uint32 disk_free_gb = 5;
   uint32 disk_free_percent = 6;
   uint32 cpu_percent = 7;
-  // How wide the person dragged the sidebar and the right panel (the
-  // extension panel), in logical pixels, the same on every device
-  // (config.json's `display`); 0 for the app's default. The app keeps them
-  // in its own range.
+  // How wide the person dragged the sidebar, in logical pixels, the same on
+  // every device (config.json's `display`); 0 for the app's default. The
+  // app keeps it in its own range.
   double sidebar_width = 8;
+  // Retired with panels as windows: a panel's width is its pane's share in
+  // the layout. Still sent as kept, for older apps.
   double panel_width = 9;
   // GB the build caches of one agent's checkout, or of one project folder,
   // may take (config.json's `resources.build_cache_gb`, 25 unless changed)
@@ -5137,6 +5577,16 @@ message Settings {
   // caches of places where nothing works, least recently written first,
   // until the volume is back above it; above it, none is cleared. 0: never.
   double build_cache_floor_gb = 48;
+  // How each kind of window opens by default, the same on every device
+  // (config.json's `display.open_filling_window`): true fills the window
+  // (for a pane, the agent's layout_focus), false opens it as a pane
+  // beside the conversation. A kind left out opens as it always has. Kinds:
+  // the viewer's "text", "image", "video" and "pdf"; "app" for every app's
+  // views, and "app:<app id>" for one app's, which comes first; the app's
+  // pages "settings", "marketplace", "changelog", "map", "usage", "inbox"
+  // and "monitors"; "files" (a project's Files) and "browser" (an agent's
+  // browser, watched). Never "chat", the conversation.
+  map<string, bool> open_filling_window = 47;
 }
 
 // One device's focus mode layout (Settings.focus_layouts).
@@ -5329,6 +5779,12 @@ message Provider {
   // It marks nothing signed out and changes nothing else; the next read
   // that works clears it.
   bool models_fetch_signed_out = 17;
+  // Why its sign-ins can't be used here, a sentence to show as it is under
+  // the provider ("Your organization doesn't allow Anthropic here.", or one
+  // naming the account to sign out of); empty when they can. While it's
+  // set, its models aren't in Workspace.models and its requests are
+  // refused; its sign-ins stay, and nothing signs them out.
+  string held_back = 18;
 }
 
 // One account signed in to a provider, such as one of two Claude
@@ -5382,6 +5838,11 @@ message Account {
   bool fable_in_use = 13;
   // sign_in_again: since when, in ms since 1970; 0 otherwise.
   int64 sign_in_again_ms = 14;
+  // The email the provider itself reported when this account was signed
+  // in to: set only by a sign-in, never by renaming it (label can be
+  // renamed); empty when the provider reported none, and for a key. An
+  // organization that allows only its own email addresses checks this.
+  string signed_in_email = 15;
 }
 
 // An API key's spending, as its provider says (Account.credit). Amounts
@@ -5586,6 +6047,53 @@ message Project {
   // The ProjectGroup it's in (Workspace.project_groups); empty for none.
   // An archived project keeps it.
   string group_id = 9;
+  // The landing queue's check: a command run in an agent's checkout once
+  // it's rebased onto the branch it lands on, before it lands; the branch
+  // lands only if it passes. Empty: none, and branches only rebase and
+  // land. Shown and changed in the project's settings
+  // (UpdateProject.land_check).
+  string land_check = 10;
+  // The check's time limit in minutes; 0 means the default, 20.
+  uint32 land_check_minutes = 11;
+  // The lines of branches waiting to land that concern the project: those
+  // its agents are in, and those it holds. Empty when none.
+  repeated LandQueue land_queues = 12;
+}
+
+// A line of branches waiting to land on `target` in the repository `repo`
+// (the main checkout's folder), landed one at a time, in order.
+message LandQueue {
+  string repo = 1;
+  string target = 2;
+  // In order, first to land first. Under a hold, only the ones it lets
+  // through land.
+  repeated LandQueued queued = 3;
+  // Unset when the line isn't on hold.
+  LandHold hold = 4;
+}
+
+// A branch in line: the agent's own.
+message LandQueued {
+  string agent_id = 1;
+  // When it joined the line, in ms since 1970.
+  int64 queued_ms = 2;
+  // Claktory is landing it now.
+  bool running = 3;
+  // What's running: "rebasing", "checking" (the project's check) or
+  // "landing"; empty while it waits.
+  string step = 4;
+  // When that step started, in ms since 1970; 0 while it waits.
+  int64 step_ms = 5;
+}
+
+// A hold on a line: it lands nothing but what `allow` names.
+message LandHold {
+  string reason = 1;
+  // The agent that held it; empty for the person.
+  string by_agent_id = 2;
+  // Agents' ids or names, or branches, it lets through.
+  repeated string allow = 3;
+  int64 since_ms = 4;
 }
 
 // A folder that some of a project's agents work in. It only scopes where they
@@ -5650,10 +6158,9 @@ message Agent {
   // works in the project's own folder (or the workspace). Its file tools write
   // only there; it reads the whole project.
   string folder_id = 20;
-  // The extension whose panel is open beside this agent, as the person left
-  // it; empty when none is (or that extension is off for it). The selected
-  // agent's panel content arrives as `ExtensionView`, sent again whenever the
-  // selection changes.
+  // For older apps, for one release: the extension of the first "extension"
+  // pane in this agent's layout; empty when it has none. The layout is
+  // what to read now (ViewLeaf).
   string open_panel = 21;
   // Its character, drawn in `color` with the same eyes as every agent: its
   // shape, one of "circle", "square", "triangle", "diamond", "pentagon" or
@@ -6242,6 +6749,14 @@ message Entry {
     // An agent asks to add a computer or to place an agent on one (its
     // computers_add or computers_place tool): see ComputerRequest.
     ComputerRequest computer_request = 22;
+    // An admin agent asks the person to install the update that's ready
+    // (its updates_install tool): see UpdateRequest.
+    UpdateRequest update_request = 23;
+    // An admin agent asks the person to use a usage reset, to continue an
+    // agent on a metered provider, or to sign in to, reconnect or remove a
+    // provider's account (its models_use_reset, models_set,
+    // providers_sign_in or providers_remove tool): see ProviderRequest.
+    ProviderRequest provider_request = 24;
   }
   // The model response it came from: the same for every entry one response
   // produced (its thinking, text and tool calls), the seq of the first of
@@ -6799,6 +7314,261 @@ message DecideComputerRequest {
   // Nothing is done: the card closes DECLINED with
   // ComputerRequest.replied, and the asker gets the comment.
   bool reply = 6;
+}
+
+// An admin agent asks the person to install the update that's ready (its
+// updates_install tool), in its own conversation: a card the person
+// approves, which then does exactly what Update does on the device that
+// approves it, and nothing before. Everything on it, and the SHA-256 of the
+// backend and the app it would put in, is worked out again when it's
+// approved: if anything differs, the approval is refused with "This changed
+// since you read it" and the card shows what it is now, with a new digest.
+message UpdateRequest {
+  // Unique in this Claktory.
+  string id = 1;
+  // The agent that asked: the conversation it's in.
+  string asker_id = 2;
+  // Why, in the asker's words, to show set apart.
+  string reason = 3;
+  // The version running now, and the one the update installs
+  // (Workspace.latest_release).
+  string from = 4;
+  string to = 5;
+  // The backend the update brings. With `app_only`, it's the one running:
+  // Claktory doesn't restart, and agents keep working. Otherwise Claktory
+  // restarts on it, and agents carry on after the restart.
+  string backend = 6;
+  bool app_only = 7;
+  // The update has the app for this computer (a Mac's, or the Windows
+  // app). Approving it in this computer's own app swaps that app in, as
+  // its Update does; another device's app updates itself, as its Update
+  // does (FetchApp).
+  bool app = 8;
+  UpdateRequestState state = 9;
+  // FAILED: why, in plain words.
+  string error = 10;
+  int64 created_ms = 11;
+  // When it was decided; 0 while PENDING.
+  int64 decided_ms = 12;
+  // The person's comment on deciding it, either way; may be empty.
+  string comment = 13;
+  // What the person approves: DecideUpdateRequest sends it back, and an
+  // approval of anything else is refused.
+  string digest = 14;
+  // DECLINED by a reply (DecideUpdateRequest.reply): nothing was done, and
+  // `comment` is what the person said instead. Shown as replied.
+  bool replied = 15;
+  // Approved: the name of the device it was approved on ("Matt's iPhone").
+  string device = 16;
+}
+
+enum UpdateRequestState {
+  UPDATE_REQUEST_STATE_UNSPECIFIED = 0;
+  UPDATE_REQUEST_STATE_PENDING = 1;
+  // Approved: the update is going in, and Claktory restarts for it.
+  UPDATE_REQUEST_STATE_APPROVED = 2;
+  // The person declined it or replied, or cleared the conversation while
+  // it waited.
+  UPDATE_REQUEST_STATE_DECLINED = 3;
+  // Approved, but it couldn't be installed, or the new version didn't
+  // start and Claktory went back to `from`: `error` says why.
+  UPDATE_REQUEST_STATE_FAILED = 4;
+  // Superseded: the asker asked again; the newer card is in the same
+  // conversation.
+  UPDATE_REQUEST_STATE_REPLACED = 5;
+  // Done: Claktory restarted on `to`, or, with `app_only`, the update
+  // went in without a restart.
+  UPDATE_REQUEST_STATE_INSTALLED = 6;
+}
+
+// The person's decision on an UpdateRequest. Answered with Ack once it's
+// decided (approved, Claktory then restarts as for InstallUpdate), or with
+// Error saying why it couldn't install; the entry comes back decided.
+// Refused to agents' connections, as InstallUpdate is.
+message DecideUpdateRequest {
+  // Whose conversation shows it: the asker's.
+  string agent_id = 1;
+  // The entry's seq.
+  uint64 seq = 2;
+  bool approve = 3;
+  // With `approve`: UpdateRequest.digest, as the card showed it.
+  string digest = 4;
+  // The person's comment, told to the asker as theirs, with either answer;
+  // may be empty. 2,000 characters at most.
+  string comment = 5;
+  // Submit: `comment` is the person's reply, needed; `approve` is ignored.
+  // Nothing is done: the card closes DECLINED with UpdateRequest.replied,
+  // and the asker gets the comment.
+  bool reply = 6;
+  // With `approve`, as InstallUpdate.app_path: this computer's own app
+  // sends its bundle's path (on Windows, its folder) to have it swapped in
+  // too; ignored from a device on another machine, whose app updates
+  // itself first, as its Update does.
+  string app_path = 7;
+}
+
+// An admin agent asks the person, in its own conversation, for something
+// about a model provider that only they decide: to spend one of a
+// subscription's usage resets, to continue an agent waiting on its usage
+// limit on a provider that bills per use, or to sign in to, reconnect or
+// remove an account. A card the person approves, which then does exactly
+// what it shows, and nothing before; everything on it is worked out again
+// at approval, and if anything differs the approval is refused with "This
+// changed since you read it" and the card shows what it is now. Accounts
+// are named as the person sees them, an API key never by its characters.
+message ProviderRequest {
+  // Unique in this Claktory.
+  string id = 1;
+  ProviderRequestKind kind = 2;
+  // The agent that asked: the conversation it's in.
+  string asker_id = 3;
+  // Why, in the asker's words, to show set apart.
+  string reason = 4;
+  // The provider ("anthropic") and its name ("Anthropic").
+  string provider_id = 5;
+  string provider_name = 6;
+  // USE_RESET, RECONNECT, REMOVE: the account (Account.id) and its label
+  // as shown ("ana@example.com", "Work credits", "API key").
+  string account_id = 7;
+  string account_label = 8;
+  // USE_RESET: the reset it spends, as it was read (its label, what it
+  // does, how many are left of how many, when they expire, whether the
+  // provider says it can be used now).
+  UsageReset reset = 9;
+  // CONTINUE_METERED: the agent or chat waiting on its usage limit, the
+  // model it runs on, and the model and effort it would continue on.
+  string agent_id = 10;
+  string agent_name = 11;
+  string model_from = 12;
+  string model_to = 13;
+  string model_to_name = 14;
+  string effort_to = 15;
+  // CONTINUE_METERED: the accounts that would serve it, as shown, and the
+  // model's price there, per million tokens, in US dollars; both 0 when
+  // Claktory doesn't know it ("price unknown").
+  repeated string metered_accounts = 16;
+  double price_input = 17;
+  double price_output = 18;
+  // SIGN_IN, RECONNECT: how ("oauth", a subscription's or an account's
+  // sign-in; "api_key"); SIGN_IN: whether it adds an account, keeping
+  // those signed in, rather than replacing the first.
+  string method_id = 19;
+  bool add_account = 20;
+  // SIGN_IN with "api_key": the vault secret the key is taken from, by
+  // name; empty when the person types it in their device's sign-in.
+  string secret_name = 21;
+  // REMOVE: the agents and chats on the provider now, and what each goes
+  // on with once it's removed.
+  repeated ProviderFallback fallbacks = 22;
+  ProviderRequestState state = 23;
+  // FAILED: why, in plain words.
+  string error = 24;
+  int64 created_ms = 25;
+  // When it was decided; 0 while PENDING.
+  int64 decided_ms = 26;
+  // The person's comment on deciding it, either way; may be empty.
+  string comment = 27;
+  // What the person approves: DecideProviderRequest sends it back, and an
+  // approval of anything else is refused.
+  string digest = 28;
+  // DECLINED by a reply (DecideProviderRequest.reply): nothing was done,
+  // and `comment` is what the person said instead. Shown as replied.
+  bool replied = 29;
+  // Approved: the name of the device it was approved on.
+  string device = 30;
+  // DONE: what came of it, a sentence ("The provider refilled your 5-hour
+  // limit.", "Signed in as ana@example.com."); may be empty.
+  string outcome = 31;
+  // SIGN_IN with a vault secret: the variable whose value is the key
+  // ("OPENROUTER_API_KEY"). Only a plain secret: never a website's login,
+  // a secret filled into sites or a connected service's.
+  string secret_variable = 32;
+  // SIGN_IN with a vault secret: where approving it sends the value, and
+  // who has the secret now, in Claktory's words, to show as is ("Claktory
+  // signs in to OpenRouter with OpenRouter work (OPENROUTER_API_KEY): its
+  // value is sent to OpenRouter. Given to Rivet and Mike."). Never the
+  // value.
+  string secret_notice = 33;
+}
+
+enum ProviderRequestKind {
+  PROVIDER_REQUEST_KIND_UNSPECIFIED = 0;
+  // Use one of an account's usage resets (models_use_reset).
+  PROVIDER_REQUEST_KIND_USE_RESET = 1;
+  // Continue an agent waiting on its usage limit on a provider that bills
+  // per use: an API key, credit, or a subscription's extra usage
+  // (models_set).
+  PROVIDER_REQUEST_KIND_CONTINUE_METERED = 2;
+  // Sign in to a provider (providers_sign_in).
+  PROVIDER_REQUEST_KIND_SIGN_IN = 3;
+  // Sign in again to an account the provider stopped taking
+  // (Account.sign_in_again).
+  PROVIDER_REQUEST_KIND_RECONNECT = 4;
+  // Remove an account (providers_remove).
+  PROVIDER_REQUEST_KIND_REMOVE = 5;
+}
+
+enum ProviderRequestState {
+  PROVIDER_REQUEST_STATE_UNSPECIFIED = 0;
+  PROVIDER_REQUEST_STATE_PENDING = 1;
+  // Approved, and under way: a sign-in waits on the approving device
+  // (ProviderSignInStart) until it ends.
+  PROVIDER_REQUEST_STATE_APPROVED = 2;
+  // The person declined it or replied, or cleared the conversation while
+  // it waited.
+  PROVIDER_REQUEST_STATE_DECLINED = 3;
+  // Approved, but it couldn't be done, or the sign-in failed or was
+  // cancelled: `error` says why.
+  PROVIDER_REQUEST_STATE_FAILED = 4;
+  // Superseded: the asker asked again; the newer card is in the same
+  // conversation.
+  PROVIDER_REQUEST_STATE_REPLACED = 5;
+  // Done: `outcome` says what came of it.
+  PROVIDER_REQUEST_STATE_DONE = 6;
+}
+
+// An agent or chat on a provider an account is removed from, and what it
+// goes on with.
+message ProviderFallback {
+  string agent_id = 1;
+  string agent_name = 2;
+  // The account that takes its requests next, as shown; empty when none
+  // is left: it waits until someone signs in.
+  string falls_back_to = 3;
+}
+
+// The person's decision on a ProviderRequest. Answered with Ack once it's
+// decided, or for an approved SIGN_IN or RECONNECT (without a vault
+// secret) with ProviderSignInStart, to this device only: it starts the
+// sign-in itself; or with Error saying why. The entry comes back decided.
+// Refused to agents' connections and the QA test person's.
+message DecideProviderRequest {
+  // Whose conversation shows it: the asker's.
+  string agent_id = 1;
+  // The entry's seq.
+  uint64 seq = 2;
+  bool approve = 3;
+  // With `approve`: ProviderRequest.digest, as the card showed it.
+  string digest = 4;
+  // The person's comment, told to the asker as theirs, with either answer;
+  // may be empty. 2,000 characters at most.
+  string comment = 5;
+  // Submit: `comment` is the person's reply, needed; `approve` is ignored.
+  // Nothing is done: the card closes DECLINED with ProviderRequest.replied,
+  // and the asker gets the comment.
+  bool reply = 6;
+}
+
+// The sign-in an approved ProviderRequest asks this device to start: send
+// StartLogin with these, as Settings → Providers' Sign in would, and go
+// through its flow here. The card stays APPROVED until that sign-in ends,
+// and then shows how it ended.
+message ProviderSignInStart {
+  string provider_id = 1;
+  string method_id = 2;
+  bool add_account = 3;
+  // The ProviderRequest it's for.
+  string request_id = 4;
 }
 
 // The person's decision on an AppAccessProposal in Rivet's conversation.
@@ -7711,7 +8481,9 @@ message SecretUse {
   // given to and whether the originals were deleted; agent is who asked),
   // "keep" (recovery codes from an errand kept as this secret: detail says
   // why, from the person's Keep in Secrets or because their card closed
-  // before they chose).
+  // before they chose), "sign_in" (Claktory signed in to a model provider
+  // with it, as the person approved on an agent's request: agent is who
+  // asked, detail says where and on which device).
   string kind = 4;
   // The agent; for reveal, grant and revoke, the one concerned, if any.
   string agent_id = 5;
@@ -7871,12 +8643,8 @@ message SecretRequest {
   // person gave it, and while nothing is given.
   string given_why = 38;
   // Ask Rivet can be offered: the request is open (PENDING or APPROVED),
-  // isn't a login, generate or imports, has an admin_agent_id, and that
-  // admin hasn't read a web page or a pipe in its current conversation.
-  // An open plain request with admin_agent_id set and this false: the
-  // admin is marked, so it may give only the secret the request named,
-  // and the card offers the person's own choice instead ("Choose this one
-  // yourself"). Sent again whenever it changes.
+  // isn't a login, generate or imports, and has an admin_agent_id. What
+  // the admin has read doesn't change it. Sent again whenever it changes.
   bool admin_can_choose = 39;
   // A login (`login`) for an account the agent makes on the site
   // (browser_sign_up): show the signup card ("<agent> asks to make an
@@ -9091,6 +9859,14 @@ message AppInfo {
   // (APP_DATA_KIND_FILE says how a file's id reads). `sources` lists only
   // the files given.
   bool reads_files = 22;
+  // Installed from a GitHub release (#151): where from, the newer version
+  // its repository offers that waits for the person ('' for none: Update
+  // installs it, through InstallLocalApp with `origin.link` and the review
+  // as usual), and what Claktory does with newer ones. Unset, '' and
+  // UNSPECIFIED for any other app.
+  AppOrigin origin = 23;
+  string update_available = 24;
+  AppUpdates updates = 25;
 }
 
 // Data an app reads, only once the person grants it, and always read
@@ -9446,6 +10222,69 @@ message InstallLocalApp {
   // `added` saying what's new for an update); then again with `approve`
   // and its sha256.
   string bundled = 5;
+  // An app from a GitHub release (#151): https://github.com/<owner>/<repo>,
+  // optionally /releases/latest or /releases/tag/<tag>, optionally ending
+  // #key=<the publisher's key, base64>; nothing else is accepted. Without
+  // `approve`, Claktory reads the release, downloads its one .clapp, checks
+  // it and keeps it for an hour, and answers AppPermissions with `origin`;
+  // then again with `approve` and its sha256, it installs that kept file,
+  // never downloading again. path, content and bundled are ignored.
+  string link = 6;
+}
+
+// Where an app comes from, when it's a GitHub release (#151). Every text
+// here but `key_fingerprint` and `key` comes from GitHub or the app's own
+// manifest: show it as theirs, never as Claktory's.
+message AppOrigin {
+  // The repository as GitHub names it now ("sky-co/weather"), and, when it
+  // was installed from another name, that one ("Moved from X to Y").
+  string repository = 1;
+  string moved_from = 2;
+  // The release: its tag, when it was published (ms since 1970), and
+  // whether GitHub keeps it unchangeable ("Immutable release").
+  string tag = 3;
+  int64 published_ms = 4;
+  bool immutable = 5;
+  // The publisher's key: the first 16 hex digits of its SHA-256, in groups
+  // of four ("3f9a 1c2e 5b7d 0e41"), and the whole key (base64), for
+  // Show full key.
+  string key_fingerprint = 6;
+  string key = 7;
+  AppKeyMatch key_match = 8;
+  // The link it was installed or asked from, as Claktory reads it.
+  string link = 9;
+  // The manifest's publisher, its own words: show as "Says it's by: …".
+  string says_by = 10;
+}
+
+// How an app's key was checked (AppOrigin.key_match).
+enum AppKeyMatch {
+  APP_KEY_MATCH_UNSPECIFIED = 0;
+  // The link named this key: "Matches the key in your link".
+  APP_KEY_MATCH_LINK = 1;
+  // The installed version has it: "Same key as installed".
+  APP_KEY_MATCH_INSTALLED = 2;
+  // Neither: "Your link named no key: check this fingerprint with the
+  // developer".
+  APP_KEY_MATCH_NONE = 3;
+}
+
+// What Claktory does with a newer release of an app from GitHub (#151).
+enum AppUpdates {
+  APP_UPDATES_UNSPECIFIED = 0;
+  // Offers it (AppInfo.update_available), for the person to install.
+  APP_UPDATES_ASK = 1;
+  // Installs it by itself when it asks for nothing new (same key, same
+  // repository, nothing in `added`); anything new still waits for the
+  // person. Off unless the person turns it on, per app.
+  APP_UPDATES_NOTHING_NEW = 2;
+}
+
+// Sets what Claktory does with an app's newer releases (#151): only an app
+// installed from a GitHub release.
+message SetAppUpdates {
+  string app_id = 1;
+  AppUpdates updates = 2;
 }
 
 // What an app can reach, for the person to approve before it's installed.
@@ -9477,6 +10316,9 @@ message AppPermissions {
   repeated string added = 18;
   // The data it asks to read (none granted yet).
   repeated AppDataSource sources = 19;
+  // An app from a GitHub release (InstallLocalApp.link): where it comes
+  // from; unset otherwise.
+  AppOrigin origin = 20;
 }
 
 message SetAppRunning {
@@ -9653,6 +10495,11 @@ message Pipe {
   // it paused, for PAUSED. 0 when not known (pipes kept before it, until
   // their next change).
   int64 state_since_ms = 39;
+  // Agents taken out of it while limited to it: they stay limited (no
+  // commands, files, secrets, web or messaging) until the person lifts it
+  // (UpdatePipe.lift_ids) or clears that agent's conversation. Not among
+  // member_ids.
+  repeated string kept_limited_ids = 40;
 }
 
 enum PipeState {
@@ -9946,6 +10793,10 @@ message UpdatePipe {
   // or the lead. A member left out reads the pipe as before. Agents
   // outside the pipe's project may be members only this way.
   PipeMembers send_only = 11;
+  // Agents that left the pipe while limited to it (Pipe.kept_limited_ids)
+  // that the person lets go: they get their usual tools back. Ids that
+  // aren't kept limited by it are left alone.
+  repeated string lift_ids = 12;
 }
 
 // An agent a pipe can't take as it asks (Pipe.held_agents, Pipe.cant_limit),
@@ -10340,6 +11191,62 @@ message AskPerson {
   // The choice the person answered with, once answered; '' before, and on
   // a card without choices. Their comment, if any, is `answer`.
   string choice = 33;
+  // A card asking the person to install or update an app (apps_install,
+  // B22): exactly what Approve installs; unset on every other card. It's an
+  // action card: no reply or change. Its heading is Claktory's ("Install
+  // Weather 1.2?", "Update Charts from 0.3 to 0.4?"), never the agent's;
+  // action_description says the rest in Claktory's words and
+  // action_reason is the agent's, shown apart, muted. Show
+  // `app_install.permissions` as Marketplace → Apps shows a file it
+  // reviews (AppInstallForm): publisher, tier and key, what it can reach,
+  // its scopes, events, the secrets its setup asks for, the data it asks
+  // to read (none given by installing), memory and storage, and for an
+  // update `added`. Approve is AnswerAsk as on any card: Claktory reads
+  // the file again then, and installs it only if it's still the one shown
+  // (otherwise action_error says why). An app that doesn't know this field
+  // shows the action card's words.
+  AppInstallProposal app_install = 34;
+  // A card asking the person to type one of an app's secrets (B22,
+  // apps_set_secret's entry): unset on every other card. Its heading is
+  // Claktory's: "<app_name> asks for its <label>". Show the description,
+  // the hosts it can send it to ("<app_name> can send it to: a, b", or
+  // "<app_name> can't reach the internet" when there are none), then one
+  // masked field (no suggestions, autocorrect, keyboard learning, mic,
+  // attachments or comment, never kept as a draft), with Save and
+  // Dismiss. Save sends AnswerAsk with the value as `text`: Claktory keeps
+  // it in the vault, given only to the app; it's never held for Undo, never
+  // in the Workspace, the transcript, History, a notification or the
+  // card's thread, and the answered card's answer is empty. An empty value
+  // is refused and the card stays.
+  AppSecretEntry app_secret = 35;
+}
+
+// An app an agent asks the person to install or update (AskPerson.app_install).
+message AppInstallProposal {
+  // What it is and can reach, as InstallLocalApp without approve answers
+  // (path set when it's a file on the Claktory's computer).
+  AppPermissions permissions = 1;
+  // Where it comes from, for the person: "the file /Users/ana/Downloads/
+  // weather.clapp", or "Claktory's own apps, in this release".
+  string source = 2;
+  // A version of it is installed: this replaces it
+  // (permissions.installed_version says which).
+  bool update = 3;
+}
+
+// One of an app's secrets the person types (AskPerson.app_secret).
+message AppSecretEntry {
+  string app_id = 1;
+  string app_name = 2;
+  // The manifest's name for it ("bot_token"), its label ("Bot token") and
+  // how to get it.
+  string name = 3;
+  string label = 4;
+  string description = 5;
+  // The sites the app can reach, so where the value can go.
+  repeated string hosts = 6;
+  // The app's icon (a Lucide name).
+  string icon = 7;
 }
 
 // What a review card's file was when the person last answered on it
@@ -11240,6 +12147,8 @@ message NeedsYouRecord {
   // RESOLVED: the agent's last words when it closed the card itself as
   // settled in the talk (ask_reply's resolve, #496): show "<agent> closed
   // it: settled in the talk" with them; empty when the person resolved it.
+  // BROWSER: browsers_stop's reason, the same way; empty for a browser
+  // turned on or off.
   string agent_reason = 21;
   // MODEL: the change, for UndoModelChange. `undone` says it was undone.
   string model_change_id = 22;
@@ -11338,6 +12247,10 @@ message NeedsYouRecord {
   ComputerRequest computer_request = 45;
   // SIGN_UP: the account made. Unset for every other kind.
   SignUpRecord sign_up = 46;
+  // UPDATE_REQUEST: the card as it ended. Unset for every other kind.
+  UpdateRequest update_request = 47;
+  // PROVIDER_REQUEST: the card as it ended. Unset for every other kind.
+  ProviderRequest provider_request = 48;
 }
 
 // An account an agent made on a site with no card (browser_sign_up), its
@@ -11554,6 +12467,22 @@ enum NeedsYouRecordKind {
   // cardless signups): outcome CHANGED, agent_id the agent, sign_up the
   // account, decided_ms when its login was made.
   NEEDS_YOU_RECORD_KIND_SIGN_UP = 29;
+  // An admin agent's request to install an update (updates_install),
+  // decided: outcome APPROVED (and done, or going in), DENIED, REPLIED, or
+  // FAILED (approved, but it couldn't be installed, or the new version
+  // didn't start and Claktory went back). agent_id the agent that asked,
+  // whose conversation shows the card at seq; title Claktory's sentence
+  // ("Rivet asked to update Claktory to v0.1.33"); agent_reason its why;
+  // answered_on the device it was decided on; update_request the card as
+  // it ended.
+  NEEDS_YOU_RECORD_KIND_UPDATE_REQUEST = 30;
+  // An admin agent's ProviderRequest, decided: outcome APPROVED (and done,
+  // or a sign-in under way), DENIED, REPLIED, or FAILED. agent_id the agent
+  // that asked, whose conversation shows the card at seq; title Claktory's
+  // sentence ("Rivet asked to use a 5-hour reset on ana@example.com");
+  // agent_reason its why; answered_on the device it was decided on;
+  // provider_request the card as it ended.
+  NEEDS_YOU_RECORD_KIND_PROVIDER_REQUEST = 32;
 }
 
 enum NeedsYouOutcome {
@@ -11958,6 +12887,9 @@ message LeafPlace {
 message Presentation {
   repeated AgentPresentation agents = 1;
   bool sidebar_hidden = 2;
+  // The agents whose checklist this device shows as their team's
+  // (SetChecklistScope), by id.
+  repeated string checklist_team = 3;
 }
 
 message AgentPresentation {
@@ -13697,6 +14629,25 @@ message Computer {
   // later); false for one that needs `update_command` run, and while
   // `version` is empty (not known yet).
   bool updates_itself = 23;
+  // What it was added as, chosen at AddComputer and pinned when it joins:
+  // a worker, whose agents' tools run there, or a host, which runs whole
+  // Claktories as containers and takes no agents. A computer added before
+  // roles were is a worker.
+  ComputerRole role = 16;
+  // A host's container runtime and how it limits each Claktory's disk, as
+  // it reported them when it connected: "podman, quota", "docker,
+  // measured" (measured: the host reports each one's use, with no limit
+  // the runtime holds). Empty for a worker, and for a host with no runtime
+  // it can use. For display only.
+  string runtime = 18;
+}
+
+// What a computer is for (Computer.role, AddComputer.role).
+enum ComputerRole {
+  // Read as a worker.
+  COMPUTER_ROLE_UNSPECIFIED = 0;
+  COMPUTER_ROLE_WORKER = 1;
+  COMPUTER_ROLE_HOST = 2;
 }
 
 enum ComputerState {
@@ -13735,6 +14686,11 @@ message AddComputer {
   // ran out, or the device that showed it is elsewhere); name and ssh are
   // then left as they are. Its earlier code stops working.
   string computer_id = 3;
+  // What it's added as; UNSPECIFIED is a worker. Adding a host needs the
+  // organization's deploy permission (org.deploy.write), a worker the
+  // Claktory's custody. Ignored with computer_id, which keeps the role the
+  // computer was added with.
+  ComputerRole role = 4;
 }
 
 message ComputerJoin {

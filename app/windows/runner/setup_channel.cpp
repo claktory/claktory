@@ -236,12 +236,20 @@ void SetupChannel::Start(
                                     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles,
                                     sizeof(handles), nullptr, nullptr);
     startup.lpAttributeList = listed ? list : nullptr;
+    // Run from Windows' own folder, never the backend's: Windows can't
+    // remove a folder a process is in, and uninstalling removes it. Not a
+    // folder the person can write to either, where a planted DLL would be
+    // found before one that's missing.
+    wchar_t system[MAX_PATH + 1] = {};
+    UINT system_length = ::GetSystemDirectoryW(system, MAX_PATH + 1);
+    const wchar_t* folder =
+        system_length > 0 && system_length <= MAX_PATH ? system : nullptr;
     PROCESS_INFORMATION process{};
     BOOL started = listed && ::CreateProcessW(
         exe.c_str(), line.data(), nullptr, nullptr, TRUE,
         CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT |
             EXTENDED_STARTUPINFO_PRESENT,
-        nullptr, nullptr, &startup.StartupInfo, &process);
+        nullptr, folder, &startup.StartupInfo, &process);
     DWORD failed = started ? 0 : ::GetLastError();
     if (listed) ::DeleteProcThreadAttributeList(list);
     ::CloseHandle(out_write);

@@ -6,9 +6,7 @@
 //! agent's reason (`fork::history`).
 //!
 //! An agent never changes its own conversation (it would stop the run that
-//! asked), and one that has read a web page through browser control
-//! (`Pipes::tainted`) uses none of its tools: what it read may be someone
-//! else's instructions, and the points quote the person's own words.
+//! asked).
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -237,8 +235,7 @@ async fn switch_to(factory: Arc<Factory>, caller: String, args: SwitchArgs) -> R
 /// good; kept in the person's History with the reason.
 async fn delete_version(factory: Arc<Factory>, caller: String, args: SwitchArgs) -> Result<ToolResult, String> {
     let reason = reason(&args.reason)?;
-    let instead = "delete a version with Delete… in the agent's Other versions. Nothing was deleted.";
-    let (id, name) = subject_for(&factory, &caller, &args.agent, true, instead)?;
+    let (id, name) = subject(&factory, &caller, &args.agent, true)?;
     // For good: the person reads why in History.
     if reason.is_empty() {
         return Err("Give reason: why this version can go, in a short line the person reads in History. Nothing was deleted.".to_owned());
@@ -256,17 +253,9 @@ async fn delete_version(factory: Arc<Factory>, caller: String, args: SwitchArgs)
     Ok(ToolResult::text(text, json!({"conversation_change": change.map(|id| id.to_string())})))
 }
 
-/// The agent whose conversation the caller means, by id and name; refused
-/// for a caller that has read a web page, and, when it would `change` it,
-/// for the caller's own.
+/// The agent whose conversation the caller means, by id and name; refused,
+/// when it would `change` it, for the caller's own.
 fn subject(factory: &Factory, caller: &str, named: &str, change: bool) -> Result<(String, String), String> {
-    subject_for(factory, caller, named, change, "take a conversation back from a message's menu. Nothing was changed.")
-}
-
-/// `subject`, with what the person does instead when the caller has read a
-/// web page (`instead`).
-fn subject_for(factory: &Factory, caller: &str, named: &str, change: bool, instead: &str) -> Result<(String, String), String> {
-    super::untainted(factory, caller, "look at or change other agents' conversations", instead)?;
     let inner = factory.lock();
     super::caller(&inner.config, caller)?;
     let agent = super::models::agent(&inner.config, named)?;

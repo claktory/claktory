@@ -1,6 +1,6 @@
 import 'package:factory_app/people/messages_setup.dart' show secretClipboard;
 import 'package:factory_app/people/secret_clipboard.dart';
-import 'package:flutter/services.dart' show MethodChannel;
+import 'package:flutter/services.dart' show MethodChannel, PlatformException;
 import 'package:flutter_test/flutter_test.dart' show addTearDown;
 
 /// The sensitive clipboard (pipe invites' codes) as a test sees
@@ -8,6 +8,9 @@ import 'package:flutter_test/flutter_test.dart' show addTearDown;
 class FakeSecretClipboard implements SecretClipboard {
   final copies = <(String, int)>[];
   final cleared = <int>[];
+
+  /// Copying fails as the platform's half says it does.
+  var fails = false;
 
   /// Stands in for the app's, until the test ends.
   static FakeSecretClipboard install() {
@@ -25,6 +28,7 @@ class FakeSecretClipboard implements SecretClipboard {
 
   @override
   Future<int?> copy(String text, {int lasts = SecretClipboard.seconds}) async {
+    if (fails) throw PlatformException(code: 'failed');
     copies.add((text, lasts));
     return copies.length;
   }

@@ -46,6 +46,22 @@ mod viewing {
     });
 }
 
+/// World `app-with-org` (1.2): an app that holds a role in its
+/// organization. Its `on-document` export is used here, and its
+/// `claktory:org/org` import is in `crate::org`.
+pub(crate) mod organized {
+    wasmtime::component::bindgen!({
+        path: "wit",
+        world: "app-with-org",
+        imports: { default: async | trappable },
+        exports: { default: async },
+        with: {
+            "claktory:app/types": super::base::claktory::app::types,
+            "claktory:app/host": super::base::claktory::app::host,
+        },
+    });
+}
+
 use base::claktory;
 use base::{App, AppIndices};
 pub use claktory::app::types::Caller;
@@ -106,18 +122,29 @@ impl Spec {
 }
 
 /// What factoryd asks of a loaded app; each answers with its Frame body.
+/// `driven` is factoryd's token for who drives the call (0: no one), which
+/// the app's org imports and pushes carry back for factoryd to check.
 pub enum Request {
     Start(oneshot::Sender<Body>),
     Stop(oneshot::Sender<Body>),
-    Call { tool: String, args: String, caller: Caller, answer: oneshot::Sender<Body> },
-    ViewOpen { view: String, params: String, surface: String, answer: oneshot::Sender<Body> },
-    ViewAction { surface: String, message: String, answer: oneshot::Sender<Body> },
+    Call { tool: String, args: String, caller: Caller, driven: u64, answer: oneshot::Sender<Body> },
+    ViewOpen { view: String, params: String, surface: String, driven: u64, answer: oneshot::Sender<Body> },
+    ViewAction { surface: String, message: String, driven: u64, answer: oneshot::Sender<Body> },
     ViewClosed { surface: String, answer: oneshot::Sender<Body> },
+    OnDocument { document: Document, driven: u64, answer: oneshot::Sender<Body> },
+}
+
+/// A document in force that changed, for one open surface (on-document).
+pub struct Document {
+    pub surface: String,
+    pub topic: String,
+    pub scope: String,
+    pub version: u64,
 }
 
 /// The store's data: everything the app's imports reach.
 pub struct State {
-    app_id: String,
+    pub(crate) app_id: String,
     wasi: WasiCtx,
     http: WasiHttpCtx,
     table: ResourceTable,
@@ -129,7 +156,10 @@ pub struct State {
     surfaces: HashSet<String>,
     /// The agent whose call runs now (caller-info); none between calls.
     caller: Option<Caller>,
-    outbox: Arc<Outbox>,
+    /// factoryd's token for who drives the export call running now; 0
+    /// between calls and in calls no one drives.
+    pub(crate) driven: u64,
+    pub(crate) outbox: Arc<Outbox>,
 }
 
 impl WasiView for State {
@@ -235,7 +265,7 @@ impl claktory::app::host::Host for State {
         if message.len() > MAX_VIEW_MESSAGE {
             return Ok(Err(format!("The message is {} bytes; at most {MAX_VIEW_MESSAGE} go to a view.", message.len())));
         }
-        let ask = Body::PushView(PushView { app_id: self.app_id.clone(), surface, message });
+        let ask = Body::PushView(PushView { app_id: self.app_id.clone(), surface, message, driven: self.driven });
         Ok(match self.outbox.ask(ask).await {
             Some(Body::Done(done)) if done.error.is_empty() => Ok(()),
             Some(Body::Done(done)) => Err(done.error),
@@ -290,11 +320,21 @@ pub fn linker(engine: &Engine) -> wasmtime::Result<Linker<State>> {
     Ok(linker)
 }
 
+/// The linker for an app that holds a role in its organization: every
+/// app's, and claktory:org/org. No other app is linked with it, so one
+/// that imports it doesn't load.
+pub fn org_linker(engine: &Engine) -> wasmtime::Result<Linker<State>> {
+    let mut linker = linker(engine)?;
+    organized::claktory::org::org::add_to_linker::<State, wasmtime::component::HasSelf<State>>(&mut linker, |state| state)?;
+    Ok(linker)
+}
+
 /// A running instance's exports: every app's, and its views when it has
 /// them.
 struct Exports {
     app: App,
     views: Option<Views>,
+    organized: Option<organized::AppWithOrg>,
 }
 
 /// A running instance.
@@ -310,6 +350,9 @@ pub struct Owner {
     indices: AppIndices,
     /// Where its views are, when it exports them (world app-with-views).
     views: Option<ViewsIndices>,
+    /// Where on-document is, for an app that holds a role (world
+    /// app-with-org).
+    organized: Option<organized::AppWithOrgIndices>,
     outbox: Arc<Outbox>,
     running: Option<Running>,
 }
@@ -322,7 +365,8 @@ impl Owner {
         let pre = linker.instantiate_pre(component).map_err(not_an_app)?;
         let indices = AppIndices::new(&pre).map_err(not_an_app)?;
         let views = ViewsIndices::new(&pre).ok();
-        Ok(Owner { spec, pre, indices, views, outbox, running: None })
+        let organized = organized::AppWithOrgIndices::new(&pre).ok();
+        Ok(Owner { spec, pre, indices, views, organized, outbox, running: None })
     }
 
     /// Takes requests until the sender is dropped (Unload), then stops the
@@ -351,15 +395,28 @@ impl Owner {
                 self.stop().await;
                 let _ = answer.send(Body::Done(Done::default()));
             }
-            Request::Call { tool, args, caller, answer } => {
-                let _ = answer.send(self.call(&tool, &args, caller).await);
+            Request::Call { tool, args, caller, driven, answer } => {
+                self.drive(driven);
+                let result = self.call(&tool, &args, caller).await;
+                self.drive(0);
+                let _ = answer.send(result);
             }
-            Request::ViewOpen { view, params, surface, answer } => {
+            Request::ViewOpen { view, params, surface, driven, answer } => {
+                self.drive(driven);
                 let error = self.view_open(&view, &params, &surface).await.err().unwrap_or_default();
+                self.drive(0);
                 let _ = answer.send(Body::Done(Done { error }));
             }
-            Request::ViewAction { surface, message, answer } => {
+            Request::ViewAction { surface, message, driven, answer } => {
+                self.drive(driven);
                 let error = self.view_action(&surface, &message).await.err().unwrap_or_default();
+                self.drive(0);
+                let _ = answer.send(Body::Done(Done { error }));
+            }
+            Request::OnDocument { document, driven, answer } => {
+                self.drive(driven);
+                let error = self.on_document(&document).await.err().unwrap_or_default();
+                self.drive(0);
                 let _ = answer.send(Body::Done(Done { error }));
             }
             Request::ViewClosed { surface, answer } => {
@@ -385,7 +442,11 @@ impl Owner {
             Some(indices) => Some(indices.load(&mut store, &instance).map_err(|error| format!("It didn't start: {}", first_line(&error)))?),
             None => None,
         };
-        self.running = Some(Running { store, exports: Exports { app, views } });
+        let organized = match &self.organized {
+            Some(indices) => Some(indices.load(&mut store, &instance).map_err(|error| format!("It didn't start: {}", first_line(&error)))?),
+            None => None,
+        };
+        self.running = Some(Running { store, exports: Exports { app, views, organized } });
         if let Some(from) = self.spec.upgrade_from.take() {
             self.guest("upgrade", deadlines.start, async |exports, store| exports.app.call_upgrade(store, &from).await).await?;
         }
@@ -484,6 +545,34 @@ impl Owner {
         .await
     }
 
+    /// on-document: a document in force changed, for an open surface.
+    async fn on_document(&mut self, document: &Document) -> Result<(), String> {
+        if self.running.is_none() {
+            return Err(format!("{} isn't running.", self.spec.app_id));
+        }
+        if self.organized.is_none() {
+            return Err(format!("{} holds no role in an organization.", self.spec.app_id));
+        }
+        if !self.running.as_ref().expect("running").store.data().surfaces.contains(&document.surface) {
+            return Err(format!("The surface \"{}\" isn't open.", document.surface));
+        }
+        let Document { surface, topic, scope, version } = document;
+        self.guest("on-document", self.spec.deadlines.call, async |exports, store| match &exports.organized {
+            Some(organized) => organized.call_on_document(store, surface, topic, scope, *version).await,
+            None => Ok(()),
+        })
+        .await
+    }
+
+    /// Who drives the export call about to run (factoryd's token), or no
+    /// one once it ended, however it ended: an instance that trapped is
+    /// gone, and the next one starts with no one.
+    fn drive(&mut self, driven: u64) {
+        if let Some(running) = self.running.as_mut() {
+            running.store.data_mut().driven = driven;
+        }
+    }
+
     fn next_timer(&self) -> Option<Instant> {
         self.running.as_ref()?.store.data().timers.values().min().copied()
     }
@@ -515,6 +604,7 @@ impl Owner {
             timers: HashMap::new(),
             surfaces: HashSet::new(),
             caller: None,
+            driven: 0,
             outbox: self.outbox.clone(),
         };
         let mut store = Store::new(self.pre.engine(), state);

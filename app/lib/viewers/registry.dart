@@ -150,7 +150,7 @@ Widget viewerBody(BuildContext context, ViewLeaf leaf) {
 /// .
 Widget _problemPane(BuildContext context, String path, String text) =>
     PaneScaffold(
-      share: FilesOn.forFile(context, path).isEmpty ? path : null,
+      share: path,
       body: ColoredBox(
         color: Palette.of(context).canvas,
         child: ViewerProblem(text, path: path),
@@ -266,12 +266,7 @@ mixin FileLoading<T extends StatefulWidget> on State<T> {
   /// sealed version, which isn't the file.
   String? get sharePath {
     final file = this.file;
-    return file != null &&
-            file.error.isEmpty &&
-            sealed == null &&
-            computer.isEmpty
-        ? path
-        : null;
+    return file != null && file.error.isEmpty && sealed == null ? path : null;
   }
 
   /// The request failed outright (rather than the file being unreadable).
@@ -345,10 +340,13 @@ mixin FileLoading<T extends StatefulWidget> on State<T> {
         ..fileSeals.addListener(_sealsChanged)
         ..connected.addListener(_connectedChanged);
       _wasConnected = backend.connected.value;
-      // Comments are on the file as it is, never on a sealed version, nor
-      // yet on one on another computer.
-      comments = sealed == null && computer.isEmpty
-          ? CommentsController(backend: backend, path: path)
+      // Comments are on the file as it is, never on a sealed version.
+      comments = sealed == null
+          ? CommentsController(
+              backend: backend,
+              path: path,
+              computerId: computer,
+            )
           : null;
     }
   }

@@ -148,7 +148,7 @@ pub fn identity_of(token: &str) -> crate::limits::Identity {
     let sub = claims(token).and_then(|claims| claims["sub"].as_str().map(str::to_owned)).unwrap_or_default();
     let end: String = sub.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
     let label = if end.is_empty() { "Grok".to_owned() } else { format!("Grok …{end}") };
-    crate::limits::Identity { key: sub, label }
+    crate::limits::Identity { key: sub, label, email: String::new() }
 }
 
 /// The plan a sign-in's token names (its `tier` claim), as xAI words it.

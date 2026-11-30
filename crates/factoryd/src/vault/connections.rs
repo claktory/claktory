@@ -290,13 +290,6 @@ impl Vault {
             .collect())
     }
 
-    /// A secret's values, unlogged: to keep hiding them once renewed.
-    pub(crate) fn values(&self, id: &str) -> Result<Vec<Value>, VaultError> {
-        let inner = self.lock();
-        let vmk = Self::open_vmk(&inner)?;
-        Self::values_of(Self::db(&inner)?, &inner.vault_id, vmk, id)
-    }
-
     /// The secrets made from a connection.
     pub(crate) fn exports_of(&self, connection: &str) -> Result<Vec<Export>, VaultError> {
         let inner = self.lock();
@@ -363,6 +356,9 @@ impl Vault {
     /// agents that had any.
     pub(crate) fn remove_connection(&self, id: &str) -> Result<(Vec<String>, Vec<String>), VaultError> {
         let mut inner = self.lock();
+        // Locked, no value of it is hidden now to keep hidden.
+        let vmk = Self::open_vmk(&inner).ok().map(|vmk| zeroize::Zeroizing::new(*vmk));
+        let vault_id = inner.vault_id.clone();
         let Some(db) = inner.db.as_mut() else { return Err(VaultError::NoVault) };
         let transaction = db.transaction()?;
         let (id, name) = Self::secret_id(&transaction, id)?;
@@ -379,6 +375,9 @@ impl Vault {
                 if !agents.contains(&agent) {
                     agents.push(agent);
                 }
+            }
+            if let Some(vmk) = &vmk {
+                super::retired::secret(&transaction, &vault_id, vmk, secret);
             }
             for table in ["variables", "grants", "controls"] {
                 transaction.execute(&format!("DELETE FROM {table} WHERE secret = ?1"), [secret])?;

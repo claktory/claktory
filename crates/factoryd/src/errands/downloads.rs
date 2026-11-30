@@ -246,56 +246,9 @@ pub(crate) fn folder(root: &Path, agent: &str, session: &str) -> std::path::Path
     root.join("agents").join(agent).join("downloads").join(session)
 }
 
-/// A file tool (read_file, read_image, the edit tools, show) used `path`
-/// (relative to `folder`, `agent`'s): if it's a file Claktory's browser
-/// downloaded, `agent` has read something from outside, as a web page read
-/// marks it (R9, Fugo 4; bash isn't matched on paths).
-pub(crate) fn touched(factory: &crate::factory::Factory, agent: &str, folder: &Path, path: &str) {
-    let path = Path::new(path);
-    let full = if path.is_absolute() { path.to_path_buf() } else { folder.join(path) };
-    let full = std::fs::canonicalize(&full).unwrap_or(full);
-    let root = std::fs::canonicalize(factory.home.root()).unwrap_or_else(|_| factory.home.root().to_path_buf());
-    if session_of(&root, &full).is_some() {
-        super::read_outside(factory, agent, "a file Claktory's browser downloaded");
-    }
-}
-
-/// The browsing session whose download `path` is, by where it is under
-/// Claktory's folder `root`: <root>/agents/<agent>/downloads/<session>/…,
-/// or <root>/errands/<agent>/downloads/<errand>/… from before
-/// browser-simple.
-fn session_of(root: &Path, path: &Path) -> Option<String> {
-    let rest = path.strip_prefix(root).ok()?;
-    let parts: Vec<&str> = rest.components().map(|part| part.as_os_str().to_str()).collect::<Option<_>>()?;
-    match parts.as_slice() {
-        ["errands" | "agents", _, "downloads", session, ..] if session.starts_with("errand-") || session.starts_with("browse-") => {
-            Some((*session).to_owned())
-        }
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn downloads_are_known_by_where_they_are() {
-        let root = Path::new("/h/.factory");
-        let of = |path: &str| session_of(root, Path::new(path));
-        assert_eq!(of("/h/.factory/errands/runner/downloads/errand-1/a.zip").as_deref(), Some("errand-1"));
-        assert_eq!(of("/h/.factory/agents/lead/downloads/errand-1/sub/a.zip").as_deref(), Some("errand-1"));
-        assert_eq!(of("/h/.factory/agents/lead/downloads/errand-1").as_deref(), Some("errand-1"));
-        assert_eq!(of("/h/.factory/agents/yukako/downloads/browse-17/a.png").as_deref(), Some("browse-17"));
-        for elsewhere in [
-            "/h/.factory/agents/lead/uploads/a.zip",
-            "/h/.factory/agents/lead/downloads/mine.zip",
-            "/h/.factory/workspace/downloads/errand-1/a.zip",
-            "/elsewhere/errands/runner/downloads/errand-1/a.zip",
-        ] {
-            assert_eq!(of(elsewhere), None, "{elsewhere}");
-        }
-    }
 
     #[test]
     fn sizes_read_plainly() {

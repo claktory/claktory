@@ -9,6 +9,7 @@
 //! messaged by anyone, so no one sees it. Seeing is exactly being able to
 //! message.
 
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -18,10 +19,12 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::{Extension, Manifest, OptionKind, OptionSpec, PromptKind, PromptSection, agent_list, enabled, switch};
+use crate::computers::names::HOME;
 use crate::config::{AgentConfig, Config};
 use crate::factory::{Factory, Inner, Runtime};
 use crate::transcript::now_ms;
 
+mod permissions;
 pub(crate) mod provenance;
 pub(crate) mod quiet;
 pub(crate) mod unreached;
@@ -98,8 +101,8 @@ const SEND: &str = "Message an agent by id or name, or several at once with a li
 const MAX_RECIPIENTS: usize = 20;
 const MAP: &str =
     "Who can message whom, one line per agent: whom it messages, and by whom it's messaged. `agent` (an id or name) shows just that agent.";
-const STATUS: &str = "Whether agents are idle or working, one line each: every agent you can message, or only `agent`.";
-const INSPECT: &str = "How an agent on your team is set up, read only: you, the agents you lead (directly or through others), or, as an admin agent, every agent. `agent` (an id or name) gives its name, role, project and folder, model and effort, lead, extensions with their options, secrets (by name, never values), monitors, prompt and whether it's working; `agent` \"team\", or none, lists your team, one line each.";
+const STATUS: &str = "Whether agents are idle or working, and the checklist item each is on or waits on, one line each: every agent you can message, or only `agent`.";
+const INSPECT: &str = "How an agent on your team is set up, read only: you, the agents you lead (directly or through others), or, as an admin agent, every agent. `agent` (an id or name) gives its name, role, project and folder, model and effort, lead, extensions with their options, secrets (by name, never values), monitors, prompt and whether it's working; `agent` \"team\", or none, lists your team, one line each. Set `permissions: true` for one agent’s configured Map access and what works now; omit `agent` to inspect your own permissions.";
 const COMPACT: &str = "Admin only, when the person asks: summarize another agent's conversation, as their /compact does, so it carries on from the summary with less context. Idle, it's summarized now; working, as soon as its current work ends, before it reads anything new. `agent`: its id or name.";
 const STOP: &str = "Admin only, when the person asks: stop another agent's current work, as their Stop does. It stops where it is, mid-reply or mid-command; what's already queued for it stays and reaches it afterwards, as a new run. `agent`: its id or name.";
 const CLEAR: &str = "Admin only, when the person asks: ask them to clear another agent's conversation, as their /clear does. It never clears by itself: it opens a request in your conversation, and only their approval clears it (the agent stops, its conversation is archived and it starts on an empty one; its checklist and memory stay). You're told in an event whether they approved. `agent`: its id or name.";
@@ -152,9 +155,7 @@ pub(crate) fn counts(extension: &str, option: &str, agent: &AgentConfig, other: 
 /// Whether `from` messages `to`, an agent of its own project: any of them,
 /// or with ONLY on just those it chose, and its lead always.
 fn in_project(config: &Config, from: &AgentConfig, to: &AgentConfig) -> bool {
-    !switch(from, ID, ONLY)
-        || agent_list(from, ID, CHOSEN).contains(&to.id)
-        || config.lead(from).is_some_and(|lead| lead.id == to.id)
+    !switch(from, ID, ONLY) || agent_list(from, ID, CHOSEN).contains(&to.id) || config.lead(from).is_some_and(|lead| lead.id == to.id)
 }
 
 /// The agents `from` can message, in the settings' order.
@@ -164,11 +165,34 @@ fn reachable<'a>(config: &'a Config, from: &AgentConfig) -> Vec<&'a AgentConfig>
 
 /// Whom `from` can message, by id, as its prompt names them; empty with the
 /// extension off.
-pub(crate) fn roster(config: &Config, from: &AgentConfig) -> std::collections::BTreeMap<String, String> {
+pub(crate) fn roster(factory: &Factory, config: &Config, from: &AgentConfig) -> BTreeMap<String, String> {
     if !enabled(from, ID) {
-        return Default::default();
+        return BTreeMap::new();
     }
-    reachable(config, from).into_iter().map(|to| (to.id.clone(), named(config, from, to))).collect()
+    let placements = factory.computers.placements(factory);
+    reachable(config, from).into_iter().map(|to| (to.id.clone(), named_at(config, from, to, &placements))).collect()
+}
+
+fn named_at(config: &Config, from: &AgentConfig, to: &AgentConfig, placements: &HashMap<String, String>) -> String {
+    let label = named(config, from, to);
+    match placements.get(&to.id) {
+        Some(computer) => format!("{label} on {computer}"),
+        None if placements.contains_key(&from.id) => format!("{label} on {HOME}"),
+        None => label,
+    }
+}
+
+fn whos_where(from: &AgentConfig, others: &[&AgentConfig], placements: &HashMap<String, String>) -> Option<String> {
+    let mut by_computer: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for other in std::iter::once(from).chain(others.iter().copied().filter(|other| other.project == from.project)) {
+        let computer = placements.get(&other.id).map_or(HOME, String::as_str);
+        by_computer.entry(computer).or_default().push(&other.id);
+    }
+    if by_computer.keys().all(|&computer| computer == HOME) {
+        return None;
+    }
+    let lists = by_computer.into_iter().map(|(computer, agents)| format!("{computer}: {}", agents.join(", "))).collect::<Vec<_>>();
+    Some(format!("Who’s where: {}.", lists.join("; ")))
 }
 
 /// How others see where `agent` is: its project's name, "workspace", or
@@ -279,18 +303,22 @@ impl Extension for Agents {
         &MANIFEST
     }
 
-    fn prompt(&self, _factory: &Factory, inner: &Inner, agent: &AgentConfig) -> Vec<PromptSection> {
+    fn prompt(&self, factory: &Factory, inner: &Inner, agent: &AgentConfig) -> Vec<PromptSection> {
         let config = &inner.config;
         let mut text = String::from(
             "## Other agents\n\nMessage agents with agents_send, by id or name (a list sends the same message to several), and see who's idle or working with agents_status. Messages from agents arrive as events from them. Say everything the agent needs in the message, since it can't see your conversation. Don't send messages only to acknowledge or thank. Send heads-ups, FYIs and copies with `quiet`, so they wait for the agent's next wake instead of waking it; never work you hand over, an answer someone is waiting on, or anything that blocks. Quiet messages you get say quiet=\"true\"; past the most that come at once, agents_quiet brings the rest.\n\n",
         );
         let others = reachable(config, agent);
+        let placements = factory.computers.placements(factory);
         if others.is_empty() {
             text.push_str("No agent can be messaged from here for now.\n");
         } else {
-            let names: Vec<String> = others.iter().map(|other| named(config, agent, other)).collect();
+            let names: Vec<String> = others.iter().map(|other| named_at(config, agent, other, &placements)).collect();
             let _ = writeln!(text, "You can message: {}.", names.join(", "));
             text.push_str(&SUGGEST_PROMPT.replace("{person}", config.person()));
+        }
+        if let Some(whereabouts) = whos_where(agent, &others, &placements) {
+            let _ = writeln!(text, "{whereabouts}");
         }
         if let Some(lead) = config.lead(agent) {
             let _ = writeln!(text, "You report to {}, which can see how you're set up.", named(config, agent, lead));
@@ -328,10 +356,21 @@ impl Extension for Agents {
             provenance::tool(factory, agent),
             quiet::tool(factory, agent),
         ];
-        let (map, admin, also) = match factory.lock().config.agent(agent) {
-            Some(me) => (sees_map(me), crate::proposals::is_admin(me), !agent_list(me, ID, "also").is_empty()),
-            None => (false, false, false),
+        let (map, admin, also, needs_you) = {
+            let inner = factory.lock();
+            match inner.config.agent(agent) {
+                Some(me) => (
+                    sees_map(me),
+                    crate::proposals::is_admin(me),
+                    !agent_list(me, ID, "also").is_empty(),
+                    crate::needs_you::rivet::available(factory, &inner.config, agent),
+                ),
+                None => (false, false, false, false),
+            }
         };
+        if needs_you {
+            tools.push(crate::needs_you::rivet::tool(factory, agent));
+        }
         // Giving up messaging an agent of another project.
         if also && !admin {
             tools.push(crate::given_up::reach_tool(factory, agent));
@@ -792,10 +831,8 @@ fn deliver(factory: &Arc<Factory>, sender: &str, targets: &[String], text: &str,
         let inner = factory.lock();
         let config = &inner.config;
         let Some(from) = config.agent(sender) else { return Delivered { reached, copy: None } };
-        let label = crate::pipes::agents::taint_label(factory, sender);
         if let Some(lead) = copy.and_then(|id| config.agent(id)) {
-            let mut signature = signed(config, from, lead);
-            signature.push_str(&label);
+            let signature = signed(config, from, lead);
             copy_signature = Some((lead.id.clone(), lead.name.clone(), signature));
         }
         let agents: Vec<&AgentConfig> = targets.iter().filter_map(|id| config.agent(id)).collect();
@@ -806,9 +843,7 @@ fn deliver(factory: &Arc<Factory>, sender: &str, targets: &[String], text: &str,
             if !others.is_empty() {
                 let _ = write!(text, "\n\nAlso sent to: {}.", others.join(", "));
             }
-            // Read a web page: those it messages know it.
-            let mut signature = signed(config, from, agent);
-            signature.push_str(&label);
+            let signature = signed(config, from, agent);
             let event = Event {
                 source: EventSource::Agent,
                 from: signature,
@@ -829,8 +864,6 @@ fn deliver(factory: &Arc<Factory>, sender: &str, targets: &[String], text: &str,
             });
         }
     }
-    // What the sender read never reaches them: only its signature
-    // says it read a web page.
     let mut recorded = Vec::new();
     for (id, text, event) in letters {
         if factory.deliver_sent(&id, text, event, sent.clone()) {
@@ -846,9 +879,6 @@ fn deliver(factory: &Arc<Factory>, sender: &str, targets: &[String], text: &str,
         let copy = provenance::Copy { lead: &lead, sender, signature: &signature, text, to: &recorded, said, sent: &sent };
         match provenance::record(&factory.store, &copy) {
             Ok(id) => {
-                // The lead reads it with agents_copies: what the sender read
-                // counts for its errands as a message's would.
-                crate::errands::relayed(factory, &lead, sender);
                 factory.broadcast_workspace(&factory.lock());
                 Ok((id, name))
             }
@@ -898,16 +928,55 @@ pub(crate) fn status(factory: &Factory, asker: &str, only: Option<&str>) -> Resu
     let now = now_ms();
     let mut lines = Vec::new();
     for agent in agents {
-        let mut line = format!("{} {}: {}", agent.id, with_role(agent, place(config, from, agent)), state(&inner, &times, agent, now));
+        let head = format!("{} {}: {}", agent.id, with_role(agent, place(config, from, agent)), state(&inner, &times, agent, now));
+        let mut tail = String::new();
         if let Some(down) = unreached::down(factory, &agent.id) {
-            let _ = write!(line, "; can't be reached now: {}", down.said());
+            let _ = write!(tail, "; can't be reached now: {}", down.said());
         }
         if let Some(lead) = config.lead(agent) {
-            let _ = write!(line, "; led by {}", labeled(config, from, lead));
+            let _ = write!(tail, "; led by {}", labeled(config, from, lead));
         }
-        lines.push(line);
+        lines.push((agent.id.clone(), super::enabled(agent, super::checklist::ID), head, tail));
     }
+    drop(inner);
+    let hide = factory.redaction_for(asker);
+    let lines: Vec<String> = lines
+        .into_iter()
+        .map(|(agent, listed, head, tail)| match on_now(factory, &agent, listed, now, &|text| hide.redact(text)) {
+            Some(on) => format!("{head}; {on}{tail}"),
+            None => format!("{head}{tail}"),
+        })
+        .collect();
     Ok(lines.join("\n"))
+}
+
+/// The most of an item's words agents_status shows.
+const ITEM_WORDS: usize = 80;
+
+/// What `agent` is on, from its checklist: its item in progress and its
+/// words, else whom or what its oldest blocked item waits on, with the
+/// first request about it and since when, else, when it keeps a checklist
+/// (`listed`), "no item in progress". Items as `agent` refers to them.
+fn on_now(factory: &Factory, agent: &str, listed: bool, now: i64, hide: &dyn Fn(&str) -> String) -> Option<String> {
+    use super::checklist::team::{self, Current};
+    match team::current(factory, agent) {
+        Current::Item { key, words, more } => {
+            let words = hide(&words).split_whitespace().collect::<Vec<_>>().join(" ");
+            let words = if words.chars().count() > ITEM_WORDS {
+                format!("{}…", words.chars().take(ITEM_WORDS).collect::<String>())
+            } else {
+                words
+            };
+            let more = if more == 0 { String::new() } else { format!(" (and {more} more)") };
+            Some(format!("on {} {words}{more}", team::reference(factory, agent, &key)))
+        }
+        Current::Waits { key, on, request, since_ms, .. } => {
+            let request = request.map(|request| format!(" {request}")).unwrap_or_default();
+            let since = if since_ms > 0 { format!(", {}", ago(since_ms, now)) } else { String::new() };
+            Some(format!("waits on {}: {}{request}{since}", hide(&on), team::reference(factory, agent, &key)))
+        }
+        Current::None => listed.then(|| "no item in progress".to_owned()),
+    }
 }
 
 /// "working 3m, running bash; 2 queued", "idle 12m; no model": what the
@@ -950,10 +1019,18 @@ fn led<'a>(config: &'a Config, lead: &AgentConfig) -> Vec<&'a AgentConfig> {
     config.agents.iter().filter(|agent| config.leads(lead, agent)).collect()
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InspectArgs {
+    agent: Option<String>,
+    #[serde(default)]
+    permissions: bool,
+}
+
 fn inspect_tool(factory: &Arc<Factory>, asker: &str) -> Tool {
     let parameters = json!({
         "type": "object",
-        "properties": {"agent": {"type": "string"}},
+        "properties": {"agent": {"type": "string"}, "permissions": {"type": "boolean"}},
         "additionalProperties": false,
     });
     super::tool(
@@ -961,8 +1038,15 @@ fn inspect_tool(factory: &Arc<Factory>, asker: &str) -> Tool {
         "Inspect an agent",
         INSPECT,
         parameters,
-        super::typed_handler(factory, asker, |factory, asker, args: StatusArgs| {
-            let wanted = args.agent.as_deref().map(str::trim).filter(|agent| !agent.is_empty() && !agent.eq_ignore_ascii_case("team"));
+        super::typed_handler(factory, asker, |factory, asker, args: InspectArgs| {
+            let wanted = args.agent.as_deref().map(str::trim).filter(|agent| !agent.is_empty());
+            if args.permissions {
+                if wanted.is_some_and(|name| name.eq_ignore_ascii_case("team")) {
+                    return Err("Inspect permissions for one agent at a time. Leave out agent for your own permissions.".to_owned());
+                }
+                return permissions::view(factory, asker, wanted);
+            }
+            let wanted = wanted.filter(|name| !name.eq_ignore_ascii_case("team"));
             match wanted {
                 None => team_lines(factory, asker),
                 Some(wanted) => inspect(factory, asker, wanted),
@@ -1029,9 +1113,6 @@ fn other_agent(factory: &Factory, admin: &str, wanted: &str, verb: &str, convers
 /// agents_stop: stops the agent's current work, as the person's Stop does;
 /// what's queued for it stays.
 fn stop(factory: &Arc<Factory>, admin: &str, args: TargetArgs) -> Result<ToolResult, String> {
-    // A page or a pipe it read mustn't stop the person's agents mid-task
-    // .
-    super::untainted(factory, admin, "stop other agents", "stop one with Stop in its conversation. Nothing was done.")?;
     let (id, name) = other_agent(factory, admin, &args.agent, "stop", false)?;
     let (running, queued) =
         factory.lock().agents.get(&id).map_or((false, 0), |runtime| (runtime.running, runtime.queue.len() - runtime.quiet_waiting()));
@@ -1076,6 +1157,10 @@ async fn compact(factory: Arc<Factory>, admin: String, args: TargetArgs) -> Resu
     Ok(ToolResult::text(said, json!({"agent": id, "now": now})))
 }
 
+fn inspectable<'a>(config: &'a Config, me: &'a AgentConfig, restricted: bool) -> Vec<&'a AgentConfig> {
+    if restricted { vec![me] } else { std::iter::once(me).chain(led(config, me)).collect() }
+}
+
 /// `asker`'s team, one line each: itself, then those it leads.
 fn team_lines(factory: &Factory, asker: &str) -> Result<ToolResult, String> {
     let times = factory.store.run_times().map_err(|error| format!("Couldn't read runs: {error}"))?;
@@ -1083,7 +1168,8 @@ fn team_lines(factory: &Factory, asker: &str) -> Result<ToolResult, String> {
     let config = &inner.config;
     let me = super::caller(config, asker)?;
     let now = now_ms();
-    let team: Vec<&AgentConfig> = std::iter::once(me).chain(led(config, me)).collect();
+    let restricted = factory.pipes.contained(asker);
+    let team = inspectable(config, me, restricted);
     let mut lines = Vec::new();
     for agent in &team {
         let mut line = format!("{} {}", agent.id, with_role(agent, place(config, me, agent)));
@@ -1097,11 +1183,31 @@ fn team_lines(factory: &Factory, asker: &str) -> Result<ToolResult, String> {
         let _ = write!(line, "; {}", state(&inner, &times, agent, now));
         lines.push(line);
     }
-    if team.len() == 1 {
+    if restricted {
+        lines.push("While your tools are limited, you can inspect only yourself.".to_owned());
+    } else if team.len() == 1 {
         lines.push("No agent reports to you, so you can inspect only yourself.".to_owned());
     }
     let ids: Vec<&str> = team.iter().map(|agent| agent.id.as_str()).collect();
     Ok(ToolResult::text(lines.join("\n"), json!({"team": ids})))
+}
+
+fn inspect_target<'a>(config: &'a Config, me: &'a AgentConfig, restricted: bool, wanted: &str) -> Result<&'a AgentConfig, String> {
+    let team = inspectable(config, me, restricted);
+    match find(config, me, &team, wanted)? {
+        Some(agent) => Ok(agent),
+        None if restricted => Err("While your tools are limited, you can inspect only yourself.".to_owned()),
+        None => {
+            let everyone: Vec<&AgentConfig> = config.agents.iter().collect();
+            Err(match find(config, me, &everyone, wanted)? {
+                Some(agent) => format!(
+                    "{} isn't on your team: you can see how an agent is set up only when you lead it, directly or through others.",
+                    agent.name
+                ),
+                None => format!("No agent has the id or name \"{wanted}\"."),
+            })
+        }
+    }
 }
 
 /// How `wanted` (an id or name on `asker`'s team) is set up, read only.
@@ -1111,20 +1217,7 @@ fn inspect(factory: &Factory, asker: &str, wanted: &str) -> Result<ToolResult, S
         let inner = factory.lock();
         let config = &inner.config;
         let me = super::caller(config, asker)?;
-        let team: Vec<&AgentConfig> = std::iter::once(me).chain(led(config, me)).collect();
-        let agent = match find(config, me, &team, wanted)? {
-            Some(agent) => agent,
-            None => {
-                let everyone: Vec<&AgentConfig> = config.agents.iter().collect();
-                return Err(match find(config, me, &everyone, wanted)? {
-                    Some(agent) => format!(
-                        "{} isn't on your team: you can see how an agent is set up only when you lead it, directly or through others.",
-                        agent.name
-                    ),
-                    None => format!("No agent has the id or name \"{wanted}\"."),
-                });
-            }
-        };
+        let agent = inspect_target(config, me, factory.pipes.contained(asker), wanted)?;
         (agent.id.clone(), setup(factory, &inner, &times, me, agent))
     };
     text.push_str("\nSecrets:");
@@ -1226,6 +1319,42 @@ fn setup(factory: &Factory, inner: &Inner, times: &crate::store::RunTimes, me: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restricted_admin_cannot_resolve_another_agent_for_inspection() {
+        let mut config = Config::default();
+        let peer: AgentConfig =
+            serde_json::from_value(json!({"id": "peer", "name": "Peer", "model": "test", "effort": "off"})).expect("peer config");
+        config.agents.push(peer);
+        let rivet = config.agent("rivet").expect("admin");
+        assert_eq!(inspect_target(&config, rivet, false, "Peer").expect("admin can inspect").id, "peer");
+        let known = inspect_target(&config, rivet, true, "Peer").err().expect("limited admin cannot see peer");
+        let unknown = inspect_target(&config, rivet, true, "Nobody").err().expect("limited admin cannot find others");
+        assert_eq!(known, unknown);
+        assert_eq!(inspect_target(&config, rivet, true, "rivet").expect("can inspect self").id, "rivet");
+    }
+
+    #[test]
+    fn the_computer_roster_does_not_reveal_agents_outside_messaging_reach() {
+        let agent = |id: &str| -> AgentConfig {
+            serde_json::from_value(json!({"id": id, "name": id, "model": "test", "effort": "off"})).expect("agent config")
+        };
+        let me = agent("me");
+        let peer = agent("peer");
+        let mut hidden = serde_json::to_value(agent("hidden")).expect("agent config");
+        hidden["extensions"] = json!({"agents": {"reachable": false}});
+        let hidden: AgentConfig = serde_json::from_value(hidden).expect("hidden agent config");
+        let mut config = Config::default();
+        config.agents = vec![me.clone(), peer, hidden];
+
+        let others = reachable(&config, &me);
+        let placements = HashMap::from([("hidden".into(), "other".into())]);
+        assert_eq!(whos_where(&me, &others, &placements), None);
+        let mut placements = placements;
+        placements.insert("peer".into(), "prime".into());
+        assert_eq!(whos_where(&me, &others, &placements).as_deref(), Some("Who’s where: home: me; prime: peer."));
+        assert!(named_at(&config, &me, &others[0], &placements).ends_with(" on prime"));
+    }
 
     #[test]
     fn durations_are_short() {

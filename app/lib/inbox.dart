@@ -28,6 +28,9 @@ import 'account_join.dart'
 import 'app_access_card.dart' show AppAccessCard, appAccessSummary;
 import 'computer_request_card.dart'
     show ComputerRequestCard, computerRequestSummary;
+import 'provider_request_card.dart'
+    show ProviderRequestCard, providerRequestSummary;
+import 'update_request_card.dart' show UpdateRequestCard, updateRequestSummary;
 import 'card_answer.dart' show CardDrafts, UnderHead, cardKey;
 import 'app_grant_card.dart' show AppGrantCard, appGrantSummary;
 import 'approve_elsewhere.dart' show approvesElsewhere;
@@ -46,7 +49,7 @@ import 'browser/session.dart' show browserHost;
 import 'errands/mac_browser.dart'
     show MacBrowserOfferCard, macBrowserOfferBody, macBrowserOfferTitle;
 import 'characters/character.dart';
-import 'checklist_reply.dart' show showChecklistItem;
+import 'open_place.dart' show OpenItem, openTarget;
 import 'chats.dart' show ChatGlyph, chatTitle, openChat;
 import 'claktory_identity.dart' show claktoryName;
 import 'connectors.dart' show ConnectProposalCard, serviceName;
@@ -92,9 +95,11 @@ import 'secrets.dart'
         secretOutcome,
         secretRequestSummary;
 import 'transcript.dart' show ProposalCard, deviceGlyph;
+import 'needs_you_unasked.dart' show UnaskedFold;
 import 'usage.dart' show UsageRing, formatAge;
 import 'visible_codes.dart' show nameInText, proseCodes;
 import 'waiting.dart' show NeedsYouMark;
+import 'windows_caption.dart' show CaptionGap;
 
 /// What a thing that waits for the person is.
 enum NeedsYouKind {
@@ -825,23 +830,25 @@ class _InboxViewState extends State<InboxView> {
                               bottom: BorderSide(color: palette.hairline),
                             ),
                           ),
-                          child: Row(
-                            children: [
-                              // At the largest text in a narrow window it
-                              // ends in "…" rather than pushing Done off.
-                              Expanded(
-                                child: Text(
-                                  'Needs you',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TypeScale.of(context).label.copyWith(
-                                    color: palette.text,
-                                    fontWeight: FontWeight.w600,
+                          child: CaptionGap(
+                            child: Row(
+                              children: [
+                                // At the largest text in a narrow window it
+                                // ends in "…" rather than pushing Done off.
+                                Expanded(
+                                  child: Text(
+                                    'Needs you',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TypeScale.of(context).label.copyWith(
+                                      color: palette.text,
+                                      fontWeight: FontWeight.w600,
+                                    ),
                                   ),
                                 ),
-                              ),
-                              Button(label: 'Done', onPressed: close),
-                            ],
+                                Button(label: 'Done', onPressed: close),
+                              ],
+                            ),
                           ),
                         ),
                       ),
@@ -1843,10 +1850,15 @@ class _NeedsYouListState extends State<NeedsYouList> {
         ),
       ),
     );
-    if (items.isEmpty &&
+    // Under the requests, folded: items that wait on the person with no
+    // request (not in the drop-down, which is only what to answer now).
+    final unasked = !widget.shrinkWrap && workspace.unaskedItems.isNotEmpty;
+    final nothingWaits =
+        items.isEmpty &&
         urgent.isEmpty &&
         lateAlerts.isEmpty &&
-        replied.isEmpty) {
+        replied.isEmpty;
+    if (nothingWaits && !unasked) {
       final nothing = Center(
         child: Padding(
           padding: padding,
@@ -1921,6 +1933,21 @@ class _NeedsYouListState extends State<NeedsYouList> {
       for (final item in urgent) (item.key, placed(item, alertRow(item))),
       for (final bubble in _shown)
         (bubble.item.key, placed(bubble.item, bubble)),
+      if (nothingWaits)
+        headed(
+          'nothing-heading',
+          Text(
+            'Nothing is waiting for your answer.',
+            style: TextStyles.body.copyWith(color: palette.textMuted),
+          ),
+          true,
+        ),
+      if (unasked)
+        headed(
+          'unasked-heading',
+          const UnaskedFold(),
+          _shown.isEmpty && urgent.isEmpty && !nothingWaits,
+        ),
       if (lateAlerts.isNotEmpty) ...[
         headed(
           'alerts-heading',
@@ -2017,9 +2044,11 @@ class _NeedsYouListState extends State<NeedsYouList> {
                       sliver: HeldBox(
                         // As tall as its rows (the chip's drop-down): one
                         // coming in at the top goes in where it belongs and
-                        // the list grows by it, since holding the rows would
-                        // make room below them as tall as the window.
+                        // the list grows by it, and rows are held only as far
+                        // as they scroll, since room made below them would
+                        // stretch the drop-down past them.
                         holdsAtTop: !widget.shrinkWrap,
+                        makesRoom: !widget.shrinkWrap,
                         rows: _rowBoxes,
                         movedUp: () => _movedUp,
                         onPushedAbove: _pushedAbove,
@@ -2664,17 +2693,12 @@ class _Bubble extends StatelessWidget with _ItemParts {
                         child: Button(
                           label: 'Show in checklist',
                           filled: true,
-                          onPressed: () {
-                            final backend = AppScope.of(context);
-                            AppScope.closePage(context);
-                            fireAndLog(
-                              showChecklistItem(
-                                backend,
-                                about.checklistAgentId,
-                                about.item.item,
-                              ),
-                            );
-                          },
+                          // A phone's Checklist page over the conversation;
+                          // elsewhere its pane.
+                          onPressed: () => openTarget(
+                            context,
+                            OpenItem(about.checklistAgentId, about.item.item),
+                          ),
                         ),
                       ),
                     ],
@@ -3607,6 +3631,10 @@ String _waitingLine(Entry entry, Backend backend, {String? agentId}) =>
         entry.computerRequest,
         backend.workspace.workspace,
       ),
+      Entry_Kind.updateRequest => updateRequestSummary(entry.updateRequest),
+      Entry_Kind.providerRequest => providerRequestSummary(
+        entry.providerRequest,
+      ),
       _ => 'Waiting for your answer',
     };
 
@@ -3675,6 +3703,18 @@ Widget? waitingCard(
   Entry_Kind.computerRequest => ComputerRequestCard(
     key: ValueKey(entry.computerRequest.id),
     entry.computerRequest,
+    agentId: agentId,
+    seq: entry.seq.toInt(),
+  ),
+  Entry_Kind.updateRequest => UpdateRequestCard(
+    key: ValueKey(entry.updateRequest.id),
+    entry.updateRequest,
+    agentId: agentId,
+    seq: entry.seq.toInt(),
+  ),
+  Entry_Kind.providerRequest => ProviderRequestCard(
+    key: ValueKey(entry.providerRequest.id),
+    entry.providerRequest,
     agentId: agentId,
     seq: entry.seq.toInt(),
   ),

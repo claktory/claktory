@@ -55,6 +55,9 @@ pub(in crate::errands) struct Spot<'a> {
     pub place: &'a Place,
     pub rect: Rect,
     pub view: Point,
+    /// Whether a hand moving as it presses there would select words (a
+    /// label, a box of text), as the reader's aim says.
+    pub selects: bool,
     offset: Point,
 }
 
@@ -127,7 +130,8 @@ impl Page {
     /// shows.
     pub(super) async fn spot<'a>(&self, place: &'a Place, aimed: &Value) -> Result<Spot<'a>, (String, String)> {
         let (rect, view) = super::boxes(aimed)?;
-        let Some((_, owner)) = &place.frame else { return Ok(Spot { place, rect, view, offset: (0.0, 0.0) }) };
+        let selects = aimed["selects"] != false;
+        let Some((_, owner)) = &place.frame else { return Ok(Spot { place, rect, view, selects, offset: (0.0, 0.0) }) };
         let frame = self.owner_box(*owner).await.map_err(gone)?.ok_or_else(|| {
             ("stale_target".to_owned(), "its frame isn't shown now: read the page again".to_owned())
         })?;
@@ -138,7 +142,7 @@ impl Page {
         if right - left < 1.0 || bottom - top < 1.0 {
             return Err(("stale_target".to_owned(), "offscreen in its frame: scroll, read, then act".to_owned()));
         }
-        Ok(Spot { place, rect: (left, top, right - left, bottom - top), view, offset: (frame.0, frame.1) })
+        Ok(Spot { place, rect: (left, top, right - left, bottom - top), view, selects, offset: (frame.0, frame.1) })
     }
 
     /// Whether `target` is what's at `at` (the page's coordinates): in a

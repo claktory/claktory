@@ -3,10 +3,12 @@
 //! the sender is told once when the computer is back.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use factory_protocol::v1::{self, client_message::Body as Request, entry::Kind, server_message::Body};
 use factoryd::computers::worker;
+use factoryd::factory::Factory;
 
 use crate::common::{Client, MODEL, View, apply_request, describe, send_message, start, temp_dir};
 
@@ -26,7 +28,12 @@ async fn on_this_machine(client: &mut Client, view: &mut View) {
 }
 
 /// Adds "Build box" and runs its worker in `dir/build-box`, joined.
-async fn joined(client: &mut Client, view: &mut View, dir: &Path) -> (PathBuf, tokio::task::JoinHandle<Result<std::convert::Infallible, String>>) {
+async fn joined(
+    factory: &Arc<Factory>,
+    client: &mut Client,
+    view: &mut View,
+    dir: &Path,
+) -> (PathBuf, tokio::task::JoinHandle<Result<std::convert::Infallible, String>>) {
     let add = Request::AddComputer(v1::AddComputer { name: "Build box".into(), ..Default::default() });
     let join = match apply_request(client, view, add).await {
         Body::ComputerJoin(join) => join,
@@ -35,11 +42,15 @@ async fn joined(client: &mut Client, view: &mut View, dir: &Path) -> (PathBuf, t
     let code = join.command.lines().nth(1).expect("the code").to_owned();
     let there = dir.join(&join.computer_id);
     worker::join(&there, &code).await.expect("joined");
+    let joining = factoryd::computers::link_for_test(factory, &join.computer_id);
     let running = {
         let there = there.clone();
         tokio::spawn(async move { worker::run(&there).await })
     };
-    view.follow(client, connected).await;
+    view.follow_within(client, Duration::from_secs(30), |view| {
+        connected(view) && factoryd::computers::link_for_test(factory, &join.computer_id).is_some_and(|link| Some(link) != joining)
+    })
+    .await;
     (there, running)
 }
 
@@ -77,7 +88,7 @@ async fn a_message_to_an_agent_whose_computer_is_offline_is_refused_and_the_send
     let rivet = v1::UpdateAgent { agent_id: "rivet".into(), model: Some(MODEL.into()), effort: Some("off".into()), ..Default::default() };
     apply_request(&mut client, &mut view, Request::UpdateAgent(rivet)).await;
     on_this_machine(&mut client, &mut view).await;
-    let (there, running) = joined(&mut client, &mut view, &dir).await;
+    let (there, running) = joined(&factory, &mut client, &mut view, &dir).await;
     for (name, computer) in [("Mei", "build-box"), ("Ivo", "")] {
         let create = Request::CreateAgent(v1::CreateAgent {
             name: name.into(),
@@ -89,16 +100,15 @@ async fn a_message_to_an_agent_whose_computer_is_offline_is_refused_and_the_send
         assert!(matches!(apply_request(&mut client, &mut view, create).await, Body::Ack(_)));
     }
 
+    let link = || factoryd::computers::link_for_test(&factory, "build-box");
+    assert!(link().is_some(), "the running worker must be connected before it dies");
     running.abort();
-    let _ = running.await;
-    view.follow(&mut client, |view| !connected(view)).await;
+    assert!(running.await.expect_err("worker aborted").is_cancelled());
+    view.follow(&mut client, |view| !connected(view) && link().is_none()).await;
 
     // Refused at once, saying why; nothing reaches her.
     let refused = call(&mut client, &mut view, "rivet", "agents_send", r#"{"to":"mei","text":"Ship it."}"#).await;
-    assert!(
-        refused.contains("Mei (mei) can't be reached now: its computer, Build box, is offline, so nothing was sent."),
-        "{refused}"
-    );
+    assert!(refused.contains("Mei (mei) can't be reached now: its computer, Build box, is offline, so nothing was sent."), "{refused}");
     let several = call(&mut client, &mut view, "rivet", "agents_send", r#"{"to":["mei","ivo"],"text":"Ship it."}"#).await;
     assert!(several.contains("mei: Mei (mei) can't be reached now") && several.contains("Ivo (ivo): sent"), "{several}");
     let status = call(&mut client, &mut view, "rivet", "agents_status", r#"{"agent":"mei"}"#).await;
@@ -110,7 +120,8 @@ async fn a_message_to_an_agent_whose_computer_is_offline_is_refused_and_the_send
     view.follow(&mut client, connected).await;
     apply_request(&mut client, &mut view, Request::SelectAgent(v1::SelectAgent { agent_id: "rivet".into() })).await;
     view.follow(&mut client, |view| describe(&view.entries).iter().any(|line| line.contains(BACK)) && idle(view, "rivet")).await;
-    let told: Vec<String> = describe(&view.entries).into_iter().filter(|line| line.starts_with("event from") && line.contains(BACK)).collect();
+    let told: Vec<String> =
+        describe(&view.entries).into_iter().filter(|line| line.starts_with("event from") && line.contains(BACK)).collect();
     assert_eq!(told.len(), 1, "{:#?}", describe(&view.entries));
     let sent = call(&mut client, &mut view, "rivet", "agents_send", r#"{"to":"mei","text":"Ship it."}"#).await;
     assert!(sent.starts_with("Sent"), "{sent}");

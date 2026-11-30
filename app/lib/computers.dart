@@ -21,6 +21,7 @@ import 'mobile/metrics.dart' show TypeScale;
 import 'protocol/factory/v1/factory.pb.dart';
 import 'resources.dart' show MachineGauges, formatBytes;
 import 'scope.dart';
+import 'settings_shell.dart' show SettingAnchor;
 import 'settings_view.dart' show SettingRequests;
 import 'usage.dart' show formatAge;
 import 'visible_codes.dart' show nameInText;
@@ -52,7 +53,7 @@ bool computerConnected(Computer computer) =>
     computer.state == ComputerState.COMPUTER_STATE_CONNECTED;
 
 /// What a computer is doing, in a few words: "Connected", "Offline since
-/// 14:02", "Waiting for it to join".
+/// 14:02", "Waiting for it to join", "Couldn't join over ssh".
 String computerStateText(Computer computer, {bool h24 = true}) {
   if (computer.problem == ComputerProblem.COMPUTER_PROBLEM_NO_CONTAINMENT &&
       computer.state != ComputerState.COMPUTER_STATE_REMOVING) {
@@ -72,6 +73,9 @@ String computerStateText(Computer computer, {bool h24 = true}) {
     ComputerState.COMPUTER_STATE_JOINING =>
       computer.problem == ComputerProblem.COMPUTER_PROBLEM_JOIN_EXPIRED
           ? 'The command to join it expired'
+          // Why is said under it, with Join over ssh to try again.
+          : !computer.sshJoining && computer.sshError.isNotEmpty
+          ? "Couldn't join over ssh"
           : 'Waiting for it to join',
     ComputerState.COMPUTER_STATE_REMOVING =>
       'Removing: bringing its agents back',
@@ -90,22 +94,57 @@ String computerStateText(Computer computer, {bool h24 = true}) {
   };
 }
 
-/// A computer's state in a word or two, on its box in the sidebar:
-/// "Connected", "Offline", "Joining", "Removing", "Can't take agents".
-String computerBoxState(Computer computer) {
+/// A computer's state in a word or two, on its box in the sidebar, as
+/// [computerStateText] says it at length: "Connected", "Needs updating",
+/// "Updating", "Offline", "Joining", "Removing", "Can't take agents".
+String computerBoxState(Computer computer) =>
+    switch (computerBoxSays(computer)) {
+      ComputerBox.cantTakeAgents => "Can't take agents",
+      ComputerBox.updating => 'Updating',
+      ComputerBox.connected => 'Connected',
+      ComputerBox.needsUpdating => 'Needs updating',
+      ComputerBox.joining => 'Joining',
+      ComputerBox.removing => 'Removing',
+      ComputerBox.offline => 'Offline',
+    };
+
+/// What a computer's box in the sidebar says of it.
+enum ComputerBox {
+  cantTakeAgents,
+  updating,
+  connected,
+
+  /// Connected, but it updates only once a line is run there.
+  needsUpdating,
+  joining,
+  removing,
+
+  /// Out of reach, not for an update of its own: said in red.
+  offline,
+}
+
+/// [computer]'s [ComputerBox]: one updating itself is updating, offline or
+/// not, while it starts again on the new version.
+ComputerBox computerBoxSays(Computer computer) {
+  final removing = computer.state == ComputerState.COMPUTER_STATE_REMOVING;
   if (computer.problem == ComputerProblem.COMPUTER_PROBLEM_NO_CONTAINMENT &&
-      computer.state != ComputerState.COMPUTER_STATE_REMOVING) {
-    return "Can't take agents";
+      !removing) {
+    return ComputerBox.cantTakeAgents;
   }
-  if (computer.updatingTo.isNotEmpty &&
-      computer.state != ComputerState.COMPUTER_STATE_REMOVING) {
-    return 'Updating';
-  }
+  if (computer.updatingTo.isNotEmpty && !removing) return ComputerBox.updating;
   return switch (computer.state) {
-    ComputerState.COMPUTER_STATE_CONNECTED => 'Connected',
-    ComputerState.COMPUTER_STATE_JOINING => 'Joining',
-    ComputerState.COMPUTER_STATE_REMOVING => 'Removing',
-    _ => 'Offline',
+    ComputerState.COMPUTER_STATE_CONNECTED =>
+      computer.updateCommand.isEmpty
+          ? ComputerBox.connected
+          : ComputerBox.needsUpdating,
+    ComputerState.COMPUTER_STATE_JOINING => ComputerBox.joining,
+    ComputerState.COMPUTER_STATE_REMOVING => ComputerBox.removing,
+    ComputerState.COMPUTER_STATE_OFFLINE
+        when computer.problem ==
+                ComputerProblem.COMPUTER_PROBLEM_OLDER_VERSION &&
+            computer.updateCommand.isEmpty =>
+      ComputerBox.updating,
+    _ => ComputerBox.offline,
   };
 }
 
@@ -301,21 +340,27 @@ class _ComputersSettingsState extends State<ComputersSettings>
             style: type.body.copyWith(color: palette.textFaint),
           ),
         for (final computer in computers)
-          _ComputerRow(
+          SettingAnchor(
             key: ValueKey(computer.id),
-            computer: computer,
-            workspace: widget.workspace,
-            now: now,
+            id: 'computer:${computer.id}',
+            child: _ComputerRow(
+              computer: computer,
+              workspace: widget.workspace,
+              now: now,
+            ),
           ),
         failureLine(palette),
         const SizedBox(height: Space.m),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: Button(
-            label: 'Add a computer…',
-            onPressed: () => showModal(
-              context,
-              (context, close) => AddComputerForm(close: close),
+        SettingAnchor(
+          id: 'add-computer',
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: Button(
+              label: 'Add a computer…',
+              onPressed: () => showModal(
+                context,
+                (context, close) => AddComputerForm(close: close),
+              ),
             ),
           ),
         ),
@@ -328,7 +373,6 @@ class _ComputersSettingsState extends State<ComputersSettings>
 /// that joins it while it waits to, and Remove.
 class _ComputerRow extends StatefulWidget {
   const _ComputerRow({
-    super.key,
     required this.computer,
     required this.workspace,
     required this.now,

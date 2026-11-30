@@ -18,9 +18,6 @@
 //!   host's whole key). At approval everything is worked out again: if
 //!   anything differs, the card shows what it is now, with a new digest,
 //!   and the approval is refused ("This changed since you read it").
-//! - An agent that has read something from outside asks with a warning
-//!   first, naming the computer; never over ssh to a host whose key isn't
-//!   known.
 //! - The join line goes only to the device that approved an add without
 //!   ssh (ComputerJoin), never to the agent, its conversation or the card:
 //!   the agent is told when it waits to join, then that it joined, or why
@@ -201,35 +198,6 @@ fn digest(card: &v1::ComputerRequest, bound: &Bound) -> String {
     crate::encoding::hex(&hash.finalize())
 }
 
-/// What an agent read from outside, in the card's words: "a web page", "a
-/// message from a pipe" or "a message from an app"; None when it read
-/// nothing.
-fn read_from_outside(factory: &Factory, agent: &str) -> Option<&'static str> {
-    use crate::pipes::agents::Kind as Taint;
-    if let Some(key) = factory.pipes.tainted(agent).into_iter().next() {
-        return Some(match Taint::of(&key) {
-            Taint::Pipe(_) => "a message from a pipe",
-            Taint::Browser(_) => "a web page",
-            Taint::Dm(_) => "a message from an app",
-        });
-    }
-    let what = crate::errands::outside_read(factory, agent)?;
-    Some(if what.contains("pipe") {
-        "a message from a pipe"
-    } else if what.contains("app") || what.contains("direct message") {
-        "a message from an app"
-    } else {
-        "a web page"
-    })
-}
-
-fn warning(factory: &Factory, asker: &str, computer: &str) -> String {
-    match read_from_outside(factory, asker) {
-        Some(what) => format!("{} read {what} before asking. Check that {computer} is your computer.", factory.agent_name(asker)),
-        None => String::new(),
-    }
-}
-
 /// An agent by id or name: its id.
 fn agent_named(factory: &Factory, wanted: &str) -> Result<String, String> {
     let inner = factory.lock();
@@ -302,7 +270,6 @@ async fn work_out_add(factory: &Arc<Factory>, asked: &Asked) -> Result<Worked, S
     let mut card = v1::ComputerRequest {
         kind: Kind::Add.into(),
         asker_id: asked.asker.clone(),
-        warning: warning(factory, &asked.asker, &name),
         reason: asked.reason.clone(),
         name,
         ..Default::default()
@@ -318,12 +285,6 @@ async fn work_out_add(factory: &Arc<Factory>, asked: &Asked) -> Result<Worked, S
     };
     let resolved = hostkeys::resolve(factory, &destination, port).await?;
     let key = hostkeys::host_key(factory, &resolved).await?;
-    if key.status == Status::New && !card.warning.is_empty() {
-        let read = read_from_outside(factory, &asked.asker).unwrap_or("something from outside");
-        return Err(format!(
-            "You've read {read}, so Claktory won't ask to join a computer whose ssh key it doesn't know: what you read may be someone else's instructions. Ask the person to connect to {target} once themselves (ssh in a terminal) and check the fingerprint it shows, then ask again."
-        ));
-    }
     card.over_ssh = true;
     card.ssh_target = target.to_owned();
     card.ssh_host = shown(&resolved.host);
@@ -365,7 +326,6 @@ fn work_out_place(factory: &Arc<Factory>, asked: &Asked) -> Result<Worked, Strin
     let card = v1::ComputerRequest {
         kind: Kind::Place.into(),
         asker_id: asked.asker.clone(),
-        warning: warning(factory, &asked.asker, &computer.name),
         reason: asked.reason.clone(),
         agent_id: subject.clone(),
         computer_id: computer.id.clone(),

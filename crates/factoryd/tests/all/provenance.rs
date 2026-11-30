@@ -8,7 +8,6 @@ use rusqlite::Connection;
 use crate::common::{Client, Scripted, View, apply_request, create_agent, create_project, send_message, start_with, temp_dir};
 use crate::pipes::{call, idle, select};
 use factory_protocol::v1::{self, client_message, entry::Kind, server_message::Body};
-use factoryd::pipes;
 
 type Requests = std::sync::Arc<std::sync::Mutex<Vec<crate::common::Request>>>;
 
@@ -184,28 +183,14 @@ async fn a_quiet_copy_reaches_the_lead_without_waking_it() {
     assert_eq!(received(&dir, "bo").len(), before);
 }
 
-/// A copy from an agent that read a web page says so in its signature, and
-/// marks no one: what it carries isn't handed on.
+/// A copy kept with a mark from before is given all the same.
 #[tokio::test]
-async fn a_copy_from_a_marked_sender_says_so_and_marks_no_one() {
-    let (dir, factory, mut client, mut view, _) = setup().await;
-    pipes::taint_for_test(&factory, "bo", "browser:https://example.com");
-    let sent = call(&mut client, &mut view, "bo", "agents_send", r#"{"to": "max", "text": "From the page.", "copy_lead": true}"#).await;
+async fn a_copy_kept_with_an_old_mark_is_given() {
+    let (dir, _factory, mut client, mut view, _) = setup().await;
+    let sent = call(&mut client, &mut view, "bo", "agents_send", r#"{"to": "max", "text": "OLD text", "copy_lead": true}"#).await;
     assert!(sent.ends_with("Copied quietly to Lea."), "{sent}");
     settle(&mut client, &mut view, &["max"]).await;
-    let (signature, taint): (String, String) =
-        db(&dir).query_row("SELECT sender, taint FROM quiet_copies", [], |row| Ok((row.get(0)?, row.get(1)?))).expect("a copy");
-    assert!(signature.starts_with("Bo") && signature.len() > "Bo".len(), "the taint label is kept: {signature}");
-    assert!(taint.contains("browser:https://example.com"), "the copy records what its sender read: {taint}");
-    let read = call(&mut client, &mut view, "lea", "agents_copies", "{}").await;
-    assert!(read.contains("From the page."), "{read}");
-    assert_eq!(pipes::taint_of_for_test(&factory, "lea"), "{}");
-    assert_eq!(pipes::taint_of_for_test(&factory, "max"), "{}");
-
-    // A copy kept with an old taint is given all the same, and marks no one.
-    call(&mut client, &mut view, "bo", "agents_send", r#"{"to": "max", "text": "OLD text", "copy_lead": true}"#).await;
     db(&dir).execute("UPDATE quiet_copies SET taint = '{\"p-old\":[]}' WHERE text = 'OLD text'", []).expect("an old row");
     let read = call(&mut client, &mut view, "lea", "agents_copies", "{}").await;
     assert!(read.contains("OLD text"), "{read}");
-    assert_eq!(pipes::taint_of_for_test(&factory, "lea"), "{}");
 }

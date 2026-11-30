@@ -13,7 +13,7 @@ Claktory runs AI agents on your own computer. It holds your keys and lets your p
 
 Biggest risks first.
 
-1. **Your agents act with your account's full power, and whoever steers an agent's model can steer the agent.** An agent's commands run as your user on your computer, with your network, your files and the secrets you gave it. So a compromised AI provider, or content an agent reads that manages to manipulate it (prompt injection), gets what that agent can do. For an admin agent such as Rivet, that includes changing the other agents. Claktory narrows this a lot: values of secrets are hidden from models, pairing codes are hidden, anything only you may do is refused to agents, and agents that read untrusted content lose their powerful tools. But today it is not a wall. See §6.
+1. **Your agents act with your account's full power, and whoever steers an agent's model can steer the agent.** An agent's commands run as your user on your computer, with your network, your files and the secrets you gave it. So a compromised AI provider, or content an agent reads that manages to manipulate it (prompt injection), gets what that agent can do. For an admin agent such as Rivet, that includes changing the other agents. Claktory narrows this a lot: values of secrets are hidden from models, pairing codes are hidden, anything only you may do is refused to agents, and what other people's Claktories send reaches only an agent that can't run commands. Reading a web page doesn't limit an agent, so an injection that works gets what that agent has. Today it is not a wall. See §6.
 2. **Whoever can sign a Claktory release can run code on your computer.** Updates are signed, and nothing unsigned installs. But the people who build Claktory, and anyone who takes over their signing key and build machine, are trusted. See §3.
 3. **Remote control is strong.** Nobody gets to your Claktory from the network without a device you paired and allowed. Relays only carry ciphertext. claktory.com can't read your traffic or open your vault by itself. See §2, §4 and §5.
 4. **Other people's Claktories (pipes, shared websites) are treated as hostile.** By default, what they send reaches only an agent that can't run commands, and they reach only the one local website you shared. See §7 and §8.
@@ -185,7 +185,7 @@ Beyond updates (U1) and apps you install (§10), the only things downloaded at r
 - Grants carry a MAC keyed from the vault's key, so editing the database grants nothing.
 - Provider sign-ins (OAuth tokens and API keys) are sealed in the vault too.
 
-**K1. Ask each time.** A secret can be set to ask you for every command that uses it. You see the exact command, and your approval is bound to that command, once (`tests/all/ask_each_time.rs`). Use it for the keys that matter most. The same approval is required for *every* secret once an agent has read a pipe's messages or a page in Claktory's browser (§6).
+**K1. Ask each time.** A secret can be set to ask you for every command that uses it. You see the exact command, and your approval is bound to that command, once (`tests/all/ask_each_time.rs`). Use it for the keys that matter most. It's the only per-command approval: what an agent has read (a web page, a pipe, an app's data) doesn't change which secrets ask (§6).
 
 **K2. Agents never see values.**
 - A command gets a secret only when it names it, and only if the agent was given it. The values arrive in that command's environment (or as a temporary file).
@@ -195,7 +195,7 @@ Beyond updates (U1) and apps you install (§10), the only things downloaded at r
 
 **K3. Who can give a secret.**
 - You can, in Settings → Secrets or by approving a request.
-- Admin agents, such as Rivet, can give your existing secrets to other agents and take them back. They never see the values, can't give one to themselves, and can't give out website logins.
+- Admin agents, such as Rivet, can give your existing secrets to other agents and take them back. They never see the values, can't give one to themselves, and can't give out website logins. A give that answers no request you approved needs a one-line reason, and you get an alert with it ("Rivet gave … to …"), kept in Needs you until you read it.
 - Only you add secrets or change their values. A secret an agent makes with a key it holds (for example, a narrower token for the job) goes straight into the vault without the agent seeing it.
 
 **What's left:**
@@ -280,24 +280,15 @@ A compromised provider behind Rivet can therefore re-instruct your whole team. T
 - Messages from you reach agents in a tag that no agent or provider can produce. Imitations inside an agent's text are defused.
 - Messages from agents are labeled with the sender's name and role.
 
-But an agent told by Rivet to do something will usually do it, and Rivet can rewrite an agent's instructions outright. So Rivet's provider is the most trusted party you choose. Some admin powers are switched off for an admin agent that has read untrusted content (a pipe, or a page in Claktory's browser). Such an agent can't:
-- give secrets to other agents (it can still answer a request you approved);
-- stop other agents;
-- look at or change other agents' conversations;
-- change models;
-- start or stop apps;
-- change a pipe except to narrow it.
+But an agent told by Rivet to do something will usually do it, and Rivet can rewrite an agent's instructions outright. So Rivet's provider is the most trusted party you choose. Reading untrusted content doesn't switch off Rivet's powers: a Rivet steered by a web page it read can still use all of them. What lets you see it is that every secret it gives without a request alerts you with its reason (K3).
 
 **Content an agent reads (prompt injection)** is the same threat from a weaker position: the attacker controls only text the model sees, not the model itself.
 - Web pages fetched with the web tools come fenced between random markers, with a warning before and after, and imitations of your messages or of Claktory's events inside them are defused.
-- Pipe messages and pages in Claktory's browser mark the agent that read them. From then on (`pipes/agents.rs`):
-  - every command of a marked agent that uses a secret waits for your approval of that exact command, once, as with Ask each time (K1);
-  - its monitors' checks don't get secrets;
-  - it loses the admin powers above;
-  - its notifications never carry its own words.
-- A pipe's liaison has no shell at all (P1).
+- Reading content marks no agent. Earlier versions limited an agent once it had read a web page or a pipe; they no longer do, because it broke ordinary work. An agent that read a web page keeps its secrets, its tools and its admin powers.
+- What still holds is at the edge of other people's Claktories: a pipe's liaison has no shell at all (P1), quarantined agents stay contained, and what agents send out through a pipe goes through Review outgoing (if on), the secret scan (P4) and the held-files check (P3). An agent that only sends to one pipe and reads another always has its messages held.
+- A notification from an agent quarantined for a pipe never carries its own words.
 
-For ordinary web reading, the model's judgment is the final line, so give agents that browse the web only the secrets they need.
+For web reading, the model's judgment is the final line. A page that manipulates an agent can use that agent's secrets (never seeing their values, K2) and anything it can reach. Give agents that browse the web only the secrets they need, and use Ask each time (K1) for keys that matter.
 
 **What you can do:**
 - Pick providers you trust, especially for admin agents.
@@ -330,7 +321,9 @@ If you make an agent with a shell a pipe member, the pipe's settings say how man
 
 **P3. What you approve is what goes.** With Review outgoing on, a held message is sent exactly as you approved it, and its files are checked to be unchanged.
 
-**P4. Secret scan.** What agents send is scanned for the vault's values, in plain text and common encodings (base64, hex, percent-encoding, JSON). It's a backstop, not a boundary: a determined agent can encode a value in other ways.
+**P4. Secret scan.** What agents send is scanned for the vault's values, in plain text and common encodings (base64, hex, percent-encoding, JSON). A value the agent was given is refused; one it wasn't given holds the message for you, and from then on everything that agent sends to a pipe waits for you until you decide on one of its held messages, so held or sent never tells it which guess was right (`pipes/agents.rs`). It's a backstop, not a boundary: a determined agent can encode a value in other ways.
+
+**P4b. Keys and sign-in files.** A message whose text or files look like a key (a private key, PuTTY's format, cloud access keys and other service-key shapes) waits for you, whatever Review outgoing says (`pipes/key_shapes.rs`). Some files never go through a pipe, even if you approve: private keys, environment, credentials and keychain files, anything in the folders where tools keep keys and sign-ins (.ssh, .aws, .gnupg, .kube, .docker, .azure, gcloud's and GitHub's command-line folders), and Claktory's own files. That's checked against the file's real path, through links too. An agent limited to a pipe that names any other file outside the pipe's outbox has its message held, showing you the file's full path and size.
 
 **P5. Limits.** Sizes and counts are capped before memory is allocated. A connection that hasn't been pinned yet can only join. Relays the other side names must use https, and loopback or link-local addresses it offers are dropped, so a peer can't make your Claktory dial into your own network. Only you can reset a pipe's loop breaker.
 
@@ -362,7 +355,7 @@ What's left: a shared site is the other person's web page, running in your brows
 
 Agents can set monitors: timers, file watches, and check commands that run periodically and wake the agent.
 
-- Check and watch commands run as the agent's commands do (§6), with the same access. A monitor can be given the agent's secrets; it stops getting them once its creator has read untrusted content, and that mark is stored with the monitor, so clearing the conversation doesn't wash it.
+- Check and watch commands run as the agent's commands do (§6), with the same access. A monitor can be given the agent's secrets, the same ones its creator holds; a secret set to Ask each time can't be used in a check.
 - Monitors are rate-limited: one pending fire at most, shortest periods of a minute for timers and 30 seconds for checks, 20 active per agent, and a pause after 30 fires in an hour. Every monitor is listed, with its history, on the Monitors page, where you can pause or cancel it.
 - Scheduled jobs *outside* Claktory (cron, launchd, Windows Task Scheduler) aren't Claktory's monitors. See "Persistence and system changes" in §6.
 
@@ -377,7 +370,7 @@ Agents can set monitors: timers, file watches, and check commands that run perio
 - Logins are typed by Claktory only on their own sites, and the agent never sees them.
 - Microphone, camera and location are refused, and permission prompts are refused automatically.
 - Only you turn it on, and never for an admin agent or one limited to a pipe.
-- An agent that reads a page there is marked (§6).
+- Reading a page there doesn't limit the agent afterwards (§6).
 
 ---
 
@@ -391,7 +384,7 @@ So a backup restored to another device doesn't carry your device's identity.
 
 **D2. A lost device.** Unpair it from another device, or turn it away in Settings → Devices. It can't reach your Claktory any more: its token is checked again at every connection. Until you do, whoever unlocks it can use Claktory as you, the same as with any app that stays signed in.
 
-**D3. Notifications on your lock screen** carry an agent's own words. An agent that read untrusted content instead says only "<agent> has something for you", and a pipe's held messages never show the other side's words (`notify/mod.rs`).
+**D3. Notifications on your lock screen** carry an agent's own words. An agent quarantined for a pipe instead says only "<agent> has something for you", and a pipe's held messages never show the other side's words (`notify/mod.rs`).
 
 ---
 

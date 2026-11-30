@@ -1,4 +1,5 @@
 import 'package:factory_app/controls.dart' show ExtensionGlyph;
+import 'package:factory_app/identity.dart' show Space;
 import 'package:factory_app/mobile/device.dart'
     show WindowControls, windowControls;
 import 'package:factory_app/mobile/back.dart';
@@ -173,6 +174,18 @@ void main() {
     again.agents.last.layout.split.children.add(leaf('v3', 'text', '/w/x'));
     await harness.apply(tester, again);
     expect(find.text('Builder opened 2 more'), findsOneWidget);
+    // At the band's end, however short its words.
+    expect(
+      tester
+          .getRect(
+            find.ancestor(
+              of: find.text('Builder opened 2 more'),
+              matching: find.byType(BandChip),
+            ),
+          )
+          .right,
+      tester.getRect(_expanded).right - Space.m,
+    );
 
     // It's a way back too.
     await tester.tap(find.text('Builder opened 2 more'));

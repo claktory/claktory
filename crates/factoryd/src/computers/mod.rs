@@ -28,11 +28,14 @@ mod checks;
 pub(crate) mod files;
 pub(crate) mod held;
 mod hostkeys;
+pub mod host;
 pub(crate) mod moves;
+pub(crate) mod names;
 pub(crate) mod ops;
 pub(crate) mod repos;
 pub(crate) mod requests;
 pub(crate) mod resources;
+pub(crate) mod route;
 mod runs;
 pub(crate) mod ssh;
 mod update;
@@ -200,6 +203,28 @@ struct Live {
     connection: Connection,
     disk_free: u64,
     problem: v1::ComputerProblem,
+    /// A host's runtime and disk mode, as it said in its hello.
+    runtime: String,
+}
+
+impl Row {
+    /// What it was added as: a row from before roles were is a worker's.
+    fn role(&self) -> &str {
+        if self.role.is_empty() { wire::ROLE_WORKER } else { &self.role }
+    }
+
+    fn is_host(&self) -> bool {
+        self.role() == wire::ROLE_HOST
+    }
+}
+
+/// The role a computer is added as, from AddComputer: a worker unless it
+/// says host.
+fn role_named(role: v1::ComputerRole) -> &'static str {
+    match role {
+        v1::ComputerRole::Host => wire::ROLE_HOST,
+        v1::ComputerRole::Worker | v1::ComputerRole::Unspecified => wire::ROLE_WORKER,
+    }
 }
 
 /// What a join code holds: where home is, which computer joins, and the
@@ -218,6 +243,10 @@ pub(crate) struct Code {
     /// Home's direct addresses.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub a: Vec<String>,
+    /// What it joins as, when it's a host, so the installer starts it so:
+    /// home goes by the computer's own role, never this.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub o: String,
 }
 
 const CODE_PREFIX: &str = "claktory-worker:";
@@ -310,6 +339,7 @@ impl Computers {
                     let said = state.said.get(&row.id);
                     let (machine, sampled_ms) = if live.is_some() { resources::last(factory, &row.id) } else { (None, 0) };
                     let (ssh_joining, ssh_error) = if row.key.is_empty() { ssh::shown(factory, &row.id) } else { (false, String::new()) };
+                    let role = if row.is_host() { v1::ComputerRole::Host } else { v1::ComputerRole::Worker };
                     let (computer_state, problem) = match (row.key.is_empty(), waiting, live) {
                         (true, Some(_), _) => (v1::ComputerState::Joining, v1::ComputerProblem::None),
                         (true, None, _) => (v1::ComputerState::Joining, v1::ComputerProblem::JoinExpired),
@@ -347,6 +377,8 @@ impl Computers {
                             .unwrap_or_default(),
                         version: said.map(|said| said.version.clone()).unwrap_or_default(),
                         updates_itself: said.is_some_and(|said| said.updates),
+                        role: role.into(),
+                        runtime: live.filter(|_| row.is_host()).map(|live| live.runtime.clone()).unwrap_or_default(),
                     }
                 })
                 .collect()
@@ -377,6 +409,15 @@ impl Computers {
     /// The computer each agent is placed on, for the Workspace.
     pub(crate) fn placements(&self, factory: &Factory) -> HashMap<String, String> {
         self.with(factory, |state, _| state.placements.clone())
+    }
+
+    pub(crate) fn routing_roots(&self, factory: &Factory) -> Vec<(String, PathBuf)> {
+        self.with(factory, |_, rows| {
+            rows.iter()
+                .filter(|row| !row.key.is_empty())
+                .filter_map(|row| usable_root(&row.root).map(|root| (row.id.clone(), root)))
+                .collect()
+        })
     }
 
     /// The file operations `computer`'s worker takes (`ops::FILES`), as it
@@ -426,6 +467,14 @@ impl Computers {
     /// (`repos::BRANCHES`), as it said when it last connected; 0 until then.
     pub(crate) fn git_there(&self, factory: &Factory, computer: &str) -> u32 {
         self.with(factory, |state, _| state.said.get(computer).map_or(0, |said| said.git))
+    }
+
+    /// What `id` was added as; None when there's no such computer.
+    pub(crate) fn role(&self, factory: &Factory, id: &str) -> Option<v1::ComputerRole> {
+        self.with(factory, |_, rows| {
+            let row = rows.iter().find(|row| row.id == id)?;
+            Some(if row.is_host() { v1::ComputerRole::Host } else { v1::ComputerRole::Worker })
+        })
     }
 
     /// The computer `id`, as agents placed there see it.
@@ -637,20 +686,23 @@ pub(crate) async fn add(factory: &Arc<Factory>, request: &v1::AddComputer) -> Re
     let now = now_ms();
     let computers = &factory.computers;
     // Kept first: the tunnel runs while there's a computer.
-    let id = computers.with(factory, |_, rows| {
+    let (id, role) = computers.with(factory, |_, rows| {
         if again {
             return match rows.iter().find(|row| row.id == request.computer_id) {
-                Some(row) if row.key.is_empty() => Ok(row.id.clone()),
+                Some(row) if row.key.is_empty() => Ok((row.id.clone(), row.role().to_owned())),
                 Some(_) => Err(RequestError::Computer("That computer has joined already.".to_owned())),
                 None => Err(RequestError::Computer(format!("There's no computer \"{}\".", request.computer_id))),
             };
         }
         let id = new_id(&name, rows);
-        let kept =
-            factory.store.db().execute("INSERT INTO computers (id, name, ssh, added) VALUES (?1, ?2, ?3, ?4)", params![id, name, ssh, now]);
+        let role = role_named(request.role());
+        let kept = factory.store.db().execute(
+            "INSERT INTO computers (id, name, role, ssh, added) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, name, role, ssh, now],
+        );
         kept.map_err(|error| RequestError::Computer(format!("Claktory couldn't keep the computer: {error}")))?;
-        rows.push(Row { id: id.clone(), name: name.clone(), ssh: ssh.clone(), added: now, ..Row::default() });
-        Ok::<_, RequestError>(id)
+        rows.push(Row { id: id.clone(), name: name.clone(), role: role.to_owned(), ssh: ssh.clone(), added: now, ..Row::default() });
+        Ok::<_, RequestError>((id, role.to_owned()))
     })?;
     let _making = ssh::making(factory, &id);
     let (endpoint, relays, addresses) = match factory.reachable().await {
@@ -670,6 +722,7 @@ pub(crate) async fn add(factory: &Arc<Factory>, request: &v1::AddComputer) -> Re
         t: B64.encode(token),
         r: relays,
         a: addresses.iter().map(ToString::to_string).collect(),
+        o: if role == wire::ROLE_HOST { role } else { String::new() },
     };
     let encoded = code.encode();
     let command = join_command(&encoded);
@@ -683,19 +736,27 @@ pub(crate) async fn add(factory: &Arc<Factory>, request: &v1::AddComputer) -> Re
     Ok(v1::ComputerJoin { computer_id: id, command, expires_ms: expires })
 }
 
+/// Why no agent is placed on the host `name`.
+pub(crate) fn host_takes_no_agents(name: &str) -> String {
+    format!("{name} is a host, which runs whole Claktories, not agents: choose a computer added as a worker.")
+}
+
 /// CreateAgent with a computer: the agent, placed there from the start. Its
 /// folder there starts empty.
 pub(crate) async fn create_there(factory: &Arc<Factory>, request: &v1::CreateAgent) -> Result<(), RequestError> {
     let computer = &request.computer_id;
-    let joined = factory.computers.with(factory, |_, rows| rows.iter().find(|row| &row.id == computer).map(|row| !row.key.is_empty()));
+    let joined = factory.computers.with(factory, |_, rows| {
+        rows.iter().find(|row| &row.id == computer).map(|row| (!row.key.is_empty(), row.is_host().then(|| row.name.clone())))
+    });
     match joined {
         None => return Err(RequestError::Computer(format!("There's no computer \"{computer}\"."))),
-        Some(false) => {
+        Some((_, Some(name))) => return Err(RequestError::Computer(host_takes_no_agents(&name))),
+        Some((false, None)) => {
             return Err(RequestError::Computer(
                 "That computer hasn't joined yet: run the line Claktory showed when you added it.".to_owned(),
             ));
         }
-        Some(true) => {}
+        Some((true, None)) => {}
     }
     let agent = factory.new_agent(request).await?;
     let now = now_ms();
@@ -963,8 +1024,8 @@ fn welcome(factory: &Arc<Factory>, key: &str, hello: &wire::Hello, connection: &
         tracing::warn!(key, "a removed computer's worker tried to connect: refused");
         return refused("This computer was removed from that Claktory.", true);
     }
-    if hello.role != wire::ROLE_WORKER {
-        return refused("This Claktory takes only workers on this link.", false);
+    if hello.role != wire::ROLE_WORKER && hello.role != wire::ROLE_HOST {
+        return refused("This Claktory takes only workers and hosts on this link.", false);
     }
     if usable_root(&hello.root).is_none() {
         return refused(
@@ -974,6 +1035,7 @@ fn welcome(factory: &Arc<Factory>, key: &str, hello: &wire::Hello, connection: &
     }
     let now = now_ms();
     let reported_now = (reported(&hello.os), reported(&hello.host_name), hello.root.chars().take(1024).collect::<String>());
+    let runtime: String = reported(&hello.runtime).chars().take(NAME_MOST).collect();
     let joined = factory.computers.with(factory, |state, rows| {
         let at = match (&hello.join, rows.iter().position(|row| row.key == key)) {
             (_, Some(at)) => at,
@@ -985,13 +1047,20 @@ fn welcome(factory: &Arc<Factory>, key: &str, hello: &wire::Hello, connection: &
                 if !fits {
                     return Err(Turned::Code(Some(Box::new(rows[at].clone()))));
                 }
+                if rows[at].role() != hello.role {
+                    return Err(Turned::OtherRole(rows[at].role().to_owned()));
+                }
                 state.joins.remove(&join.computer);
                 rows[at].key = key.to_owned();
-                rows[at].role = wire::ROLE_WORKER.to_owned();
+                rows[at].role = rows[at].role().to_owned();
                 at
             }
             (None, None) => return Err(Turned::Code(None)),
         };
+        // Pinned with its key: never another role without joining again.
+        if rows[at].role() != hello.role {
+            return Err(Turned::OtherRole(rows[at].role().to_owned()));
+        }
         // Where its agents' folders are is fixed when it joins: paths there
         // are named by it, so a hello can't move it.
         if hello.join.is_none() && !rows[at].root.is_empty() && rows[at].root != reported_now.2 {
@@ -1009,7 +1078,7 @@ fn welcome(factory: &Arc<Factory>, key: &str, hello: &wire::Hello, connection: &
             _ => v1::ComputerProblem::NewerVersion,
         };
         if let Some(before) =
-            state.live.insert(row.id.clone(), Live { connection: connection.clone(), disk_free: hello.disk_free, problem })
+            state.live.insert(row.id.clone(), Live { connection: connection.clone(), disk_free: hello.disk_free, problem, runtime: runtime.clone() })
         {
             before.connection.close(0u32.into(), b"connected again");
         }
@@ -1049,6 +1118,13 @@ fn welcome(factory: &Arc<Factory>, key: &str, hello: &wire::Hello, connection: &
             }
             refused(CODE_DOESNT_WORK, false)
         }
+        Err(Turned::OtherRole(pinned)) => {
+            tracing::warn!(key, pinned, said = hello.role, "a computer said another role than it was added as: refused");
+            refused(
+                &format!("This computer joined as a {pinned}: remove it and add it again to use it as a {}.", hello.role),
+                false,
+            )
+        }
         Err(Turned::Moved(name)) => {
             tracing::warn!(computer = %name, "a computer's worker said its folder is somewhere else now: refused");
             refused(
@@ -1065,6 +1141,8 @@ enum Turned {
     Code(Option<Box<Row>>),
     /// It says its folder moved since it joined (the computer's name).
     Moved(String),
+    /// It says another role than the computer was added as.
+    OtherRole(String),
 }
 
 /// Tells the person, once a computer, that a join code was tried for it

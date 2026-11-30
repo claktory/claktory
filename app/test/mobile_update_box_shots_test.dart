@@ -1,8 +1,9 @@
 // An update offered, seen on a phone: the box pinned at the drawer's foot,
 // under the thumb, however long the list; on an SE what Update leaves as it
 // is folds to a caption line; it steps aside while the keyboard is up for
-// the search; and at the largest text one row under its top goes to
-// Settings → Version; on an iPhone SE and a Pro Max. Each checks what it
+// the search; and at the largest text, or in a window too short for the box
+// (a short Stage Manager window), one row under its top goes to
+// Settings → Version; on an iPhone SE, a Pro Max and a 700×430 window. Each checks what it
 // draws fits; with SHOTS set, drawn to PNGs there:
 //   SHOTS=/tmp/update flutter test test/mobile_update_box_shots_test.dart
 // test-bundle: alone (loads the app's fonts)
@@ -63,11 +64,12 @@ Future<void> _shot(WidgetTester tester, String name) async {
 void main() {
   setUpAll(loadGeist);
 
-  for (final (phone, size) in const [
-    ('se', Size(320, 568)),
-    ('promax', Size(440, 956)),
+  for (final (phone, size, scales) in const [
+    ('se', Size(320, 568), [1.0, 3.1]),
+    ('promax', Size(440, 956), [1.0, 3.1]),
+    ('short', Size(700, 430), [1.0]),
   ]) {
-    for (final scale in const [1.0, 3.1]) {
+    for (final scale in scales) {
       testWidgets('$phone at ${scale}x: the box pinned at the drawer\'s '
           'foot, whole, its buttons a finger tall', (tester) async {
         debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
@@ -81,8 +83,9 @@ void main() {
         await pumpFrames(tester);
         await settle(tester);
         expect(tester.takeException(), isNull);
-        if (scale > 2) {
-          // The largest sizes: one row under the drawer's top, whole.
+        if (scale > 2 || phone == 'short') {
+          // The largest sizes, or no room for the box: one row under the
+          // drawer's top, whole.
           final row = find.text('Claktory v0.1.11 is ready');
           expect(row, findsOneWidget);
           expect(find.byKey(drawerUpdateKey), findsNothing);

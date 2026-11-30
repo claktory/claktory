@@ -310,6 +310,16 @@ Harness _harness() {
       backend.transcript.load(
         Transcript(agentId: id, entries: _said[id] ?? const []),
       );
+    } else if (message.hasViewPanel()) {
+      // A phone's page: its own view, the layout as it was.
+      final viewed = message.viewPanel;
+      for (final view in views) {
+        if (view.agentId == viewed.agentId &&
+            view.extensionId == viewed.extensionId) {
+          backend.extensionView.apply(view);
+        }
+      }
+      return;
     } else if (message.hasOpenPanel()) {
       final open = message.openPanel;
       for (final agent in next.agents) {
@@ -434,6 +444,11 @@ void main() {
       await tester.tap(find.text(button));
       await _landed(tester);
       await _shot(tester, 'iphone-$name');
+      // An item or a task: its panel's page over its agent's conversation.
+      if (name == '2-item' || name == '3-task') {
+        routes.pop<void>();
+        await pumpFrames(tester, const Duration(seconds: 1));
+      }
       routes.pop<void>();
       await pumpFrames(tester, const Duration(seconds: 1));
       if (name == '1-monitor') await _shot(tester, 'iphone-1-monitor-back');

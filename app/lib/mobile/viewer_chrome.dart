@@ -45,6 +45,11 @@ enum PhoneViewerKind {
 
   /// Watched: a video. As [media], on black, as the system's player.
   video,
+
+  /// Listened to: a sound file. As [media] on the canvas, its header and
+  /// controls always there, with the status bar: nothing under them is
+  /// there to see.
+  sound,
 }
 
 /// A phone's viewer page has the whole screen ([PhoneViewerScaffold]
@@ -443,6 +448,9 @@ class _PhoneViewerScaffoldState extends State<PhoneViewerScaffold> {
   /// The screen reader on: the chrome never hides.
   static const _reader = #reader;
 
+  /// A sound file's page: the chrome never hides.
+  static const _sound = #sound;
+
   /// Answering an agent's review of the file: a pull doesn't close it.
   static const _review = #review;
 
@@ -459,7 +467,11 @@ class _PhoneViewerScaffoldState extends State<PhoneViewerScaffold> {
   var _whole = false;
 
   /// Its chrome takes the system's bars with it.
-  bool get _immersive => widget.kind != PhoneViewerKind.document || _whole;
+  bool get _immersive => switch (widget.kind) {
+    PhoneViewerKind.document => _whole,
+    PhoneViewerKind.sound => false,
+    PhoneViewerKind.media || PhoneViewerKind.video => true,
+  };
   var _listening = false;
 
   @override
@@ -479,6 +491,7 @@ class _PhoneViewerScaffoldState extends State<PhoneViewerScaffold> {
     final size = MediaQuery.sizeOf(context);
     _chrome.fading = _chrome.documentTaps && size.width > size.height;
     _chrome.hold(_reader, MediaQuery.accessibleNavigationOf(context));
+    _chrome.hold(_sound, widget.kind == PhoneViewerKind.sound);
     _chrome.keepStill(_review, ReviewAnswering.of(context));
     final followers = ChromeFollowers.of(context);
     if (!identical(followers, _followers)) {
@@ -735,9 +748,11 @@ class _PhoneViewerScaffoldState extends State<PhoneViewerScaffold> {
               progress: _chrome.pulled,
               // As Photos: the canvas with its chrome, black without;
               // pulled down, what's behind shows through.
-              backdrop: shown && widget.kind == PhoneViewerKind.media
-                  ? palette.canvas
-                  : const Color(0xFF000000),
+              backdrop: switch (widget.kind) {
+                PhoneViewerKind.sound => palette.canvas,
+                PhoneViewerKind.media when shown => palette.canvas,
+                _ => const Color(0xFF000000),
+              },
               child: MediaQuery.removePadding(
                 context: context,
                 removeTop: true,

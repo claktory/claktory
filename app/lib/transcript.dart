@@ -13,6 +13,8 @@ import 'package:flutter/widgets.dart';
 import 'agent_name.dart';
 import 'app_access_card.dart' show AppAccessCard;
 import 'computer_request_card.dart' show ComputerRequestCard;
+import 'provider_request_card.dart' show ProviderRequestCard;
+import 'update_request_card.dart' show UpdateRequestCard;
 import 'app_grant_card.dart';
 import 'approve_elsewhere.dart';
 import 'attachments.dart';
@@ -2877,6 +2879,24 @@ class _EntryViewState extends State<EntryView> {
         ComputerRequestCard(
           key: ValueKey(entry.computerRequest.id),
           entry.computerRequest,
+          agentId: _shownAgentId(context),
+          seq: seq,
+        ),
+        Space.l,
+      ),
+      Entry_Kind.updateRequest => (
+        UpdateRequestCard(
+          key: ValueKey(entry.updateRequest.id),
+          entry.updateRequest,
+          agentId: _shownAgentId(context),
+          seq: seq,
+        ),
+        Space.l,
+      ),
+      Entry_Kind.providerRequest => (
+        ProviderRequestCard(
+          key: ValueKey(entry.providerRequest.id),
+          entry.providerRequest,
           agentId: _shownAgentId(context),
           seq: seq,
         ),

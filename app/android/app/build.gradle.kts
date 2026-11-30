@@ -181,7 +181,12 @@ android {
     // a link has no use for it; Play reads it from the bundle, which keeps it.
     dependenciesInfo { includeInApk = false }
 
-    buildFeatures { resValues = true }
+    // BuildConfig.DEBUG: what only a debug build may do (GoogleSignIn.kt's
+    // test issuer), compiled out of a release build.
+    buildFeatures {
+        resValues = true
+        buildConfig = true
+    }
 
     // Fatal, so every release build stops on them (AGP runs lint's vital
     // checks before packaging): a call older Androids don't have (a launch

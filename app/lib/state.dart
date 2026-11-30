@@ -82,24 +82,29 @@ class ExplorerStore extends ChangeNotifier {
 class ExtensionViewStore extends ChangeNotifier {
   ExtensionView? _view;
 
+  /// The last view of each panel, by agent and extension: the backend sends
+  /// one for each panel shown, and again only when it changed.
+  final _views = <(String, String), ExtensionView>{};
+
   /// The view the backend sent last, whichever it is.
   ExtensionView? get view => _view;
 
   void apply(ExtensionView view) {
     _view = view;
+    _views[(view.agentId, view.extensionId)] = view;
+    notifyListeners();
+  }
+
+  /// Forgets every view, for another backend or connection.
+  void clear() {
+    _view = null;
+    _views.clear();
     notifyListeners();
   }
 
   /// The view of [extensionId] for [agentId], or null until one arrives.
-  ExtensionView? of(String extensionId, String agentId) {
-    final view = _view;
-    if (view == null ||
-        view.extensionId != extensionId ||
-        view.agentId != agentId) {
-      return null;
-    }
-    return view;
-  }
+  ExtensionView? of(String extensionId, String agentId) =>
+      _views[(agentId, extensionId)];
 }
 
 /// The messages waiting for the selected agent, oldest first, as the

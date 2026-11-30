@@ -11,6 +11,7 @@ import 'protocol/factory/v1/factory.pb.dart';
 import 'scope.dart';
 import 'update.dart';
 import 'selection.dart';
+import 'windows_caption.dart' show CaptionGap;
 
 /// The version of Factory this window runs: the newer of the backend's and
 /// this app's (an update that changed only the app leaves the backend at the
@@ -71,24 +72,26 @@ class ChangelogView extends StatelessWidget {
                             bottom: BorderSide(color: palette.hairline),
                           ),
                         ),
-                        child: Row(
-                          children: [
-                            // Cut short at the largest text in a narrow
-                            // window, Done kept at the end.
-                            Expanded(
-                              child: Text(
-                                "What's new",
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TypeScale.of(context).label.copyWith(
-                                  color: palette.text,
-                                  fontWeight: FontWeight.w600,
+                        child: CaptionGap(
+                          child: Row(
+                            children: [
+                              // Cut short at the largest text in a narrow
+                              // window, Done kept at the end.
+                              Expanded(
+                                child: Text(
+                                  "What's new",
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TypeScale.of(context).label.copyWith(
+                                    color: palette.text,
+                                    fontWeight: FontWeight.w600,
+                                  ),
                                 ),
                               ),
-                            ),
-                            const SizedBox(width: Space.s),
-                            Button(label: 'Done', onPressed: close),
-                          ],
+                              const SizedBox(width: Space.s),
+                              Button(label: 'Done', onPressed: close),
+                            ],
+                          ),
                         ),
                       ),
                     ),

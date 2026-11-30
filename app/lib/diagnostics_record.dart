@@ -605,8 +605,9 @@ int nextSession(File file) {
 }
 
 /// The folder this device keeps its diagnostics in: Android's private
-/// no_backup folder, or Application Support (the iPhone's and the iPad's
-/// container, the Mac's Claktory or Claktory Dev folder).
+/// no_backup folder, Application Support (the iPhone's and the iPad's
+/// container, the Mac's Claktory or Claktory Dev folder), or the Windows
+/// app's own private folder, which its runner names in CLAKTORY_APP_FOLDER.
 /// Null on unsupported platforms and in unit tests.
 Directory? diagnosticsFolder() {
   // Never the person's own from a unit test (the app itself, driven by an
@@ -616,6 +617,7 @@ Directory? diagnosticsFolder() {
     operatingSystem: Platform.operatingSystem,
     temporary: Directory.systemTemp,
     home: Platform.environment['HOME'],
+    appFolder: Platform.environment['CLAKTORY_APP_FOLDER'],
     dev: const bool.fromEnvironment('FACTORY_DEV'),
   );
 }
@@ -626,6 +628,7 @@ Directory? diagnosticsFolderFor({
   required String operatingSystem,
   required Directory temporary,
   String? home,
+  String? appFolder,
   bool dev = false,
 }) {
   if (operatingSystem == 'android') {
@@ -651,6 +654,10 @@ Directory? diagnosticsFolderFor({
     if (home == null || home.isEmpty) return null;
     final app = dev ? 'Claktory Dev' : 'Claktory';
     return Directory('$home/Library/Application Support/$app/diagnostics');
+  }
+  if (operatingSystem == 'windows') {
+    if (appFolder == null || appFolder.isEmpty) return null;
+    return Directory('$appFolder\\diagnostics');
   }
   return null;
 }

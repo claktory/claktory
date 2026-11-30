@@ -134,8 +134,9 @@ engine run --rm --platform "$PLATFORM" \
   -e TRANSCRIBE_CMAKE_ARGS="$SPEECH_CMAKE_ARGS" \
   "$IMAGE" sh -euc '
     apk add --no-cache musl-dev zig cargo-zigbuild file >/dev/null
-    # claktory-speech builds its C++ engine with cmake.
-    [ "$4" != claktory-speech ] || apk add --no-cache cmake make >/dev/null
+    # claktory-speech builds its C++ engine with cmake, and factoryd libopus
+    # (previews/audio.rs).
+    case "$4" in claktory-speech | factoryd) apk add --no-cache cmake make >/dev/null ;; esac
     # ripgrep on musl links jemalloc (its own choice of allocator there), built with make.
     [ "$4" != rg ] || apk add --no-cache make >/dev/null
     rustup target add "$3" >/dev/null 2>&1

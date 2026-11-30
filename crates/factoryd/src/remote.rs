@@ -33,7 +33,7 @@
 //! can read it too, so it carries only Tool authority (`authority`).
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -268,6 +268,10 @@ pub struct Device {
     /// (RemoteAccess.allow_notices) until one dismisses it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_notice: bool,
+    /// The Windows app dismissed that notice: it's gone from the Windows
+    /// app's Needs you only (AllowNotice.dismissed_on_windows).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_notice_dismissed_on_windows: bool,
     /// It was just let in and the person's other devices haven't been
     /// alerted yet (`alert_allowed`): set where it's let in, taken once by
     /// the backend that tells them, even when another process (`factoryd
@@ -693,6 +697,30 @@ fn allowed_before(device: &mut Device, now: i64) {
 fn devices_lock() -> std::sync::MutexGuard<'static, ()> {
     static DEVICES: Mutex<()> = Mutex::new(());
     lock(&DEVICES)
+}
+
+/// Who dismisses a notice about a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dismisser {
+    /// One of the person's devices, or this computer's own app.
+    Person,
+    /// The Windows app, whose token any program of the person's on Windows
+    /// can read: what it dismisses leaves its own Needs you only, so nothing
+    /// there can hide from the person's other devices that a device got in.
+    WindowsApp,
+}
+
+/// Dismisses `id`'s Allow notice for `by`: whether anything changed.
+fn dismiss_notice(devices: &mut [Device], id: &str, by: Dismisser) -> bool {
+    let Some(device) = devices.iter_mut().find(|device| device.id == id && device.allow_notice) else { return false };
+    match by {
+        Dismisser::Person => {
+            device.allow_notice = false;
+            device.allow_notice_dismissed_on_windows = false;
+            true
+        }
+        Dismisser::WindowsApp => !std::mem::replace(&mut device.allow_notice_dismissed_on_windows, true),
+    }
 }
 
 fn save_devices(home: &Home, devices: &[Device]) -> Result<(), RemoteError> {
@@ -1464,6 +1492,8 @@ pub(crate) struct State {
     next_link: AtomicU64,
     /// The endpoint devices on other machines reach, while remote access is on.
     endpoint: Mutex<Option<Endpoint>>,
+    #[cfg(feature = "test-hooks")]
+    loopback_only: bool,
     tunnel: tokio::sync::Mutex<Tunnel>,
     /// How long making a code waits for the relay; tests make it shorter.
     online_wait: Mutex<Option<Duration>>,
@@ -2068,8 +2098,12 @@ pub(crate) enum Pairing {
 impl State {
     /// Knows Factory's endpoint id from the start, so clients see it with
     /// the first Workspace rather than in a change just after.
-    pub(crate) fn new(home: &Home) -> State {
-        let state = State::default();
+    pub(crate) fn new(home: &Home, #[cfg(feature = "test-hooks")] loopback_only: bool) -> State {
+        let state = State {
+            #[cfg(feature = "test-hooks")]
+            loopback_only,
+            ..State::default()
+        };
         if let Err(error) = record_allowed_before(home) {
             tracing::warn!(%error, "could not record which devices were allowed before Allows were recorded");
         }
@@ -3214,6 +3248,7 @@ impl Factory {
                 allowed_by_device_id: device.allowed_by_device.clone(),
                 allowed_by_name: device.allowed_by_name.clone(),
                 allowed_ms: device.allowed_ms.unwrap_or_default(),
+                dismissed_on_windows: device.allow_notice_dismissed_on_windows,
             })
             .collect();
         allow_notices.sort_by_key(|notice| notice.allowed_ms);
@@ -3332,13 +3367,16 @@ impl Factory {
     }
 
     /// DismissAllowNotice: the notice of a device's Allow leaves Needs you
-    /// on every device (#527 S3). One already gone is no error.
-    pub async fn dismiss_allow_notice(&self, id: &str) -> Result<(), RequestError> {
+    /// on every device, or only on the Windows app when it's the
+    /// one that dismissed it (`dismiss_notice`). One already gone is no
+    /// error.
+    pub async fn dismiss_allow_notice(&self, id: &str, by: Dismisser) -> Result<(), RequestError> {
         {
             let _changing = devices_lock();
             let mut devices = devices(&self.home).map_err(|error| RequestError::Remote(error.to_string()))?;
-            let Some(device) = devices.iter_mut().find(|device| device.id == id && device.allow_notice) else { return Ok(()) };
-            device.allow_notice = false;
+            if !dismiss_notice(&mut devices, id, by) {
+                return Ok(());
+            }
             save_devices(&self.home, &devices).map_err(|error| RequestError::Remote(error.to_string()))?;
         }
         self.refresh_remote();
@@ -3538,6 +3576,13 @@ impl Factory {
     /// The endpoint other machines reach, while remote access is on.
     pub(crate) fn remote_endpoint(&self) -> Option<Endpoint> {
         lock(&self.remote.endpoint).clone()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn remote_bound_loopback_for_tests(&self) -> Option<bool> {
+        let bound = self.remote_endpoint()?.bound_sockets();
+        Some(bound.iter().any(|addr| addr.is_ipv4()) && bound.iter().all(|addr| addr.ip().is_loopback()))
     }
 
     /// Keeps the token of an agent's pairing in memory while its code waits.
@@ -4147,7 +4192,11 @@ async fn bind(
         // only cancel. The relays are outbound connections, which never
         // prompt; direct paths aren't tried there.
         let direct = wanted.on && !cfg!(windows);
-        let ip: IpAddr = if direct { Ipv4Addr::UNSPECIFIED.into() } else { Ipv4Addr::LOCALHOST.into() };
+        #[cfg(feature = "test-hooks")]
+        let loopback_test = wanted.on && factory.remote.loopback_only;
+        #[cfg(not(feature = "test-hooks"))]
+        let loopback_test = false;
+        let ip = if direct && !loopback_test { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST };
         let mut builder = builder
             .secret_key(key.clone())
             .alpns(vec![
@@ -4163,12 +4212,12 @@ async fn bind(
             .relay_mode(relay_mode)
             .transport_config(transport())
             .clear_ip_transports()
-            .bind_addr(SocketAddr::new(ip, port))
+            .bind_addr(SocketAddr::from((ip, port)))
             .map_err(|error| failed(&error))?;
-        if direct {
+        if direct || loopback_test {
             let optional = BindOpts::default().set_is_required(false);
-            builder =
-                builder.bind_addr_with_opts(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)), optional).map_err(|error| failed(&error))?;
+            let ip = if loopback_test { Ipv6Addr::LOCALHOST } else { Ipv6Addr::UNSPECIFIED };
+            builder = builder.bind_addr_with_opts(SocketAddr::from((ip, 0)), optional).map_err(|error| failed(&error))?;
         }
         Ok(builder)
     };
@@ -4528,6 +4577,54 @@ where
 mod tests {
     use super::*;
 
+    #[cfg(feature = "test-hooks")]
+    #[tokio::test]
+    async fn an_opt_in_remote_tunnel_binds_only_loopback_sockets() {
+        use crate::config::{Config, RemoteConfig};
+        use factory_agent::credentials::FileCredentialStore;
+        use factory_agent::providers::models::Registry;
+
+        struct TempHome(PathBuf);
+        impl Drop for TempHome {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let path = std::env::temp_dir().join(format!("factoryd-loopback-hook-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let root = TempHome(path);
+        let home = Home::new(root.0.clone());
+        let mut config = Config::default();
+        config.org.enabled = true;
+        config.account.enabled = false;
+        config.account.service = "http://127.0.0.1:9".into();
+        config.remote = Some(RemoteConfig {
+            relays: vec!["http://127.0.0.1:9/".into()],
+            lookup: claktory_lookup::Lookup::None,
+            ..Default::default()
+        });
+        std::fs::write(home.config_path(), config.to_json(home.root()).unwrap()).unwrap();
+        let models = Registry::with_providers(FileCredentialStore::new(home.auth_path()), Arc::new(|_| None), Vec::new());
+        let factory = Factory::open_with_loopback_tunnel_for_tests(home, Arc::new(models)).await.unwrap();
+        crate::feed::found_for_tests(&factory).unwrap();
+        let endpoint = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(endpoint) = factory.remote_endpoint() {
+                    break endpoint;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the organization's remote endpoint starts");
+        let bound = endpoint.bound_sockets();
+        drop(endpoint);
+        factory.close_tunnel(Duration::from_secs(2)).await;
+        drop(factory);
+        assert!(bound.iter().any(|addr| addr.is_ipv4()), "expected an IPv4 socket, got {bound:?}");
+        assert!(bound.iter().all(|addr| addr.ip().is_loopback()), "fixture bound a non-loopback socket: {bound:?}");
+    }
+
     /// A peer is known from where its connection travels now, or, while
     /// iroh has noted no path yet, from where its handshake came: a device
     /// on this computer is this computer's, never another relay's.
@@ -4795,6 +4892,21 @@ mod tests {
         let Admission::Pending(index) = admission else { panic!("waits to be allowed once the window is over") };
         assert_eq!(devices[index].pending_endpoint_id, "mac");
         assert!(devices.iter().all(|device| device.id != "old-mac"), "the lapsed slot went");
+    }
+
+    #[test]
+    fn an_allow_notice_dismissed_on_the_windows_app_stays_for_the_persons_other_devices() {
+        let noticed = Device { id: "tablet".into(), allow_notice: true, ..Default::default() };
+        let mut devices = vec![noticed.clone()];
+        assert!(dismiss_notice(&mut devices, "tablet", Dismisser::WindowsApp));
+        assert!(devices[0].allow_notice && devices[0].allow_notice_dismissed_on_windows, "gone from the Windows app only");
+        assert!(!dismiss_notice(&mut devices, "tablet", Dismisser::WindowsApp), "dismissed there already");
+        assert!(dismiss_notice(&mut devices, "tablet", Dismisser::Person));
+        assert!(!devices[0].allow_notice && !devices[0].allow_notice_dismissed_on_windows, "gone everywhere");
+        assert!(!dismiss_notice(&mut devices, "tablet", Dismisser::Person), "gone already");
+        let mut devices = vec![noticed];
+        assert!(dismiss_notice(&mut devices, "tablet", Dismisser::Person), "the person's device needs no Windows dismissal first");
+        assert!(!devices[0].allow_notice);
     }
 
     #[test]

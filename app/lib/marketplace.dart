@@ -10,6 +10,7 @@ import 'pane_chrome.dart';
 import 'protocol/factory/v1/factory.pb.dart';
 import 'scope.dart';
 import 'selection.dart';
+import 'windows_caption.dart' show CaptionGap;
 
 /// What can be added to Factory, by kind. Replaces the agent view until
 /// closed with Done or Esc.
@@ -163,55 +164,58 @@ class _MarketplaceViewState extends State<MarketplaceView> {
                   decoration: BoxDecoration(
                     border: Border(bottom: BorderSide(color: palette.hairline)),
                   ),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        // What Done leaves: the title in at most a third,
-                        // cut short at the largest text in a narrow window,
-                        // and the tabs in the rest.
-                        child: LayoutBuilder(
-                          builder: (context, constraints) => Row(
-                            children: [
-                              // A phone has room for the tabs alone.
-                              if (!isPhoneLayout(context) && !inPane) ...[
-                                ConstrainedBox(
-                                  constraints: BoxConstraints(
-                                    maxWidth: constraints.maxWidth / 3,
+                  child: CaptionGap(
+                    child: Row(
+                      children: [
+                        Expanded(
+                          // What Done leaves: the title in at most a third,
+                          // cut short at the largest text in a narrow window,
+                          // and the tabs in the rest.
+                          child: LayoutBuilder(
+                            builder: (context, constraints) => Row(
+                              children: [
+                                // A phone has room for the tabs alone.
+                                if (!isPhoneLayout(context) && !inPane) ...[
+                                  ConstrainedBox(
+                                    constraints: BoxConstraints(
+                                      maxWidth: constraints.maxWidth / 3,
+                                    ),
+                                    child: Text(
+                                      'Marketplace',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TypeScale.of(context).label
+                                          .copyWith(
+                                            color: palette.text,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                    ),
                                   ),
-                                  child: Text(
-                                    'Marketplace',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TypeScale.of(context).label.copyWith(
-                                      color: palette.text,
-                                      fontWeight: FontWeight.w600,
+                                  const SizedBox(width: Space.xl),
+                                ],
+                                Expanded(
+                                  child: SingleChildScrollView(
+                                    scrollDirection: Axis.horizontal,
+                                    child: Row(
+                                      children: [
+                                        for (final kind in kinds)
+                                          _Tab(
+                                            title: kind.title,
+                                            selected: kind == shown,
+                                            onTap: () =>
+                                                setState(() => _kind = kind),
+                                          ),
+                                      ],
                                     ),
                                   ),
                                 ),
-                                const SizedBox(width: Space.xl),
                               ],
-                              Expanded(
-                                child: SingleChildScrollView(
-                                  scrollDirection: Axis.horizontal,
-                                  child: Row(
-                                    children: [
-                                      for (final kind in kinds)
-                                        _Tab(
-                                          title: kind.title,
-                                          selected: kind == shown,
-                                          onTap: () =>
-                                              setState(() => _kind = kind),
-                                        ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ],
+                            ),
                           ),
                         ),
-                      ),
-                      if (!inPane) Button(label: 'Done', onPressed: close),
-                    ],
+                        if (!inPane) Button(label: 'Done', onPressed: close),
+                      ],
+                    ),
                   ),
                 ),
               ),

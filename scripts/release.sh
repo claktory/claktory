@@ -29,6 +29,10 @@
 #                              commit (its `source`), replacing it: for a fix
 #                              in how releases are built, before anyone has
 #                              installed it.
+#   --source COMMIT            the real release from COMMIT, already on main,
+#                              instead of this checkout's commit: the freeze's
+#                              stamp once landings have reopened. Its own
+#                              changelog names the version, as above.
 #   --no-channel               a real release without an update channel
 #                              (FACTORY_UPDATE_URL): refused without it, since
 #                              a Claktory that installs one never hears of
@@ -59,8 +63,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 source "$ROOT/scripts/lib.sh"
 
-usage() { echo "usage: scripts/release.sh [--dev | [--out DIR] [--adhoc] [--rebuild] [--no-channel] | --from-service NAME [--out DIR]]" >&2; exit 2; }
-RELEASES="$HOME/.factory/releases"; APP_NAME="Factory.app"; DEFINES=(); ADHOC=false; REBUILD=false; NO_CHANNEL=false
+usage() { echo "usage: scripts/release.sh [--dev | [--out DIR] [--adhoc] [--rebuild | --source COMMIT] [--no-channel] | --from-service NAME [--out DIR]]" >&2; exit 2; }
+RELEASES="$HOME/.factory/releases"; APP_NAME="Factory.app"; DEFINES=(); ADHOC=false; REBUILD=false; NO_CHANNEL=false; SOURCE_ARG=""
 SERVICE_BUILD=false FROM_SERVICE=""
 while (($#)); do
   case "$1" in
@@ -75,12 +79,14 @@ while (($#)); do
       ;;
     --adhoc) ADHOC=true; shift ;;
     --rebuild) REBUILD=true; shift ;;
+    --source) [[ -n "${2:-}" ]] || usage; SOURCE_ARG="$2"; shift 2 ;;
     --no-channel) NO_CHANNEL=true; shift ;;
     --build-service) SERVICE_BUILD=true; shift ;;
     --from-service) [[ -n "${2:-}" ]] || usage; FROM_SERVICE="$2"; shift 2 ;;
     *) usage ;;
   esac
 done
+if [[ -n "$SOURCE_ARG" ]] && { [[ "$APP_NAME" != Factory.app ]] || $REBUILD || $SERVICE_BUILD || [[ -n "$FROM_SERVICE" ]]; }; then usage; fi
 if [[ -n "$FROM_SERVICE" ]]; then
   { [[ "$APP_NAME" == Factory.app ]] && ! $ADHOC && ! $REBUILD && ! $NO_CHANNEL && ! $SERVICE_BUILD; } || usage
   exec "$ROOT/scripts/release-from-service.sh" "$FROM_SERVICE" "$RELEASES"
@@ -162,6 +168,9 @@ elif [[ "$APP_NAME" == "Factory.app" ]]; then
       FACTORY_UPDATE_URL="$(cat "$RELEASES/$FACTORY_VERSION/update-url" 2>/dev/null || true)"
       if [[ -n "$FACTORY_UPDATE_URL" ]]; then export FACTORY_UPDATE_URL; else unset FACTORY_UPDATE_URL; fi
     fi
+  elif [[ -n "$SOURCE_ARG" ]]; then
+    SOURCE="$(git -C "$ROOT" rev-parse --verify --quiet "$SOURCE_ARG^{commit}")" || { echo "--source $SOURCE_ARG isn't a commit here" >&2; exit 1; }
+    git -C "$ROOT" merge-base --is-ancestor "$SOURCE" main || { echo "--source $SOURCE_ARG isn't on main; a release is built from main's commits only" >&2; exit 1; }
   else
     SOURCE="$(git -C "$ROOT" rev-parse HEAD)"
     if [[ "$RELEASES" == "$HOME/.factory/releases" && "$SOURCE" != "$(git -C "$ROOT" rev-parse main)" ]]; then

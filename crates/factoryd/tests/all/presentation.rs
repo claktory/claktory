@@ -66,7 +66,7 @@ async fn each_device_keeps_where_it_was_reading_for_itself() {
     assert!(matches!(ipad.request(set("writer", "paper", places, Some(true))).await.body, Body::Ack(_)));
     let shown = heard(&mut window, |shown| !shown.agents.is_empty()).await;
     let writer = v1::AgentPresentation { agent_id: "writer".into(), focused_leaf_id: "paper".into(), places: vec![place("paper", 3)] };
-    assert_eq!(shown, v1::Presentation { agents: vec![writer.clone()], sidebar_hidden: true });
+    assert_eq!(shown, v1::Presentation { agents: vec![writer.clone()], sidebar_hidden: true, checklist_team: vec![] });
     // A pane it doesn't have isn't focused; the sidebar alone can change.
     assert!(matches!(ipad.request(set("editor", "paper", vec![], None)).await.body, Body::Ack(_)));
     assert!(matches!(ipad.request(set("", "", vec![], Some(false))).await.body, Body::Ack(_)));
@@ -89,7 +89,7 @@ async fn each_device_keeps_where_it_was_reading_for_itself() {
     // A new connection of this device hears it after its Welcome.
     let (mut again, _, _) = Client::connect(addr).await;
     let shown = heard(&mut again, |_| true).await;
-    assert_eq!(shown, v1::Presentation { agents: vec![writer.clone()], sidebar_hidden: false });
+    assert_eq!(shown, v1::Presentation { agents: vec![writer.clone()], sidebar_hidden: false, checklist_team: vec![] });
 
     // Another device's record stays its own, and goes when it's unpaired.
     let (_, laptop) = factoryd::remote::pair(&home(&dir), "Laptop").expect("paired");

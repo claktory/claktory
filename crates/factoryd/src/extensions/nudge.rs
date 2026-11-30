@@ -546,7 +546,7 @@ fn sweep_once(factory: &Arc<Factory>) -> rusqlite::Result<()> {
         let blocked = Query { agent: &agent, statuses: Some(vec![Status::Blocked]), with_log: true, ..Query::default() };
         let (items, _) = checklist::query(&factory.store, &blocked)?;
         for item in items {
-            if item.blocked_on.is_empty() && looks_person_blocked(&item.blocked_note, &person) {
+            if item.blocked_on.is_empty() && looks_person_blocked(&item.note, &person) {
                 rows.push((agent.clone(), item.owner.clone(), item.id, item.text.clone()));
             }
         }

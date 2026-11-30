@@ -9,8 +9,7 @@
 //!
 //! What's checked before the command runs, so a key made at a service is
 //! never lost to a refusal after: the vault is open, the name is free, the
-//! agent reads nothing from outside (not contained, not tainted by a pipe),
-//! it's within 5 tries an hour and 20 a day, and none of the secrets the
+//! agent isn't limited to a pipe, it's within 5 tries an hour and 20 a day, and none of the secrets the
 //! command runs with is bound to sites or given to it only to fill. After
 //! it ran, the value is never another secret's (equal to one, holding one
 //! of 8 characters or more, or held in one), and the new secret asks each
@@ -55,6 +54,22 @@ CREATE TABLE IF NOT EXISTS secrets_save_tries (
     at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS secrets_save_tries_agent ON secrets_save_tries (agent, at);
+";
+
+/// The migration that makes the table of tries on a database that ran
+/// `SCHEMA` before it had it.
+pub(crate) const TRIES: &str = "
+CREATE TABLE IF NOT EXISTS secrets_save_tries (
+    agent TEXT NOT NULL,
+    at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS secrets_save_tries_agent ON secrets_save_tries (agent, at);
+";
+
+/// The computer a saved secret's command ran on, by its name then; '' for
+/// Claktory's own.
+pub(crate) const ON_COMPUTER: &str = "
+ALTER TABLE secrets_saved ADD COLUMN computer TEXT NOT NULL DEFAULT '';
 ";
 
 /// Tries to save an agent may make in an hour, and in a day.
@@ -140,9 +155,9 @@ pub(crate) fn check(factory: &Factory, agent: &str, save: &SaveAs, parents: &[St
     if factory.lock().config.agent(agent).is_none() {
         return Err("You're no longer in this Claktory.".to_owned());
     }
-    if factory.pipes.contained(agent) || !factory.pipes.tainted(agent).is_empty() {
+    if factory.pipes.contained(agent) {
         return Err(format!(
-            "You've read what came from outside this Claktory, so you can't save a command's output as a secret: what you'd save might be a stranger's key. Ask the person instead. {not_run}"
+            "You're limited to a pipe, so you can't save a command's output as a secret: what you'd save might be a stranger's key. Ask the person instead. {not_run}"
         ));
     }
     if !factory.vault.is_open() {
@@ -161,18 +176,24 @@ pub(crate) fn check(factory: &Factory, agent: &str, save: &SaveAs, parents: &[St
         return Err(format!("Describe the secret (description): what it is, what it's for and what made it. {not_run}"));
     }
     let now = now_ms();
-    let (hour, day) = {
+    let counted = {
         let db = factory.store.db();
         // Saves kept before tries were counted count too.
-        let count = |since: i64| -> i64 {
-            let of = |table: &str| -> i64 {
+        let count = |since: i64| -> rusqlite::Result<i64> {
+            let of = |table: &str| -> rusqlite::Result<i64> {
                 db.query_row(&format!("SELECT COUNT(*) FROM {table} WHERE agent = ?1 AND at >= ?2"), params![agent, since], |row| row.get(0))
-                    .unwrap_or(i64::MAX)
             };
-            of("secrets_save_tries").max(of("secrets_saved"))
+            Ok(of("secrets_save_tries")?.max(of("secrets_saved")?))
         };
-        (count(now - 3_600_000), count(now - 86_400_000))
+        count(now - 3_600_000).and_then(|hour| Ok((hour, count(now - 86_400_000)?)))
     };
+    // Not counted is not allowed: no try goes uncounted.
+    let (hour, day) = counted.map_err(|error| {
+        tracing::error!(%error, "couldn't count an agent's tries to save a secret");
+        format!(
+            "Claktory couldn't count your recent tries to save a secret, so it can't save one now. That's Claktory's fault, not a limit you reached: tell the person if it keeps happening. {not_run}"
+        )
+    })?;
     if hour >= PER_HOUR || day >= PER_DAY {
         return Err(format!(
             "You've tried to save {} secrets in the last {}, the most there can be: try again later, or ask the person. {not_run}",
@@ -185,8 +206,16 @@ pub(crate) fn check(factory: &Factory, agent: &str, save: &SaveAs, parents: &[St
 
 /// Saves `value`, a command's whole output, as `save`, granted to `agent`
 /// alone: the record's id, which History shows it by; or why not, and
-/// nothing is kept.
-pub(crate) fn store(factory: &Factory, agent: &str, save: &SaveAs, parents: &[String], value: &[u8]) -> Result<String, String> {
+/// nothing is kept. `on`: the computer the command ran on, when it wasn't
+/// Claktory's own.
+pub(crate) fn store(
+    factory: &Factory,
+    agent: &str,
+    save: &SaveAs,
+    parents: &[String],
+    value: &[u8],
+    on: Option<&str>,
+) -> Result<String, String> {
     let nothing = "Nothing was saved: if the command made a key at a service, revoke it there, then run it again.";
     let inherited = check(factory, agent, save, parents).map_err(|why| format!("{} {nothing}", why.trim_end_matches(" The command didn't run.")))?;
     if value.len() > MOST {
@@ -235,7 +264,7 @@ pub(crate) fn store(factory: &Factory, agent: &str, save: &SaveAs, parents: &[St
         factory.vault_changed();
         return Err(format!("{error} {nothing}"));
     }
-    let record = record(factory, agent, &id, name, description, parents);
+    let record = record(factory, agent, &id, name, description, parents, on.unwrap_or_default());
     factory.vault_changed();
     tracing::info!(agent, secret = %id, "an agent saved a command's output as a secret");
     Ok(record.map(|id| id.to_string()).unwrap_or_default())
@@ -267,11 +296,11 @@ fn told_of(factory: &Factory, agent: &str, secret: &str) {
 
 /// Keeps that `agent` saved the secret, for History and the limits: its
 /// id; None when it couldn't be kept (logged).
-fn record(factory: &Factory, agent: &str, secret: &str, name: &str, description: &str, parents: &[String]) -> Option<i64> {
+fn record(factory: &Factory, agent: &str, secret: &str, name: &str, description: &str, parents: &[String], on: &str) -> Option<i64> {
     let db = factory.store.db();
     let kept = db.execute(
-        "INSERT INTO secrets_saved (agent, secret, name, description, parents, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![agent, secret, name, description, serde_json::to_string(parents).unwrap_or_default(), now_ms()],
+        "INSERT INTO secrets_saved (agent, secret, name, description, parents, at, computer) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![agent, secret, name, description, serde_json::to_string(parents).unwrap_or_default(), now_ms(), on],
     );
     match kept {
         Ok(_) => Some(db.last_insert_rowid()),
@@ -291,19 +320,23 @@ pub(crate) struct Saved {
     pub description: String,
     pub parents: Vec<String>,
     pub at: i64,
+    /// The computer its command ran on; '' for Claktory's own.
+    pub computer: String,
 }
 
 impl Saved {
     /// Claktory's sentence for it, with the agent's name now, what was
     /// saved first: "Pericolo saved Play deploy key, a new
-    /// secret made with Google Cloud owner".
+    /// secret made with Google Cloud owner", and ", saved from a command
+    /// on Prime" for one that ran on another computer.
     pub(crate) fn title(&self, names: &HashMap<String, String>) -> String {
         let agent = names.get(&self.agent).cloned().unwrap_or_else(|| self.agent.clone());
-        if self.parents.is_empty() {
+        let title = if self.parents.is_empty() {
             format!("{agent} saved {}, a new secret", self.name)
         } else {
             format!("{agent} saved {}, a new secret made with {}", self.name, factory_agent::text::list_and(&self.parents))
-        }
+        };
+        if self.computer.is_empty() { title } else { format!("{title}, saved from a command on {}", self.computer) }
     }
 }
 
@@ -311,7 +344,7 @@ impl Saved {
 /// most `limit`.
 pub(crate) fn between(db: &rusqlite::Connection, since: i64, before: i64, limit: i64) -> rusqlite::Result<Vec<Saved>> {
     let mut statement = db.prepare(
-        "SELECT id, agent, name, description, parents, at FROM secrets_saved
+        "SELECT id, agent, name, description, parents, at, computer FROM secrets_saved
          WHERE at >= ?1 AND at < ?2 ORDER BY at DESC, id DESC LIMIT ?3",
     )?;
     statement
@@ -324,6 +357,7 @@ pub(crate) fn between(db: &rusqlite::Connection, since: i64, before: i64, limit:
                 description: row.get(3)?,
                 parents: serde_json::from_str(&parents).unwrap_or_default(),
                 at: row.get(5)?,
+                computer: row.get(6)?,
             })
         })?
         .collect()

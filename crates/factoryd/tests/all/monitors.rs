@@ -445,10 +445,10 @@ fn factory_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64
 }
 
-/// A monitor set by an agent that read a pipe, or a web page, marks no one
-/// when it fires (#346): only reading a web page marks, and only its reader.
+/// A monitor set by an agent that read a pipe fires for its target like
+/// any other.
 #[tokio::test]
-async fn a_monitor_set_by_a_reader_marks_its_target_with_nothing() {
+async fn a_monitor_set_by_a_pipe_reader_fires_for_its_target() {
     use factoryd::pipe_link::{Incoming, Via};
     use factoryd::pipes;
     let (_dir, factory, mut client, mut view) = setup().await;
@@ -464,14 +464,11 @@ async fn a_monitor_set_by_a_reader_marks_its_target_with_nothing() {
     };
     pipes::receive_for_test(&factory, &pipe, message).expect("received");
     view.follow(&mut client, |view| idle(view, "lead")).await;
-    pipes::taint_for_test(&factory, "lead", "browser:https://example.com");
     let add = r#"{"monitors":[{"name":"standup","prompt":"Post your status.","when":{"every":"1h"},"agent":"worker"}]}"#;
     call(&mut client, &mut view, "lead", "monitors_add", add).await;
     apply_request(&mut client, &mut view, select("worker")).await;
     factory.advance_monitor_clock(Duration::from_secs(3600));
     view.follow(&mut client, |view| fires(view).len() == 1).await;
-    assert_eq!(pipes::taint_of_for_test(&factory, "worker"), "{}");
-    assert!(view.agent("worker").tainted_by_pipes.is_empty());
 }
 
 /// The Monitors overview (friend bug #10): every agent's monitors in one
@@ -641,7 +638,7 @@ async fn a_check_gets_the_secrets_it_names_with_their_values_hidden_and_files_re
 
 #[tokio::test]
 async fn a_check_can_name_only_its_own_agents_secrets_never_ones_that_ask_each_time() {
-    let (_dir, factory, mut client, mut view) = setup().await;
+    let (_dir, _factory, mut client, mut view) = setup().await;
     export_secret(&mut client, &mut view, "lead").await;
     let check = |secrets: serde_json::Value| serde_json::json!({"check": "true", "secrets": secrets});
     // Not granted to it, or not in the vault: as bash says.
@@ -672,10 +669,6 @@ async fn a_check_can_name_only_its_own_agents_secrets_never_ones_that_ask_each_t
     // Only a check takes secrets.
     let refused = call(&mut client, &mut view, "lead", "monitors_add", &add("x", serde_json::json!({"watch": "tail -F log", "secrets": ["Export"]}))).await;
     assert!(refused.starts_with("secrets works only with check"), "{refused}");
-    // An agent that has read a web page: its secrets need the person for each command.
-    factoryd::pipes::taint_for_test(&factory, "lead", "browser:https://example.com");
-    let refused = call(&mut client, &mut view, "lead", "monitors_add", &add("x", check(serde_json::json!(["Export"])))).await;
-    assert!(refused.starts_with("You've read a page on https://example.com, so each command with a secret needs the person's approval"), "{refused}");
     assert_eq!(call(&mut client, &mut view, "lead", "monitors_list", "{}").await.lines().filter(|line| line.starts_with('m')).count(), 0);
 }
 
@@ -713,12 +706,10 @@ async fn a_check_whose_secret_is_taken_back_stops_and_shows_nothing_until_then()
     assert!(!stopped.contains("0123456789"), "{stopped}");
 }
 
-/// Fugo 28177: the files a check runs can change after it's set, so while
-/// its agent has read a web page, or is contained, its check is held: not
-/// run, nothing logged, one notice, no failure counted; it carries on once
-/// that ends.
+/// While its agent is contained, a check with secrets is held: not run,
+/// one notice, no failure counted; it carries on once that ends.
 #[tokio::test]
-async fn a_check_with_secrets_is_held_while_its_agent_has_read_a_page_or_is_contained() {
+async fn a_check_with_secrets_is_held_while_its_agent_is_contained() {
     let (dir, factory, mut client, mut view) = setup().await;
     export_secret(&mut client, &mut view, "lead").await;
     let marker = dir.join("site").join("ran");
@@ -735,39 +726,8 @@ async fn a_check_with_secrets_is_held_while_its_agent_has_read_a_page_or_is_cont
         settle(&mut client, &mut view, 100).await;
     }
     std::fs::remove_file(&marker).expect("it ran");
-    let logged = used(&view);
 
-    // Tainted: held, with one notice, past the hour its use would be logged again.
-    factoryd::pipes::taint_for_test(&factory, "lead", "browser:https://example.com");
-    factory.advance_monitor_clock(Duration::from_secs(2 * 3600));
-    view.follow(&mut client, |view| !fires(view).is_empty() && idle(view, "lead")).await;
-    let notice = fires(&view)[0].text.clone();
-    assert_eq!(
-        notice,
-        "Monitor m1 \"collect\" is held: you've read a page on https://example.com, so it doesn't run with its secrets until your conversation is cleared. Then it carries on by itself."
-    );
-    for _ in 0..6 {
-        factory.advance_monitor_clock(Duration::from_secs(30));
-        settle(&mut client, &mut view, 200).await;
-    }
-    assert!(!marker.exists(), "not run while held");
-    assert_eq!(fires(&view).len(), 1, "told once, and never stopped");
-    assert_eq!(used(&view), logged, "nothing logged");
-
-    // Cleared: it runs again by itself.
-    let clear = v1::RunCommand { agent_id: "lead".into(), name: "clear".into(), args: String::new() };
-    apply_request(&mut client, &mut view, client_message::Body::RunCommand(clear)).await;
-    for _ in 0..50 {
-        if marker.exists() {
-            break;
-        }
-        factory.advance_monitor_clock(Duration::from_secs(30));
-        settle(&mut client, &mut view, 100).await;
-    }
-    assert!(marker.exists(), "it carried on");
-    std::fs::remove_file(&marker).expect("ran");
-
-    // Made a curator (contained): held too, until that's lifted.
+    // Made a curator (contained): held, until that's lifted.
     factoryd::pipes::make_curator_for_test(&factory, "lead", false).await.expect("a curator");
     view.follow(&mut client, |view| fires(view).iter().any(|fire| fire.text.contains("limited to a pipe's work"))).await;
     let held = fires(&view).into_iter().find(|fire| fire.text.contains("limited to a pipe's work")).expect("a notice").text;
@@ -918,7 +878,7 @@ async fn an_admin_or_the_person_cancels_an_archived_agents_monitors_and_nothing_
     let rivet = v1::UpdateAgent { agent_id: "rivet".into(), model: Some(crate::common::MODEL.into()), effort: Some("off".into()), ..Default::default() };
     apply_request(&mut client, &mut view, client_message::Body::UpdateAgent(rivet)).await;
     apply_request(&mut client, &mut view, create_agent("", "Ana", "")).await;
-    let archive = v1::UpdateProject { project_id: "site".into(), name: None, archived: Some(true), before_id: None, brief: None };
+    let archive = v1::UpdateProject { project_id: "site".into(), archived: Some(true), ..Default::default() };
     apply_request(&mut client, &mut view, client_message::Body::UpdateProject(archive)).await;
 
     // Rivet lists and cancels them; firing one is refused.

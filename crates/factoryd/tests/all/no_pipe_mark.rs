@@ -1,8 +1,9 @@
-//! Reading a pipe marks no one: an agent that read
-//! one messages, copies and sets monitors for others like any agent, and
-//! nothing it sends marks them. Only a web page read through browser
-//! control marks its reader, never anyone else. Marks kept from before are
-//! dropped once, at start, but a web page's.
+//! Reading what came from outside marks no one: not a pipe, a web page,
+//! an app's data or another agent's words. An agent that read a pipe
+//! messages, copies and sets monitors for others like any agent. Marks kept
+//! from before are dropped once, when Claktory is updated, with the secret
+//! approvals they alone were waiting on, and the agents they marked can do
+//! what any agent can again.
 
 use std::time::Duration;
 
@@ -13,10 +14,9 @@ use factoryd::pipes;
 
 /// Lea, the pipe's lead with Bo as her own lead, reads the pipe, then
 /// messages Bo, sends Max a quiet message with a copy to Bo, and sets Bo a
-/// monitor. No one is marked, Lea included, and the monitor's fire marks no
-/// one either.
+/// monitor, which fires for him.
 #[tokio::test]
-async fn a_pipe_reader_messages_copies_and_sets_monitors_and_marks_no_one() {
+async fn a_pipe_reader_messages_copies_and_sets_monitors() {
     let (_dir, factory, mut client, mut view, pipe) = setup(true).await;
     factory.set_monitor_tick(Duration::from_millis(20));
     apply_request(&mut client, &mut view, create_agent("site", "Max", "")).await;
@@ -45,17 +45,17 @@ async fn a_pipe_reader_messages_copies_and_sets_monitors_and_marks_no_one() {
             && idle(view, "bo")
     })
     .await;
-    for agent in ["lea", "bo", "max"] {
-        assert_eq!(pipes::taint_of_for_test(&factory, agent), "{}", "{agent}");
-        assert!(view.agent(agent).tainted_by_pipes.is_empty(), "{agent}");
-    }
 }
 
-/// A Claktory from when pipes marked agents: the marks pipes left are dropped at start,
-/// and so are the secret approvals they alone were waiting on; a web page's
-/// mark stays, and so does an approval its reader still needs.
+/// A Claktory from when reading marked agents: once updated, the marks
+/// are gone (a pipe's and a web page's), the secret approvals they were
+/// waiting on are withdrawn and their askers told, though they were kept
+/// naming no pipe, an approval an unmarked agent's secret that asks each
+/// time needs stays, the cards asked while marked stop saying so, and an
+/// agent that had read a web page asks the person to run a command like any
+/// other.
 #[tokio::test]
-async fn marks_from_pipes_are_dropped_at_start_and_a_web_pages_kept() {
+async fn marks_from_before_are_dropped_once_and_their_agents_unlimited() {
     let dir = temp_dir();
     {
         let (addr, _factory) = start(&dir).await;
@@ -63,45 +63,65 @@ async fn marks_from_pipes_are_dropped_at_start_and_a_web_pages_kept() {
         let mut view = View { workspace, ..View::default() };
         apply_request(&mut client, &mut view, create_agent("", "Lea", "")).await;
         apply_request(&mut client, &mut view, create_agent("", "Max", "")).await;
+        apply_request(&mut client, &mut view, create_agent("", "Cy", "")).await;
     }
-    {
-        let db = rusqlite::Connection::open(dir.join("home/factory.db")).expect("factory.db");
-        db.execute_batch(
-            "INSERT INTO pipe_taint (agent, pipe, via) VALUES ('lea', 'p7', NULL), ('max', 'p8', '[\"lea\"]'), ('max', 'browser:https://example.com', NULL);
-             INSERT INTO pipe_secret_approvals (agent, secrets, pipes, command, state, created) VALUES
-                 ('lea', '[\"AWS\"]', '[\"p7\"]', 'aws s3 ls', 'pending', 1),
-                 ('max', '[\"AWS\"]', '[\"p8\"]', 'aws s3 ls', 'pending', 2),
-                 ('lea', '[\"AWS\"]', '[]', 'aws s3 ls', 'pending', 3);",
-        )
-        .expect("rows from before");
-    }
-    let (_addr, factory) = start(&dir).await;
-    assert_eq!(pipes::taint_of_for_test(&factory, "lea"), "{}");
-    assert_eq!(pipes::taint_of_for_test(&factory, "max"), r#"{"browser:https://example.com":[]}"#);
-    let db = rusqlite::Connection::open(dir.join("home/factory.db")).expect("factory.db");
-    let rows: Vec<(String, String)> = db
-        .prepare("SELECT agent, pipe FROM pipe_taint ORDER BY agent, pipe")
-        .expect("prepare")
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-        .expect("query")
-        .collect::<Result<_, _>>()
-        .expect("rows");
-    assert_eq!(rows, [("max".to_owned(), "browser:https://example.com".to_owned())]);
-    let states: Vec<String> = db
+    let path = dir.join("home/factory.db");
+    let db = || rusqlite::Connection::open(&path).expect("factory.db");
+    // As the old code kept them: a marked agent's approval names no pipe,
+    // like one a secret that asks each time needs (Cy's); only approvals
+    // from before that named what was read.
+    db().execute_batch(
+        "CREATE TABLE errand_outside_read (agent TEXT PRIMARY KEY, what TEXT NOT NULL, since INTEGER NOT NULL);
+         CREATE TABLE pipe_taint (agent TEXT NOT NULL, pipe TEXT NOT NULL, via TEXT, PRIMARY KEY (agent, pipe));
+         INSERT INTO errand_outside_read VALUES ('max', 'a web page', 1);
+         INSERT INTO pipe_taint (agent, pipe, via) VALUES ('lea', 'browser:https://example.com', NULL);
+         INSERT INTO pipe_secret_approvals (agent, secrets, pipes, command, state, created) VALUES
+             ('lea', '[\"AWS\"]', '[]', 'aws s3 ls', 'pending', 1),
+             ('max', '[\"AWS\"]', '[]', 'aws s3 ls', 'pending', 2),
+             ('cy', '[\"AWS\"]', '[]', 'aws s3 ls', 'pending', 3),
+             ('cy', '[\"Old\"]', '[\"p7\"]', 'aws s3 ls', 'pending', 4);
+         INSERT INTO asks (agent, title, body, wants_text, created, state, answer, taint) VALUES
+             ('max', 'Deploy?', 'B', 0, 1, 'pending', '', '{\"browser:https://example.com\":[]}');",
+    )
+    .expect("a Claktory from before");
+    factoryd::errands::outside_read_gone_for_test(&path);
+
+    let (addr, _factory) = start(&dir).await;
+    let tables: i64 = db()
+        .query_row("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('pipe_taint', 'errand_outside_read')", [], |row| row.get(0))
+        .expect("tables");
+    assert_eq!(tables, 0, "the marks are gone");
+    let marked: i64 = db().query_row("SELECT COUNT(*) FROM asks WHERE taint IS NOT NULL", [], |row| row.get(0)).expect("asks");
+    assert_eq!(marked, 0, "no card says what was read");
+    let states: Vec<String> = db()
         .prepare("SELECT state FROM pipe_secret_approvals ORDER BY created")
         .expect("prepare")
         .query_map([], |row| row.get(0))
         .expect("query")
         .collect::<Result<_, _>>()
         .expect("states");
-    assert_eq!(states, ["expired", "pending", "pending"], "Lea's pipe approval retired; Max still read a page; an ask-each-time one stays");
-    // Lea was told she'd hear when the person decided: she hears it's gone.
-    let told: Vec<(String, String)> = db
+    assert_eq!(states, ["expired", "expired", "pending", "expired"], "the marks' approvals withdrawn; an ask-each-time one stays");
+    let told: Vec<(String, String)> = db()
         .prepare("SELECT agent, summary FROM messages WHERE summary LIKE 'Your request to use%' ORDER BY id")
         .expect("prepare")
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
         .expect("query")
         .collect::<Result<_, _>>()
         .expect("told");
-    assert_eq!(told, [("lea".to_owned(), "Your request to use AWS was withdrawn".to_owned())]);
+    assert_eq!(
+        told,
+        [
+            ("lea".to_owned(), "Your request to use AWS was withdrawn".to_owned()),
+            ("max".to_owned(), "Your request to use AWS was withdrawn".to_owned()),
+            ("cy".to_owned(), "Your request to use Old was withdrawn".to_owned())
+        ]
+    );
+    let text: String =
+        db().query_row("SELECT text FROM messages WHERE summary LIKE 'Your request to use%' LIMIT 1", [], |row| row.get(0)).expect("text");
+    assert!(text.contains("no longer needs the person's approval each time you use a secret, so the person won't decide on it"), "{text}");
+
+    let (mut client, workspace, _) = Client::connect(addr).await;
+    let mut view = View { workspace, ..View::default() };
+    let asked = call(&mut client, &mut view, "max", "ask_person", r#"{"title": "Restart", "body": "B", "command": "ls"}"#).await;
+    assert!(asked.starts_with("Asked"), "{asked}");
 }

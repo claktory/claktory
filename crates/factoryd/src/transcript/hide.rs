@@ -29,7 +29,13 @@ impl Transcript {
 
 /// Hides `hide`'s values in what `entry` shows; whether any was there.
 pub(crate) fn hide_entry(hide: &Redactor, entry: &mut Entry) -> bool {
-    let texts: Vec<&mut String> = match &mut entry.kind {
+    hide_kind(hide, &mut entry.kind)
+}
+
+/// Hides `hide`'s values in what an entry of `kind` shows; whether any was
+/// there.
+pub(crate) fn hide_kind(hide: &Redactor, kind: &mut Option<Kind>) -> bool {
+    let texts: Vec<&mut String> = match kind {
         Some(Kind::User(user)) => vec![&mut user.text, &mut user.typed, &mut user.heard],
         Some(Kind::Assistant(text)) => vec![&mut text.text],
         Some(Kind::Thinking(thinking)) => vec![&mut thinking.text],
@@ -37,6 +43,14 @@ pub(crate) fn hide_entry(hide: &Redactor, entry: &mut Entry) -> bool {
         Some(Kind::Compaction(compaction)) => vec![&mut compaction.summary],
         Some(Kind::Notice(notice)) => vec![&mut notice.text],
         Some(Kind::Event(event)) => vec![&mut event.summary, &mut event.text],
+        // A card: the agent's words, and an Execute card's output.
+        Some(Kind::AskPerson(ask)) => {
+            let mut texts = vec![&mut ask.title, &mut ask.body];
+            if let Some(run) = ask.command.as_mut().and_then(|command| command.run.as_mut()) {
+                texts.push(&mut run.output);
+            }
+            texts
+        }
         _ => Vec::new(),
     };
     texts.into_iter().fold(false, |hid, text| hide_text(hide, text) | hid)

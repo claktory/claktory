@@ -29,6 +29,8 @@ use factory_protocol::v1::{self, UpdateCheckState as CheckState};
 use crate::factory::{Factory, RequestError};
 use crate::home::Home;
 
+pub(crate) mod requests;
+
 /// This build's version, stamped by the build scripts; "dev" otherwise.
 pub const VERSION: &str = match option_env!("FACTORY_VERSION") {
     Some(version) => version,
@@ -62,6 +64,9 @@ pub fn port_holder(port: u16) -> String {
         crate::card_actions::Heard::Unknown => "not a program of this user's, or it can't tell".to_owned(),
     }
 }
+
+/// An approved card's update isn't what's here now.
+const CHANGED: &str = "The update changed since it was approved, so it wasn't installed. Ask for it again.";
 
 /// Time for the ack to reach the app before the backend hands over.
 const RESTART_DELAY: Duration = Duration::from_millis(300);
@@ -402,6 +407,22 @@ pub fn roll_back(home: &Home, how_it_ended: &str) -> std::io::Result<()> {
     remove(&home.trial_path())
 }
 
+/// Why the last update had to be undone, as " <reason>", to follow a
+/// sentence; "" when it wasn't, or Claktory couldn't say.
+pub(crate) fn failed_reason(home: &Home) -> String {
+    let failed = std::fs::read(home.update_failed_path()).ok().and_then(|bytes| serde_json::from_slice::<Failed>(&bytes).ok());
+    match failed {
+        Some(failed) if !failed.reason.trim().is_empty() => format!(" {}", failed.reason.trim()),
+        _ => String::new(),
+    }
+}
+
+/// The version of the last update that had to be undone, if one was.
+fn failed_version(home: &Home) -> Option<String> {
+    let bytes = std::fs::read(home.update_failed_path()).ok()?;
+    serde_json::from_slice::<Failed>(&bytes).ok().map(|failed| failed.version)
+}
+
 /// What the app shows when the last update had to be undone; "" otherwise.
 pub fn failure_message(home: &Home) -> String {
     let Ok(bytes) = std::fs::read(home.update_failed_path()) else { return String::new() };
@@ -432,6 +453,23 @@ pub(crate) struct Record {
     /// The backend stops now for the update: the next start follows it.
     #[serde(default)]
     restarting: bool,
+    /// An agent's request the person approved (`requests`): the agent,
+    /// and the card, whose asker the next start tells how it went.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) asker: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) request: String,
+}
+
+/// The update an approved card shows (`requests`), which the install must
+/// still be: its version and, unless it brings no backend, the backend's
+/// SHA-256; and the card, for the update's record.
+#[derive(Clone, Debug)]
+pub(crate) struct Expected {
+    pub(crate) version: String,
+    pub(crate) backend_sha256: String,
+    pub(crate) asker: String,
+    pub(crate) request: String,
 }
 
 impl Record {
@@ -443,6 +481,7 @@ impl Record {
             by_device_id: self.by_device_id.clone(),
             started_ms: self.started_ms,
             done_ms: self.done_ms,
+            asker_id: self.asker.clone(),
         }
     }
 
@@ -489,10 +528,22 @@ fn took_restart(home: &Home) -> (Option<Record>, bool) {
 }
 
 /// Where this Claktory's updates come from (Workspace.update_source).
-pub(crate) fn source() -> v1::UpdateSource {
-    if crate::channel::url().is_some() {
+pub(crate) fn source(factory: &Factory) -> v1::UpdateSource {
+    let organization = factory.feed.org_here().is_some_and(|here| here.managed.iter().any(|key| key == "updates"));
+    source_of(crate::channel::url().is_some(), crate::channel::turned_off(), organization)
+}
+
+/// `source`, from whether this Claktory has a channel, whether the
+/// environment turned it off, and whether its organization holds its
+/// updates. The organization only chooses which version, and when: the
+/// release still comes from Claktory's channel, signed with its release
+/// keys, so a Claktory with no channel isn't updated by it either.
+fn source_of(channel: bool, turned_off: bool, organization: bool) -> v1::UpdateSource {
+    if channel && organization {
+        v1::UpdateSource::Organization
+    } else if channel {
         v1::UpdateSource::Channel
-    } else if crate::channel::turned_off() {
+    } else if turned_off {
         v1::UpdateSource::Environment
     } else {
         v1::UpdateSource::ThisComputer
@@ -574,6 +625,7 @@ impl Factory {
             let passed = tokio::time::timeout(TRIAL, served.wait_for(|served| *served)).await.is_ok();
             if passed || !factory.health.tried.load(Ordering::Relaxed) {
                 factory.pass_trial();
+                requests::restarted(&factory);
             } else {
                 trial_failed(&factory.home, &"It couldn't serve the app.");
                 crate::account::analytics::backend_stopped(&factory.home);
@@ -599,17 +651,21 @@ impl Factory {
     }
 
     pub(crate) async fn refresh_release(&self) {
-        let latest = latest(&self.home).await;
+        let latest = crate::feed::settings::offered(self, latest(&self.home).await);
         let mut inner = self.lock();
         if inner.latest_release != latest {
             tracing::info!(version = %latest.version, backend = %latest.backend, "release published");
             // A new release is a new chance: forget the last one that failed.
-            if !inner.update_error.is_empty()
-                && let Err(error) = remove(&self.home.update_failed_path())
-            {
-                tracing::error!(%error, "could not clear the failed update");
+            // Not the same one offered again, nor none (an organization's
+            // rules arriving after a start take a version away, then give it
+            // back).
+            let new = !latest.version.is_empty() && failed_version(&self.home).is_none_or(|failed| failed != latest.version);
+            if new && !inner.update_error.is_empty() {
+                if let Err(error) = remove(&self.home.update_failed_path()) {
+                    tracing::error!(%error, "could not clear the failed update");
+                }
+                inner.update_error.clear();
             }
-            inner.update_error.clear();
             inner.latest_release = latest;
             // A release that turned up after a check, from anywhere, is
             // what that check's answer says now.
@@ -809,10 +865,21 @@ impl Factory {
 
     /// Installs the update `by` (a device's name and id) asked for.
     pub async fn install_update(self: &Arc<Self>, app_path: &str, by: (&str, &str)) -> Result<(), RequestError> {
+        self.install_update_expected(app_path, by, None).await
+    }
+
+    /// `install_update`, refused unless the update is still the one an
+    /// approved card showed (`expected`).
+    pub(crate) async fn install_update_expected(
+        self: &Arc<Self>,
+        app_path: &str,
+        by: (&str, &str),
+        expected: Option<Expected>,
+    ) -> Result<(), RequestError> {
         // Never while Claktory stops, and no stop while it
         // goes in: the backend's going away would read as a failed update.
         self.service.begin_update()?;
-        let installed = self.put_update_in(app_path, by).await;
+        let installed = self.put_update_in(app_path, by, expected.as_ref()).await;
         if !matches!(installed, Ok(true)) {
             self.service.update_failed();
         }
@@ -820,12 +887,32 @@ impl Factory {
     }
 
     /// Installs the update; Ok(true) when this backend stops for the new one.
-    async fn put_update_in(self: &Arc<Self>, app_path: &str, by: (&str, &str)) -> Result<bool, RequestError> {
+    async fn put_update_in(self: &Arc<Self>, app_path: &str, by: (&str, &str), expected: Option<&Expected>) -> Result<bool, RequestError> {
         let latest = self.lock().latest_release.clone();
+        let refused = |version: &str| {
+            crate::feed::settings::update_refused(&crate::feed::settings::rules(self), version, VERSION, crate::transcript::now_ms())
+        };
         if latest.version.is_empty() {
-            return Err(RequestError::NoRelease);
+            // One the organization doesn't allow isn't offered: it says why.
+            let here = crate::update::latest(&self.home).await.version;
+            return Err(if here.is_empty() { None } else { refused(&here) }.map_or(RequestError::NoRelease, RequestError::Organization));
+        }
+        if let Some(why) = refused(&latest.version) {
+            return Err(RequestError::Organization(why));
+        }
+        if expected.is_some_and(|expected| expected.version != latest.version) {
+            return Err(RequestError::Usage(CHANGED.to_owned()));
         }
         let release = self.home.releases().join(&latest.version);
+        // Before anything moves, so an app isn't swapped for an update
+        // refused; and again below, on the very bytes put in.
+        if let Some(expected) = expected.filter(|expected| !expected.backend_sha256.is_empty()) {
+            let backend = release.join(crate::home::program("factoryd"));
+            let sha = tokio::task::spawn_blocking(move || requests::sha256_of(&backend)).await.map_err(std::io::Error::other)??;
+            if sha != expected.backend_sha256 {
+                return Err(RequestError::Usage(CHANGED.to_owned()));
+            }
+        }
         // On Windows the app names the folder it's installed in, which must
         // be Claktory's own: the new version goes in beside the one running,
         // and the launcher starts it once the app restarts.
@@ -880,6 +967,12 @@ impl Factory {
         }
         let backend = self.home.backend();
         let new_backend = tokio::fs::read(release.join(crate::home::program("factoryd"))).await?;
+        if let Some(expected) = expected
+            && !expected.backend_sha256.is_empty()
+            && crate::encoding::hex(&<sha2::Sha256 as sha2::Digest>::digest(&new_backend)) != expected.backend_sha256
+        {
+            return Err(RequestError::Usage(CHANGED.to_owned()));
+        }
         let supervised = std::env::var_os(SUPERVISED).is_some();
         // The helpers first: the backend going in is what makes it count.
         let home = self.home.clone();
@@ -916,6 +1009,8 @@ impl Factory {
             by: by.0.to_owned(),
             by_device_id: by.1.to_owned(),
             started_ms: crate::transcript::now_ms(),
+            asker: expected.map(|expected| expected.asker.clone()).unwrap_or_default(),
+            request: expected.map(|expected| expected.request.clone()).unwrap_or_default(),
             ..Record::default()
         };
         self.restarting_for(record);
@@ -1414,6 +1509,8 @@ mod tests {
             started_ms: 5,
             done_ms: 0,
             restarting: true,
+            asker: String::new(),
+            request: String::new(),
         };
         write_json(&home.update_record_path(), &record).expect("record");
         let done = Record { restarting: false, ..record };
@@ -1506,6 +1603,18 @@ mod tests {
 #[cfg(test)]
 mod helpers_tests {
     use super::*;
+
+    #[test]
+    fn an_organization_chooses_the_version_and_claktorys_keys_still_sign_it() {
+        assert_eq!(source_of(true, false, true), v1::UpdateSource::Organization);
+        assert_eq!(source_of(true, false, false), v1::UpdateSource::Channel);
+        // With no channel, there's nothing for the organization to choose from.
+        assert_eq!(source_of(false, true, true), v1::UpdateSource::Environment);
+        assert_eq!(source_of(false, false, true), v1::UpdateSource::ThisComputer);
+        // The channel an organization's choice is installed from is still
+        // Claktory's, checked against its release keys.
+        assert!(crate::channel::needs_release_keys("https://github.com/claktor/claktory/releases/latest/download/latest.json"));
+    }
 
     /// A release's or home's file as this system names it: `.exe` on
     /// Windows, and the tools in `tools\bin` there.

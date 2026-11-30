@@ -7,11 +7,22 @@ use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Method, StatusCode};
 
 use super::api::{check_code, new_code, sign_in_limits, start};
+use super::authorize::{AskedOnTheWeb, ask_on_the_web};
 use super::mail::{escape, format_time};
 use super::{ApiError, Call, Reply, Service, apps, db};
-use crate::protocol::{b64, normalize_email, random_32};
+use crate::protocol::{KIND_WEB, WebAction, b64, normalize_email, random_32};
 
+/// The session cookie's name. Behind TLS it carries the `__Host-` prefix,
+/// which browsers accept only from this host itself, Secure and for the
+/// whole site, so no other host under the same domain can set one in its
+/// place.
 const COOKIE: &str = "claktory_account";
+const HOST_COOKIE: &str = "__Host-claktory_account";
+
+/// The session cookie's name and path, as this service sets it.
+fn cookie_shape(service: &Service) -> (&'static str, &'static str, &'static str) {
+    if service.config.trust_proxy { (HOST_COOKIE, "/", "; Secure") } else { (COOKIE, "/account", "") }
+}
 /// How long a web session lasts, in seconds.
 const SESSION: i64 = 3600;
 
@@ -26,6 +37,7 @@ pub(super) async fn page(service: &Service, call: &Call) -> Reply {
         (&Method::POST, "/account/remove-grant") => remove_grant(service, call, &form).await,
         (&Method::POST, "/account/delete") => delete(service, call, &form).await,
         (&Method::GET, "/account/delete") => Ok(delete_page(service, call)),
+        (&Method::GET, "/account/approval") => approval(service, call),
         (&Method::POST, "/account/sign-out") => Ok(sign_out(service, call)),
         (&Method::GET, "/account/data") => data(service, call),
         (&Method::GET, "/account/admin") => Ok(admin(service, call)),
@@ -64,19 +76,20 @@ impl Form {
 
 /// The signed-in person's email and CSRF token.
 fn session(service: &Service, call: &Call) -> Option<(String, String, String)> {
-    let token = cookie(call)?;
+    let token = cookie(service, call)?;
     let (email, csrf) = db::session(&service.db(), &token, service.now()).ok()??;
     Some((token, email, csrf))
 }
 
-fn cookie(call: &Call) -> Option<String> {
+fn cookie(service: &Service, call: &Call) -> Option<String> {
+    let (name, _, _) = cookie_shape(service);
     call.headers
         .get_all(hyper::header::COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
-        .find(|(name, _)| *name == COOKIE)
+        .find(|(sent, _)| *sent == name)
         .map(|(_, value)| value.to_owned())
 }
 
@@ -446,8 +459,8 @@ fn verify(service: &Service, call: &Call, form: &Form) -> Result<Reply, ApiError
         db::delete_request(&conn, &request.id)?;
         db::insert_session(&conn, &token, &request.email, &csrf, service.now() + SESSION)?;
     }
-    let secure = if service.config.trust_proxy { "; Secure" } else { "" };
-    let cookie = format!("{COOKIE}={token}; Path=/account; HttpOnly; SameSite=Strict; Max-Age={SESSION}{secure}");
+    let (name, path, secure) = cookie_shape(service);
+    let cookie = format!("{name}={token}; Path={path}; HttpOnly; SameSite=Strict; Max-Age={SESSION}{secure}");
     Ok(redirect_to(next.path(), Some(cookie)))
 }
 
@@ -469,7 +482,7 @@ fn remove_now(service: &Service, call: &Call, form: &Form) -> Result<(Reply, Opt
     if service.review(&email).is_some() {
         return Ok((kept_for_review(), None));
     }
-    let mut conn = service.db();
+    let conn = service.db();
     let account = db::account_by_email(&conn, &email)?;
     let claktory = db::claktory(&conn, form.get("claktory"))?
         .filter(|claktory| claktory.revoked_at.is_none() && account.as_ref().is_some_and(|account| account.id == claktory.account_id));
@@ -492,10 +505,20 @@ fn remove_now(service: &Service, call: &Call, form: &Form) -> Result<(Reply, Opt
         );
         return Ok((page, None));
     }
+    drop(conn);
+    if let Some(page) = asks_a_device(service, call, &account, WebAction::RemoveClaktory, Some(&claktory.id), &claktory.name)? {
+        return Ok((page, None));
+    }
+    Ok((redirect(None), revoke(service, &account.id, &claktory)?))
+}
+
+/// Removes `claktory` from the account: the registration that ended
+/// (account, Claktory, epoch) when the worker is to hear of it.
+fn revoke(service: &Service, account_id: &str, claktory: &db::Claktory) -> Result<Option<(String, String, u64)>, ApiError> {
     let apps = service.config.user_apps.is_some();
-    let removed = db::revoke(&mut conn, &account.id, &claktory.id, apps, service.now())?;
-    tracing::info!("removed: Claktory {} of account {}", claktory.id, account.id);
-    Ok((redirect(None), (removed && apps).then_some((account.id, claktory.id, claktory.epoch))))
+    let removed = db::revoke(&mut service.db(), account_id, &claktory.id, apps, service.now())?;
+    tracing::info!("removed: Claktory {} of account {}", claktory.id, account_id);
+    Ok((removed && apps).then(|| (account_id.to_owned(), claktory.id.clone(), claktory.epoch)))
 }
 
 /// Removes a device at the account page, then tells the worker,
@@ -519,7 +542,7 @@ struct Removed {
 /// Removed, or the page to show instead.
 fn remove_device_now(service: &Service, call: &Call, form: &Form) -> Result<Result<Removed, Reply>, ApiError> {
     let Some(email) = checked_session(service, call, form) else { return Ok(Err(home(service, call, None, None))) };
-    let mut conn = service.db();
+    let conn = service.db();
     let account = db::account_by_email(&conn, &email)?;
     let device =
         db::device(&conn, form.get("device"))?.filter(|device| account.as_ref().is_some_and(|account| account.id == device.account_id));
@@ -543,12 +566,21 @@ fn remove_device_now(service: &Service, call: &Call, form: &Form) -> Result<Resu
             ),
         )));
     }
-    let now = service.now();
-    if !db::remove_device(&mut conn, &device.account_key, &account.id, service.config.user_apps.is_some(), now)? {
-        return Ok(Err(redirect(None)));
+    drop(conn);
+    if let Some(page) = asks_a_device(service, call, &account, WebAction::RemoveDevice, Some(&device.account_key), &device.name)? {
+        return Ok(Err(page));
     }
-    tracing::info!("removed: a device of account {}", account.id);
-    Ok(Ok(Removed { account: account.id, key: device.account_key, now }))
+    Ok(unbind(service, &account.id, &device.account_key)?.ok_or_else(|| redirect(None)))
+}
+
+/// Removes the device `key` from the account; None when it wasn't on it.
+fn unbind(service: &Service, account_id: &str, key: &str) -> Result<Option<Removed>, ApiError> {
+    let now = service.now();
+    if !db::remove_device(&mut service.db(), key, account_id, service.config.user_apps.is_some(), now)? {
+        return Ok(None);
+    }
+    tracing::info!("removed: a device of account {}", account_id);
+    Ok(Some(Removed { account: account_id.to_owned(), key: key.to_owned(), now }))
 }
 
 /// An app's name, as the account page says it.
@@ -652,14 +684,161 @@ async fn delete(service: &Service, call: &Call, form: &Form) -> Result<Reply, Ap
     if form.get("confirm") != "yes" {
         return Ok(delete_confirm(form.get("csrf")));
     }
-    db::delete_account(&mut service.db(), &account, service.config.user_apps.is_some(), service.now())?;
+    if let Some(page) = asks_a_device(service, call, &account, WebAction::DeleteAccount, None, "")? {
+        return Ok(page);
+    }
+    delete_now(service, &account).await?;
+    let mut reply = sign_in_page("<p class=\"notice\">Your account was deleted.</p>", "", Next::Account);
+    reply.headers.push(clear_cookie(service));
+    Ok(reply)
+}
+
+async fn delete_now(service: &Service, account: &db::Account) -> Result<(), ApiError> {
+    db::delete_account(&mut service.db(), account, service.config.user_apps.is_some(), service.now())?;
     tracing::info!("deleted: account {}", account.id);
     // Its calls no longer authenticate; now its user-level apps forget it,
     // or will once the worker answers.
     super::apps::purge_account(service, &account.id, 0).await;
-    let mut reply = sign_in_page("<p class=\"notice\">Your account was deleted.</p>", "", Next::Account);
-    reply.headers.push(clear_cookie());
-    Ok(reply)
+    Ok(())
+}
+
+/// Whether the account page's `action` waits for a device's approval: once
+/// the account has a device that may approve (a Claktory signed in, and a
+/// device signed in by email itself), so a code from the mailbox alone
+/// can't delete the account or remove what it holds. A review account
+/// never waits: its reviewers must be able to delete it.
+fn waits_for_a_device(service: &Service, account: &db::Account) -> Result<bool, ApiError> {
+    Ok(service.config.web_approval && service.review(&account.email).is_none() && db::may_be_approved(&service.db(), &account.id)?)
+}
+
+/// When `action` waits for a device's approval, asks for it and says so:
+/// the page to show instead of doing it.
+fn asks_a_device(
+    service: &Service,
+    call: &Call,
+    account: &db::Account,
+    action: WebAction,
+    target: Option<&str>,
+    name: &str,
+) -> Result<Option<Reply>, ApiError> {
+    if !waits_for_a_device(service, account)? {
+        return Ok(None);
+    }
+    Ok(Some(match ask_on_the_web(service, call, account, action, target, name)? {
+        AskedOnTheWeb::Waiting(id) => {
+            let mut reply =
+                Reply { status: StatusCode::SEE_OTHER, content_type: "text/plain; charset=utf-8", headers: Vec::new(), body: Vec::new() };
+            let to = HeaderValue::from_str(&format!(
+                "/account/approval?id={}",
+                form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>()
+            ))
+            .map_err(|_| ApiError::invalid("A request id that can't be a link."))?;
+            reply.headers.push((hyper::header::LOCATION, to));
+            reply
+        }
+        AskedOnTheWeb::TwoAtOnce => html(
+            StatusCode::CONFLICT,
+            "Nothing was changed",
+            "<p>Something else asked your devices for approval at the same time, so neither went ahead. Try again.</p>\
+             <p><a href=\"/account\">Go to your account</a></p>",
+        ),
+    }))
+}
+
+/// What the account page asks, as it says it.
+fn asked_words(action: WebAction, name: &str) -> String {
+    match action {
+        WebAction::DeleteAccount => "delete your account".to_owned(),
+        WebAction::RemoveClaktory | WebAction::RemoveDevice => format!("remove {}", escape(name)),
+    }
+}
+
+/// GET /account/approval?id=…: where a request for a device's approval
+/// stands, looked at again every few seconds while it waits.
+fn approval(service: &Service, call: &Call) -> Result<Reply, ApiError> {
+    let id = form_urlencoded::parse(call.query.as_bytes()).find(|(key, _)| key == "id").map(|(_, id)| id.into_owned()).unwrap_or_default();
+    let Some((_, email, _)) = session(service, call) else {
+        // Deleting the account ends its sessions.
+        return Ok(sign_in_page(
+            "<p class=\"notice\">Your account is deleted if you approved it on your device.</p>",
+            "",
+            Next::Account,
+        ));
+    };
+    let conn = service.db();
+    let account = db::account_by_email(&conn, &email)?;
+    let asked = db::authorization(&conn, &id)?
+        .filter(|asked| asked.kind == KIND_WEB && account.as_ref().is_some_and(|account| account.id == asked.account_id));
+    drop(conn);
+    let Some(asked) = asked else { return Ok(redirect(None)) };
+    let Some(action) = asked.web_action else { return Ok(redirect(None)) };
+    let what = asked_words(action, &asked.name);
+    let back = "<p><a href=\"/account\">Go to your account</a></p>";
+    let now = service.now();
+    Ok(match asked.state.as_str() {
+        "waiting" if asked.expires > now => {
+            let minutes = ((asked.expires - now) + 59) / 60;
+            let mut reply = html(
+                StatusCode::OK,
+                "Approve it on your device",
+                &format!(
+                    "<p>To {what}, approve it in Claktory on your iPhone, iPad or Mac: a device you signed in to with your email \
+                     that's connected to one of your Claktories. Nothing changes until you do.</p>\
+                     <p class=\"muted\">It waits {minutes} more {unit}. This page updates by itself.</p>{back}",
+                    unit = if minutes == 1 { "minute" } else { "minutes" },
+                ),
+            );
+            reply.headers.push((HeaderName::from_static("refresh"), HeaderValue::from_static("5")));
+            reply
+        }
+        "approved" | "spent" => {
+            html(StatusCode::OK, "Done", &format!("<p>Approved on your device: you asked to {what}, and it's done.</p>{back}"))
+        }
+        "declined" => html(StatusCode::OK, "Declined", &format!("<p>It was declined on your device, so nothing was changed.</p>{back}")),
+        "two_at_once" => html(
+            StatusCode::OK,
+            "Nothing was changed",
+            &format!("<p>Something else asked your devices for approval at the same time, so neither went ahead. Try again.</p>{back}"),
+        ),
+        _ => html(
+            StatusCode::OK,
+            "Nothing was changed",
+            &format!("<p>No device approved it within 10 minutes, so nothing was changed.</p>{back}"),
+        ),
+    })
+}
+
+/// Does what the account page asked, once a device approved it: as the page
+/// would have, for what's still the account's.
+pub(super) async fn carry_out(service: &Service, asked: &db::Authorization) -> Result<(), ApiError> {
+    let target = asked.web_target.as_deref().unwrap_or_default();
+    match asked.web_action {
+        Some(WebAction::DeleteAccount) => {
+            let account = db::account_by_email(&service.db(), &asked.email)?.filter(|account| account.id == asked.account_id);
+            if let Some(account) = account {
+                delete_now(service, &account).await?;
+            }
+        }
+        Some(WebAction::RemoveClaktory) => {
+            let claktory = db::claktory(&service.db(), target)?
+                .filter(|claktory| claktory.account_id == asked.account_id && claktory.revoked_at.is_none());
+            let removed = match claktory {
+                Some(claktory) => revoke(service, &asked.account_id, &claktory)?,
+                None => None,
+            };
+            if let Some((account, claktory, epoch)) = removed {
+                super::apps::claktory_removed(service, &account, &claktory, epoch, 0).await;
+            }
+        }
+        Some(WebAction::RemoveDevice) => {
+            let on_it = db::device(&service.db(), target)?.is_some_and(|device| device.account_id == asked.account_id);
+            if on_it && let Some(Removed { account, key, now }) = unbind(service, &asked.account_id, target)? {
+                super::apps::signed_out(service, &account, &key, now, 0).await;
+            }
+        }
+        None => {}
+    }
+    Ok(())
 }
 
 /// What a review account's page says instead of removing a Claktory from
@@ -715,11 +894,11 @@ fn delete_page(service: &Service, call: &Call) -> Reply {
 }
 
 fn sign_out(service: &Service, call: &Call) -> Reply {
-    if let Some(token) = cookie(call) {
+    if let Some(token) = cookie(service, call) {
         let _ = db::delete_session(&service.db(), &token);
     }
     let mut reply = redirect(None);
-    reply.headers.push(clear_cookie());
+    reply.headers.push(clear_cookie(service));
     reply
 }
 
@@ -735,10 +914,11 @@ fn data(service: &Service, call: &Call) -> Result<Reply, ApiError> {
     Ok(reply)
 }
 
-fn clear_cookie() -> (HeaderName, HeaderValue) {
+fn clear_cookie(service: &Service) -> (HeaderName, HeaderValue) {
+    let (name, path, secure) = cookie_shape(service);
     (
         hyper::header::SET_COOKIE,
-        HeaderValue::from_str(&format!("{COOKIE}=; Path=/account; HttpOnly; SameSite=Strict; Max-Age=0")).expect("a cookie"),
+        HeaderValue::from_str(&format!("{name}=; Path={path}; HttpOnly; SameSite=Strict; Max-Age=0{secure}")).expect("a cookie"),
     )
 }
 

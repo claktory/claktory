@@ -234,10 +234,12 @@ class Connection {
 
   /// The footer's line, and the dialog's title.
   String get line => switch (link) {
-    Link.live =>
-      machine == null
-          ? 'Running on this $_thisComputer'
-          : 'Connected to $machine',
+    Link.live => switch ((machine, backend.target)) {
+      (null, _) => 'Running on this $_thisComputer',
+      (final machine?, final target?) when target.ofOrg =>
+        '${target.orgLabel} · Connected to $machine',
+      (final machine?, _) => 'Connected to $machine',
+    },
     Link.connecting when restartingForUpdate(backend) != null =>
       restartingForUpdate(backend)!,
     Link.connecting when backend.reconnecting.value => 'Reconnecting…',

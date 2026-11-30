@@ -4,6 +4,8 @@
 // running, and a monitor's history a page at a time.
 
 import 'package:factory_app/controls.dart' show Select;
+import 'package:factory_app/identity.dart' show Space;
+import 'package:factory_app/monitors.dart' show MonitorRow;
 import 'package:factory_app/monitors_overview.dart';
 import 'package:factory_app/open_place.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
@@ -228,6 +230,17 @@ void main() {
     await pumpFrames(tester);
     expect(harness.last.selectAgent.agentId, 'a2');
     expect(harness.page.value, AppPage.agent);
+  });
+
+  testWidgets('on a wide page, Open conversation ends its agent\'s row, '
+      'level with the monitors under it', (tester) async {
+    await _open(tester, _harness(), size: const Size(1800, 900));
+    final rows = find.byType(MonitorRow);
+    final right = tester.getRect(rows.first).right;
+    for (final open in find.text('Open conversation').evaluate()) {
+      final edge = tester.getRect(find.byWidget(open.widget)).right;
+      expect(right - edge, lessThanOrEqualTo(Space.s + 1));
+    }
   });
 
   testWidgets('opened, a monitor shows its history: Fired, never Ran; Show '

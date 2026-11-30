@@ -15,22 +15,49 @@
 // answers "Access is denied". The store's part then says SKIPPED (exit 2)
 // rather than failing; run it in the account's desktop session for those.
 //
+// The secret clipboard's part (secret_clipboard.h) copies, clears and
+// sweeps on this sign-in's own clipboard, overwriting what's there.
+//
+// The library search's part (library_search.h) leaves copies of a System32
+// library, under names of its own, in a folder it makes current, in a folder
+// on PATH and beside this exe, and removes them after.
+//
+// It also checks the organizations' entries (org_identity_files.h) over
+// real DPAPI, and the listener Google's answer comes back to
+// (google_loopback.h): strays refused while it waits, this sign-in's answer
+// taken, then nothing listening. "windows_smoke org-shape" only lists what
+// the organizations' entries a debug build kept hold, by field name.
+//
 // Built by app/windows/tool/cross_build.sh on a Mac (beside the app).
+// winsock2.h before windows.h, whose older winsock.h it replaces.
+#include <winsock2.h>
 #include <windows.h>
 #include <aclapi.h>
 #include <sddl.h>
 #include <shlobj.h>
 
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <iterator>
+#include <optional>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "app_paths.h"
 #include "core/connection_store.h"
+#include "core/google_auth.h"
 #include "core/json.h"
 #include "file_store.h"
 #include "flavor.h"
+#include "library_search.h"
+#include "secret_clipboard.h"
+#include "google_loopback.h"
+#include "org_identity_files.h"
 #include "utils.h"
 #include "video_opener.h"
 
@@ -365,6 +392,379 @@ void VideoFiles() {
   RemoveTree(TestFolder());
 }
 
+// The text on the clipboard now, or nullopt when it holds none.
+std::optional<std::wstring> ClipboardText(HWND owner) {
+  if (!::OpenClipboard(owner)) return std::nullopt;
+  std::optional<std::wstring> text;
+  if (HANDLE memory = ::GetClipboardData(CF_UNICODETEXT)) {
+    if (const auto* at = static_cast<const wchar_t*>(::GlobalLock(memory))) {
+      text = std::wstring(at);
+      ::GlobalUnlock(memory);
+    }
+  }
+  ::CloseClipboard();
+  return text;
+}
+
+// The DWORD on the clipboard as Windows' format [name], if any.
+std::optional<DWORD> ClipboardDword(HWND owner, const wchar_t* name) {
+  if (!::OpenClipboard(owner)) return std::nullopt;
+  std::optional<DWORD> value;
+  HANDLE memory = ::GetClipboardData(::RegisterClipboardFormatW(name));
+  if (memory != nullptr && ::GlobalSize(memory) >= sizeof(DWORD)) {
+    if (const auto* at = static_cast<const DWORD*>(::GlobalLock(memory))) {
+      value = *at;
+      ::GlobalUnlock(memory);
+    }
+  }
+  ::CloseClipboard();
+  return value;
+}
+
+// Puts [text] on the clipboard as another program would, unmarked.
+void CopyPlain(HWND owner, const std::wstring& text) {
+  if (!::OpenClipboard(owner)) return;
+  ::EmptyClipboard();
+  size_t size = (text.size() + 1) * sizeof(wchar_t);
+  HGLOBAL memory = ::GlobalAlloc(GMEM_MOVEABLE, size);
+  if (memory != nullptr) {
+    std::memcpy(::GlobalLock(memory), text.c_str(), size);
+    ::GlobalUnlock(memory);
+    if (::SetClipboardData(CF_UNICODETEXT, memory) == nullptr) {
+      ::GlobalFree(memory);
+    }
+  }
+  ::CloseClipboard();
+}
+
+void SecretClipboardChecks() {
+  HWND owner = ::CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0,
+                                 HWND_MESSAGE, nullptr, nullptr, nullptr);
+  std::string error;
+  std::optional<int64_t> token =
+      secret_clipboard::Copy(owner, "ABCD-1234", 600, &error);
+  if (!token) {
+    std::printf("SKIPPED: no clipboard in this sign-in (%s); run this part "
+                "in the account's desktop session\n",
+                error.c_str());
+    skipped = true;
+    ::DestroyWindow(owner);
+    return;
+  }
+  Check(ClipboardText(owner) == L"ABCD-1234", "a code is copied as text");
+  Check(ClipboardDword(owner, L"CanIncludeInClipboardHistory") == 0u,
+        "kept out of the clipboard's history");
+  Check(ClipboardDword(owner, L"CanUploadToCloudClipboard") == 0u,
+        "and out of the cloud clipboard");
+  secret_clipboard::Sweep(owner);
+  Check(ClipboardText(owner) == L"ABCD-1234",
+        "a sweep leaves a copy that still works");
+  secret_clipboard::Clear(owner, -1);
+  Check(ClipboardText(owner) == L"ABCD-1234",
+        "asking whether the channel is here clears nothing");
+  secret_clipboard::Clear(owner, *token);
+  Check(!ClipboardText(owner), "clearing it empties the clipboard");
+
+  token = secret_clipboard::Copy(owner, "ABCD-1234", 600, &error);
+  CopyPlain(owner, L"something the person copied");
+  if (token) secret_clipboard::Clear(owner, *token);
+  Check(ClipboardText(owner) == L"something the person copied",
+        "what the person copied since is left");
+  secret_clipboard::Sweep(owner);
+  Check(ClipboardText(owner) == L"something the person copied",
+        "a sweep leaves what isn't this app's");
+
+  secret_clipboard::Copy(owner, "ABCD-1234", -1, &error);
+  secret_clipboard::Sweep(owner);
+  Check(!ClipboardText(owner), "a sweep clears this app's copy past its time");
+  ::DestroyWindow(owner);
+}
+
+// A copy of a small System32 library at [path].
+bool PlantLibrary(const std::wstring& path) {
+  wchar_t system[MAX_PATH];
+  UINT length = ::GetSystemDirectoryW(system, MAX_PATH);
+  if (length == 0 || length >= MAX_PATH) return false;
+  return ::CopyFileW((std::wstring(system) + L"\\version.dll").c_str(),
+                     path.c_str(), FALSE) != FALSE;
+}
+
+bool Loads(const wchar_t* name) {
+  HMODULE module = ::LoadLibraryW(name);
+  if (module == nullptr) return false;
+  ::FreeLibrary(module);
+  return true;
+}
+
+void LibrarySearchChecks() {
+  wchar_t self[MAX_PATH * 4];
+  DWORD length = ::GetModuleFileNameW(nullptr, self,
+                                      static_cast<DWORD>(std::size(self)));
+  std::wstring exe_folder(self, length);
+  exe_folder.resize(exe_folder.find_last_of(L'\\'));
+  wchar_t temp[MAX_PATH];
+  ::GetTempPathW(MAX_PATH, temp);
+  std::wstring base = std::wstring(temp) + L"claktory-library-search";
+  RemoveTree(base);
+  std::wstring current = base + L"\\current";
+  std::wstring on_path = base + L"\\on-path";
+  ::CreateDirectoryW(base.c_str(), nullptr);
+  ::CreateDirectoryW(current.c_str(), nullptr);
+  ::CreateDirectoryW(on_path.c_str(), nullptr);
+  std::wstring beside = exe_folder + L"\\claktory_beside.dll";
+  bool planted = PlantLibrary(current + L"\\claktory_current.dll") &&
+                 PlantLibrary(on_path + L"\\claktory_on_path.dll") &&
+                 PlantLibrary(beside);
+  Check(planted, "the libraries are planted");
+  wchar_t path[32767];
+  DWORD path_length = ::GetEnvironmentVariableW(L"PATH", path, 32767);
+  std::wstring new_path =
+      on_path + L";" + std::wstring(path, path_length < 32767 ? path_length : 0);
+  ::SetEnvironmentVariableW(L"PATH", new_path.c_str());
+  ::SetCurrentDirectoryW(current.c_str());
+
+  // Without the limit, Windows would load both planted ones.
+  Check(Loads(L"claktory_current.dll"),
+        "before: a library in the current folder loads by name");
+  Check(Loads(L"claktory_on_path.dll"),
+        "before: a library in a folder on PATH loads by name");
+
+  Check(LimitLibrarySearch(), "the search is limited");
+  Check(!Loads(L"claktory_current.dll"),
+        "a library in the current folder no longer loads by name");
+  Check(!Loads(L"claktory_on_path.dll"),
+        "nor one in a folder on PATH");
+  Check(Loads(L"claktory_beside.dll"),
+        "a library beside the exe still loads by name");
+  Check(Loads(L"version.dll"), "and one in System32");
+  // The app's Rust library, which Dart loads by name, with what it needs.
+  if (::GetFileAttributesW((exe_folder + L"\\claktory_tunnel.dll").c_str()) !=
+      INVALID_FILE_ATTRIBUTES) {
+    Check(Loads(L"claktory_tunnel.dll"), "the app's Rust library still loads");
+  } else {
+    std::printf("no claktory_tunnel.dll beside this exe: not tried\n");
+  }
+
+  ::SetCurrentDirectoryW(exe_folder.c_str());
+  ::DeleteFileW(beside.c_str());
+  RemoveTree(base);
+// The organizations' entries (org_identity_files.h): names that are plain
+// file names only, nothing kept in plain text, and a file copied to another
+// entry's name doesn't open there.
+void OrgIdentityFiles() {
+  namespace files = org_identity_files;
+  using Status = files::Got::Status;
+  RemoveTree(TestFolder());
+  Check(files::Put("..\\connections", "x").has_value(),
+        "a name that isn't an entry's is refused");
+  Check(files::Get("Index").status == Status::kFailed,
+        "and isn't read either");
+  Check(files::Put("org-big", std::string(4097, 'x')).has_value(),
+        "more than 4096 bytes is refused");
+  Check(files::Get("org-none").status == Status::kMissing,
+        "an entry never kept reads as missing");
+  Check(!files::Delete("org-none").has_value(),
+        "and deleting it is no failure");
+  const std::string identity =
+      R"({"kind":"org","device_key":"smoke-private-half-1234567890"})";
+  if (std::optional<std::string> refused = files::Put("org-a", identity)) {
+    std::printf("SKIPPED: DPAPI isn't open in this sign-in (%s); run this "
+                "part in the account's desktop session\n",
+                refused->c_str());
+    skipped = true;
+    RemoveTree(TestFolder());
+    return;
+  }
+  files::Got got = files::Get("org-a");
+  Check(got.status == Status::kFound && got.data == identity,
+        "an entry reads back the same (DPAPI round trip)");
+  std::wstring folder = TestFolder() + L"\\org";
+  FileRead raw = ReadWholeFile(folder + L"\\org-a.dpapi");
+  Check(raw.status == FileRead::Status::kFound &&
+            raw.data.find("smoke-private-half") == std::string::npos,
+        "nothing of it is on disk in plain text");
+  ::CopyFileW((folder + L"\\org-a.dpapi").c_str(),
+              (folder + L"\\org-b.dpapi").c_str(), FALSE);
+  Check(files::Get("org-b").status == Status::kUnreadable,
+        "a file copied to another entry's name doesn't open there");
+  Check(!files::Put("org-a", "{}").has_value() &&
+            files::Get("org-a").data == "{}",
+        "a new value takes the old one's place");
+  Check(!files::Delete("org-a").has_value() &&
+            files::Get("org-a").status == Status::kMissing,
+        "a deleted entry is gone");
+  RemoveTree(TestFolder());
+}
+
+// What each organization entry in the debug app's folder holds after a
+// real join, without changing anything: its name, its size on disk and
+// decoded, and the names of its top-level fields, never their values. Only
+// by name ("org-shape"), never in the full run, which empties the folder.
+void OrgShape() {
+  namespace files = org_identity_files;
+  std::wstring folder = TestFolder() + L"\\org";
+  WIN32_FIND_DATAW found;
+  HANDLE find = ::FindFirstFileW((folder + L"\\*.dpapi").c_str(), &found);
+  if (find == INVALID_HANDLE_VALUE) {
+    std::printf("no entries in %s\n", Utf8FromUtf16(folder.c_str()).c_str());
+    return;
+  }
+  do {
+    std::wstring file = found.cFileName;
+    std::string name =
+        Utf8FromUtf16(file.substr(0, file.size() - 6).c_str());
+    uint64_t on_disk =
+        (uint64_t{found.nFileSizeHigh} << 32) | found.nFileSizeLow;
+    std::printf("%s: %llu bytes on disk", name.c_str(),
+                static_cast<unsigned long long>(on_disk));
+    files::Got got = files::Get(name);
+    if (got.status != files::Got::Status::kFound) {
+      std::printf(", doesn't open here (%s)\n", got.error.c_str());
+      skipped = true;
+      continue;
+    }
+    std::printf(", %zu bytes decoded", got.data.size());
+    std::optional<Json> json = claktory::ReadJson(got.data);
+    if (!json) {
+      std::printf(", not JSON\n");
+    } else if (json->is_map()) {
+      std::printf(", fields:");
+      for (const auto& [key, value] : json->map()) {
+        std::printf(" %s", key.c_str());
+      }
+      std::printf("\n");
+    } else if (json->is_list()) {
+      std::printf(", a list of %zu\n", json->list().size());
+    } else {
+      std::printf(", a single value\n");
+    }
+  } while (::FindNextFileW(find, &found));
+  ::FindClose(find);
+}
+
+// Connects to 127.0.0.1:[port], sends [request] and reads the answer to its
+// end; "" when it can't connect.
+std::string Ask(uint16_t port, const std::string& request) {
+  SOCKET client = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  if (client == INVALID_SOCKET) return std::string();
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  address.sin_port = htons(port);
+  if (::connect(client, reinterpret_cast<const sockaddr*>(&address),
+                sizeof(address)) == SOCKET_ERROR) {
+    ::closesocket(client);
+    return std::string();
+  }
+  ::send(client, request.data(), static_cast<int>(request.size()), 0);
+  std::string answer;
+  char buffer[1024];
+  int got = 0;
+  while ((got = ::recv(client, buffer, sizeof(buffer), 0)) > 0) {
+    answer.append(buffer, static_cast<size_t>(got));
+  }
+  ::closesocket(client);
+  return answer;
+}
+
+std::optional<claktory::GoogleAuthRequest> LoopbackRequest(uint16_t port) {
+  return claktory::GoogleAuthRequest::Make(
+      "smoke.apps.googleusercontent.com", claktory::kGoogleAuthorize,
+      claktory::kGoogleToken, "bm9uY2U", "", "", std::vector<uint8_t>(32, 1),
+      std::vector<uint8_t>(32, 2), port, false);
+}
+
+// The listener for Google's answer (google_loopback.h).
+void GoogleLoopbackChecks() {
+  using End = GoogleLoopback::End;
+  using std::chrono::milliseconds;
+  WSADATA data{};
+  ::WSAStartup(MAKEWORD(2, 2), &data);
+  std::string error;
+  {
+    std::unique_ptr<GoogleLoopback> loopback = GoogleLoopback::Open(&error);
+    Check(loopback != nullptr && loopback->port() != 0,
+          "it listens on a port the system picked");
+    if (!loopback) return;
+    uint16_t port = loopback->port();
+    std::optional<claktory::GoogleAuthRequest> request = LoopbackRequest(port);
+    std::atomic<bool> cancelled{false};
+    GoogleLoopback::Waited waited;
+    std::thread waiting([&]() {
+      waited = loopback->Wait(*request, cancelled, milliseconds(20000));
+    });
+    std::string stray = Ask(port, "GET /favicon.ico HTTP/1.1\r\nHost: x\r\n\r\n");
+    Check(stray.rfind("HTTP/1.1 400 ", 0) == 0, "a stray request gets a 400");
+    std::string wrong = Ask(port,
+                            "GET /oauth2redirect?code=stolen&state=guess "
+                            "HTTP/1.1\r\nHost: x\r\n\r\n");
+    Check(wrong.rfind("HTTP/1.1 400 ", 0) == 0,
+          "so does one with another state, and the wait goes on");
+    std::string right = Ask(port, "GET /oauth2redirect?code=4%2Fabc&state=" +
+                                      request->state +
+                                      " HTTP/1.1\r\nHost: x\r\n\r\n");
+    waiting.join();
+    Check(right.find("You can go back to Claktory.") != std::string::npos &&
+              right.find("4/abc") == std::string::npos,
+          "this sign-in's answer gets the page, which shows nothing of it");
+    Check(waited.end == End::kAnswered &&
+              waited.callback.kind == claktory::GoogleCallback::Kind::kCode &&
+              waited.callback.value == "4/abc",
+          "and its code is taken");
+    Check(Ask(port, "GET / HTTP/1.1\r\n\r\n").empty(),
+          "then nothing listens there");
+  }
+  {
+    std::unique_ptr<GoogleLoopback> loopback = GoogleLoopback::Open(&error);
+    if (!loopback) return;
+    std::optional<claktory::GoogleAuthRequest> request =
+        LoopbackRequest(loopback->port());
+    std::atomic<bool> cancelled{false};
+    GoogleLoopback::Waited waited;
+    std::thread waiting([&]() {
+      waited = loopback->Wait(*request, cancelled, milliseconds(20000));
+    });
+    for (int i = 0; i < GoogleLoopback::kMostRequests; ++i) {
+      Ask(loopback->port(), "GET /x HTTP/1.1\r\n\r\n");
+    }
+    waiting.join();
+    Check(waited.end == End::kTooMany, "twenty strays end the wait");
+  }
+  {
+    std::unique_ptr<GoogleLoopback> loopback = GoogleLoopback::Open(&error);
+    if (!loopback) return;
+    std::optional<claktory::GoogleAuthRequest> request =
+        LoopbackRequest(loopback->port());
+    std::atomic<bool> cancelled{false};
+    auto started = std::chrono::steady_clock::now();
+    std::thread cancel([&]() {
+      std::this_thread::sleep_for(milliseconds(300));
+      cancelled = true;
+    });
+    GoogleLoopback::Waited waited =
+        loopback->Wait(*request, cancelled, milliseconds(20000));
+    cancel.join();
+    Check(waited.end == End::kCancelled &&
+              std::chrono::steady_clock::now() - started < milliseconds(3000),
+          "Cancel ends the wait at once");
+    GoogleLoopback::Waited late =
+        GoogleLoopback::Open(&error)->Wait(*request, cancelled,
+                                           milliseconds(20000));
+    Check(late.end == End::kCancelled, "and a cancelled one never starts");
+  }
+  {
+    std::unique_ptr<GoogleLoopback> loopback = GoogleLoopback::Open(&error);
+    if (!loopback) return;
+    std::optional<claktory::GoogleAuthRequest> request =
+        LoopbackRequest(loopback->port());
+    std::atomic<bool> cancelled{false};
+    Check(loopback->Wait(*request, cancelled, milliseconds(500)).end ==
+              End::kTimedOut,
+          "and it ends when the time's up");
+  }
+  ::WSACleanup();
+}
+
 struct Part {
   const char* name;
   void (*run)();
@@ -377,6 +777,10 @@ constexpr Part kParts[] = {
     {"store", StoreChecks},
     {"json", JsonFileChecks},
     {"video-files", VideoFiles},
+    {"secret-clipboard", SecretClipboardChecks},
+    {"library-search", LibrarySearchChecks},
+    {"org-identities", OrgIdentityFiles},
+    {"google-loopback", GoogleLoopbackChecks},
 };
 
 }  // namespace
@@ -385,6 +789,10 @@ int wmain(int argc, wchar_t** argv) {
   ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
   if (argc > 1) {
     std::string wanted = Utf8FromUtf16(argv[1]);
+    if (wanted == "org-shape") {
+      OrgShape();
+      return skipped ? kSkipped : 0;
+    }
     for (const Part& part : kParts) {
       if (wanted != part.name) continue;
       std::printf("== %s\n", part.name);

@@ -258,7 +258,7 @@ pub(crate) fn send_change(factory: &Factory, id: &str, change: Change) {
     if factory.watches.watched(&key) {
         let chat_id = id.to_owned();
         let body = match &change {
-            Change::Entry(entry) => Body::ChatEntry(v1::ChatEntryUpdate { chat_id, entry: Some(entry.clone()) }),
+            Change::Entry(entry) => Body::ChatEntry(Box::new(v1::ChatEntryUpdate { chat_id, entry: Some(entry.clone()) })),
             Change::Delta { seq, text } => Body::ChatDelta(v1::ChatEntryDelta { chat_id, seq: *seq, text: text.clone() }),
         };
         factory.watches.send(&key, body);
@@ -268,7 +268,7 @@ pub(crate) fn send_change(factory: &Factory, id: &str, change: Change) {
     }
     let chat_id = id.to_owned();
     factory.send(match change {
-        Change::Entry(entry) => Body::ChatEntry(v1::ChatEntryUpdate { chat_id, entry: Some(entry) }),
+        Change::Entry(entry) => Body::ChatEntry(Box::new(v1::ChatEntryUpdate { chat_id, entry: Some(entry) })),
         Change::Delta { seq, text } => Body::ChatDelta(v1::ChatEntryDelta { chat_id, seq, text }),
     });
 }
@@ -276,7 +276,7 @@ pub(crate) fn send_change(factory: &Factory, id: &str, change: Change) {
 /// The selected chat's conversation and queue, for a client that connects.
 pub(crate) fn shown(factory: &Factory, inner: &Inner) -> Option<(v1::ChatTranscript, v1::ChatQueuedMessages)> {
     let id = factory.chats.selected()?;
-    let (entries, has_earlier) = inner.agents.get(&id).and_then(|runtime| runtime.transcript.as_ref()).map(Transcript::recent)?;
+    let (entries, has_earlier) = inner.agents.get(&id).and_then(|runtime| runtime.transcript.as_ref()).map(|transcript| crate::transcript::person::recent(factory, transcript))?;
     Some((v1::ChatTranscript { chat_id: id.clone(), entries, has_earlier }, queue_of(inner, &id)))
 }
 
@@ -841,7 +841,7 @@ async fn execute(factory: &Arc<Factory>, id: &str, job: Job) {
         thinking_level,
         tools: given,
         messages: job.messages,
-        stream: factory.models.stream(),
+        stream: crate::feed::settings::guarded(factory, factory.models.stream()),
         session_id: Some(id.to_owned()),
         transform_context: None,
         should_stop_after_turn: None,
@@ -933,7 +933,7 @@ async fn title(factory: &Arc<Factory>, id: &str) {
     };
     let options = factory_agent::stream::StreamOptions { session_id: Some(format!("{id}-title")), ..Default::default() };
     let written = async {
-        let mut stream = (factory.models.stream())(&model, context, options).ok()?;
+        let mut stream = (crate::feed::settings::guarded(factory, factory.models.stream()))(&model, context, options).ok()?;
         while let Some(event) = stream.next().await {
             match event {
                 factory_agent::StreamEvent::Done { message, .. } => return Some(said(&message)),

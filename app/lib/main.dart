@@ -8,6 +8,10 @@ import 'android/window_back_host.dart';
 import 'backend.dart';
 import 'browser/browser_view.dart' show BrowserHost, BrowserScope;
 import 'connections.dart';
+import 'org/enroll.dart' show Enrollment, lookUpOrg;
+import 'org/identities.dart';
+import 'org/rust_link.dart';
+import 'org_reach.dart' show reachPlaces;
 import 'device_vouch.dart' show LocalVouch;
 import 'drafts.dart';
 import 'drop.dart';
@@ -16,6 +20,7 @@ import 'identity.dart';
 import 'ipad/workbench.dart' show WorkbenchFocus, WorkbenchScope;
 import 'licenses.dart';
 import 'links.dart' show appLinks;
+import 'mac_text_field_names.dart';
 import 'mobile/device.dart' show loadDeviceCapabilities;
 import 'mobile/local_network.dart' show DeviceLocalNetwork, localNetwork;
 import 'mobile/platform_policy.dart';
@@ -35,6 +40,7 @@ import 'state.dart';
 import 'unreadable.dart';
 import 'update.dart';
 import 'voice_session.dart' show VoiceBarHost;
+import 'windows_caption.dart' show CaptionButtons;
 import 'zoom.dart';
 
 Future<void> main() async {
@@ -55,6 +61,8 @@ Future<void> main() async {
 Future<void> _start() async {
   // Whether the Mac's window can be seen, and its Reduce motion (sight.dart).
   Sight.start();
+  // Text fields named for VoiceOver on a Mac (mac_text_field_names.dart).
+  MacTextFieldNames.start();
   // The Mac draws Claktory Dev's mark itself, over the whole window
   // (MainFlutterWindow.swift): see [DevMark].
   if (isDevBuild && nativeDevMark) {
@@ -80,7 +88,25 @@ Future<void> _start() async {
       localBackend: localBackend,
     ),
   );
-  final connections = await Connections.load(storage);
+  final connections = await Connections.load(
+    storage,
+    orgs: OrgIdentities(
+      DeviceOrgIdentityStore(),
+      resolve: lookUpOrg,
+      reach: (identity) => reachPlaces(identity, link: const RustOrgLink()),
+    ),
+  );
+  // Where each organization's link points now, and where it lets this
+  // device go: asked at each start, kept in memory only.
+  unawaited(connections.orgs.refresh());
+  // A Claktory of an organization's that lets this device in no longer:
+  // where it stands there is asked again, with the same key and pass.
+  connections.askStatus = Enrollment(
+    link: const RustOrgLink(),
+    identities: connections.orgs,
+    deviceName: '',
+    platform: '',
+  ).status;
   // What this device keeps can't be read: it says so, rather than start
   // looking unpaired and then save that over what it keeps.
   if (connections.readFailure case final failure?) {
@@ -277,6 +303,8 @@ class _FactoryAppState extends State<FactoryApp> {
     );
     // The device's key for each Claktory, kept with its pairing.
     backend.deviceKey = widget.connections.deviceKey;
+    // An organization's Claktory lets it in on its pass.
+    backend.orgPass = widget.connections.orgPass;
     // Signed in to the person's account, it shows each Claktory it's theirs.
     backend.account = widget.connections.account;
     backend.connectTo(target);
@@ -394,6 +422,14 @@ class _FactoryAppState extends State<FactoryApp> {
                                   connections: widget.connections,
                                 ),
                               ),
+                            ),
+                            // Windows' caption buttons, where the window
+                            // draws its title bar in: over everything, as
+                            // Windows' own are.
+                            const Positioned(
+                              top: 0,
+                              right: 0,
+                              child: CaptionButtons(),
                             ),
                           ],
                         ),

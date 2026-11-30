@@ -14,7 +14,7 @@ import 'ipad/workbench.dart' show WorkbenchScope;
 import 'layout.dart' show chatKind, layoutOf, leaves;
 import 'mobile/navigation.dart' show PhoneRoutes;
 import 'monitors_overview.dart' show monitorKey;
-import 'panes.dart' show pageKinds;
+import 'panes.dart' show pageKinds, showPanel;
 import 'protocol/factory/v1/factory.pb.dart' show MonitorState, ViewNode;
 import 'screens.dart' show ScreenOpener;
 import 'tasks.dart' show taskKey;
@@ -238,7 +238,9 @@ void openTarget(BuildContext context, OpenTarget target) {
       point(taskKey(agent, task));
       if (phone?.pushConversation(agent, panel: 'tasks') ?? false) return;
       ScreenOpener.openConversation(context, agent);
-      fireAndLog(backend.openPanel(agent, 'tasks'));
+      if (backend.workspace.agent(agent) case final found?) {
+        fireAndLog(showPanel(backend, found, 'tasks'));
+      }
     case OpenEntry(:final agent, :final seq):
       if (seq > 0) backend.reveal.reachSeq(agent, seq);
       if (phone?.pushConversation(agent) ?? false) return;

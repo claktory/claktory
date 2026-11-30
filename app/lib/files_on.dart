@@ -1,5 +1,6 @@
 import 'package:flutter/widgets.dart';
 
+import 'backend.dart' show Backend;
 import 'protocol/factory/v1/factory.pb.dart';
 import 'scope.dart';
 
@@ -28,30 +29,36 @@ class FilesOn extends InheritedWidget {
   /// Files listed; this Claktory's for one in a project's own folders,
   /// opened from its Files beside an agent on another computer; else
   /// [context]'s.
-  static String forFile(BuildContext context, String path) {
-    final shown = of(context);
-    final workspace = AppScope.of(context).workspace;
-    final explorers = AppScope.of(context).explorer;
-    for (final project in workspace.workspace.projects) {
-      for (final root
-          in explorers.of(project.id)?.folders ?? <ExplorerRoot>[]) {
-        if (root.computerId.isNotEmpty && _within(path, root.path)) {
-          return root.computerId;
-        }
-      }
-    }
-    if (shown.isEmpty) return '';
-    for (final project in workspace.workspace.projects) {
-      if (_within(path, project.path) ||
-          project.folders.any((folder) => _within(path, folder.path))) {
-        return '';
-      }
-    }
-    return shown;
-  }
+  static String forFile(BuildContext context, String path) =>
+      fileComputer(AppScope.of(context), of(context), path);
 
   @override
   bool updateShouldNotify(FilesOn old) => old.computerId != computerId;
+}
+
+/// The computer [path] is on, shown where [shown]'s paths are (an agent's
+/// computer, or empty for this Claktory's): that of an agent's checkout on
+/// another computer when it's in one the project's Files listed; this
+/// Claktory's for one in a project's own folders, opened beside an agent
+/// on another computer; else [shown].
+String fileComputer(Backend backend, String shown, String path) {
+  final workspace = backend.workspace;
+  final explorers = backend.explorer;
+  for (final project in workspace.workspace.projects) {
+    for (final root in explorers.of(project.id)?.folders ?? <ExplorerRoot>[]) {
+      if (root.computerId.isNotEmpty && _within(path, root.path)) {
+        return root.computerId;
+      }
+    }
+  }
+  if (shown.isEmpty) return '';
+  for (final project in workspace.workspace.projects) {
+    if (_within(path, project.path) ||
+        project.folders.any((folder) => _within(path, folder.path))) {
+      return '';
+    }
+  }
+  return shown;
 }
 
 /// Whether [path] is [folder] or in it.

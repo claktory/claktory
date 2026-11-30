@@ -59,6 +59,10 @@ pub fn source_for<'a>(asked: &'a str, sources: &[DataSource]) -> &'a str {
 /// The timer that refreshes open views.
 pub const REFRESH: &str = "refresh";
 
+/// The view action Claktory sends when what a view reads changed (a
+/// project's checklists): nothing in it, and no device can send it.
+pub const CHANGED: &str = "$changed";
+
 /// While a view waits for a source, how soon it looks again (reading
 /// nothing but whether it's granted), so it shows the charts within moments
 /// of the person turning the source on.
@@ -336,6 +340,11 @@ impl App {
     fn act(&mut self, host: &mut impl Host, surface: &str, name: &str, context: &Value) -> Result<(), String> {
         let text = |key: &str| context[key].as_str().unwrap_or_default().to_owned();
         let Some(view) = self.views.get_mut(surface) else { return Ok(()) };
+        // Claktory's notice that what it reads changed (no device sends a `$`
+        // action): read again, leaving what the person has open as it is.
+        if name == CHANGED {
+            return self.show(host, surface, true, Vec::new());
+        }
         view.notice.clear();
         let dashboard = model::load(host, &view.dashboard);
         let mut rerun = false;
@@ -502,8 +511,18 @@ impl App {
                 let rename = name == "rename_board" && dashboard.is_some();
                 let name =
                     if rename { dashboard.as_ref().map(|dashboard| dashboard.name.clone()).unwrap_or_default() } else { String::new() };
-                data.push(("/form".to_owned(), json!({"name": name})));
-                view.form = Some(Form { rename, message: String::new() });
+                // A picker's value is a list, as the renderer keeps it.
+                data.push(("/form".to_owned(), json!({"name": name, "start": [""]})));
+                let boards = if rename {
+                    Vec::new()
+                } else {
+                    host.data_sources()
+                        .into_iter()
+                        .filter(|source| source.granted && view::is_checklist(&source.id))
+                        .map(|source| (source.id, source.label))
+                        .collect()
+                };
+                view.form = Some(Form { rename, message: String::new(), boards });
                 view.editor = None;
                 view.confirm_delete = false;
             }
@@ -514,9 +533,19 @@ impl App {
                     if name.is_empty() || name.chars().count() > 60 || name.chars().any(char::is_control) {
                         form.message = "Enter a name of up to 60 characters.".into();
                     } else {
+                        // A work board over one of the projects' checklists
+                        // the form offered, else an empty one.
+                        let start = match &context["start"] {
+                            Value::Array(picked) => picked.first().and_then(Value::as_str).unwrap_or_default().to_owned(),
+                            _ => text("start"),
+                        };
+                        let board = !form.rename && form.boards.iter().any(|(source, _)| *source == start);
                         let next = match (&dashboard, form.rename) {
                             (Some(dashboard), true) => Dashboard { name, ..dashboard.clone() },
-                            _ => view::new_dashboard(&name, &model::ids(host)),
+                            _ => {
+                                let empty = view::new_dashboard(&name, &model::ids(host));
+                                if board { model::work_board(&empty.id, &name, &start) } else { empty }
+                            }
                         };
                         match model::save(host, next, None, "") {
                             Ok(saved) => {
@@ -524,7 +553,9 @@ impl App {
                                     view.dashboard = saved.id;
                                     view.range = None;
                                     view.values.clear();
-                                    view.editing = true;
+                                    // An empty one is for adding panels to;
+                                    // a work board is ready as it is.
+                                    view.editing = !board;
                                 }
                                 view.form = None;
                                 touched = true;
@@ -573,6 +604,15 @@ impl App {
                 match done {
                     Ok(()) => touched = true,
                     Err(why) => view.notice = format!("Couldn't save that: {why}."),
+                }
+            }
+            // Everything on the board changed up to what it shows now is seen.
+            "mark_seen" => {
+                let marked: Result<(), String> =
+                    view.ran.latest.iter().try_for_each(|(source, seq)| model::mark_seen(host, &view.dashboard, source, *seq));
+                match marked {
+                    Ok(()) => rerun = true,
+                    Err(why) => view.notice = format!("Couldn't mark it seen: {why}."),
                 }
             }
             "restore" => match model::restore(host, &view.dashboard, "") {

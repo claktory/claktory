@@ -307,7 +307,7 @@ class _ComputerRequestCardState extends State<ComputerRequestCard>
           ..._add(palette, type),
         if (request.reason.trim().isNotEmpty) ...[
           const SizedBox(height: Space.m),
-          _Reason(
+          RequestReason(
             askerName: askerName,
             reason: proseCodes(request.reason.trim()),
             color: color,
@@ -358,10 +358,10 @@ class _ComputerRequestCardState extends State<ComputerRequestCard>
       ),
       if (request.overSsh) ...[
         const SizedBox(height: Space.s),
-        _Fact('Asked for', request.sshTarget),
-        _Fact('Goes to', computerRequestDestination(request)),
+        RequestFact('Asked for', request.sshTarget),
+        RequestFact('Goes to', computerRequestDestination(request)),
         if (signIn.isNotEmpty)
-          _Fact(
+          RequestFact(
             request.sshIdentities.isEmpty
                 ? 'Signs in with'
                 : 'Signs in with your ssh keys',
@@ -369,7 +369,7 @@ class _ComputerRequestCardState extends State<ComputerRequestCard>
           ),
         if (request.hostKeyFingerprint.isNotEmpty) ...[
           // Read character by character against the host's own.
-          _Fact(
+          RequestFact(
             'Host key',
             '${_keyType(request.hostKeyType)} ${request.hostKeyFingerprint}',
             mono: true,
@@ -617,9 +617,10 @@ class _ComputerRequestCardState extends State<ComputerRequestCard>
   }
 }
 
-/// One fact of what approving does: "Goes to: matt@build.example.com".
-class _Fact extends StatelessWidget {
-  const _Fact(this.label, this.value, {this.mono = false});
+/// One fact of what approving a request does: "Goes to:
+/// matt@build.example.com".
+class RequestFact extends StatelessWidget {
+  const RequestFact(this.label, this.value, {super.key, this.mono = false});
 
   final String label;
   final String value;
@@ -694,9 +695,11 @@ class _WarningBox extends StatelessWidget {
   }
 }
 
-/// The asker's reason, set apart as its words, never as Claktory's.
-class _Reason extends StatelessWidget {
-  const _Reason({
+/// A request's asker's reason, set apart as its words, never as
+/// Claktory's.
+class RequestReason extends StatelessWidget {
+  const RequestReason({
+    super.key,
     required this.askerName,
     required this.reason,
     required this.color,

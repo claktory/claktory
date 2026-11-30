@@ -14,12 +14,12 @@ use factory_protocol::v1::{self, client_message, server_message::Body};
 /// signed with the Developer ID, say, to check that the supervisor and its
 /// rollback work with signed builds). FACTORYD_UPDATE names the backend the
 /// good update brings, by default the same.
-fn factoryd(variable: &str) -> PathBuf {
+pub(crate) fn factoryd(variable: &str) -> PathBuf {
     std::env::var_os(variable).map_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_factoryd")), PathBuf::from)
 }
 
 /// Stops the supervisor (and so its backend) when the test ends.
-struct Supervisor(Child);
+pub(crate) struct Supervisor(Child);
 
 impl Drop for Supervisor {
     fn drop(&mut self) {
@@ -34,7 +34,7 @@ impl Drop for Supervisor {
     }
 }
 
-fn supervise(home: &Path, port: u16) -> Supervisor {
+pub(crate) fn supervise(home: &Path, port: u16) -> Supervisor {
     supervise_with(home, port, &[])
 }
 
@@ -72,7 +72,7 @@ async fn try_connect(addr: SocketAddr) -> Option<(Client, v1::Workspace)> {
 }
 
 /// Connects once the backend is up again, and waits for its state to pass `until`.
-async fn reconnect(addr: SocketAddr, until: impl Fn(&v1::Workspace) -> bool) -> (Client, View) {
+pub(crate) async fn reconnect(addr: SocketAddr, until: impl Fn(&v1::Workspace) -> bool) -> (Client, View) {
     let deadline = tokio::time::Instant::now() + HANG;
     while tokio::time::Instant::now() < deadline {
         if let Some((client, workspace)) = try_connect(addr).await
@@ -85,7 +85,7 @@ async fn reconnect(addr: SocketAddr, until: impl Fn(&v1::Workspace) -> bool) -> 
     panic!("the backend didn't come back as expected");
 }
 
-fn publish(home: &Path, version: &str, backend: &[u8]) {
+pub(crate) fn publish(home: &Path, version: &str, backend: &[u8]) {
     let release = home.join("releases").join(version);
     std::fs::create_dir_all(&release).expect("mkdir");
     std::fs::write(release.join(factoryd::home::program("factoryd")), backend).expect("write");
@@ -97,7 +97,7 @@ fn publish(home: &Path, version: &str, backend: &[u8]) {
     std::fs::write(home.join("releases/latest"), version).expect("write");
 }
 
-fn install() -> client_message::Body {
+pub(crate) fn install() -> client_message::Body {
     client_message::Body::InstallUpdate(v1::InstallUpdate { app_path: String::new() })
 }
 

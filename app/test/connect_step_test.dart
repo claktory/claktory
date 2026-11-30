@@ -1,6 +1,7 @@
 import 'package:factory_app/backend.dart';
 import 'package:factory_app/connect_step.dart';
 import 'package:factory_app/connections.dart';
+import 'package:factory_app/controls.dart' show Field;
 import 'package:factory_app/drafts.dart';
 import 'package:factory_app/main.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
@@ -138,6 +139,43 @@ void main() {
     await pumpFrames(tester);
     expect(connections.current?.code, _box);
     expect(find.byType(ConnectStep), findsNothing);
+  });
+
+  testWidgets('an app-only Mac joins an organization from Connect, with a '
+      'code or from the account: its link form in the same card, Cancel '
+      'back', (tester) async {
+    await showApp(
+      tester,
+      local: false,
+      results: {
+        'install --check': const InstallResult(result: 'not_installed'),
+      },
+    );
+    final link = find.descendant(
+      of: find.byType(ConnectStep),
+      matching: find.widgetWithText(Field, 'Link'),
+    );
+    Future<void> joinAndCancel() async {
+      await tester.tap(find.text('Join an organization'));
+      await pumpFrames(tester);
+      expect(link, findsOneWidget);
+      expect(find.text('Connect to your Claktory'), findsNothing);
+      await tester.tap(find.text('Cancel'));
+      await pumpFrames(tester);
+      expect(link, findsNothing);
+      expect(find.text('Connect to your Claktory'), findsOneWidget);
+    }
+
+    expect(_field, findsOneWidget);
+    await joinAndCancel();
+    // Back where it was: the code's field.
+    expect(_field, findsOneWidget);
+
+    await tester.tap(find.text('Sign in with your email instead'));
+    await pumpFrames(tester);
+    expect(find.text('Use a code instead'), findsOneWidget);
+    await joinAndCancel();
+    expect(find.text('Use a code instead'), findsOneWidget);
   });
 
   testWidgets('the Mac connect card with an on-screen keyboard inset '

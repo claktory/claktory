@@ -41,6 +41,8 @@ fn config(dir: &std::path::Path) -> Config {
             folders: vec![folder("app", "App"), folder("research", "Research")],
             archived: false,
             brief: String::new(),
+            land_check: String::new(),
+            land_check_minutes: 0,
             other: Default::default(),
         },
         ProjectConfig {
@@ -50,6 +52,8 @@ fn config(dir: &std::path::Path) -> Config {
             folders: Vec::new(),
             archived: false,
             brief: String::new(),
+            land_check: String::new(),
+            land_check_minutes: 0,
             other: Default::default(),
         },
     ];

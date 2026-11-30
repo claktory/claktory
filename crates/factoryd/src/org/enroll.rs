@@ -19,11 +19,17 @@
 //! `org.status`: a device asks again how it stands, with no new proof: a
 //! waiting one learns it was let in, an admitted one gets a fresh pass and
 //! the Claktories it may enter now.
+//!
+//! Both answer an admitted device with its places
+//! (`claktory_link::door::Places`), signed and sealed to it, made as the
+//! door's are, no older than the pass beside them; each pass issued sends
+//! the door fresh ones too.
 
 use std::sync::Arc;
 
 use claktory_link::credentials::DevicePass;
-use claktory_link::document::Scope;
+use claktory_link::document::{Document, Scope};
+use claktory_link::door;
 use claktory_link::{Key, Place, Principal};
 use serde::{Deserialize, Serialize};
 
@@ -80,6 +86,18 @@ struct Enroll {
     platform: String,
 }
 
+/// The most characters of a device's own name or platform kept.
+const MOST_DEVICE_WORDS: usize = 64;
+
+/// A device's own name or platform as it's kept: the device's words,
+/// which reach an admin's agents, on one line of at most 64 characters,
+/// without control or hidden characters.
+fn device_words(raw: &str) -> String {
+    let kept: String =
+        raw.chars().filter(|c| !c.is_control() && !factory_agent::text::hidden(*c)).take(MOST_DEVICE_WORDS).collect();
+    kept.trim().to_owned()
+}
+
 /// What enrolling answers.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -96,6 +114,10 @@ pub enum Enrolled {
         /// apart from the others.
         #[serde(default)]
         roles: std::collections::BTreeMap<String, feed::ListedRole>,
+        /// The same Claktories as the door serves them: signed by the
+        /// organization and sealed to this device, no older than `pass`.
+        #[serde(default)]
+        sealed_places: String,
     },
     /// Waiting for an admin, or for approval.
     Waiting,
@@ -147,6 +169,9 @@ fn status(factory: &Arc<Factory>, caller: &Caller) -> Result<Vec<u8>, Refusal> {
     let listed = people.people.iter().find(|person| person.devices.iter().any(|listed| listed.key == device.hex()));
     let Some(person) = listed else {
         if feed::is_waiting(factory, &device) {
+            if waiting(factory).iter().any(|waiting| waiting.device == device.hex() && people.removed(&waiting.email)) {
+                return Err(refused("removed", "You were removed from this organization."));
+            }
             return Ok(serde_json::to_vec(&Enrolled::Waiting).unwrap_or_default());
         }
         return Err(refused("not_admitted", "This device isn't one the organization admits."));
@@ -158,43 +183,86 @@ fn status(factory: &Arc<Factory>, caller: &Caller) -> Result<Vec<u8>, Refusal> {
 }
 
 /// A pass for `device`, as `email` (Google account `sub`), from the
-/// `people` document's version `serial`.
-fn issue(factory: &Factory, membership: &feed::Membership, device: &Key, email: &str, sub: &str, serial: u64) -> Result<String, Refusal> {
+/// `people` document's version `serial`, with the device's signed places
+/// as of the same moment. The door is sent fresh ones too.
+fn issue(factory: &Factory, membership: &feed::Membership, device: &Key, email: &str, sub: &str, serial: u64) -> Result<Issued, Refusal> {
     let org_key = factory.vault.organization_key().map_err(|_| later(String::new()))?;
+    let iat = now();
     let pass = DevicePass {
         v: 1,
         org: membership.org.b64(),
         device: device.hex(),
         person: email.to_owned(),
         sub: sub.to_owned(),
-        iat: now(),
+        iat,
         exp: None,
         serial,
     };
-    Ok(pass.issue(&org_key))
+    let mut places = places_for(&feed::documents(factory), membership.org, device, email, serial);
+    places.iat = super::door::signed_at(factory, device, &places.places, Some(iat));
+    let sealed = door::seal(&places.sign(&org_key), device).ok_or_else(|| refused("bad_request", ""))?;
+    super::door::changed(factory);
+    Ok(Issued { pass: pass.issue(&org_key), places: sealed })
 }
 
-/// The answer for `person`'s device, admitted with `pass`.
-fn admitted(documents: &[claktory_link::document::Document], person: &Principal, pass: String) -> Enrolled {
-    let grants: Vec<Grants> = documents
+/// A pass just issued, and the sealed places that go with it.
+struct Issued {
+    pass: String,
+    places: String,
+}
+
+/// The answer for `person`'s device, admitted with `issued`.
+fn admitted(documents: &[Document], person: &Principal, issued: Issued) -> Enrolled {
+    let places = places_of(person, &grants_in(documents));
+    let listed: Vec<_> = directory_in(documents).places.into_iter().filter(|listed| places.contains(&listed.id)).collect();
+    let roles = listed.iter().map(|listed| (listed.id.clone(), listed.role)).collect();
+    let names = listed.into_iter().filter(|listed| !listed.name.is_empty()).map(|listed| (listed.id, listed.name)).collect();
+    Enrolled::Admitted { pass: issued.pass, places, names, roles, sealed_places: issued.places }
+}
+
+fn grants_in(documents: &[Document]) -> Vec<Grants> {
+    documents
         .iter()
         .filter(|document| document.topic == "grants")
         .filter_map(|document| serde_json::from_value(document.body.clone()).ok())
-        .collect();
-    let places = places_of(person, &grants);
-    let directory: feed::Directory = documents
+        .collect()
+}
+
+fn directory_in(documents: &[Document]) -> feed::Directory {
+    documents
         .iter()
         .find(|document| document.topic == "directory" && document.scope == Scope::Everyone)
         .and_then(|document| serde_json::from_value(document.body.clone()).ok())
-        .unwrap_or_default();
-    let listed: Vec<_> = directory.places.into_iter().filter(|listed| places.contains(&listed.id)).collect();
-    let roles = listed.iter().map(|listed| (listed.id.clone(), listed.role)).collect();
-    let names = listed
+        .unwrap_or_default()
+}
+
+/// Where `email`'s `device` may go, for the organization `org` to sign
+/// once its time is set: each Claktory the person holds a grant on (the
+/// first `door::MOST_PLACES`), with its name in the directory (cut to
+/// `door::MOST_PLACE_NAME_CHARS`) and its role (a member's, with no name,
+/// for one it doesn't list), as of the `people` version `serial`.
+pub(super) fn places_for(documents: &[Document], org: Key, device: &Key, email: &str, serial: u64) -> door::Places {
+    let person = Principal::org_person(email, org).ok();
+    let granted = person.map(|person| places_of(&person, &grants_in(documents))).unwrap_or_default();
+    let directory = directory_in(documents);
+    if granted.len() > door::MOST_PLACES {
+        tracing::warn!(device = %device.hex(), granted = granted.len(), "a device's places name only the first {}", door::MOST_PLACES);
+    }
+    let places = granted
         .into_iter()
-        .filter(|listed| !listed.name.is_empty())
-        .map(|listed| (listed.id, listed.name))
+        .take(door::MOST_PLACES)
+        .map(|endpoint| {
+            let listed = directory.places.iter().find(|listed| listed.id == endpoint);
+            let role = match listed.map(|listed| listed.role) {
+                Some(feed::ListedRole::Org) => door::PlaceRole::Org,
+                Some(feed::ListedRole::Chat) => door::PlaceRole::Chat,
+                Some(feed::ListedRole::Member) | None => door::PlaceRole::Member,
+            };
+            let name = listed.map(|listed| listed.name.chars().take(door::MOST_PLACE_NAME_CHARS).collect()).unwrap_or_default();
+            door::Place { name, endpoint, role }
+        })
         .collect();
-    Enrolled::Admitted { pass, places, names, roles }
+    door::Places { v: 1, org: org.b64(), device: device.hex(), person: email.to_owned(), places, iat: 0, serial }
 }
 
 fn refused(code: &str, message: &str) -> Refusal {
@@ -205,7 +273,9 @@ async fn enroll(factory: &Arc<Factory>, caller: &Caller, body: &[u8]) -> Result<
     let membership = on_the_org_claktory(factory)?;
     // A device enrolls with its own key, with or without a pass already.
     let device = device_of(caller)?;
-    let asked: Enroll = serde_json::from_slice(body).map_err(|_| refused("bad_request", ""))?;
+    let mut asked: Enroll = serde_json::from_slice(body).map_err(|_| refused("bad_request", ""))?;
+    asked.device_name = device_words(&asked.device_name);
+    asked.platform = device_words(&asked.platform);
     let here = Place::Claktory(membership.publisher);
     let documents = feed::documents(factory);
     let body_of = |topic: &str, scope: &Scope| {
@@ -218,11 +288,7 @@ async fn enroll(factory: &Arc<Factory>, caller: &Caller, body: &[u8]) -> Result<
     let proof =
         factory.org.google.check(&asked.id_token, &admission.google.client_ids, &nonce, now()).await.map_err(|code| refused(code, ""))?;
     let person = Principal::org_person(&proof.email, membership.org).map_err(|_| refused("not_admitted", ""))?;
-    let grants: Vec<Grants> = documents
-        .iter()
-        .filter(|document| document.topic == "grants")
-        .filter_map(|document| serde_json::from_value(document.body.clone()).ok())
-        .collect();
+    let grants = grants_in(&documents);
     let named_admin = grants
         .iter()
         .flat_map(|grants| &grants.grants)
@@ -250,6 +316,9 @@ async fn enroll(factory: &Arc<Factory>, caller: &Caller, body: &[u8]) -> Result<
         .unwrap_or_default();
     if people.revoked_devices.contains(&device.hex()) {
         return Err(refused("revoked", "This device was removed from the organization."));
+    }
+    if people.removed(&proof.email) {
+        return Err(refused("removed", "You were removed from this organization."));
     }
     let someone_elses = people
         .people
@@ -303,11 +372,172 @@ fn places_of(person: &Principal, grants: &[Grants]) -> Vec<String> {
         .filter_map(feed::GrantRecord::grant)
         .filter(|grant| grant.who == *person)
         .filter_map(|grant| match grant.place {
-            Place::Claktory(key) | Place::App { claktory: key, .. } => Some(Key::hex(&key)),
+            Place::Claktory(key) | Place::App { claktory: key, .. } | Place::Room { claktory: key, .. } => Some(Key::hex(&key)),
             Place::Org => None,
         })
         .collect();
     places.sort();
     places.dedup();
     places
+}
+
+/// A device waiting on the org Claktory for an admin or for approval.
+pub(crate) struct Waiting {
+    /// Its endpoint (hex).
+    pub(crate) device: String,
+    pub(crate) email: String,
+    pub(crate) sub: String,
+    pub(crate) name: String,
+    pub(crate) platform: String,
+    /// When it asked, Unix seconds.
+    pub(crate) at: i64,
+    /// It proved a Google account other than the one its email's person is
+    /// pinned to (interface 01): it can't be let in as their device.
+    pub(crate) another_account: bool,
+}
+
+/// The devices waiting, oldest first, each marked if it's another Google
+/// account than its person's, as the people in force say now.
+pub(crate) fn waiting(factory: &Factory) -> Vec<Waiting> {
+    let people: People = feed::documents(factory)
+        .into_iter()
+        .find(|document| document.topic == "people" && document.scope == Scope::Everyone)
+        .and_then(|document| serde_json::from_value(document.body).ok())
+        .unwrap_or_default();
+    let mut waiting = waiting_rows(factory);
+    for device in &mut waiting {
+        device.another_account = another_account(&people, &device.email, &device.sub);
+    }
+    waiting
+}
+
+/// Whether `people` pin `email` to a Google account other than `sub`.
+fn another_account(people: &People, email: &str, sub: &str) -> bool {
+    people.people.iter().any(|person| person.email.eq_ignore_ascii_case(email) && person.sub != sub)
+}
+
+fn waiting_rows(factory: &Factory) -> Vec<Waiting> {
+    let db = factory.store.db();
+    let read = db.prepare("SELECT device, email, sub, name, platform, at FROM org_waiting ORDER BY at, device").and_then(|mut statement| {
+        statement
+            .query_map([], |row| {
+                Ok(Waiting {
+                    device: row.get(0)?,
+                    email: row.get(1)?,
+                    sub: row.get(2)?,
+                    name: row.get(3)?,
+                    platform: row.get(4)?,
+                    at: row.get(5)?,
+                    another_account: false,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()
+    });
+    read.inspect_err(|error| tracing::error!(%error, "could not read the devices waiting")).unwrap_or_default()
+}
+
+/// Tests: `decide`, as an admin (`by`) would through the org app.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub async fn decide_for_tests(factory: &Arc<Factory>, device: &str, approve: bool, _by: &feed::Publisher) -> Result<(), String> {
+    decide(factory, device, approve).await.map_err(|refused| refused.to_string())
+}
+
+/// Tests: the devices waiting, by endpoint, each with whether it's another
+/// Google account than its person's.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn waiting_accounts_for_tests(factory: &Factory) -> Vec<(String, bool)> {
+    let mut waiting: Vec<(String, bool)> = waiting(factory).into_iter().map(|waiting| (waiting.device, waiting.another_account)).collect();
+    waiting.sort();
+    waiting
+}
+
+/// An admin's decision on the waiting device `device` (its endpoint, hex):
+/// let in, it's listed under its person, checked again now: not revoked,
+/// not someone else's, its person not removed and still under the
+/// organization's limit, and the Google account it proved the one its
+/// person is pinned to (binding another account is a decision of its own,
+/// interface 01, so such a device can only be turned away); turned away,
+/// it waits no more. A new person is pinned to the account it proved.
+/// Published as the organization's own doing: only enrolling and this put
+/// a device in, whoever drives (`feed::publish_by`).
+pub(crate) async fn decide(factory: &Arc<Factory>, device: &str, approve: bool) -> Result<(), feed::Refused> {
+    let invalid = |why: &str| feed::Refused::Invalid(why.to_owned());
+    let _enrolling = factory.org.enrolling.lock().await;
+    let Some(waiting) = waiting(factory).into_iter().find(|waiting| waiting.device == device) else {
+        return Err(invalid("That device isn't waiting."));
+    };
+    let forget = || {
+        factory
+            .store
+            .db()
+            .execute("DELETE FROM org_waiting WHERE device = ?1", [device])
+            .map(|_| super::door::changed(factory))
+            .map_err(|error| feed::Refused::Failed(format!("Couldn't keep the decision: {error}.")))
+    };
+    if !approve {
+        return forget();
+    }
+    let documents = feed::documents(factory);
+    let body_of = |topic: &str, scope: &Scope| {
+        documents.iter().find(|document| document.topic == topic && document.scope == *scope).map(|document| (document.version, document.body.clone()))
+    };
+    let (in_force, mut people): (u64, People) = body_of("people", &Scope::Everyone)
+        .map(|(version, body)| (version, serde_json::from_value(body).unwrap_or_default()))
+        .unwrap_or_default();
+    let limit = feed::membership(factory)
+        .and_then(|membership| body_of("admission", &Scope::Place(Place::Claktory(membership.publisher))))
+        .and_then(|(_, body)| serde_json::from_value::<Admission>(body).ok())
+        .map_or(0, |admission| admission.devices.per_person);
+    if people.revoked_devices.iter().any(|revoked| revoked == device) {
+        return Err(invalid("This device was removed from the organization."));
+    }
+    if people.removed(&waiting.email) {
+        return Err(invalid("Its person was removed from the organization."));
+    }
+    let theirs = |person: &Person| person.email.eq_ignore_ascii_case(&waiting.email);
+    if people.people.iter().any(|person| !theirs(person) && person.devices.iter().any(|listed| listed.key == device)) {
+        return Err(invalid("This device is someone else's in the organization."));
+    }
+    if another_account(&people, &waiting.email, &waiting.sub) {
+        return Err(invalid(&format!(
+            "This device signed in with another Google account using {}, not the one that's theirs, so it can't be let in as their device.",
+            waiting.email
+        )));
+    }
+    let listed = PersonDevice { key: device.to_owned(), name: waiting.name.clone() };
+    match people.people.iter_mut().find(|person| theirs(person)) {
+        Some(person) => {
+            if !person.devices.iter().any(|known| known.key == device) {
+                if person.devices.len() >= limit {
+                    return Err(invalid("Its person has as many devices as this organization allows."));
+                }
+                person.devices.push(listed);
+            }
+        }
+        None => people.people.push(Person { email: waiting.email.clone(), sub: waiting.sub.clone(), name: String::new(), devices: vec![listed] }),
+    }
+    let body = serde_json::to_value(&people).map_err(|error| feed::Refused::Failed(error.to_string()))?;
+    feed::publish_by(factory, &feed::Publisher::Organization, "people", Scope::Everyone, body, Some(in_force))?;
+    forget()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A device is another account's unless its person is pinned to the
+    /// very Google account it proved: a person pinned to none (which no
+    /// published list holds) counts as another's, so approving it never
+    /// picks one for them.
+    #[test]
+    fn a_device_is_its_persons_only_with_the_account_they_are_pinned_to() {
+        let person = |sub: &str| Person { email: "Ana@urcompany.com".into(), sub: sub.into(), name: String::new(), devices: Vec::new() };
+        let people = |sub: &str| People { people: vec![person(sub)], ..People::default() };
+        assert!(!another_account(&people("g-ana"), "ana@urcompany.com", "g-ana"));
+        assert!(another_account(&people("g-ana"), "ana@urcompany.com", "g-other"));
+        assert!(another_account(&people(""), "ana@urcompany.com", "g-ana"), "pinned to none");
+        assert!(!another_account(&people("g-ana"), "bo@urcompany.com", "g-bo"), "someone new");
+    }
 }

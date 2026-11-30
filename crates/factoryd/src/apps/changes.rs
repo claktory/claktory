@@ -408,6 +408,14 @@ pub(crate) fn between(db: &rusqlite::Connection, from: i64, before: i64, limit: 
     statement.query_map(params![from, before, limit], Change::read)?.collect()
 }
 
+/// The app's changes made since `since` (ms: its install), newest first,
+/// at most `limit`; for apps_list (B22).
+pub(crate) fn of_app(db: &rusqlite::Connection, app: &str, since: i64, limit: i64) -> rusqlite::Result<Vec<Change>> {
+    let mut statement =
+        db.prepare(&format!("SELECT {COLUMNS} FROM app_access_changes WHERE app = ?1 AND at >= ?2 ORDER BY at DESC, id DESC LIMIT ?3"))?;
+    statement.query_map(params![app, since, limit], Change::read)?.collect()
+}
+
 /// Who set each of the app's sources and agents to what it is: the last
 /// change since it was installed that left it as it is now.
 pub(crate) fn given(factory: &Factory, app: &AppConfig) -> (BTreeMap<String, v1::AppAccessGiven>, BTreeMap<String, v1::AppAccessGiven>) {
@@ -455,6 +463,12 @@ pub(crate) fn given(factory: &Factory, app: &AppConfig) -> (BTreeMap<String, v1:
 /// checked who may.
 pub(crate) async fn apply(factory: &Arc<Factory>, app_id: &str, to: &Access, how: How<'_>) -> Result<Option<i64>, RequestError> {
     let manifest = factory.apps.manifest(app_id).ok_or_else(|| RequestError::Apps(format!("There's no app \"{app_id}\" installed.")))?;
+    // The organization's own app is given only by someone it lets manage
+    // it, themselves (GrantApp, checked where they ask), never on a card,
+    // by Rivet or by undoing.
+    if manifest.org.is_some() && matches!(how.via, Via::Rivet | Via::Card | Via::Undo) {
+        return Err(RequestError::Apps(format!("The {} app is your organization's: whoever manages it there gives it to agents.", manifest.name)));
+    }
     let mut was: Option<(Access, Labels)> = None;
     factory
         .edit_config(|config| {

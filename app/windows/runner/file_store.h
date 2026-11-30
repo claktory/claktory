@@ -29,6 +29,26 @@ std::optional<std::string> WriteWholeFile(const std::wstring& path,
 // Removes [path]; nothing there is no failure.
 std::optional<std::string> DeleteFileIfThere(const std::wstring& path);
 
+// [data] sealed with user DPAPI and [entropy] (CRYPTPROTECT_UI_FORBIDDEN):
+// only this Windows account on this PC opens it, and only with the same
+// entropy. The error's words, or nullopt with [sealed] set.
+std::optional<std::string> SealWithDpapi(const std::string& data,
+                                         const std::string& entropy,
+                                         const wchar_t* description,
+                                         std::string* sealed);
+
+struct DpapiOpened {
+  // kNotThisOne: another account's, damaged, or sealed with other entropy;
+  // it won't open by trying again. kUnavailable: DPAPI can't now (a sign-in
+  // without the account's password).
+  enum class Status { kOpened, kNotThisOne, kUnavailable };
+  Status status = Status::kUnavailable;
+  std::string data;
+  std::string error;
+};
+
+DpapiOpened OpenWithDpapi(const std::string& sealed, const std::string& entropy);
+
 // A JSON file in the app's folder: the drafts, the window's place. Plain JSON:
 // the folder is this account's only, as the Mac's user defaults are.
 class JsonFile {

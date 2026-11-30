@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The pairing page's App Link, in the release build only: Claktory Dev
-     isn't in claktory.com's assetlinks.json, so it never takes the real
-     app's pairing links. -->
+<!-- The pairing page's App Link and organizations' join links, in the
+     release build only: Claktory Dev isn't in claktory.com's
+     assetlinks.json, so it never takes the real app's links. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application>
         <activity android:name=".LinkActivity">
@@ -12,6 +12,18 @@
                 <data android:scheme="https"/>
                 <data android:host="claktory.com"/>
                 <data android:path="/pair"/>
+            </intent-filter>
+            <!-- https://<organization>.claktory.com/join (JoinLinks). A
+                 filter of its own, so its host and path don't combine with
+                 the pairing page's. A wildcard host is verified against
+                 the assetlinks.json at claktory.com itself. -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:scheme="https"/>
+                <data android:host="*.claktory.com"/>
+                <data android:path="/join"/>
             </intent-filter>
         </activity>
     </application>

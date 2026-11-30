@@ -236,17 +236,18 @@ void main() {
       await tester.pump();
       expect(copied, ['Defaults']);
 
-      await revealInSettings(tester, find.textContaining('A soft glow'));
+      // Display's first description, in sight as the section opens.
+      final caption = find.textContaining('Choose where each kind opens');
+      await revealInSettings(tester, caption);
       await tester.pump();
-      final glow = find.textContaining('A soft glow');
       await rightClick(
         tester,
-        glow,
-        at: tester.getTopLeft(glow) + const Offset(40, 8),
+        caption,
+        at: tester.getTopLeft(caption) + const Offset(8, 8),
       );
       await tester.tap(copyItem);
       await tester.pump();
-      expect(copied.last, 'soft');
+      expect(copied.last, 'Choose');
 
       // A button's label isn't selected: nothing to copy, so no menu.
       await rightClick(tester, find.text('Done'));
@@ -255,8 +256,8 @@ void main() {
       // Everything on the page, copied, leaves the buttons' labels out.
       await rightClick(
         tester,
-        glow,
-        at: tester.getTopLeft(glow) + const Offset(40, 8),
+        caption,
+        at: tester.getTopLeft(caption) + const Offset(8, 8),
       );
       await tester.sendKeyDownEvent(LogicalKeyboardKey.meta);
       await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
@@ -264,7 +265,7 @@ void main() {
       await tester.sendKeyUpEvent(LogicalKeyboardKey.meta);
       await tester.pump();
       // The section shown, its title too, and none of the index beside it.
-      expect(copied.last, contains('A soft glow'));
+      expect(copied.last, contains('Choose where each kind opens'));
       expect(copied.last, startsWith('Display'));
       expect(copied.last, isNot(contains('Done')));
       expect(copied.last, isNot(contains('Defaults')));

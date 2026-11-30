@@ -68,6 +68,9 @@ class MainFlutterWindow: NSWindow {
     // Copying a secret, such as a device's add code, hidden from clipboard
     // managers (SecretClipboard.swift).
     SecretClipboard.register(with: flutterViewController.engine.binaryMessenger)
+    // Text fields' names for VoiceOver, which the engine leaves out
+    // (TextFieldNames.swift).
+    TextFieldNames.register(with: flutterViewController.engine.binaryMessenger)
     // The keys of end-to-end direct messages, in the data-protection
     // keychain (DmKeys.swift).
     DmKeys.register(with: flutterViewController.engine.binaryMessenger)
@@ -79,6 +82,13 @@ class MainFlutterWindow: NSWindow {
         group: DmKeyStore.entitledGroup(), dataProtection: true,
         service: "com.claktory.account-key"),
       channel: "factory/account-key")
+    // The organizations this Mac joined, each its own key and pass
+    // (OrgIdentities.swift).
+    OrgIdentities.register(with: flutterViewController.engine.binaryMessenger)
+    // Signing in with Google to join an organization: the system's own
+    // sheet, only Google's pages in a release build (GoogleSignIn.swift,
+    // shared with the iPhone).
+    GoogleSignIn.register(with: flutterViewController.engine.binaryMessenger)
     // The system's notifications, and whether the person is using the app
     // (Notifications.swift).
     Notifications.register(with: flutterViewController.engine.binaryMessenger, window: self)
@@ -558,8 +568,8 @@ class MainFlutterWindow: NSWindow {
   }
 
   /// Actual Size, Zoom In and Zoom Out at the top of the View menu, as in
-  /// Safari, then Focus on Needs You (added by AppDelegate once the menu is
-  /// loaded). Before: Actual Size, Zoom In and Zoom Out, as in
+  /// Safari, then Focus on Needs You and Search… (added by AppDelegate
+  /// once the menu is loaded). Before: Actual Size, Zoom In and Zoom Out, as in
   /// Safari (added by AppDelegate once the menu is loaded). The app's own keys (app/lib/zoom.dart) get ⌘+, ⌘− and ⌘0
   /// first; these items are how the menu shows them, and take the keys when
   /// nothing in the window has focus.
@@ -591,7 +601,12 @@ class MainFlutterWindow: NSWindow {
       title: "Focus on Needs You", action: #selector(focusMode(_:)), keyEquivalent: "n")
     focus.keyEquivalentModifierMask = [.command, .shift]
     view.insertItem(focus, at: items.count + 1)
-    view.insertItem(.separator(), at: items.count + 2)
+    // Search's key, ⌘K, which the app takes first too (⌥⌘F also opens it).
+    let search = NSMenuItem(
+      title: "Search…", action: #selector(search(_:)), keyEquivalent: "k")
+    search.keyEquivalentModifierMask = .command
+    view.insertItem(search, at: items.count + 2)
+    view.insertItem(.separator(), at: items.count + 3)
   }
 
   /// Check for Updates… under About in the app's menu, as in every Mac app
@@ -626,6 +641,7 @@ class MainFlutterWindow: NSWindow {
   @objc func zoomIn(_ sender: Any?) { menuChannel?.invokeMethod("zoomIn", arguments: nil) }
   @objc func zoomOut(_ sender: Any?) { menuChannel?.invokeMethod("zoomOut", arguments: nil) }
   @objc func focusMode(_ sender: Any?) { menuChannel?.invokeMethod("focusMode", arguments: nil) }
+  @objc func search(_ sender: Any?) { menuChannel?.invokeMethod("search", arguments: nil) }
 
   // Unsent drafts in the agents' message boxes, by agent id (app/lib/drafts.dart),
   // in this app's user defaults on this device: the person's decision, the one

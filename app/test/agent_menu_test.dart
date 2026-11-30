@@ -5,6 +5,7 @@
 // conversation, the panel comes over it.
 import 'package:factory_app/agent_view.dart' show AgentView;
 import 'package:factory_app/controls.dart' show HoverCard;
+import 'package:factory_app/layout.dart' show leaves;
 import 'package:factory_app/forms.dart' show AgentSettingsForm;
 import 'package:factory_app/highlights.dart' show Glow;
 import 'package:factory_app/ipad/effort_segments.dart';
@@ -178,7 +179,10 @@ void main() {
     expect(find.text('Tasks · 2 running'), findsOneWidget);
     await tester.tap(said('Tasks, 2 running'));
     await settle(tester);
-    expect(harness.last.openPanel.extensionId, 'tasks');
+    expect(
+      leaves(harness.last.setLayout.root).map((leaf) => leaf.leaf.path),
+      contains('tasks'),
+    );
     // Open, it's tinted, and a click closes it.
     await harness.apply(
       tester,
@@ -186,7 +190,7 @@ void main() {
     );
     await tester.tap(said('Tasks, 2 running'));
     await settle(tester);
-    expect(harness.last.openPanel.extensionId, '');
+    expect(harness.last.setLayout.hasRoot(), isFalse);
   });
 
   testWidgets('the meter explains itself and opens nothing', (tester) async {
@@ -442,11 +446,11 @@ void main() {
     expect(seen, ['tasks', 'checklist', 'meter', 'effort', 'role']);
   });
 
-  testWidgets('with no room beside the conversation the panel comes over it, '
-      'and Esc closes it', (tester) async {
+  testWidgets("an older Claktory's panel: with no room beside the "
+      'conversation it comes over it, and Esc closes it', (tester) async {
     final harness = await showHeader(
       tester,
-      header(openPanel: 'checklist'),
+      header(openPanel: 'checklist')..version = 'v0.1.32',
       size: const Size(900, 800),
     );
     expect(find.byKey(const ValueKey('panel-over')), findsOneWidget);

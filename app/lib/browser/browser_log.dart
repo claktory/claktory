@@ -11,6 +11,7 @@ import '../identity.dart';
 import '../mobile/metrics.dart';
 import '../protocol/factory/v1/factory.pb.dart';
 import '../scope.dart';
+import '../settings_shell.dart' show SettingAnchor;
 import '../settings_view.dart' show SettingRequests;
 import '../tell_rivet.dart' show ErrorLine;
 import '../usage.dart' show formatAge;
@@ -213,32 +214,35 @@ class _BrowserLogSettingsState extends State<BrowserLogSettings>
           style: type.body.copyWith(color: palette.textMuted),
         ),
         const SizedBox(height: Space.m),
-        Wrap(
-          spacing: Space.s,
-          runSpacing: Space.s,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [
-            ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 240),
-              child: Select<String>(
-                title: 'Show',
-                value: _agent,
-                options: [
-                  const SelectOption('', 'All agents'),
-                  for (final agent in agents)
-                    SelectOption(agent.id, agent.name),
-                  if (_agent.isNotEmpty &&
-                      !agents.any((agent) => agent.id == _agent))
-                    SelectOption(_agent, _agent),
-                ],
-                onChanged: _choose,
+        SettingAnchor(
+          id: 'browser-log',
+          child: Wrap(
+            spacing: Space.s,
+            runSpacing: Space.s,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 240),
+                child: Select<String>(
+                  title: 'Show',
+                  value: _agent,
+                  options: [
+                    const SelectOption('', 'All agents'),
+                    for (final agent in agents)
+                      SelectOption(agent.id, agent.name),
+                    if (_agent.isNotEmpty &&
+                        !agents.any((agent) => agent.id == _agent))
+                      SelectOption(_agent, _agent),
+                  ],
+                  onChanged: _choose,
+                ),
               ),
-            ),
-            Button(
-              label: 'Clear log…',
-              onPressed: _entries.isEmpty ? null : _clear,
-            ),
-          ],
+              Button(
+                label: 'Clear log…',
+                onPressed: _entries.isEmpty ? null : _clear,
+              ),
+            ],
+          ),
         ),
         const SizedBox(height: Space.m),
         if (_failed case final why? when _entries.isEmpty)

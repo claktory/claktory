@@ -4,8 +4,8 @@
 //! (`crate::card_actions::Action::Browser`), or, when this computer needs
 //! setting up first and a fixed command does it without a password, an
 //! Execute card whose command is that one (`Command::browser`): run, it
-//! turns the browser on. Approving either is the person's alone
-//! (`crate::authority::Class::LocalUnlessBrowserCard`); what it turns on,
+//! turns the browser on. Approving either is the person's alone, as
+//! turning it on is (`crate::card_actions::Action::underlying`); what it turns on,
 //! and for whom, is read from the card as it was asked, never from the
 //! answer.
 
@@ -381,34 +381,4 @@ pub(crate) async fn after_setup(factory: &Arc<Factory>, asker: &str, whose: &Who
 pub(crate) fn told_target(factory: &Arc<Factory>, agent: &str, text: &str, summary: &str) {
     let person = factory.person_capitalized();
     factory.deliver_event(agent, format!("{person} approved a request to give you Claktory's browser. {text}"), crate::factory::host_event(summary.to_owned()));
-}
-
-/// Whether `request` approves a card that turns a browser on: the person's
-/// alone (`crate::authority::Class::LocalUnlessBrowserCard`). Read from the
-/// card as kept; when it can't be found, any such card of that agent's
-/// waiting counts.
-pub(crate) fn answer_turns_browser_on(factory: &Factory, request: &v1::AnswerAsk) -> bool {
-    if request.dismiss || request.reply || request.resolve {
-        return false;
-    }
-    let id = {
-        let inner = factory.lock();
-        let entry = inner.agents.get(&request.agent_id).and_then(|runtime| runtime.transcript.as_ref()).and_then(|transcript| transcript.entry(request.seq));
-        match entry.and_then(|entry| entry.kind.as_ref()) {
-            Some(v1::entry::Kind::AskPerson(ask)) => ask.id.parse::<i64>().ok(),
-            _ => None,
-        }
-    };
-    let db = factory.store.db();
-    let actions: rusqlite::Result<Vec<String>> = match id {
-        Some(id) => db.query_row("SELECT action FROM asks WHERE id = ?1", [id], |row| row.get::<_, Option<String>>(0)).map(|action| action.into_iter().collect()),
-        None => db
-            .prepare("SELECT action FROM asks WHERE agent = ?1 AND state = 'pending' AND action IS NOT NULL")
-            .and_then(|mut statement| statement.query_map([&request.agent_id], |row| row.get::<_, String>(0))?.collect()),
-    };
-    match actions {
-        Ok(actions) => actions.iter().any(|action| target_of(action).is_some()),
-        Err(rusqlite::Error::QueryReturnedNoRows) => false,
-        Err(_) => true,
-    }
 }

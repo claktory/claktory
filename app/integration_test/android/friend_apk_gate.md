@@ -117,6 +117,9 @@ the AVD's attached test driver itself is not proof of a friend's USB-free phone.
 
 ```sh
 python3 "$G" --adb "$A" --stage fresh ui --app-foreground \
+  --expect 'Join an organization' --expect 'Scan or paste a code' \
+  --absent 'Scan code instead' --tap 'Scan or paste a code'
+python3 "$G" --adb "$A" --stage paste ui \
   --expect 'Paste code' --absent 'Scan code' --absent 'Scan code instead'
 python3 "$G" --adb "$A" --stage instructions ui --contains --expect \
   "Paste the code for this phone. Find it in Settings → Devices → Add a device on a device that's already connected, or where you set up your Claktory."

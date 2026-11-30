@@ -8,6 +8,8 @@ import 'package:flutter/services.dart';
 
 import 'device_account.dart';
 import 'ipad/ink_bridge.dart' show InkJournal;
+import 'org/identities.dart';
+import 'org/identity.dart';
 import 'tunnel_client.dart' show newDeviceKey;
 import 'viewers/file_cache.dart' show FileCache;
 import 'voice_keep.dart' show forgetKeptVoices, keptClaktoryKey;
@@ -15,8 +17,9 @@ import 'voice_keep.dart' show forgetKeptVoices, keptClaktoryKey;
 /// A Factory on another machine, as its pairing code describes it. Since
 /// the private tunnel: `factory://?t=<token>&name=<name>&e=<endpoint>`
 /// (its iroh endpoint id), then `&r=<relay URL>` for each relay it can be
-/// reached through and `&a=<ip:port>` for each direct address, and its
-/// `&color=`. Before it:
+/// reached through and `&a=<ip:port>` for each direct address, its
+/// `&color=`, and `&l=` where it's looked up when not n0's: `none`, or a
+/// lookup's URL. Before it:
 /// `factory://<host>:<port>?t=<token>&fp=<SHA-256>&name=<machine>`, with
 /// its certificate's SHA-256.
 ///
@@ -37,7 +40,37 @@ class RemoteFactory {
     this.relays = const [],
     this.addresses = const [],
     this.accountId = '',
+    this.org = '',
+    this.orgName = '',
+    this.orgDomain = '',
+    this.lookup = '',
   });
+
+  /// One of [identity]'s organization's Claktories, [place]: reached on
+  /// that identity's own key and relays, let in on its pass. Never a
+  /// pairing code: its [code] is this app's own, and a pasted one is never
+  /// read as one.
+  factory RemoteFactory.orgPlace(OrgIdentity identity, OrgPlace place) {
+    final endpoint = place.endpoint.toLowerCase();
+    return RemoteFactory(
+      code: Uri(
+        scheme: orgPlaceScheme,
+        host: '',
+        queryParameters: {'o': identity.org, 'e': endpoint},
+      ).toString(),
+      host: '',
+      port: 0,
+      token: '',
+      fingerprint: '',
+      name: place.name,
+      endpointId: endpoint,
+      relays: identity.answer.relays,
+      lookup: identity.answer.lookup,
+      org: identity.org,
+      orgName: identity.answer.shownName,
+      orgDomain: identity.answer.shownDomain,
+    );
+  }
 
   /// One of the person's Claktories, found through their account.
   factory RemoteFactory.fromAccount(AccountClaktory claktory) {
@@ -90,8 +123,33 @@ class RemoteFactory {
   /// was found there, connected to without a code; empty for a code's.
   final String accountId;
 
+  /// The organization (its key) whose Claktory this is, reached as that
+  /// organization's identity on this device; empty for the person's own.
+  final String org;
+
+  /// That organization's name, as its link gave it ("Acme"): only the
+  /// link's word, so it never shows without [orgDomain].
+  final String orgName;
+
+  /// Where that organization is, as far as its link vouches for it
+  /// (`LinkAnswer.shownDomain`: "acme.com").
+  final String orgDomain;
+
+  /// The organization as it shows on one line: "Acme (acme.com)", or the
+  /// domain alone when it's also its name.
+  String get orgLabel =>
+      orgName == orgDomain ? orgDomain : '$orgName ($orgDomain)';
+
+  /// Where it's looked up: a pairing code's `l=` (empty: n0's lookup;
+  /// `none`; or a lookup's URL), or an organization's lookup, as its link
+  /// gave it (empty: none).
+  final String lookup;
+
   /// Found through the account: it lets this device in on its account.
   bool get fromAccount => accountId.isNotEmpty;
+
+  /// One of an organization's Claktories ([RemoteFactory.orgPlace]).
+  bool get ofOrg => org.isNotEmpty;
 
   /// Whether the app reaches it through the private tunnel.
   bool get tunnelled => endpointId.isNotEmpty;
@@ -144,6 +202,10 @@ final _socketAddress = RegExp(
 /// Claktory writes today, and `claktory://` in the same shapes, read
 /// ahead of the backend writing it so the apps out by then follow it.
 const pairingSchemes = {'factory', 'claktory'};
+
+/// The scheme of the codes this app makes for an organization's Claktories
+/// ([RemoteFactory.orgPlace]): never a pairing code's.
+const orgPlaceScheme = 'claktory-org';
 
 /// The page a pairing code's QR code may open (#352 P6): the code's query,
 /// unchanged, after its `#`, so a phone's camera opens Claktory, or the
@@ -302,6 +364,7 @@ RemoteFactory? _parsePairingCode(String text, bool fromAccount) {
     endpointId: endpointId,
     relays: relays,
     addresses: addresses,
+    lookup: query['l'] ?? '',
   );
 }
 
@@ -322,10 +385,13 @@ class Connections extends ChangeNotifier {
     List<RemoteFactory>? saved,
     Map<String, String>? keys,
     DeviceAccount? account,
+    OrgIdentities? orgs,
   ]) : _saved = saved ?? [],
        _keys = keys ?? {},
-       account = account ?? DeviceAccount() {
+       account = account ?? DeviceAccount(),
+       orgs = orgs ?? OrgIdentities(MemoryOrgIdentityStore()) {
     this.account.onKept = _changed;
+    this.orgs.addListener(_orgsChanged);
   }
 
   /// Reads what this device keeps; a code that isn't one is left out.
@@ -335,6 +401,7 @@ class Connections extends ChangeNotifier {
   static Future<Connections> load(
     ConnectionStorage storage, {
     AccountKeyVault vault = const AccountKeyVault(),
+    OrgIdentities? orgs,
   }) async {
     final StoredConnections kept;
     try {
@@ -350,19 +417,42 @@ class Connections extends ChangeNotifier {
     RemoteFactory? parse(String code) =>
         parsePairingCode(code, fromAccount: true);
     final saved = [for (final code in kept.saved) ?parse(code)];
-    final current = parse(kept.current);
-    if (current != null && !saved.contains(current)) saved.add(current);
+    await orgs?.load();
+    final current =
+        parse(kept.current) ??
+        orgPlacesOf(orgs)
+            .where((place) => place.code == kept.current)
+            .firstOrNull;
+    if (current != null && !current.ofOrg && !saved.contains(current)) {
+      saved.add(current);
+    }
     bool known(String code) => saved.any((target) => target.code == code);
     // A Mac signed in through its own Claktory keeps its account key in
     // the keychain, apart (#529).
     final vaulted = DeviceAccount.keyInVault(kept.account)
         ? await vault.read()
         : null;
-    return Connections(storage, current, saved, {
-      for (final MapEntry(:key, :value) in kept.keys.entries)
-        if (known(key)) key: value,
-    }, DeviceAccount.kept(kept.account, vaulted: vaulted));
+    return Connections(
+        storage,
+        current,
+        saved,
+        {
+          for (final MapEntry(:key, :value) in kept.keys.entries)
+            if (known(key)) key: value,
+        },
+        DeviceAccount.kept(kept.account, vaulted: vaulted),
+        orgs,
+      )
+      // One of an organization's Claktories, which this run hasn't been
+      // told of yet: shown once its organization says it may go there.
+      .._awaited = current == null && kept.current.isNotEmpty
+          ? kept.current
+          : null;
   }
+
+  /// The code of the Claktory shown when the app last ran, while it waits
+  /// for its organization to say this device may still go there.
+  String? _awaited;
 
   final ConnectionStorage _storage;
 
@@ -409,9 +499,91 @@ class Connections extends ChangeNotifier {
   /// their Claktories and show them it's theirs. Kept with the rest.
   final DeviceAccount account;
 
+  /// The organizations this device joined, each an identity of its own
+  /// with its own key, kept apart from the person's (org/identities.dart).
+  final OrgIdentities orgs;
+
+  /// The Claktories of the organizations this device is in, each
+  /// organization's in the order it gives them, organizations in the order
+  /// they were joined. All of them are connected at once, as [saved] are.
+  List<RemoteFactory> get orgPlaces => orgPlacesOf(orgs);
+
+  /// [orgs]'s Claktories, as [orgPlaces].
+  static List<RemoteFactory> orgPlacesOf(OrgIdentities? orgs) => [
+    for (final identity in orgs?.all ?? const <OrgIdentity>[])
+      if (identity.state == OrgState.admitted)
+        for (final place
+            in orgs?.placesOf(identity.org)?.places ?? const <OrgPlace>[])
+          RemoteFactory.orgPlace(identity, place),
+  ];
+
+  /// The organization identity [target] is reached as; null for one of the
+  /// person's own.
+  OrgIdentity? identityOf(RemoteFactory target) =>
+      target.ofOrg ? orgs.of(target.org) : null;
+
+  /// The pass [target]'s organization gave this device, for its Hello;
+  /// empty for one of the person's own.
+  String orgPass(RemoteFactory target) => identityOf(target)?.pass ?? '';
+
+  /// Asks the organization's Claktory where [identity] stands now
+  /// (`org.status`), keeping what it says (`Enrollment.status`); null
+  /// where nothing asks (tests).
+  Future<Object?> Function(OrgIdentity identity)? askStatus;
+
+  /// Asks again where this device stands in the organization [org]: its
+  /// pass and Claktories as they are now, after one of them turned it
+  /// away.
+  Future<void> refreshOrg(String org) async {
+    final identity = orgs.of(org);
+    final ask = askStatus;
+    if (identity == null) return;
+    // Where it may go, then whether it's still in (a new pass asks where
+    // again).
+    await orgs.askPlaces(identity);
+    if (ask != null) await ask(identity);
+  }
+
+  /// An organization's Claktories changed (joined, its places refreshed,
+  /// signed out of): one no longer there isn't shown.
+  void _orgsChanged() {
+    if (_current == null && _awaited != null) {
+      final awaited = _awaited;
+      final back = orgPlaces
+          .where((place) => place.code == awaited)
+          .firstOrNull;
+      if (back != null) {
+        _awaited = null;
+        _current = back;
+        notifyListeners();
+        return;
+      }
+    }
+    final current = _current;
+    if (current != null && current.ofOrg && !orgPlaces.contains(current)) {
+      _current = null;
+      _changed();
+      return;
+    }
+    notifyListeners();
+  }
+
+  /// Signs this device out of the organization [org]: its key, pass and
+  /// Claktories go from this device, with what its viewers and recordings
+  /// kept of them. Nothing in the organization changes.
+  Future<void> signOutOf(String org) async {
+    for (final place in orgPlaces.where((place) => place.org == org)) {
+      _forgetKept(place);
+    }
+    await orgs.forget(org);
+  }
+
   /// This device's key for [target], made and kept the first time: the
   /// one it already has for the same Claktory, under another code, if any.
+  /// An organization's Claktory is reached on that organization's own key,
+  /// never one made here.
   String deviceKey(RemoteFactory target, {String Function()? make}) {
+    if (target.ofOrg) return identityOf(target)?.deviceKey ?? '';
     final kept = _keys[target.code] ?? _sameClaktory(target);
     if (kept != null) {
       if (!_keys.containsKey(target.code)) {
@@ -459,6 +631,13 @@ class Connections extends ChangeNotifier {
   /// there takes its place, with its key, as pairing it again; picking it
   /// from the account's list shows the one there.
   void use(RemoteFactory? target) {
+    _awaited = null;
+    if (target != null && target.ofOrg) {
+      if (!orgPlaces.contains(target)) return;
+      _current = target;
+      _changed();
+      return;
+    }
     final shown = target == null ? null : _keep(target);
     _current = shown == null
         ? null
@@ -469,6 +648,7 @@ class Connections extends ChangeNotifier {
   /// Remembers [target] as [use] does, at the end of [saved] (its tile
   /// connects), without showing it: the window stays where it is.
   void add(RemoteFactory target) {
+    if (target.ofOrg) return;
     _keep(target);
     _changed();
   }
@@ -499,6 +679,14 @@ class Connections extends ChangeNotifier {
   void forget(RemoteFactory target) {
     _saved.removeWhere((other) => other == target);
     _keys.remove(target.code);
+    _forgetKept(target);
+    if (_current == target) _current = null;
+    _changed();
+  }
+
+  /// What this device kept of [target]: its drawings, recordings and the
+  /// files its viewers read.
+  void _forgetKept(RemoteFactory target) {
     // Its drawings an iPad kept unsaved (a Claktory without an endpoint
     // shares the journal's 'local' key, so it's left alone).
     if (target.tunnelled) {
@@ -512,8 +700,6 @@ class Connections extends ChangeNotifier {
     unawaited(forgetKeptVoices(keptClaktoryKey(target)));
     // The files its viewers read, kept on this device (#446).
     unawaited(FileCache.forget(keptClaktoryKey(target)));
-    if (_current == target) _current = null;
-    _changed();
   }
 
   void _changed() {
@@ -551,6 +737,7 @@ class Connections extends ChangeNotifier {
 
   @override
   void dispose() {
+    orgs.removeListener(_orgsChanged);
     writeFailure.dispose();
     super.dispose();
   }

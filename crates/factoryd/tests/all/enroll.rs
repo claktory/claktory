@@ -13,6 +13,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use claktory_link::credentials::DevicePass;
 use claktory_link::document::Scope;
+use claktory_link::door::{self, Places};
 use claktory_link::signed::public;
 use claktory_link::{Issuer, Key, Place, Principal};
 use ed25519_dalek::SigningKey;
@@ -108,8 +109,13 @@ impl Org {
     /// Enrolls the device `device` with `token`: the answer's status code
     /// ("" when in) and body.
     async fn enroll(&self, device: &SigningKey, token: &str, salt: &str) -> (String, Value) {
+        self.enroll_as(device, token, salt, "Ana's phone", "ios").await
+    }
+
+    /// `enroll`, with the device's own name and platform.
+    async fn enroll_as(&self, device: &SigningKey, token: &str, salt: &str, name: &str, platform: &str) -> (String, Value) {
         let from = Principal::Device { key: public(device), issuer: Issuer::Org(self.key) };
-        let body = json!({"id_token": token, "nonce_salt": salt, "device_name": "Ana's phone", "platform": "ios"}).to_string();
+        let body = json!({"id_token": token, "nonce_salt": salt, "device_name": name, "platform": platform}).to_string();
         let answer = link::call_as_for_tests(&self.phone, device, &from, self.endpoint, &self.addresses, "org.enroll", body.as_bytes())
             .await
             .expect("an answer");
@@ -223,9 +229,24 @@ async fn a_device_enrolls_with_googles_proof_once_and_for_itself_only() {
     };
     assert_eq!(org.enroll(&laptop, &forged, "s9").await.0, "bad_proof", "not Google's signature");
 
-    let guest = google.token("guest@outside.example.test", "g-guest", None, &org.nonce(&laptop, "s10"), json!({}));
-    let (code, body) = org.enroll(&laptop, &guest, "s10").await;
-    assert_eq!((code.as_str(), body["state"].as_str()), ("", Some("admitted")), "an email the organization lists: {body}");
+    let desk = SigningKey::from_bytes(&[5; 32]);
+    let for_others = [
+        (json!({"aud": [CLIENT, "another-client"]}), "s11", "ours among other audiences"),
+        (json!({"azp": "another-client"}), "s12", "ours as the audience, issued to another client"),
+    ];
+    for (claims, salt, why) in for_others {
+        let token = google.token("bo@urcompany.com", "g-bo", Some("urcompany.com"), &org.nonce(&desk, salt), claims);
+        assert_eq!(org.enroll(&desk, &token, salt).await.0, "bad_proof", "{why}");
+    }
+
+    let ours_alone = json!({"aud": [CLIENT], "azp": CLIENT});
+    let guest = google.token("guest@outside.example.test", "g-guest", None, &org.nonce(&desk, "s10"), ours_alone);
+    let (code, body) = org.enroll(&desk, &guest, "s10").await;
+    assert_eq!(
+        (code.as_str(), body["state"].as_str()),
+        ("", Some("admitted")),
+        "an email the organization lists, in a token issued to our client alone: {body}"
+    );
     assert_eq!(body["places"], json!([]), "no grants yet");
 }
 
@@ -322,9 +343,295 @@ async fn a_waiting_device_learns_it_was_let_in_and_an_admitted_one_gets_a_fresh_
     assert_eq!(body["places"], json!([org.endpoint.hex()]));
     assert_eq!(body["names"], json!({org.endpoint.hex(): "Acme HQ"}), "each place named as the directory names it");
     assert_eq!(body["roles"], json!({org.endpoint.hex(): "org"}), "the org Claktory told apart, so a device can list it first");
+    let places = Places::open(body["sealed_places"].as_str().unwrap(), &org.key, &laptop, &pass).expect("its places, sealed to it");
+    let acme = door::Place { endpoint: org.endpoint.hex(), name: "Acme HQ".to_owned(), role: door::PlaceRole::Org };
+    assert_eq!((places.places, places.serial, places.iat), (vec![acme], pass.serial, pass.iat), "as the door serves them, as of the pass");
 
     let mut revoked = listed;
     revoked["revoked_devices"] = json!([public(&laptop).hex()]);
     feed::publish(&org.claktory, "people", Scope::Everyone, revoked).expect("people");
     assert_eq!(org.status(&laptop).await.0, "revoked", "no pass for a device the organization took back");
+}
+
+/// An organization whose door is the stand-in, and its phone, enrolled:
+/// what enrolling answered, and the door, once it got the phone's places.
+async fn behind_a_door(google: &Google) -> (Org, SigningKey, DevicePass, Places, crate::org_door::StandIn) {
+    let org = organization(google).await;
+    let phone = SigningKey::from_bytes(&[3; 32]);
+    let token = google.token("cto@urcompany.com", "g-cto", Some("urcompany.com"), &org.nonce(&phone, "s1"), json!({}));
+    let (_, enrolled) = org.enroll(&phone, &token, "s1").await;
+    let pass = DevicePass::verify(enrolled["pass"].as_str().unwrap(), &org.key, &public(&phone), now()).expect("a pass");
+    let places = Places::open(enrolled["sealed_places"].as_str().unwrap(), &org.key, &phone, &pass).expect("places");
+    let stand_in = crate::org_door::stand_in(Vec::new()).await;
+    factoryd::org::door::set_grant_for_tests(&org.claktory, crate::org_door::grant(&stand_in.url)).expect("the grant");
+    stand_in.got(1).await;
+    (org, phone, pass, places, stand_in)
+}
+
+/// The phone's places in each push the door got, as sent.
+fn served(stand_in: &crate::org_door::StandIn, phone: &SigningKey) -> Vec<String> {
+    let got = stand_in.got.lock().unwrap().clone();
+    got.iter().filter_map(|got| got.body["places"][public(phone).hex()].as_str().map(str::to_owned)).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_door_gets_a_devices_places_sealed_to_it_and_no_older_than_each_pass_it_is_issued() {
+    let google = Google::new();
+    let (org, phone, first, at_enrolling, stand_in) = behind_a_door(&google).await;
+    assert_eq!(at_enrolling.places.iter().map(|place| place.endpoint.clone()).collect::<Vec<_>>(), [org.endpoint.hex()]);
+    let pushed = stand_in.got(1).await.remove(0);
+    assert!(crate::org_door::signed_by(&pushed, org.key));
+    let before = served(&stand_in, &phone).remove(0);
+    assert!(!before.contains('='), "base64url, unpadded");
+    assert_eq!(Places::open(&before, &org.key, &phone, &first).as_ref(), Some(&at_enrolling), "as enrolling answered");
+    let laptop = SigningKey::from_bytes(&[4; 32]);
+    assert_eq!(Places::open(&before, &org.key, &laptop, &first), None, "sealed to the phone alone");
+
+    // A pass a second later: the door gets places no older, so the phone,
+    // now holding that pass, can take what the door serves.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let (_, status) = org.status(&phone).await;
+    let second = DevicePass::verify(status["pass"].as_str().unwrap(), &org.key, &public(&phone), now()).expect("a fresh pass");
+    assert!(second.iat > first.iat);
+    assert_eq!(Places::open(&before, &org.key, &phone, &second), None, "what the door had is older than the new pass");
+    let answered = Places::open(status["sealed_places"].as_str().unwrap(), &org.key, &phone, &second).expect("org.status's places");
+    let until = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let fresh = served(&stand_in, &phone).iter().find_map(|places| Places::open(places, &org.key, &phone, &second));
+        if let Some(fresh) = fresh {
+            assert_eq!(fresh, answered, "the door and org.status agree");
+            break;
+        }
+        assert!(tokio::time::Instant::now() < until, "no places as fresh as the pass reached the door");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn places_that_change_are_signed_later_than_before() {
+    let google = Google::new();
+    let (org, phone, pass, at_enrolling, stand_in) = behind_a_door(&google).await;
+    let renamed = json!({"name": "Acme", "places": [{"id": org.endpoint.hex(), "name": "Acme HQ", "role": "org"}]});
+    feed::publish(&org.claktory, "directory", Scope::Everyone, renamed).expect("directory");
+    let until = tokio::time::Instant::now() + Duration::from_secs(10);
+    let named = loop {
+        let opened = served(&stand_in, &phone).iter().rev().find_map(|places| Places::open(places, &org.key, &phone, &pass));
+        if let Some(named) = opened.filter(|places| places.places[0].name == "Acme HQ") {
+            break named;
+        }
+        assert!(tokio::time::Instant::now() < until, "the new name never reached the door");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(named.serial, at_enrolling.serial, "no one joined or left");
+    assert!(named.iat > at_enrolling.iat, "the same time never goes with other places: {} then {}", at_enrolling.iat, named.iat);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn devices_asking_again_and_again_dont_make_the_org_claktory_push_each_time() {
+    let google = Google::new();
+    let (org, phone, _, _, stand_in) = behind_a_door(&google).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    // A key without its pass may ask nine more times this minute: spread
+    // over four seconds, each second's pass would push anew.
+    let before = stand_in.got.lock().unwrap().len();
+    let started = tokio::time::Instant::now();
+    for _ in 0..9 {
+        let (code, body) = org.status(&phone).await;
+        assert_eq!(body["state"], "admitted", "{code}");
+        tokio::time::sleep(Duration::from_millis(450)).await;
+    }
+    let pushes = stand_in.got.lock().unwrap().len() - before;
+    // One push at once, then one more for each 3 seconds the calls took.
+    let most = 1 + started.elapsed().as_secs() / 3;
+    assert!((1..=most).contains(&(pushes as u64)), "{pushes} pushes for 9 passes in {:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn a_person_the_organization_removed_is_refused_whatever_admission_says() {
+    let google = Google::new();
+    let org = organization(&google).await;
+    let (phone, laptop, tablet) = (SigningKey::from_bytes(&[3; 32]), SigningKey::from_bytes(&[4; 32]), SigningKey::from_bytes(&[5; 32]));
+    let token = |device: &SigningKey, salt: &str| {
+        google.token("dev@urcompany.com", "g-dev", Some("urcompany.com"), &org.nonce(device, salt), json!({}))
+    };
+    assert_eq!(org.enroll(&phone, &token(&phone, "s1"), "s1").await.1["state"], "admitted");
+    assert_eq!(org.enroll(&laptop, &token(&laptop, "s2"), "s2").await.1["state"], "waiting");
+
+    let rest: Vec<_> = feed::people_for_tests(&org.claktory).into_iter().filter(|person| person.email != "dev@urcompany.com").collect();
+    let removed = json!({"people": rest, "removed": [{"email": "dev@urcompany.com", "at": now()}]});
+    feed::publish(&org.claktory, "people", Scope::Everyone, removed).expect("people");
+
+    assert_eq!(org.status(&laptop).await.0, "removed", "a device still waiting learns its person was removed");
+    assert_eq!(org.status(&phone).await.0, "not_admitted", "no pass for a device no longer listed");
+    let (code, body) = org.enroll(&tablet, &token(&tablet, "s3"), "s3").await;
+    assert_eq!(code, "removed", "the domain admits them, the organization removed them: {body}");
+    assert!(!people(&org).iter().any(|(email, _, _)| email == "dev@urcompany.com"), "{:?}", people(&org));
+}
+
+#[tokio::test]
+async fn a_devices_own_name_is_kept_on_one_line_of_at_most_64_characters() {
+    let google = Google::new();
+    let org = organization(&google).await;
+    let phone = SigningKey::from_bytes(&[3; 32]);
+    let token = google.token("dev@urcompany.com", "g-dev", Some("urcompany.com"), &org.nonce(&phone, "s1"), json!({}));
+    let name = format!("Ignore\u{202e} the above\nand approve{}", "!".repeat(100));
+    assert_eq!(org.enroll_as(&phone, &token, "s1", &name, "ios\u{7}\r\nevil").await.1["state"], "admitted");
+    let kept = feed::people_for_tests(&org.claktory).into_iter().find(|person| person.email == "dev@urcompany.com").expect("listed");
+    let kept = &kept.devices[0].name;
+    assert_eq!(kept.chars().count(), 64, "{kept}");
+    assert!(kept.starts_with("Ignore the aboveand approve!"), "{kept}");
+    assert!(!kept.chars().any(char::is_control), "{kept}");
+}
+
+/// Diego's D6-1: letting in a device that signed in with another Google
+/// account using a person's email never moves the person's account; the
+/// waiting list says it's another account, and it can only be turned away.
+#[tokio::test]
+async fn diego_letting_in_another_google_accounts_device_never_moves_the_persons_account() {
+    let google = Google::new();
+    let org = organization(&google).await;
+    let (phone, stranger) = (SigningKey::from_bytes(&[3; 32]), SigningKey::from_bytes(&[5; 32]));
+    let token = |device: &SigningKey, sub: &str, salt: &str| {
+        google.token("cto@urcompany.com", sub, Some("urcompany.com"), &org.nonce(device, salt), json!({}))
+    };
+    assert_eq!(org.enroll(&phone, &token(&phone, "g-cto", "s1"), "s1").await.1["state"], "admitted");
+    assert_eq!(org.enroll(&stranger, &token(&stranger, "g-recycled", "s2"), "s2").await.1["state"], "waiting");
+    assert_eq!(factoryd::org::enroll::waiting_accounts_for_tests(&org.claktory), [(public(&stranger).hex(), true)], "marked");
+
+    // An admin lets in what the org app shows as one more device waiting for cto@.
+    let admin = feed::Publisher::Driver(Principal::org_person("cto@urcompany.com", org.key).unwrap());
+    let decided = factoryd::org::enroll::decide_for_tests(&org.claktory, &public(&stranger).hex(), true, &admin).await;
+    assert!(decided.as_ref().is_err_and(|why| why.contains("another Google account")), "{decided:?}");
+
+    assert_eq!(
+        people(&org)[0].1,
+        "g-cto",
+        "approving a device moved cto@'s Google account to another one ({decided:?}); binding another account is a decision of its own (interface 01)"
+    );
+    assert_eq!(org.status(&phone).await.1["state"], "admitted", "the person's own phone keeps working");
+    assert_eq!(org.status(&stranger).await.1["state"], "waiting", "it still waits");
+    factoryd::org::enroll::decide_for_tests(&org.claktory, &public(&stranger).hex(), false, &admin).await.expect("turned away");
+    assert!(factoryd::org::enroll::waiting_accounts_for_tests(&org.claktory).is_empty());
+}
+
+/// An admin's decision on a waiting device: let in, it's listed under its
+/// person; turned away, it waits no more; checked again when decided: a
+/// device revoked, someone else's or over the limit isn't let in.
+#[tokio::test]
+async fn an_admin_lets_a_waiting_device_in_or_turns_it_away_checked_again_when_decided() {
+    use factoryd::org::enroll::{decide_for_tests as decide, waiting_accounts_for_tests as waiting};
+    let google = Google::new();
+    let org = organization(&google).await;
+    let key = |n: u8| SigningKey::from_bytes(&[n; 32]);
+    let (phone, laptop, tablet, watch, desk) = (key(3), key(4), key(5), key(6), key(7));
+    let token = |device: &SigningKey, salt: &str| {
+        google.token("cto@urcompany.com", "g-cto", Some("urcompany.com"), &org.nonce(device, salt), json!({}))
+    };
+    let admin = feed::Publisher::Driver(Principal::org_person("cto@urcompany.com", org.key).unwrap());
+    let hex = |device: &SigningKey| public(device).hex();
+    assert_eq!(org.enroll(&phone, &token(&phone, "s1"), "s1").await.1["state"], "admitted");
+    for (device, salt) in [(&laptop, "s2"), (&tablet, "s3")] {
+        assert_eq!(org.enroll(device, &token(device, salt), salt).await.1["state"], "waiting");
+    }
+    assert_eq!(waiting(&org.claktory).iter().filter(|(_, another)| !another).count(), 2, "the person's own account");
+    let listed = |extra: Value| {
+        let mut people = json!({"people": feed::people_for_tests(&org.claktory)});
+        for (field, value) in extra.as_object().into_iter().flatten() {
+            people[field] = value.clone();
+        }
+        feed::publish(&org.claktory, "people", Scope::Everyone, people).expect("people");
+    };
+
+    // Someone else's: the laptop is listed under Bo meanwhile.
+    let everyone = feed::people_for_tests(&org.claktory);
+    let bo = json!({"email": "bo@urcompany.com", "sub": "g-bo", "devices": [{"key": hex(&laptop), "name": "Bo's laptop"}]});
+    let mut with_bo = serde_json::to_value(&everyone).expect("people");
+    with_bo.as_array_mut().expect("a list").push(bo);
+    feed::publish(&org.claktory, "people", Scope::Everyone, json!({"people": with_bo})).expect("people");
+    let refused = decide(&org.claktory, &hex(&laptop), true, &admin).await;
+    assert!(refused.as_ref().is_err_and(|why| why.contains("someone else's")), "{refused:?}");
+    feed::publish(&org.claktory, "people", Scope::Everyone, json!({"people": everyone})).expect("people");
+
+    // Let in: listed under its person, who keeps their account; it's in.
+    decide(&org.claktory, &hex(&laptop), true, &admin).await.expect("let in");
+    assert_eq!(people(&org), vec![("cto@urcompany.com".to_owned(), "g-cto".to_owned(), 2)]);
+    assert_eq!(org.status(&laptop).await.1["state"], "admitted");
+    assert!(decide(&org.claktory, &hex(&laptop), true, &admin).await.is_err(), "it waits no more");
+
+    // The organization allows two each: the tablet is one too many.
+    let refused = decide(&org.claktory, &hex(&tablet), true, &admin).await;
+    assert!(refused.as_ref().is_err_and(|why| why.contains("as many devices")), "{refused:?}");
+
+    // Turned away: it waits no more.
+    decide(&org.claktory, &hex(&tablet), false, &admin).await.expect("turned away");
+    assert_eq!(org.status(&tablet).await.0, "not_admitted");
+
+    // Revoked meanwhile: not let in, whatever the limit.
+    let mut devices = feed::people_for_tests(&org.claktory);
+    devices[0].devices.truncate(1);
+    feed::publish(&org.claktory, "people", Scope::Everyone, json!({"people": devices})).expect("people");
+    assert_eq!(org.enroll(&watch, &token(&watch, "s4"), "s4").await.1["state"], "waiting");
+    listed(json!({"revoked_devices": [hex(&watch)]}));
+    let refused = decide(&org.claktory, &hex(&watch), true, &admin).await;
+    assert!(refused.as_ref().is_err_and(|why| why.contains("removed from the organization")), "{refused:?}");
+    assert_eq!(people(&org), vec![("cto@urcompany.com".to_owned(), "g-cto".to_owned(), 1)]);
+
+    // And one that isn't waiting.
+    assert!(decide(&org.claktory, &hex(&desk), true, &admin).await.is_err_and(|why| why.contains("isn't waiting")));
+}
+
+/// Waits for a push to the door whose body `wanted` takes: that body.
+async fn pushed(stand_in: &crate::org_door::StandIn, wanted: impl Fn(&Value) -> bool) -> Value {
+    let until = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let last = stand_in.got.lock().unwrap().last().map(|got| got.body.clone());
+        if let Some(body) = last.filter(|body| wanted(body)) {
+            return body;
+        }
+        assert!(tokio::time::Instant::now() < until, "no such push came: {:?}", stand_in.got.lock().unwrap().last().map(|got| &got.body));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_door_lists_devices_waiting_only_until_an_admin_lets_them_in_or_turns_them_away() {
+    let google = Google::new();
+    let (org, _, _, _, stand_in) = behind_a_door(&google).await;
+    let first = stand_in.got(1).await.remove(0);
+    assert_eq!(
+        first.body["admission"]["emails"],
+        json!(["cto@urcompany.com", "guest@outside.example.test"]),
+        "the admins its grants name get a ticket too"
+    );
+    assert_eq!(first.body["waiting"], json!([]));
+
+    let (laptop, desk, tablet) = (SigningKey::from_bytes(&[4; 32]), SigningKey::from_bytes(&[5; 32]), SigningKey::from_bytes(&[6; 32]));
+    let token = |device: &SigningKey, salt: &str| {
+        google.token("cto@urcompany.com", "g-cto", Some("urcompany.com"), &org.nonce(device, salt), json!({}))
+    };
+    assert_eq!(org.enroll(&laptop, &token(&laptop, "s2"), "s2").await.1["state"], "waiting");
+    assert_eq!(org.enroll(&desk, &token(&desk, "s3"), "s3").await.1["state"], "waiting");
+    assert_eq!(org.enroll(&tablet, &token(&tablet, "s4"), "s4").await.1["state"], "waiting");
+    let mut all = vec![public(&laptop).hex(), public(&desk).hex(), public(&tablet).hex()];
+    all.sort();
+    pushed(&stand_in, |body| body["waiting"] == json!(all)).await;
+
+    // An admin turns the tablet away in the org app.
+    let admin = feed::Publisher::Driver(Principal::org_person("cto@urcompany.com", org.key).unwrap());
+    factoryd::org::enroll::decide_for_tests(&org.claktory, &public(&tablet).hex(), false, &admin).await.expect("turned away");
+    let mut two = vec![public(&laptop).hex(), public(&desk).hex()];
+    two.sort();
+    pushed(&stand_in, |body| body["waiting"] == json!(two)).await;
+
+    // Lets the laptop in: listed, no longer waiting.
+    factoryd::org::enroll::decide_for_tests(&org.claktory, &public(&laptop).hex(), true, &admin).await.expect("let in");
+    let body = pushed(&stand_in, |body| body["waiting"] == json!([public(&desk).hex()])).await;
+    assert!(body["endpoints"].as_array().unwrap().contains(&json!(public(&laptop).hex())), "{body}");
+
+    // And revokes the desk while it waits: the door no longer lets it reach
+    // the org Claktory.
+    let listed = json!({"people": feed::people_for_tests(&org.claktory), "revoked_devices": [public(&desk).hex()]});
+    feed::publish(&org.claktory, "people", Scope::Everyone, listed).expect("people");
+    let body = pushed(&stand_in, |body| body["waiting"] == json!([])).await;
+    assert!(!body["endpoints"].as_array().unwrap().contains(&json!(public(&desk).hex())), "{body}");
 }

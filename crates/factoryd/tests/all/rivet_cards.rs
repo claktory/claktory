@@ -358,9 +358,9 @@ async fn an_approved_change_that_cant_be_made_says_why_on_the_card() {
 
 /// Rivet asks to share a website with a pipe
 /// only on a card, which shows exactly what it exposes; never for another
-/// agent, nor while it has read from outside, nor with a pipe it can't
-/// trust, nor for a port that can't be shared; and nothing is shared until
-/// the person approves, the same program still listening.
+/// agent, nor with a pipe it can't trust, nor for a port that can't be
+/// shared; and nothing is shared until the person approves, the same
+/// program still listening.
 #[tokio::test]
 async fn rivet_asks_to_share_a_website_only_on_a_card_that_shows_what_it_exposes() {
     let dir = temp_dir();
@@ -480,11 +480,6 @@ async fn rivet_asks_to_share_a_website_only_on_a_card_that_shows_what_it_exposes
     pipes::identity::heard_for_test(&factory, &pipe, "peer-endpoint", &format!("b1|bo@example.com|{}|peer-endpoint", now + 1));
     let refused = call(&mut client, &mut view, "rivet", "pipes_share", &ask(port)).await;
     assert!(refused.starts_with("The pipe's Claktory now belongs to a different account"), "{refused}");
-
-    // Having read from outside.
-    pipes::taint_for_test(&factory, "rivet", "browser:https://example.com");
-    let refused = call(&mut client, &mut view, "rivet", "pipes_share", &ask(port)).await;
-    assert!(refused.starts_with("Not while you've read"), "{refused}");
     assert!(view.workspace.pipe_shares.is_empty());
 }
 

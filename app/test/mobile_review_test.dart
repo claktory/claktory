@@ -636,6 +636,7 @@ void main() {
   testWidgets("closed while held, the bar moves on to the next card saying "
       "so, its field empty: the closed card's words never answer another "
       "(Zucchero's row 513)", (tester) async {
+    final semantics = tester.ensureSemantics();
     final harness = await phone(tester, layout: beside('text', _plan));
     Entry r4b() => Entry(
       seq: Int64(8),
@@ -677,9 +678,16 @@ void main() {
       find.text('That request was closed. This is another one from Builder.'),
       findsOneWidget,
     );
+    expect(
+      tester.getSemantics(
+        find.text('That request was closed. This is another one from Builder.'),
+      ),
+      isSemantics(isLiveRegion: true),
+    );
     expect(find.text('Draft for R3a'), findsNothing);
     expect(find.text('Approve'), findsOneWidget);
     expect(find.text('Submit'), findsNothing);
+    semantics.dispose();
   });
 
   group('a card its agent replied on while the file was open (row 485)', () {

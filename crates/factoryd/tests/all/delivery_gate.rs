@@ -210,28 +210,6 @@ async fn an_approval_names_exactly_what_the_person_reviewed() {
     assert!(read.contains(&format!("<<<proposal id=ID>>>\n{NEEDED}\n<<<end proposal id=ID>>>")), "{read}");
 }
 
-/// What the proposer read from outside reaches Rivet with its words.
-#[tokio::test]
-async fn rivet_takes_on_what_the_proposer_read_from_outside() {
-    let dir = temp_dir();
-    let (factory, mut client, mut view) = setup(&dir).await;
-    let marked = |dir: &std::path::Path| {
-        db(dir).query_row("SELECT COUNT(*) FROM errand_outside_read WHERE agent = 'rivet'", [], |row| row.get::<_, i64>(0)).expect("read")
-    };
-    let approval =
-        |id: &str| v1::DecideProposal { agent_id: "builder".into(), proposal_id: id.into(), approve: true, ..Default::default() };
-    let clean = propose(&mut client, &mut view, "builder", NEEDED, json!([])).await;
-    decide(&mut client, &mut view, approval(&clean.id)).await;
-    rivet_read(&mut client, &mut view, &clean.id).await;
-    assert_eq!(marked(&dir), 0);
-
-    factoryd::pipes::taint_for_test(&factory, "builder", "browser:https://example.com");
-    let tainted = propose(&mut client, &mut view, "builder", NEEDED, json!([])).await;
-    decide(&mut client, &mut view, approval(&tainted.id)).await;
-    rivet_read(&mut client, &mut view, &tainted.id).await;
-    assert_eq!(marked(&dir), 1);
-}
-
 /// A grant's sentence that names what the proposer chose (a new agent's
 /// name) reaches Rivet fenced as the proposer's words; one Claktory says
 /// whole stays Claktory's.
@@ -256,14 +234,12 @@ async fn a_grant_naming_what_the_proposer_chose_is_fenced_as_its_words() {
     assert!(second.contains("Cy") && !second.split("\n\nBefore you give").next().unwrap_or_default().contains("<<<"), "{second}");
 }
 
-/// A delivery that fails records nothing: the proposal waits again, Rivet
-/// has no message, and isn't marked as having read what the proposer read;
-/// whether the message or the mark is what fails.
+/// A delivery that fails records nothing: the proposal waits again, and
+/// Rivet has no message.
 #[tokio::test]
-async fn a_delivery_that_fails_leaves_rivet_unmarked_and_the_proposal_waiting() {
+async fn a_delivery_that_fails_leaves_the_proposal_waiting() {
     let dir = temp_dir();
-    let (factory, mut client, mut view) = setup(&dir).await;
-    factoryd::pipes::taint_for_test(&factory, "builder", "browser:https://example.com");
+    let (_factory, mut client, mut view) = setup(&dir).await;
     let proposal = propose(&mut client, &mut view, "builder", NEEDED, json!([])).await;
     let approval = || v1::DecideProposal {
         agent_id: "builder".into(),
@@ -281,25 +257,20 @@ async fn a_delivery_that_fails_leaves_rivet_unmarked_and_the_proposal_waiting() 
             .expect("the proposal");
         assert_eq!((state.as_str(), reviewed.as_str()), ("pending", ""));
         assert_eq!(count("SELECT COUNT(*) FROM messages WHERE agent = 'rivet'"), 0);
-        assert_eq!(count("SELECT COUNT(*) FROM errand_outside_read WHERE agent = 'rivet'"), 0);
     };
 
-    for (table, trigger) in [("messages", "no_message"), ("errand_outside_read", "no_mark")] {
-        db(&dir)
-            .execute_batch(&format!(
-                "CREATE TRIGGER {trigger} BEFORE INSERT ON {table} WHEN NEW.agent = 'rivet' BEGIN SELECT RAISE(ABORT, 'disk full'); END;"
-            ))
-            .expect("trigger");
-        let answer = decide(&mut client, &mut view, approval()).await;
-        assert!(matches!(answer, Body::Error(_)), "{table}: {answer:?}");
-        nothing_recorded();
-        db(&dir).execute_batch(&format!("DROP TRIGGER {trigger};")).expect("dropped");
-    }
+    db(&dir)
+        .execute_batch("CREATE TRIGGER no_message BEFORE INSERT ON messages WHEN NEW.agent = 'rivet' BEGIN SELECT RAISE(ABORT, 'disk full'); END;")
+        .expect("trigger");
+    let answer = decide(&mut client, &mut view, approval()).await;
+    assert!(matches!(answer, Body::Error(_)), "{answer:?}");
+    nothing_recorded();
+    db(&dir).execute_batch("DROP TRIGGER no_message;").expect("dropped");
 
     let answer = decide(&mut client, &mut view, approval()).await;
     assert!(matches!(answer, Body::Ack(_)), "{answer:?}");
-    rivet_read(&mut client, &mut view, &proposal.id).await;
-    assert_eq!(count("SELECT COUNT(*) FROM errand_outside_read WHERE agent = 'rivet'"), 1);
+    let read = rivet_read(&mut client, &mut view, &proposal.id).await;
+    assert!(read.contains(NEEDED), "{read}");
 }
 
 /// A proposal changed after the person's app showed it: approving what the

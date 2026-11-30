@@ -18,6 +18,8 @@ import '../rail.dart' show ClaktoriesScope, OffAccountMark, PhoneConnectionWord;
 import '../scope.dart';
 import '../selection.dart' show Unselectable;
 import '../sidebar.dart';
+import '../project_groups.dart' show projectGroupOf;
+import 'drawer_search.dart';
 import '../update.dart'
     show
         AndroidAppUpdateHost,
@@ -31,7 +33,8 @@ import 'input.dart';
 import 'metrics.dart';
 import 'navigation.dart';
 import 'platform_policy.dart';
-import '../protocol/factory/v1/factory.pb.dart' show ViewLeaf;
+import '../protocol/factory/v1/factory.pb.dart'
+    show Project, UpdateSettings, ViewLeaf;
 import 'presentation.dart' show sheetsPresented;
 
 /// What a phone's pages do for its drawer ([PhoneDrawerHost]): the
@@ -119,6 +122,15 @@ class PhoneDrawerHost extends StatefulWidget {
     }
   }
 
+  /// Search from outside the drawer (an iPad's ⌘K in a narrow window):
+  /// the drawer out, the cursor in its search field, what was typed there
+  /// kept.
+  static void search() {
+    for (final host in PhoneDrawerHostState._live.toList()) {
+      host._search();
+    }
+  }
+
   /// Something outside the tree chose what to show: bring its conversation
   /// in front, through the same path as a choice in the sidebar.
   static void showConversation() {
@@ -158,6 +170,7 @@ class PhoneDrawerHostState extends State<PhoneDrawerHost>
   var _settingFront = false;
 
   final _scope = FocusScopeNode(debugLabel: 'Drawer');
+  final _searchFocus = FocusNode(debugLabel: 'Search');
 
   PhoneBack? _localBack;
   PhoneBack? _windowBack;
@@ -244,6 +257,7 @@ class PhoneDrawerHostState extends State<PhoneDrawerHost>
     _front.dispose();
     _drawer.dispose();
     _scope.dispose();
+    _searchFocus.dispose();
     super.dispose();
   }
 
@@ -334,6 +348,19 @@ class PhoneDrawerHostState extends State<PhoneDrawerHost>
   void openDrawer() {
     if (_pages == null || _open) return;
     _settle(true);
+  }
+
+  void _search() {
+    if (_pages == null) return;
+    if (_open) {
+      _searchFocus.requestFocus();
+      return;
+    }
+    openDrawer();
+    // After the drawer takes the focus as it opens.
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _open) _searchFocus.requestFocus();
+    });
   }
 
   @override
@@ -504,6 +531,7 @@ class PhoneDrawerHostState extends State<PhoneDrawerHost>
               rail: widget.rail,
               onClaktories: widget.onClaktories,
               onClose: closeDrawer,
+              searchFocus: _searchFocus,
             ),
           ),
         ),
@@ -681,10 +709,6 @@ class _EdgeDrag extends HorizontalDragGestureRecognizer {
   }
 }
 
-/// What the drawer shows: the rail of Claktories at its leading edge, then
-/// this Claktory's name and connection, Close, a search field and the tree
-/// of its projects, agents and pipes ([Sidebar]), or what matches the
-/// search ([SidebarSearch]).
 /// How far the app strip's words grow with the text size: its chips are
 /// 44pt high, like a tab bar's buttons.
 const _appStripTextScale = 1.35;
@@ -695,6 +719,11 @@ const drawerUpdateKey = ValueKey('drawer-update');
 /// A phone shorter than this (an SE's 568 or 667 points) keeps its drawer's
 /// update box to its own rows.
 const _shortPhone = 700.0;
+
+/// A window shorter than this (a short Stage Manager window, a phone on its
+/// side) has no room for the box at the drawer's foot: the update is one row
+/// under the top, as at the largest text sizes.
+const _noRoomForBox = 500.0;
 
 /// How much of the drawer's height its top (the Claktory's name, the
 /// Claktories row and the apps) may take before it scrolls within that.
@@ -768,6 +797,10 @@ class _ScrollingTopState extends State<_ScrollingTop> {
   }
 }
 
+/// What the drawer shows: the rail of Claktories at its leading edge, then
+/// this Claktory's name and connection, Close, a search field and the tree
+/// of its projects, agents and pipes ([Sidebar]), or what matches the
+/// search ([PhoneSearchResults]).
 class _DrawerPanel extends StatefulWidget {
   const _DrawerPanel({
     super.key,
@@ -775,12 +808,16 @@ class _DrawerPanel extends StatefulWidget {
     required this.rail,
     required this.onClaktories,
     required this.onClose,
+    required this.searchFocus,
   });
 
   final double width;
   final Widget? rail;
   final VoidCallback? onClaktories;
   final VoidCallback onClose;
+
+  /// Its search field's ([PhoneDrawerHost.search]).
+  final FocusNode searchFocus;
 
   @override
   State<_DrawerPanel> createState() => _DrawerPanelState();
@@ -795,6 +832,27 @@ class _DrawerPanelState extends State<_DrawerPanel> {
     super.dispose();
   }
 
+  /// A project Search found: the tree back, with it open, its group and
+  /// the projects too.
+  void _showProject(Project project) {
+    final backend = AppScope.of(context);
+    final workspace = backend.workspace.workspace;
+    _query.clear();
+    FocusManager.instance.primaryFocus?.unfocus();
+    if (workspace.projectsCollapsed) {
+      fireAndLog(
+        backend.updateSettings(UpdateSettings(projectsCollapsed: false)),
+      );
+    }
+    final group = projectGroupOf(workspace, project);
+    if (group != null && group.collapsed) {
+      fireAndLog(backend.setProjectGroupCollapsed(group.id, false));
+    }
+    if (project.collapsed) {
+      fireAndLog(backend.setProjectCollapsed(project.id, false));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
@@ -803,6 +861,8 @@ class _DrawerPanelState extends State<_DrawerPanel> {
     final keyboard = MediaQuery.viewInsetsOf(context).bottom;
     final backend = AppScope.of(context);
     final large = largeText(context);
+    final updateRow =
+        large || MediaQuery.sizeOf(context).height < _noRoomForBox;
     final rail = widget.rail;
     final railWidth = drawerRailWidth(MediaQuery.sizeOf(context).width);
     return Semantics(
@@ -890,7 +950,7 @@ class _DrawerPanelState extends State<_DrawerPanel> {
                                   ),
                                 ),
                               ),
-                              if (large) const _UpdateRow(),
+                              if (updateRow) const _UpdateRow(),
                               // At the largest text sizes the top scrolls, and
                               // how it's connected went under its fold, cut
                               // short ("last seen 1 min"):
@@ -922,7 +982,15 @@ class _DrawerPanelState extends State<_DrawerPanel> {
                             Space.s,
                             Space.s,
                           ),
-                          child: _SearchField(controller: _query),
+                          child: _SearchField(
+                            controller: _query,
+                            focus: widget.searchFocus,
+                            onGo: (query) => PhoneSearch.openFirst(
+                              context,
+                              query,
+                              onProject: _showProject,
+                            ),
+                          ),
                         ),
                         Expanded(
                           child: ListenableBuilder(
@@ -931,7 +999,10 @@ class _DrawerPanelState extends State<_DrawerPanel> {
                               final query = _query.text.trim();
                               return query.isEmpty
                                   ? const Sidebar(width: double.infinity)
-                                  : SidebarSearch(query: query);
+                                  : PhoneSearchResults(
+                                      query: query,
+                                      onProject: _showProject,
+                                    );
                             },
                           ),
                         ),
@@ -941,7 +1012,7 @@ class _DrawerPanelState extends State<_DrawerPanel> {
                         // conversation). Not while the keyboard is up for
                         // the search; at the largest sizes, a row under
                         // the top instead.
-                        if (!large && keyboard == 0)
+                        if (!updateRow && keyboard == 0)
                           UpdateOffer(
                             builder: (context, offer) => Padding(
                               key: drawerUpdateKey,
@@ -1159,9 +1230,17 @@ class _ClaktoriesRow extends StatelessWidget {
 /// "Search", over the drawer's tree: what's typed narrows it to the agents,
 /// projects and pipes whose names match, here on the phone.
 class _SearchField extends StatefulWidget {
-  const _SearchField({required this.controller});
+  const _SearchField({
+    required this.controller,
+    required this.focus,
+    required this.onGo,
+  });
 
   final TextEditingController controller;
+  final FocusNode focus;
+
+  /// The keyboard's Go with [controller]'s words.
+  final ValueChanged<String> onGo;
 
   @override
   State<_SearchField> createState() => _SearchFieldState();
@@ -1169,7 +1248,7 @@ class _SearchField extends StatefulWidget {
 
 class _SearchFieldState extends State<_SearchField>
     with WidgetsBindingObserver {
-  final _focus = FocusNode(debugLabel: 'Search');
+  FocusNode get _focus => widget.focus;
 
   /// The keyboard's height when the window's metrics last changed.
   double _keyboard = 0;
@@ -1197,7 +1276,6 @@ class _SearchFieldState extends State<_SearchField>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _focus.dispose();
     super.dispose();
   }
 
@@ -1237,6 +1315,7 @@ class _SearchFieldState extends State<_SearchField>
                           color: palette.textFaint,
                         ),
                       ),
+                      const SizedBox(width: Space.xs),
                       Expanded(
                         child: TextField(
                           controller: controller,
@@ -1246,8 +1325,13 @@ class _SearchFieldState extends State<_SearchField>
                           semanticsLabel: 'Search',
                           bordered: false,
                           kind: InputKind.text,
-                          textInputAction: TextInputAction.search,
+                          textInputAction: TextInputAction.go,
                           autocorrect: false,
+                          onSubmitted: (words) {
+                            if (words.trim().isNotEmpty) {
+                              widget.onGo(words.trim());
+                            }
+                          },
                         ),
                       ),
                     ],

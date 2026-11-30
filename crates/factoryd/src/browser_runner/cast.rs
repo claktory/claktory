@@ -5,10 +5,12 @@
 //! and its sessions are its own, so nothing of it reaches factoryd, and
 //! nothing of factoryd's reaches it. The page shown is the one factoryd
 //! last brought to the front, else the newest, as a window shows the tab
-//! opened last.
+//! opened last. Its session on the browser also holds one on every page,
+//! frame and worker, each held before it runs, to set what Chrome says of
+//! itself there as a windowed Chrome would (`hints`).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Write;
 
@@ -23,6 +25,13 @@ use super::wire::{self, Button, Channel, FrameHeader, InputEvent, Modifier};
 /// own (2 000 000 000 on) and the runner's downloads'.
 const OWN_IDS: u64 = 1_000_000_000;
 const OWN_END: u64 = 1_900_000_000;
+
+/// `Target.setAutoAttach`'s parameters: every page, frame and worker
+/// attached to it, each held until it has set what Chrome says of itself
+/// there.
+fn hold_all() -> Value {
+    json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true})
+}
 
 /// The quality of a frame when the viewer gives none.
 const QUALITY: u8 = 60;
@@ -85,6 +94,13 @@ struct State {
     watching: bool,
     /// The mouse buttons held, as CDP's `buttons`.
     buttons: u32,
+    /// `Emulation.setUserAgentOverride`'s parameters (`hints`).
+    identity: Option<Value>,
+    /// `Emulation.setEmulatedMedia`'s, for pages and frames (`hints::media`).
+    media: Option<Value>,
+    /// Its sessions on every page, frame and worker, which keep `identity`
+    /// set there while they last.
+    held: HashSet<String>,
 }
 
 /// The fields of a DevTools message that say whose it is.
@@ -103,12 +119,16 @@ impl Cast {
 
     /// A Chrome that started (again): what the one before showed is
     /// forgotten, and the page in front found again; the view stays as the
-    /// viewer asked.
-    pub fn attach(&self, pipe: Option<File>) {
+    /// viewer asked. `identity` is what it says of itself on every page and
+    /// worker (`hints::user_agent_override`), `media` what pages read of the
+    /// display beyond its screen (`hints::media`).
+    pub fn attach(&self, pipe: Option<File>, identity: Value, media: Option<Value>) {
         let mut state = self.state.borrow_mut();
         let seq = state.seq;
         *state = State::fresh(pipe, state.view, state.size, state.watching);
         state.seq = seq;
+        state.identity = Some(identity);
+        state.media = media;
         state.call(None, "Target.attachToBrowserTarget", json!({}), Asked::Browser);
     }
 
@@ -118,7 +138,9 @@ impl Cast {
         let Ok(head) = serde_json::from_slice::<Head>(message) else { return false };
         let mut state = self.state.borrow_mut();
         let own_answer = head.id.is_some_and(|id| (OWN_IDS..OWN_END).contains(&id));
-        let own_session = head.session.is_some() && (head.session == state.browser || head.session == state.session);
+        let own_session = head.session.as_ref().is_some_and(|session| {
+            Some(session) == state.browser.as_ref() || Some(session) == state.session.as_ref() || state.held.contains(session)
+        });
         let detached = head.method.as_deref() == Some("Target.detachedFromTarget");
         if !own_answer && !own_session && !detached {
             return false;
@@ -133,6 +155,10 @@ impl Cast {
         }
         if detached {
             let gone = message["params"]["sessionId"].as_str().map(str::to_owned);
+            if let Some(held) = gone.as_ref().filter(|gone| state.held.contains(*gone)) {
+                state.held.remove(held);
+                return true;
+            }
             if gone.is_none() || (gone != state.session && gone != state.browser) {
                 return false;
             }
@@ -248,6 +274,9 @@ impl State {
             size,
             watching,
             buttons: 0,
+            identity: None,
+            media: None,
+            held: HashSet::new(),
         }
     }
 
@@ -279,6 +308,7 @@ impl State {
             Asked::Browser => {
                 let Some(session) = result["sessionId"].as_str().filter(|session| session.len() <= 128) else { return };
                 self.browser = Some(session.to_owned());
+                self.call(Some(session), "Target.setAutoAttach", hold_all(), Asked::Nothing);
                 self.call(Some(session), "Target.setDiscoverTargets", json!({"discover": true}), Asked::Discover);
             }
             Asked::Attach(target) => {
@@ -329,6 +359,11 @@ impl State {
     fn event(&mut self, message: &Value, out: &Outbox) {
         let params = &message["params"];
         match message["method"].as_str() {
+            Some("Target.attachedToTarget") => {
+                let Some(session) = params["sessionId"].as_str().filter(|session| session.len() <= 128).map(str::to_owned) else { return };
+                let kind = params["targetInfo"]["type"].as_str().unwrap_or_default().to_owned();
+                self.hold(&session, &kind);
+            }
             Some("Target.targetCreated") if params["targetInfo"]["type"] == "page" => {
                 let Some(target) = params["targetInfo"]["targetId"].as_str().filter(|target| target.len() <= 128) else { return };
                 if !self.pages.iter().any(|page| page == target) {
@@ -373,6 +408,32 @@ impl State {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// A page, frame or worker Chrome held for it before it ran: what Chrome
+    /// says of itself is set there (and on a page or frame, what it reads of
+    /// the display), the same for whatever it starts in turn, and it runs. Anything else runs, let go.
+    fn hold(&mut self, session: &str, kind: &str) {
+        let domain = match kind {
+            "page" | "iframe" => Some("Emulation"),
+            "worker" | "shared_worker" | "service_worker" => Some("Network"),
+            _ => None,
+        };
+        match (domain, self.identity.clone()) {
+            (Some(domain), Some(identity)) => {
+                self.held.insert(session.to_owned());
+                self.call(Some(session), &format!("{domain}.setUserAgentOverride"), identity, Asked::Nothing);
+                if let Some(media) = self.media.clone().filter(|_| domain == "Emulation") {
+                    self.call(Some(session), "Emulation.setEmulatedMedia", media, Asked::Nothing);
+                }
+                self.call(Some(session), "Target.setAutoAttach", hold_all(), Asked::Nothing);
+                self.call(Some(session), "Runtime.runIfWaitingForDebugger", json!({}), Asked::Nothing);
+            }
+            _ => {
+                self.call(Some(session), "Runtime.runIfWaitingForDebugger", json!({}), Asked::Nothing);
+                self.call(None, "Target.detachFromTarget", json!({"sessionId": session}), Asked::Nothing);
+            }
         }
     }
 

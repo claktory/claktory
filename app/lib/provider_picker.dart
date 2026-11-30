@@ -9,6 +9,7 @@ import 'mobile/input.dart' show InputKind;
 import 'login.dart';
 import 'protocol/factory/v1/factory.pb.dart';
 import 'scope.dart';
+import 'settings_shell.dart' show SettingAnchor;
 import 'selection.dart';
 import 'tell_rivet.dart' show ErrorLine;
 import 'usage_wait.dart' show UsageAutoContinueSetting;
@@ -95,10 +96,13 @@ class _ProviderSettingsState extends State<ProviderSettings> {
           // By provider: a card's own state (a Refresh models failure)
           // stays with its provider as others sort in above it
           // .
-          ProviderCard(
+          SettingAnchor(
             key: ValueKey('provider-card:${provider.id}'),
-            provider: provider,
-            flow: flow?.providerId == provider.id ? flow : null,
+            id: 'provider:${provider.id}',
+            child: ProviderCard(
+              provider: provider,
+              flow: flow?.providerId == provider.id ? flow : null,
+            ),
           ),
           const SizedBox(height: Space.s),
         ],
@@ -119,11 +123,14 @@ class _ProviderSettingsState extends State<ProviderSettings> {
           const SizedBox(height: Space.xs),
         const AiProviderConsent(adding: true),
         const SizedBox(height: Space.m),
-        ProviderPicker(
-          providers: workspace.providers,
-          onPick: _start,
-          inline: added.isEmpty,
-          placeholder: added.isEmpty ? 'Search providers' : 'Add a provider…',
+        SettingAnchor(
+          id: 'add-provider',
+          child: ProviderPicker(
+            providers: workspace.providers,
+            onPick: _start,
+            inline: added.isEmpty,
+            placeholder: added.isEmpty ? 'Search providers' : 'Add a provider…',
+          ),
         ),
         if (_failure != null)
           Padding(

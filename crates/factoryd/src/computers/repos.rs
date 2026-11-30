@@ -11,15 +11,22 @@ use std::path::{Path, PathBuf};
 use iroh::endpoint::{RecvStream, SendStream};
 
 use super::wire;
-use crate::trees::git;
+use crate::trees::{git, queue};
 
 /// The most a bundle from home may hold, in bytes.
 const BUNDLE_MOST: u64 = 16 * 1024 * 1024 * 1024;
 
 /// What a worker does with branches besides main: 1, it keeps those home
 /// sends as `refs/remotes/home/*` (`heads`), and bundles its own with an
-/// agent's (`bundle`'s `also`).
+/// agent's (`bundle`'s `also`); 2, it also removes an agent's checkout once
+/// it came home (`forget`); 3, it rebases an agent's checkout and runs the
+/// project's check in it before the branch lands (`prepare`).
 pub(crate) const BRANCHES: u32 = 1;
+pub(crate) const FORGETS: u32 = 2;
+pub(crate) const QUEUES: u32 = 3;
+
+/// The longest check a worker runs, in minutes.
+const CHECK_MOST: u32 = 24 * 60;
 
 /// The most of home's branches a repository there keeps.
 const FROM_HOME_MOST: usize = 1000;
@@ -207,35 +214,87 @@ pub(crate) async fn heads(dir: &Path, key: &str, heads: Vec<wire::Head>, bundle:
     taken
 }
 
-/// RepoSync: takes home's main branch from the bundle the stream carries.
-pub(crate) async fn sync(dir: &Path, key: &str, main: &str, receive: &mut RecvStream) -> Result<(), String> {
+/// RepoSync: takes home's main branch from the bundle the stream carries:
+/// the agents whose checkouts had it checked out, detached for it.
+pub(crate) async fn sync(dir: &Path, key: &str, main: &str, receive: &mut RecvStream) -> wire::Synced {
+    let failed = |error: String| wire::Synced { error: Some(error), detached: Vec::new() };
     if !(plain_key(key) && plain_branch(main)) {
-        return Err("That isn't a repository or branch name Claktory makes.".to_owned());
+        return failed("That isn't a repository or branch name Claktory makes.".to_owned());
     }
-    let bundle = temporary(dir, "bundle")?;
+    let bundle = match temporary(dir, "bundle") {
+        Ok(bundle) => bundle,
+        Err(error) => return failed(error),
+    };
     let received = wire::receive_file(receive, &bundle, BUNDLE_MOST).await;
     let synced = match received {
         Ok(()) => {
             let (dir, key, main, bundle) = (dir.to_path_buf(), key.to_owned(), main.to_owned(), bundle.clone());
-            tokio::task::spawn_blocking(move || take(&dir, &key, &main, &bundle)).await.map_err(|error| error.to_string())?
+            tokio::task::spawn_blocking(move || take(&dir, &key, &main, &bundle)).await.unwrap_or_else(|error| failed(error.to_string()))
         }
-        Err(error) => Err(format!("The bundle didn't arrive: {error}")),
+        Err(error) => failed(format!("The bundle didn't arrive: {error}")),
     };
     let _ = std::fs::remove_file(&bundle);
     synced
 }
 
-fn take(dir: &Path, key: &str, main: &str, bundle: &Path) -> Result<(), String> {
-    let repo = repo_dir(dir, key);
-    if !repo.join("HEAD").exists() {
-        std::fs::create_dir_all(&repo).map_err(|error| error.to_string())?;
-        git(&repo, &["init", "-q", "--bare"])?;
+/// Takes main from `bundle`, once the checkouts that hold it are detached:
+/// those agents, and why main couldn't be taken if it couldn't.
+fn take(dir: &Path, key: &str, main: &str, bundle: &Path) -> wire::Synced {
+    let mut detached = Vec::new();
+    let taken = (|| {
+        let repo = repo_dir(dir, key);
+        if !repo.join("HEAD").exists() {
+            std::fs::create_dir_all(&repo).map_err(|error| error.to_string())?;
+            git(&repo, &["init", "-q", "--bare"])?;
+        }
+        let bundle = bundle.to_str().ok_or("The worker's folder isn't a path git takes.")?;
+        let outside;
+        (detached, outside) = detach(dir, &repo, main)?;
+        if let Some(outside) = outside {
+            return Err(outside);
+        }
+        let refspec = format!("+refs/heads/{main}:refs/heads/{main}");
+        git(&repo, &["-c", "fetch.fsckObjects=true", "fetch", "-q", "--no-tags", "--no-write-fetch-head", bundle, &refspec])?;
+        git(&repo, &["symbolic-ref", "HEAD", &format!("refs/heads/{main}")])?;
+        Ok(())
+    })();
+    wire::Synced { error: taken.err(), detached }
+}
+
+/// Main is home's here, so no checkout may hold it checked out (git won't
+/// move a branch one does): each of the agents' checkouts that does is
+/// detached at its commit, its files and index as they were. The worker
+/// writes only in its own folders, so one outside them is left as it is,
+/// and main isn't taken. The agents whose checkouts they were, and why main
+/// can't be taken when one outside holds it.
+fn detach(dir: &Path, repo: &Path, main: &str) -> Result<(Vec<String>, Option<String>), String> {
+    let head = format!("refs/heads/{main}");
+    let Ok(trees) = std::fs::canonicalize(dir.join("trees")) else { return Ok((Vec::new(), None)) };
+    // A checkout whose folder is gone holds nothing.
+    git(repo, &["worktree", "prune"])?;
+    let listed = git(repo, &["worktree", "list", "--porcelain"])?;
+    let mut agents = Vec::new();
+    let mut outside = None;
+    for block in listed.split("\n\n") {
+        let field = |name: &str| block.lines().find_map(|line| line.strip_prefix(name));
+        let (Some(path), Some(commit), Some(branch)) = (field("worktree "), field("HEAD "), field("branch ")) else { continue };
+        if branch != head || !commit_id(commit) {
+            continue;
+        }
+        let Some(tree) = std::fs::canonicalize(path).ok().filter(|tree| tree.starts_with(&trees)) else {
+            outside = Some(format!(
+                "A checkout outside Claktory's folder has {main} checked out there ({path}), so {main} can't be brought up to date."
+            ));
+            continue;
+        };
+        git(&tree, &["update-ref", "--no-deref", "-m", "Claktory: detached to bring home's main here", "HEAD", commit])?;
+        tracing::info!(checkout = %tree.display(), main, "detached a checkout that had main checked out");
+        let agent = tree.strip_prefix(&trees).ok().and_then(|rest| rest.iter().next()).and_then(|agent| agent.to_str());
+        if let Some(agent) = agent.filter(|agent| super::runs::plain_id(agent)) {
+            agents.push(agent.to_owned());
+        }
     }
-    let bundle = bundle.to_str().ok_or("The worker's folder isn't a path git takes.")?;
-    let refspec = format!("+refs/heads/{main}:refs/heads/{main}");
-    git(&repo, &["-c", "fetch.fsckObjects=true", "fetch", "-q", "--no-tags", "--no-write-fetch-head", bundle, &refspec])?;
-    git(&repo, &["symbolic-ref", "HEAD", &format!("refs/heads/{main}")])?;
-    Ok(())
+    Ok((agents, outside))
 }
 
 /// Worktree: the agent's own checkout there, made once.
@@ -481,6 +540,56 @@ pub(crate) fn bundle_checkout(repo: &Path, file: &str, branch: &str, work: &str,
     let mut args = vec!["bundle", "create", "-q", file, branch, work];
     args.extend(left_out.iter().map(String::as_str));
     git(repo, &args)
+}
+
+/// Forget: removes the agent's checkout there and its branch, which came
+/// home with it; the project's repository there stays, for the others.
+pub(crate) fn forget(dir: &Path, key: &str, agent: &str, name: &str, branch: &str) -> Result<(), String> {
+    if !(plain_key(key) && plain_key(name) && super::runs::plain_id(agent) && plain_branch(branch)) {
+        return Err("That isn't a checkout Claktory makes.".to_owned());
+    }
+    let repo = repo_dir(dir, key);
+    let tree = dir.join("trees").join(agent).join(name);
+    let path = tree.to_str().ok_or("The worker's folder isn't a path git takes.")?;
+    if repo.join("HEAD").exists() {
+        let _ = git(&repo, &["worktree", "remove", "--force", path]);
+    }
+    std::fs::remove_dir_all(&tree)
+        .or_else(|error| if error.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(error) })
+        .map_err(|error| error.to_string())?;
+    let _ = std::fs::remove_dir(dir.join("trees").join(agent));
+    if repo.join("HEAD").exists() {
+        let _ = git(&repo, &["worktree", "prune"]);
+        let _ = git(&repo, &["branch", "-D", "-q", branch]);
+    }
+    Ok(())
+}
+
+/// Prepare: rebases the agent's checkout there onto main, or home's branch
+/// `onto`, and runs the project's check in it, as home does for a
+/// checkout of its own (`queue::prepare`), with this computer's PATH.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn prepare(
+    dir: &Path,
+    key: &str,
+    agent: &str,
+    name: &str,
+    main: &str,
+    onto: Option<&str>,
+    check: Option<queue::Check>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> queue::Prepared {
+    if !(plain_key(key) && plain_key(name) && super::runs::plain_id(agent) && plain_branch(main) && onto.is_none_or(plain_branch)) {
+        return queue::Prepared::Failed("that isn't a checkout Claktory makes.".to_owned());
+    }
+    let tree = dir.join("trees").join(agent).join(name);
+    if !tree.join(".git").exists() {
+        return queue::Prepared::Failed("your checkout isn't on that computer any more.".to_owned());
+    }
+    let onto = onto.map_or_else(|| format!("refs/heads/{main}"), |onto| format!("{HOME_REFS}{onto}"));
+    let check = check.map(|check| queue::Check { minutes: check.minutes.clamp(1, CHECK_MOST), ..check });
+    let path = std::env::var("PATH").unwrap_or_default();
+    queue::prepare(&tree, &onto, check.as_ref(), agent, &path, cancel, || {}).await
 }
 
 /// Seeds the agent's task numbers there: its next task comes after `after`,

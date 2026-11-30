@@ -48,9 +48,6 @@ const FLOW_MS: i64 = 10 * 60 * 1000;
 const PASTE_FLOW_MS: i64 = 30 * 60 * 1000;
 /// How long an ended flow stays listed, for every device to see how it went.
 const ENDED_MS: i64 = 10 * 60 * 1000;
-/// How long values an export had before are still hidden from agents: a
-/// command that got them may still be printing them.
-const RETIRED_MS: i64 = 24 * 3600 * 1000;
 
 // ---- What a recipe is ----
 
@@ -538,8 +535,6 @@ pub(crate) struct Broker {
     flows: Mutex<Vec<Flow>>,
     /// One refresh or renewal at a time per connection.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Values exports and connections had before, still hidden for a while.
-    retired: Mutex<Vec<(i64, factory_agent::SecretVariable)>>,
 }
 
 impl Default for Broker {
@@ -553,7 +548,6 @@ impl Default for Broker {
             http: Http::new(),
             flows: Mutex::new(Vec::new()),
             locks: Mutex::new(HashMap::new()),
-            retired: Mutex::new(Vec::new()),
         }
     }
 }
@@ -604,13 +598,6 @@ impl Broker {
         guard(&self.locks).entry(connection.to_owned()).or_default().clone()
     }
 
-    fn retire(&self, values: Vec<factory_agent::SecretVariable>) {
-        let now = now_ms();
-        let mut retired = guard(&self.retired);
-        retired.retain(|(when, _)| now - when < RETIRED_MS);
-        retired.extend(values.into_iter().map(|value| (now, value)));
-    }
-
     /// A connection's tokens as values to hide, named after it.
     fn tokens(recipe: &dyn Recipe, name: &str, control: &Control) -> Vec<factory_agent::SecretVariable> {
         recipe
@@ -628,15 +615,14 @@ impl Broker {
     }
 
     /// What to hide from agents besides the vault's variables: the
-    /// connections' tokens, and values exports had before.
+    /// connections' tokens. Values they had before the vault keeps
+    /// (`Vault::retire`).
     pub(crate) fn hidden(&self, vault: &crate::vault::Vault) -> Vec<factory_agent::SecretVariable> {
         let mut hidden = Vec::new();
         for (name, connector, control) in vault.controls() {
             let Some(recipe) = self.recipe(&connector) else { continue };
             hidden.extend(Broker::tokens(recipe.as_ref(), &name, &control));
         }
-        let now = now_ms();
-        hidden.extend(guard(&self.retired).iter().filter(|(when, _)| now - when < RETIRED_MS).map(|(_, value)| value.clone()));
         hidden
     }
 
@@ -1132,7 +1118,7 @@ impl Factory {
                 opened.meta.checked_ms = now_ms();
                 opened.meta.problem.clear();
                 self.vault.set_connection(&id, &opened.meta, None)?;
-                self.broker.retire(Broker::tokens(recipe.as_ref(), &opened.name, &opened.control));
+                self.retire(Broker::tokens(recipe.as_ref(), &opened.name, &opened.control));
                 opened.control = control;
                 self.vault_changed();
             }
@@ -1235,24 +1221,12 @@ impl Factory {
                 let values: Option<Vec<Value>> = derived.values.map(|values| {
                     values.into_iter().map(|variable| Value { variable: variable.name, value: variable.value, file: false, binary: false }).collect()
                 });
-                if values.is_some() {
-                    let before = self.vault.values(&current.id)?;
-                    self.broker.retire(
-                        before
-                            .into_iter()
-                            .filter(|value| !current.meta.public.contains(&value.variable))
-                            .map(|value| factory_agent::SecretVariable {
-                                secret: current.name.clone(),
-                                variable: value.variable,
-                                value: value.value,
-                                file: value.file,
-                                public: false,
-                                binary: value.binary,
-                            })
-                            .collect(),
-                    );
-                }
+                // The vault keeps the values it had hidden (`Vault::retire`);
+                // the new ones are hidden at once, before anything else runs.
                 self.vault.set_export(&current.id, values.as_deref(), &derived.meta)?;
+                if values.is_some() {
+                    self.vault_changed();
+                }
                 // A new token in its place: the old one goes at the service.
                 if values.is_some()
                     && derived.meta.recipe != current.meta.recipe
@@ -1287,6 +1261,14 @@ impl Factory {
         Ok(())
     }
 
+    /// Keeps `values`, ones a connection or export no longer has, hidden a
+    /// while (`Vault::retire`).
+    fn retire(&self, values: Vec<factory_agent::SecretVariable>) {
+        if let Err(error) = self.vault.retire(values) {
+            tracing::error!(%error, "could not keep a connection's old tokens hidden");
+        }
+    }
+
     /// Removes a connection and the secrets made from it, removing their
     /// tokens at the service where it can, and with `revoke`, the
     /// connection too. A revoke that fails keeps everything as it was.
@@ -1312,6 +1294,12 @@ impl Factory {
             }
             Err(error) if revoke => return Err(error),
             Err(error) => tracing::warn!(%error, "disconnecting a service that can't be reached"),
+        }
+        // Its tokens as they are now stay hidden a while.
+        if let Ok(current) = self.vault.connection(&opened.id)
+            && let Some(recipe) = self.broker.recipe(&current.connector)
+        {
+            self.retire(Broker::tokens(recipe.as_ref(), &current.name, &current.control));
         }
         let (names, agents) = self.vault.remove_connection(&opened.id)?;
         tracing::info!(connection = %opened.id, removed = ?names, had = ?agents, revoke, "service disconnected");

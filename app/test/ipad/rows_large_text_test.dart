@@ -109,11 +109,10 @@ void main() {
     _noneCut(tester, find.byType(ExpandedPane));
   });
 
-  testWidgets('at AX5 an extension panel\'s title grows with its words', (
-    tester,
-  ) async {
+  testWidgets('at AX5 an older Claktory\'s extension panel\'s title grows '
+      'with its words', (tester) async {
     atAX5(tester);
-    final harness = Harness(resourcesWorkspace());
+    final harness = Harness(resourcesWorkspace()..version = 'v0.1.32');
     harness.backend.extensionView.apply(
       ExtensionView(
         extensionId: 'resources',

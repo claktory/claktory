@@ -3,6 +3,7 @@ import 'package:factory_app/identity.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/resources.dart';
 import 'package:factory_app/scope.dart';
+import 'package:factory_app/tell_rivet.dart' show TellRivet;
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -384,6 +385,12 @@ void main() {
     await tester.tap(find.text('Save').last);
     await settle(tester);
     expect(find.text('Enter a whole number, 0 or more.'), findsOneWidget);
+    expect(
+      find.text('resources: cpu_percent must be from 0 to 100'),
+      findsNothing,
+    );
+    // A typo is the person's to fix: said plainly, with no Ask Rivet.
+    expect(find.byType(TellRivet), findsNothing);
     final sent = harness.backend.sent.length;
     await tester.enterText(cpu, '-5');
     await tester.pump();

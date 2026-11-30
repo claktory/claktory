@@ -64,8 +64,18 @@ fn write_json(file: &Path, data: &Value) -> Result<(), Error> {
         Err(error) => return Err(error.into()),
     };
     let text = format!("{}\n", serde_json::to_string_pretty(data)?);
-    let temp = PathBuf::from(format!("{}.{}.tmp", file.display(), std::process::id()));
-    let mut handle = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&temp)?;
+    // A new file under a name no one can guess, never one or a link put
+    // there first.
+    let name = file.file_name().map_or_else(|| "credentials".into(), |name| name.to_string_lossy());
+    let mut tries = 0;
+    let (temp, mut handle) = loop {
+        let temp = file.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
+        match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp) {
+            Ok(handle) => break (temp, handle),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && tries < 3 => tries += 1,
+            Err(error) => return Err(error.into()),
+        }
+    };
     let written = owner.map_or(Ok(()), |(uid, gid)| fchown(&handle, Some(uid), Some(gid))).and_then(|()| handle.write_all(text.as_bytes()));
     drop(handle);
     written.and_then(|()| fs::rename(&temp, file)).map_err(|error| {
@@ -116,6 +126,7 @@ pub struct CredentialInfo {
 const ACCOUNT_ID: &str = "factoryAccount";
 const ACCOUNT_LABEL: &str = "factoryLabel";
 const ACCOUNT_IDENTITY: &str = "factoryIdentity";
+const ACCOUNT_EMAIL: &str = "factoryEmail";
 const EXHAUSTED_UNTIL: &str = "factoryExhaustedUntil";
 const FABLE_EXHAUSTED_UNTIL: &str = "factoryFableExhaustedUntil";
 const OPUS_EXHAUSTED_UNTIL: &str = "factoryOpusExhaustedUntil";
@@ -131,8 +142,12 @@ pub struct Account {
     /// Made by Factory, stable while it's signed in. A credential stored
     /// before accounts had ids is the provider's first, "1".
     pub id: String,
-    /// Who it is, as the provider says (an email); empty until known.
+    /// Who it is, as the provider says (an email); empty until known. The
+    /// person can rename it.
     pub label: String,
+    /// The email the provider reported when it was signed in to, set only
+    /// by a sign-in, never by renaming; empty when it reported none.
+    pub email: String,
     /// What tells it apart from the provider's other accounts (the
     /// provider's user id, say), so signing in to it again replaces it;
     /// empty when unknown.
@@ -169,6 +184,7 @@ impl Account {
         Account {
             id,
             label: String::new(),
+            email: String::new(),
             identity: String::new(),
             exhausted_until: 0,
             fable_exhausted_until: 0,
@@ -185,7 +201,7 @@ fn account_from(value: &Value, position: usize) -> Result<Account, Error> {
     let mut object = value.as_object().cloned().unwrap_or_default();
     object.remove(MORE_ACCOUNTS);
     let mut text = |key: &str| object.remove(key).and_then(|value| value.as_str().map(str::to_owned)).unwrap_or_default();
-    let (id, label, identity) = (text(ACCOUNT_ID), text(ACCOUNT_LABEL), text(ACCOUNT_IDENTITY));
+    let (id, label, identity, email) = (text(ACCOUNT_ID), text(ACCOUNT_LABEL), text(ACCOUNT_IDENTITY), text(ACCOUNT_EMAIL));
     let exhausted_until = object.remove(EXHAUSTED_UNTIL).and_then(|value| value.as_u64()).unwrap_or(0);
     let fable_exhausted_until = object.remove(FABLE_EXHAUSTED_UNTIL).and_then(|value| value.as_u64()).unwrap_or(0);
     let opus_exhausted_until = object.remove(OPUS_EXHAUSTED_UNTIL).and_then(|value| value.as_u64()).unwrap_or(0);
@@ -198,6 +214,7 @@ fn account_from(value: &Value, position: usize) -> Result<Account, Error> {
     Ok(Account {
         id,
         label,
+        email,
         identity,
         exhausted_until,
         fable_exhausted_until,
@@ -218,6 +235,9 @@ fn account_value(account: &Account) -> Result<Value, Error> {
         }
         if !account.identity.is_empty() {
             object.insert(ACCOUNT_IDENTITY.into(), Value::from(account.identity.clone()));
+        }
+        if !account.email.is_empty() {
+            object.insert(ACCOUNT_EMAIL.into(), Value::from(account.email.clone()));
         }
         if account.exhausted_until != 0 {
             object.insert(EXHAUSTED_UNTIL.into(), Value::from(account.exhausted_until));
@@ -272,10 +292,11 @@ fn accounts_value(accounts: &[Account]) -> Result<Option<Value>, Error> {
 
 /// The fields of a stored credential that are no secret, nor made from one:
 /// what an outline keeps.
-const OUTLINED: [&str; 9] = [
+const OUTLINED: [&str; 10] = [
     "type",
     ACCOUNT_ID,
     ACCOUNT_LABEL,
+    ACCOUNT_EMAIL,
     EXHAUSTED_UNTIL,
     FABLE_EXHAUSTED_UNTIL,
     OPUS_EXHAUSTED_UNTIL,
@@ -308,6 +329,25 @@ fn outline_value(value: &Value) -> Value {
 /// of the sign-ins while they're locked away.
 pub fn outline(all: &Map<String, Value>) -> Map<String, Value> {
     all.iter().map(|(provider_id, value)| (provider_id.clone(), outline_value(value))).collect()
+}
+
+/// The keys and tokens of every sign-in in `all`: its provider's id, what
+/// it is ("API key", "access token", "refresh token") and the value, for
+/// hiding them; a provider that can't be read is left out.
+pub fn secret_values(all: &Map<String, Value>) -> Vec<(String, &'static str, zeroize::Zeroizing<String>)> {
+    let mut values = Vec::new();
+    for (provider_id, value) in all {
+        for account in parse_accounts(Some(value)).unwrap_or_default() {
+            let found = match account.credential {
+                Credential::ApiKey { key, .. } => vec![("API key", key)],
+                Credential::Oauth { access, refresh, .. } => vec![("access token", access), ("refresh token", refresh)],
+            };
+            values.extend(
+                found.into_iter().filter(|(_, value)| !value.is_empty()).map(|(what, value)| (provider_id.clone(), what, zeroize::Zeroizing::new(value))),
+            );
+        }
+    }
+    values
 }
 
 /// Brings the sign-ins in `from` (a credentials document written elsewhere:
@@ -624,5 +664,31 @@ impl FileCredentialStore {
             return Ok(());
         }
         self.backing().save(&all, locked.is_some())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credentials_are_written_through_a_new_private_file_of_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("auth.json");
+        let victim = dir.path().join("victim");
+        fs::write(&victim, "untouched").unwrap();
+        // The names the temporary file had: a link at either is never followed.
+        std::os::unix::fs::symlink(&victim, dir.path().join(format!("auth.json.{}.tmp", std::process::id()))).unwrap();
+        std::os::unix::fs::symlink(&victim, dir.path().join("auth.json.tmp")).unwrap();
+        let mut all = Map::new();
+        all.insert("anthropic".into(), serde_json::json!({ "type": "api_key", "key": "sk-test" }));
+
+        write_document(&file, &all).unwrap();
+        write_document(&file, &all).unwrap();
+
+        assert_eq!(read_document(&file).unwrap(), all);
+        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4, "nothing else left beside them");
     }
 }

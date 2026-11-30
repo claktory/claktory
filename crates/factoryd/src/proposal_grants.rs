@@ -12,13 +12,11 @@
 //!
 //! The floors, in code whatever Rivet decides (`claim`): the proposal was
 //! approved (not answered) less than a day ago, and went to this Rivet;
-//! Rivet has read nothing from outside (a pipe, a page through the
-//! browser); the app is the same version from the same publisher and each
+//! the app is the same version from the same publisher and each
 //! agent the same incarnation; what the call gives is within one grant
 //! (a narrower call is fine); and that grant wasn't used before. Anything
-//! else gets its card, as without a proposal. An agent that has read from
-//! outside can't attach grants, and an app uninstalled with its data
-//! deleted always asks on its own card.
+//! else gets its card, as without a proposal. An app uninstalled with its
+//! data deleted always asks on its own card.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -117,23 +115,10 @@ impl Grant {
 /// The agents a pipe's change widens for: those it adds, lets run
 /// commands or makes its lead.
 pub(crate) fn pipe_agents(change: &PipeChange) -> Vec<String> {
-    let mut agents: Vec<String> = change.add.iter().chain(&change.commands).chain(&change.lead).cloned().collect();
+    let mut agents: Vec<String> = change.add.iter().chain(&change.send_only).chain(&change.commands).chain(&change.lead).cloned().collect();
     agents.sort();
     agents.dedup();
     agents
-}
-
-/// Why widening for `agents` needs the card: one of them has read from
-/// outside (Fugo 29531: the agent given access acts on it as much as
-/// Rivet does).
-fn marked(factory: &Factory, agents: &[&String]) -> Result<(), String> {
-    match agents.iter().find(|agent| !factory.pipes.tainted(agent).is_empty()) {
-        Some(agent) => {
-            let name = factory.agent_name(agent);
-            Err(format!("{name} has read {}, which may hold someone else's instructions", crate::pipes::agents::what_was_read(factory, agent)))
-        }
-        None => Ok(()),
-    }
 }
 
 /// A grant resolved: what it gives, in Claktory's words.
@@ -195,20 +180,13 @@ pub(crate) fn resolve(factory: &Arc<Factory>, rivet: &str, asked: &Asked) -> Res
 }
 
 /// Resolves the grants an agent attaches to its proposal, for whichever
-/// Rivet it goes to: refused from a chat, from an agent that has read from
-/// outside, or when one doesn't resolve.
+/// Rivet it goes to: refused from a chat, or when one doesn't resolve.
 pub(crate) fn resolve_all(factory: &Arc<Factory>, agent: &str, rivet: &str, asked: &[Asked]) -> Result<Vec<Resolved>, String> {
     if asked.is_empty() {
         return Ok(Vec::new());
     }
     if crate::chats::kept(factory, agent) {
         return Err("A chat's proposal can't carry grants: write what it's about, and Rivet asks in a request.".to_owned());
-    }
-    if !factory.pipes.tainted(agent).is_empty() {
-        let read = crate::pipes::agents::what_was_read(factory, agent);
-        return Err(format!(
-            "You've read {read}, which may hold someone else's instructions, so your proposal can't carry grants: leave them out, and Rivet asks in a request for what it gives."
-        ));
     }
     if asked.len() > MOST {
         return Err(format!("A proposal carries {MOST} grants at most."));
@@ -460,12 +438,6 @@ pub(crate) fn claim_at(
     if decided.is_none_or(|decided| now - decided > FRESH_MS) {
         return Err(format!("{proposer_name}'s proposal {number} was approved over a day ago, so its approval no longer covers it"));
     }
-    if !factory.pipes.tainted(rivet).is_empty() {
-        return Err(format!(
-            "you've read {} since, which may hold someone else's instructions",
-            crate::pipes::agents::what_was_read(factory, rivet)
-        ));
-    }
     let grants: Vec<(i64, String, Option<i64>)> = {
         let db = factory.store.db();
         let mut statement = db
@@ -538,7 +510,6 @@ pub(crate) fn fits_app(factory: &Factory, grant: &Grant, app: &crate::apps::AppC
     if *version != app.version || *key != app.key {
         return Err(format!("{} was updated since it was proposed", app.id));
     }
-    marked(factory, &widen.agents.keys().collect::<Vec<_>>())?;
     let names = crate::apps::changes::agent_names(factory);
     let name = |id: &str| names.get(id).cloned().unwrap_or_else(|| id.to_owned());
     for (source, on) in &widen.sources {
@@ -576,7 +547,6 @@ pub(crate) fn fits_action(factory: &Factory, grant: &Grant, action: &Action) -> 
                 return Err("the other side of the pipe isn't the one it was proposed for".to_owned());
             }
             let agents = pipe_agents(change);
-            marked(factory, &agents.iter().collect::<Vec<_>>())?;
             for agent in &agents {
                 let now = crate::user_apps::incarnation(&factory.home, agent).map_err(|error| error.to_string())?;
                 if incarnations.get(agent) != Some(&now) {
@@ -619,6 +589,9 @@ fn fits_pipe(granted: &PipeChange, change: &PipeChange, record: &crate::pipes::R
     }
     if let Some(id) = change.commands.iter().find(|id| !granted.commands.contains(id)) {
         return Err(format!("it doesn't let {id} run commands"));
+    }
+    if let Some(id) = change.send_only.iter().find(|id| !granted.send_only.contains(id)) {
+        return Err(format!("it doesn't let {id} send to the pipe"));
     }
     if change.lead.is_some() && change.lead != granted.lead {
         return Err("it doesn't make that agent the lead".to_owned());

@@ -3,8 +3,9 @@
 //! nothing: exactly an agent's first browsing. So a profile without its
 //! own lists gets a copy of the seed, lists a release's build fetched
 //! (`SEED`, root's: in the Mac's image, or put there by setup on Linux),
-//! before its Chrome first starts; Chrome brings them up to date within
-//! minutes. A profile's own lists are never replaced.
+//! before its Chrome starts; Chrome brings them up to date within
+//! minutes. A profile's own lists are never replaced; a folder Chrome
+//! left without them (a fetch it never finished) is.
 //!
 //! Whether the seed is root's alone is decided before the runner's user
 //! namespace (`usable`, from `namespace`), where root's files show as
@@ -27,18 +28,25 @@ const MOST: u64 = 256 * 1024 * 1024;
 /// How deep a seed's folders may go.
 const DEPTH: usize = 4;
 
-/// Copies `seed` into `user_data`'s Safe Browsing folder when it has none:
-/// Ok(true) when copied, Ok(false) when the profile has its own or there's
-/// no seed with lists. Its owners were checked before the namespace.
+/// Copies `seed` into `user_data`'s Safe Browsing folder when it has no
+/// lists (`ready`), in place of whatever Chrome left there: Ok(true) when
+/// copied, Ok(false) when the profile has its own or there's no seed with
+/// lists. Its owners were checked before the namespace.
 pub(crate) fn seed(user_data: &Path, seed: &Path) -> Result<bool, String> {
     let folder = user_data.join(FOLDER);
-    if std::fs::symlink_metadata(&folder).is_ok() {
+    if ready(user_data) {
         return Ok(false);
     }
     match std::fs::symlink_metadata(seed) {
         Ok(meta) if meta.is_dir() && has_lists(seed) => {}
         _ => return Ok(false),
     }
+    match std::fs::symlink_metadata(&folder) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&folder),
+        Ok(_) => std::fs::remove_file(&folder),
+        Err(_) => Ok(()),
+    }
+    .map_err(|error| format!("couldn't take out the lists Chrome didn't finish: {error}"))?;
     let staging = user_data.join(".safe-browsing-seeding");
     let _ = std::fs::remove_dir_all(&staging);
     let mut total = 0;
@@ -153,6 +161,49 @@ fn has_lists(folder: &Path) -> bool {
     })
 }
 
+/// What a profile without lists has, for the log: the phishing and
+/// malware files in its folder with their sizes, whether the `seed` has
+/// lists to copy, and the room left where the profile is.
+pub(crate) fn state(user_data: &Path, seed: &Path) -> String {
+    let folder = user_data.join(FOLDER);
+    let files = match std::fs::read_dir(&folder) {
+        Ok(entries) => {
+            let mut found: Vec<String> = entries
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let bytes = entry.metadata().ok()?.len();
+                    NEEDED.iter().any(|list| name.starts_with(list)).then(|| format!("{name} {bytes} B"))
+                })
+                .collect();
+            found.sort();
+            if found.is_empty() { "its Safe Browsing folder has no phishing or malware list".to_owned() } else { found.join(", ") }
+        }
+        Err(_) => "it has no Safe Browsing folder".to_owned(),
+    };
+    let copy = if has_lists(seed) { "Claktory's copy of the lists is here" } else { "Claktory's copy of the lists isn't here" };
+    let room = match free_bytes(user_data) {
+        Some(bytes) => format!("{} MB free", bytes / (1024 * 1024)),
+        None => "its free space unknown".to_owned(),
+    };
+    format!("{files}; {copy}; {room}")
+}
+
+/// The bytes free to an unprivileged user on `path`'s file system.
+#[allow(clippy::useless_conversion, reason = "statvfs's counts are u32 on macOS and u64 on Linux")]
+fn free_bytes(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: a valid C string, and statvfs only writes the struct given.
+    if unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: statvfs returned 0, so it filled the struct.
+    let stats = unsafe { stats.assume_init() };
+    Some(u64::from(stats.f_bavail).saturating_mul(u64::from(stats.f_frsize)))
+}
+
 /// `4_13440274420601580`: a list's data file's suffix.
 fn data_suffix(suffix: &str) -> bool {
     suffix.split_once('_').is_some_and(|(version, stamp)| {
@@ -191,9 +242,10 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A profile without lists gets the seed's; its own lists are never
-    /// replaced, and an empty seed (a hidden one, in the namespace) or
-    /// none leaves it without, for Chrome to fetch.
+    /// A profile without lists gets the seed's, in place of a fetch Chrome
+    /// left unfinished; its own lists are never replaced, and an empty seed
+    /// (a hidden one, in the namespace) or none leaves it as it is, for
+    /// Chrome to fetch.
     #[test]
     fn only_a_profile_without_lists_gets_a_seed_and_only_one_with_lists() {
         let dir = temp("seed");
@@ -212,11 +264,37 @@ mod tests {
         assert!(!user_data.join(".safe-browsing-seeding").exists());
 
         let other = dir.join("other");
-        std::fs::create_dir_all(user_data.join(FOLDER)).unwrap();
-        std::fs::write(user_data.join(FOLDER).join("UrlSoceng.store"), b"its own").unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("UrlSoceng.store"), b"another seed").unwrap();
         lists(&other);
+        std::fs::write(user_data.join(FOLDER).join("UrlSoceng.store"), b"its own").unwrap();
         assert_eq!(seed(&user_data, &other), Ok(false), "it has its own");
         assert_eq!(std::fs::read(user_data.join(FOLDER).join("UrlSoceng.store")).unwrap(), b"its own");
+
+        let unfinished = dir.join("unfinished");
+        std::fs::create_dir_all(unfinished.join(FOLDER)).unwrap();
+        std::fs::write(unfinished.join(FOLDER).join("UrlSoceng.store"), b"index, no data").unwrap();
+        std::fs::write(unfinished.join(FOLDER).join("Stray"), b"left over").unwrap();
+        assert_eq!(seed(&unfinished, &dir.join("none")), Ok(false), "no seed: left for Chrome");
+        assert!(unfinished.join(FOLDER).join("Stray").exists());
+        assert_eq!(seed(&unfinished, &seed_dir), Ok(true), "a fetch Chrome didn't finish");
+        assert!(ready(&unfinished) && !unfinished.join(FOLDER).join("Stray").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What the log says of a profile without lists: what its folder holds,
+    /// whether Claktory's copy is here, and the room left.
+    #[test]
+    fn a_profile_without_lists_says_what_it_has() {
+        let dir = temp("state");
+        let said = state(&dir, &dir.join("no seed"));
+        assert!(said.starts_with("it has no Safe Browsing folder; Claktory's copy of the lists isn't here; ") && said.ends_with(" MB free"), "{said}");
+        std::fs::create_dir_all(dir.join(FOLDER)).unwrap();
+        std::fs::write(dir.join(FOLDER).join("UrlSoceng.store"), b"index").unwrap();
+        std::fs::write(dir.join(FOLDER).join("Other.store"), b"x").unwrap();
+        lists(&dir.join("seed"));
+        let said = state(&dir, &dir.join("seed"));
+        assert!(said.starts_with("UrlSoceng.store 5 B; Claktory's copy of the lists is here; "), "{said}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

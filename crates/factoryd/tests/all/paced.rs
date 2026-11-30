@@ -151,7 +151,8 @@ async fn a_message_of_the_persons_comes_with_what_it_did_to_its_agent() {
         if applied(&mut held, message.body.as_ref()) {
             continue;
         }
-        if let Some(Body::Entry(v1::EntryUpdate { entry: Some(entry), .. })) = &message.body
+        if let Some(Body::Entry(update)) = &message.body
+            && let Some(entry) = &update.entry
             && matches!(entry.kind, Some(v1::entry::Kind::User(_)))
         {
             break;

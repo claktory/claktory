@@ -4,4 +4,7 @@
          to allow setting breakpoints, to provide hot reload, etc.
     -->
     <uses-permission android:name="android.permission.INTERNET"/>
+    <!-- Plain http to this phone's own loopback only, for test issuers
+         reached through adb reverse (GoogleSignIn.kt). -->
+    <application android:networkSecurityConfig="@xml/debug_network_security"/>
 </manifest>

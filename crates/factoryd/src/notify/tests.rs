@@ -117,19 +117,13 @@ fn a_reply_is_the_runs_last_text_answering_the_persons_message() {
 }
 
 #[test]
-fn needs_you_items_say_what_waits_and_carry_their_own_taint() {
+fn needs_you_items_say_what_waits() {
     let ask = EntryKind::AskPerson(v1::AskPerson { title: "Deploy tonight?".to_owned(), ..Default::default() });
-    assert_eq!(waiting_text(Some(&ask), false), ("Deploy tonight?".to_owned(), false));
-    let tainted = EntryKind::AskPerson(v1::AskPerson {
-        title: "Deploy tonight?".to_owned(),
-        taint: vec![v1::PipeTaint::default()],
-        ..Default::default()
-    });
-    assert!(waiting_text(Some(&tainted), false).1, "asked while it had read a pipe");
+    assert_eq!(waiting_text(Some(&ask)), "Deploy tonight?");
     let secret = EntryKind::SecretRequest(v1::SecretRequest { secret_name: "Cloudflare".to_owned(), ..Default::default() });
-    assert_eq!(waiting_text(Some(&secret), false).0, "Asks for a secret: Cloudflare");
+    assert_eq!(waiting_text(Some(&secret)), "Asks for a secret: Cloudflare");
     let proposal = EntryKind::Proposal(v1::Proposal { text: "\nAdd a backend agent.\nMore.".to_owned(), ..Default::default() });
-    assert_eq!(waiting_text(Some(&proposal), true), ("Proposes to Rivet: Add a backend agent.".to_owned(), true));
+    assert_eq!(waiting_text(Some(&proposal)), "Proposes to Rivet: Add a backend agent.");
 }
 
 #[test]

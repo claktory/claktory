@@ -1187,6 +1187,35 @@ void main() {
     });
   });
 
+  group("an agent's browser stopped", () {
+    testWidgets("Rivet's sentence, and its reason as Rivet's", (tester) async {
+      await _openHistory(
+        tester,
+        [
+          _record(
+              'rivet',
+              "Rivet stopped Ana's browser",
+              kind: NeedsYouRecordKind.NEEDS_YOU_RECORD_KIND_BROWSER,
+              outcome: NeedsYouOutcome.NEEDS_YOU_OUTCOME_CHANGED,
+            )
+            ..agentName = 'Rivet'
+            ..subjectAgentId = 'ana'
+            ..agentReason = 'It kept reloading the same page.',
+        ],
+        workspace: _workspace()
+          ..agents.addAll([
+            Agent(id: 'rivet', name: 'Rivet', modelAvailable: true),
+            Agent(id: 'ana', name: 'Ana', modelAvailable: true),
+          ]),
+      );
+      expect(find.text("Rivet stopped Ana's browser"), findsOneWidget);
+      expect(
+        find.text('Rivet: “It kept reloading the same page.”'),
+        findsOneWidget,
+      );
+    });
+  });
+
   group('a secret an agent gave up (#449)', () {
     NeedsYouRecord givenUp({int seq = 40}) =>
         _record(

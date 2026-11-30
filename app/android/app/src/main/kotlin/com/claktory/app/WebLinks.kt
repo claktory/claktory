@@ -197,16 +197,43 @@ object PairLinks {
 }
 
 /**
+ * An organization's join link, `https://<one label>.claktory.com/join`,
+ * claimed as an App Link by the release build only (src/prod). Only its
+ * shape is checked here, so nothing else on claktory.com reaches the app's
+ * Dart; which labels are an organization's, and whether the rest of the
+ * link is exactly right, is the app's one check (org/join_link.dart), which
+ * sends anything else back to the browser ([LinksChannel]'s browse).
+ */
+object JoinLinks {
+    const val DOMAIN = ".claktory.com"
+    const val PATH = "/join"
+
+    fun isJoinLink(link: String): Boolean {
+        val uri = runCatching { java.net.URI(link) }.getOrNull() ?: return false
+        val host = uri.rawAuthority?.lowercase() ?: return false
+        if (!host.endsWith(DOMAIN)) return false
+        val label = host.removeSuffix(DOMAIN)
+        return uri.scheme.equals("https", ignoreCase = true) &&
+            label.isNotEmpty() &&
+            label.all { it in 'a'..'z' || it in '0'..'9' || it == '-' } &&
+            uri.rawPath == PATH
+    }
+}
+
+/**
  * factory/links, as on the Mac (app/macos/Runner/AppDelegate.swift's
  * Links): claktory://add?code=… (claktory-dev:// for Claktory Dev,
  * claktory-debug:// for a debug build), or a pairing code itself
  * (factory://?t=…, from a Mac's QR code), or the pairing page's link
- * ([PairLinks], in the release build), opens the app. Links that come
+ * ([PairLinks], in the release build), or an organization's join link
+ * ([JoinLinks], in the release build), opens the app. Links that come
  * before the app's Flutter asks ("listen") wait and are its answer; after
  * that each is sent ("opened") as it comes. A launch from Recents doesn't
- * bring its old link again.
+ * bring its old link again. browse(link) opens a link in the browser,
+ * never in this app: one the app was opened with only because it claims
+ * every organization's link. It opens only an https address ([browsable]).
  */
-class LinksChannel(messenger: BinaryMessenger, activity: Activity) :
+class LinksChannel(messenger: BinaryMessenger, private val activity: Activity) :
     MethodChannel.MethodCallHandler, HostLifecycle, AutoCloseable {
     private val channel = MethodChannel(messenger, "factory/links")
     private val waiting = mutableListOf<String>()
@@ -226,6 +253,16 @@ class LinksChannel(messenger: BinaryMessenger, activity: Activity) :
                 result.success(waiting.toList())
                 waiting.clear()
             }
+            "browse" -> {
+                val link = call.arguments as? String
+                if (link == null || !browsable(link)) return result.error("failed", "That isn't a web address.", null)
+                try {
+                    activity.startActivity(inBrowser(link))
+                    result.success(null)
+                } catch (_: ActivityNotFoundException) {
+                    result.error("failed", "There's no browser to open it in.", null)
+                }
+            }
             else -> result.notImplemented()
         }
     }
@@ -236,7 +273,9 @@ class LinksChannel(messenger: BinaryMessenger, activity: Activity) :
         if (intent.action != Intent.ACTION_VIEW) return false
         val link = intent.dataString ?: return false
         val linkScheme = WebAuthCore.schemeOf(link)
-        if (linkScheme != scheme && linkScheme != PAIRING_SCHEME && !PairLinks.isPairLink(link)) return false
+        if (linkScheme != scheme && linkScheme != PAIRING_SCHEME && !PairLinks.isPairLink(link) && !JoinLinks.isJoinLink(link)) {
+            return false
+        }
         heard?.invoke(link)
         if (listening) channel.invokeMethod("opened", link) else waiting += link
         return true
@@ -247,6 +286,30 @@ class LinksChannel(messenger: BinaryMessenger, activity: Activity) :
     companion object {
         /** A pairing code's own scheme, which every build takes, as the iPhone's do. */
         const val PAIRING_SCHEME = "factory"
+
+        /** The longest link browse opens, as the app's Dart takes. */
+        const val MAX_LINK = 4096
+
+        /**
+         * Whether browse may open [link]: an https address with a host, no
+         * longer than [MAX_LINK]. Nothing else becomes an intent: not a
+         * file, an intent:// link or another app's scheme.
+         */
+        fun browsable(link: String): Boolean {
+            if (link.length > MAX_LINK) return false
+            val uri = runCatching { java.net.URI(link) }.getOrNull() ?: return false
+            return uri.scheme.equals("https", ignoreCase = true) && !uri.rawAuthority.isNullOrEmpty()
+        }
+
+        /**
+         * [link] for the browser alone: the selector picks the app that
+         * browses, so the App Link that brought it here can't bring it
+         * back.
+         */
+        fun inBrowser(link: String): Intent = Intent(Intent.ACTION_VIEW, Uri.parse(link))
+            .addCategory(Intent.CATEGORY_BROWSABLE)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            .apply { selector = Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_BROWSER) }
 
         /** Each link taken, for tests. */
         @Volatile

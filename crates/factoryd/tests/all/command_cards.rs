@@ -261,13 +261,7 @@ async fn what_a_card_cant_run_and_who_cant_ask_is_refused() {
     let longest = json!({"title": "T", "body": "B", "command": "x".repeat(4000)});
     assert!(call(&mut client, &mut view, "ask_person", longest).await.1.is_some(), "4000 characters is fine");
 
-    // An agent that has read from outside can't ask.
-    factoryd::pipes::taint_for_test(&factory, "builder", "browser:https://example.com");
-    let (said, card) = call(&mut client, &mut view, "ask_person", json!({"title": "T", "body": "B", "command": "ls"})).await;
-    assert!(said.contains("You've read a page on https://example.com") && said.contains("can't ask the person to run a command"), "{said}");
-    assert!(card.is_none());
-
-    // Nor one limited to a pipe's work.
+    // An agent limited to a pipe's work can't ask.
     apply_request(&mut client, &mut view, create_agent("site", "Ingrid", "")).await;
     factoryd::pipes::make_curator_for_test(&factory, "ingrid", false).await.expect("a curator");
     let select = client_message::Body::SelectAgent(v1::SelectAgent { agent_id: "ingrid".into() });

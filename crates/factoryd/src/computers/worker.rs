@@ -36,6 +36,19 @@ struct HomeAt {
     relays: Vec<String>,
     #[serde(default)]
     addresses: Vec<String>,
+    /// What it joined as, from its join code: empty for a worker.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    role: String,
+}
+
+impl HomeAt {
+    fn role(&self) -> &str {
+        if self.role.is_empty() { wire::ROLE_WORKER } else { &self.role }
+    }
+
+    fn host(&self) -> bool {
+        self.role() == wire::ROLE_HOST
+    }
 }
 
 /// How tests put the worker on their own relay and address lookup.
@@ -171,10 +184,16 @@ pub async fn join(dir: &Path, code: &str) -> Result<String, String> {
         }
     }
     let key = key(dir)?;
-    let home = HomeAt { endpoint: code.e.clone(), computer: code.c.clone(), relays: code.r.clone(), addresses: code.a.clone() };
+    let home = HomeAt {
+        endpoint: code.e.clone(),
+        computer: code.c.clone(),
+        relays: code.r.clone(),
+        addresses: code.a.clone(),
+        role: if code.o == wire::ROLE_HOST { code.o.clone() } else { String::new() },
+    };
     let endpoint = bind(key, &home).await?;
     let join = wire::Join { computer: code.c, token: code.t };
-    let joined = connect(&endpoint, &home, dir, Some(&join), false).await;
+    let joined = connect(&endpoint, &home, dir, Some(&join), false, "").await;
     if let Ok((connection, ..)) = &joined {
         connection.close(0u32.into(), b"joined");
     }
@@ -205,8 +224,10 @@ pub async fn run_until(dir: &Path, stop: impl Future<Output = ()>) -> Result<(),
     let dir = &ready(dir)?;
     let key = key(dir)?;
     let home = home_at(dir)?;
-    let here = super::runs::Here::new(dir);
-    here.resume();
+    let here = super::runs::Here::new(dir, home.host());
+    if !home.host() {
+        here.resume();
+    }
     let mut stop = std::pin::pin!(stop);
     loop {
         let endpoint = bind(key.clone(), &home).await?;
@@ -259,7 +280,7 @@ async fn trial(dir: &Path) -> Result<(), String> {
     let dir = &ready(dir)?;
     let home = home_at(dir)?;
     let endpoint = bind(key(dir)?, &home).await?;
-    let connected = match tokio::time::timeout(TRIAL_CONNECT, connect(&endpoint, &home, dir, None, true)).await {
+    let connected = match tokio::time::timeout(TRIAL_CONNECT, connect(&endpoint, &home, dir, None, true, "")).await {
         Ok(Ok((connection, ..))) => {
             connection.close(0u32.into(), b"tried");
             Ok(())
@@ -310,9 +331,10 @@ async fn stopped() {
 /// Stays connected to home until it won't have this computer, or this
 /// worker has the newer release home is on.
 async fn stay(endpoint: &Endpoint, home: &HomeAt, dir: &Path, here: &Arc<super::runs::Here>) -> Stayed {
+    let runtime = if home.host() { super::host::detect().await } else { String::new() };
     let mut backoff = Duration::from_secs(1);
     loop {
-        match connect(endpoint, home, dir, None, false).await {
+        match connect(endpoint, home, dir, None, false, &runtime).await {
             Ok((connection, _, update_to)) => {
                 backoff = Duration::from_secs(1);
                 if let Some(version) = super::update::to_take(dir, update_to.as_deref()) {
@@ -358,10 +380,11 @@ async fn stay(endpoint: &Endpoint, home: &HomeAt, dir: &Path, here: &Arc<super::
     }
 }
 
-/// Fetches and checks home's `version` from this worker's own channel.
+/// Fetches and checks home's `version` from this worker's own channel,
+/// looking again while the channel doesn't have it yet.
 async fn fetch(dir: &Path, version: &str) -> Result<PathBuf, String> {
-    let source = super::update::Source::pinned(version)?;
-    super::update::fetch(dir, version, crate::update::VERSION, source).await
+    let source = || super::update::Source::pinned(version);
+    super::update::fetch_when_there(dir, version, crate::update::VERSION, source, super::update::RETRY).await
 }
 
 const REMOVED: &str = "This computer was removed from its Claktory: add it there again to use it.";
@@ -421,6 +444,7 @@ async fn connect(
     dir: &Path,
     join: Option<&wire::Join>,
     trial: bool,
+    runtime: &str,
 ) -> Result<(Connection, String, Option<String>), Ended> {
     let failed = |error: &dyn std::fmt::Display| Ended::Failed(error.to_string());
     let id: EndpointId = home.endpoint.parse().map_err(|_| Ended::Refused("Where home is was kept damaged: join again.".to_owned()))?;
@@ -471,18 +495,19 @@ async fn connect(
     let (version, updates) = says(dir);
     let hello = wire::Hello {
         version,
-        role: wire::ROLE_WORKER.to_owned(),
+        role: home.role().to_owned(),
         os: os(),
         host_name: host_name(),
         root: dir.display().to_string(),
         disk_free: crate::uploads::available(dir).unwrap_or(0),
+        runtime: runtime.to_owned(),
         join: join.cloned(),
         updates,
         trial,
         // One from before workers updated themselves is from before these
         // too (only tests make one).
         files: if updates { super::ops::FILES } else { 0 },
-        git: if updates { super::repos::BRANCHES } else { 0 },
+        git: if updates { super::repos::QUEUES } else { 0 },
     };
     wire::write(&mut send, &hello).await.map_err(|error| failed(&error))?;
     let _ = send.finish();

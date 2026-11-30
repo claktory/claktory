@@ -50,23 +50,26 @@ pub(crate) const KEPT_EXTENSIONS: &[&str] = &[crate::extensions::ask::ID, super:
 const KEPT_PIPE_TOOLS: &[&str] = &["pipe_send", "pipe_read", "pipe_status", "pipe_withdraw"];
 
 /// `agent`'s quarantine, if any pipe it's in has it quarantined (any pipe
-/// kept, closed ones too: it has read them). `config` is the one the caller
+/// kept, closed ones too: it has read them), or it was taken out of one
+/// while it was (`Record::kept_limited`): then it works in an empty folder
+/// of its own, reaching none of that pipe's. `config` is the one the caller
 /// holds, as pipes are read under Factory's lock.
 pub(crate) fn quarantine(factory: &Factory, config: &Config, agent: &str) -> Option<Quarantine> {
-    let records: Vec<Record> = factory.pipes.all().into_iter().filter(|record| record.quarantined.iter().any(|id| id == agent)).collect();
+    let records: Vec<Record> = factory.pipes.all().into_iter().filter(|record| record.limits(agent)).collect();
     if records.is_empty() {
         return None;
     }
     let mut outboxes = Vec::new();
     let mut inboxes = Vec::new();
-    for record in &records {
+    for record in records.iter().filter(|record| record.quarantined.iter().any(|id| id == agent)) {
         if let Some(folder) = folder_of(config, record) {
             outboxes.push(folder.join("outbox"));
             inboxes.push(folder.join("inbox"));
         }
     }
     let folder = if outboxes.is_empty() {
-        // Its pipes' project is gone: an empty folder of its own.
+        // Its pipes' project is gone, or it left them: an empty folder of
+        // its own.
         let nowhere = factory.home.root().join("pipes").join("quarantined").join(agent);
         let _ = std::fs::create_dir_all(&nowhere);
         nowhere
@@ -161,9 +164,8 @@ fn link_in(folder: &Path, roots: &[PathBuf], input: &str) -> Option<PathBuf> {
 /// The line its system prompt's pipe section gets.
 pub(crate) fn prompt_line(record: &Record, person: &str) -> String {
     format!(
-        "You're limited to the pipe \"{}\": you can only read and answer it, and draft files in its outbox. Besides the outbox's files, you can send only those {} attached to their own messages to you, by the path in their tag. Your tools are the pipe's, the file tools in its folder (its inbox to read, its outbox to write) and ask_person: no commands, no other files, no secrets, web or messaging.",
+        "You're limited to the pipe \"{}\": you can only read and answer it, and draft files in its outbox. Your tools are the pipe's, the file tools in its folder (its inbox to read, its outbox to write) and ask_person: no commands, no other files, no secrets, web or messaging. Files {person} attached to their own messages to you go by the path in their tag. When {person} asks you to send a file from elsewhere on this computer, name its full path in pipe_send's files, rather than asking them first: Claktory holds it for {person} to send or discard, showing them where it is, and refuses keys, credentials and Claktory's own files outright.",
         super::agents::escape(&record.name),
-        person
     )
 }
 
@@ -182,10 +184,16 @@ fn tell(factory: &Arc<Factory>, agent: &str, record: &Record, quarantined: bool)
         (
             format!("{person} no longer limits you to the pipe \"{name}\""),
             format!(
-                "{person} no longer limits you to the pipe \"{name}\": your usual tools and folders are back from your next step. What you read from the pipe stays in your conversation, so using a secret still needs {person}'s approval each time until it's cleared."
+                "{person} no longer limits you to the pipe \"{name}\": your usual tools and folders are back from your next step. What you read from the pipe stays in your conversation."
             ),
         )
     };
+    notice(factory, agent, summary, text);
+}
+
+/// Claktory's own notice to `agent` about a pipe limiting it: fixed words
+/// and the pipe's name, never anything an agent or the other side wrote.
+fn notice(factory: &Arc<Factory>, agent: &str, summary: String, text: String) {
     factory.deliver_event(agent, text, host_event(summary));
 }
 
@@ -223,6 +231,80 @@ pub(crate) fn set(factory: &Arc<Factory>, pipe: &str, ids: Vec<String>) {
             );
         }
     }
+}
+
+/// After a change of `before`'s members: tells each agent taken out while
+/// limited to it that it stays so, and lets go those the person lifts
+/// (`lift`), each told and said in the pipe.
+pub(crate) fn kept(factory: &Arc<Factory>, before: &Record, lift: &[String]) {
+    let lifted = change(factory, &before.id, |record| {
+        let lifted: Vec<String> = record.kept_limited.iter().filter(|id| lift.contains(id)).cloned().collect();
+        record.kept_limited.retain(|id| !lifted.contains(id));
+        (lifted, record.clone())
+    });
+    let Some((lifted, record)) = lifted else { return };
+    let person = factory.person_capitalized();
+    for id in record.kept_limited.iter().filter(|id| !before.kept_limited.contains(id)) {
+        let summary = format!("You're no longer one of the agents of the pipe \"{}\", and still limited", record.name);
+        let text = format!(
+            "{summary}: you read it while limited to it, so you still can't run commands, reach other files, use secrets, the web or other agents. Only {person} can lift this, in the pipe's settings, or by clearing your conversation."
+        );
+        notice(factory, id, summary, text);
+        line(
+            factory,
+            &record.id,
+            format!("{} left the pipe and stays limited until you lift it here or clear its conversation.", factory.agent_name(id)),
+        );
+    }
+    for id in &lifted {
+        released(factory, id, &record, &person);
+        line(factory, &record.id, format!("You let {} go: it's no longer limited by this pipe.", factory.agent_name(id)));
+    }
+}
+
+/// `agent`'s conversation was cleared: what it read of the pipes it left
+/// is gone, so none keeps it limited any more. Each is said in its pipe.
+pub(crate) fn cleared(factory: &Factory, agent: &str) {
+    for record in factory.pipes.all().into_iter().filter(|record| record.kept_limited.iter().any(|id| id == agent)) {
+        change(factory, &record.id, |record| record.kept_limited.retain(|id| id != agent));
+        line(factory, &record.id, format!("{}'s conversation was cleared: it's no longer limited by this pipe.", factory.agent_name(agent)));
+    }
+}
+
+/// A deleted agent: no pipe keeps it limited, so an agent given its id
+/// later starts free.
+pub(crate) fn forget(factory: &Factory, agent: &str) {
+    for record in factory.pipes.all().into_iter().filter(|record| record.kept_limited.iter().any(|id| id == agent)) {
+        change(factory, &record.id, |record| record.kept_limited.retain(|id| id != agent));
+    }
+}
+
+/// The agents `record` limits that no other pipe does: those deleting it
+/// lets go. Never its bound liaison, which is deleted with it.
+pub(crate) fn freed_by_deleting(factory: &Factory, record: &Record) -> Vec<String> {
+    let others: Vec<Record> = factory.pipes.all().into_iter().filter(|other| other.id != record.id).collect();
+    let mut freed: Vec<String> = record
+        .quarantined
+        .iter()
+        .chain(&record.kept_limited)
+        .filter(|id| **id != record.bound && !others.iter().any(|other| other.limits(id)))
+        .cloned()
+        .collect();
+    freed.sort();
+    freed.dedup();
+    freed
+}
+
+/// Tells `agent`, kept limited by `record` after leaving it, that it's let go.
+pub(crate) fn released(factory: &Arc<Factory>, agent: &str, record: &Record, person: &str) {
+    if factory.pipes.quarantined(agent) {
+        return;
+    }
+    let summary = format!("{person} no longer limits you after the pipe \"{}\"", record.name);
+    let text = format!(
+        "{summary}: your usual tools and folders are back from your next step. What you read from the pipe stays in your conversation."
+    );
+    notice(factory, agent, summary, text);
 }
 
 /// At start, once: a pipe kept from before quarantine quarantines each

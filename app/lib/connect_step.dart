@@ -5,7 +5,7 @@ import 'package:flutter/widgets.dart';
 import 'approve_elsewhere.dart';
 import 'connections.dart';
 import 'controls.dart';
-import 'devices.dart' show thisDeviceKind;
+import 'devices.dart' show FactoryChooser, thisDeviceKind;
 import 'identity.dart';
 import 'links.dart' show confirmPairing;
 import 'mobile/local_network.dart' show connectNewClaktory;
@@ -28,7 +28,8 @@ bool asksToConnect(BuildContext context) {
 
 /// A Mac that uses a Claktory on another computer, with none yet: its
 /// code, pasted, connects to it (then that Claktory allows this Mac). Or
-/// Claktory is set up on this Mac after all.
+/// an organization's link joins it, or Claktory is set up on this Mac
+/// after all.
 class ConnectStep extends StatefulWidget {
   const ConnectStep({super.key});
 
@@ -75,10 +76,26 @@ class _ConnectStepState extends State<ConnectStep> {
   /// Whether [confirmPairing] is asking about a pasted code.
   var _asking = false;
 
+  /// Join an organization chosen: its link's form in this card, as the
+  /// first launch's rows open it, Cancel back.
+  var _joining = false;
+
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
     final claktories = ClaktoriesScope.of(context);
+    if (_joining) {
+      // Joined, the organization's Claktory is the one shown and the step
+      // goes by itself.
+      return StepCard(
+        child: FactoryChooser(
+          link: true,
+          close: () {
+            if (mounted) setState(() => _joining = false);
+          },
+        ),
+      );
+    }
     final withAccount = _withAccount ??= AppScope.scope(context)
         .connections
         .account
@@ -97,16 +114,25 @@ class _ConnectStepState extends State<ConnectStep> {
             ),
             const SizedBox(height: Space.xl),
             YourClaktories(onConnect: _connect),
-            if (!approvesElsewhere) ...[
-              const SizedBox(height: Space.l),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: Button(
-                  label: 'Use a code instead',
-                  onPressed: () => setState(() => _withAccount = false),
+            const SizedBox(height: Space.l),
+            Wrap(
+              spacing: Space.s,
+              runSpacing: Space.s,
+              children: [
+                // An organization's link joins it here too, as Add a
+                // Claktory offers it: an app-only computer never sees the
+                // first launch's rows.
+                Button(
+                  label: 'Join an organization',
+                  onPressed: () => setState(() => _joining = true),
                 ),
-              ),
-            ],
+                if (!approvesElsewhere)
+                  Button(
+                    label: 'Use a code instead',
+                    onPressed: () => setState(() => _withAccount = false),
+                  ),
+              ],
+            ),
           ],
         ),
       );
@@ -171,6 +197,10 @@ class _ConnectStepState extends State<ConnectStep> {
                   Button(
                     label: 'Sign in with your email instead',
                     onPressed: () => setState(() => _withAccount = true),
+                  ),
+                  Button(
+                    label: 'Join an organization',
+                    onPressed: () => setState(() => _joining = true),
                   ),
                   if (claktories != null && claktories.canChooseLocal)
                     Button(

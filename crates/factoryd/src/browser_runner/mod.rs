@@ -36,6 +36,10 @@ mod cast;
 mod contained;
 #[cfg(target_os = "macos")]
 pub mod daemon;
+#[cfg(target_os = "macos")]
+mod hints;
+#[cfg(target_os = "macos")]
+pub(crate) mod screen;
 mod chrome;
 pub(crate) use chrome::NO_PROMPTS;
 mod clipboard;
@@ -184,13 +188,15 @@ pub fn main(args: &[String]) -> ExitCode {
         Some("selftest") => selftest::main(&args[1..]),
         #[cfg(target_os = "macos")]
         Some("check") if args.len() == 1 => contained::main(),
+        #[cfg(target_os = "macos")]
+        Some("screen") if args.len() == 1 => screen::main(),
         #[cfg(target_os = "linux")]
         Some("abi") => {
             println!("{}", fence::abi());
             ExitCode::SUCCESS
         }
         _ => {
-            eprintln!("usage: factoryd browser-runner run | run-gated | selftest | abi (Linux only) | check (macOS only)");
+            eprintln!("usage: factoryd browser-runner run | run-gated | selftest | abi (Linux only) | check | screen (macOS only)");
             ExitCode::from(2)
         }
     }
@@ -299,7 +305,16 @@ struct Session {
     /// last looked at.
     lists: bool,
     lists_checked: Instant,
+    /// When it started without them, and whether that it still hadn't
+    /// them after `LISTS_LATE` was said.
+    lists_since: Instant,
+    lists_late_said: bool,
 }
+
+/// How long a profile may go without Safe Browsing's lists before the
+/// runner says what its folder holds again: Chrome fetches them within a
+/// few minutes.
+const LISTS_LATE: Duration = Duration::from_secs(10 * 60);
 
 /// How often a profile without Safe Browsing's lists is looked at again.
 const LISTS_EVERY: Duration = Duration::from_secs(10);
@@ -430,12 +445,12 @@ impl Runner {
     /// One control message; true when the runner ends after it.
     fn control(&mut self, control: Control) -> bool {
         match control {
-            Control::Start { profile, mode, url, width, height, time_zone, languages } => {
+            Control::Start { profile, mode, url, width, height, time_zone, languages, screen } => {
                 if self.session.is_some() {
                     self.error("the browser has started already");
                     return false;
                 }
-                let person = self.person(time_zone.as_deref(), languages);
+                let person = self.person(time_zone.as_deref(), languages, screen);
                 match self.start(&profile, mode, url.as_deref(), width, height, person) {
                     Ok(report) => self.out.report(&report),
                     Err(why) => {
@@ -631,9 +646,14 @@ impl Runner {
             return;
         }
         session.lists_checked = Instant::now();
-        if safe_browsing::ready(&session.root.join("chrome")) {
+        let chrome = session.root.join("chrome");
+        if safe_browsing::ready(&chrome) {
             session.lists = true;
             self.out.report(&Report::SafeBrowsingReady);
+        } else if !session.lists_late_said && session.lists_since.elapsed() >= LISTS_LATE {
+            session.lists_late_said = true;
+            let state = safe_browsing::state(&chrome, Path::new(safe_browsing::SEED));
+            self.error(&format!("no Safe Browsing lists after {} minutes: {state}", LISTS_LATE.as_secs() / 60));
         }
     }
 
@@ -676,6 +696,9 @@ impl Runner {
             self.error(&why);
         }
         let lists = safe_browsing::ready(&root.join("chrome"));
+        if !lists {
+            self.error(&format!("this profile starts without Safe Browsing's lists: {}", safe_browsing::state(&root.join("chrome"), Path::new(safe_browsing::SEED))));
+        }
         let binary = chrome::binary()?;
         sweep_tmp(&std::env::temp_dir());
         let (tmp, tmp_lock) = own_tmp(&std::env::temp_dir())?;
@@ -716,6 +739,8 @@ impl Runner {
             height,
             lists: false,
             lists_checked: Instant::now(),
+            lists_since: Instant::now(),
+            lists_late_said: false,
         };
         match downloads::Downloads::new(&session.tmp) {
             Ok(downloads) => session.downloads = Some(downloads),
@@ -825,8 +850,13 @@ impl Runner {
     /// person's when they're well formed and this computer knows the zone;
     /// otherwise UTC or en-US, said in an error that doesn't end it (Fugo
     /// 37383). Nothing that fails a check reaches Chrome.
-    fn person(&self, time_zone: Option<&str>, languages: Vec<String>) -> chrome::Person {
+    fn person(&self, time_zone: Option<&str>, languages: Vec<String>, screen: Option<wire::Screen>) -> chrome::Person {
         let mut person = chrome::Person::default();
+        match screen {
+            Some(screen) if screen.ok() => person.screen = Some(screen),
+            Some(_) => self.error("the person's display isn't one a Mac has, so the browser shows pages Chrome's own screen"),
+            None => {}
+        }
         if let Some(zone) = time_zone {
             match chrome::zone_folder(zone) {
                 Some(folder) => (person.time_zone, person.zone_folder) = (zone.to_owned(), folder),
@@ -863,10 +893,12 @@ fn launch(session: &mut Session, mode: Mode, url: Option<&str>, tell: Sender<Eve
         height: session.height,
         fence: fence.as_ref(),
     };
+    #[cfg(target_os = "macos")]
+    let identity = hints::user_agent_override(&session.version).ok_or_else(|| format!("couldn't read Chrome's version ({:?}) or this Mac's, so it didn't start", session.version))?;
     let chrome = chrome::Chrome::launch(&launch, tell, generation)?;
     #[cfg(target_os = "macos")]
     if let Some(live) = &session.live {
-        live.attach(chrome.pipe());
+        live.attach(chrome.pipe(), identity, hints::media(session.person.screen.as_ref()));
     }
     Ok(chrome)
 }

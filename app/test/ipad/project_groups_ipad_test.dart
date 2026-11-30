@@ -1,7 +1,7 @@
 // Project groups on an iPad: in the pinned sidebar of a full window, its
 // overlay at the paired width, and at the largest text, a group's row
 // keeps its name, count and badge without spilling, its ⋯ and the
-// heading's magnifier and "+" each a finger's target. With SHOTS set,
+// sidebar's Search each a finger's target. With SHOTS set,
 // PNGs of each:
 //   SHOTS=/tmp/groups flutter test test/ipad/project_groups_ipad_test.dart
 // test-bundle: alone (loads the app's fonts)
@@ -10,6 +10,7 @@ import 'dart:ui' as ui;
 
 import 'package:factory_app/controls.dart' show Chevron, CogGlyph;
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
+import 'package:factory_app/search_box.dart' show FoundRow, PlaceSearch, SearchBox;
 import 'package:factory_app/sidebar.dart';
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter/rendering.dart' show OffsetLayer, RenderParagraph;
@@ -98,11 +99,10 @@ void _fingerTargets(WidgetTester tester) {
       reason: id,
     );
   }
-  final magnifier = tester.getRect(
-    find.bySemanticsLabel('Search Sidebar').first,
+  expect(
+    tester.getSize(find.bySemanticsLabel('Search').first).height,
+    greaterThanOrEqualTo(44),
   );
-  final plus = tester.getRect(find.bySemanticsLabel('New project or group'));
-  expect(plus.left - magnifier.right, greaterThanOrEqualTo(24));
 }
 
 void main() {
@@ -215,19 +215,28 @@ void main() {
     expect(paragraph.didExceedMaxLines, isTrue);
   });
 
-  testWidgets('searching on an iPad: the field where the heading was, what '
-      'it finds under it', (tester) async {
+  testWidgets("searching on an iPad: the sidebar's Search opens the box "
+      'over the window, what it finds in it', (tester) async {
     asIPad();
-    addTearDown(SidebarFind.close);
+    addTearDown(PlaceSearch.close);
     await Harness(_workspace()).show(tester, size: const Size(1366, 1024));
     await pumpFrames(tester);
-    await tester.tap(find.bySemanticsLabel('Search Sidebar').first);
+    await tester.tap(find.bySemanticsLabel('Search').first);
     await pumpFrames(tester);
-    await tester.enterText(find.byType(EditableText).first, 'e');
+    await tester.enterText(
+      find.descendant(
+        of: find.byType(SearchBox),
+        matching: find.byType(EditableText),
+      ),
+      'leo',
+    );
     await pumpFrames(tester);
     expect(tester.takeException(), isNull);
     expect(
-      find.text('Backend · Clients with a very long group name › Acme'),
+      find.descendant(
+        of: find.byType(FoundRow),
+        matching: find.text('Backend · Acme'),
+      ),
       findsOneWidget,
     );
     await _shot(tester, 'groups-search');

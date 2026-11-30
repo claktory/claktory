@@ -6,6 +6,7 @@
 import 'api/account.dart';
 import 'api/dm.dart';
 import 'api/dm_transfer.dart';
+import 'api/link.dart';
 import 'api/tunnel.dart';
 import 'api/windows.dart';
 
@@ -71,7 +72,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => -742190085;
+  int get rustContentHash => 1815964284;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -630,9 +631,30 @@ abstract class RustLibApi extends BaseApi {
 
   void crateApiTunnelFreshRuntime();
 
+  Future<String> crateApiLinkLinkRequest({
+    required String deviceKey,
+    required String org,
+    required String endpoint,
+    required List<String> relays,
+    required List<String> addresses,
+    required String lookup,
+    String? ticket,
+    String? pass,
+    required String method,
+    required String body,
+  });
+
   Future<bool> crateApiWindowsLoopbackPeerSameUser({
     required int serverPort,
     required int clientPort,
+  });
+
+  Future<TunnelHandle> crateApiTunnelOpenOrgTunnel({
+    required String deviceKey,
+    required String endpointId,
+    required List<String> relays,
+    required List<String> addresses,
+    required String lookup,
   });
 
   Future<TunnelHandle> crateApiTunnelOpenTunnel({
@@ -640,6 +662,29 @@ abstract class RustLibApi extends BaseApi {
     required String endpointId,
     required List<String> relays,
     required List<String> addresses,
+    String? lookup,
+  });
+
+  bool crateApiLinkOrgCheckPass({
+    required String pass,
+    required String org,
+    required String deviceKey,
+  });
+
+  String crateApiLinkOrgEndpointHex({required String deviceKey});
+
+  String crateApiLinkOrgNewDeviceKey();
+
+  OrgPlaces? crateApiLinkOrgOpenPlaces({
+    required String sealed,
+    required String org,
+    required String deviceKey,
+    required String pass,
+  });
+
+  OrgReachRequest crateApiLinkOrgReachRequest({
+    required String deviceKey,
+    required String door,
   });
 
   PairingIds crateApiTunnelPairingIds({
@@ -4853,6 +4898,78 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(debugName: "fresh_runtime", argNames: []);
 
   @override
+  Future<String> crateApiLinkLinkRequest({
+    required String deviceKey,
+    required String org,
+    required String endpoint,
+    required List<String> relays,
+    required List<String> addresses,
+    required String lookup,
+    String? ticket,
+    String? pass,
+    required String method,
+    required String body,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(deviceKey, serializer);
+          sse_encode_String(org, serializer);
+          sse_encode_String(endpoint, serializer);
+          sse_encode_list_String(relays, serializer);
+          sse_encode_list_String(addresses, serializer);
+          sse_encode_String(lookup, serializer);
+          sse_encode_opt_String(ticket, serializer);
+          sse_encode_opt_String(pass, serializer);
+          sse_encode_String(method, serializer);
+          sse_encode_String(body, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 113,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_link_error,
+        ),
+        constMeta: kCrateApiLinkLinkRequestConstMeta,
+        argValues: [
+          deviceKey,
+          org,
+          endpoint,
+          relays,
+          addresses,
+          lookup,
+          ticket,
+          pass,
+          method,
+          body,
+        ],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiLinkLinkRequestConstMeta => const TaskConstMeta(
+    debugName: "link_request",
+    argNames: [
+      "deviceKey",
+      "org",
+      "endpoint",
+      "relays",
+      "addresses",
+      "lookup",
+      "ticket",
+      "pass",
+      "method",
+      "body",
+    ],
+  );
+
+  @override
   Future<bool> crateApiWindowsLoopbackPeerSameUser({
     required int serverPort,
     required int clientPort,
@@ -4866,7 +4983,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 113,
+            funcId: 114,
             port: port_,
           );
         },
@@ -4888,11 +5005,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
-  Future<TunnelHandle> crateApiTunnelOpenTunnel({
+  Future<TunnelHandle> crateApiTunnelOpenOrgTunnel({
     required String deviceKey,
     required String endpointId,
     required List<String> relays,
     required List<String> addresses,
+    required String lookup,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -4902,10 +5020,53 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_String(endpointId, serializer);
           sse_encode_list_String(relays, serializer);
           sse_encode_list_String(addresses, serializer);
+          sse_encode_String(lookup, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 114,
+            funcId: 115,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData:
+              sse_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerTunnelHandle,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiTunnelOpenOrgTunnelConstMeta,
+        argValues: [deviceKey, endpointId, relays, addresses, lookup],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiTunnelOpenOrgTunnelConstMeta =>
+      const TaskConstMeta(
+        debugName: "open_org_tunnel",
+        argNames: ["deviceKey", "endpointId", "relays", "addresses", "lookup"],
+      );
+
+  @override
+  Future<TunnelHandle> crateApiTunnelOpenTunnel({
+    required String deviceKey,
+    required String endpointId,
+    required List<String> relays,
+    required List<String> addresses,
+    String? lookup,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(deviceKey, serializer);
+          sse_encode_String(endpointId, serializer);
+          sse_encode_list_String(relays, serializer);
+          sse_encode_list_String(addresses, serializer);
+          sse_encode_opt_String(lookup, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 116,
             port: port_,
           );
         },
@@ -4915,7 +5076,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_AnyhowException,
         ),
         constMeta: kCrateApiTunnelOpenTunnelConstMeta,
-        argValues: [deviceKey, endpointId, relays, addresses],
+        argValues: [deviceKey, endpointId, relays, addresses, lookup],
         apiImpl: this,
       ),
     );
@@ -4923,8 +5084,169 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   TaskConstMeta get kCrateApiTunnelOpenTunnelConstMeta => const TaskConstMeta(
     debugName: "open_tunnel",
-    argNames: ["deviceKey", "endpointId", "relays", "addresses"],
+    argNames: ["deviceKey", "endpointId", "relays", "addresses", "lookup"],
   );
+
+  @override
+  bool crateApiLinkOrgCheckPass({
+    required String pass,
+    required String org,
+    required String deviceKey,
+  }) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(pass, serializer);
+          sse_encode_String(org, serializer);
+          sse_encode_String(deviceKey, serializer);
+          return pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 117,
+          )!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_bool,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiLinkOrgCheckPassConstMeta,
+        argValues: [pass, org, deviceKey],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiLinkOrgCheckPassConstMeta => const TaskConstMeta(
+    debugName: "org_check_pass",
+    argNames: ["pass", "org", "deviceKey"],
+  );
+
+  @override
+  String crateApiLinkOrgEndpointHex({required String deviceKey}) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(deviceKey, serializer);
+          return pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 118,
+          )!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiLinkOrgEndpointHexConstMeta,
+        argValues: [deviceKey],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiLinkOrgEndpointHexConstMeta => const TaskConstMeta(
+    debugName: "org_endpoint_hex",
+    argNames: ["deviceKey"],
+  );
+
+  @override
+  String crateApiLinkOrgNewDeviceKey() {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          return pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 119,
+          )!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiLinkOrgNewDeviceKeyConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiLinkOrgNewDeviceKeyConstMeta =>
+      const TaskConstMeta(debugName: "org_new_device_key", argNames: []);
+
+  @override
+  OrgPlaces? crateApiLinkOrgOpenPlaces({
+    required String sealed,
+    required String org,
+    required String deviceKey,
+    required String pass,
+  }) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(sealed, serializer);
+          sse_encode_String(org, serializer);
+          sse_encode_String(deviceKey, serializer);
+          sse_encode_String(pass, serializer);
+          return pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 120,
+          )!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_opt_box_autoadd_org_places,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiLinkOrgOpenPlacesConstMeta,
+        argValues: [sealed, org, deviceKey, pass],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiLinkOrgOpenPlacesConstMeta => const TaskConstMeta(
+    debugName: "org_open_places",
+    argNames: ["sealed", "org", "deviceKey", "pass"],
+  );
+
+  @override
+  OrgReachRequest crateApiLinkOrgReachRequest({
+    required String deviceKey,
+    required String door,
+  }) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(deviceKey, serializer);
+          sse_encode_String(door, serializer);
+          return pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 121,
+          )!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_org_reach_request,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiLinkOrgReachRequestConstMeta,
+        argValues: [deviceKey, door],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiLinkOrgReachRequestConstMeta =>
+      const TaskConstMeta(
+        debugName: "org_reach_request",
+        argNames: ["deviceKey", "door"],
+      );
 
   @override
   PairingIds crateApiTunnelPairingIds({
@@ -4940,7 +5262,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 115,
+            funcId: 122,
           )!;
         },
         codec: SseCodec(
@@ -4969,7 +5291,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 116,
+            funcId: 123,
           )!;
         },
         codec: SseCodec(
@@ -4995,7 +5317,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 117,
+            funcId: 124,
             port: port_,
           );
         },
@@ -5306,6 +5628,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   PlatformInt64 dco_decode_box_autoadd_i_64(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dco_decode_i_64(raw);
+  }
+
+  @protected
+  OrgPlaces dco_decode_box_autoadd_org_places(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_org_places(raw);
   }
 
   @protected
@@ -5837,6 +6165,25 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  LinkError dco_decode_link_error(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 3)
+      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    return LinkError(
+      kind: dco_decode_link_error_kind(arr[0]),
+      code: dco_decode_String(arr[1]),
+      message: dco_decode_String(arr[2]),
+    );
+  }
+
+  @protected
+  LinkErrorKind dco_decode_link_error_kind(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return LinkErrorKind.values[raw as int];
+  }
+
+  @protected
   List<String> dco_decode_list_String(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return (raw as List<dynamic>).map(dco_decode_String).toList();
@@ -5909,6 +6256,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  List<OrgReachable> dco_decode_list_org_reachable(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>).map(dco_decode_org_reachable).toList();
+  }
+
+  @protected
   List<int> dco_decode_list_prim_u_8_loose(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw as List<int>;
@@ -5918,6 +6271,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw as Uint8List;
+  }
+
+  @protected
+  List<(String, String)> dco_decode_list_record_string_string(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>).map(dco_decode_record_string_string).toList();
   }
 
   @protected
@@ -6014,9 +6373,55 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  OrgPlaces? dco_decode_opt_box_autoadd_org_places(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_org_places(raw);
+  }
+
+  @protected
   Uint8List? dco_decode_opt_list_prim_u_8_strict(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_list_prim_u_8_strict(raw);
+  }
+
+  @protected
+  OrgPlaces dco_decode_org_places(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 4)
+      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
+    return OrgPlaces(
+      serial: dco_decode_u_64(arr[0]),
+      iat: dco_decode_i_64(arr[1]),
+      person: dco_decode_String(arr[2]),
+      places: dco_decode_list_org_reachable(arr[3]),
+    );
+  }
+
+  @protected
+  OrgReachRequest dco_decode_org_reach_request(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 3)
+      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    return OrgReachRequest(
+      url: dco_decode_String(arr[0]),
+      headers: dco_decode_list_record_string_string(arr[1]),
+      body: dco_decode_String(arr[2]),
+    );
+  }
+
+  @protected
+  OrgReachable dco_decode_org_reachable(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 3)
+      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    return OrgReachable(
+      endpoint: dco_decode_String(arr[0]),
+      name: dco_decode_String(arr[1]),
+      role: dco_decode_String(arr[2]),
+    );
   }
 
   @protected
@@ -6029,6 +6434,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       device: dco_decode_String(arr[0]),
       backend: dco_decode_String(arr[1]),
     );
+  }
+
+  @protected
+  (String, String) dco_decode_record_string_string(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 2) {
+      throw Exception('Expected 2 elements, got ${arr.length}');
+    }
+    return (dco_decode_String(arr[0]), dco_decode_String(arr[1]));
   }
 
   @protected
@@ -6427,6 +6842,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   PlatformInt64 sse_decode_box_autoadd_i_64(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_i_64(deserializer));
+  }
+
+  @protected
+  OrgPlaces sse_decode_box_autoadd_org_places(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_org_places(deserializer));
   }
 
   @protected
@@ -6993,6 +7414,22 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  LinkError sse_decode_link_error(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_kind = sse_decode_link_error_kind(deserializer);
+    var var_code = sse_decode_String(deserializer);
+    var var_message = sse_decode_String(deserializer);
+    return LinkError(kind: var_kind, code: var_code, message: var_message);
+  }
+
+  @protected
+  LinkErrorKind sse_decode_link_error_kind(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var inner = sse_decode_i_32(deserializer);
+    return LinkErrorKind.values[inner];
+  }
+
+  @protected
   List<String> sse_decode_list_String(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
@@ -7147,6 +7584,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  List<OrgReachable> sse_decode_list_org_reachable(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <OrgReachable>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_org_reachable(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
   List<int> sse_decode_list_prim_u_8_loose(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var len_ = sse_decode_i_32(deserializer);
@@ -7158,6 +7609,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var len_ = sse_decode_i_32(deserializer);
     return deserializer.buffer.getUint8List(len_);
+  }
+
+  @protected
+  List<(String, String)> sse_decode_list_record_string_string(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <(String, String)>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_record_string_string(deserializer));
+    }
+    return ans_;
   }
 
   @protected
@@ -7338,6 +7803,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  OrgPlaces? sse_decode_opt_box_autoadd_org_places(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_org_places(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
   Uint8List? sse_decode_opt_list_prim_u_8_strict(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
@@ -7349,11 +7827,54 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  OrgPlaces sse_decode_org_places(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_serial = sse_decode_u_64(deserializer);
+    var var_iat = sse_decode_i_64(deserializer);
+    var var_person = sse_decode_String(deserializer);
+    var var_places = sse_decode_list_org_reachable(deserializer);
+    return OrgPlaces(
+      serial: var_serial,
+      iat: var_iat,
+      person: var_person,
+      places: var_places,
+    );
+  }
+
+  @protected
+  OrgReachRequest sse_decode_org_reach_request(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_url = sse_decode_String(deserializer);
+    var var_headers = sse_decode_list_record_string_string(deserializer);
+    var var_body = sse_decode_String(deserializer);
+    return OrgReachRequest(url: var_url, headers: var_headers, body: var_body);
+  }
+
+  @protected
+  OrgReachable sse_decode_org_reachable(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_endpoint = sse_decode_String(deserializer);
+    var var_name = sse_decode_String(deserializer);
+    var var_role = sse_decode_String(deserializer);
+    return OrgReachable(endpoint: var_endpoint, name: var_name, role: var_role);
+  }
+
+  @protected
   PairingIds sse_decode_pairing_ids(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_device = sse_decode_String(deserializer);
     var var_backend = sse_decode_String(deserializer);
     return PairingIds(device: var_device, backend: var_backend);
+  }
+
+  @protected
+  (String, String) sse_decode_record_string_string(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_field0 = sse_decode_String(deserializer);
+    var var_field1 = sse_decode_String(deserializer);
+    return (var_field0, var_field1);
   }
 
   @protected
@@ -7829,6 +8350,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_box_autoadd_org_places(
+    OrgPlaces self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_org_places(self, serializer);
+  }
+
+  @protected
   void sse_encode_dm_by_agent(DmByAgent self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.claktoryId, serializer);
@@ -8225,6 +8755,23 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_link_error(LinkError self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_link_error_kind(self.kind, serializer);
+    sse_encode_String(self.code, serializer);
+    sse_encode_String(self.message, serializer);
+  }
+
+  @protected
+  void sse_encode_link_error_kind(
+    LinkErrorKind self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.index, serializer);
+  }
+
+  @protected
   void sse_encode_list_String(List<String> self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_i_32(self.length, serializer);
@@ -8363,6 +8910,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_list_org_reachable(
+    List<OrgReachable> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_org_reachable(item, serializer);
+    }
+  }
+
+  @protected
   void sse_encode_list_prim_u_8_loose(
     List<int> self,
     SseSerializer serializer,
@@ -8382,6 +8941,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_i_32(self.length, serializer);
     serializer.buffer.putUint8List(self);
+  }
+
+  @protected
+  void sse_encode_list_record_string_string(
+    List<(String, String)> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_record_string_string(item, serializer);
+    }
   }
 
   @protected
@@ -8568,6 +9139,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_opt_box_autoadd_org_places(
+    OrgPlaces? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_org_places(self, serializer);
+    }
+  }
+
+  @protected
   void sse_encode_opt_list_prim_u_8_strict(
     Uint8List? self,
     SseSerializer serializer,
@@ -8581,10 +9165,48 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_org_places(OrgPlaces self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_u_64(self.serial, serializer);
+    sse_encode_i_64(self.iat, serializer);
+    sse_encode_String(self.person, serializer);
+    sse_encode_list_org_reachable(self.places, serializer);
+  }
+
+  @protected
+  void sse_encode_org_reach_request(
+    OrgReachRequest self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.url, serializer);
+    sse_encode_list_record_string_string(self.headers, serializer);
+    sse_encode_String(self.body, serializer);
+  }
+
+  @protected
+  void sse_encode_org_reachable(OrgReachable self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.endpoint, serializer);
+    sse_encode_String(self.name, serializer);
+    sse_encode_String(self.role, serializer);
+  }
+
+  @protected
   void sse_encode_pairing_ids(PairingIds self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.device, serializer);
     sse_encode_String(self.backend, serializer);
+  }
+
+  @protected
+  void sse_encode_record_string_string(
+    (String, String) self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_String(self.$1, serializer);
+    sse_encode_String(self.$2, serializer);
   }
 
   @protected
@@ -9713,7 +10335,9 @@ class TunnelHandleImpl extends RustOpaque implements TunnelHandle {
   /// The relays its Claktory uses now, as its Workspace says
   /// (`RemoteAccess.relays`): the device homes on them from its next
   /// endpoint on, and dials through them. Those that aren't http(s) URLs
-  /// are left out; none changes nothing.
+  /// are left out; none changes nothing. An organization's tunnel keeps
+  /// the relays its organization's link gave: no Claktory moves an
+  /// identity elsewhere.
   void setRelays({required List<String> relays}) => RustLib.instance.api
       .crateApiTunnelTunnelHandleSetRelays(that: this, relays: relays);
 

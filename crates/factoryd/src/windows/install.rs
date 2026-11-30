@@ -13,7 +13,7 @@
 //! still never replacing a backend that's there.
 //!
 //! Whether Claktory starts when the person signs in to Windows is theirs to
-//! choose (`--consent=yes|no`: the installer's page, and Settings →
+//! choose (`--consent=yes|no`: the app's Set up on this PC, and Settings →
 //! General); without one, it does. The choice is kept in the home
 //! (`windows\sign-in.json`) and is the task's Enabled, except while the
 //! person's switch holds Claktory off (`service::held`), when the task is

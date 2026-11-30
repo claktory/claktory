@@ -348,6 +348,10 @@ async fn an_app_is_reviewed_installed_set_up_given_to_agents_and_heard_from() {
     // Its status line, as it sets it.
     stand.send(Host::SetStatus(wire::SetStatus { app_id: "telegram".into(), text: "To link your Telegram, send /start 4821.".into() }));
     view.follow(&mut client, |view| app(view).is_some_and(|app| app.status == "To link your Telegram, send /start 4821.")).await;
+    // A value from the vault in it shows hidden.
+    stand.send(Host::SetStatus(wire::SetStatus { app_id: "telegram".into(), text: format!("Linked with {TOKEN}.") }));
+    view.follow(&mut client, |view| app(view).is_some_and(|app| app.status.starts_with("Linked with [secret "))).await;
+    assert!(!app(&view).expect("app").status.contains(&TOKEN[..12]));
 
     // Given to Builder to send: its tool, its instructions.
     let grant = |agent: &str, scopes: &[&str]| {
@@ -360,11 +364,9 @@ async fn an_app_is_reviewed_installed_set_up_given_to_agents_and_heard_from() {
     apply_request(&mut client, &mut view, grant("builder", &["send"])).await;
     let said = call(&mut client, &mut view, "builder", "telegram_send", r#"{"text":"Build failed"}"#).await;
     assert_eq!(said, "Sent for builder.");
-    // The app is told who calls: Builder, of Site, not an admin agent, and
-    // having read outside content, since calling an app that reaches the
-    // internet is reading it.
+    // The app is told who calls: Builder, of Site, not an admin agent.
     assert!(
-        stand.log().contains(&r#"call telegram_send {"text":"Build failed"} by builder (project "site", admin false, tainted true)"#.to_owned()),
+        stand.log().contains(&r#"call telegram_send {"text":"Build failed"} by builder (project "site", admin false, tainted false)"#.to_owned()),
         "{:?}",
         stand.log()
     );
@@ -748,6 +750,12 @@ async fn claktorys_own_apps_are_offered_checked_and_installed_from_the_release()
     let telegram = v1::InstallLocalApp { bundled: "telegram".into(), ..Default::default() };
     let refused = apply_request(&mut client, &mut view, Request::InstallLocalApp(telegram)).await;
     assert_eq!(failure(&refused), "Claktory doesn't come with an app called telegram.");
+
+    // Its id is Claktory's: no other app takes it, from a file either.
+    let impostor = clapp(&MANIFEST.replace("telegram", "charts"), b"\0asm\x01\0\0\0", &SigningKey::from_bytes(&[7; 32]));
+    let file = v1::InstallLocalApp { content: impostor, ..Default::default() };
+    let refused = apply_request(&mut client, &mut view, Request::InstallLocalApp(file)).await;
+    assert_eq!(failure(&refused), "Claktory comes with an app called Charts, so no other app can use its id, charts.");
 
     // Reviewed like a file, as Claktory's.
     let review = v1::InstallLocalApp { bundled: "charts".into(), ..Default::default() };

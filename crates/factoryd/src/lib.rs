@@ -93,6 +93,7 @@ mod network;
 pub mod notify;
 mod onboarding;
 pub mod open_files;
+mod panels;
 mod patch;
 mod person;
 mod pins;
@@ -105,6 +106,7 @@ mod previews;
 mod proposal_grants;
 mod proposals;
 pub mod protected;
+mod provider_requests;
 mod provider_waits;
 mod rehide;
 pub mod remote;
@@ -113,6 +115,8 @@ mod repeats;
 mod review_since;
 pub mod review_watch;
 mod rivet_reach;
+#[doc(hidden)]
+pub mod rooms;
 mod runner;
 mod runs;
 mod views;
@@ -147,6 +151,8 @@ mod watch;
 pub mod windows;
 
 pub use account::analytics::{backend_started, backend_stopped};
+/// `factoryd audio`: a sound file decoded for the viewer, in a child.
+pub use previews::audio::child_main as audio_main;
 /// For tests: anchors a test's own account service to roots of its own.
 #[doc(hidden)]
 pub use account::anchor::anchor_for_tests as anchor_account_for_tests;
@@ -160,6 +166,8 @@ pub use account::age_sign_in_for_tests as age_account_sign_in_for_tests;
 pub use account::apps_connected_for_tests;
 #[cfg(feature = "test-hooks")]
 pub use pipes::agents::age_allowed_for_test;
+#[cfg(feature = "test-hooks")]
+pub use store::old_database_for_tests;
 /// For tests: a Factory done with, whose home another now uses.
 #[doc(hidden)]
 pub use account::stop_for_tests as stop_account_for_tests;

@@ -23,3 +23,4 @@ mod unlock_mail;
 mod user_apps;
 mod vouch;
 mod web;
+mod web_approval;

@@ -396,9 +396,15 @@ void main() {
       ),
     );
     expect(answer.value?.yes, 'Give CF_DNS to June');
-    // No list of every secret: with no admin agent to ask, the
-    // person's own, searched, beside the yes.
-    expect(answer.value!.choices, isEmpty);
+    // No list of every secret: with no admin agent to ask, the closest
+    // as choices, and the person's own, searched, beside the yes.
+    expect(
+      [
+        for (final choice in answer.value!.choices)
+          (choice.label, choice.chosen),
+      ],
+      [('CF_DNS', true)],
+    );
     expect(answer.value!.leading?.label, 'Choose from your secrets…');
     answer.value!.leading!.run();
     await pumpFrames(tester);

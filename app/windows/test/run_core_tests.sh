@@ -12,11 +12,14 @@ ${CXX:-c++} -std=c++17 -Wall -Wextra -Werror -Wconversion -Wno-sign-conversion \
   -I"$runner" \
   "$here/core_test.cpp" \
   "$runner/core/json.cpp" \
+  "$runner/core/caption.cpp" \
   "$runner/core/connection_store.cpp" \
   "$runner/core/window_geometry.cpp" \
   "$runner/core/command_line.cpp" \
   "$runner/core/launcher_plan.cpp" \
   "$runner/core/links.cpp" \
   "$runner/core/media.cpp" \
+  "$runner/core/google_auth.cpp" \
+  "$runner/core/org_identities.cpp" \
   -o "$out/core_test"
 "$out/core_test"

@@ -66,7 +66,7 @@ pub(super) fn emit(factory: &Arc<Factory>, emitted: Emit) {
         }
         seen.push_back(emitted.dedupe_key.clone());
     }
-    let text: String = emitted.text.trim().chars().take(TEXT_LIMIT).collect();
+    let text = said(&factory.redaction.current(), &emitted.text);
     if text.is_empty() {
         return;
     }
@@ -131,10 +131,22 @@ fn window(factory: &Arc<Factory>, key: (String, String), name: String) {
     });
 }
 
-fn deliver(factory: &Arc<Factory>, app: &str, name: &str, agent: &str, text: &str) {
+/// What an app's event says, as far as an agent is told it: the vault's
+/// values hidden before it's cut to `TEXT_LIMIT`.
+fn said(redactor: &factory_agent::Redactor, text: &str) -> String {
+    redactor.quote(text.trim(), factory_agent::Length::Chars(TEXT_LIMIT)).text
+}
+
+/// An event's first line, as its summary: at most 120 characters, its
+/// values hidden before it's cut.
+fn summary(redactor: &factory_agent::Redactor, text: &str) -> String {
     let first = text.lines().next().unwrap_or_default();
-    let summary: String =
-        if first.chars().count() > 120 { format!("{}…", first.chars().take(119).collect::<String>()) } else { first.to_owned() };
+    let whole = redactor.quote(first, factory_agent::Length::Chars(120));
+    if whole.cut { redactor.quote(first, factory_agent::Length::Chars(119)).with_ellipsis() } else { whole.text }
+}
+
+fn deliver(factory: &Arc<Factory>, app: &str, name: &str, agent: &str, text: &str) {
+    let summary = summary(&factory.redaction.current(), text);
     let event = factory_agent::Event {
         source: factory_agent::EventSource::App,
         from: name.to_owned(),
@@ -145,4 +157,42 @@ fn deliver(factory: &Arc<Factory>, app: &str, name: &str, agent: &str, text: &st
         provenance: None,
     };
     factory.deliver_event(agent, text.to_owned(), event);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VALUE: &str = "Rz5Kq8WmT2xLp7VbN4cHs9Dj";
+
+    fn hiding() -> factory_agent::Redactor {
+        factory_agent::Redactor::new(&[factory_agent::SecretVariable {
+            secret: "Deploy".into(),
+            variable: "DEPLOY_KEY".into(),
+            value: zeroize::Zeroizing::new(VALUE.into()),
+            file: false,
+            public: false,
+            binary: false,
+        }])
+    }
+
+    /// What an agent is told of an app's event never holds a piece of a
+    /// value where it's cut: it's always part of the whole text hidden.
+    #[test]
+    fn an_apps_event_is_hidden_before_its_cut() {
+        let redactor = hiding();
+        for at in 0..=VALUE.len() {
+            let text = format!("{}{VALUE} and after\nmore", "a".repeat(TEXT_LIMIT - at));
+            let told = said(&redactor, &text);
+            assert!(redactor.redact(&text).contains(&told), "{at}");
+            let line = format!("{}{VALUE} and after\nmore", "b".repeat(119 - at.min(119)));
+            let summed = summary(&redactor, &line);
+            assert!(redactor.redact(&line).starts_with(summed.trim_end_matches('…')), "{at}: {summed}");
+            for piece in VALUE.as_bytes().windows(4) {
+                let piece = std::str::from_utf8(piece).expect("ascii");
+                assert!(!told.contains(piece) && !summed.contains(piece), "{at}: {summed}");
+            }
+        }
+        assert_eq!(summary(&redactor, &format!("key {VALUE}\nnext")), "key [secret Deploy/DEPLOY_KEY]");
+    }
 }

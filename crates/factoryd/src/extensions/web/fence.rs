@@ -14,7 +14,7 @@ use std::fmt::Write;
 /// `text` fenced. `from` names where it's from, after "from": a page's
 /// origin, or the search engines'. `source` is what wrote it ("the page",
 /// "the web") and `person` whom the agent works for.
-pub(super) fn fenced(from: &str, source: &str, person: &str, text: &str) -> String {
+pub(crate) fn fenced(from: &str, source: &str, person: &str, text: &str) -> String {
     fenced_with(from, source, person, text, &id())
 }
 

@@ -11,6 +11,7 @@ import 'avatar.dart';
 import 'backend.dart';
 import 'errands/browser_session.dart' show agentBrowserAvailable;
 import 'errands/mac_browser.dart' show macBrowserAnchor;
+import 'errands/signup_email.dart' show signupEmailAnchor;
 import 'errands/browser_settings.dart' show AgentBrowserSettings;
 import 'browser/browser_log.dart'
     show BrowserLogSettings, browserControlAvailable;
@@ -46,12 +47,14 @@ import 'move.dart' show BackendMove, MoveSettingRow;
 import 'focus_layout_settings.dart';
 import 'notification_settings.dart'
     show NotificationSettingsView, notificationsSummary;
+import 'open_filling_window.dart' show OpenFillingWindowSettings;
 import 'pane_chrome.dart';
 import 'pipes.dart' show PortalGlyph;
 import 'protocol/factory/v1/factory.pb.dart';
 import 'provider_picker.dart' show ProviderSettings;
 import 'remove_mac.dart';
 import 'report_types.dart' show ReportTypesSettings, reportTypesAvailable;
+import 'org_places.dart' show OrgAccountRows;
 import 'scope.dart';
 import 'secrets.dart';
 import 'shortcuts.dart' show knowsShortcuts;
@@ -66,8 +69,10 @@ import 'rail.dart' show ClaktoriesScope;
 import 'selection.dart';
 import 'settings_search.dart';
 import 'permissions_settings.dart' show DevicePermissions;
+import 'login.dart' show providerAccountAnchor;
 import 'settings_shell.dart';
 import 'voice.dart' show KeptRecordings, VoiceSettings, voiceKnown;
+import 'windows_caption.dart' show CaptionGap;
 import 'zoom.dart' show ZoomSetting, zoomsHere;
 
 /// Settings: the Claktory's sections under
@@ -84,7 +89,7 @@ class SettingsView extends StatelessWidget {
   /// lists them all.
   final String? section;
 
-  /// On a phone's section page, the setting brought into view and glowed
+  /// On a phone's section page, the setting brought into view and marked
   /// as it opens ("zoom"); empty for none.
   final String setting;
 
@@ -190,10 +195,23 @@ class _SettingsFrameState extends State<_SettingsFrame> {
     super.dispose();
   }
 
-  void _queried() => setState(() {});
+  void _queried() {
+    final words = _query.text;
+    if (words == _queriedFor) return;
+    _queriedFor = words;
+    setState(() => _picked = null);
+  }
+
+  /// What was typed when [_picked] was last reset: a selection's move
+  /// isn't a new search.
+  String _queriedFor = '';
+
+  /// The result shown beside the results, by place among them; null
+  /// before one is picked.
+  int? _picked;
 
   /// A link or an agent asked for a place in Settings
-  /// ([Backend.settingsSection]): its section, its setting glowing.
+  /// ([Backend.settingsSection]): its section, its setting marked.
   void _wanted() {
     final place = _place?.value;
     if (place == null) return;
@@ -211,7 +229,7 @@ class _SettingsFrameState extends State<_SettingsFrame> {
     _open(wanted.section, wanted.setting);
   }
 
-  /// Shows [section], and [setting] in it glowing.
+  /// Shows [section], and [setting] in it marked.
   void _open(String section, [String setting = '']) {
     settingsShownOf(AppScope.of(context)).value = section;
     setState(() {
@@ -237,8 +255,22 @@ class _SettingsFrameState extends State<_SettingsFrame> {
     _close();
   }
 
-  /// ↑/↓ in the index: the section before or after the one shown.
+  /// ↑/↓ in the index: the section before or after the one shown; while
+  /// something's typed, the result before or after the one picked.
   void _step(List<SettingsSection> sections, int by) {
+    if (_query.text.trim().isNotEmpty) {
+      final results = [
+        for (final result in _found(sections))
+          if (!result.isAnswer) result,
+      ];
+      if (results.isEmpty) return;
+      final next = ((_picked ?? (by > 0 ? -1 : results.length)) + by).clamp(
+        0,
+        results.length - 1,
+      );
+      _pick(results, next);
+      return;
+    }
     final at = sections.indexWhere((section) => section.id == _selected);
     final next = (at < 0 ? 0 : at + by).clamp(0, sections.length - 1);
     _open(sections[next].id);
@@ -306,19 +338,21 @@ class _SettingsFrameState extends State<_SettingsFrame> {
                               bottom: BorderSide(color: palette.hairline),
                             ),
                           ),
-                          child: Row(
-                            children: [
-                              Expanded(
-                                child: Text(
-                                  'Settings',
-                                  style: TypeScale.of(context).label.copyWith(
-                                    color: palette.text,
-                                    fontWeight: FontWeight.w600,
+                          child: CaptionGap(
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    'Settings',
+                                    style: TypeScale.of(context).label.copyWith(
+                                      color: palette.text,
+                                      fontWeight: FontWeight.w600,
+                                    ),
                                   ),
                                 ),
-                              ),
-                              Button(label: 'Done', onPressed: _close),
-                            ],
+                                Button(label: 'Done', onPressed: _close),
+                              ],
+                            ),
                           ),
                         ),
                       ),
@@ -358,15 +392,35 @@ class _SettingsFrameState extends State<_SettingsFrame> {
       sections.where((section) => section.id == _selected).firstOrNull ??
       sections.first;
 
-  Widget _search(List<SettingsSection> sections, List<SettingsResult> found) =>
-      SettingsSearchField(
+  /// Shows [results]' [at]th, staying in the results.
+  void _pick(List<SettingsResult> results, int at) {
+    setState(() => _picked = at);
+    _open(results[at].section, results[at].setting);
+  }
+
+  Widget _search(List<SettingsSection> sections, List<SettingsResult> found) {
+    final results = [
+      for (final result in found)
+        if (!result.isAnswer) result,
+    ];
+    return CallbackShortcuts(
+      bindings: {
+        if (results.isNotEmpty) ...{
+          const SingleActivator(LogicalKeyboardKey.arrowDown): () =>
+              _step(sections, 1),
+          const SingleActivator(LogicalKeyboardKey.arrowUp): () =>
+              _step(sections, -1),
+        },
+      },
+      child: SettingsSearchField(
         controller: _query,
         focusNode: _searchFocus,
         onSubmitted: () {
-          final first = found.where((each) => !each.isAnswer).firstOrNull;
-          if (first != null) _open(first.section, first.setting);
+          if (results.isNotEmpty) _pick(results, _picked ?? 0);
         },
-      );
+      ),
+    );
+  }
 
   List<SettingsResult> _found(List<SettingsSection> sections) => searchSettings(
     [for (final section in sections) section.searchable],
@@ -390,7 +444,16 @@ class _SettingsFrameState extends State<_SettingsFrame> {
           SettingsResultRow(
             result: result,
             first: i == 0,
-            onTap: () => _open(result.section, result.setting),
+            selected:
+                !list && _picked != null && _picked == _resultIndex(found, i),
+            onTap: () {
+              final results = [
+                for (final each in found)
+                  if (!each.isAnswer) each,
+              ];
+              final at = results.indexOf(result);
+              if (at >= 0) _pick(results, at);
+            },
           ),
       ];
     }
@@ -427,6 +490,10 @@ class _SettingsFrameState extends State<_SettingsFrame> {
       ],
     ];
   }
+
+  /// [found]'s [i]th as a place among the results that lead somewhere.
+  static int _resultIndex(List<SettingsResult> found, int i) =>
+      found.take(i).where((result) => !result.isAnswer).length;
 
   Widget _row(SettingsSection section, {required bool list}) =>
       SettingsSectionRow(
@@ -626,48 +693,53 @@ class _SectionBodyState extends State<_SectionBody> {
     return SelectableArea(
       child: SettingAnchors(
         key: widget.anchors,
-        child: ListView(
+        // Every row laid out, not only those near the window: a link or a
+        // result goes to one far down.
+        child: SingleChildScrollView(
           controller: _scroll,
           padding: const EdgeInsets.symmetric(vertical: Space.xl),
-          children: [
-            if (widget.claktoryLine)
-              centered(
-                Padding(
-                  padding: const EdgeInsets.only(bottom: Space.m),
-                  child: SettingsClaktoryLine(
-                    name: claktoryNameInSettings(backend),
-                    color: claktoryColor(backend),
-                    style: TypeScale.of(context).caption
-                        .copyWith(color: palette.textMuted),
-                  ),
-                ),
-              ),
-            if (widget.titled)
-              centered(
-                Padding(
-                  padding: const EdgeInsets.only(bottom: Space.l),
-                  child: Semantics(
-                    header: true,
-                    child: Text(
-                      section.title,
-                      style: TypeScale.of(context).title
-                          .copyWith(color: palette.text),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (widget.claktoryLine)
+                centered(
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: Space.m),
+                    child: SettingsClaktoryLine(
+                      name: claktoryNameInSettings(backend),
+                      color: claktoryColor(backend),
+                      style: TypeScale.of(context).caption
+                          .copyWith(color: palette.textMuted),
                     ),
                   ),
                 ),
-              ),
-            // Each selectable where the pointer is at any zoom.
-            for (final child in section.children)
-              ScrolledSelection(
-                key: child.key == null ? null : ValueKey(child.key),
-                child: centered(
+              if (widget.titled)
+                centered(
                   Padding(
-                    padding: const EdgeInsets.only(bottom: Space.s),
-                    child: child,
+                    padding: const EdgeInsets.only(bottom: Space.l),
+                    child: Semantics(
+                      header: true,
+                      child: Text(
+                        section.title,
+                        style: TypeScale.of(context).title
+                            .copyWith(color: palette.text),
+                      ),
+                    ),
                   ),
                 ),
-              ),
-          ],
+              // Each selectable where the pointer is at any zoom.
+              for (final child in section.children)
+                ScrolledSelection(
+                  key: child.key == null ? null : ValueKey(child.key),
+                  child: centered(
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: Space.s),
+                      child: child,
+                    ),
+                  ),
+                ),
+            ],
+          ),
         ),
       ),
     );
@@ -761,9 +833,9 @@ class SettingsSection {
   /// The settings search finds in it, by label.
   final List<SettingEntry> entries;
 
-  /// Its own things search finds (secret, device, account and report
-  /// type names): each leads to its top.
-  final List<String> items;
+  /// Its own things search finds (secrets, devices, providers and their
+  /// accounts, computers and report types), each leading to its row.
+  final List<SettingEntry> items;
 
   /// Words that find it, besides its title.
   final List<String> words;
@@ -838,10 +910,10 @@ List<SettingsSection> settingsSectionsOf(
             : workspace.account.email,
         words: const ['email', 'sign out', 'claktory.com'],
         entries: const [
-          SettingEntry('Email'),
-          SettingEntry('Shared with claktory.com'),
-          SettingEntry('Recovery key'),
-          SettingEntry('Delete account'),
+          SettingEntry('Email', id: 'account-email'),
+          SettingEntry('Shared with claktory.com', id: 'account-shared'),
+          SettingEntry('Recovery key', id: 'account-recovery-key'),
+          SettingEntry('Delete account', id: 'account-delete'),
         ],
         children: [AccountSettings(account: workspace.account)],
       ),
@@ -919,10 +991,10 @@ List<SettingsSection> settingsSectionsOf(
         summary: notificationsSummary(settings.notifications),
         words: const ['alerts', 'sounds', 'push', 'quiet hours'],
         entries: const [
-          SettingEntry('Notify me when'),
-          SettingEntry('Show in notifications'),
-          SettingEntry('Quiet hours'),
-          SettingEntry('Send a test notification'),
+          SettingEntry('Notify me when', id: 'notify-when'),
+          SettingEntry('Show in notifications', id: 'notify-show'),
+          SettingEntry('Quiet hours', id: 'quiet-hours'),
+          SettingEntry('Send a test notification', id: 'notify-test'),
         ],
         children: [NotificationSettingsView(settings: settings.notifications)],
       ),
@@ -933,11 +1005,14 @@ List<SettingsSection> settingsSectionsOf(
         glyph: lucide('list-checks'),
         words: const ['reminders', 'overdue'],
         entries: const [
-          SettingEntry('Waiting for an agent'),
-          SettingEntry('Waiting for you'),
-          SettingEntry('Waiting for something outside'),
-          SettingEntry('Asking you again'),
-          SettingEntry('Overdue'),
+          SettingEntry('Waiting for an agent', id: 'checklist-agent'),
+          SettingEntry('Waiting for you', id: 'checklist-you'),
+          SettingEntry(
+            'Waiting for something outside',
+            id: 'checklist-outside',
+          ),
+          SettingEntry('Asking you again', id: 'checklist-again'),
+          SettingEntry('Overdue', id: 'checklist-overdue'),
         ],
         children: [ChecklistTimes(settings: settings.checklist)],
       ),
@@ -958,14 +1033,18 @@ List<SettingsSection> settingsSectionsOf(
         'OpenRouter',
         'subscription',
       ],
-      entries: const [SettingEntry('Add a provider')],
+      entries: const [SettingEntry('Add a provider', id: 'add-provider')],
       items: [
         for (final provider in workspace.providers)
           if (provider.accounts.isNotEmpty ||
               provider.signedInWith.isNotEmpty) ...[
-            provider.name,
+            SettingEntry(provider.name, id: 'provider:${provider.id}'),
             for (final account in provider.accounts)
-              if (account.label.isNotEmpty) account.label,
+              if (account.label.isNotEmpty)
+                SettingEntry(
+                  account.label,
+                  id: providerAccountAnchor(provider, account),
+                ),
           ],
       ],
       children: [ProviderSettings(workspace: workspace)],
@@ -977,14 +1056,23 @@ List<SettingsSection> settingsSectionsOf(
       summary: model == null ? '' : modelLabel(model),
       words: const ['model', 'effort'],
       entries: const [
-        SettingEntry('Model', words: ['default model']),
-        SettingEntry('Reasoning effort', words: ['effort', 'thinking']),
-        SettingEntry('Default fallback model', words: ['fallback']),
+        SettingEntry('Model', id: 'default-model', words: ['default model']),
+        SettingEntry(
+          'Reasoning effort',
+          id: 'default-effort',
+          words: ['effort', 'thinking'],
+        ),
+        SettingEntry(
+          'Default fallback model',
+          id: 'default-fallback',
+          words: ['fallback'],
+        ),
         SettingEntry(
           'Summarize conversations at',
+          id: 'compact-at',
           words: ['compaction', 'compact', 'context'],
         ),
-        SettingEntry('Idle conversations'),
+        SettingEntry('Idle conversations', id: 'idle-conversations'),
       ],
       children: [_Defaults(workspace: workspace)],
     ),
@@ -995,7 +1083,7 @@ List<SettingsSection> settingsSectionsOf(
         group: 1,
         glyph: lucide('mic'),
         words: const ['dictation', 'microphone', 'transcription'],
-        entries: const [SettingEntry('Speech model')],
+        entries: const [SettingEntry('Speech model', id: 'speech-model')],
         children: [VoiceSettings(model: workspace.speechModel)],
       ),
     SettingsSection(
@@ -1004,12 +1092,13 @@ List<SettingsSection> settingsSectionsOf(
       glyph: lucide('key-round'),
       words: const ['keys', 'passwords', 'tokens', 'vault'],
       entries: const [
-        SettingEntry('Add a secret'),
+        SettingEntry('Add a secret', id: 'add-secret'),
         SettingEntry('Recovery key', id: 'recovery-key'),
       ],
       items: [
         for (final secret in workspace.vault.secrets)
-          if (secret.name.isNotEmpty) secret.name,
+          if (secret.name.isNotEmpty)
+            SettingEntry(secret.name, id: 'secret:${secret.name}'),
       ],
       children: const [SecretsSettings()],
     ),
@@ -1026,12 +1115,26 @@ List<SettingsSection> settingsSectionsOf(
         'pair',
       ],
       entries: const [
-        SettingEntry('Add a device', words: ['pair', 'connect']),
-        SettingEntry('Connect to another Claktory'),
+        SettingEntry(
+          'Add a device',
+          id: 'add-device',
+          words: ['pair', 'connect'],
+        ),
+        SettingEntry(
+          "This Claktory's key",
+          id: 'claktory-key',
+          words: ['key', 'id', 'identity', 'endpoint'],
+        ),
+        SettingEntry(
+          'How devices find this Claktory',
+          id: 'lookup',
+          words: ['lookup', 'discovery', 'directory', 'relay', 'pkarr', 'DNS'],
+        ),
       ],
       items: [
         for (final device in workspace.remote.devices)
-          if (device.name.isNotEmpty) device.name,
+          if (device.name.isNotEmpty)
+            SettingEntry(device.name, id: 'device:${device.id}'),
       ],
       children: [DevicesSettings(workspace: workspace)],
     ),
@@ -1053,11 +1156,16 @@ List<SettingsSection> settingsSectionsOf(
         'machine',
       ],
       entries: const [
-        SettingEntry('Add a computer', words: ['join', 'ssh']),
+        SettingEntry(
+          'Add a computer',
+          id: 'add-computer',
+          words: ['join', 'ssh'],
+        ),
       ],
       items: [
         for (final computer in workspace.computers)
-          if (computer.name.isNotEmpty) computer.name,
+          if (computer.name.isNotEmpty)
+            SettingEntry(computer.name, id: 'computer:${computer.id}'),
       ],
       children: [ComputersSettings(workspace: workspace)],
     ),
@@ -1081,10 +1189,11 @@ List<SettingsSection> settingsSectionsOf(
         group: 2,
         glyph: (color) => PortalGlyph(color: color),
         words: const ['pipes', 'reports'],
-        entries: const [SettingEntry('New report type')],
+        entries: const [SettingEntry('New report type', id: 'new-report-type')],
         items: [
           for (final type in workspace.reportSchemas)
-            if (type.name.isNotEmpty) type.name,
+            if (type.name.isNotEmpty)
+              SettingEntry(type.name, id: 'report-type:${type.name}'),
         ],
         children: const [ReportTypesSettings()],
       ),
@@ -1096,7 +1205,7 @@ List<SettingsSection> settingsSectionsOf(
         group: 2,
         glyph: lucide('globe'),
         words: const ['chrome', 'log'],
-        entries: const [SettingEntry('Clear log')],
+        entries: const [SettingEntry('Clear log', id: 'browser-log')],
         children: [BrowserLogSettings(workspace: workspace)],
       ),
     // Claktory's browser, where this Claktory has one.
@@ -1113,10 +1222,19 @@ List<SettingsSection> settingsSectionsOf(
               id: macBrowserAnchor,
               words: ['native', 'Chrome', 'Touch ID'],
             ),
-          const SettingEntry("Agents' browsers"),
-          const SettingEntry('Browser hours', words: ['set hours']),
-          const SettingEntry('Time zone and languages'),
-          const SettingEntry('Browser log'),
+          const SettingEntry("Agents' browsers", id: 'agent-browsers'),
+          const SettingEntry(
+            'Email for sign-ups',
+            id: signupEmailAnchor,
+            words: ['signup', 'sign up', 'email', 'account', 'make accounts'],
+          ),
+          const SettingEntry(
+            'Browser hours',
+            id: 'browser-hours',
+            words: ['set hours'],
+          ),
+          const SettingEntry('Time zone and languages', id: 'browser-locale'),
+          const SettingEntry('Browser log', id: 'agent-browser-log'),
         ],
         children: [AgentBrowserSettings(workspace: workspace)],
       ),
@@ -1126,14 +1244,15 @@ List<SettingsSection> settingsSectionsOf(
       glyph: lucide('gauge'),
       words: const ['disk', 'memory', 'processor', 'CPU'],
       entries: const [
-        SettingEntry('Memory'),
-        SettingEntry('Disk'),
-        SettingEntry('Processors', words: ['CPU']),
+        SettingEntry('Memory', id: 'memory'),
+        SettingEntry('Disk', id: 'disk'),
+        SettingEntry('Processors', id: 'processors', words: ['CPU']),
         SettingEntry(
           'Keep free for build caches',
+          id: 'build-cache-floor',
           words: ['disk space', 'free space', 'floor'],
         ),
-        SettingEntry('Build caches'),
+        SettingEntry('Build caches', id: 'build-caches'),
       ],
       children: [_ResourceAlerts(workspace: workspace)],
     ),
@@ -1143,6 +1262,13 @@ List<SettingsSection> settingsSectionsOf(
       glyph: lucide('monitor'),
       entries: [
         const SettingEntry('Panes agents can open', id: 'panes'),
+        // A phone fills its screen with everything.
+        if (!isPhoneLayout(context))
+          const SettingEntry(
+            'How windows open',
+            id: 'open-filling',
+            words: ['full screen', 'fill', 'pane', 'expand', 'window'],
+          ),
         const SettingEntry('Highlights', id: 'highlights', words: ['glow']),
         // Focus mode is Needs you's on a wider screen: a phone has none.
         if (!isPhoneLayout(context))
@@ -1157,6 +1283,11 @@ List<SettingsSection> settingsSectionsOf(
           id: 'panes',
           child: _PaneCap(workspace: workspace),
         ),
+        if (!isPhoneLayout(context))
+          SettingAnchor(
+            id: 'open-filling',
+            child: OpenFillingWindowSettings(workspace: workspace),
+          ),
         SettingAnchor(
           id: 'highlights',
           child: _Highlights(workspace: workspace),
@@ -1189,7 +1320,9 @@ List<SettingsSection> settingsSectionsOf(
         group: 3,
         glyph: lucide('network'),
         words: const ['logs', 'debug'],
-        entries: const [SettingEntry('Record advanced diagnostics')],
+        entries: const [
+          SettingEntry('Record advanced diagnostics', id: 'record-diagnostics'),
+        ],
         children: [DiagnosticsSettings(workspace: workspace)],
       ),
     _deviceSection(context, workspace),
@@ -1235,6 +1368,15 @@ SettingsSection _deviceSection(BuildContext context, Workspace workspace) {
           id: 'device-account',
           words: ['sign in', 'sign out', 'email', 'account'],
         ),
+      if (scope.connections.orgs.all.isNotEmpty)
+        SettingEntry(
+          [
+            for (final identity in scope.connections.orgs.all)
+              identity.answer.shownName,
+          ].join(', '),
+          id: 'device-orgs',
+          words: const ['organization', 'sign out', 'google', 'account'],
+        ),
       if (!ownMac)
         const SettingEntry(
           'Version',
@@ -1277,6 +1419,8 @@ SettingsSection _deviceSection(BuildContext context, Workspace workspace) {
     children: [
       if (deviceAccount)
         const SettingAnchor(id: 'device-account', child: DeviceAccountRow()),
+      // The organizations it's in, each an account of its own.
+      const SettingAnchor(id: 'device-orgs', child: OrgAccountRows()),
       if (!ownMac)
         SettingAnchor(id: 'app-version', child: _ThisAppVersion(version)),
       // What the system lets Claktory do here (permissions spec §2.1).
@@ -1382,6 +1526,8 @@ class _PhoneSettingsState extends State<_PhoneSettings> {
   @override
   void dispose() {
     _section?.removeListener(_wanted);
+    _covered?.removeStatusListener(_coverChanged);
+    _letGo?.cancel();
     _query.dispose();
     _searchFocus.dispose();
     super.dispose();
@@ -1408,15 +1554,73 @@ class _PhoneSettingsState extends State<_PhoneSettings> {
     WidgetsBinding.instance.ensureVisualUpdate();
   }
 
-  void _open(String id, [String setting = '']) {
+  void _open(String id, [String setting = '', SettingsResult? from]) {
     settingsShownOf(AppScope.of(context)).value = id;
-    PhoneRoutes.of(context)?.push<void>(
+    // The page has the screen; Back finds the results as they were.
+    _searchFocus.unfocus();
+    final gone = PhoneRoutes.of(context)?.push<void>(
       PhoneRoute(
         id: 'settings:$id',
         builder: (context) => SettingsView(section: id, setting: setting),
       ),
     );
+    if (from == null || gone == null) return;
+    setState(() => _cameFrom = null);
+    unawaited(
+      gone.then((_) {
+        if (!mounted) return;
+        setState(() => _cameFrom = from);
+        _uncovered();
+      }),
+    );
   }
+
+  /// The result whose page was shown, selected as Back slides the results
+  /// in again and a moment after, as iOS Settings has it: where you were.
+  SettingsResult? _cameFrom;
+
+  /// The page this list is on, while something is pushed over it.
+  Animation<double>? _covered;
+
+  /// Once nothing covers the list, [_cameFrom] lets go.
+  void _uncovered() {
+    final covered = ModalRoute.of(context)?.secondaryAnimation;
+    _covered?.removeStatusListener(_coverChanged);
+    _covered = covered;
+    if (covered == null || covered.isDismissed) {
+      _letGoSoon();
+      return;
+    }
+    covered.addStatusListener(_coverChanged);
+  }
+
+  void _coverChanged(AnimationStatus status) {
+    if (status != AnimationStatus.dismissed) return;
+    _covered?.removeStatusListener(_coverChanged);
+    _covered = null;
+    _letGoSoon();
+  }
+
+  void _letGoSoon() {
+    final shown = _cameFrom;
+    _letGo?.cancel();
+    _letGo = Timer(_cameFromStays, () {
+      if (mounted && _cameFrom == shown) setState(() => _cameFrom = null);
+    });
+  }
+
+  Timer? _letGo;
+
+  bool _isCameFrom(SettingsResult result) {
+    final from = _cameFrom;
+    return from != null &&
+        from.section == result.section &&
+        from.setting == result.setting &&
+        from.label == result.label;
+  }
+
+  /// How long the result stays selected once the results are back.
+  static const _cameFromStays = Duration(milliseconds: 300);
 
   @override
   Widget build(BuildContext context) {
@@ -1491,7 +1695,9 @@ class _PhoneSettingsState extends State<_PhoneSettings> {
                       for (final result in found)
                         SettingsResultRow(
                           result: result,
-                          onTap: () => _open(result.section, result.setting),
+                          selected: _isCameFrom(result),
+                          onTap: () =>
+                              _open(result.section, result.setting, result),
                         ),
                     ] else ...[
                       const Padding(
@@ -1693,8 +1899,20 @@ class _PhoneSectionListState extends State<_PhoneSectionList> {
 mixin SettingRequests<T extends StatefulWidget> on State<T> {
   String? failure;
 
+  /// What's wrong with what was typed, found before anything was sent: the
+  /// person's to fix, so said plainly, without asking Rivet.
+  String? mistake;
+
+  void typed(String wrong) => setState(() {
+    failure = null;
+    mistake = wrong;
+  });
+
   Future<void> run(Future<void> Function() request) async {
-    setState(() => failure = null);
+    setState(() {
+      failure = null;
+      mistake = null;
+    });
     try {
       await request();
     } on RequestFailure catch (error) {
@@ -1702,12 +1920,20 @@ mixin SettingRequests<T extends StatefulWidget> on State<T> {
     }
   }
 
-  Widget failureLine(Palette palette) => failure == null
-      ? const SizedBox.shrink()
-      : Padding(
-          padding: const EdgeInsets.only(top: Space.s),
-          child: ErrorLine(failure!, about: 'In Settings:'),
-        );
+  Widget failureLine(Palette palette) => switch ((mistake, failure)) {
+    (final mistake?, _) => Padding(
+      padding: const EdgeInsets.only(top: Space.s),
+      child: Text(
+        mistake,
+        style: TextStyles.caption.copyWith(color: palette.danger),
+      ),
+    ),
+    (null, final failure?) => Padding(
+      padding: const EdgeInsets.only(top: Space.s),
+      child: ErrorLine(failure, about: 'In Settings:'),
+    ),
+    (null, null) => const SizedBox.shrink(),
+  };
 }
 
 /// The model, effort and compaction threshold new agents start with. Only
@@ -1760,7 +1986,7 @@ class _DefaultsState extends State<_Defaults> with SettingRequests {
   void _saveCompactAt() {
     final tokens = parseTokens(_compactAt.text);
     if (tokens == null || tokens <= 0) {
-      setState(() => failure = 'Enter a number of tokens, like 400k.');
+      typed('Enter a number of tokens, like 400k.');
       return;
     }
     _update(UpdateSettings(compactAtTokens: Int64(tokens)));
@@ -1780,6 +2006,7 @@ class _DefaultsState extends State<_Defaults> with SettingRequests {
       children: [
         SettingRow(
           label: 'Model',
+          anchor: 'default-model',
           child: workspace.models.isEmpty
               // Where models come from, a link there.
               ? SettingsLink(
@@ -1831,6 +2058,7 @@ class _DefaultsState extends State<_Defaults> with SettingRequests {
         if (model != null && model.efforts.isNotEmpty)
           SettingRow(
             label: 'Reasoning effort',
+            anchor: 'default-effort',
             child: SizedBox(
               width: controlWidth(context, 280),
               child: Select(
@@ -1854,6 +2082,7 @@ class _DefaultsState extends State<_Defaults> with SettingRequests {
         if (workspace.models.isNotEmpty)
           SettingRow(
             label: 'Default fallback model',
+            anchor: 'default-fallback',
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -1882,6 +2111,7 @@ class _DefaultsState extends State<_Defaults> with SettingRequests {
           ),
         SettingRow(
           label: 'Summarize conversations at',
+          anchor: 'compact-at',
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -1929,6 +2159,7 @@ class _DefaultsState extends State<_Defaults> with SettingRequests {
         ),
         SettingRow(
           label: 'Idle conversations',
+          anchor: 'idle-conversations',
           top: true,
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -2016,11 +2247,13 @@ class _ChecklistTimesState extends State<ChecklistTimes> with SettingRequests {
     BuildContext context,
     Palette palette, {
     required String label,
+    required String anchor,
     required int minutes,
     required String note,
     required ChecklistSettings Function(int minutes) change,
   }) => SettingRow(
     label: label,
+    anchor: anchor,
     child: Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -2070,6 +2303,7 @@ class _ChecklistTimesState extends State<ChecklistTimes> with SettingRequests {
           context,
           palette,
           label: 'Waiting for an agent',
+          anchor: 'checklist-agent',
           minutes: settings.agentBlockedMinutes,
           note:
               "After this long, Claktory asks the item's agent whether it's "
@@ -2080,6 +2314,7 @@ class _ChecklistTimesState extends State<ChecklistTimes> with SettingRequests {
           context,
           palette,
           label: 'Waiting for you',
+          anchor: 'checklist-you',
           minutes: settings.personBlockedMinutes,
           note: "The same, for items waiting for your decision or for you to act.",
           change: (minutes) => ChecklistSettings(personBlockedMinutes: minutes),
@@ -2088,6 +2323,7 @@ class _ChecklistTimesState extends State<ChecklistTimes> with SettingRequests {
           context,
           palette,
           label: 'Waiting for something outside',
+          anchor: 'checklist-outside',
           minutes: settings.externalRetryMinutes,
           note:
               "The item's agent checks again after this long, then twice as "
@@ -2098,6 +2334,7 @@ class _ChecklistTimesState extends State<ChecklistTimes> with SettingRequests {
           context,
           palette,
           label: 'Asking you again',
+          anchor: 'checklist-again',
           minutes: settings.reaskMinutes,
           note:
               'If you dismiss a question about an item that still needs you, '
@@ -2108,6 +2345,7 @@ class _ChecklistTimesState extends State<ChecklistTimes> with SettingRequests {
           context,
           palette,
           label: 'Overdue',
+          anchor: 'checklist-overdue',
           minutes: settings.overdueMinutes,
           note:
               'After this long, an item still blocked is raised with its '
@@ -2136,8 +2374,7 @@ class _ResourceAlertsState extends State<_ResourceAlerts> with SettingRequests {
   void _save(UpdateSettings update) =>
       run(() => AppScope.of(context).updateSettings(update));
 
-  void _invalid() =>
-      setState(() => failure = 'Enter a whole number, 0 or more.');
+  void _invalid() => typed('Enter a whole number, 0 or more.');
 
   @override
   Widget build(BuildContext context) {
@@ -2158,6 +2395,7 @@ class _ResourceAlertsState extends State<_ResourceAlerts> with SettingRequests {
         _AlertsHeard(workspace: widget.workspace, save: _save),
         _Threshold(
           label: 'Memory',
+          anchor: 'memory',
           parts: [(settings.ramPercent, '% used')],
           lead: 'Above',
           onInvalid: _invalid,
@@ -2165,6 +2403,7 @@ class _ResourceAlertsState extends State<_ResourceAlerts> with SettingRequests {
         ),
         _Threshold(
           label: 'Disk',
+          anchor: 'disk',
           parts: [
             (settings.diskFreeGb, 'GB or'),
             (settings.diskFreePercent, '% free'),
@@ -2178,6 +2417,7 @@ class _ResourceAlertsState extends State<_ResourceAlerts> with SettingRequests {
         ),
         _Threshold(
           label: 'Processors',
+          anchor: 'processors',
           parts: [(settings.cpuPercent, '% busy')],
           lead: 'Above',
           note: settings.cpuPercent == 0 ? 'Off' : '0 turns it off.',
@@ -2186,6 +2426,7 @@ class _ResourceAlertsState extends State<_ResourceAlerts> with SettingRequests {
         ),
         _Threshold(
           label: 'Keep free for build caches',
+          anchor: 'build-cache-floor',
           parts: [(settings.buildCacheFloorGb.round(), 'GB')],
           lead: 'At least',
           note:
@@ -2197,6 +2438,7 @@ class _ResourceAlertsState extends State<_ResourceAlerts> with SettingRequests {
         ),
         _Threshold(
           label: 'Build caches',
+          anchor: 'build-caches',
           parts: [(settings.buildCacheGb.round(), 'GB each')],
           lead: 'Up to',
           note:
@@ -2333,6 +2575,7 @@ class _AlertsHeard extends StatelessWidget {
 class _Threshold extends StatefulWidget {
   const _Threshold({
     required this.label,
+    required this.anchor,
     required this.parts,
     required this.lead,
     required this.onSave,
@@ -2341,6 +2584,7 @@ class _Threshold extends StatefulWidget {
   });
 
   final String label;
+  final String anchor;
 
   /// Each number in effect and the words after it.
   final List<(int, String)> parts;
@@ -2406,6 +2650,7 @@ class _ThresholdState extends State<_Threshold> {
     final words = TypeScale.of(context).body.copyWith(color: palette.textMuted);
     return SettingRow(
       label: widget.label,
+      anchor: widget.anchor,
       child: Wrap(
         spacing: Space.s,
         runSpacing: Space.xs,
@@ -2482,7 +2727,7 @@ class _YourNameState extends State<_YourName> with SettingRequests {
   void _save() {
     final name = _name.text.trim();
     if (name.isEmpty) {
-      setState(() => failure = 'Enter your first name.');
+      typed('Enter your first name.');
       return;
     }
     run(
@@ -3183,7 +3428,7 @@ class _LidClosedSettingState extends State<LidClosedSetting>
             child: LidClosedStuck(keep: keep),
           ),
         ],
-        if (failure != null)
+        if (failure != null || mistake != null)
           Padding(padding: indent, child: failureLine(palette)),
       ],
     );
@@ -3323,10 +3568,15 @@ class SettingRow extends StatelessWidget {
     required this.label,
     required this.child,
     this.top = false,
+    this.anchor = '',
   });
 
   final String label;
   final Widget child;
+
+  /// The id a link or a search result goes to it by ([SettingAnchor]);
+  /// empty for none.
+  final String anchor;
 
   /// The label at the top of a tall control (a paragraph, switches with
   /// notes) rather than beside its middle.
@@ -3335,9 +3585,10 @@ class SettingRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palette = Palette.of(context);
-    return LayoutBuilder(
+    final row = LayoutBuilder(
       builder: (context, constraints) => _build(context, palette, constraints),
     );
+    return anchor.isEmpty ? row : SettingAnchor(id: anchor, child: row);
   }
 
   Widget _build(

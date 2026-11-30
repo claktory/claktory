@@ -105,7 +105,7 @@ async fn an_agent_changes_its_own_question_in_place_and_an_answer_to_the_old_one
     let other = call(&mut client, &mut view, "builder", "ask_update", serde_json::json!({"id": theirs, "title": "Mine now?"})).await;
     assert_eq!(other, format!("You have no question {theirs}: ask_withdraw without id lists yours. Nothing was changed."));
     let nothing = call(&mut client, &mut view, "builder", "ask_update", serde_json::json!({"id": id})).await;
-    assert_eq!(nothing, "Give what changes: title, body, wants_text, review or steps. Nothing was changed.");
+    assert_eq!(nothing, "Give what changes: title, body, wants_text, review, steps or item. Nothing was changed.");
     let same = call(&mut client, &mut view, "builder", "ask_update", serde_json::json!({"id": id, "title": "Deploy  Friday?"})).await;
     assert_eq!(same, format!("That's what question {id} already says. Nothing was changed."));
     let steps = call(&mut client, &mut view, "builder", "ask_update", serde_json::json!({"id": id, "steps": ["A", "B"]})).await;

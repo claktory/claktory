@@ -5,9 +5,8 @@
 //! which device. Kept whatever became of its notification: quiet hours, the
 //! hourly cap and the person's settings only decide what's pushed.
 //!
-//! An alert from an agent that had read a web page or another Claktory's
-//! words keeps no words of its own (`withheld`), as its notification says
-//! only who. Reading is the person's (rivet_reach: Person): no agent clears
+//! An alert from an agent limited to a pipe keeps no words of its own
+//! (`withheld`), as its notification says only who. Reading is the person's (rivet_reach: Person): no agent clears
 //! one.
 //!
 //! Kept in factory.db, and in memory while they wait, so one Claktory tells
@@ -19,6 +18,7 @@ use factory_protocol::v1;
 use rusqlite::params;
 
 use crate::factory::{Factory, RequestError};
+use crate::remote::Dismisser;
 use crate::transcript::now_ms;
 
 pub(crate) const SCHEMA: &str = "
@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS alerts (
     title TEXT NOT NULL DEFAULT '',
     text TEXT NOT NULL DEFAULT '',
     urgent INTEGER NOT NULL DEFAULT 0,
-    -- Its agent had read a web page or another Claktory's words.
+    -- Its agent was limited to a pipe (or, before, had read a web page).
     withheld INTEGER NOT NULL DEFAULT 0,
     sent INTEGER NOT NULL,
     -- The notify_person call's entry in its agent's conversation; 0 for none.
@@ -58,6 +58,12 @@ ALTER TABLE alerts ADD COLUMN also_from TEXT NOT NULL DEFAULT '';
 /// may not read it (`read`). '' for every other alert.
 pub(crate) const DEVICE_ID: &str = "
 ALTER TABLE alerts ADD COLUMN device_id TEXT NOT NULL DEFAULT '';
+";
+
+/// A device's alert the Windows app marked read (`read`): 1 while it still
+/// waits on the person's other devices.
+pub(crate) const READ_ON_WINDOWS: &str = "
+ALTER TABLE alerts ADD COLUMN read_on_windows INTEGER NOT NULL DEFAULT 0;
 ";
 
 /// How long an unread alert takes other agents' alerts about the same thing
@@ -98,7 +104,7 @@ impl Alerts {
 fn load(factory: &Factory) -> rusqlite::Result<Vec<v1::Alert>> {
     let db = factory.store.db();
     let mut statement = db.prepare(
-        "SELECT id, agent, from_name, title, text, urgent, withheld, sent, seq, also_from, device_id FROM alerts WHERE read IS NULL ORDER BY sent, rowid",
+        "SELECT id, agent, from_name, title, text, urgent, withheld, sent, seq, also_from, device_id, read_on_windows FROM alerts WHERE read IS NULL ORDER BY sent, rowid",
     )?;
     let rows = statement.query_map([], read_alert)?;
     rows.collect()
@@ -117,6 +123,7 @@ fn read_alert(row: &rusqlite::Row<'_>) -> rusqlite::Result<v1::Alert> {
         seq: u64::try_from(row.get::<_, i64>(8)?).unwrap_or_default(),
         also_from: names(&row.get::<_, String>(9)?),
         device_id: row.get("device_id")?,
+        read_on_windows: row.get("read_on_windows")?,
     })
 }
 
@@ -169,8 +176,11 @@ pub(crate) fn keep(factory: &Factory, mut alert: v1::Alert) -> String {
 /// ReadAlerts: the person read `ids` on `device_id` (`device_name`, as its
 /// hello said). Ids already read or unknown are skipped. Refused, reading
 /// none, when one is about `device_id` itself: a device just allowed can't
-/// hide the alert that tells the person's other devices of it.
-pub(crate) fn read(factory: &Factory, ids: &[String], device_id: &str, device_name: &str) -> Result<(), RequestError> {
+/// hide the alert that tells the person's other devices of it. The Windows
+/// app's token is readable by any program of the person's on Windows, so a
+/// device's alert it reads leaves the Windows app's Needs you only
+/// (`read_on_windows`) and waits on the person's other devices.
+pub(crate) fn read(factory: &Factory, ids: &[String], device_id: &str, device_name: &str, by: Dismisser) -> Result<(), RequestError> {
     let now = now_ms();
     let own = factory
         .notify
@@ -187,17 +197,31 @@ pub(crate) fn read(factory: &Factory, ids: &[String], device_id: &str, device_na
             "This alert is about this device. Mark it read on another of your devices.".to_owned(),
         ));
     }
-    let read: Vec<v1::Alert> = {
+    let windows = by == Dismisser::WindowsApp;
+    let (read, hidden): (Vec<v1::Alert>, Vec<String>) = {
         let mut waiting = factory.notify.alerts.waiting(factory);
         let waiting = waiting.get_or_insert_default();
-        let (read, still) = std::mem::take(waiting).into_iter().partition(|alert| ids.contains(&alert.id));
+        let mut hidden = Vec::new();
+        for alert in waiting.iter_mut() {
+            if windows && ids.contains(&alert.id) && !alert.device_id.is_empty() && !alert.read_on_windows {
+                alert.read_on_windows = true;
+                hidden.push(alert.id.clone());
+            }
+        }
+        let (read, still) =
+            std::mem::take(waiting).into_iter().partition(|alert| ids.contains(&alert.id) && !(windows && !alert.device_id.is_empty()));
         *waiting = still;
-        read
+        (read, hidden)
     };
-    if read.is_empty() {
+    if read.is_empty() && hidden.is_empty() {
         return Ok(());
     }
     let db = factory.store.db();
+    for id in &hidden {
+        if let Err(error) = db.execute("UPDATE alerts SET read_on_windows = 1 WHERE id = ?1 AND read IS NULL", params![id]) {
+            tracing::error!(%error, id, "could not keep that the Windows app read a device's alert");
+        }
+    }
     for alert in &read {
         let kept = db.execute(
             "UPDATE alerts SET read = ?2, read_device = ?3, read_device_name = ?4 WHERE id = ?1 AND read IS NULL",
@@ -224,7 +248,7 @@ pub(crate) struct Read {
 /// `limit`.
 pub(crate) fn between(db: &rusqlite::Connection, since: i64, before: i64, limit: i64) -> rusqlite::Result<Vec<Read>> {
     let mut statement = db.prepare(
-        "SELECT id, agent, from_name, title, text, urgent, withheld, sent, seq, also_from, read, read_device, read_device_name, device_id FROM alerts
+        "SELECT id, agent, from_name, title, text, urgent, withheld, sent, seq, also_from, read, read_device, read_device_name, device_id, read_on_windows FROM alerts
          WHERE read IS NOT NULL AND read >= ?1 AND read < ?2 ORDER BY read DESC, rowid DESC LIMIT ?3",
     )?;
     let rows = statement.query_map(params![since, before, limit], |row| {

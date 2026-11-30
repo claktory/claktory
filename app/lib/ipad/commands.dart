@@ -10,7 +10,6 @@ import '../layout.dart';
 import '../panes.dart' show pageKinds;
 import '../scope.dart' show AppPage;
 import '../settings_view.dart' show SectionSearch;
-import '../sidebar.dart' show SidebarFind;
 import '../protocol/factory/v1/factory.pb.dart';
 import 'columns.dart';
 import 'document_host.dart' show DocumentPanel, documentKind;
@@ -70,9 +69,16 @@ List<WorkbenchCommand> workbenchCommands({
   MoveUndo moveUndo = MoveUndo.none,
   VoidCallback? undoMove,
   bool appTabs = false,
+  VoidCallback? search,
 }) {
   final pinned = tier == WorkbenchTier.full && !focus.sidebarHidden;
   final sidebarShown = pinned || focus.overlayOpen;
+  // A pane expanded fills the window over the sidebar too: a sidebar
+  // shown under it would only take the next Esc unseen.
+  final expanded =
+      agent != null &&
+      agent.layoutFocus.isNotEmpty &&
+      leaves(layoutOf(agent)).any((leaf) => leaf.id == agent.layoutFocus);
   final cycle = agent == null ? const <String>[] : _cycle(tier, focus, agent);
   VoidCallback? step(int by) {
     if (agent == null || cycle.length < 2) return null;
@@ -117,7 +123,7 @@ List<WorkbenchCommand> workbenchCommands({
         meta: true,
         control: true,
       ),
-      run: () => focus.toggleSidebar(tier),
+      run: expanded ? null : () => focus.toggleSidebar(tier),
     ),
     WorkbenchCommand(
       id: 'next-pane',
@@ -176,23 +182,15 @@ List<WorkbenchCommand> workbenchCommands({
       keys: const SingleActivator(LogicalKeyboardKey.comma, meta: true),
       run: openSettings,
     ),
-    // The sidebar's search, Mail's key for its own: where the sidebar lies
-    // over the stage, it opens with the field. A phone-sized window's
-    // drawer has a field of its own.
+    // Search's box over the window, at every width: the shell's own keys
+    // (SearchKeys, ⌥⌘F too), listed here so the menu and the ⌘-hold list
+    // show it.
     WorkbenchCommand(
-      id: 'search-sidebar',
-      title: 'Search Sidebar',
-      keys: const SingleActivator(
-        LogicalKeyboardKey.keyF,
-        meta: true,
-        alt: true,
-      ),
-      run: tier == WorkbenchTier.compact
-          ? null
-          : () {
-              if (!sidebarShown) focus.toggleSidebar(tier);
-              SidebarFind.show();
-            },
+      id: 'search',
+      title: 'Search…',
+      keys: const SingleActivator(LogicalKeyboardKey.keyK, meta: true),
+      run: search,
+      boundHere: false,
     ),
     // An app view's Tabs, as a browser's tabs: the catalog's own keys
     // (AppTabsKeys), listed here so the ⌘-hold list shows them.

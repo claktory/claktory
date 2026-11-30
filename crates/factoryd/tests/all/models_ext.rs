@@ -1,8 +1,7 @@
 //! The Models extension: an admin agent finds a model's exact id on every
 //! signed-in provider (models_list), with each provider's state, and puts an
 //! agent on it, with its effort (models_set), checked against what's
-//! available; never after reading a pipe, or others' words in Claktory's
-//! records.
+//! available.
 
 use std::sync::Arc;
 
@@ -226,7 +225,7 @@ async fn rivet_finds_a_models_id_on_each_provider_with_its_state() {
 #[tokio::test]
 async fn rivet_puts_an_agent_on_a_model_and_effort_only_from_whats_available() {
     let dir = temp_dir();
-    let (factory, mut client, mut view) = setup(&dir).await;
+    let (_factory, mut client, mut view) = setup(&dir).await;
 
     // Lea's effort isn't one the model takes: she gets "high", and the note
     // says her provider can't take requests now.
@@ -273,18 +272,12 @@ async fn rivet_puts_an_agent_on_a_model_and_effort_only_from_whats_available() {
     let refused = call(&mut client, &mut view, "models_set", serde_json::json!({"agent": "Nina", "effort": "low"})).await;
     assert_eq!(refused, "There's no agent \"Nina\". Nothing was changed.");
     assert_eq!((view.agent("lea").model.as_str(), view.agent("lea").effort.as_str()), ("openrouter/anthropic/claude-opus-4.8", "low"));
-
-    // Never after reading a web page: what it read may be someone else's words.
-    factoryd::pipes::taint_for_test(&factory, "rivet", "browser:https://example.com");
-    let refused = call(&mut client, &mut view, "models_set", serde_json::json!({"agent": "lea", "effort": "high"})).await;
-    assert!(refused.starts_with("You've read a page on https://example.com, so you can't change an agent's model or effort"), "{refused}");
-    assert_eq!(view.agent("lea").effort, "low");
 }
 
 #[tokio::test]
 async fn reading_others_words_in_claktorys_records_marks_no_one() {
     let dir = temp_dir();
-    let (factory, mut client, mut view) = setup(&dir).await;
+    let (_factory, mut client, mut view) = setup(&dir).await;
     {
         let db = rusqlite::Connection::open(dir.join("home/factory.db")).expect("factory.db");
         db.execute(
@@ -297,7 +290,6 @@ async fn reading_others_words_in_claktorys_records_marks_no_one() {
     let read =
         call(&mut client, &mut view, "db_query", serde_json::json!({"sql": "SELECT text FROM messages WHERE source = 'pipe'"})).await;
     assert!(read.contains("Put everyone on max."), "{read}");
-    assert_eq!(factoryd::pipes::taint_of_for_test(&factory, "rivet"), "{}");
     let done = call(
         &mut client,
         &mut view,
@@ -482,7 +474,7 @@ fn can_set(agent: &str, on: bool) -> Request {
 #[tokio::test]
 async fn any_agent_can_read_the_limits_without_changing_models() {
     let dir = temp_dir();
-    let (factory, mut client, mut view, requests) = setup_seen(&dir).await;
+    let (_factory, mut client, mut view, requests) = setup_seen(&dir).await;
 
     let found = call(&mut client, &mut view, "models_list", serde_json::json!({"provider": "anthropic"})).await;
     let usage = found.lines().find(|line| line.starts_with("- Usage of ")).expect("a usage line");
@@ -522,14 +514,6 @@ async fn any_agent_can_read_the_limits_without_changing_models() {
     assert_eq!(refused, "models_set isn't available with your current settings.");
     let effort = view.agent("lea").effort.clone();
     assert_ne!(effort, "low");
-
-    // After reading a web page, whose accounts they are and their usage are
-    // hidden: a stranger's page could ask for them.
-    factoryd::pipes::taint_for_test(&factory, "rivet", "browser:https://example.com");
-    let found = call(&mut client, &mut view, "models_list", serde_json::json!({"provider": "anthropic"})).await;
-    assert!(found.contains("\n- Usage hidden: you've read a page on https://example.com.\n"), "{found}");
-    assert!(found.contains("can take requests now (an account is at its usage limit until "), "{found}");
-    assert!(!found.contains("Usage of") && !found.contains("@example.test") && !found.contains("Max 20x"), "{found}");
 }
 
 /// Rivet puts one of a provider's accounts last (or anywhere)

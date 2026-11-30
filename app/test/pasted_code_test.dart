@@ -12,6 +12,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'harness.dart';
+import 'pair_start.dart' show pastPairStart;
 
 /// A code as a Claktory's Settings → Devices → Add a device copies it
 /// (factoryd's pairing_code): token, name, endpoint, color, then a relay
@@ -122,9 +123,7 @@ void main() {
       await harness.show(tester, size: const Size(320, 568));
       await pumpFrames(tester);
       if (find.byType(EditableText).evaluate().isEmpty) {
-        await tester.ensureVisible(find.text('Paste code instead'));
-        await tester.tap(find.text('Paste code instead'));
-        await pumpFrames(tester);
+        await pastPairStart(tester, paste: true);
       }
       await tester.enterText(find.byType(EditableText), text);
       await pumpFrames(tester);

@@ -5,8 +5,7 @@
 // Needs you only as a card asking about it, with the item above the card;
 // with no card it's the agent's state, in its checklist alone (Matt's
 // ruling).
-import 'package:factory_app/extensions.dart' show statusLabel, waitingWords;
-import 'package:factory_app/identity.dart';
+import 'package:factory_app/checklist.dart' show statusLabel, waitingWords;
 import 'package:factory_app/inbox.dart';
 import 'package:factory_app/protocol/factory/v1/factory.pb.dart';
 import 'package:factory_app/scope.dart';
@@ -116,8 +115,8 @@ void main() {
     );
   });
 
-  testWidgets('the panel: a typed wait under its item, parked work last '
-      'and counted apart', (tester) async {
+  testWidgets('the panel: a typed wait under its item, parked work folded '
+      'last, those with a date first', (tester) async {
     // Tall enough for every item.
     final harness = Harness(workspace(openPanel: 'checklist'));
     await harness.show(tester, size: const Size(1200, 1600));
@@ -160,25 +159,35 @@ void main() {
     harness.backend.extensionView.apply(view);
     await settle(tester);
 
-    // Muted, like every other wait: nothing for the person to do here.
-    final decision = find.text('Waiting for Builder to ask you');
-    expect(decision, findsOneWidget);
+    // On you: under Waiting for you, not asked yet.
     expect(
-      tester.widget<Text>(decision).style?.color,
-      Palette.of(tester.element(decision)).textMuted,
+      find.text("Builder hasn't asked you yet. Open it to reply."),
+      findsOneWidget,
     );
-    expect(find.text('Waiting for Tester: Usage circles'), findsOneWidget);
-    // Parked: last of what's outstanding, with its note, counted apart.
-    expect(statusLabel(ChecklistStatus.CHECKLIST_STATUS_PARKED), 'Parked');
-    expect(find.text('Every Friday'), findsOneWidget);
+    final wait = find.text('Waiting for Tester: Usage circles');
+    expect(wait, findsOneWidget);
+    expect(
+      tester.getTopLeft(find.text('Blocked')).dy,
+      lessThan(tester.getTopLeft(wait).dy),
+    );
+    // Parked: folded after what's open, counted with those with a date.
+    expect(find.text('Weekly cleanup'), findsNothing);
+    expect(find.text('2 · 1 with a date'), findsOneWidget);
+    await tester.tap(find.text('Parked'));
+    await settle(tester);
     expect(
       tester.getTopLeft(find.text('Weekly cleanup')).dy,
       greaterThan(tester.getTopLeft(find.text('Someday')).dy),
     );
-    // Parked until a time: when it goes back to open.
+    // The one with a date first, saying when it goes back to open; the
+    // other with its note.
+    expect(
+      tester.getTopLeft(find.text('Rerun the benchmark')).dy,
+      lessThan(tester.getTopLeft(find.text('Weekly cleanup')).dy),
+    );
     expect(find.text('Resumes at ${_clock(_tonight)}'), findsOneWidget);
-    expect(find.textContaining('2 parked'), findsOneWidget);
-    expect(find.textContaining('2 blocked'), findsOneWidget);
+    expect(find.text('Every Friday'), findsOneWidget);
+    expect(statusLabel(ChecklistStatus.CHECKLIST_STATUS_PARKED), 'Parked');
   });
 
   group('Needs you', () {
@@ -263,7 +272,7 @@ void main() {
         harness.backend.sent.any((m) => m.selectAgent.agentId == 'a2'),
         isTrue,
       );
-      final open = harness.last.openPanel;
+      final open = panelOpened(harness.backend.sent);
       expect(open.agentId, 'a2');
       expect(open.extensionId, 'checklist');
     });
@@ -289,8 +298,8 @@ void main() {
     });
   });
 
-  testWidgets("Show in checklist: the checklist scrolls to the item, not to "
-      'its end, even when it comes after', (tester) async {
+  testWidgets('Show in checklist: the checklist unfolds the folded group the '
+      'item is in and scrolls to it', (tester) async {
     final harness = Harness(workspace(openPanel: 'checklist'));
     await harness.show(tester, size: const Size(1200, 700));
     await settle(tester);
@@ -299,11 +308,8 @@ void main() {
         ChecklistItem(
           id: 50,
           text: 'Pick the launch date',
-          status: ChecklistStatus.CHECKLIST_STATUS_BLOCKED,
+          status: ChecklistStatus.CHECKLIST_STATUS_PARKED,
           created: at(now.subtract(const Duration(days: 2))),
-          blockedOn: 'person',
-          blockedKind: BlockedKind.BLOCKED_KIND_PERSON_DECISION,
-          blockedSinceMs: at(now.subtract(const Duration(days: 2))),
         ),
         for (var i = 0; i < 40; i++)
           ChecklistItem(
@@ -319,11 +325,11 @@ void main() {
       return y > 0 && y < 700;
     }
 
-    // Left alone, it follows its end.
+    // Left alone, it opens at the top, Parked folded.
     harness.backend.extensionView.apply(long());
     await pumpFrames(tester);
-    expect(inView(find.text('Step 39')), isTrue);
-    expect(inView(find.text('Pick the launch date')), isFalse);
+    expect(inView(find.text('Step 0')), isTrue);
+    expect(find.text('Pick the launch date'), findsNothing);
 
     // Pointed at before the checklist comes, as Needs you does.
     harness.backend.extensionView.apply(checklistView(agentId: 'a2'));

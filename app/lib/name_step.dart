@@ -12,6 +12,7 @@ import 'mobile/metrics.dart' show Touch, TypeScale, withoutInsets;
 import 'rail.dart'
     show Claktories, ClaktoriesBackStrip, ClaktoriesScope, Claktory;
 import 'scope.dart';
+import 'windows_caption.dart' show drawsCaptionButtons;
 
 /// Whether to ask the person's name: the backend is connected and has said
 /// what it knows, and it doesn't know their name (`Settings.user_name`). A
@@ -294,29 +295,57 @@ class StepCard extends StatelessWidget {
     // an iPad's), so the field and the button under it stay in sight.
     final safe = MediaQuery.paddingOf(context).bottom;
     final keyboard = MediaQuery.viewInsetsOf(context).bottom;
+    // Wider at larger text, half as wide again at most, so a line of it
+    // (a command to run) keeps more than a few words; never past the
+    // window's margins.
+    final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
+    final width = math.min(
+      400 * scale.clamp(1.0, 1.5),
+      MediaQuery.sizeOf(context).width - 2 * Space.l,
+    );
     return ColoredBox(
       color: const Color(0xFF000000).withValues(alpha: 0.4),
-      child: SafeArea(
-        bottom: false,
-        child: Padding(
-          padding: EdgeInsets.only(bottom: math.max(safe, keyboard)),
-          child: Center(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.all(Space.l),
-              child: Container(
-                width: 400,
-                padding: const EdgeInsets.all(Space.xl),
-                decoration: BoxDecoration(
-                  color: palette.sidebar,
-                  borderRadius: BorderRadius.circular(Radii.floating),
-                  border: Border.all(color: palette.hairline),
-                  boxShadow: floatingShadow,
+      child: Stack(
+        children: [
+          Positioned.fill(
+            child: SafeArea(
+              bottom: false,
+              child: Padding(
+                padding: EdgeInsets.only(bottom: math.max(safe, keyboard)),
+                child: Center(
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.all(Space.l),
+                    child: Container(
+                      width: width,
+                      padding: const EdgeInsets.all(Space.xl),
+                      decoration: BoxDecoration(
+                        color: palette.sidebar,
+                        borderRadius: BorderRadius.circular(Radii.floating),
+                        border: Border.all(color: palette.hairline),
+                        boxShadow: floatingShadow,
+                      ),
+                      child: child,
+                    ),
+                  ),
                 ),
-                child: child,
               ),
             ),
           ),
-        ),
+          // With Windows' title bar drawn into the window, the band's place
+          // still moves it while the step covers the band.
+          ValueListenableBuilder(
+            valueListenable: drawsCaptionButtons,
+            builder: (context, draws, _) => draws
+                ? const Positioned(
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    height: titleBarHeight,
+                    child: WindowDrag(child: SizedBox.expand()),
+                  )
+                : const SizedBox.shrink(),
+          ),
+        ],
       ),
     );
   }
